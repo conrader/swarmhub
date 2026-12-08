@@ -6,7 +6,8 @@ struct GroupChatView: View {
     @Environment(\.workspaceApprovals) private var approvalInboxes
     @EnvironmentObject private var store: AppStore; @ObservedObject var group: GroupChat
     @State private var draft: String; private var intake: AttachmentIntake { store.attachmentIntake(for: group.id) }
-    @StateObject private var viewport = ChatViewport()
+    @StateObject private var viewportBox = ChatViewportBox()
+    private var viewport: ChatViewport { viewportBox.viewport }
     @State private var selection = MessageSelection()
     @State private var composerWantsFocus = false
     @Environment(\.visibleWorkspaceDetails) private var windowVisibility
@@ -18,7 +19,7 @@ struct GroupChatView: View {
     }
 
     private var jumpToLatest: JumpToLatestButton {
-        JumpToLatestButton(scroll: store.chatScroll, conversationID: group.id, hasLater: viewport.hasLater, action: viewport.latest)
+        JumpToLatestButton(scroll: store.chatScroll, conversationID: group.id, viewport: viewport, action: viewport.latest)
     }
 
     var body: some View {
@@ -50,33 +51,21 @@ struct GroupChatView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         ChatTopMarker()
-                        if !viewport.hasEarlier, (group.grokHistoryCount > 0 || viewport.archivePage != nil) {
-                            GrokHistoryView(archiveID: group.id, count: group.grokHistoryCount, ownerName: group.name, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
-                                .id(viewport.archivePage == nil ? 0 : viewport.revision)
-                        }
-                        if group.messages.isEmpty { Text("Message everyone, or address one bot with @name.").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12) }
-                        if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
-                        ForEach(shown[viewport.mountedRange.clamped(to: 0..<shown.count)]) { message in
-                            GroupMessageRow(message: message, author: message.authorID.flatMap { id in store.bots.first { $0.id == id } },
-                                            repliedMessage: message.replyToID.flatMap { id in group.messages.first { $0.id == id } }, groupID: group.id).id(message.id).chatRow(message.id)
-                                .selectableMessage(message.id, in: selection)
-                        }
-                        if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
-                        if !viewport.hasLater {
-                            ForEach(members) { bot in
-                                if bot.backend == .herdr {
-                                    HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), group: group, inTranscript: true)
-                                        .padding(.horizontal, 16)
-                                }
-                            }
-                        }
+                        GroupTranscriptRows(
+                            group: group,
+                            members: members,
+                            viewport: viewport,
+                            selection: selection,
+                            proxy: proxy,
+                            shown: shown,
+                            historyExpanded: historyExpanded
+                        )
                         ChatBottomMarker()
-                    }.frame(maxWidth: 720).frame(maxWidth: .infinity).messageSelectionContent(selection)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity).trackChatViewport(viewport, follow: { !selection.characters.holdsScroll }).id(group.id).background(AppColor.chat)
+                    }.frame(maxWidth: 720).frame(maxWidth: .infinity).trackChatContent(viewport, follow: { !selection.characters.holdsScroll }).messageSelectionContent(selection)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).id(group.id).background(AppColor.chat)
                 // ⌘/⇧-click picks rows, ⌘C copies them; another group starts with none picked.
                 .messageSelection(selection, viewport: viewport).onChange(of: group.id) { _, _ in selection.clear() }
                 .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
-                .task(id: ChatViewport.PositionKey(id: group.id, revision: viewport.revision)) { await viewport.position(proxy: proxy) }
                 .onChange(of: shown.last?.content) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: commands) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { old, new in viewport.arrived(new - old, follow: !selection.characters.holdsScroll) }
@@ -226,6 +215,48 @@ struct GroupChatView: View {
     private func submit(_ value: String, items: [ChatAttachment], confirmed: [UUID]?) {
         viewport.latest() // Sending always returns to the newest, wherever the person was reading.
         if store.send(text: value, attachments: items, to: group, recipientIDs: confirmed) { draft = ""; intake.items = [] }
+    }
+}
+
+/// Observes `viewport` solely for the group transcript rows list so scrolling never invalidates `GroupChatView.body`.
+private struct GroupTranscriptRows: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var group: GroupChat
+    let members: [Bot]
+    @ObservedObject var viewport: ChatViewport
+    let selection: MessageSelection
+    let proxy: ScrollViewProxy
+    let shown: [ChatMessage]
+    let historyExpanded: Bool
+
+    var body: some View {
+        Group {
+            if !viewport.hasEarlier, (group.grokHistoryCount > 0 || viewport.archivePage != nil) {
+                GrokHistoryView(archiveID: group.id, count: group.grokHistoryCount, ownerName: group.name, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
+                    .id(viewport.archivePage == nil ? 0 : viewport.revision)
+            }
+            if group.messages.isEmpty {
+                Text("Message everyone, or address one bot with @name.").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
+            }
+            if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
+            ForEach(shown[viewport.mountedRange.clamped(to: 0..<shown.count)]) { message in
+                GroupMessageRow(message: message, author: message.authorID.flatMap { id in store.bots.first { $0.id == id } },
+                                repliedMessage: message.replyToID.flatMap { id in group.messages.first { $0.id == id } }, groupID: group.id)
+                    .id(message.id)
+                    .chatRow(message.id)
+                    .selectableMessage(message.id, in: selection)
+            }
+            if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
+            if !viewport.hasLater, viewport.mountedRange.upperBound >= shown.count {
+                ForEach(members) { bot in
+                    if bot.backend == .herdr {
+                        HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), group: group, inTranscript: true)
+                            .padding(.horizontal, 16)
+                    }
+                }
+            }
+        }
+        .task(id: ChatViewport.PositionKey(id: group.id, revision: viewport.revision)) { await viewport.position(proxy: proxy) }
     }
 }
 

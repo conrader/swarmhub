@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 /// Size the rows around the destination before scrolling. A lazy stack estimates the height
@@ -13,6 +14,9 @@ import SwiftUI
     static let initialTailCap = 5
     static let openingExpandBatch = 4
     static let openingUpgradeBatch = 4
+    static let scrollMountBatch = 2
+    static let maxMountedWindow = 64
+    static let minMountedKeepBeyondViewport = 18
     static let minKeepBeyondViewport = 120
     nonisolated static let bottomTolerance: CGFloat = 12
     static func prefetchMargin(for viewportHeight: CGFloat) -> CGFloat {
@@ -42,10 +46,11 @@ import SwiftUI
     private(set) var range = 0..<0
     /// Synchronous first-frame slice (`range` tail when opening at `.latest`, expanding smoothly to `range` right after).
     private(set) var mountedRange = 0..<0
-    /// True during the first frame(s) of switching to a non-trivial chat so off-tail rows render lightweight text until settled.
+    /// True during the first frame(s) of switching to a non-trivial chat or while fast-scrolling offscreen
+    /// batches so newly mounted offscreen rows render lightweight text until scroll settles.
     @Published private(set) var deferNonTailTextViews = false
-    /// Index boundary below which mounted rows still use lightweight `FastRunView` while upgrading incrementally.
-    private(set) var upgradedLowerBound = 0
+    /// Contiguous mounted slice whose rows already use full interactive `TranscriptTextView`s.
+    private(set) var upgradedRange: Range<Int> = 0..<0
     /// The most recent anchor-preservation vertical delta (in viewport points), exposed for tests.
     private(set) var lastCompensationDelta: CGFloat = 0
     /// True while a smooth prepend/append is waiting for its newly mounted rows to measure and settle.
@@ -53,6 +58,27 @@ import SwiftUI
         guard let pending = pendingAnchor else { return false }
         return Date.now.timeIntervalSince(pending.createdAt) <= Self.pendingAnchorTimeout
     }
+    private struct ScrollMetrics {
+        var start: CGFloat = 0
+        var bottom: CGFloat = 0
+        var height: CGFloat = 0
+        var hasSample = false
+
+        func tailMovedOutOfView(since old: Self) -> Bool {
+            guard hasSample, old.hasSample, height > 0, old.height > 0,
+                  bottom > height + ChatViewport.bottomTolerance else { return false }
+            return bottom - start > old.bottom - old.start + 0.5 || height < old.height - 0.5
+        }
+    }
+
+    enum ScrollGeometrySource {
+        case bounds
+        case layout
+        case settle
+    }
+
+    let rowRegistry = ChatRowRegistry()
+    private(set) var isActivelyScrolling = false
     private var conversation: UUID?
     private var historyRevision: Int?
     private var shownCountForArrived: Int?
@@ -70,16 +96,32 @@ import SwiftUI
     private var pendingAnchor: PendingAnchor?
     private var proxy: (any ChatScrolling)?
     private weak var scrollAdjuster: (any ChatScrollOffsetAdjusting)?
+    private weak var scrollObserver: ChatScrollObserverNSView?
+    private weak var observedScrollView: NSScrollView?
     private var visible = ChatVisibleRows()
+    private var metrics = ScrollMetrics()
     private weak var model: ChatScrollModel?
     /// A text selection held the view at the last measure.
     private var holds = false
+    private var isAdjustingScroll = false
+    private var scrollSettleTask: Task<Void, Never>?
+    private var lastPositionSaveTime: CFTimeInterval = 0
+
+    init() {
+        rowRegistry.onRowLayout = { [weak self] id in
+            self?.rowDidLayout(id)
+        }
+    }
 
     /// `rows`: the shown messages, in `order`; their text sizes the opening page.
     func show(_ id: UUID, order: [UUID], model: ChatScrollModel, rows: [ChatMessage] = [], revision: Int? = nil) {
         if conversation != id {
             openingExpandTask?.cancel()
             openingExpandTask = nil
+            scrollSettleTask?.cancel()
+            scrollSettleTask = nil
+            isActivelyScrolling = false
+            rowRegistry.isActivelyScrolling = false
             self.order = order
             self.historyRevision = revision
             self.shownCountForArrived = order.count
@@ -97,6 +139,7 @@ import SwiftUI
             needsOpen = true
             let preservedHeight = visible.height
             visible = ChatVisibleRows(height: preservedHeight)
+            metrics = ScrollMetrics(height: preservedHeight)
             self.revision += 1
             // Always mount the tail page ending at `order.count` (`hasLater == false`) and scroll to the newest.
             // Restore any previously expanded buffer for this conversation so switching chats never drops loaded history.
@@ -106,7 +149,7 @@ import SwiftUI
             mountedRange = heavy ? Self.initialTailWindow(within: range, rows: rows, viewport: model.viewportHeight) : range
             let shouldDefer = heavy && order.count > 6 && mountedRange.count > 1
             deferNonTailTextViews = shouldDefer
-            upgradedLowerBound = shouldDefer ? max(0, order.count - 1) : 0
+            upgradedRange = shouldDefer ? max(0, order.count - 1)..<order.count : mountedRange
             fitting = range.count < Self.pageSize
             recordBuffer()
         } else {
@@ -116,23 +159,40 @@ import SwiftUI
                 return
             }
             let wasAligned = mountedRange == range
+            let prevOrder = self.order
             let oldCount = range.count
-            let first = range.first.map { self.order[$0] }
-            let mountedFirst = mountedRange.first.map { self.order[$0] }
+            let first = range.first.map { prevOrder[$0] }
+            let mountedFirst = mountedRange.first.map { prevOrder[$0] }
+            let upgradedFirst = upgradedRange.first.map { prevOrder[$0] }
+            let upgradedLast = upgradedRange.last.map { prevOrder[$0] }
             self.order = order
             self.historyRevision = revision
             let start = first.flatMap { order.firstIndex(of: $0) } ?? min(range.lowerBound, order.count)
             // Preserve the reading page through a batch append or removal; following the tail is handled by arrived().
             range = start..<min(start + max(oldCount, Self.pageSize), order.count)
-            if wasAligned {
+            if wasAligned && (scrollObserver == nil || range.count <= Self.maxMountedWindow) {
                 mountedRange = range
+            } else if wasAligned {
+                mountedRange = max(range.lowerBound, range.upperBound - Self.maxMountedWindow)..<range.upperBound
             } else {
                 let mountedStart = mountedFirst.flatMap { order.firstIndex(of: $0) } ?? range.lowerBound
                 let clampedStart = max(range.lowerBound, min(mountedStart, range.upperBound))
-                mountedRange = clampedStart..<range.upperBound
+                let rawMounted = clampedStart..<range.upperBound
+                mountedRange = (scrollObserver != nil && rawMounted.count > Self.maxMountedWindow)
+                    ? max(rawMounted.lowerBound, rawMounted.upperBound - Self.maxMountedWindow)..<rawMounted.upperBound
+                    : rawMounted
             }
             if deferNonTailTextViews {
-                upgradedLowerBound = min(upgradedLowerBound, max(0, order.count - 1))
+                if let uFirst = upgradedFirst.flatMap({ order.firstIndex(of: $0) }),
+                   let uLast = upgradedLast.flatMap({ order.firstIndex(of: $0) }),
+                   uFirst <= uLast {
+                    upgradedRange = (uFirst..<(uLast + 1)).clamped(to: mountedRange)
+                } else {
+                    upgradedRange = max(mountedRange.lowerBound, order.count - 1)..<mountedRange.upperBound
+                }
+                if upgradedRange == mountedRange { deferNonTailTextViews = false }
+            } else {
+                upgradedRange = mountedRange
             }
             if let pending = pendingAnchor {
                 let mounted = Set(mountedRange.map { order[$0] })
@@ -225,7 +285,11 @@ import SwiftUI
     }
 
     func isTextViewDeferred(at index: Int, lastShownIndex: Int?) -> Bool {
-        deferNonTailTextViews && index != lastShownIndex && index < upgradedLowerBound
+        deferNonTailTextViews && index != lastShownIndex && !upgradedRange.contains(index)
+    }
+
+    private func openingMountedLowerBound() -> Int {
+        scrollObserver != nil ? max(range.lowerBound, range.upperBound - Self.maxMountedWindow) : range.lowerBound
     }
 
     var hasEarlier: Bool { range.lowerBound > 0 }
@@ -247,11 +311,13 @@ import SwiftUI
     func scrollPastEdge(delta: CGFloat) -> Bool {
         guard settled, pendingAnchor == nil, visible.height > 0 else { return false }
         let margin = Self.prefetchMargin(for: visible.height)
-        if delta > 0, hasEarlier, let top = visible.start, top > -margin {
-            return growEarlier()
+        let canEarlier = scrollObserver != nil ? mountedRange.lowerBound > 0 : hasEarlier
+        let canLater = scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater
+        if delta > 0, canEarlier, let top = visible.start, top > -margin {
+            return scrollObserver != nil ? slideMountedEarlier() : growEarlier()
         }
-        if delta < 0, hasLater, let bottom = visible.bottom, bottom < visible.height + margin {
-            return growLater()
+        if delta < 0, canLater, let bottom = visible.bottom, bottom < visible.height + margin {
+            return scrollObserver != nil ? slideMountedLater() : growLater()
         }
         return false
     }
@@ -261,6 +327,9 @@ import SwiftUI
     /// a page transition or prepend is still settling; during normal scrolling and smooth early
     /// prefetch, returns `false` so native macOS inertia glides uninterrupted.
     func handleScrollWheel(delta: CGFloat, isMomentum: Bool) -> Bool {
+        if abs(delta) > 0.01 {
+            noteScrollActivity()
+        }
         if shouldSuppressMomentum(delta: delta, isMomentum: isMomentum) {
             return true
         }
@@ -274,22 +343,49 @@ import SwiftUI
         guard isMomentum, visible.height > 0 else { return false }
         let awaitingLayout = !settled || pendingAnchor != nil
         guard awaitingLayout else { return false }
-        if delta > 0, hasEarlier || pendingAnchor != nil, let top = visible.start, top >= -2 {
+        let canEarlier = scrollObserver != nil ? mountedRange.lowerBound > 0 : hasEarlier
+        let canLater = scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater
+        if delta > 0, canEarlier || pendingAnchor != nil, let top = visible.start, top >= -2 {
             return true
         }
-        if delta < 0, hasLater || pendingAnchor != nil, let bottom = visible.bottom, bottom <= visible.height + Self.bottomTolerance {
+        if delta < 0, canLater || pendingAnchor != nil, let bottom = visible.bottom, bottom <= visible.height + Self.bottomTolerance {
             return true
         }
         return false
     }
 
+    private func rowFrame(_ id: UUID, in clipView: NSClipView?) -> CGRect? {
+        if let clipView {
+            return rowRegistry.frame(for: id, in: clipView)
+        }
+        return visible.rows[id]
+    }
+
     private func visibleIndexRange() -> ClosedRange<Int>? {
-        guard visible.height > 0 else { return nil }
+        let clipView = scrollObserver != nil ? observedScrollView?.contentView : nil
+        let height = clipView?.bounds.height ?? visible.height
+        guard height > 0 else { return nil }
+        if let clipView {
+            let activeRange = mountedRange.clamped(to: 0..<order.count)
+            guard let firstID = rowRegistry.firstVisibleRowID(in: order, range: activeRange, clipView: clipView, viewportHeight: height),
+                  let firstIdx = order[activeRange].firstIndex(of: firstID) else {
+                return nil
+            }
+            var lastIdx = firstIdx
+            var i = firstIdx + 1
+            while i < activeRange.upperBound {
+                guard let frame = rowRegistry.frame(for: order[i], in: clipView) else { break }
+                if frame.minY >= height { break }
+                if frame.maxY > 0 { lastIdx = i }
+                i += 1
+            }
+            return firstIdx...lastIdx
+        }
         var firstVisible: Int?
         var lastVisible: Int?
         for i in range {
             guard let frame = visible.rows[order[i]] else { continue }
-            if frame.maxY > 0 && frame.minY < visible.height {
+            if frame.maxY > 0 && frame.minY < height {
                 if firstVisible == nil { firstVisible = i }
                 lastVisible = i
             }
@@ -300,20 +396,42 @@ import SwiftUI
 
     /// Picks a row present in both the current and next ranges whose exact `minY` we preserve across layout.
     private func pickAnchor(within newRange: Range<Int>) -> (id: UUID, index: Int, minY: CGFloat)? {
-        guard visible.height > 0 else { return nil }
+        let clipView = scrollObserver != nil ? observedScrollView?.contentView : nil
+        let height = clipView?.bounds.height ?? visible.height
+        guard height > 0 else { return nil }
         let overlapLower = max(range.lowerBound, newRange.lowerBound)
         let overlapUpper = min(range.upperBound, newRange.upperBound)
         guard overlapLower < overlapUpper else { return nil }
+        let overlap = overlapLower..<overlapUpper
+        if let clipView {
+            let mountedOverlap = overlap.clamped(to: mountedRange)
+            if !mountedOverlap.isEmpty,
+               let firstID = rowRegistry.firstVisibleRowID(in: order, range: mountedOverlap, clipView: clipView, viewportHeight: height),
+               let firstIdx = order[mountedOverlap].firstIndex(of: firstID),
+               let frame = rowRegistry.frame(for: firstID, in: clipView) {
+                return (firstID, firstIdx, frame.minY)
+            }
+            var best: (id: UUID, index: Int, minY: CGFloat, distance: CGFloat)?
+            for i in mountedOverlap {
+                let id = order[i]
+                guard let frame = rowRegistry.frame(for: id, in: clipView) else { continue }
+                let distance = abs(frame.minY)
+                if best == nil || distance < best!.distance {
+                    best = (id, i, frame.minY, distance)
+                }
+            }
+            return best.map { ($0.id, $0.index, $0.minY) }
+        }
         // Prefer the topmost currently visible row in the overlap.
-        for i in overlapLower..<overlapUpper {
+        for i in overlap {
             let id = order[i]
-            if let frame = visible.rows[id], frame.maxY > 0 && frame.minY < visible.height {
+            if let frame = visible.rows[id], frame.maxY > 0 && frame.minY < height {
                 return (id, i, frame.minY)
             }
         }
         // Fallback: measured row in the overlap closest to the top of the viewport.
         var best: (id: UUID, index: Int, minY: CGFloat, distance: CGFloat)?
-        for i in overlapLower..<overlapUpper {
+        for i in overlap {
             let id = order[i]
             guard let frame = visible.rows[id] else { continue }
             let distance = abs(frame.minY)
@@ -333,13 +451,7 @@ import SwiftUI
         let newLower = max(0, oldRange.lowerBound - batch)
         guard newLower < oldRange.lowerBound else { return false }
 
-        var newUpper = oldRange.upperBound
-        if newUpper - newLower > Self.maxWindowSize {
-            let lastVisible = visibleIndexRange()?.upperBound ?? oldRange.lowerBound
-            let keepThrough = min(oldRange.upperBound, lastVisible + 1 + Self.minKeepBeyondViewport)
-            let targetUpper = max(newLower + Self.maxWindowSize, keepThrough)
-            newUpper = min(oldRange.upperBound, targetUpper)
-        }
+        let newUpper = trimRangeUpper(oldRange.upperBound, lower: newLower, oldMountedUpper: oldRange.lowerBound)
         let newRange = newLower..<newUpper
         guard newRange != oldRange else { return false }
 
@@ -353,12 +465,13 @@ import SwiftUI
             )
         }
         objectWillChange.send()
+        ChatScrollProfiler.prefetchCount &+= 1
         openingExpandTask?.cancel()
         openingExpandTask = nil
         deferNonTailTextViews = false
-        upgradedLowerBound = 0
         range = newRange
         mountedRange = newRange
+        upgradedRange = newRange
         recordBuffer()
         return true
     }
@@ -371,13 +484,7 @@ import SwiftUI
         let newUpper = min(order.count, oldRange.upperBound + batch)
         guard newUpper > oldRange.upperBound else { return false }
 
-        var newLower = oldRange.lowerBound
-        if newUpper - newLower > Self.maxWindowSize {
-            let firstVisible = visibleIndexRange()?.lowerBound ?? (oldRange.upperBound - 1)
-            let keepFrom = max(oldRange.lowerBound, firstVisible - Self.minKeepBeyondViewport)
-            let targetLower = min(newUpper - Self.maxWindowSize, keepFrom)
-            newLower = max(oldRange.lowerBound, targetLower)
-        }
+        let newLower = trimRangeLower(oldRange.lowerBound, upper: newUpper, oldMountedLower: oldRange.upperBound - 1)
         let newRange = newLower..<newUpper
         guard newRange != oldRange else { return false }
 
@@ -391,14 +498,135 @@ import SwiftUI
             )
         }
         objectWillChange.send()
+        ChatScrollProfiler.prefetchCount &+= 1
         openingExpandTask?.cancel()
         openingExpandTask = nil
         deferNonTailTextViews = false
-        upgradedLowerBound = 0
         range = newRange
         mountedRange = newRange
+        upgradedRange = newRange
         recordBuffer()
         return true
+    }
+
+    /// Trims far-away upper rows when the loaded history window exceeds `maxWindowSize`.
+    private func trimRangeUpper(_ upper: Int, lower: Int, oldMountedUpper: Int) -> Int {
+        guard upper - lower > Self.maxWindowSize else { return upper }
+        let lastVisible = visibleIndexRange()?.upperBound ?? oldMountedUpper
+        let keepThrough = min(upper, lastVisible + 1 + Self.minKeepBeyondViewport)
+        let targetUpper = max(lower + Self.maxWindowSize, keepThrough)
+        return min(upper, targetUpper)
+    }
+
+    /// Trims far-away lower rows when the loaded history window exceeds `maxWindowSize`.
+    private func trimRangeLower(_ lower: Int, upper: Int, oldMountedLower: Int) -> Int {
+        guard upper - lower > Self.maxWindowSize else { return lower }
+        let firstVisible = visibleIndexRange()?.lowerBound ?? oldMountedLower
+        let keepFrom = max(lower, firstVisible - Self.minKeepBeyondViewport)
+        let targetLower = min(upper - Self.maxWindowSize, keepFrom)
+        return max(lower, targetLower)
+    }
+
+    /// Updates `range`/`mountedRange` for a bounded scroll shift while preserving upgraded text views in the overlap
+    /// and recording an anchor row for pixel-exact offset compensation.
+    private func commitMountedWindowSlide(
+        nextRange: Range<Int>,
+        newMounted: Range<Int>,
+        expectedRowID: UUID,
+        evictedRowID: UUID?
+    ) -> Bool {
+        let oldMounted = mountedRange
+        guard newMounted != oldMounted else { return false }
+        if let anchor = pickAnchor(within: newMounted) {
+            pendingAnchor = PendingAnchor(
+                rowID: anchor.id,
+                oldMinY: anchor.minY,
+                expectedRowID: expectedRowID,
+                evictedRowID: evictedRowID
+            )
+        }
+        let prevUpgraded = deferNonTailTextViews ? upgradedRange : oldMounted
+        let existingLower = max(newMounted.lowerBound, oldMounted.lowerBound)
+        let existingUpper = min(newMounted.upperBound, oldMounted.upperBound)
+        let overlapLower = max(existingLower, prevUpgraded.lowerBound)
+        let overlapUpper = min(existingUpper, prevUpgraded.upperBound)
+        upgradedRange = overlapLower < overlapUpper ? overlapLower..<overlapUpper : (newMounted.upperBound..<newMounted.upperBound)
+        deferNonTailTextViews = upgradedRange != newMounted
+
+        objectWillChange.send()
+        ChatScrollProfiler.prefetchCount &+= 1
+        openingExpandTask?.cancel()
+        openingExpandTask = nil
+        range = nextRange
+        mountedRange = newMounted
+        recordBuffer()
+        return true
+    }
+
+    /// Slides the bounded AppKit mounted window earlier in small increments while fast-scrolling,
+    /// keeping total mounted NSViews O(1) and newly mounted offscreen rows on lightweight `DeferredRunView`.
+    @discardableResult
+    private func slideMountedEarlier(batch: Int = ChatViewport.scrollMountBatch) -> Bool {
+        guard mountedRange.lowerBound > 0, pendingAnchor == nil else { return false }
+        walkthroughStart = nil
+        let oldMounted = mountedRange
+        let newMountedLower = max(0, oldMounted.lowerBound - batch)
+        guard newMountedLower < oldMounted.lowerBound else { return false }
+
+        var nextRange = range
+        if newMountedLower < nextRange.lowerBound {
+            let expandedLower = max(0, min(newMountedLower, nextRange.lowerBound - Self.loadBatch))
+            let expandedUpper = trimRangeUpper(nextRange.upperBound, lower: expandedLower, oldMountedUpper: oldMounted.lowerBound)
+            nextRange = expandedLower..<expandedUpper
+        }
+
+        var newMountedUpper = min(oldMounted.upperBound, nextRange.upperBound)
+        if newMountedUpper - newMountedLower > Self.maxMountedWindow {
+            let lastVisible = visibleIndexRange()?.upperBound ?? oldMounted.lowerBound
+            let keepThrough = min(newMountedUpper, lastVisible + 1 + Self.minMountedKeepBeyondViewport)
+            let targetUpper = max(newMountedLower + Self.maxMountedWindow, keepThrough)
+            newMountedUpper = min(newMountedUpper, targetUpper)
+        }
+        let newMounted = newMountedLower..<newMountedUpper
+        let evicted = newMountedUpper < oldMounted.upperBound ? order[oldMounted.upperBound - 1] : nil
+        return commitMountedWindowSlide(
+            nextRange: nextRange,
+            newMounted: newMounted,
+            expectedRowID: order[newMountedLower],
+            evictedRowID: evicted
+        )
+    }
+
+    /// Slides the bounded AppKit mounted window later in small increments while fast-scrolling downward.
+    @discardableResult
+    private func slideMountedLater(batch: Int = ChatViewport.scrollMountBatch) -> Bool {
+        guard mountedRange.upperBound < order.count, pendingAnchor == nil else { return false }
+        let oldMounted = mountedRange
+        let newMountedUpper = min(order.count, oldMounted.upperBound + batch)
+        guard newMountedUpper > oldMounted.upperBound else { return false }
+
+        var nextRange = range
+        if newMountedUpper > nextRange.upperBound {
+            let expandedUpper = min(order.count, max(newMountedUpper, nextRange.upperBound + Self.loadBatch))
+            let expandedLower = trimRangeLower(nextRange.lowerBound, upper: expandedUpper, oldMountedLower: oldMounted.upperBound - 1)
+            nextRange = expandedLower..<expandedUpper
+        }
+
+        var newMountedLower = max(oldMounted.lowerBound, nextRange.lowerBound)
+        if newMountedUpper - newMountedLower > Self.maxMountedWindow {
+            let firstVisible = visibleIndexRange()?.lowerBound ?? (oldMounted.upperBound - 1)
+            let keepFrom = max(newMountedLower, firstVisible - Self.minMountedKeepBeyondViewport)
+            let targetLower = min(newMountedUpper - Self.maxMountedWindow, keepFrom)
+            newMountedLower = max(newMountedLower, targetLower)
+        }
+        let newMounted = newMountedLower..<newMountedUpper
+        let evicted = newMountedLower > oldMounted.lowerBound ? order[oldMounted.lowerBound] : nil
+        return commitMountedWindowSlide(
+            nextRange: nextRange,
+            newMounted: newMounted,
+            expectedRowID: order[newMountedUpper - 1],
+            evictedRowID: evicted
+        )
     }
 
     func reveal(_ request: ChatMessageLocation?, in store: AppStore) async {
@@ -469,7 +697,6 @@ import SwiftUI
         openingExpandTask?.cancel()
         openingExpandTask = nil
         deferNonTailTextViews = false
-        upgradedLowerBound = 0
         needsOpen = false
         fitting = false
         settled = false
@@ -479,7 +706,24 @@ import SwiftUI
         archivePage = archive
         destination = target
         self.range = range
-        self.mountedRange = range
+        let initialMounted: Range<Int>
+        if scrollObserver != nil && range.count > Self.maxMountedWindow && archive == nil {
+            switch target {
+            case .row(let id, _):
+                let center = order.firstIndex(of: id) ?? (range.lowerBound + range.count / 2)
+                let half = Self.maxMountedWindow / 2
+                var lower = max(range.lowerBound, center - half)
+                let upper = min(range.upperBound, lower + Self.maxMountedWindow)
+                lower = max(range.lowerBound, upper - Self.maxMountedWindow)
+                initialMounted = lower..<upper
+            case .latest, .archive:
+                initialMounted = max(range.lowerBound, range.upperBound - Self.maxMountedWindow)..<range.upperBound
+            }
+        } else {
+            initialMounted = range
+        }
+        self.mountedRange = initialMounted
+        self.upgradedRange = initialMounted
         revision += 1
         if walkthroughStart == nil, archive == nil { recordBuffer() }
     }
@@ -494,7 +738,8 @@ import SwiftUI
         case .latest: proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
         case let .row(message, anchor):
             // SwiftUI can start the task before the destination row has joined the scroll view.
-            guard visible.height > 0, visible.rows[message] != nil else {
+            let rowReady = scrollObserver != nil ? rowRegistry.isLaidOut(message) : (visible.rows[message] != nil)
+            guard visible.height > 0, rowReady else {
                 waitingForRow = message
                 return
             }
@@ -512,7 +757,14 @@ import SwiftUI
         if let conversation { model?.opened(conversation, top: nil, atBottom: destination == .latest) }
         // scrollTo takes effect in a subsequent layout. The old frames describe the previous position. At the newest,
         // rows that grew between the scroll and now (their frames were taken while unsettled) go back to the bottom.
-        report()
+        if let observer = scrollObserver, let clipView = observedScrollView?.contentView, clipView.bounds.height > 0 {
+            let rectInClip = observer.convert(observer.bounds, to: clipView)
+            let vis = clipView.bounds
+            let bottom = clipView.isFlipped ? (rectInClip.maxY - vis.minY) : (vis.maxY - rectInClip.minY)
+            reportFromRegistry(clipView: clipView, height: vis.height, bottom: bottom, source: .settle)
+        } else {
+            report()
+        }
     }
 
     private func beginOpening() -> Bool {
@@ -533,6 +785,7 @@ import SwiftUI
     }
 
     func measured(_ frames: ChatVisibleRows, follow: Bool = true) {
+        ChatScrollProfiler.viewportMeasuredCount &+= 1
         let previous = visible
         visible = frames
         holds = !follow
@@ -635,9 +888,9 @@ import SwiftUI
         guard grown != range, range.count < Self.pageSize else { fitting = false; return false }
         objectWillChange.send()
         deferNonTailTextViews = false
-        upgradedLowerBound = 0
         range = grown
         mountedRange = grown
+        upgradedRange = grown
         recordBuffer()
         settled = false
         revision += 1
@@ -650,6 +903,296 @@ import SwiftUI
     /// The underlying macOS scroll view (or test stand-in) used for pixel-exact anchor preservation.
     func attachScrollAdjuster(_ adjuster: (any ChatScrollOffsetAdjusting)?) {
         self.scrollAdjuster = adjuster
+    }
+
+    func attachScrollObserver(_ observer: ChatScrollObserverNSView, scrollView: NSScrollView) {
+        self.scrollObserver = observer
+        self.observedScrollView = scrollView
+        self.scrollAdjuster = scrollView
+    }
+
+    func rowID(atWindowPoint point: NSPoint) -> UUID? {
+        rowRegistry.rowID(atWindowPoint: point, order: order, range: mountedRange.clamped(to: 0..<order.count))
+    }
+
+    func liveScrollBegan() {
+        isActivelyScrolling = true
+        rowRegistry.isActivelyScrolling = true
+        scrollSettleTask?.cancel()
+        scrollSettleTask = nil
+    }
+
+    func liveScrollEnded() {
+        scrollSettleTask?.cancel()
+        scrollSettleTask = nil
+        isActivelyScrolling = false
+        rowRegistry.isActivelyScrolling = false
+        scrollGeometryChanged(source: .settle)
+        scheduleOpeningExpansionIfNeeded()
+    }
+
+    private func noteScrollActivity() {
+        isActivelyScrolling = true
+        rowRegistry.isActivelyScrolling = true
+        scrollSettleTask?.cancel()
+        scrollSettleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(140))
+            guard !Task.isCancelled, let self else { return }
+            self.isActivelyScrolling = false
+            self.rowRegistry.isActivelyScrolling = false
+            self.scrollGeometryChanged(source: .settle)
+            self.scheduleOpeningExpansionIfNeeded()
+        }
+    }
+
+    private func rowDidLayout(_ id: UUID) {
+        if pendingAnchor?.expectedRowID == id || pendingAnchor?.rowID == id || waitingForRow == id || !settled || fitting {
+            scrollGeometryChanged(source: .layout)
+        }
+    }
+
+    func scrollGeometryChanged(source: ScrollGeometrySource) {
+        if source == .bounds && isAdjustingScroll { return }
+        guard let observer = scrollObserver,
+              let scrollView = observedScrollView ?? observer.enclosingScrollView else { return }
+        let clipView = scrollView.contentView
+        let rectInClip = observer.convert(observer.bounds, to: clipView)
+        let vis = clipView.bounds
+        let height = vis.height
+        guard height > 0 else { return }
+        let start = clipView.isFlipped ? (rectInClip.minY - vis.minY) : (vis.maxY - rectInClip.maxY)
+        let bottom = clipView.isFlipped ? (rectInClip.maxY - vis.minY) : (vis.maxY - rectInClip.minY)
+
+        let previousMetrics = metrics
+        metrics = ScrollMetrics(start: start, bottom: bottom, height: height, hasSample: true)
+        visible.height = height
+        visible.start = start
+        visible.bottom = bottom
+        holds = !observer.follow()
+
+        if source == .bounds {
+            noteScrollActivity()
+        }
+
+        if returnIfSent() { return }
+        if applyPendingAnchorFromRegistry(clipView: clipView) { return }
+        let placedNow = placeInLayoutFromRegistry(height: height, bottom: bottom)
+        if fitOpeningPageFromRegistry(clipView: clipView, height: height) || placedNow { return }
+        if let waitingForRow, rowRegistry.isLaidOut(waitingForRow) {
+            self.waitingForRow = nil
+            objectWillChange.send()
+            revision += 1
+        } else if !holds, destination == .latest,
+                  !(scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater),
+                  let conversation, model?.follows(conversation) == true,
+                  metrics.tailMovedOutOfView(since: previousMetrics) {
+            if proxy != nil || observedScrollView != nil {
+                scrollToBottomInAppKitOrProxy()
+            } else if settled {
+                latest()
+            }
+        } else if settled {
+            reportFromRegistry(clipView: clipView, height: height, bottom: bottom, source: source)
+            if source == .bounds && previousMetrics.hasSample {
+                prefetchIfNeededMetrics(height: height, start: start, prevStart: previousMetrics.start,
+                                        bottom: bottom, prevBottom: previousMetrics.bottom)
+            }
+        }
+    }
+
+    private func applyPendingAnchorFromRegistry(clipView: NSClipView) -> Bool {
+        guard var pending = pendingAnchor else { return false }
+        if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
+            pendingAnchor = nil
+            return false
+        }
+        let expectedPresent = rowRegistry.isLaidOut(pending.expectedRowID)
+        let evictedGone = pending.evictedRowID.map { !rowRegistry.contains($0) } ?? true
+        guard expectedPresent && evictedGone else {
+            if let currentMinY = rowRegistry.frame(for: pending.rowID, in: clipView)?.minY {
+                pending.oldMinY = currentMinY
+                pendingAnchor = pending
+            }
+            return false
+        }
+        pendingAnchor = nil
+        guard let newMinY = rowRegistry.frame(for: pending.rowID, in: clipView)?.minY else { return false }
+        let deltaY = newMinY - pending.oldMinY
+        lastCompensationDelta = deltaY
+        guard abs(deltaY) > 0.5 else { return false }
+        if let scrollAdjuster {
+            isAdjustingScroll = true
+            let applied = scrollAdjuster.adjustVerticalScroll(by: deltaY)
+            isAdjustingScroll = false
+            if abs(applied) > 0.5 {
+                metrics.start -= applied
+                metrics.bottom -= applied
+                visible.start = metrics.start
+                visible.bottom = metrics.bottom
+                return true
+            }
+        } else if let proxy {
+            proxy.scrollTo(pending.rowID, anchor: .top)
+            return true
+        }
+        return false
+    }
+
+    private func scrollToBottomInAppKitOrProxy() {
+        if let scrollView = observedScrollView, let observer = scrollObserver {
+            let clip = scrollView.contentView
+            let rectInClip = observer.convert(observer.bounds, to: clip)
+            let vis = clip.bounds
+            let bottom = clip.isFlipped ? (rectInClip.maxY - vis.minY) : (vis.maxY - rectInClip.minY)
+            let delta = bottom - vis.height
+            if abs(delta) > 0.5 {
+                isAdjustingScroll = true
+                let applied = scrollView.adjustVerticalScroll(by: delta)
+                isAdjustingScroll = false
+                if abs(applied) > 0.5 {
+                    metrics.start -= applied
+                    metrics.bottom -= applied
+                    visible.start = metrics.start
+                    visible.bottom = metrics.bottom
+                }
+            }
+            return
+        }
+        if let proxy {
+            proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
+        }
+    }
+
+    private func placeInLayoutFromRegistry(height: CGFloat, bottom: CGFloat) -> Bool {
+        guard !settled, placed != revision, height > 0, let scrollView = observedScrollView else { return false }
+        switch destination {
+        case .latest:
+            scrollToBottomInAppKitOrProxy()
+        case let .row(message, anchor):
+            guard let rowFrame = rowRegistry.frame(for: message, in: scrollView.contentView) else { return false }
+            let targetMinY: CGFloat = switch anchor {
+            case .top: 0
+            case .bottom: height - rowFrame.height
+            default: (height - rowFrame.height) / 2
+            }
+            let delta = rowFrame.minY - targetMinY
+            if abs(delta) > 0.5 {
+                isAdjustingScroll = true
+                let applied = scrollView.adjustVerticalScroll(by: delta)
+                isAdjustingScroll = false
+                if abs(applied) > 0.5 {
+                    metrics.start -= applied
+                    metrics.bottom -= applied
+                    visible.start = metrics.start
+                    visible.bottom = metrics.bottom
+                }
+            }
+        case .archive: return false
+        }
+        placed = revision
+        if waitingForRow != nil {
+            waitingForRow = nil
+            let request = revision
+            Task { @MainActor [weak self] in
+                await Task.yield()
+                guard let self, request == self.revision, !self.settled else { return }
+                self.settle()
+            }
+        }
+        scheduleOpeningExpansionIfNeeded()
+        return true
+    }
+
+    private func fitOpeningPageFromRegistry(clipView: NSClipView, height: CGFloat) -> Bool {
+        guard fitting, height > 0, let first = mountedRange.first, let last = mountedRange.last,
+              let top = rowRegistry.frame(for: order[first], in: clipView),
+              let bottom = rowRegistry.frame(for: order[last], in: clipView) else { return false }
+        model?.viewportHeight = height
+        guard mountedRange.lowerBound <= openingMountedLowerBound() else {
+            if bottom.maxY - top.minY >= height { fitting = false }
+            return false
+        }
+        let size = min(Self.pageSize, range.count * 2)
+        let grown: Range<Int>
+        if hasLater, case .row(let id, _) = destination {
+            guard let row = rowRegistry.frame(for: id, in: clipView) else { return false }
+            guard bottom.maxY - row.minY < height else { fitting = false; return false }
+            grown = range.lowerBound..<min(order.count, range.lowerBound + size)
+        } else {
+            guard bottom.maxY - top.minY < height, range.lowerBound > 0 else { fitting = false; return false }
+            grown = max(0, range.upperBound - size)..<range.upperBound
+        }
+        guard grown != range, range.count < Self.pageSize else { fitting = false; return false }
+        objectWillChange.send()
+        deferNonTailTextViews = false
+        range = grown
+        mountedRange = grown
+        upgradedRange = grown
+        recordBuffer()
+        settled = false
+        revision += 1
+        return true
+    }
+
+    private func reportFromRegistry(clipView: NSClipView, height: CGFloat, bottom: CGFloat, source: ScrollGeometrySource) {
+        guard let conversation, height > 0 else { return }
+        if let page = archivePage,
+           let focus = rowRegistry.archiveFocusFrame(in: clipView),
+           focus.maxY > 0 && focus.minY < height {
+            model?.readingArchive(conversation, key: page.key)
+            return
+        }
+        let hasUnmountedTail = scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater
+        let atBottom = !hasUnmountedTail && bottom <= height + Self.bottomTolerance && bottom >= 0
+        if atBottom, destination != .latest { destination = .latest }
+        guard let model else { return }
+        switch model.observed(conversation, atBottom: atBottom,
+                              following: destination == .latest && model.follows(conversation),
+                              holds: holds, hasLater: hasUnmountedTail) {
+        case .record:
+            if atBottom {
+                if model.away[conversation] != nil || model.positions[conversation] != nil || model.scrolledUp(conversation) {
+                    model.saw(conversation, top: nil, atBottom: true)
+                }
+            } else {
+                let now = CACurrentMediaTime()
+                let flippedAway = model.away[conversation] == nil
+                let shouldSaveTop = flippedAway || source == .settle || (now - lastPositionSaveTime >= 0.15)
+                if shouldSaveTop {
+                    lastPositionSaveTime = now
+                    let activeRange = mountedRange.clamped(to: 0..<order.count)
+                    let top = rowRegistry.firstVisibleRowID(in: order, range: activeRange, clipView: clipView, viewportHeight: height)
+                    model.saw(conversation, top: top, atBottom: false)
+                }
+            }
+        case .scrollToBottom:
+            scrollToBottomInAppKitOrProxy()
+        case .newestPage: latest()
+        case .hold: break
+        }
+    }
+
+    private func prefetchIfNeededMetrics(height: CGFloat, start: CGFloat, prevStart: CGFloat, bottom: CGFloat, prevBottom: CGFloat) {
+        guard settled, pendingAnchor == nil, height > 0 else { return }
+        let margin = Self.prefetchMargin(for: height)
+        let canLoadEarlier = scrollObserver != nil ? mountedRange.lowerBound > 0 : hasEarlier
+        let canLoadLater = scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater
+        if canLoadEarlier, start > prevStart + 0.5, start > -margin,
+           !(destination == .latest && !hasLater && conversation.flatMap { model?.follows($0) } == true) {
+            if scrollObserver != nil {
+                slideMountedEarlier()
+            } else {
+                growEarlier()
+            }
+            return
+        }
+        if canLoadLater, bottom < prevBottom - 0.5, bottom < height + margin {
+            if scrollObserver != nil {
+                slideMountedLater()
+            } else {
+                growLater()
+            }
+        }
     }
 
     /// Scrolls to the destination in the layout that first measured its row, before that layout is drawn. The
@@ -687,7 +1230,9 @@ import SwiftUI
     }
 
     private func scheduleOpeningExpansionIfNeeded() {
-        guard mountedRange.lowerBound > range.lowerBound || deferNonTailTextViews, openingExpandTask == nil else { return }
+        let needsMountExpand = mountedRange.lowerBound > openingMountedLowerBound()
+        let needsTextUpgrade = deferNonTailTextViews && upgradedRange != mountedRange
+        guard needsMountExpand || needsTextUpgrade, openingExpandTask == nil else { return }
         let targetConversation = conversation
         if let targetConversation { model?.setOpeningExpansion(true, for: targetConversation) }
         openingExpandToken &+= 1
@@ -706,16 +1251,26 @@ import SwiftUI
             var anchorWaits = 0
             while !Task.isCancelled {
                 guard let self, self.conversation == targetConversation,
-                      self.mountedRange.lowerBound > self.range.lowerBound else { break }
+                      self.mountedRange.lowerBound > self.openingMountedLowerBound() else { break }
+                if self.isActivelyScrolling {
+                    try? await Task.sleep(for: .milliseconds(30))
+                    continue
+                }
                 if await self.waitForOpeningAnchor(maxWaits: 30, waits: &anchorWaits, clearWhenExhausted: true) { continue }
                 try? await Task.sleep(for: .milliseconds(16))
                 guard !Task.isCancelled, self.conversation == targetConversation else { break }
-                if self.shouldDeferForOpeningAnchor() { continue }
+                if self.isActivelyScrolling || self.shouldDeferForOpeningAnchor() { continue }
                 let oldMounted = self.mountedRange
-                let nextLower = max(self.range.lowerBound, oldMounted.lowerBound - Self.openingExpandBatch)
+                let targetLower = self.openingMountedLowerBound()
+                let nextLower = max(targetLower, oldMounted.lowerBound - Self.openingExpandBatch)
                 guard nextLower < oldMounted.lowerBound else { break }
                 let newMounted = nextLower..<oldMounted.upperBound
                 self.recordOpeningAnchor(within: newMounted, expectedRowID: self.order[nextLower])
+                let prevUpgraded = self.deferNonTailTextViews ? self.upgradedRange : oldMounted
+                self.upgradedRange = prevUpgraded.clamped(to: newMounted)
+                if self.upgradedRange != newMounted {
+                    self.deferNonTailTextViews = true
+                }
                 self.objectWillChange.send()
                 self.mountedRange = newMounted
             }
@@ -729,20 +1284,46 @@ import SwiftUI
             while !Task.isCancelled {
                 guard let self, self.conversation == targetConversation,
                       self.deferNonTailTextViews else { break }
+                if self.upgradedRange == self.mountedRange {
+                    self.objectWillChange.send()
+                    self.deferNonTailTextViews = false
+                    break
+                }
+                if self.isActivelyScrolling {
+                    try? await Task.sleep(for: .milliseconds(30))
+                    continue
+                }
                 try? await Task.sleep(for: .milliseconds(16))
                 guard !Task.isCancelled, self.conversation == targetConversation else { break }
+                if self.isActivelyScrolling { continue }
                 // If the previous upgrade batch did not shift any measured row heights, clear its unconsumed
                 // anchor immediately instead of stalling the 16ms frame cadence.
                 if self.pendingAnchor != nil {
                     self.pendingAnchor = nil
                 }
-                let nextUpgrade = max(self.range.lowerBound, self.upgradedLowerBound - Self.openingUpgradeBatch)
-                if let anchor = self.pickAnchor(within: self.mountedRange) {
-                    self.recordOpeningAnchor(within: self.mountedRange, expectedRowID: anchor.id)
+                let mounted = self.mountedRange
+                let curUpgraded = self.upgradedRange.clamped(to: mounted)
+                let visible = self.visibleIndexRange()
+                let nextUpgraded: Range<Int>
+                if curUpgraded.isEmpty {
+                    let visStart = visible?.lowerBound ?? max(mounted.lowerBound, mounted.upperBound - 1)
+                    let seedStart = max(mounted.lowerBound, min(visStart, mounted.upperBound - 1))
+                    nextUpgraded = seedStart..<min(mounted.upperBound, seedStart + Self.openingUpgradeBatch)
+                } else if let visible, visible.lowerBound < curUpgraded.lowerBound {
+                    nextUpgraded = max(mounted.lowerBound, curUpgraded.lowerBound - Self.openingUpgradeBatch)..<curUpgraded.upperBound
+                } else if let visible, visible.upperBound >= curUpgraded.upperBound {
+                    nextUpgraded = curUpgraded.lowerBound..<min(mounted.upperBound, curUpgraded.upperBound + Self.openingUpgradeBatch)
+                } else if curUpgraded.lowerBound > mounted.lowerBound {
+                    nextUpgraded = max(mounted.lowerBound, curUpgraded.lowerBound - Self.openingUpgradeBatch)..<curUpgraded.upperBound
+                } else {
+                    nextUpgraded = curUpgraded.lowerBound..<min(mounted.upperBound, curUpgraded.upperBound + Self.openingUpgradeBatch)
+                }
+                if let anchor = self.pickAnchor(within: mounted) {
+                    self.recordOpeningAnchor(within: mounted, expectedRowID: anchor.id)
                 }
                 self.objectWillChange.send()
-                self.upgradedLowerBound = nextUpgrade
-                if nextUpgrade <= self.range.lowerBound {
+                self.upgradedRange = nextUpgraded
+                if nextUpgraded == mounted {
                     self.deferNonTailTextViews = false
                 }
             }
@@ -890,57 +1471,80 @@ struct ChatVisibleRows: Equatable {
         return bottom - start > oldBottom - oldStart + 0.5 || height < old.height - 0.5
     }
 }
-private struct ChatFrames: PreferenceKey {
-    static let defaultValue = ChatVisibleRows()
-    static func reduce(value: inout ChatVisibleRows, nextValue: () -> ChatVisibleRows) {
-        let next = nextValue()
-        value.rows.merge(next.rows) { _, new in new }
-        if let focus = next.archiveFocus { value.archiveFocus = focus }
-        if let start = next.start { value.start = start }
-        if let bottom = next.bottom { value.bottom = bottom }
-        value.height = max(value.height, next.height)
+@MainActor enum ChatScrollProfiler {
+    nonisolated(unsafe) static var chatFramesReduceCount = 0
+    static var viewportMeasuredCount = 0
+    static var chatViewBodyCount = 0
+    static var sidebarViewBodyCount = 0
+    static var messageRowBodyCount = 0
+    static var selectableRowBodyCount = 0
+    static var prefetchCount = 0
+
+    static func reset() {
+        chatFramesReduceCount = 0
+        viewportMeasuredCount = 0
+        chatViewBodyCount = 0
+        sidebarViewBodyCount = 0
+        messageRowBodyCount = 0
+        selectableRowBodyCount = 0
+        prefetchCount = 0
+    }
+}
+
+private struct ArchiveFocusModifier: ViewModifier {
+    @Environment(\.chatRowRegistry) private var registry
+    let isFocused: Bool
+
+    func body(content: Content) -> some View {
+        content.background {
+            if isFocused {
+                ChatRowAnchorView(archiveFocus: true, registry: registry)
+            }
+        }
+    }
+}
+
+private struct ChatRowModifier: ViewModifier {
+    @Environment(\.chatRowRegistry) private var registry
+    let id: UUID
+
+    func body(content: Content) -> some View {
+        content.background {
+            ChatRowAnchorView(id: id, registry: registry)
+        }
     }
 }
 
 extension View {
     func trackArchiveFocus(_ isFocused: Bool) -> some View {
-        background {
-            if isFocused {
-                GeometryReader { geo in
-                    Color.clear.preference(key: ChatFrames.self, value: ChatVisibleRows(archiveFocus: geo.frame(in: .named(ChatScrollAnchor.space))))
-                }
-            }
-        }
+        modifier(ArchiveFocusModifier(isFocused: isFocused))
     }
 
     func chatRow(_ id: UUID) -> some View {
-        background { GeometryReader { geo in
-            Color.clear.preference(key: ChatFrames.self, value: ChatVisibleRows(rows: [id: geo.frame(in: .named(ChatScrollAnchor.space))]))
-        } }
+        modifier(ChatRowModifier(id: id))
+    }
+
+    func trackChatContent(_ viewport: ChatViewport, follow: @escaping () -> Bool) -> some View {
+        background {
+            ChatScrollObserverView(viewport: viewport, follow: follow)
+        }
+        .environment(\.chatRowRegistry, viewport.rowRegistry)
     }
 
     func trackChatViewport(_ viewport: ChatViewport, follow: @escaping () -> Bool) -> some View {
-        coordinateSpace(name: ChatScrollAnchor.space)
-            .background { GeometryReader { geo in
-                Color.clear.preference(key: ChatFrames.self, value: ChatVisibleRows(height: geo.size.height))
-            } }
-            .onPreferenceChange(ChatFrames.self) { viewport.measured($0, follow: follow()) }
+        self
     }
 }
 
 struct ChatTopMarker: View {
     var body: some View {
-        GeometryReader { geo in
-            Color.clear.preference(key: ChatFrames.self, value: ChatVisibleRows(start: geo.frame(in: .named(ChatScrollAnchor.space)).minY))
-        }.frame(height: 20)
+        Color.clear.frame(height: 20)
     }
 }
 
 struct ChatBottomMarker: View {
     var body: some View {
-        GeometryReader { geo in
-            Color.clear.preference(key: ChatFrames.self, value: ChatVisibleRows(bottom: geo.frame(in: .named(ChatScrollAnchor.space)).maxY))
-        }.frame(height: 1).id(ChatScrollAnchor.bottom)
+        Color.clear.frame(height: 1).id(ChatScrollAnchor.bottom)
     }
 }
 
@@ -957,8 +1561,18 @@ struct JumpToLatestButton: View {
     @ObservedObject var scroll: ChatScrollModel
     let conversationID: UUID
     var hasLater: Bool = false
+    var viewport: ChatViewport? = nil
     let action: () -> Void
     var body: some View {
+        if let viewport {
+            ObservedJumpToLatestButton(scroll: scroll, conversationID: conversationID, viewport: viewport, action: action)
+        } else {
+            content(hasLater: hasLater)
+        }
+    }
+
+    @ViewBuilder
+    fileprivate func content(hasLater: Bool) -> some View {
         if let label = scroll.jumpLabel(conversationID) ?? (hasLater ? "Jump to latest" : nil) {
             Button(action: action) {
                 ViewThatFits(in: .horizontal) {
@@ -972,4 +1586,21 @@ struct JumpToLatestButton: View {
             .help("Jump to latest message")
         }
     }
+}
+
+/// Observes `viewport.hasLater` inside the button itself so the enclosing chat view does not re-render on page changes.
+private struct ObservedJumpToLatestButton: View {
+    @ObservedObject var scroll: ChatScrollModel
+    let conversationID: UUID
+    @ObservedObject var viewport: ChatViewport
+    let action: () -> Void
+
+    var body: some View {
+        JumpToLatestButton(scroll: scroll, conversationID: conversationID, hasLater: viewport.hasLater, action: action)
+    }
+}
+
+/// Owns a `ChatViewport` across view updates without subscribing the enclosing chat view's body to scroll changes.
+@MainActor final class ChatViewportBox: ObservableObject {
+    let viewport = ChatViewport()
 }

@@ -44,6 +44,7 @@ struct SidebarView: View {
     }
 
     var body: some View {
+        let _ = (ChatScrollProfiler.sidebarViewBodyCount &+= 1)
         let archives = store.bots.filter { $0.grokHistoryCount > 0 }.map(\.id) + store.groups.filter { $0.grokHistoryCount > 0 }.map(\.id)
         VStack(spacing: 0) {
             if !belowWorkflowBar {

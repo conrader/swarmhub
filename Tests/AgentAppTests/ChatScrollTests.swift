@@ -830,3 +830,75 @@ import SwiftUI
     #expect(viewport.archivePage == nil)
     #expect(viewport.revision > revBeforeSwitch)
 }
+
+@MainActor @Test func chatRowRegistryProvidesO1FrameAndBinarySearchRowLookup() throws {
+    _ = NSApplication.shared
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 400, height: 400),
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: true
+    )
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+
+    final class FlippedDocView: NSView {
+        override var isFlipped: Bool { true }
+    }
+
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 400))
+    let doc = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 400, height: 5000))
+    scroll.documentView = doc
+    window.contentView = scroll
+
+    let registry = ChatRowRegistry()
+    let order = (0..<50).map { _ in UUID() }
+    var rowViews: [ChatRowAnchorNSView] = []
+    for (idx, id) in order.enumerated() {
+        let row = ChatRowAnchorNSView(frame: NSRect(x: 0, y: CGFloat(idx) * 100, width: 400, height: 100))
+        row.rowID = id
+        row.registry = registry
+        doc.addSubview(row)
+        registry.register(row, for: id)
+        rowViews.append(row)
+    }
+
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: 2250))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    window.layoutIfNeeded()
+
+    let firstVisible = registry.firstVisibleRowID(in: order, range: 0..<50, clipView: scroll.contentView, viewportHeight: 400)
+    #expect(firstVisible == order[22], "row 22 (2200..<2300) is first row intersecting scrolled viewport 2250..<2650")
+
+    let frame24 = try #require(registry.frame(for: order[24], in: scroll.contentView))
+    #expect(abs(frame24.minY - 150) < 0.5 && abs(frame24.height - 100) < 0.5)
+
+    // In NSWindow bottom-left coordinates (clip is at window 0..<400 and flipped vertically):
+    // clipView y=150..250 corresponds to window y=150..250 (center at 200 inside flipped view).
+    let winPt = scroll.contentView.convert(NSPoint(x: 100, y: 2450), to: nil)
+    #expect(registry.rowID(atWindowPoint: winPt, order: order, range: 0..<50) == order[24])
+
+    // Unregistering with a stale view instance does not remove a newly registered view for the same ID.
+    let staleView = ChatRowAnchorNSView(frame: .zero)
+    registry.unregister(staleView, for: order[24])
+    #expect(registry.contains(order[24]))
+    registry.unregister(rowViews[24], for: order[24])
+    #expect(!registry.contains(order[24]))
+}
+
+@MainActor @Test func chatViewportDeferralRespectsUpgradedRangeAndTrailingRow() {
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let bot = UUID()
+    let rows = (0..<120).map { i in
+        ChatMessage(role: .assistant, content: String(repeating: "Line \(i) with markdown content.\n", count: 10))
+    }
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+    #expect(viewport.deferNonTailTextViews)
+    let lastIdx = rows.count - 1
+    #expect(!viewport.isTextViewDeferred(at: lastIdx, lastShownIndex: lastIdx))
+    let earlierMountedIdx = viewport.mountedRange.lowerBound
+    if earlierMountedIdx < lastIdx {
+        #expect(viewport.isTextViewDeferred(at: earlierMountedIdx, lastShownIndex: lastIdx))
+    }
+}
