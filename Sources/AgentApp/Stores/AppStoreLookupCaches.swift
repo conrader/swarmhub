@@ -64,6 +64,36 @@ final class AppStoreLookupCaches: @unchecked Sendable {
     var activeCodingBotsCache: (revision: Int, nativeWorking: Set<UUID>, unansweredDirect: Set<UUID>)?
     var retiredServersBuilds = 0
     var activeCodingBotsBuilds = 0
+
+    // MARK: Server cards (`applyServerCards`)
+
+    struct ServerCardsSnapshot {
+        let cards: [HerdrServerCard]
+        let botRevisions: [UUID: Int]
+        let groupRevisions: [UUID: Int]
+        let seenHourBucket: Int
+        let nextSeenRefreshAt: TimeInterval
+        let generation: Int
+    }
+
+    struct BotJournalIndex {
+        let botRevision: Int
+        let groupRevisions: [UUID: Int]
+        let generation: Int
+        let rows: [Int: (row: ChatMessage, journals: [Int])]
+    }
+
+    var serverCardsCache: [String: ServerCardsSnapshot] = [:]
+    var serverBotJournalCache: [String: [UUID: BotJournalIndex]] = [:]
+    var serverCardsGeneration = 0
+    /// How often `applyServerCards` scanned bots/cards instead of returning early (tests read it).
+    var serverCardsEvaluations = 0
+
+    func invalidateServerCards() {
+        serverCardsGeneration &+= 1
+        serverCardsCache.removeAll(keepingCapacity: true)
+        serverBotJournalCache.removeAll(keepingCapacity: true)
+    }
 }
 
 /// Non-observable wrapper so leaf views (like transcript message rows) can call store helpers and actions

@@ -86,6 +86,7 @@ extension AppStore {
             let savedSnapshot = finalJournal != nil
             if case .replace = event, let ids = finalJournal {
                 assistant.metadata["herdrJournal"] = ids
+                lookupCaches.invalidateServerCards()
                 finalJournal = nil
             }
             var continued = false
@@ -237,7 +238,10 @@ extension AppStore {
                 }
             case .runActivity(let seconds, let tools): activitySummary = (seconds, tools)
             case .completed:
-                if let finalJournal { assistant.metadata["herdrJournal"] = finalJournal }
+                if let finalJournal {
+                    assistant.metadata["herdrJournal"] = finalJournal
+                    lookupCaches.invalidateServerCards()
+                }
                 completed = true
             case .failed(let value): failure = value
             }

@@ -44,7 +44,13 @@ struct ActivityRow: View {
         if headerOnly ? message.isStreaming : range != nil || ActivityCopy.isRowShown(message.activity, streaming: message.isStreaming) {
             VStack(alignment: .leading, spacing: 0) {
                 if streaming {
-                    TimelineView(.periodic(from: .now, by: LiveTick.interval(inFront: visibility.anyWindowShown))) { context in header(now: fixedNow ?? context.date) }
+                    if let fixedNow {
+                        header(now: fixedNow)
+                    } else {
+                        TimelineView(.periodic(from: Date(timeIntervalSinceReferenceDate: 0), by: LiveTick.interval(inFront: visibility.anyWindowShown))) { context in
+                            header(now: context.date)
+                        }
+                    }
                 } else {
                     header(now: fixedNow ?? .now)
                 }
@@ -102,7 +108,7 @@ struct ActivityRow: View {
             } else if said?.isFailing == true {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppColor.caution).accessibilityHidden(true)
             } else { ProgressView().controlSize(.mini) }
-            Text(ActivityCopy.liveLine(activity, since: message.createdAt, lastText: message.lastTextAt, now: now, status: reported)).monospacedDigit()
+            Text(ActivityCopy.liveLine(activity, since: message.createdAt, lastText: message.lastTextAt, now: now, status: reported)).monospacedDigit().fixedSize()
                 .accessibilityIdentifier("reply.status")
             if said == nil, phase == .working, let preview = activity?.current?.preview {
                 Text(preview).font(.caption.monospaced()).foregroundStyle(AppColor.mark).lineLimit(1).truncationMode(.middle)

@@ -145,6 +145,32 @@ import SwiftUI
         return rows.first { frames[$0.id]?.contains(point) ?? false }?.id
     }
 
+    /// O(1) bounds check for `.scrollWheel` that avoids calling `NSHostingView.hitTest` at 120 Hz.
+    private func isScrollWheelInTranscript(_ event: NSEvent, clip: NSScrollView, in window: NSWindow) -> Bool {
+        guard window.attachedSheet == nil,
+              !clip.isHiddenOrHasHiddenAncestor,
+              !clip.visibleRect.isEmpty else { return false }
+        let pointInClip = clip.convert(event.locationInWindow, from: nil)
+        guard clip.bounds.contains(pointInClip) else { return false }
+        // Only check later siblings along `clip`'s ancestor chain whose frame actually overlaps the pointer.
+        var child: NSView = clip
+        while let parent = child.superview {
+            if let index = parent.subviews.firstIndex(where: { $0 === child }) {
+                let siblings = parent.subviews[(index + 1)...]
+                if !siblings.isEmpty {
+                    let ptInParent = parent.convert(event.locationInWindow, from: nil)
+                    for sibling in siblings {
+                        guard !sibling.isHidden, sibling.alphaValue > 0.01, sibling.frame.contains(ptInParent) else { continue }
+                        if sibling.hitTest(ptInParent) != nil { return false }
+                    }
+                }
+            }
+            if parent === window.contentView { break }
+            child = parent
+        }
+        return true
+    }
+
     /// `eventWindow` is the window the event belongs to (the monitor passes `event.window`); passed in rather than read
     /// from the event, so the routing doesn't depend on AppKit resolving a window number.
     func handle(_ event: NSEvent, in eventWindow: NSWindow?) -> NSEvent? {
@@ -153,9 +179,7 @@ import SwiftUI
         switch event.type {
         case .scrollWheel:
             guard let reader, let clip = reader.enclosingScrollView,
-                  let content = window.contentView,
-                  let hit = content.hitTest(content.convert(event.locationInWindow, from: nil)),
-                  (hit === clip || hit.enclosingScrollView === clip) else { return event }
+                  isScrollWheelInTranscript(event, clip: clip, in: window) else { return event }
             viewport?.attachScrollAdjuster(clip)
             viewport?.personScrolled(delta: event.scrollingDeltaY)
             guard viewport?.handleScrollWheel(delta: event.scrollingDeltaY, isMomentum: !event.momentumPhase.isEmpty) == true else { return event }
