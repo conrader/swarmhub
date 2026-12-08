@@ -1291,6 +1291,14 @@ fn review_tier_with_guard(
     None
 }
 
+/// True when `out` (from `quota_fallback::out_of_quota`) contains an Antigravity Claude quota-pool entry.
+fn is_antigravity_claude_out(out: &[(String, i64)]) -> bool {
+    out.iter().any(|(provider, _)| {
+        let lower = provider.to_ascii_lowercase();
+        lower.starts_with("antigravity ") && lower.contains("claude")
+    })
+}
+
 #[cfg(test)]
 fn review_tier(
     author: Option<&str>,
@@ -1519,7 +1527,8 @@ async fn start(
             let db = stored(w.history.db())?;
             let now_ms = crate::history::now();
             let out = crate::bots::quota_fallback::out_of_quota(&db, now_ms).unwrap_or_default();
-            let ag_claude_tight = crate::ai_quota::antigravity_claude_tight(&db, now_ms).unwrap_or(false);
+            let ag_claude_tight = crate::ai_quota::antigravity_claude_tight(&db, now_ms).unwrap_or(false)
+                || is_antigravity_claude_out(&out);
             let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
             let author = author_provider(&db, &key, &templates, &catalog)?;
             (out, ag_claude_tight, bot_settings, author)
@@ -3099,7 +3108,7 @@ mod tests {
         assert_eq!(
             review_tier_with_guard(
                 Some("google"),
-                &[agy_neon, agy_sonnet],
+                &[agy_neon.clone(), agy_sonnet.clone()],
                 &templates,
                 &catalog,
                 &[],
@@ -3108,6 +3117,26 @@ mod tests {
                 None,
             ),
             None
+        );
+
+        // 4. Belt-and-suspenders: an out_of_quota entry for "Antigravity Claude and GPT" sets
+        //    ag_claude_tight and triggers Codex fallback even without a high ai_quota reading.
+        let out_ag_claude = vec![("Antigravity Claude and GPT".to_string(), 999)];
+        assert!(is_antigravity_claude_out(&out_ag_claude));
+        assert!(!is_antigravity_claude_out(&[("Antigravity Gemini".to_string(), 999)]));
+        assert!(!is_antigravity_claude_out(&[("Codex".to_string(), 999)]));
+        assert_eq!(
+            review_tier_with_guard(
+                Some("google"),
+                &[agy_neon, agy_sonnet, codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &out_ag_claude,
+                false,
+                is_antigravity_claude_out(&out_ag_claude),
+                Some(&hydrogen),
+            ),
+            Some(codex_gpt5)
         );
 
         // Review helpers are tagged distinctly in the `helpers` table (`is_review = 1`, `review-N` name).
