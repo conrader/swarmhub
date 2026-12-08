@@ -460,3 +460,21 @@ private let turn = HerdrClient.Turn(core: "c", address: "t1", createdMs: 5, afte
     #expect(log.results(forReply: 13).map(\.id) == [12, 14])
     #expect(log.results(forReply: Int.max).map(\.id) == [21])
 }
+
+@Test func closingAnErroredSessionReportsAgentErrorInsteadOfHangingOrLosingReason() async throws {
+    let detail = "FAILED_PRECONDITION (code 400): User location is not supported for the API use."
+    let erroredSnapshot = snapshotJSON
+        .replacingOccurrences(of: #""state":"working""#, with: #""state":"error","msg":"\#(detail)""#)
+    let stream = sse("snapshot", erroredSnapshot) + sse("end", #"{"reason":"ended"}"#)
+    let statuses = Heard<HerdrTurnStatus>()
+    do {
+        _ = try await streamClient(scripted([(stream, nil)], requests: Heard<String>())).reply(to: turn, status: { statuses.add($0) })
+        Issue.record("Expected agentError failure when errored session ends without a reply")
+    } catch let failure as HerdrClient.Failure {
+        #expect(failure == .agentError(detail))
+        let outcome = TurnOutcome.classify(.error(StreamBreak(delivered: true, underlying: failure)))
+        #expect(outcome.state == .incomplete && outcome.why == "error" && outcome.reason == detail)
+        #expect(outcome.round == .continues)
+    }
+    #expect(statuses.all.contains(.failing(program: nil, detail: detail)))
+}
