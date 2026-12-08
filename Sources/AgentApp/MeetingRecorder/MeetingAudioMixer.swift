@@ -508,8 +508,6 @@ final class MeetingDiskRecorder: @unchecked Sendable {
             throw MeetingCaptureError.engineFailure("Audio file '\(sourceURL.lastPathComponent)' contains no playable audio.")
         }
 
-        let channelsResult = try? extractMonoChannels(from: sourceURL, into: sessionDirectory)
-
         let fileSize = (try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         let isSingleM4AChunk = sourceURL.pathExtension.lowercased() == "m4a"
             && copyIfAlreadySingleM4AChunk
@@ -517,38 +515,88 @@ final class MeetingDiskRecorder: @unchecked Sendable {
             && fileSize > 0
             && fileSize <= maxChunkBytes
 
-        let chunkURLs: [URL]
-        if isSingleM4AChunk {
-            let destURL = sessionDirectory.appendingPathComponent("audio.m4a")
-            if sourceURL.standardizedFileURL != destURL.standardizedFileURL {
-                try? fm.removeItem(at: destURL)
-                try fm.copyItem(at: sourceURL, to: destURL)
-            }
-            chunkURLs = [destURL]
-        } else {
-            // Clear stale chunk files in sessionDirectory before re-exporting from sourceURL.
-            if let existing = try? fm.contentsOfDirectory(at: sessionDirectory, includingPropertiesForKeys: nil) {
-                for item in existing where item.pathExtension.lowercased() == "m4a"
-                    && item.standardizedFileURL != sourceURL.standardizedFileURL {
-                    try? fm.removeItem(at: item)
-                }
-            }
-            chunkURLs = try exportM4AChunks(
-                from: sourceURL,
-                into: sessionDirectory,
-                bitRateBps: MeetingAudioMixer.defaultBitRate,
-                maxChunkDuration: maxChunkDuration,
-                maxChunkBytes: maxChunkBytes
-            )
+        let sourceInSessionDir = sourceURL.deletingLastPathComponent().standardizedFileURL == sessionDirectory.standardizedFileURL
+        let usesStaging = !isSingleM4AChunk && sourceInSessionDir
+        let workDir = usesStaging
+            ? sessionDirectory.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
+            : sessionDirectory
+        if usesStaging {
+            try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
         }
 
-        return PreparedAudioSession(
-            sessionDirectory: sessionDirectory,
-            chunkURLs: chunkURLs,
-            leftChannelURL: channelsResult?.left,
-            rightChannelURL: channels >= 2 ? channelsResult?.right : nil,
-            durationSeconds: durationSeconds,
-            channelCount: channels
-        )
+        do {
+            let channelsResult = try? extractMonoChannels(from: sourceURL, into: workDir)
+
+            let stagedChunkURLs: [URL]
+            if isSingleM4AChunk {
+                let destURL = sessionDirectory.appendingPathComponent("audio.m4a")
+                if sourceURL.standardizedFileURL != destURL.standardizedFileURL {
+                    try? fm.removeItem(at: destURL)
+                    try fm.copyItem(at: sourceURL, to: destURL)
+                }
+                stagedChunkURLs = [destURL]
+            } else {
+                stagedChunkURLs = try exportM4AChunks(
+                    from: sourceURL,
+                    into: workDir,
+                    bitRateBps: MeetingAudioMixer.defaultBitRate,
+                    maxChunkDuration: maxChunkDuration,
+                    maxChunkBytes: maxChunkBytes
+                )
+            }
+
+            if usesStaging {
+                defer { try? fm.removeItem(at: workDir) }
+                var finalChunkURLs: [URL] = []
+                for stagedURL in stagedChunkURLs {
+                    let finalURL = sessionDirectory.appendingPathComponent(stagedURL.lastPathComponent)
+                    if fm.fileExists(atPath: finalURL.path) {
+                        try fm.removeItem(at: finalURL)
+                    }
+                    try fm.moveItem(at: stagedURL, to: finalURL)
+                    finalChunkURLs.append(finalURL)
+                }
+
+                let finalLeft = try Self.moveChannelIfPresent(channelsResult?.left, into: sessionDirectory, fm: fm)
+                let finalRight = try Self.moveChannelIfPresent(
+                    channels >= 2 ? channelsResult?.right : nil,
+                    into: sessionDirectory,
+                    fm: fm
+                )
+
+                return PreparedAudioSession(
+                    sessionDirectory: sessionDirectory,
+                    chunkURLs: finalChunkURLs,
+                    leftChannelURL: finalLeft,
+                    rightChannelURL: finalRight,
+                    durationSeconds: durationSeconds,
+                    channelCount: channels
+                )
+            }
+
+            return PreparedAudioSession(
+                sessionDirectory: sessionDirectory,
+                chunkURLs: stagedChunkURLs,
+                leftChannelURL: channelsResult?.left,
+                rightChannelURL: channels >= 2 ? channelsResult?.right : nil,
+                durationSeconds: durationSeconds,
+                channelCount: channels
+            )
+        } catch {
+            if usesStaging {
+                try? fm.removeItem(at: workDir)
+            }
+            throw error
+        }
+    }
+
+    private static func moveChannelIfPresent(_ stagedURL: URL?, into destinationDirectory: URL, fm: FileManager) throws -> URL? {
+        guard let stagedURL else { return nil }
+        let finalURL = destinationDirectory.appendingPathComponent(stagedURL.lastPathComponent)
+        if fm.fileExists(atPath: finalURL.path) {
+            try fm.removeItem(at: finalURL)
+        }
+        try fm.moveItem(at: stagedURL, to: finalURL)
+        return finalURL
     }
 }

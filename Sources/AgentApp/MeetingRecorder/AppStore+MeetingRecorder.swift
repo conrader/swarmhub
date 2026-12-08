@@ -86,10 +86,15 @@ extension AppStore {
         }
 
         let prepared = await prepareAttachmentsAsync([result.audioURL])
-        recorder?.voiceMemo.cleanupSession(result)
-        guard let attachment = prepared.first else { return false }
+        guard let attachment = prepared.first else {
+            recorder?.voiceMemo.reportDeliveryFailure(
+                "Could not attach voice memo; audio kept at \(result.audioURL.path)."
+            )
+            return false
+        }
         pendingComposerAttachment = PendingComposerAttachment(botID: bot.id, attachment: attachment)
         composerFocus = bot.id
+        recorder?.voiceMemo.cleanupSession(result)
         return true
     }
 }

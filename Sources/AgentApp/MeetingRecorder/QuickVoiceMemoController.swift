@@ -6,6 +6,7 @@ import Foundation
 /// Keeps timer & meter updates isolated away from `AppStore` to preserve v0.8.168 MainActor performance invariants.
 @MainActor final class QuickVoiceMemoController: ObservableObject {
     @Published private(set) var state: QuickVoiceMemoState = .idle
+    @Published private(set) var isStarting: Bool = false
     @Published private(set) var elapsedSeconds: TimeInterval = 0
     @Published private(set) var micLevel: Float = 0
     @Published private(set) var fallbackNotice: String? = nil
@@ -14,6 +15,8 @@ import Foundation
     private let transcriber: any MeetingTranscribing
     private let recordingsDirectory: URL
     var canStartRecording: @MainActor () -> Bool
+    var reserveCapture: @MainActor () -> Bool = { true }
+    var releaseCapture: @MainActor () -> Void = {}
     private let now: () -> Date
     private var timerTask: Task<Void, Never>?
     private var startedAt: Date?
@@ -33,16 +36,18 @@ import Foundation
     }
 
     var isRecording: Bool { state.isRecording }
-    var isBusy: Bool { state.isBusy }
+    var isBusy: Bool { state.isBusy || isStarting }
     var formattedElapsed: String { MeetingTimeFormatter.format(elapsedSeconds) }
 
     func startRecording() async {
-        guard !state.isBusy else { return }
-        guard canStartRecording() else {
+        guard !isBusy else { return }
+        guard canStartRecording(), reserveCapture() else {
             state = .failed("Meeting recording is currently active.")
             return
         }
 
+        isStarting = true
+        defer { isStarting = false }
         fallbackNotice = nil
         micLevel = 0
         elapsedSeconds = 0
@@ -62,6 +67,7 @@ import Foundation
             state = .recording(startedAt: started)
             startTimer()
         } catch {
+            releaseCapture()
             state = .failed(error.localizedDescription)
         }
     }
@@ -69,6 +75,7 @@ import Foundation
     @discardableResult
     func stopRecording() async -> QuickVoiceMemoResult? {
         guard state.isRecording else { return nil }
+        defer { releaseCapture() }
         stopTimer()
         let activeStart = startedAt ?? now()
         startedAt = nil
@@ -111,13 +118,19 @@ import Foundation
     }
 
     func cancelRecording() async {
+        isStarting = false
         stopTimer()
         startedAt = nil
         await capture.cancelCapture()
+        releaseCapture()
         micLevel = 0
         elapsedSeconds = 0
         fallbackNotice = nil
         state = .idle
+    }
+
+    func reportDeliveryFailure(_ message: String) {
+        fallbackNotice = message
     }
 
     func dismissStatus(cleanupFiles: Bool = true) {

@@ -132,7 +132,7 @@ struct MeetingRecorderPopoverView: View {
             if !recorder.isRecording {
                 QuickVoiceMemoPopoverSection(
                     voiceMemo: recorder.voiceMemo,
-                    isMeetingBusy: recorder.state.isBusy,
+                    isMeetingBusy: recorder.isBusy,
                     targetBot: selectedTargetBot,
                     store: store
                 )
@@ -532,6 +532,7 @@ struct MeetingRecorderPopoverView: View {
                 }
                 .buttonStyle(.borderless)
                 .controlSize(.mini)
+                .disabled(recorder.isPendingUploadProcessing(id: item.id))
                 .help("Delete local buffered recording")
             }
         }
@@ -572,6 +573,7 @@ struct MeetingRecorderPopoverView: View {
                 }
                 .buttonStyle(.borderless)
                 .controlSize(.mini)
+                .disabled(recorder.isOrphanProcessing(orphan))
                 .help("Delete orphaned recording files")
             }
         }
@@ -726,7 +728,7 @@ private struct QuickVoiceMemoPopoverSection: View {
                                 Button("Insert into \(targetBot.name)") {
                                     Task {
                                         store.openAndFocusComposer(.bot(targetBot))
-                                        if await store.deliverVoiceMemo(result, to: targetBot) {
+                                        if await store.deliverVoiceMemo(result, to: targetBot, recorder: store.meetingRecorder) {
                                             deliveredNote = "Inserted into \(targetBot.name)'s draft."
                                         }
                                     }
@@ -782,7 +784,7 @@ private struct QuickVoiceMemoPopoverSection: View {
     private func deliverOnStop() async {
         guard let result = await voiceMemo.stopRecording() else { return }
         if let store, let targetBot {
-            if await store.deliverVoiceMemo(result, to: targetBot) {
+            if await store.deliverVoiceMemo(result, to: targetBot, recorder: store.meetingRecorder) {
                 deliveredNote = result.transcript != nil
                     ? "Inserted transcript into \(targetBot.name)'s draft."
                     : "Attached .m4a voice note to \(targetBot.name)'s draft."

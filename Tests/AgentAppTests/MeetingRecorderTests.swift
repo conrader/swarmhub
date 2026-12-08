@@ -11,6 +11,8 @@ private final class MockMeetingCapture: MeetingAudioCaptureProviding, @unchecked
     var simulatedDuration: TimeInterval = 1800
     var emittedLevels: [MeetingAudioLevels] = [MeetingAudioLevels(mic: 0.72, system: 0.45)]
     var writeRealAudioFiles: Bool = false
+    var startDelayGate: (@Sendable () async -> Void)? = nil
+    private(set) var startCallCount = 0
     private(set) var startedModes: [MeetingCaptureMode] = []
     private(set) var cancelCount = 0
     private var activeDir: URL?
@@ -22,6 +24,10 @@ private final class MockMeetingCapture: MeetingAudioCaptureProviding, @unchecked
         recordingsDirectory: URL,
         onLevels: @escaping @Sendable (MeetingAudioLevels) -> Void
     ) async throws -> MeetingCaptureStartResult {
+        startCallCount += 1
+        if let startDelayGate {
+            await startDelayGate()
+        }
         if let startError { throw startError }
         startedModes.append(mode)
         let dir = recordingsDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -117,6 +123,7 @@ private final class MockMeetingUploader: MeetingUploading, @unchecked Sendable {
     var fetchRecentError: Error? = nil
     var recentMeetingsToReturn: [MeetingRemoteSummary] = []
     var quotedUSD: Double = 0.044
+    var uploadGate: (@Sendable () async -> Void)? = nil
     private(set) var uploadedMetadata: [MeetingUploadMetadata] = []
     private(set) var uploadedChunkCounts: [Int] = []
 
@@ -138,6 +145,9 @@ private final class MockMeetingUploader: MeetingUploading, @unchecked Sendable {
         metadata: MeetingUploadMetadata,
         chunkURLs: [URL]
     ) async throws -> MeetingUploadReceipt {
+        if let uploadGate {
+            await uploadGate()
+        }
         if let uploadError {
             throw uploadError
         }
@@ -1104,5 +1114,365 @@ private final class MockMeetingUploader: MeetingUploading, @unchecked Sendable {
         controlHost.frame = NSRect(x: 0, y: 0, width: 120, height: 28)
         controlHost.layoutSubtreeIfNeeded()
         #expect(controlHost.fittingSize.width > 0)
+    }
+
+    @MainActor @Test func multiChunkM4APreservationOnRecoverAndReexportWithoutCaf() async throws {
+        let dir = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Create a valid 0.5s M4A source and copy it as 3 ordered chunks without capture.caf.
+        let srcSession = UUID()
+        let sampleRate = 16_000.0
+        let disk = try MeetingDiskRecorder(baseDirectory: dir, sessionID: srcSession, sampleRate: sampleRate, channelCount: 1)
+        let frames = Int(sampleRate * 0.5)
+        let mono = (0..<frames).map { i in Float(0.2 * sin(2.0 * .pi * 440.0 * Double(i) / sampleRate)) }
+        disk.appendStereoFrames(mono)
+        let cafURL = disk.finishWriting().rawURL
+        let exported = try MeetingDiskRecorder.exportM4AChunks(from: cafURL, into: disk.sessionDirectory)
+        let singleM4A = try #require(exported.first)
+
+        let orphanDir = dir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: orphanDir, withIntermediateDirectories: true)
+        let c1 = orphanDir.appendingPathComponent("audio-001.m4a")
+        let c2 = orphanDir.appendingPathComponent("audio-002.m4a")
+        let c3 = orphanDir.appendingPathComponent("audio-003.m4a")
+        try FileManager.default.copyItem(at: singleM4A, to: c1)
+        try FileManager.default.copyItem(at: singleM4A, to: c2)
+        try FileManager.default.copyItem(at: singleM4A, to: c3)
+        try? FileManager.default.removeItem(at: disk.sessionDirectory)
+
+        // 1. Recovering multi-chunk M4A orphan without capture.caf preserves all 3 chunks.
+        let uploader = MockMeetingUploader()
+        uploader.shouldFail = true
+        let controller = MeetingRecorderController(
+            capture: MockMeetingCapture(),
+            transcriber: MockLocalTranscriber(transcript: nil),
+            uploader: uploader,
+            recordingsDirectory: dir
+        )
+        #expect(controller.orphanRecordings.count == 1)
+        let orphan = try #require(controller.orphanRecordings.first)
+        #expect(orphan.cafURL == nil)
+        #expect(orphan.m4aURLs.count == 3)
+
+        await controller.recoverOrphanRecording(orphan)
+        #expect(controller.pendingUploads.count == 1)
+        let pending = try #require(controller.pendingUploads.first)
+        #expect(pending.chunkPaths.count == 3)
+        #expect(FileManager.default.fileExists(atPath: c1.path))
+        #expect(FileManager.default.fileExists(atPath: c2.path))
+        #expect(FileManager.default.fileExists(atPath: c3.path))
+
+        // 2. Re-exporting multi-chunk pending item without capture.caf refuses destructive re-export.
+        await controller.reexportPendingUpload(id: pending.id)
+        if case .failed(let msg) = controller.state {
+            #expect(msg.contains("capture.caf"))
+        } else {
+            Issue.record("Expected reexport to fail cleanly when capture.caf is missing on multi-chunk item")
+        }
+        #expect(controller.pendingUploads.first?.chunkPaths.count == 3)
+        #expect(FileManager.default.fileExists(atPath: c1.path))
+        #expect(FileManager.default.fileExists(atPath: c2.path))
+        #expect(FileManager.default.fileExists(atPath: c3.path))
+
+        // 3. Retry uploads all 3 chunks intact.
+        uploader.shouldFail = false
+        await controller.retryPendingUpload(id: pending.id)
+        #expect(uploader.uploadedChunkCounts == [3])
+    }
+
+    @MainActor @Test func reexportWritesToSeparateDirectoryAndPreservesSourceOnFailure() async throws {
+        let dir = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let oldDir = dir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: oldDir, withIntermediateDirectories: true)
+        let corruptM4A = oldDir.appendingPathComponent("audio.m4a")
+        let originalBytes = Data("corrupt-audio-payload".utf8)
+        try originalBytes.write(to: corruptM4A)
+
+        let store = PendingMeetingStore(rootDirectory: dir)
+        let item = MeetingPendingUpload(
+            id: UUID(),
+            createdAt: Date(),
+            metadata: MeetingUploadMetadata(
+                title: "Corrupt Single Chunk",
+                mode: .offline,
+                visibility: .work,
+                engine: .local,
+                sourceApp: nil,
+                durationSeconds: 12,
+                startedAt: "2026-12-08T10:00:00Z",
+                language: nil,
+                diarize: false,
+                participants: ["Konrad"],
+                micOnlyFallback: false,
+                clientTranscript: nil
+            ),
+            chunkPaths: [corruptM4A.path],
+            sessionDirectoryPath: oldDir.path,
+            leftChannelPath: nil,
+            rightChannelPath: nil,
+            lastError: "Previous failure"
+        )
+        store.enqueue(item)
+
+        let controller = MeetingRecorderController(
+            capture: MockMeetingCapture(),
+            transcriber: MockLocalTranscriber(transcript: nil),
+            uploader: MockMeetingUploader(),
+            recordingsDirectory: dir
+        )
+
+        await controller.reexportPendingUpload(id: item.id)
+        if case .failed = controller.state {
+            // Expected
+        } else {
+            Issue.record("Expected re-export of corrupt audio to fail")
+        }
+        // Source file & bytes must remain completely intact!
+        #expect(FileManager.default.fileExists(atPath: corruptM4A.path))
+        #expect((try? Data(contentsOf: corruptM4A)) == originalBytes)
+        #expect(controller.pendingUploads.first?.sessionDirectoryPath == oldDir.path)
+    }
+
+    @MainActor @Test func deletionIsBlockedWhilePendingOrOrphanIsActivelyProcessing() async throws {
+        let dir = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sessionDir = dir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        let chunkURL = sessionDir.appendingPathComponent("audio.m4a")
+        try Data("m4a-bytes".utf8).write(to: chunkURL)
+
+        let pending = MeetingPendingUpload(
+            id: UUID(),
+            createdAt: Date(),
+            metadata: MeetingUploadMetadata(
+                title: "Uploading Item",
+                mode: .offline,
+                visibility: .work,
+                engine: .local,
+                sourceApp: nil,
+                durationSeconds: 10,
+                startedAt: "2026-12-08T10:00:00Z",
+                language: nil,
+                diarize: false,
+                participants: ["Konrad"],
+                micOnlyFallback: false,
+                clientTranscript: nil
+            ),
+            chunkPaths: [chunkURL.path],
+            sessionDirectoryPath: sessionDir.path,
+            leftChannelPath: nil,
+            rightChannelPath: nil,
+            lastError: nil
+        )
+        let store = PendingMeetingStore(rootDirectory: dir)
+        store.enqueue(pending)
+
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        let uploader = MockMeetingUploader()
+        uploader.uploadGate = {
+            for await _ in stream { break }
+        }
+
+        let controller = MeetingRecorderController(
+            capture: MockMeetingCapture(),
+            transcriber: MockLocalTranscriber(transcript: nil),
+            uploader: uploader,
+            recordingsDirectory: dir
+        )
+
+        let uploadTask = Task { @MainActor in
+            await controller.retryPendingUpload(id: pending.id)
+        }
+        await Task.yield()
+
+        #expect(controller.isPendingUploadProcessing(id: pending.id))
+        controller.deletePendingUpload(id: pending.id)
+        // Must NOT be deleted while actively uploading.
+        #expect(controller.pendingUploads.count == 1)
+        #expect(FileManager.default.fileExists(atPath: chunkURL.path))
+
+        continuation.yield(())
+        continuation.finish()
+        await uploadTask.value
+        #expect(!controller.isPendingUploadProcessing(id: pending.id))
+        #expect(controller.pendingUploads.isEmpty)
+    }
+
+    @MainActor @Test func sharedCaptureReservationBlocksConcurrentStartBeforeAwait() async throws {
+        let dir = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        let capture = MockMeetingCapture()
+        capture.startError = MeetingCaptureError.engineFailure("Mic denied")
+        capture.startDelayGate = {
+            for await _ in stream { break }
+        }
+
+        let controller = MeetingRecorderController(
+            capture: capture,
+            transcriber: MockLocalTranscriber(transcript: nil),
+            uploader: MockMeetingUploader(),
+            recordingsDirectory: dir
+        )
+
+        let startTask = Task { @MainActor in
+            await controller.startRecording()
+        }
+        while capture.startCallCount == 0 {
+            await Task.yield()
+        }
+
+        #expect(controller.isStartingCapture)
+        #expect(controller.isBusy)
+
+        // Concurrent Quick Voice Memo start must be blocked before reaching capture.
+        await controller.voiceMemo.startRecording()
+        if case .failed = controller.voiceMemo.state {
+            // Expected
+        } else {
+            Issue.record("Expected concurrent voice memo start to be blocked while meeting start is in flight")
+        }
+        #expect(capture.startCallCount == 1)
+
+        // Resume and let meeting start fail -> reservation must be released cleanly.
+        continuation.yield(())
+        continuation.finish()
+        await startTask.value
+        #expect(!controller.isStartingCapture)
+
+        capture.startDelayGate = nil
+        capture.startError = nil
+        await controller.voiceMemo.startRecording()
+        #expect(controller.voiceMemo.isRecording)
+        await controller.voiceMemo.cancelRecording()
+    }
+
+    @MainActor @Test func deliverVoiceMemoKeepsAudioFileWhenAttachmentPreparationFails() async throws {
+        let dir = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let memoSessionDir = dir.appendingPathComponent("voice-memos/\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: memoSessionDir, withIntermediateDirectories: true)
+        let audioURL = memoSessionDir.appendingPathComponent("audio.m4a")
+        try Data("voice-memo-audio".utf8).write(to: audioURL)
+        // Make audioURL unreadable so prepareAttachmentsAsync fails while file stays on disk.
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: audioURL.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: audioURL.path) }
+
+        let store = AppStore(
+            storeURL: temporaryStore(),
+            autoStart: false,
+            backendFactory: { _ in TestBackend() },
+            keyStore: InMemoryKeyStore(),
+            defaults: isolatedDefaults()
+        )
+        let bot = Bot(name: "Jarvis", backend: .herdr)
+        store.bots = [bot]
+
+        let controller = MeetingRecorderController(
+            capture: MockMeetingCapture(),
+            transcriber: MockLocalTranscriber(transcript: nil),
+            uploader: MockMeetingUploader(),
+            recordingsDirectory: dir
+        )
+
+        let result = QuickVoiceMemoResult(
+            transcript: nil,
+            audioURL: audioURL,
+            durationSeconds: 3.0,
+            sessionDirectory: memoSessionDir
+        )
+        let delivered = await store.deliverVoiceMemo(result, to: bot, recorder: controller)
+        #expect(!delivered)
+        #expect(FileManager.default.fileExists(atPath: audioURL.path))
+        #expect(controller.voiceMemo.fallbackNotice?.contains(audioURL.path) == true)
+    }
+
+    @MainActor @Test func rootLevelOrphanIsMovedIntoSessionDirectoryAndDoesNotReappear() async throws {
+        let dir = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Generate a real 0.5s M4A file and place it directly under recordings root.
+        let tmpSession = UUID()
+        let sampleRate = 16_000.0
+        let disk = try MeetingDiskRecorder(baseDirectory: dir, sessionID: tmpSession, sampleRate: sampleRate, channelCount: 1)
+        let frames = Int(sampleRate * 0.5)
+        disk.appendStereoFrames((0..<frames).map { i in Float(0.2 * sin(2.0 * .pi * 440.0 * Double(i) / sampleRate)) })
+        let cafURL = disk.finishWriting().rawURL
+        let exported = try MeetingDiskRecorder.exportM4AChunks(from: cafURL, into: disk.sessionDirectory)
+        let rootM4A = dir.appendingPathComponent("root-voice-note.m4a")
+        try FileManager.default.copyItem(at: try #require(exported.first), to: rootM4A)
+        try? FileManager.default.removeItem(at: disk.sessionDirectory)
+
+        let uploader = MockMeetingUploader()
+        uploader.shouldFail = true
+        let controller = MeetingRecorderController(
+            capture: MockMeetingCapture(),
+            transcriber: MockLocalTranscriber(transcript: nil),
+            uploader: uploader,
+            recordingsDirectory: dir
+        )
+
+        #expect(controller.orphanRecordings.count == 1)
+        let rootOrphan = try #require(controller.orphanRecordings.first)
+        #expect(rootOrphan.sessionDirectory.standardizedFileURL == dir.standardizedFileURL)
+
+        await controller.recoverOrphanRecording(rootOrphan)
+        #expect(controller.orphanRecordings.isEmpty)
+        #expect(controller.pendingUploads.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: rootM4A.path))
+        let recoveredDir = try #require(controller.pendingUploads.first?.sessionDirectoryPath)
+        #expect(FileManager.default.fileExists(atPath: URL(fileURLWithPath: recoveredDir).appendingPathComponent("root-voice-note.m4a").path))
+    }
+
+    @MainActor @Test func refreshRecentMeetingsPreservesCachedReceiptContextFields() async throws {
+        let dir = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let capture = MockMeetingCapture()
+        let uploader = MockMeetingUploader()
+        let controller = MeetingRecorderController(
+            capture: capture,
+            transcriber: MockLocalTranscriber(transcript: nil),
+            uploader: uploader,
+            recordingsDirectory: dir
+        )
+
+        controller.meetingTitle = "Architecture Sync"
+        await controller.startRecording()
+        await controller.stopRecording()
+
+        let initial = try #require(controller.recentMeetings.first)
+        #expect(initial.meetingId == "2026-12-08-1030-test")
+        #expect(initial.wikiPath == "wiki/meetings/2026-12-08-test.md")
+        #expect(initial.summary == "Test summary")
+        #expect(initial.actionItems == ["Konrad: review PR"])
+
+        // Simulate GET /api/meetings returning RawMetaFile without wikiPath/summary/actionItems.
+        uploader.recentMeetingsToReturn = [
+            MeetingRemoteSummary(
+                meetingId: "2026-12-08-1030-test",
+                title: "Architecture Sync",
+                mode: .call,
+                visibility: .work,
+                wikiPath: nil,
+                rawDir: "raw/meetings/2026/12/2026-12-08-1030-test",
+                project: "second-brain",
+                summary: nil,
+                excerpt: nil,
+                actionItems: []
+            )
+        ]
+
+        await controller.refreshRecentMeetings()
+        let refreshed = try #require(controller.recentMeetings.first)
+        #expect(refreshed.wikiPath == "wiki/meetings/2026-12-08-test.md")
+        #expect(refreshed.summary == "Test summary")
+        #expect(refreshed.actionItems == ["Konrad: review PR"])
     }
 }
