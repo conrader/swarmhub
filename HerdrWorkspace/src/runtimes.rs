@@ -30,6 +30,16 @@ pub(crate) fn retired_name(name: &str) -> bool {
     let name = name.trim().to_ascii_lowercase();
     name.strip_prefix("swarmhub-").unwrap_or(&name) == "gemini"
 }
+
+/// Reason a banned model ID is refused.
+pub(crate) const BANNED_MODEL_REASON: &str = "gemini-4-carbon-* models are banned and cannot be selected.";
+
+/// Whether a model ID is explicitly banned fleet-wide (banned model family: `gemini-4-carbon-*`).
+pub(crate) fn is_banned_model(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(&lower);
+    bare.starts_with("gemini-4-carbon")
+}
 const BETA_NOTE: &str = "Gemini is in beta: a reply arrives all at once, it asks for permission in its terminal and not in the chat, and a model change applies the next time it starts.";
 
 #[derive(Clone, Copy)]
@@ -79,7 +89,7 @@ impl ModelAgent {
     }
 
     pub(crate) fn accepts(self, id: &str) -> bool {
-        if !valid_model_id(id) {
+        if !valid_model_id(id) || is_banned_model(id) {
             return false;
         }
         match self {
@@ -166,7 +176,7 @@ impl ModelTarget {
     pub fn accepts(self, id: &str) -> bool {
         match self {
             Self::Builtin(agent) => agent.accepts(id),
-            Self::Environment => valid_model_id(id),
+            Self::Environment => valid_model_id(id) && !is_banned_model(id),
         }
     }
 }
@@ -827,5 +837,32 @@ mod tests {
         assert_eq!(names, ["swarmhub-codex", "swarmhub-antigravity"]);
         assert_eq!(catalog.connected_programs(&[gemini(), codex()]), ["Codex"]);
         assert!(retired_name("swarmhub-gemini") && retired_name(" Gemini ") && !retired_name("swarmhub-antigravity"));
+    }
+
+    #[test]
+    fn banned_carbon_models_are_rejected_across_validation() {
+        use super::{ModelAgent, ModelTarget, is_banned_model};
+        for banned in [
+            "gemini-4-carbon-low",
+            "gemini-4-carbon-medium",
+            "GEMINI-4-CARBON-HIGH",
+            "google/gemini-4-carbon-low",
+        ] {
+            assert!(is_banned_model(banned), "{banned}");
+            assert!(!ModelAgent::Antigravity.accepts(banned), "{banned}");
+            assert!(!ModelAgent::OpenCode.accepts(banned), "{banned}");
+            assert!(!ModelTarget::Environment.accepts(banned), "{banned}");
+        }
+        for allowed in [
+            "gemini-4-hydrogen-low",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+        ] {
+            assert!(!is_banned_model(allowed), "{allowed}");
+            assert!(ModelAgent::Antigravity.accepts(allowed), "{allowed}");
+            assert!(ModelTarget::Environment.accepts(allowed), "{allowed}");
+        }
     }
 }

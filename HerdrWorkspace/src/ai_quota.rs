@@ -431,6 +431,44 @@ fn full_until(quota: &Quota, now_ms: i64) -> Option<i64> {
         .max()
 }
 
+/// Weekly Antigravity Claude usage threshold at which `--review` helpers avoid burning AG Claude quota.
+pub(crate) const AG_CLAUDE_WEEKLY_GUARD_PERCENT: i64 = 80;
+/// Five-hour Antigravity Claude usage threshold at which `--review` helpers avoid burning AG Claude quota.
+pub(crate) const AG_CLAUDE_5H_GUARD_PERCENT: i64 = 90;
+
+/// Whether a window reading is still active at `now_ms` (either no reset time was reported or reset is in the future).
+fn window_active(window: &Window, now_ms: i64) -> bool {
+    window
+        .resets_at
+        .is_none_or(|at| at.saturating_mul(1_000) > now_ms)
+}
+
+/// Whether cached Antigravity Claude quota usage is tight (`weekly >= 80%` or `5h >= 90%`), so `--review`
+/// helpers should fall back to non-Claude models instead of burning the last of the weekly Claude budget.
+pub(crate) fn antigravity_claude_tight(db: &Connection, now_ms: i64) -> rusqlite::Result<bool> {
+    let mut query = db.prepare("SELECT reading FROM codex_quota")?;
+    let readings = query
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for json in &readings {
+        let Ok(quota) = serde_json::from_str::<Quota>(json) else { continue };
+        let lower = quota.provider.to_ascii_lowercase();
+        if !lower.starts_with("antigravity ") || !lower.contains("claude") {
+            continue;
+        }
+        let weekly_tight = quota.secondary.as_ref().is_some_and(|w| {
+            window_active(w, now_ms) && w.used_percent >= AG_CLAUDE_WEEKLY_GUARD_PERCENT
+        });
+        let primary_tight = quota.primary.as_ref().is_some_and(|w| {
+            window_active(w, now_ms) && w.used_percent >= AG_CLAUDE_5H_GUARD_PERCENT
+        });
+        if weekly_tight || primary_tight {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A Claude reading older than this is an account no agent uses any more: it neither keeps Claude working nor
 /// marks it out.
 const CLAUDE_STALE_MS: i64 = 7 * 24 * 3_600_000;
@@ -871,5 +909,38 @@ mod tests {
         let db = history.db().unwrap();
         let all = readings_at(&db, "core-3", now_ms).unwrap();
         assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn antigravity_claude_guard_triggers_at_80_weekly_or_90_5h_only_when_active() {
+        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let launch = crate::bots::testing::session(&history, "Agent", "t1");
+        let now_ms = 1_700_000_000_000_i64;
+        let save_group = |weekly_rem: f64, h5_rem: f64, reset: &str| {
+            let usage = json!({"command":{"data":{"groups":[
+                {"name":"Gemini Models","buckets":[
+                    {"window":"weekly","remaining_fraction":0.05,"reset_time":"2099-01-01T00:00:00Z"}]},
+                {"name":"Claude and GPT models","buckets":[
+                    {"window":"weekly","remaining_fraction":weekly_rem,"reset_time":reset},
+                    {"window":"5h","remaining_fraction":h5_rem,"reset_time":reset}]}]}}});
+            save_antigravity(history.file(), &launch, &usage).unwrap();
+        };
+        let db = history.db().unwrap();
+        assert!(!antigravity_claude_tight(&db, now_ms).unwrap());
+        // 79% weekly, 50% 5h -> not tight (even though Gemini is 95%).
+        save_group(0.21, 0.50, "2099-01-01T00:00:00Z");
+        assert!(!antigravity_claude_tight(&db, now_ms).unwrap());
+        // 89% weekly (remaining 0.11) -> tight.
+        save_group(0.11, 0.06, "2099-01-01T00:00:00Z");
+        assert!(antigravity_claude_tight(&db, now_ms).unwrap());
+        // Exact 80% weekly (remaining 0.20), low 5h -> tight.
+        save_group(0.20, 0.50, "2099-01-01T00:00:00Z");
+        assert!(antigravity_claude_tight(&db, now_ms).unwrap());
+        // Low weekly (20%), high 5h (90%, remaining 0.10) -> tight.
+        save_group(0.80, 0.10, "2099-01-01T00:00:00Z");
+        assert!(antigravity_claude_tight(&db, now_ms).unwrap());
+        // Reset timestamp already in the past -> no longer tight.
+        save_group(0.05, 0.05, "2020-01-01T00:00:00Z");
+        assert!(!antigravity_claude_tight(&db, now_ms).unwrap());
     }
 }

@@ -1621,6 +1621,63 @@ mod job_delivery {
     }
 
     #[tokio::test]
+    async fn handoff_delivered_while_working_survives_17m_turn_and_gets_fresh_grace_on_idle() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        // Receiver is ALREADY actively working on a prior turn when the hand-off arrives.
+        let mut agent = session(&w.history, OWNER, "t1", 1, "working");
+        core.agents(vec![agent.clone()]);
+        let (sender, _) = bots::register(
+            &db,
+            &bots::Registration {
+                id: "sender".into(),
+                name: Some("Admin".into()),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        let id = bots::write(&w.history, |ctx| {
+            bots::rules::send(
+                ctx,
+                &sender,
+                None,
+                bots::rules::Kind::Handoff,
+                OWNER,
+                "Queued while working",
+                "test",
+            )
+        })
+        .unwrap()
+        .unwrap()
+        .id;
+        // Handoff is typed into the working terminal and marked as queued behind the prior turn.
+        drain(&w).await;
+        assert_eq!(core.writes().len(), 1);
+
+        // Simulate 12.5 minutes elapsed while the prior 17-minute turn is still running (past 5m & 10m).
+        let now = history::now();
+        db.execute(
+            "UPDATE bot_messages SET delivered_ms=?2-750000,deadline_ms=?2-450000 WHERE id=?1",
+            rusqlite::params![id, now],
+        )
+        .unwrap();
+        observe(&w).await;
+        assert_eq!(bots::write(&w.history, bots::rules::expire).unwrap(), 0);
+
+        // Prior turn finishes and receiver becomes idle -> fresh grace window is granted (does NOT expire!).
+        agent["status"]["state"] = json!("idle");
+        core.agents(vec![agent]);
+        observe(&w).await;
+        assert_eq!(bots::write(&w.history, bots::rules::expire).unwrap(), 0);
+        let new_deadline: i64 = db
+            .query_row("SELECT deadline_ms FROM bot_messages WHERE id=?1", [id], |r| r.get(0))
+            .unwrap();
+        assert!(new_deadline >= now + bots::rules::POST_BUSY_GRACE_MIN_MS - 5_000, "deadline={new_deadline} now={now}");
+    }
+
+    #[tokio::test]
     async fn ask_behind_busy_outcome_keeps_its_place_and_answer_window() {
         let (_temp, w, core) = new_fixture();
         let db = history::connection(w.history.file()).unwrap();

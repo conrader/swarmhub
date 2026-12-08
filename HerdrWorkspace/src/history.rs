@@ -1219,6 +1219,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-project-notes-phase1.sql"),
         include_str!("migrate-project-notes-phase2.sql"),
         include_str!("migrate-bot-todos.sql"),
+        include_str!("migrate-helper-review-kind.sql"),
     ]
 }
 
@@ -1322,6 +1323,21 @@ pub(crate) fn migrate(
             if has_auto_approve {
                 let idempotent = script.replace(
                     "ALTER TABLE projects ADD COLUMN auto_approve_trusted_bots INTEGER NOT NULL DEFAULT 0 CHECK (auto_approve_trusted_bots IN (0, 1));\n",
+                    "",
+                );
+                db.execute_batch(&idempotent)?;
+            } else {
+                db.execute_batch(script)?;
+            }
+        } else if target == 125 {
+            let has_is_review: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('helpers') WHERE name = 'is_review')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_is_review {
+                let idempotent = script.replace(
+                    "ALTER TABLE helpers ADD COLUMN is_review INTEGER NOT NULL DEFAULT 0 CHECK (is_review IN (0, 1));\n",
                     "",
                 );
                 db.execute_batch(&idempotent)?;

@@ -194,10 +194,22 @@ pub(super) fn handle_message(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match parse_tool_call(name, &args) {
-                Ok(ask) => match exec(ask) {
-                    Ok(text) => rpc_result(id, tool_ok(text)),
-                    Err(error) => rpc_result(id, tool_err(error)),
-                },
+                Ok(ask) => {
+                    let advisory = match &ask {
+                        Action::Bot(bot_ask) => cli::payload_advisory_for_ask(bot_ask),
+                        _ => None,
+                    };
+                    match exec(ask) {
+                        Ok(mut text) => {
+                            if let Some(hint) = advisory {
+                                text.push('\n');
+                                text.push_str(&hint);
+                            }
+                            rpc_result(id, tool_ok(text))
+                        }
+                        Err(error) => rpc_result(id, tool_err(error)),
+                    }
+                }
                 Err(error) => rpc_result(id, tool_err(error)),
             }
         }
@@ -356,9 +368,13 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             options: {
                 let flag = |name| args.get(name).map(|v: &Value| v.as_bool()
                     .ok_or_else(|| format!("Argument `{name}` must be a boolean."))).transpose();
+                let alert_flag = flag("alert")?.unwrap_or(false);
+                let wake_flag = flag("wake")?.unwrap_or(false);
+                let urgent_flag = flag("urgent")?.unwrap_or(false);
+                let alert = alert_flag || wake_flag || urgent_flag;
                 let options = cli::TellOptions {
                     informational: flag("informational")?.unwrap_or(false),
-                    alert: flag("alert")?.unwrap_or(false),
+                    alert,
                     event_id: args.get("event_id").map(|v| v.as_str().map(str::to_owned)
                         .ok_or("Argument `event_id` must be a string.")).transpose()?,
                 };
@@ -691,6 +707,8 @@ fn tool_definitions() -> Value {
                     "text": { "type": "string", "description": "Information to share." },
                     "informational": { "type": "boolean", "default": false, "description": "Kept for compatibility: every tell without alert already waits for the recipient's next turn. Incompatible with alert." },
                     "alert": { "type": "boolean", "default": false, "description": "Wake the recipient and request a notification." },
+                    "wake": { "type": "boolean", "default": false, "description": "Alias for alert: explicitly cold-wake the recipient." },
+                    "urgent": { "type": "boolean", "default": false, "description": "Alias for alert: explicitly cold-wake the recipient." },
                     "event_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$", "description": "Idempotency key for an informational tell to any recipient. Reuse only with the same text." }
                 },
                 "required": ["to", "text"],
@@ -1610,5 +1628,53 @@ mod tests {
             json!({"task": "x", "difficulty": "extreme"}),
         );
         assert_eq!(bad_helper["result"]["isError"], true);
+    }
+
+    #[test]
+    fn mcp_bot_tell_supports_wake_urgent_and_appends_payload_advisory() {
+        let large = "x".repeat(cli::LARGE_PAYLOAD_ADVISORY_CHARS + 10);
+        let reply = handle_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "bot_tell",
+                    "arguments": { "to": "Infra", "text": large, "wake": true }
+                }
+            }),
+            &|action| {
+                assert!(matches!(
+                    action,
+                    Action::Bot(cli::Ask::Send { options, kind, .. })
+                        if kind == "tell" && options.alert
+                ));
+                Ok("Sent tell #7 to \"Infra\". No answer will come.".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Sent tell #7") && text.contains("file paths"), "{text}");
+
+        // Malformed wake/urgent is still rejected even when alert is true.
+        for bad_field in ["wake", "urgent"] {
+            let err_reply = handle_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "bot_tell",
+                        "arguments": { "to": "Infra", "text": "hi", "alert": true, bad_field: "yes" }
+                    }
+                }),
+                &|_| unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(err_reply["result"]["isError"], true);
+            let msg = err_reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains(bad_field) && msg.contains("boolean"), "{msg}");
+        }
     }
 }

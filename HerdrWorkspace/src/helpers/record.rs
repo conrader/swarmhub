@@ -44,6 +44,8 @@ pub(super) struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) model_label: Option<String>,
     difficulty: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) is_review: bool,
     task: String,
     /// A follow-up assignment. The original task stays available to existing clients.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -251,8 +253,10 @@ pub(super) fn admit(
     if let Err(refusal) = policy.admit(running.len()) {
         return Ok(Err(refusal));
     }
+    let is_review = wanted.review_check.is_some();
     let name = match wanted.name {
         Some(name) => name.to_owned(),
+        None if is_review => format!("review-{}", mine.len() + 1),
         None => format!("{}-{}", wanted.difficulty.name(), mine.len() + 1),
     };
     if running.contains(&name.as_str()) {
@@ -273,14 +277,15 @@ pub(super) fn admit(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     tx.execute(
-        "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model) VALUES (?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model,is_review) VALUES (?1,?2,?3,?4,?5,?6,?7)",
         params![
             record,
             wanted.parent_key,
             name,
             wanted.difficulty.name(),
             wanted.template,
-            wanted.model
+            wanted.model,
+            i64::from(is_review)
         ],
     )?;
     if let Some((fingerprint, folder)) = wanted.review_check {
@@ -375,7 +380,7 @@ fn views_scoped(
              ORDER BY r.id DESC LIMIT 1
          )
          SELECT j.id,j.launch_key,j.address,j.created_ms,j.agent,j.text,j.at_ms,j.state,
-                h.name,h.difficulty,h.template,h.model,j.detail
+                h.name,h.difficulty,h.template,h.model,j.detail,h.is_review
          FROM helpers h JOIN journal j ON j.id=h.launch
          WHERE h.launch IN (SELECT launch FROM owners) AND h.launch IN (
              SELECT launch FROM recent UNION SELECT launch FROM last_answer
@@ -460,6 +465,7 @@ fn views_scoped(
             model: row.get(11)?,
             model_label: None,
             difficulty: row.get(9)?,
+            is_review: row.get::<_, i64>(13)? != 0,
             task: row.get(5)?,
             current_task,
             open_task: None,
@@ -757,10 +763,11 @@ pub(super) fn list_text(helpers: &[View], limit: Option<usize>, stop_after_secon
         running.len()
     );
     for helper in running {
+        let tier_label = if helper.is_review { "review" } else { &helper.difficulty };
         text.push_str(&format!(
             "\n{} · {} · {} · {} · {} · {}",
             helper.name,
-            helper.difficulty,
+            tier_label,
             helper.model,
             helper.address,
             helper.phase(),

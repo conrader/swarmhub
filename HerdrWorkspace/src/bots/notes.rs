@@ -226,7 +226,8 @@ pub(crate) fn ask(cmd: &str, from: &str, id: i64, text: &str, set: &Settings) ->
     let from = line(from);
     format!(
         "{MESSAGE_LEAD} {from}, {PASSED_ON} ask #{id}\n{text}\n\
-         ({from} needs an answer. {} Answer with: {cmd} bot reply {id} \"YOUR ANSWER\" (or refuse: {cmd} bot decline {id} \"WHY\"). If the person must decide, only one bot asks them: either put the `choices` card in your chat and tell {from} in your reply that you are asking, or let {from} ask. If you must ask {from} something first, use: {cmd} bot ask \"{from}\" \"QUESTION\". Unanswered, it lapses {} from now.)",
+         ({from} needs an answer. {} If the person must decide, only one bot asks them: either put the `choices` card in your chat and tell {from} in your reply that you are asking, or let {from} ask. If you must ask {from} something first, use: {cmd} bot ask \"{from}\" \"QUESTION\". Unanswered, it lapses {} from now.)\n\
+         Before finishing your turn, close ask #{id} with: {cmd} bot reply {id} \"YOUR ANSWER\" (or: {cmd} bot decline {id} \"WHY\")",
         unseen(),
         span(set.ask_seconds)
     )
@@ -257,7 +258,8 @@ pub(crate) fn handoff(
     };
     format!(
         "FIRST run: {cmd} bot accept {id}\n{MESSAGE_LEAD} {from}, {PASSED_ON} hand-off #{id}\n{text}\n\
-         ({from} asks you to take this work over. {} Within {} run: {cmd} bot accept {id} (or: {cmd} bot decline {id} \"WHY\"). Accept work you can carry out. For a failed prerequisite, check the configured routes and attempt an in-scope fix. After a fix, retry the original task and verify it. Once accepted, report the result to {from} with: {cmd} bot reply {id} \"RESULT\".{person} If you must ask {from} something first, use: {cmd} bot ask \"{from}\" \"QUESTION\".)",
+         ({from} asks you to take this work over. {} Accept work you can carry out. For a failed prerequisite, check the configured routes and attempt an in-scope fix. After a fix, retry the original task and verify it.{person} If you must ask {from} something first, use: {cmd} bot ask \"{from}\" \"QUESTION\". Within {} run: {cmd} bot accept {id} (or: {cmd} bot decline {id} \"WHY\").)\n\
+         Before finishing your turn, run: {cmd} bot accept {id} — then report the result with: {cmd} bot reply {id} \"RESULT\"",
         unseen(),
         span(set.handoff_accept_seconds)
     )
@@ -329,19 +331,25 @@ pub(crate) fn stopped(who: &str, id: i64, kind: &str, why: &str) -> String {
 /// `accepted`: it had taken the work over; otherwise it gets a new accept clock now.
 pub(crate) fn given_back(cmd: &str, from: &str, id: i64, text: &str, accepted: bool, set: &Settings) -> String {
     let from = line(from);
-    let what = if accepted {
-        format!(
-            "Your session ended before you reported back. Continue, or report back with: {cmd} bot reply {id} \"RESULT\". \
-             If you cannot finish it, run: {cmd} bot decline {id} \"WHY\" and the work goes back to {from}."
+    let (what, closing) = if accepted {
+        (
+            format!(
+                "Your session ended before you reported back. Continue, or report back when finished; if you cannot finish it, run: {cmd} bot decline {id} \"WHY\" and the work goes back to {from}."
+            ),
+            format!("Before finishing your turn, report back with: {cmd} bot reply {id} \"RESULT\""),
         )
     } else {
-        format!(
-            "Your session ended before you accepted it. To continue, run: {cmd} bot accept {id}, then report back with: {cmd} bot reply {id} \"RESULT\". \
-             Or run: {cmd} bot decline {id} \"WHY\". Unaccepted, it lapses {} from now.",
-            span(set.handoff_accept_seconds)
+        (
+            format!(
+                "Your session ended before you accepted it. Or run: {cmd} bot decline {id} \"WHY\". Unaccepted, it lapses {} from now.",
+                span(set.handoff_accept_seconds)
+            ),
+            format!(
+                "Before finishing your turn, run: {cmd} bot accept {id} — then report back with: {cmd} bot reply {id} \"RESULT\""
+            ),
         )
     };
-    format!("{GIVEN_BACK_LEAD} You were working on hand-off #{id} from {from}: {text}\n({what})")
+    format!("{GIVEN_BACK_LEAD} You were working on hand-off #{id} from {from}: {text}\n({what})\n{closing}")
 }
 
 /// For the bot that sent a hand-off that is given back to its receiver after the receiver's session ended.
@@ -390,13 +398,14 @@ pub(crate) fn reminder(cmd: &str, from: &str, id: i64, kind: &str, left: Option<
     });
     if kind == "ask" {
         format!(
-            "{SERVER_LEAD} Your turn ended, and the ask #{id} from {from} is still open: what you write in your own chat does not reach {from}.\n\
-             (If you have the answer, send it now: {cmd} bot reply {id} \"YOUR ANSWER\". If you are still working on it, send it when you have it. If you will not answer, run: {cmd} bot decline {id} \"WHY\".{left})"
+            "{SERVER_LEAD} Your turn ended, and the ask #{id} from {from} is still open: what you write in your own chat does not reach {from}.{left}\n\
+             (If you are still working on it, send it when you have it.)\n\
+             Close ask #{id} now with: {cmd} bot reply {id} \"YOUR ANSWER\" (or: {cmd} bot decline {id} \"WHY\")"
         )
     } else {
         format!(
-            "{SERVER_LEAD} Your turn ended, and the hand-off #{id} from {from} is still open: you have neither accepted nor declined it.\n\
-             (Run: {cmd} bot accept {id}, or: {cmd} bot decline {id} \"WHY\".{left})"
+            "{SERVER_LEAD} Your turn ended, and the hand-off #{id} from {from} is still open: you have neither accepted nor declined it.{left}\n\
+             Run: {cmd} bot accept {id}, or: {cmd} bot decline {id} \"WHY\""
         )
     }
 }
@@ -900,5 +909,40 @@ mod tests {
         // The lines count only inside a choices fence.
         assert!(!blocks_work("default: A\ndeadline: 5m\n```text\nx\n```"));
         assert!(!blocks_work("```text\ndefault: A\ndeadline: 5m\n```"));
+    }
+
+    #[test]
+    fn ask_and_handoff_place_closing_command_at_very_end() {
+        let set = Settings::default();
+        let asked = ask("swarmhub-herdr", "Jarvis", 99, "Check deploy status.", &set);
+        let ask_last = asked.lines().last().unwrap();
+        assert!(
+            ask_last.contains("swarmhub-herdr bot reply 99 \"YOUR ANSWER\"")
+                && ask_last.contains("swarmhub-herdr bot decline 99 \"WHY\""),
+            "expected closing command on last line of ask, got: {ask_last}"
+        );
+
+        let handed = handoff("swarmhub-herdr", "Jarvis", 101, "Take over release.", &set, true);
+        let handoff_last = handed.lines().last().unwrap();
+        assert!(
+            handoff_last.contains("swarmhub-herdr bot accept 101")
+                && handoff_last.contains("swarmhub-herdr bot reply 101 \"RESULT\""),
+            "expected closing command on last line of handoff, got: {handoff_last}"
+        );
+
+        let resumed_open = given_back("swarmhub-herdr", "Jarvis", 102, "Finish fix.", false, &set);
+        let resumed_last = resumed_open.lines().last().unwrap();
+        assert!(
+            resumed_last.contains("swarmhub-herdr bot accept 102")
+                && resumed_last.contains("swarmhub-herdr bot reply 102 \"RESULT\""),
+            "expected closing command on last line of given_back, got: {resumed_last}"
+        );
+
+        let remind = reminder("swarmhub-herdr", "Jarvis", 99, "ask", Some(300));
+        let remind_last = remind.lines().last().unwrap();
+        assert!(
+            remind_last.contains("swarmhub-herdr bot reply 99 \"YOUR ANSWER\""),
+            "expected closing command on last line of reminder, got: {remind_last}"
+        );
     }
 }

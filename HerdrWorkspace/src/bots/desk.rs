@@ -493,9 +493,12 @@ fn defer_busy(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
         "INSERT OR IGNORE INTO bot_outbox_busy(outbox,original_deadline_ms,last_live_ms)
          SELECT id,give_up_ms,?2 FROM bot_outbox o
          WHERE bot=?1 AND state='pending' AND cause='outcome' AND message IS NULL
-           AND give_up_ms>?2 AND retry_after_ms<=?2
-           AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id
-               AND (d.state!='pending' OR d.blocker IS NOT ?3))
+           AND (
+               NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id)
+               OR (give_up_ms>?2 AND retry_after_ms<=?2
+                   AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id
+                       AND (d.state!='pending' OR d.blocker IS NOT ?3)))
+           )
            AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)",
         params![bot, ctx.now, Blocker::Busy.text()],
     )?;
@@ -516,7 +519,7 @@ fn defer_busy(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Turn { Working, Ready, Prompt, Offline, Unknown }
+pub(super) enum Turn { Working, Ready, Prompt, Offline, Unknown }
 
 fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Result<()> {
     match turn {
@@ -565,29 +568,30 @@ fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Resu
             // A missing launch is affirmative evidence. Allow one short recheck for
             // an inconclusive Core read after a recently observed healthy turn.
             let cutoff = if turn == Turn::Offline { i64::MAX } else { ctx.now - 5000 };
-            let window = rules::seconds(ctx.set.deliver_seconds);
+            let window = rules::seconds(ctx.set.deliver_seconds).max(rules::MIN_WAKE_GRACE_MS);
             // If a background outcome (`cause='outcome' AND message IS NULL`) already waited through
-            // its original delivery window while the agent was live and busy, do not snap `give_up_ms`
-            // back into the past when the session goes offline: grant a fresh wake window instead so
-            // the outbox can start a fresh session and deliver it.
+            // (or nearly through) its original delivery window while the agent was live and busy,
+            // do not snap `give_up_ms` back into the past or below `MIN_WAKE_GRACE_MS` when the
+            // session goes offline: grant a fresh wake window instead so the outbox can start a
+            // fresh session and deliver it.
             ctx.db.execute(
                 "INSERT INTO bot_outbox_wake(outbox,wake_ms)
                  SELECT o.id,?3 FROM bot_outbox o JOIN bot_outbox_busy b ON b.outbox=o.id
                  WHERE o.bot=?1 AND o.state='pending' AND o.cause='outcome' AND o.message IS NULL
-                   AND b.last_live_ms<=?2 AND b.original_deadline_ms<=?3
+                   AND b.last_live_ms<=?2 AND b.original_deadline_ms<?3+?4
                  ON CONFLICT(outbox) DO UPDATE SET wake_ms=excluded.wake_ms",
-                params![target, cutoff, ctx.now],
+                params![target, cutoff, ctx.now, rules::MIN_WAKE_GRACE_MS],
             )?;
             ctx.db.execute(
                 "UPDATE bot_outbox AS o
                  SET give_up_ms=CASE
-                     WHEN o.cause='outcome' AND o.message IS NULL AND b.original_deadline_ms<=?3
+                     WHEN o.cause='outcome' AND o.message IS NULL AND b.original_deadline_ms<?3+?5
                      THEN max(o.give_up_ms,?3+?4)
                      ELSE b.original_deadline_ms
                  END
                  FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.state='pending'
                  AND b.last_live_ms<=?2",
-                params![target, cutoff, ctx.now, window],
+                params![target, cutoff, ctx.now, window, rules::MIN_WAKE_GRACE_MS],
             )?;
             ctx.db.execute("DELETE FROM bot_outbox_busy WHERE last_live_ms<=?2 AND outbox IN
                 (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending')", params![target, cutoff])?;
@@ -598,38 +602,59 @@ fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Resu
     }
 }
 
-const HANDOFF_BUSY_CAP_MS: i64 = 10 * 60 * 1_000;
-const ASK_BUSY_CAP_MS: i64 = 30 * 60 * 1_000;
+const HANDOFF_BUSY_CAP_MS: i64 = rules::BUSY_WORKING_CAP_MS;
+const ASK_BUSY_CAP_MS: i64 = rules::BUSY_WORKING_CAP_MS;
 
 /// Refresh a short lease on delivered open hand-offs and asks while their launch is actively
-/// working. A missed poll or workspace restart cannot grant the whole grace period, and once
-/// the launch stops working (or hits its hard cap) expiry runs normally.
-pub(super) fn observe_handoff(
+/// working (up to the 60m hard ceiling). When a bot finishes a prior turn (`Turn::Ready`) during
+/// which an ask/handoff was queued into its working terminal, grant a fresh grace window so the
+/// receiver actually sees and accepts/answers it instead of expiring immediately on idle.
+pub(super) fn observe_handoff_turn(
     ctx: &super::Ctx<'_>,
     bot: &str,
-    working_launch: Option<&str>,
+    turn: Turn,
+    launch: Option<&str>,
 ) -> rusqlite::Result<()> {
+    if turn == Turn::Ready {
+        let _ = rules::grant_post_busy_grace_for_bot(ctx, bot, launch)?;
+    }
     ctx.db.execute(
         "DELETE FROM bot_handoff_busy WHERE message IN
         (SELECT id FROM bot_messages WHERE receiver=?1 AND state='open')",
         [bot],
     )?;
-    if let Some(key) = working_launch {
+    if turn == Turn::Working
+        && let Some(key) = launch
+    {
         ctx.db.execute(
             "INSERT INTO bot_handoff_busy(message,until_ms)
-             SELECT m.id,min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE m.delivered_ms+?5 END,?3+10000)
+             SELECT m.id,min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE max(m.deadline_ms,m.delivered_ms+?5) END,?3+10000)
              FROM bot_messages m JOIN bot_outbox o ON o.message=m.id AND o.cause='message' AND o.state='typed'
              JOIN journal t ON t.id=o.task JOIN journal l ON l.launch_key=?2
              WHERE m.receiver=?1 AND m.kind IN ('handoff','ask') AND m.state='open'
                AND m.delivered_ms<=?3 AND m.deadline_ms IS NOT NULL
                AND t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
-               AND min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE m.delivered_ms+?5 END,?3+10000)>m.deadline_ms
+               AND min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE max(m.deadline_ms,m.delivered_ms+?5) END,?3+10000)>m.deadline_ms
                AND EXISTS (SELECT 1 FROM bots WHERE id=?1 AND NOT sleeping)
              ON CONFLICT(message) DO UPDATE SET until_ms=excluded.until_ms",
             params![bot, key, ctx.now, ASK_BUSY_CAP_MS, HANDOFF_BUSY_CAP_MS],
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn observe_handoff(
+    ctx: &super::Ctx<'_>,
+    bot: &str,
+    working_launch: Option<&str>,
+) -> rusqlite::Result<()> {
+    let turn = if working_launch.is_some() {
+        Turn::Working
+    } else {
+        Turn::Offline
+    };
+    observe_handoff_turn(ctx, bot, turn, working_launch)
 }
 
 const UNANSWERED_NUDGE_TTL_MS: i64 = 10 * 60 * 1_000;
@@ -878,7 +903,7 @@ pub(crate) async fn observe_turns(
                 },
             };
             super::write(&w.history, |ctx| {
-                observe_handoff(ctx, &target, agent.filter(|_| turn == Turn::Working).and_then(Terminal::launch_key))?;
+                observe_handoff_turn(ctx, &target, turn, agent.and_then(Terminal::launch_key))?;
                 update_turn(ctx, &target, turn)?;
                 if turn == Turn::Ready {
                     maybe_nudge_unanswered(ctx, &target, agent.and_then(Terminal::launch_key))?;
@@ -1222,13 +1247,14 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
         return Vec::new();
     };
     // An old deferred row goes alone, with a fresh delivery window of its own.
+    // Ride-only tells stay deferred (zero cold wakes unless sent with --wake/--urgent/--alert);
+    // hand-offs given back and held outcomes also never auto-wake.
     let _ = db.execute(
-        // A hand-off given back after a session ended waits for the bot's next turn however long that takes:
-        // it never starts a session that the person stopped.
         "UPDATE bot_outbox SET state='pending',give_up_ms=?1+(give_up_ms-created_ms)
          WHERE state='deferred' AND created_ms<=?1-?2
            AND NOT EXISTS (SELECT 1 FROM bot_handoff_resume WHERE outbox=bot_outbox.id)
-           AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)",
+           AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)
+           AND NOT (cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id=bot_outbox.message AND m.kind='tell'))",
         params![now(), DEFERRED_MS],
     );
     if completions::has_unstaged(&db).unwrap_or(false) {
@@ -1910,7 +1936,15 @@ fn compact_notes(bot: &Bot, auto: crate::bot_agent_settings::Autonomy, needs_ins
 
 fn outbox_with_notes(notes: String, request: &str) -> String {
     if !notes.is_empty() && request.starts_with("FIRST run: ") {
-        format!("{request}\n\n{}", notes.trim_end())
+        if let Some(closing) = request
+            .lines()
+            .last()
+            .filter(|line| line.starts_with("Before finishing your turn, "))
+        {
+            format!("{request}\n\n{}\n\n{closing}", notes.trim_end())
+        } else {
+            format!("{request}\n\n{}", notes.trim_end())
+        }
     } else {
         notes + request
     }
@@ -2214,13 +2248,27 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         let _ = super::write(&w.history, |ctx| rules::rode(ctx, &riding, Some(item.id), record));
     }
     if item.recoverable {
-        let settled = super::write(&w.history, |ctx| rules::reconcile_delivery(ctx, item.id));
+        let settled = super::write(&w.history, |ctx| {
+            let requeued = rules::reconcile_delivery(ctx, item.id)?;
+            if !requeued && working {
+                rules::mark_outbox_delivered_while_working(ctx, item.id)?;
+                observe_handoff_turn(ctx, &bot.id, Turn::Working, Some(&key))?;
+            }
+            Ok(requeued)
+        });
         if sent.as_ref().is_ok_and(|receipt| receipt.started != Some(false)) && sent_full_notes { let _ = super::noted(&w.history,&bot.id,&key); }
         return if matches!(settled,Ok(true)) { Outcome::Deferred } else { Outcome::Typed };
     }
     match sent {
         Ok(_) => {
-            let _ = super::write(&w.history, |ctx| rules::typed(ctx, item.id));
+            let _ = super::write(&w.history, |ctx| {
+                rules::typed(ctx, item.id)?;
+                if working {
+                    rules::mark_outbox_delivered_while_working(ctx, item.id)?;
+                    observe_handoff_turn(ctx, &bot.id, Turn::Working, Some(&key))?;
+                }
+                Ok(())
+            });
             if sent_full_notes {
                 let _ = super::noted(&w.history, &bot.id, &key);
             }
@@ -2290,6 +2338,20 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
         }
     }
     let at = now();
+    if let Ok(db) = w.history.db() {
+        let live_working: std::collections::HashSet<&str> = agents
+            .iter()
+            .filter(|agent| {
+                agent.require_live().is_ok()
+                    && agent
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.state.as_str(), "working" | "running" | "blocked"))
+            })
+            .filter_map(Terminal::launch_key)
+            .collect();
+        let _ = super::rotation::cleanup_stale_active_tasks(&db, &live_working, at);
+    }
     let mut flags: Vec<(&str, String, String)> = Vec::new();
     let mut gemini_probes: Vec<(usize, String, Option<(String, bool)>)> = Vec::new();
     let mut quota_errors: Vec<(usize, Bot, String, super::quota_fallback::QuotaEvent, String)> = Vec::new();
@@ -3937,5 +3999,91 @@ Started the background server.\n\
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn coalesced_helper_outcomes_survive_long_busy_turn_and_flush_together_when_idle() {
+        let (_dir, history) = super::super::testing::journal(&["Parent"]);
+        let set = Settings::default();
+        let t0 = 1_000_000_i64;
+        let (first, second) = super::super::testing::at(&history, t0, &set, |ctx| -> rusqlite::Result<(i64, i64)> {
+            let a = rules::post(
+                ctx,
+                rules::Post {
+                    bot: "parent-id",
+                    text: "[From SwarmHub] Your helper h1 finished.",
+                    cause: "outcome",
+                    ..Default::default()
+                },
+            )?;
+            let b = rules::post(
+                ctx,
+                rules::Post {
+                    bot: "parent-id",
+                    text: "[From SwarmHub] Your helper h2 finished.",
+                    cause: "outcome",
+                    ..Default::default()
+                },
+            )?;
+            // Simulate helper_followups 20s coalescing delay on the second outcome before observe_turns runs.
+            ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=?2 WHERE id=?1", params![b, t0 + 20_000])?;
+            Ok((a, b))
+        });
+
+        // Parent is observed Turn::Working: BOTH outcomes (including the coalesced one) enter bot_outbox_busy.
+        super::super::testing::at(&history, t0 + 2_000, &set, |ctx| update_turn(ctx, "parent-id", Turn::Working));
+        let db = history.db().unwrap();
+        for id in [first, second] {
+            let (give_up_ms, reason): (i64, String) = db
+                .query_row(
+                    "SELECT o.give_up_ms, b.reason FROM bot_outbox o
+                     JOIN bot_outbox_busy b ON b.outbox=o.id WHERE o.id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(reason, "working");
+            assert_eq!(give_up_ms, t0 + BUSY_WINDOW_MS);
+        }
+        drop(db);
+
+        // Even past 10m and 30m while still working, neither outcome fails: they transition cleanly to held_outcome.
+        assert_eq!(super::super::testing::at(&history, t0 + 15 * 60_000, &set, rules::give_up), 0);
+        assert_eq!(super::super::testing::at(&history, t0 + BUSY_WINDOW_MS, &set, rules::give_up), 2);
+        for id in [first, second] {
+            let state: String = history
+                .db()
+                .unwrap()
+                .query_row("SELECT state FROM bot_outbox WHERE id=?1", [id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(state, "deferred");
+        }
+
+        // As soon as the parent becomes idle (Turn::Ready), both held outcomes release with retry_after_ms = 0
+        // and coalesce together into a single flush via ready_outbox_at / mergeable_behind_at.
+        let idle_at = t0 + BUSY_WINDOW_MS + 60_000;
+        super::super::testing::at(&history, idle_at, &set, |ctx| update_turn(ctx, "parent-id", Turn::Ready));
+        let ready = ready_outbox_at(&history.db().unwrap(), idle_at);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].id, first);
+        assert_eq!(ready[0].merged.len(), 1);
+        assert_eq!(ready[0].merged[0].id, second);
+    }
+
+    #[test]
+    fn outbox_with_notes_keeps_handoff_closing_command_at_very_end() {
+        let set = Settings::default();
+        let handoff = notes::handoff("swarmhub-herdr", "Jarvis", 77, "Deploy fix.", &set, false);
+        let combined = outbox_with_notes(
+            "[SwarmHub notes for the bot \"Infra\"] Standing rules here.\n\n".into(),
+            &handoff,
+        );
+        assert!(combined.starts_with("FIRST run: swarmhub-herdr bot accept 77\n"));
+        let last = combined.lines().last().unwrap();
+        assert!(
+            last.contains("swarmhub-herdr bot accept 77")
+                && last.contains("swarmhub-herdr bot reply 77 \"RESULT\""),
+            "expected recency closing command at very end, got: {last}"
+        );
     }
 }
