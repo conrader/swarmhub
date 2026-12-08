@@ -196,6 +196,14 @@ extension AppStore {
             objectWillChange.send()
             return
         }
+        guard let activeSession = herdrPresence(for: bot)?.session else {
+            herdrStoppingBots.remove(bot.id)
+            let feedback = IntentLine.stopFailed.render(server, "No active session to stop.")
+            insertStopLine(feedback, in: bot, after: nil)
+            if showsDirectChat(bot) { presentError(feedback, reason: .stop, bot: bot) }
+            objectWillChange.send()
+            return
+        }
         let sessionID = turnSessionID(in: bot, bot: bot)
         let serverID = herdrServer(for: bot).id
         Task {
@@ -205,8 +213,13 @@ extension AppStore {
             }
             let feedback: String
             do {
-                let target = try await herdrBackend.stopTarget(sessionID: sessionID)
-                let outcome = try await herdrBackend.requestStop(target)
+                let outcome: StopOutcome
+                if let herdr = herdrBackend as? HerdrBackend {
+                    outcome = try await herdr.interrupt(agentRef: activeSession)
+                } else {
+                    let target = try await herdrBackend.stopTarget(sessionID: sessionID)
+                    outcome = try await herdrBackend.requestStop(target)
+                }
                 feedback = stopFeedback(for: outcome, server: server).feedback
             } catch {
                 feedback = IntentLine.stopFailed.render(server, error.localizedDescription)

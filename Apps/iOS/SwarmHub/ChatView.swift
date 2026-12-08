@@ -179,7 +179,7 @@ struct ChatView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                let working = store.isBotWorking(bot, in: connection) || chat.sending
+                let working = store.isBotWorking(bot, in: connection)
                 let hasDraft = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let stopping = store.isStopping(bot)
                 TextField("Message \(bot.name)", text: $draft, axis: .vertical)

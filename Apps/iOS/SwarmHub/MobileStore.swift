@@ -43,6 +43,7 @@ import SwiftUI
     @ObservationIgnored private var avatars: [String: BotListModel.Avatar] = [:]
     /// The server's agents, for each bot's working state.
     private(set) var workspace: Workspace?
+    @ObservationIgnored private var workspaceGeneration = 0
     /// The helpers of each bot's running agent, by bot id.
     private(set) var helperLists: [String: HelperList] = [:]
     private(set) var health = ConnectionHealth()
@@ -104,6 +105,7 @@ import SwiftUI
         layout = nil
         avatars = [:]
         workspace = nil
+        workspaceGeneration &+= 1
         helperLists = [:]
         folds = [:]
         health = ConnectionHealth()
@@ -333,6 +335,7 @@ import SwiftUI
             async let directory = api.bots()
             async let pending = api.approvals()
             async let feed = api.botHistory(bot: "", after: nil, limit: 1)
+            let wsGeneration = workspaceGeneration
             async let agents = api.workspace(codejobs: true)
             async let arrangement = api.layout()
             async let holder = api.browserBot()
@@ -407,7 +410,11 @@ import SwiftUI
                 if fleetTodos != nextFleetTodos { fleetTodos = nextFleetTodos }
                 if fleetTodosProblem != nil { fleetTodosProblem = nil }
             }
-            if let nextWorkspace, workspace != nextWorkspace { workspace = nextWorkspace }
+            if let nextWorkspace, wsGeneration == workspaceGeneration, workspace != nextWorkspace {
+                workspaceGeneration &+= 1
+                workspace = nextWorkspace
+                clearIdleStopProblems(in: connection)
+            }
             if let nextHelperLists, helperLists != nextHelperLists { helperLists = nextHelperLists }
             rebuildListSnapshot(now: .now)
         } catch WorkspaceAPI.Failure.unreachable(_) {
@@ -530,23 +537,62 @@ import SwiftUI
         return agent.status?.state == "working" || agent.status?.state == "blocked" || agent.ready == false
     }
 
+    private func clearIdleStopProblems(in connection: UUID) {
+        guard connection == connectionID else { return }
+        for bot in bots {
+            guard var chat = chats[bot.id], chat.hasStopProblem, chat.clearStopProblemWhenIdle,
+                  !isBotWorking(bot, in: connection) else { continue }
+            chat.clearStopProblem()
+            chats[bot.id] = chat
+        }
+    }
+
+    private func cancelQueuedSendsForStop(_ botID: String, in connection: UUID) {
+        let heldText = cancelHeldBurst(for: botID)
+        var waitingTexts: [String] = []
+        if connection == connectionID, var chat = chats[botID] {
+            let waiting = chat.outbox.filter { $0.delivery == .waiting }
+            if !waiting.isEmpty {
+                waitingTexts = waiting.map(\.text)
+                chat.outbox.removeAll { $0.delivery == .waiting }
+                chat.rebuild()
+                chats[botID] = chat
+                save(chat, for: botID, immediately: false)
+            }
+            if !chat.outbox.contains(where: { $0.delivery == .sending }) {
+                writes[botID]?.cancel()
+                writes[botID] = nil
+            }
+        }
+        let restoredParts = [heldText].compactMap { $0 } + waitingTexts
+        let combined = restoredParts
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "\n")
+        if !combined.isEmpty {
+            restoreHeldBurstToDraft(combined, for: botID)
+        }
+    }
+
     func stop(_ bot: Bot, in connection: UUID) async {
         guard let api = api(for: connection), !stoppingBots.contains(bot.id) else { return }
         stoppingBots.insert(bot.id)
         defer { stoppingBots.remove(bot.id) }
+        chats[bot.id]?.clearStopProblem()
+        cancelQueuedSendsForStop(bot.id, in: connection)
         do {
             let currentWorkspace: Workspace
             if let existing = workspace, Self.liveAgent(of: bot, in: existing) != nil {
                 currentWorkspace = existing
             } else {
-                currentWorkspace = try await api.workspace()
+                currentWorkspace = try await api.workspace(codejobs: true)
                 guard connection == connectionID else { return }
+                workspaceGeneration &+= 1
                 workspace = currentWorkspace
                 rebuildListSnapshot()
             }
             guard let agent = Self.liveAgent(of: bot, in: currentWorkspace) else {
                 if connection == connectionID {
-                    chats[bot.id]?.problem = "\(bot.name) has no active session to stop."
+                    chats[bot.id, default: Chat()].setStopProblem("\(bot.name) has no active session to stop.", clearWhenIdle: false)
                 }
                 return
             }
@@ -554,21 +600,26 @@ import SwiftUI
             guard connection == connectionID else { return }
             switch outcome {
             case .stopped:
-                chats[bot.id]?.problem = nil
+                chats[bot.id]?.clearStopProblem()
             case .stillWorking:
-                chats[bot.id]?.problem = "\(bot.name) is still working."
+                chats[bot.id, default: Chat()].setStopProblem("\(bot.name) is still working.", clearWhenIdle: true)
             case .unconfirmed:
-                chats[bot.id]?.problem = "Stop sent, but \(bot.name) did not confirm."
+                chats[bot.id, default: Chat()].setStopProblem("Stop sent, but \(bot.name) did not confirm.", clearWhenIdle: true)
             }
-            if let nextWorkspace = try? await api.workspace(), connection == connectionID {
+            let postStopGeneration = workspaceGeneration
+            if let nextWorkspace = try? await api.workspace(codejobs: true),
+               connection == connectionID,
+               workspaceGeneration == postStopGeneration {
+                workspaceGeneration &+= 1
                 if workspace != nextWorkspace {
                     workspace = nextWorkspace
+                    clearIdleStopProblems(in: connection)
                     rebuildListSnapshot()
                 }
             }
         } catch {
             guard connection == connectionID else { return }
-            chats[bot.id]?.problem = "Could not stop \(bot.name): \(error.localizedDescription)"
+            chats[bot.id, default: Chat()].setStopProblem("Could not stop \(bot.name): \(error.localizedDescription)", clearWhenIdle: false)
         }
     }
 
@@ -598,7 +649,13 @@ import SwiftUI
             chat.select(session)
             if let page { chat.apply(page) }
             chat.loaded = true
-            chat.problem = nil
+            if chat.hasStopProblem {
+                if chat.clearStopProblemWhenIdle && !isBotWorking(bot, in: connection) {
+                    chat.clearStopProblem()
+                }
+            } else {
+                chat.problem = nil
+            }
             if chats[bot.id] != chat {
                 chats[bot.id] = chat
                 syncFailedSendBots()
@@ -606,6 +663,7 @@ import SwiftUI
             }
         } catch {
             guard current() else { return }
+            chats[bot.id, default: Chat()].clearStopProblem()
             chats[bot.id, default: Chat()].problem = error.localizedDescription
         }
     }
@@ -623,6 +681,7 @@ import SwiftUI
             noticeReads[bot.id] = nil
             chat.select(session)
             chat.loaded = session == nil
+            chat.clearStopProblem()
             chat.problem = nil
             chats[bot.id] = chat
             syncFailedSendBots()
@@ -863,6 +922,8 @@ import SwiftUI
         retryChatStorage(in: connection)
         var chat = chats[bot.id] ?? Chat()
         guard journal != nil, chat.canSend(text) else { return }
+        chat.clearStopProblem()
+        chats[bot.id] = chat
         if var existing = heldBursts[bot.id], existing.connectionID == connection {
             existing.lines.append(text)
             existing.isComposingFollowUp = false
@@ -972,6 +1033,7 @@ import SwiftUI
         retryChatStorage(in: connection)
         var chat = chats[bot.id] ?? Chat()
         guard let journal, chat.canSend(message) else { return nil }
+        chat.clearStopProblem()
         let item = Chat.Outgoing(id: "local" + UUID().uuidString, text: message,
                                  atMs: Int64(Date.now.timeIntervalSince1970 * 1000), draftRevision: chat.draftRevision)
         chat.outbox.append(item)
@@ -1052,6 +1114,8 @@ import SwiftUI
             guard save(chat, for: bot.id) else { throw CocoaError(.fileWriteUnknown) }
             chats[bot.id] = chat
         }
+        guard connectionID == connection, !Task.isCancelled,
+              chats[bot.id]?.outbox.contains(where: { $0.id == item.id }) == true else { throw CancellationError() }
         var workspace = try await api.workspace()
         guard connection == connectionID else { throw CancellationError() }
         if let agent = Self.liveAgent(of: bot, in: workspace) {
@@ -1059,7 +1123,8 @@ import SwiftUI
             var agent = agent
             for _ in 0..<45 where agent.status?.state == "working" {
                 try await Task.sleep(for: .seconds(2))
-                guard connection == connectionID else { throw CancellationError() }
+                guard connection == connectionID, !Task.isCancelled,
+                      chats[bot.id]?.outbox.contains(where: { $0.id == item.id }) == true else { throw CancellationError() }
                 workspace = try await api.workspace()
                 guard connection == connectionID else { throw CancellationError() }
                 guard let now = Self.liveAgent(of: bot, in: workspace) else { break }

@@ -9,8 +9,13 @@ private final class WorkingBridge: @unchecked Sendable {
     let agentName: String
     var state = "working"
     var outcome = "stopped"
-    var interruptCalls = 0
-    var workspaceReads = 0
+    var address = "t7"
+    var createdMs: Int64 = 9
+    private var _interruptCalls = 0
+    private var _workspaceReads = 0
+
+    var interruptCalls: Int { lock.withLock { _interruptCalls } }
+    var workspaceReads: Int { lock.withLock { _workspaceReads } }
 
     init(agentName: String) {
         self.agentName = agentName
@@ -25,10 +30,10 @@ private final class WorkingBridge: @unchecked Sendable {
         lock.withLock {
             switch "\(request.httpMethod ?? "GET") \(request.url?.path ?? "")" {
             case "GET /api/workspace":
-                workspaceReads += 1
+                _workspaceReads += 1
                 let agent: [String: Any] = [
-                    "address": "t7",
-                    "created_ms": 9,
+                    "address": address,
+                    "created_ms": createdMs,
                     "name": agentName,
                     "state": "live",
                     "template": "tpl-one",
@@ -36,8 +41,8 @@ private final class WorkingBridge: @unchecked Sendable {
                     "ready": true
                 ]
                 return (200, ["core": "c", "version": "1", "agents": [agent], "templates": []])
-            case "POST /api/agents/t7/9/interrupt":
-                interruptCalls += 1
+            case "POST /api/agents/\(address)/\(createdMs)/interrupt":
+                _interruptCalls += 1
                 if outcome == "stopped" { state = "idle" }
                 return (200, ["outcome": outcome])
             default:
@@ -108,6 +113,31 @@ struct ComposerStopWhenWorkingTests {
         #expect(bridge.workspaceReads >= 2)
         #expect(store.herdrPresence(for: bot)?.isActive == false)
         #expect(bot.messages.contains { $0.role == .system && $0.content == IntentLine.stopRequested.render(bot.backend.shortName) })
+    }
+
+    @Test func stopDoesNotInterruptReplacementSessionWithSameBotName() async throws {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let bot = Bot(name: "Infra", backend: .herdr)
+        let bridge = WorkingBridge(agentName: bot.herdrAgentName)
+        let served = bridge.session()
+        store.saveHerdrServer(HerdrServer(id: HerdrServer.defaultID, name: "Studio", kind: .address, address: served.address), token: "t")
+        store.herdrClientSetup = { $0.session = served.session }
+        store.bots = [bot]
+        store.selectedBot = bot
+
+        let server = store.herdrServer(for: bot)
+        let working = HerdrClient.Agent(address: "t7", name: bot.herdrAgentName, state: "live", createdMs: 9, template: nil, status: .init(state: "working"))
+        store.herdrAgentPresence[bot.id] = HerdrAgentPresence(server: server, agent: working)
+
+        // Simulate the session being replaced on the server before Stop's lookup runs.
+        bridge.address = "t8"
+        bridge.createdMs = 10
+
+        store.stop(bot)
+        try await waitUntil { !store.isStopping(bot) }
+
+        #expect(bridge.interruptCalls == 0)
+        #expect(bridge.workspaceReads >= 2)
     }
 
     @Test func composerViewShowsStopButtonWhenCanStopIsTrueAndNotStreaming() async throws {
