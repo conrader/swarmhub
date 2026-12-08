@@ -315,6 +315,7 @@ pub(crate) fn ensure_links_populated(db: &Connection) -> rusqlite::Result<()> {
 pub(crate) struct ProjectGraph {
     neighbors: HashMap<i64, Vec<i64>>,
     degrees: HashMap<i64, usize>,
+    in_degrees: HashMap<i64, usize>,
 }
 
 impl ProjectGraph {
@@ -352,10 +353,12 @@ impl ProjectGraph {
 
         let mut neighbors: HashMap<i64, Vec<i64>> = HashMap::with_capacity(all_nodes.len());
         let mut degrees: HashMap<i64, usize> = HashMap::with_capacity(all_nodes.len());
+        let mut in_degrees: HashMap<i64, usize> = HashMap::with_capacity(in_map.len());
 
         for node in all_nodes {
             let mut merged = out_map.remove(&node).unwrap_or_default();
             if let Some(incoming) = in_map.remove(&node) {
+                in_degrees.insert(node, incoming.len());
                 for src in incoming {
                     if !merged.contains(&src) {
                         merged.push(src);
@@ -375,7 +378,11 @@ impl ProjectGraph {
             });
         }
 
-        Ok(Self { neighbors, degrees })
+        Ok(Self {
+            neighbors,
+            degrees,
+            in_degrees,
+        })
     }
 
     pub(crate) fn neighbors_of(&self, note: i64) -> &[i64] {
@@ -384,6 +391,10 @@ impl ProjectGraph {
 
     pub(crate) fn degree(&self, note: i64) -> usize {
         self.degrees.get(&note).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn in_degree(&self, note: i64) -> usize {
+        self.in_degrees.get(&note).copied().unwrap_or(0)
     }
 
     pub(crate) fn top_links(&self, note: i64, max: usize) -> Vec<i64> {

@@ -7,7 +7,7 @@ mod retrieval;
 pub(crate) mod secret_scan;
 mod web;
 
-pub(crate) use embedder::VectorCache;
+pub(crate) use embedder::{VectorCache, compact_legacy_f32_vectors};
 pub(crate) use retrieval::prepare_search;
 pub(crate) use web::routes;
 
@@ -252,6 +252,35 @@ fn bounded(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= max && !value.contains('\0')
 }
 
+pub(crate) async fn maybe_embed_query(
+    history: &crate::history::History,
+    project: i64,
+    query: &str,
+) -> embedder::QueryVector {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return embedder::QueryVector::Disabled;
+    }
+    if retrieval::is_potential_exact_id_query(trimmed) {
+        let history_clone = history.clone();
+        let q_owned = trimmed.to_owned();
+        let skip = tokio::task::spawn_blocking(move || {
+            history_clone
+                .read_snapshot(|db| {
+                    retrieval::has_authoritative_exact_id_match(db, project, &q_owned)
+                })
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+        if skip {
+            return embedder::QueryVector::Disabled;
+        }
+    }
+    let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
+    embedder::embed_query(emb, trimmed).await
+}
+
 /// Async entry point for `bots::desk` so HTTP query embedding runs OUTSIDE SQLite locks and
 /// auto-approved revisions trigger background chunk embedding cleanly.
 pub(crate) async fn bot_command_async(
@@ -290,8 +319,7 @@ pub(crate) async fn bot_command_async(
         if !authorized {
             return Err(MISSING.to_owned());
         }
-        let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
-        embedder::embed_query(emb, q).await
+        maybe_embed_query(&w.history, command.project(), q).await
     } else {
         embedder::QueryVector::Disabled
     };
