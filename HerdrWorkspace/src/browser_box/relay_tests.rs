@@ -507,7 +507,7 @@ async fn after_the_box_stops_the_next_call_starts_it_and_replays_initialize() {
 
 #[tokio::test]
 async fn a_helper_is_refused() {
-    let r = rig_with(Arc::new(|_| bot_of(Some(crate::bots::Who::Helper))), "").await;
+    let r = rig_with(Arc::new(|_| Err(HELPERS.to_string())), "").await;
     let mut c = r.open().await;
     assert_eq!(c.line().await.as_deref(), Some("{\"refused\":\"Helpers have no browser yet.\"}"));
     assert_eq!(c.line().await, None);
@@ -515,13 +515,10 @@ async fn a_helper_is_refused() {
 
 #[tokio::test]
 async fn an_unknown_launch_is_refused() {
-    let r = rig_with(Arc::new(|_| bot_of(Some(crate::bots::Who::Nobody))), "").await;
+    let r = rig_with(Arc::new(|_| Err(NOT_A_BOT.to_string())), "").await;
     let mut c = r.open().await;
     assert_eq!(c.line().await.as_deref(), Some("{\"refused\":\"This session does not belong to a SwarmHub bot.\"}"));
     assert_eq!(c.line().await, None);
-    let r = rig_with(Arc::new(|_| bot_of(None)), "").await;
-    let mut c = r.open().await;
-    assert_eq!(c.line().await.as_deref(), Some("{\"refused\":\"This session does not belong to a SwarmHub bot.\"}"));
 }
 
 #[tokio::test]
@@ -587,7 +584,7 @@ async fn the_client_swallows_ok_and_prints_only_relayed_lines() {
     assert_eq!(reply["id"], 1);
     assert_eq!(text.lines().count(), 1, "{text}");
 
-    let r = rig_with(Arc::new(|_| bot_of(Some(crate::bots::Who::Helper))), "").await;
+    let r = rig_with(Arc::new(|_| Err(HELPERS.to_string())), "").await;
     let socket = r.socket.clone();
     let refused = tokio::task::spawn_blocking(move || {
         let mut output = Vec::new();
@@ -1716,4 +1713,191 @@ async fn upload_rejects_traversal_in_files_path_non_strings_and_duplicate_basena
         !log.lines().any(|l| l.contains(" -- put ")),
         "rejected uploads must not stage anything: {log}"
     );
+}
+
+/// Inserts a helper launch row linked to `parent_key`, optionally marking it as a `--review` helper.
+fn insert_helper(
+    history: &crate::history::History,
+    parent_key: &str,
+    helper_key: &str,
+    name: &str,
+    review: bool,
+) {
+    let db = history.db().unwrap();
+    db.execute(
+        "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms)
+         VALUES (?1,'core',?2,'task','sent','Do browser work',1)",
+        rusqlite::params![helper_key, format!("{name}-helper")],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+         SELECT id,?1,?2,'easy','fixture','small' FROM journal WHERE launch_key=?3",
+        rusqlite::params![parent_key, name, helper_key],
+    )
+    .unwrap();
+    if review {
+        db.execute(
+            "INSERT INTO bot_state (key,value) VALUES (?1,'1')",
+            [format!("review_helper:{helper_key}")],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_state (key,value) VALUES (?1,'fp')",
+            [format!("review_check:{helper_key}")],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_state (key,value) VALUES (?1,'/tmp/review')",
+            [format!("review_dir:{helper_key}")],
+        )
+        .unwrap();
+    }
+}
+
+/// A relay rig wired to a real `testing::journal` with live `lookup_for` and `present` checks.
+async fn rig_with_history(
+    names: &[&str],
+    holder_name: &str,
+) -> (Rig, tempfile::TempDir, crate::history::History, PathBuf) {
+    let (scratch, history) = crate::bots::testing::journal(names);
+    let data = history.file().parent().unwrap().to_path_buf();
+    let dir = tempfile::tempdir().unwrap();
+    let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = door.local_addr().unwrap().port();
+    let bin = fake_cli(dir.path(), port, "");
+    crate::browser_box::lifecycle_tests::fake_cleanup_db(&data);
+    save(
+        &data,
+        &Settings {
+            enabled: true,
+            rootful_ok: true,
+            daemon: crate::browser_box::runtime::fixture_daemon(),
+            bot: Some(crate::bots::testing::id_of(holder_name)),
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let (kill, killed) = watch::channel(0u64);
+    let release = Arc::new(Notify::new());
+    let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let (seen, asked, release, closed) = (seen.clone(), asked.clone(), release.clone(), closed.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = door.accept().await {
+                tokio::spawn(fake_box(stream, seen.clone(), asked.clone(), killed.clone(), release.clone(), closed.clone()));
+            }
+        });
+    }
+    let boxes = Arc::new(Boxes::with_folders(vec![bin]));
+    let mode = Arc::new(StdMutex::new(Ok(Mode::Box)));
+    let mode_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    boxes.set_present(crate::browser_box::present(history.clone(), data.clone()));
+    assert!(boxes.runtime().await.is_some());
+    let socket = dir.path().join("browser.sock");
+    serve_on(
+        UnixListener::bind(&socket).unwrap(),
+        lookup_for(history.clone(), data.clone()),
+        boxes.clone(),
+        data.clone(),
+    );
+    let rig = Rig {
+        dir,
+        boxes,
+        socket,
+        seen,
+        asked,
+        kill,
+        release,
+        closed,
+        mode,
+        mode_reads,
+    };
+    (rig, scratch, history, data)
+}
+
+#[tokio::test]
+async fn holder_helper_gets_browser_access_routed_to_parent_box() {
+    let (r, _scratch, history, data) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let op_key = crate::bots::testing::session(&history, "Operator", "op-term");
+    let op_id = crate::bots::testing::id_of("Operator");
+    insert_helper(&history, &op_key, "op-helper-key", "browser-task", false);
+
+    assert!(crate::browser_box::browser_for(history.file(), "op-helper-key"));
+
+    let mut c = r.open_as("op-helper-key").await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "via-operator-helper")).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["result"]["content"][0]["text"], "via-operator-helper");
+    assert_eq!(r.boxes.state(&data, &op_id), "running");
+}
+
+#[tokio::test]
+async fn non_holder_helper_is_refused() {
+    let (r, _scratch, history, _data) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let jarvis_key = crate::bots::testing::session(&history, "Jarvis", "jarvis-term");
+    insert_helper(&history, &jarvis_key, "jarvis-helper-key", "other-task", false);
+
+    assert!(!crate::browser_box::browser_for(history.file(), "jarvis-helper-key"));
+
+    let mut c = r.open_as("jarvis-helper-key").await;
+    assert_eq!(
+        c.line().await.as_deref(),
+        Some("{\"refused\":\"Operator holds the Browser Box; hand browser work to Operator.\"}")
+    );
+    assert_eq!(c.line().await, None);
+}
+
+#[tokio::test]
+async fn review_helper_of_holder_is_refused() {
+    let (r, _scratch, history, _data) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let op_key = crate::bots::testing::session(&history, "Operator", "op-term");
+    insert_helper(&history, &op_key, "op-review-key", "review-1", true);
+
+    assert!(!crate::browser_box::browser_for(history.file(), "op-review-key"));
+
+    let mut c = r.open_as("op-review-key").await;
+    assert_eq!(
+        c.line().await.as_deref(),
+        Some("{\"refused\":\"Review helpers do not have browser access.\"}")
+    );
+    assert_eq!(c.line().await, None);
+}
+
+#[tokio::test]
+async fn switching_holder_immediately_revokes_previous_holders_helper() {
+    let (r, _scratch, history, data) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let op_key = crate::bots::testing::session(&history, "Operator", "op-term");
+    insert_helper(&history, &op_key, "op-helper-key", "browser-task", false);
+
+    let mut c = r.open_as("op-helper-key").await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "before-switch")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "before-switch");
+
+    // Switch Browser Box holder away from Operator to Jarvis.
+    crate::browser_box::set_holder(&data, Some(&crate::bots::testing::id_of("Jarvis")), "test").unwrap();
+    assert!(!crate::browser_box::browser_for(history.file(), "op-helper-key"));
+
+    // In-flight helper session is immediately refused on its next tool call.
+    c.send(call(3, "browser_navigate", "after-switch")).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(
+        reply["result"]["content"][0]["text"],
+        "Jarvis holds the Browser Box; hand browser work to Jarvis."
+    );
+    assert_eq!(r.seen().iter().filter(|m| *m == "tools/call").count(), 1);
+
+    // A new relay connection from Operator's helper is refused at handshake.
+    let mut fresh = r.open_as("op-helper-key").await;
+    assert_eq!(
+        fresh.line().await.as_deref(),
+        Some("{\"refused\":\"Jarvis holds the Browser Box; hand browser work to Jarvis.\"}")
+    );
+    assert_eq!(fresh.line().await, None);
 }

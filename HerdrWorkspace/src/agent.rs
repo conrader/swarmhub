@@ -832,10 +832,10 @@ mod auto_tests {
         // A bot given the browser and then removed: the main bot has it.
         crate::browser_box::set_holder(data, Some("no-such-bot"), "test").unwrap();
         assert!(crate::browser_box::browser_for(&journal, &jarvis));
-        let key = jarvis;
-        // Not a bot's launch: a key nobody launched, and a helper.
+        // Unknown launch key is refused.
         assert!(!crate::browser_box::browser_for(&journal, "no-such-key"));
         let db = history.db().unwrap();
+        // A non-review helper of the current holder (Jarvis) gets browser access.
         db.execute(
             "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms) VALUES ('helperkey','core','easy-1-t7','task','sent','Count',1)",
             [],
@@ -843,9 +843,38 @@ mod auto_tests {
         db.execute(
             "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
              SELECT id,?1,'easy-1','easy','fixture','small' FROM journal WHERE launch_key='helperkey'",
-            [&key],
+            [&jarvis],
         ).unwrap();
+        assert!(crate::browser_box::browser_for(&journal, "helperkey"));
+        // A non-review helper of a non-holder (Shop) is refused.
+        db.execute(
+            "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms) VALUES ('shophelperkey','core','easy-1-t8','task','sent','Count',1)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+             SELECT id,?1,'easy-1','easy','fixture','small' FROM journal WHERE launch_key='shophelperkey'",
+            [&shop],
+        ).unwrap();
+        assert!(!crate::browser_box::browser_for(&journal, "shophelperkey"));
+        // A --review helper of the holder is refused.
+        db.execute(
+            "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms) VALUES ('reviewhelperkey','core','easy-2-t7','task','sent','Review',1)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+             SELECT id,?1,'easy-2','easy','fixture','small' FROM journal WHERE launch_key='reviewhelperkey'",
+            [&jarvis],
+        ).unwrap();
+        db.execute("INSERT INTO bot_state (key,value) VALUES ('review_helper:reviewhelperkey','1')", []).unwrap();
+        db.execute("INSERT INTO bot_state (key,value) VALUES ('review_check:reviewhelperkey','fp')", []).unwrap();
+        db.execute("INSERT INTO bot_state (key,value) VALUES ('review_dir:reviewhelperkey','/tmp')", []).unwrap();
+        assert!(!crate::browser_box::browser_for(&journal, "reviewhelperkey"));
+        // Switching holder to Shop immediately revokes Jarvis's helper and grants Shop's helper.
+        crate::browser_box::set_holder(data, Some(&testing::id_of("Shop")), "test").unwrap();
         assert!(!crate::browser_box::browser_for(&journal, "helperkey"));
+        assert!(crate::browser_box::browser_for(&journal, "shophelperkey"));
 
         let cfg: serde_json::Value =
             serde_json::from_str(&super::claude_mcp_config("/opt/bin/swarmhub-herdr", true)).unwrap();
