@@ -205,6 +205,56 @@ async fn project_notes_spool_to_operator_library_and_back() {
     assert_eq!(found.as_array().unwrap().len(), 1);
     assert_eq!(found[0]["title"], "Zgłoszenia vps-98fe3bb4");
 
+    // Phase 2 HTTP routes: search with meta, list, delta, context-pack, policy, export, reindex.
+    let with_meta = api.status("/api/projects/1/notes/search?q=zgloszenia").await;
+    assert_eq!(with_meta["hits"].as_array().unwrap().len(), 1);
+    assert!(with_meta["meta"]["confidence"].is_string());
+    assert_eq!(with_meta["meta"]["vector_coverage"]["total"], 1);
+
+    let listed = api.status("/api/projects/1/notes/list?prefix=wiki/").await;
+    assert_eq!(listed["total"], 1);
+
+    let delta = api.status("/api/projects/1/notes/delta?since_ms=0").await;
+    assert!(delta["count"].as_u64().unwrap() >= 2);
+
+    let pack = api
+        .status("/api/projects/1/notes/context-pack?q=vps-98fe3bb4&max_chars=2000")
+        .await;
+    assert_eq!(pack["items"].as_array().unwrap().len(), 1);
+    assert!(pack["items"][0]["content"].as_str().unwrap().contains("Curated operational notes"));
+
+    let policy_resp = api
+        .client
+        .post(format!("{ORIGIN}/api/projects/1/notes/policy"))
+        .header("Origin", ORIGIN)
+        .bearer_auth(AUTH)
+        .header("Content-Type", "application/json")
+        .body(r#"{"auto_approve_trusted_bots":true}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(policy_resp.status(), StatusCode::OK);
+    assert_eq!(
+        api.status("/api/projects/1/notes/policy").await["auto_approve_trusted_bots"],
+        true
+    );
+
+    let exported = api.status("/api/projects/1/notes/export").await;
+    assert_eq!(exported["count"], 1);
+    assert!(exported["files"][0]["content"].as_str().unwrap().starts_with("---\n"));
+
+    let reindex_resp = api
+        .client
+        .post(format!("{ORIGIN}/api/projects/1/notes/reindex"))
+        .header("Origin", ORIGIN)
+        .bearer_auth(AUTH)
+        .header("Content-Type", "application/json")
+        .body(r#"{"batch_size":16,"max_notes":10}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reindex_resp.status(), StatusCode::OK);
+
     listener.abort();
     let _ = listener.await;
 }

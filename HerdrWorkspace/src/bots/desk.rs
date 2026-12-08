@@ -87,6 +87,9 @@ pub(crate) async fn answer(
         }
         Ask::Job { command } => crate::jobs::answer(w, &core_id, key, *command).await,
         Ask::JobReview { command } => crate::job_reviews::answer(w, &core_id, key, *command).await,
+        Ask::ProjectNote { command } => {
+            crate::project_notes::bot_command_async(w, key, command).await
+        }
         Ask::Park { command } => {
             let w = w.clone();
             let key = key.to_owned();

@@ -116,6 +116,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         Some("group-handoff") => crate::group_handoffs::publish(),
         Some("helper") => crate::helpers::cli::run(),
         Some("project") => crate::projects::cli::run(),
+        Some("notes") => crate::project_notes::cli(),
         Some(family @ ("bot" | "checkin" | "promise")) => crate::bots::cli::run(family),
         Some("mcp") => crate::bots::mcp::run(),
         Some("--help" | "-h") => {
@@ -146,6 +147,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", crate::vault::USAGE);
             println!("{}", crate::helpers::cli::USAGE);
             println!("{}", crate::projects::cli::USAGE);
+            println!("{}", crate::project_notes::CLI_USAGE);
             println!("{}", crate::bots::cli::USAGE);
             println!("MCP server (stdio JSON-RPC 2.0): mcp");
             Ok(())

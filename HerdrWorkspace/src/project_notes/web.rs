@@ -26,6 +26,16 @@ pub(crate) fn routes() -> Router<Workspace> {
         )
         .route("/api/library/note-projects", get(project_list))
         .route("/api/projects/{id}/notes", get(search))
+        .route("/api/projects/{id}/notes/search", get(search_with_meta))
+        .route("/api/projects/{id}/notes/list", get(list))
+        .route("/api/projects/{id}/notes/delta", get(delta))
+        .route("/api/projects/{id}/notes/context-pack", get(context_pack))
+        .route("/api/projects/{id}/notes/reindex", post(reindex))
+        .route("/api/projects/{id}/notes/export", get(export))
+        .route(
+            "/api/projects/{id}/notes/policy",
+            get(get_policy).post(set_policy),
+        )
         .route(
             "/api/projects/{id}/notes/import",
             post(import_notes).layer(DefaultBodyLimit::max(BULK_IMPORT_BODY_LIMIT)),
@@ -42,10 +52,14 @@ pub(crate) fn routes() -> Router<Workspace> {
 async fn project_list(State(w): State<Workspace>) -> Result<Json<Value>, ApiError> {
     let db = w.history.db()?;
     let items = db
-        .prepare("SELECT id,name FROM projects ORDER BY name,id")
+        .prepare("SELECT id,name,auto_approve_trusted_bots FROM projects ORDER BY name,id")
         .map_err(StoreError::from)?
         .query_map([], |r| {
-            Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?}))
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "auto_approve_trusted_bots": r.get::<_, i64>(2)? != 0,
+            }))
         })
         .map_err(StoreError::from)?
         .collect::<Result<Vec<_>, _>>()
@@ -82,46 +96,318 @@ fn in_project(
 }
 
 #[derive(Deserialize)]
-struct Search {
+struct SearchParams {
     #[serde(default)]
     q: String,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    expand_links: Option<bool>,
+    #[serde(default)]
+    include_meta: bool,
 }
-async fn search(
-    State(w): State<Workspace>,
-    Path(project): Path<i64>,
-    Query(input): Query<Search>,
-) -> Result<Json<Value>, ApiError> {
-    if input.q.chars().count() > 256 {
+
+async fn run_http_search(
+    w: Workspace,
+    project: i64,
+    q: String,
+    limit: Option<usize>,
+    expand_links: Option<bool>,
+) -> Result<retrieval::SearchResponse, ApiError> {
+    if q.chars().count() > 256 {
         return Err(Failure::Input("Use at most 256 search characters.").into());
     }
-    // Run FTS5/BM25 reads on a pooled read-only WAL connection via spawn_blocking so
-    // note searches never contend with the server's main writer SQLite mutex.
+    // Pre-embed query asynchronously OUTSIDE SQLite locks (1500 ms fail-safe timeout).
+    let query_vec = if !q.trim().is_empty() {
+        let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
+        embedder::embed_query(emb, &q).await
+    } else {
+        embedder::QueryVector::Disabled
+    };
+
     let permit = w
         .history
         .reader_slot()
         .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
     let history = w.history.clone();
-    let query = input.q;
+    let opts = retrieval::SearchOptions {
+        limit: limit.unwrap_or(retrieval::DEFAULT_SEARCH_LIMIT),
+        expand_links: expand_links.unwrap_or(true),
+    };
     let outcome = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         history.read_snapshot(|db| {
             if projects::one(db, project)?.is_none() {
                 return Ok(None);
             }
-            let hits = retrieval::search(db, project, &query, retrieval::model())?;
-            Ok(Some(json!(hits)))
+            let res = retrieval::search_with_vector(
+                db,
+                project,
+                &q,
+                opts,
+                &query_vec,
+                Some(history.note_vectors()),
+            )?;
+            Ok(Some(res))
         })
     })
     .await
     .map_err(|_| ApiError::Storage(StoreError))?;
     match outcome {
-        Ok(Some(hits)) => Ok(Json(hits)),
+        Ok(Some(res)) => Ok(res),
         Ok(None) => Err(ApiError::NotFound),
         Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
             Err(ApiError::Journal(crate::history_http::Error::ReadBusy))
         }
         Err(error) => Err(StoreError::from(error).into()),
     }
+}
+
+async fn search(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+    Query(input): Query<SearchParams>,
+) -> Result<Json<Value>, ApiError> {
+    let include_meta = input.include_meta;
+    let res = run_http_search(w, project, input.q, input.limit, input.expand_links).await?;
+    if include_meta {
+        Ok(Json(json!(res)))
+    } else {
+        // Keep default `GET /api/projects/{id}/notes` returning a JSON array of hits for
+        // backwards compatibility with native macOS Swift & browser clients.
+        Ok(Json(json!(res.hits)))
+    }
+}
+
+async fn search_with_meta(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+    Query(input): Query<SearchParams>,
+) -> Result<Json<Value>, ApiError> {
+    let res = run_http_search(w, project, input.q, input.limit, input.expand_links).await?;
+    Ok(Json(json!(res)))
+}
+
+#[derive(Deserialize)]
+struct ListParams {
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+}
+
+async fn list(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+    Query(input): Query<ListParams>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(ref p) = input.prefix
+        && (p.chars().count() > 256 || p.contains('\0'))
+    {
+        return Err(Failure::Input("Use at most 256 prefix characters.").into());
+    }
+    in_project(&w, project, false, |db| {
+        list_notes(
+            db,
+            project,
+            input.prefix.as_deref(),
+            input.limit.unwrap_or(DEFAULT_LIST_LIMIT),
+            input.offset.unwrap_or(0),
+        )
+        .map_err(|e| StoreError::from(e).into())
+    })
+}
+
+#[derive(Deserialize)]
+struct DeltaParams {
+    #[serde(default)]
+    since_ms: Option<i64>,
+    #[serde(default)]
+    since_revision: Option<i64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn delta(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+    Query(input): Query<DeltaParams>,
+) -> Result<Json<Value>, ApiError> {
+    if input.since_ms.is_some_and(|v| v < 0) || input.since_revision.is_some_and(|v| v < 0) {
+        return Err(Failure::Input("Invalid delta watermark.").into());
+    }
+    in_project(&w, project, false, |db| {
+        delta_notes(
+            db,
+            project,
+            input.since_ms,
+            input.since_revision,
+            input.limit.unwrap_or(DEFAULT_DELTA_LIMIT),
+        )
+        .map_err(|e| StoreError::from(e).into())
+    })
+}
+
+#[derive(Deserialize)]
+struct ContextPackParams {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    max_chars: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    expand_links: Option<bool>,
+}
+
+async fn context_pack(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+    Query(input): Query<ContextPackParams>,
+) -> Result<Json<Value>, ApiError> {
+    if !bounded(&input.q, 256) {
+        return Err(Failure::Input("Use a query of 1–256 characters.").into());
+    }
+    let query_vec = {
+        let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
+        embedder::embed_query(emb, &input.q).await
+    };
+    let permit = w
+        .history
+        .reader_slot()
+        .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
+    let history = w.history.clone();
+    let q = input.q;
+    let max_chars = input
+        .max_chars
+        .unwrap_or(DEFAULT_CONTEXT_PACK_CHARS)
+        .clamp(MIN_CONTEXT_PACK_CHARS, MAX_CONTEXT_PACK_CHARS);
+    let limit = input
+        .limit
+        .unwrap_or(DEFAULT_CONTEXT_PACK_LIMIT)
+        .clamp(1, MAX_CONTEXT_PACK_LIMIT);
+    let expand = input.expand_links.unwrap_or(true);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        history.read_snapshot(|db| {
+            if projects::one(db, project)?.is_none() {
+                return Ok(None);
+            }
+            let pack = context_pack_with_vector(
+                db,
+                project,
+                &q,
+                max_chars,
+                limit,
+                expand,
+                &query_vec,
+                Some(history.note_vectors()),
+            )?;
+            Ok(Some(pack))
+        })
+    })
+    .await
+    .map_err(|_| ApiError::Storage(StoreError))?;
+    match outcome {
+        Ok(Some(pack)) => Ok(Json(pack)),
+        Ok(None) => Err(ApiError::NotFound),
+        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            Err(ApiError::Journal(crate::history_http::Error::ReadBusy))
+        }
+        Err(error) => Err(StoreError::from(error).into()),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReindexInput {
+    #[serde(default)]
+    batch_size: Option<usize>,
+    #[serde(default)]
+    max_notes: Option<usize>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn reindex(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let input: ReindexInput = if body.is_empty() {
+        ReindexInput::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| Failure::Input("Invalid reindex parameters."))?
+    };
+    {
+        let db = w.history.db()?;
+        if projects::one(&db, project)
+            .map_err(StoreError::from)?
+            .is_none()
+        {
+            return Err(ApiError::NotFound);
+        }
+    }
+    let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
+    let opts = ReindexOptions {
+        batch_size: input.batch_size.unwrap_or(32),
+        max_notes: input.max_notes.unwrap_or(256),
+        force: input.force,
+    };
+    let receipt = reindex_project(&w.history, project, emb, opts).await?;
+    Ok(Json(receipt))
+}
+
+async fn export(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    in_project(&w, project, false, |db| {
+        let proj = projects::one(db, project)
+            .map_err(StoreError::from)?
+            .ok_or(ApiError::NotFound)?;
+        let files = export_project_markdown(db, project).map_err(StoreError::from)?;
+        Ok(json!({
+            "project": project,
+            "project_name": proj.name(),
+            "count": files.len(),
+            "files": files,
+        }))
+    })
+}
+
+async fn get_policy(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    in_project(&w, project, false, |db| {
+        let enabled = is_auto_approve_enabled(db, project).map_err(StoreError::from)?;
+        Ok(json!({
+            "project": project,
+            "auto_approve_trusted_bots": enabled,
+        }))
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyInput {
+    auto_approve_trusted_bots: bool,
+}
+
+async fn set_policy(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+    Json(input): Json<PolicyInput>,
+) -> Result<Json<Value>, ApiError> {
+    in_project(&w, project, true, |db| {
+        set_auto_approve_policy(db, project, input.auto_approve_trusted_bots)
+            .map_err(StoreError::from)?
+            .ok_or(ApiError::NotFound)
+    })
 }
 
 #[derive(Deserialize)]
@@ -158,11 +444,28 @@ async fn archive(
     Path((project, note)): Path<(i64, i64)>,
     Json(input): Json<ArchiveInput>,
 ) -> Result<Json<Value>, ApiError> {
-    in_project(&w, project, true, |db| {
-        archive_note(db, project, note, input.archived, now())
+    let mut unarchived_proposal: Option<i64> = None;
+    let res = in_project(&w, project, true, |db| {
+        let out = archive_note(db, project, note, input.archived, now())
             .map_err(StoreError::from)?
-            .ok_or(ApiError::NotFound)
-    })
+            .ok_or(ApiError::NotFound)?;
+        if !input.archived {
+            unarchived_proposal = db
+                .query_row(
+                    "SELECT proposal FROM current_project_notes WHERE project=?1 AND note=?2",
+                    params![project, note],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(StoreError::from)?;
+        }
+        Ok(out)
+    })?;
+    w.history.note_vectors().invalidate_project(project);
+    if let Some(proposal) = unarchived_proposal {
+        spawn_background_embed(w.history.clone(), project, vec![proposal]);
+    }
+    Ok(res)
 }
 
 #[derive(Deserialize)]
@@ -176,16 +479,24 @@ async fn import_notes(
     Path(project): Path<i64>,
     Json(input): Json<BulkImportRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    in_project(&w, project, true, |db| {
-        bulk_import(db, project, &input.items, now())
+    let mut imported_proposals = Vec::new();
+    let res = in_project(&w, project, true, |db| {
+        let (receipt, proposals) = bulk_import(db, project, &input.items, now())
             .map_err(StoreError::from)?
             .map_err(|err| match err {
                 ImportError::Input(msg) => {
                     Failure::Rejected("invalid_params".into(), msg).into()
                 }
                 ImportError::Conflict(msg) => ApiError::Conflict(msg),
-            })
-    })
+            })?;
+        imported_proposals = proposals;
+        Ok(receipt)
+    })?;
+    if !imported_proposals.is_empty() {
+        w.history.note_vectors().invalidate_project(project);
+        spawn_background_embed(w.history.clone(), project, imported_proposals);
+    }
+    Ok(res)
 }
 
 #[derive(Default, Deserialize)]
@@ -242,7 +553,7 @@ async fn decide(
     Path((project, id)): Path<(i64, i64)>,
     Json(input): Json<Decision>,
 ) -> Result<Json<Value>, ApiError> {
-    in_project(&w, project, true, |db| {
+    let res = in_project(&w, project, true, |db| {
         review(db, project, id, input.approve, now())
             .map_err(StoreError::from)?
             .map_err(|why| match why {
@@ -252,5 +563,10 @@ async fn decide(
                     Failure::Rejected("invalid_params".into(), msg).into()
                 }
             })
-    })
+    })?;
+    if input.approve {
+        w.history.note_vectors().invalidate_project(project);
+        spawn_background_embed(w.history.clone(), project, vec![id]);
+    }
+    Ok(res)
 }

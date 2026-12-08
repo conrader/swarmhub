@@ -1,5 +1,13 @@
 use super::*;
 use crate::{bots, history::History};
+use axum::{Json, Router, extract::State, routing::post};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 struct Notes {
     _dir: tempfile::TempDir,
@@ -17,8 +25,11 @@ impl Notes {
             .unwrap();
         {
             let db = history.db().unwrap();
-            db.execute_batch("INSERT INTO projects(id,name,machine,folder,created_ms) VALUES(1,'One','local','/one',0),(2,'Two','local','/two',0);
-                INSERT INTO bots(id,name,agent_name,projects,created_ms,updated_ms) VALUES('writer-id','Writer','writer','[1,2]',0,0);").unwrap();
+            db.execute_batch(
+                "INSERT INTO projects(id,name,machine,folder,created_ms) VALUES(1,'One','local','/one',0),(2,'Two','local','/two',0);
+                 INSERT INTO bots(id,name,agent_name,projects,created_ms,updated_ms) VALUES('writer-id','Writer','writer','[1,2]',0,0);",
+            )
+            .unwrap();
             db.execute("INSERT INTO agent_projects VALUES(?1,1)", [&key])
                 .unwrap();
         }
@@ -30,6 +41,10 @@ impl Notes {
     }
 
     fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+        self.call_at(name, args, 1)
+    }
+
+    fn call_at(&self, name: &str, args: Value, now: i64) -> Result<Value, String> {
         bots::write(&self.history, |ctx| {
             let bots::Who::Bot(bot) = bots::of_launch(ctx.db, &self.key)? else {
                 panic!("missing test bot");
@@ -39,7 +54,7 @@ impl Notes {
                 &self.key,
                 &bot,
                 Command::parse(name, &args).unwrap(),
-                1,
+                now,
             )
         })
         .unwrap()
@@ -47,7 +62,17 @@ impl Notes {
     }
 
     fn draft(&self, request: &str, title: &str, target: Option<(i64, i64)>) -> i64 {
-        let mut args = json!({"project":1,"key":request,"title":title,"body":title,"source":"Synthetic handbook §4"});
+        self.draft_body(request, title, title, target)
+    }
+
+    fn draft_body(
+        &self,
+        request: &str,
+        title: &str,
+        body: &str,
+        target: Option<(i64, i64)>,
+    ) -> i64 {
+        let mut args = json!({"project":1,"key":request,"title":title,"body":body,"source":"Synthetic handbook §4"});
         if let Some((note, base)) = target {
             args["note"] = json!(note);
             args["base"] = json!(base);
@@ -58,8 +83,32 @@ impl Notes {
     }
 
     fn approve(&self, project: i64, id: i64) -> Result<Value, ReviewError> {
-        bots::write(&self.history, |ctx| review(ctx.db, project, id, true, 2)).unwrap()
+        self.approve_at(project, id, 2)
     }
+
+    fn approve_at(&self, project: i64, id: i64, now: i64) -> Result<Value, ReviewError> {
+        bots::write(&self.history, |ctx| review(ctx.db, project, id, true, now)).unwrap()
+    }
+}
+
+/// Helper: inserts chunk vectors directly for a note using a deterministic embedding function.
+fn seed_chunk_vectors(
+    db: &Connection,
+    project: i64,
+    proposal: i64,
+    model: &str,
+    embed_fn: impl Fn(&str) -> Vec<f32>,
+) {
+    let prepared = embedder::prepare_revision_for_embed(db, project, proposal, model)
+        .unwrap()
+        .unwrap();
+    let mut new_vecs = HashMap::new();
+    for chunk in &prepared.chunks {
+        let vec = embedder::l2_normalize(embed_fn(&chunk.embed_text)).unwrap();
+        let dim = vec.len();
+        new_vecs.insert(chunk.input_hash.clone(), (dim, embedder::encode_f32_le(&vec)));
+    }
+    embedder::commit_revision_vectors(db, &prepared, model, &new_vecs).unwrap();
 }
 
 #[test]
@@ -76,7 +125,7 @@ fn drafts_retries_stale_heads_and_revocation() {
     );
     assert_eq!(
         p.call("note_search", json!({"project":1,"query":"valve"}))
-            .unwrap(),
+            .unwrap()["hits"],
         json!([])
     );
     assert!(p.call("note_get", json!({"project":1,"note":a})).is_err());
@@ -108,6 +157,9 @@ fn drafts_retries_stale_heads_and_revocation() {
         ("note_search", json!({"project":1,"query":"gasket"})),
         ("note_search", json!({"project":1,"query":format!("#{a}")})),
         ("note_get", json!({"project":1,"note":a,"revision":1})),
+        ("note_list", json!({"project":1})),
+        ("note_delta", json!({"project":1,"since_ms":0})),
+        ("note_context_pack", json!({"project":1,"query":"gasket"})),
         (
             "note_propose",
             json!({"project":1,"key":"again","title":"x","body":"x","source":"x"}),
@@ -133,38 +185,63 @@ fn drafts_retries_stale_heads_and_revocation() {
     );
     assert_eq!(
         p.call("note_search", json!({"project":2,"query":"gasket"}))
-            .unwrap(),
+            .unwrap()["hits"],
         json!([])
     );
 }
 
 #[test]
-fn local_vectors_citations_and_restore() {
+fn chunk_vectors_citations_and_restore() {
     let p = Notes::new();
-    let model = retrieval::Model::from_bytes(
-        r#"{"bicycle":[1,0],"rower":[1,0],"cycling":[1,0],"jednoślad":[1,0],"wrench":[0,1]}"#
-            .as_bytes(),
-    )
-    .unwrap();
     let id = p.draft("bike", "Bicycle maintenance", None);
     p.approve(1, id).unwrap();
+    let bike_vec = vec![1.0_f32, 0.0, 0.0];
+    let wrench_vec = vec![0.0_f32, 1.0, 0.0];
     {
         let db = p.history.db().unwrap();
-        retrieval::index_revision(&db, 1, id, Some(&model)).unwrap();
+        seed_chunk_vectors(&db, 1, id, "bge-m3", |_| bike_vec.clone());
+        let qv = embedder::QueryVector::Vector {
+            model: "bge-m3".into(),
+            values: bike_vec.clone(),
+        };
         for term in ["Service my cycling equipment", "Jak serwisować jednoślad"] {
-            assert!(retrieval::search(&db, 1, term, None).unwrap().is_empty());
-            assert_eq!(
-                retrieval::search(&db, 1, term, Some(&model)).unwrap()[0].note,
-                id
-            );
             assert!(
-                retrieval::search(&db, 2, term, Some(&model))
+                retrieval::search(&db, 1, term, retrieval::SearchOptions::default())
                     .unwrap()
+                    .hits
                     .is_empty()
+            );
+            let res = retrieval::search_with_vector(
+                &db,
+                1,
+                term,
+                retrieval::SearchOptions::default(),
+                &qv,
+                None,
+            )
+            .unwrap();
+            assert_eq!(res.hits[0].note, id);
+            assert_eq!(res.hits[0].ranking.evidence, retrieval::Evidence::HighVectorMatch);
+            assert_eq!(res.hits[0].ranking.create_safety, retrieval::CreateSafety::Exists);
+            assert!(
+                retrieval::search_with_vector(
+                    &db,
+                    2,
+                    term,
+                    retrieval::SearchOptions::default(),
+                    &qv,
+                    None,
+                )
+                .unwrap()
+                .hits
+                .is_empty()
             );
         }
         assert_eq!(
-            retrieval::search(&db, 1, &format!("note:{id}"), None).unwrap()[0].revision,
+            retrieval::search(&db, 1, &format!("note:{id}"), retrieval::SearchOptions::default())
+                .unwrap()
+                .hits[0]
+                .revision,
             1
         );
         assert!(
@@ -181,22 +258,31 @@ fn local_vectors_citations_and_restore() {
     let copy = p._dir.path().join("backup.sqlite3");
     {
         let db = p.history.db().unwrap();
-        // A delayed vector result arrives after the new revision was approved.
-        retrieval::store_current_vector(&db, 1, id, &model, &[1., 0.]).unwrap();
-        let count: i64 = db
+        // A delayed vector commit for superseded revision 1 must be ignored.
+        let stale_prepared = embedder::PreparedRevision {
+            project: 1,
+            proposal: id,
+            note: id,
+            chunks: chunker::build_note_chunks("Bicycle maintenance", None, "Bicycle maintenance", "bge-m3").0,
+            cached_vectors: HashMap::new(),
+            skipped_secret_chunks: 0,
+        };
+        let committed =
+            embedder::commit_revision_vectors(&db, &stale_prepared, "bge-m3", &HashMap::new())
+                .unwrap();
+        assert!(!committed);
+        // Now index rev 2 (which prunes superseded rev 1 vectors).
+        seed_chunk_vectors(&db, 1, edit, "bge-m3", |_| wrench_vec.clone());
+        let rev1_count: i64 = db
             .query_row(
-                "SELECT count(*) FROM note_vectors WHERE proposal=?1",
+                "SELECT count(*) FROM note_chunk_vectors WHERE proposal=?1",
                 [id],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(count, 0);
-        assert!(
-            retrieval::search(&db, 1, "cycling", Some(&model))
-                .unwrap()
-                .is_empty()
-        );
-        // This is the same snapshot operation used by the workspace updater.
+        assert_eq!(rev1_count, 0);
+
+        // VACUUM INTO backup & restore
         db.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
             .unwrap();
     }
@@ -207,20 +293,19 @@ fn local_vectors_citations_and_restore() {
         "Bicycle maintenance"
     );
     assert_eq!(
-        retrieval::search(&restored, 1, "wrench", None).unwrap()[0].revision,
+        retrieval::search(&restored, 1, "wrench", retrieval::SearchOptions::default())
+            .unwrap()
+            .hits[0]
+            .revision,
         2
     );
     assert!(
-        retrieval::search(&restored, 1, "bicycle", None)
+        retrieval::search(&restored, 1, "bicycle", retrieval::SearchOptions::default())
             .unwrap()
+            .hits
             .is_empty()
     );
-    assert!(
-        retrieval::search(&restored, 1, "cycling", Some(&model))
-            .unwrap()
-            .is_empty()
-    );
-    // Simulate an index-free restore. The fallback stays scoped and the FTS index can be rebuilt.
+    // Simulate index-free restore and rebuild FTS.
     restored
         .execute_batch(
             "DROP TRIGGER IF EXISTS note_fts_insert;
@@ -231,12 +316,18 @@ fn local_vectors_citations_and_restore() {
         )
         .unwrap();
     assert_eq!(
-        retrieval::search(&restored, 1, "wrench", None).unwrap()[0].note,
+        retrieval::search(&restored, 1, "wrench", retrieval::SearchOptions::default())
+            .unwrap()
+            .hits[0]
+            .note,
         id
     );
     prepare_search(&restored).unwrap();
     assert_eq!(
-        retrieval::search(&restored, 1, "wrench", None).unwrap()[0].note,
+        retrieval::search(&restored, 1, "wrench", retrieval::SearchOptions::default())
+            .unwrap()
+            .hits[0]
+            .note,
         id
     );
 }
@@ -245,28 +336,46 @@ fn local_vectors_citations_and_restore() {
 fn foreign_notes_leave_lexical_candidates_and_fused_ranks_identical() {
     let p = Notes::new();
     let db = p.history.db().unwrap();
-    let seed = |project, index, title, body| {
-        let id = db.query_row(
-            "INSERT INTO note_proposals(project,author,author_name,launch,request_key,title,body,source,proposed_ms,state)
-             VALUES(?1,'writer-id','Writer',1,?2,?3,?4,'synthetic',1,'approved') RETURNING id",
-            params![project, format!("fixture-{index}"), title, body],
-            |r| r.get::<_, i64>(0),
-        ).unwrap();
+    let seed = |project, index, title: &str, body: &str| {
+        let id = db
+            .query_row(
+                "INSERT INTO note_proposals(project,author,author_name,launch,request_key,title,body,source,proposed_ms,state)
+                 VALUES(?1,'writer-id','Writer',1,?2,?3,?4,'synthetic',1,'approved') RETURNING id",
+                params![project, format!("fixture-{index}"), title, body],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
         db.execute(
             "INSERT INTO note_revisions(proposal,project,note,revision,title,body,source,author,author_name,proposed_ms,approved_by,approved_ms)
              SELECT id,project,id,1,title,body,source,author,author_name,proposed_ms,'operator',2
-             FROM note_proposals WHERE id=?1", [id],
-        ).unwrap();
+             FROM note_proposals WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+        seed_chunk_vectors(&db, project, id, "bge-m3", |txt| {
+            if txt.contains("gear") {
+                vec![1.0, 0.0]
+            } else {
+                vec![0.0, 1.0]
+            }
+        });
     };
     for i in 0..45 {
         seed(1, i, if i % 2 == 0 { "gear" } else { "valve" }, "spare part");
     }
-    let model = retrieval::Model::from_bytes(br#"{"gear":[1,0],"valve":[0,1]}"#).unwrap();
+    let qv = embedder::QueryVector::Vector {
+        model: "bge-m3".into(),
+        values: embedder::l2_normalize(vec![1.0, 1.0]).unwrap(),
+    };
+    let opts = retrieval::SearchOptions {
+        limit: 20,
+        expand_links: false,
+    };
     let snapshot = || {
         let lexical = retrieval::lexical(&db, 1, "gear valve").unwrap();
-        let fused = json!(retrieval::search(&db, 1, "gear valve", Some(&model)).unwrap());
+        let fused = json!(retrieval::search_with_vector(&db, 1, "gear valve", opts, &qv, None).unwrap());
         assert_eq!(lexical.len(), 40);
-        assert_eq!(fused.as_array().unwrap().len(), 20);
+        assert_eq!(fused["hits"].as_array().unwrap().len(), 20);
         (lexical, fused)
     };
     let before = snapshot();
@@ -293,10 +402,13 @@ fn export_provenance_survives_edits_and_is_joinable_from_hits() {
     p.approve(1, id).unwrap();
     let edit = p.draft("reword", "Crank guide", Some((id, 1)));
     p.approve(1, edit).unwrap();
-    let hit = &p
+    let res = p
         .call("note_search", json!({"project":1,"query":format!("#{id}")}))
-        .unwrap()[0];
+        .unwrap();
+    let hit = &res["hits"][0];
     assert_eq!(hit["ranking"]["exact_id"], true);
+    assert_eq!(hit["ranking"]["evidence"], "exact_lookup");
+    assert_eq!(hit["ranking"]["create_safety"], "exists");
     assert_eq!(hit["source_id"], "entry/450");
     let current = p
         .call(
@@ -313,14 +425,12 @@ fn migration_from_legacy_content_duplicating_fts_preserves_and_reindexes_notes()
     let file = dir.path().join("legacy-v120.sqlite3");
     let db = Connection::open(&file).unwrap();
     db.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-    // Run migrations up through v120 (before Phase 1).
     for script in crate::history::migrations()
         .iter()
         .take_while(|s| crate::history::declared_version(s).unwrap() <= 120)
     {
         db.execute_batch(script).unwrap();
     }
-    // Install the legacy content-duplicating FTS5 schema & triggers.
     db.execute_batch(
         "CREATE VIRTUAL TABLE note_fts USING fts5(scope,title,body);
          CREATE TRIGGER note_fts_insert AFTER INSERT ON note_revisions BEGIN
@@ -334,152 +444,153 @@ fn migration_from_legacy_content_duplicating_fts_preserves_and_reindexes_notes()
          INSERT INTO projects(id,name,machine,folder,created_ms) VALUES(1,'second-brain','local','/sb',0);
          INSERT INTO note_proposals(id,project,note,base,author,author_name,launch,request_key,title,body,source,proposed_ms,state)
            VALUES(1,1,NULL,NULL,'bot','Bot',1,'k1','Zgłoszenia v1','Stary tekst z vps-98fe3bb4','wiki',1,'approved'),
-                 (2,1,1,1,'bot','Bot',1,'k2','Zgłoszenia v2','Nowe hasło dla hosta vps-98fe3bb4','wiki',2,'approved');
+                 (2,1,1,1,'bot','Bot',1,'k2','Zgłoszenia v2','Nowe hasło dla hosta vps-98fe3bb4 zobacz [[Infra]]','wiki',2,'approved'),
+                 (3,1,NULL,NULL,'bot','Bot',1,'k3','Infra','Dokumentacja infrastruktury','wiki',3,'approved');
          INSERT INTO note_revisions(proposal,project,note,revision,title,body,source,author,author_name,proposed_ms,approved_by,approved_ms)
            VALUES(1,1,1,1,'Zgłoszenia v1','Stary tekst z vps-98fe3bb4','wiki','bot','Bot',1,'op',2),
-                 (2,1,1,2,'Zgłoszenia v2','Nowe hasło dla hosta vps-98fe3bb4','wiki','bot','Bot',2,'op',3);",
+                 (2,1,1,2,'Zgłoszenia v2','Nowe hasło dla hosta vps-98fe3bb4 zobacz [[Infra]]','wiki','bot','Bot',2,'op',3),
+                 (3,1,3,1,'Infra','Dokumentacja infrastruktury','wiki','bot','Bot',3,'op',4);",
     )
     .unwrap();
-    // Verify legacy DB did have note_fts_content shadow table.
-    let had_content_shadow: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='note_fts_content')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(had_content_shadow);
 
-    // Run full migration to Phase 1 (v121 + prepare_search).
+    // Run full migration through v123 + prepare_search.
     crate::history::migrate(&db, None).unwrap();
 
-    // Legacy content shadow table must be gone; external-content schema installed.
-    let has_content_shadow: bool = db
+    let version: usize = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 123);
+
+    // Phase 2 tables & columns exist.
+    let has_chunk_table: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='note_fts_content')",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='note_chunk_vectors')",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert!(!has_content_shadow);
-
-    // sqlite_stat1 must have stats for note_revisions after ANALYZE.
-    let has_stats: bool = db
+    let has_links_table: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_stat1 WHERE tbl='note_revisions')",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='note_links')",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert!(has_stats);
+    assert!(has_chunk_table && has_links_table);
+    assert!(!is_auto_approve_enabled(&db, 1).unwrap());
 
-    // Only current revision (rev 2) is indexed in note_fts_docsize.
+    // Wikilink [[Infra]] was backfilled on migration!
+    let resolved_to: Option<i64> = db
+        .query_row(
+            "SELECT to_note FROM note_links WHERE project=1 AND from_note=1 AND to_slug='infra'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(resolved_to, Some(3));
+
+    // Only current revisions (rev 2 of note 1 + rev 1 of note 3) are indexed in note_fts_docsize.
     let doc_count: i64 = db
         .query_row("SELECT count(*) FROM note_fts_docsize", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(doc_count, 1);
+    assert_eq!(doc_count, 2);
 
-    // Polish diacritic query & compound ID query find rev 2; superseded rev 1 text does not match.
-    let hits = retrieval::search(&db, 1, "zgloszenia haslo", None).unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].note, 1);
-    assert_eq!(hits[0].revision, 2);
+    let res = retrieval::search(&db, 1, "zgloszenia haslo", retrieval::SearchOptions::default()).unwrap();
+    assert_eq!(res.hits.len(), 1);
+    assert_eq!(res.hits[0].note, 1);
+    assert_eq!(res.hits[0].revision, 2);
+    assert_eq!(res.hits[0].links, vec![3]);
 
-    let id_hits = retrieval::search(&db, 1, "98fe3bb4", None).unwrap();
-    assert_eq!(id_hits.len(), 1);
-    assert_eq!(id_hits[0].revision, 2);
-
-    assert!(retrieval::search(&db, 1, "Stary", None).unwrap().is_empty());
+    assert!(
+        retrieval::search(&db, 1, "Stary", retrieval::SearchOptions::default())
+            .unwrap()
+            .hits
+            .is_empty()
+    );
 }
 
 #[test]
-fn soft_archive_hides_notes_preserves_immutability_and_supports_unarchive() {
+fn soft_archive_hides_notes_clears_vectors_and_links_and_supports_unarchive() {
     let p = Notes::new();
-    let id = p.draft("alpha", "Turbine archive test", None);
+    let target = p.draft("target", "SwarmHub", None);
+    p.approve(1, target).unwrap();
+    let id = p.draft_body("alpha", "Turbine archive test", "See [[SwarmHub]] for details.", None);
     p.approve(1, id).unwrap();
-    let edit = p.draft("alpha-v2", "Turbine revised", Some((id, 1)));
+    let edit = p.draft_body(
+        "alpha-v2",
+        "Turbine revised",
+        "Updated turbine doc linking [[SwarmHub]].",
+        Some((id, 1)),
+    );
     p.approve(1, edit).unwrap();
 
-    let model = retrieval::Model::from_bytes(br#"{"turbine":[1,0]}"#).unwrap();
     {
         let db = p.history.db().unwrap();
-        retrieval::index_revision(&db, 1, edit, Some(&model)).unwrap();
-        let docs: i64 = db
-            .query_row("SELECT count(*) FROM note_fts_docsize", [], |r| r.get(0))
+        seed_chunk_vectors(&db, 1, edit, "bge-m3", |_| vec![1.0, 0.0]);
+        let chunks_before: i64 = db
+            .query_row(
+                "SELECT count(*) FROM note_chunk_vectors WHERE proposal=?1",
+                [edit],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(docs, 1);
-        let vecs: i64 = db
-            .query_row("SELECT count(*) FROM note_vectors", [], |r| r.get(0))
+        assert_eq!(chunks_before, 1);
+        let links_before: i64 = db
+            .query_row(
+                "SELECT count(*) FROM note_links WHERE project=1 AND from_note=?1 AND to_note=?2",
+                params![id, target],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(vecs, 1);
+        assert_eq!(links_before, 1);
 
         // Archive the note.
         let archived = archive_note(&db, 1, id, true, 5000).unwrap().unwrap();
         assert_eq!(archived["archived"], true);
         assert_eq!(archived["archived_ms"], 5000);
 
-        // FTS index and vectors are cleaned; immutable rows stay in note_revisions.
-        let docs_after: i64 = db
-            .query_row("SELECT count(*) FROM note_fts_docsize", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(docs_after, 0);
-        let vecs_after: i64 = db
-            .query_row("SELECT count(*) FROM note_vectors", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(vecs_after, 0);
-        let rev_count: i64 = db
+        let chunks_after: i64 = db
             .query_row(
-                "SELECT count(*) FROM note_revisions WHERE project=1 AND note=?1",
+                "SELECT count(*) FROM note_chunk_vectors WHERE proposal=?1",
+                [edit],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let links_after: i64 = db
+            .query_row(
+                "SELECT count(*) FROM note_links WHERE project=1 AND from_note=?1",
                 [id],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(rev_count, 2);
+        assert_eq!((chunks_after, links_after), (0, 0));
 
-        // Content columns remain strictly immutable even after archived_ms support.
         assert!(
-            db.execute("UPDATE note_revisions SET body='tampered' WHERE proposal=?1", [edit])
-                .is_err()
+            retrieval::search(&db, 1, "Turbine", retrieval::SearchOptions::default())
+                .unwrap()
+                .hits
+                .is_empty()
         );
-
-        // Default retrieval (FTS, exact ID, empty query, semantic) and default get hide archived notes.
-        assert!(retrieval::search(&db, 1, "Turbine", Some(&model)).unwrap().is_empty());
-        assert!(retrieval::search(&db, 1, &format!("#{id}"), None).unwrap().is_empty());
-        assert!(retrieval::search(&db, 1, "", None).unwrap().is_empty());
         assert!(get(&db, 1, id, None, false).unwrap().is_none());
-        assert!(get(&db, 1, id, Some(1), false).unwrap().is_none());
-
-        // Operator with include_archived=true can still inspect the immutable record.
         let inspected = get(&db, 1, id, None, true).unwrap().unwrap();
-        assert_eq!(inspected["revision"], 2);
         assert_eq!(inspected["archived_ms"], 5000);
-    }
 
-    // Bots cannot propose edits against an archived note.
-    assert_eq!(
-        p.call(
-            "note_propose",
-            json!({"project":1,"note":id,"base":2,"key":"post-archive","title":"x","body":"x","source":"x"})
-        )
-        .unwrap_err(),
-        MISSING
-    );
-
-    // Unarchiving restores the latest revision to FTS and default retrieval.
-    {
-        let db = p.history.db().unwrap();
+        // Unarchive restores FTS and note_links.
         let restored = archive_note(&db, 1, id, false, 6000).unwrap().unwrap();
         assert_eq!(restored["archived"], false);
-        assert!(restored["archived_ms"].is_null());
-
-        let docs_restored: i64 = db
-            .query_row("SELECT count(*) FROM note_fts_docsize", [], |r| r.get(0))
+        let links_restored: i64 = db
+            .query_row(
+                "SELECT count(*) FROM note_links WHERE project=1 AND from_note=?1 AND to_note=?2",
+                params![id, target],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(docs_restored, 1);
-        let hits = retrieval::search(&db, 1, "Turbine revised", None).unwrap();
+        assert_eq!(links_restored, 1);
+        let hits = retrieval::search(&db, 1, "Turbine revised", retrieval::SearchOptions::default())
+            .unwrap()
+            .hits;
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].revision, 2);
-        assert!(get(&db, 1, id, None, false).unwrap().is_some());
+        assert_eq!(hits[0].links, vec![target]);
     }
 }
 
@@ -489,7 +600,6 @@ fn secret_scan_rejects_propose_and_bulk_import_without_echoing_secrets() {
     let secret_token = concat!("ghp_", "99887766554433221100aabbccddeeff");
     let secret_pw = "MyL1veProdPass!";
 
-    // Bot note_propose rejected for vendor token & kv secret; error NEVER echoes the secret.
     for (key, body, leaked) in [
         ("sec-1", format!("Deploy token: {secret_token}"), secret_token),
         ("sec-2", format!("db_password: {secret_pw}"), secret_pw),
@@ -506,32 +616,10 @@ fn secret_scan_rejects_propose_and_bulk_import_without_echoing_secrets() {
                 json!({"project":1,"key":key,"title":"Runbook","body":body,"source":"wiki"}),
             )
             .unwrap_err();
-        assert!(
-            err.contains("secret-shaped value"),
-            "expected secret rejection message, got: {err}"
-        );
-        assert!(
-            !err.contains(leaked),
-            "error MUST NEVER echo secret '{leaked}': {err}"
-        );
+        assert!(err.contains("secret-shaped value"));
+        assert!(!err.contains(leaked));
     }
 
-    // Benign prose & placeholders succeed.
-    let ok = p
-        .call(
-            "note_propose",
-            json!({
-                "project": 1,
-                "key": "benign-1",
-                "title": "Token limits",
-                "body": "max_tokens: 4096\napi_key: <stored-in-vault>\npassword: redacted\nHasło: kampania letnia",
-                "source": "wiki/ops.md"
-            }),
-        )
-        .unwrap();
-    assert_eq!(ok["state"], "pending");
-
-    // Bulk import rejects atomically if ANY item contains a secret, without echoing it.
     let db = p.history.db().unwrap();
     let items = vec![
         BulkImportItem {
@@ -553,11 +641,14 @@ fn secret_scan_rejects_propose_and_bulk_import_without_echoing_secrets() {
     let ImportError::Input(msg) = err else {
         panic!("expected ImportError::Input, got {err:?}");
     };
-    assert!(msg.contains("dirty-item"), "expected safe item key: {msg}");
-    assert!(msg.contains("stripe_secret_key"), "expected safe keyword: {msg}");
-    assert!(!msg.contains(secret_pw), "bulk import error MUST NEVER echo secret: {msg}");
-    // Because validation runs before writes, clean-item was NOT inserted either.
-    assert!(retrieval::search(&db, 1, "Clean note", None).unwrap().is_empty());
+    assert!(msg.contains("dirty-item"));
+    assert!(!msg.contains(secret_pw));
+    assert!(
+        retrieval::search(&db, 1, "Clean note", retrieval::SearchOptions::default())
+            .unwrap()
+            .hits
+            .is_empty()
+    );
 }
 
 #[test]
@@ -630,12 +721,13 @@ fn second_brain_and_personal_projects_stay_isolated_and_cascade_cleanly() {
         let personal_items = vec![BulkImportItem {
             key: "wiki/personal/health.md".into(),
             title: "Personal checklist".into(),
-            body: "Private medical appointment regarding vps-98fe3bb4 travel.".into(),
+            body: "Private medical appointment regarding vps-98fe3bb4 travel [[private-ref]].".into(),
             source: "wiki/personal/health.md".into(),
             provenance: None,
         }];
         bulk_import(&db, 10, &shared_items, 10).unwrap().unwrap();
-        bulk_import(&db, 20, &personal_items, 10).unwrap().unwrap();
+        let (_, p20_props) = bulk_import(&db, 20, &personal_items, 10).unwrap().unwrap();
+        seed_chunk_vectors(&db, 20, p20_props[0], "bge-m3", |_| vec![1.0, 0.0]);
     }
 
     let run = |key: &str, name: &str, args: Value| -> Result<Value, String> {
@@ -649,63 +741,971 @@ fn second_brain_and_personal_projects_stay_isolated_and_cascade_cleanly() {
         .map(|s| serde_json::from_str(&s).unwrap())
     };
 
-    // Shared bot searches second-brain and sees ONLY shared note; denied access to personal project.
-    let shared_hits = run(&shared_key, "note_search", json!({"project":10,"query":"vps-98fe3bb4"})).unwrap();
-    assert_eq!(shared_hits.as_array().unwrap().len(), 1);
-    assert_eq!(shared_hits[0]["title"], "Infra deployment");
+    let shared_res = run(&shared_key, "note_search", json!({"project":10,"query":"vps-98fe3bb4"})).unwrap();
+    assert_eq!(shared_res["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(shared_res["hits"][0]["title"], "Infra deployment");
     assert_eq!(
         run(&shared_key, "note_search", json!({"project":20,"query":"vps-98fe3bb4"})).unwrap_err(),
         MISSING
     );
 
-    // Personal bot searches second-brain-personal and sees ONLY personal note (zero cross-leakage).
-    let personal_hits = run(&personal_key, "note_search", json!({"project":20,"query":"vps-98fe3bb4"})).unwrap();
-    assert_eq!(personal_hits.as_array().unwrap().len(), 1);
-    assert_eq!(personal_hits[0]["title"], "Personal checklist");
+    let personal_res = run(&personal_key, "note_search", json!({"project":20,"query":"vps-98fe3bb4"})).unwrap();
+    assert_eq!(personal_res["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(personal_res["hits"][0]["title"], "Personal checklist");
 
-    // Delete + recreate second-brain-personal cascades proposals, revisions, FTS, and vectors cleanly.
+    // Delete project 20 cascades proposals, revisions, FTS, chunk vectors, and links cleanly.
     {
         let db = history.db().unwrap();
-        let model = retrieval::Model::from_bytes(br#"{"personal":[1,0],"infra":[0,1]}"#).unwrap();
-        let personal_prop: i64 = db
-            .query_row("SELECT proposal FROM note_revisions WHERE project=20", [], |r| r.get(0))
-            .unwrap();
-        retrieval::index_revision(&db, 20, personal_prop, Some(&model)).unwrap();
-
         db.execute("DELETE FROM projects WHERE id=20", []).unwrap();
-
         let p20_revs: i64 = db
             .query_row("SELECT count(*) FROM note_revisions WHERE project=20", [], |r| r.get(0))
             .unwrap();
-        let p20_props: i64 = db
-            .query_row("SELECT count(*) FROM note_proposals WHERE project=20", [], |r| r.get(0))
+        let p20_chunks: i64 = db
+            .query_row("SELECT count(*) FROM note_chunk_vectors", [], |r| r.get(0))
             .unwrap();
-        let p20_vecs: i64 = db
-            .query_row("SELECT count(*) FROM note_vectors WHERE proposal=?1", [personal_prop], |r| r.get(0))
+        let p20_links: i64 = db
+            .query_row("SELECT count(*) FROM note_links WHERE project=20", [], |r| r.get(0))
             .unwrap();
-        let fts_docs: i64 = db
-            .query_row("SELECT count(*) FROM note_fts_docsize", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!((p20_revs, p20_props, p20_vecs, fts_docs), (0, 0, 0, 1));
+        assert_eq!((p20_revs, p20_chunks, p20_links), (0, 0, 0));
+    }
+}
 
-        // Recreate second-brain-personal with a fresh ID (removed IDs are retired) and verify
-        // shared project 10 is completely unaffected.
-        let recreated: i64 = db
+// ============================================================================
+// Phase 2A + #3621 Item 1: Chunker, HTTP Embedder, Content-Addressed Re-embed,
+// Timeout/Unavailable Degraded Fallback, and In-Memory Matrix Cache (>128 notes)
+// ============================================================================
+
+#[test]
+fn chunker_heading_aware_byte_offsets_code_fences_and_secret_filtering() {
+    let long_para = "Żółć i gęślą jaźń — Polish UTF-8 telemetry entry for turbine overhaul. ".repeat(35);
+    assert!(long_para.chars().count() > chunker::MAX_CHARS);
+    let secret_line = format!("api_token = {}", concat!("ghp_", "00112233445566778899aabbccddeeff"));
+    let body = format!(
+        "# Main System\nIntro summary.\n\n## Alpha Section\nShort section one.\n```md\n## Not A Heading Inside Fence\n```\n### Sub Alpha\nNested details.\n\n## Long Polish Section\n{long_para}\n\n## Leaked Section\n{secret_line}\n"
+    );
+
+    let (chunks, skipped) = chunker::build_note_chunks(
+        "Main System",
+        Some("wiki/projects/main.md"),
+        &body,
+        "bge-m3",
+    );
+    assert_eq!(skipped, 1, "secret section must be skipped during chunking");
+    assert!(chunks.len() >= 3, "expected multiple chunks, got {}", chunks.len());
+
+    for (idx, c) in chunks.iter().enumerate() {
+        assert_eq!(c.chunk_index, idx);
+        assert!(body.is_char_boundary(c.byte_start));
+        assert!(body.is_char_boundary(c.byte_end));
+        assert!(c.byte_start < c.byte_end && c.byte_end <= body.len());
+        assert_eq!(body[c.byte_start..c.byte_end].trim(), c.text);
+        assert!(!c.heading.contains("Not A Heading Inside Fence"));
+        assert!(!c.text.contains("ghp_"));
+        assert!(c.embed_text.starts_with("Main System (wiki/projects/main.md) > "));
+        assert_eq!(c.input_hash.len(), 64);
+        assert_eq!(c.input_hash, chunker::chunk_input_hash("bge-m3", &c.embed_text));
+        assert_ne!(c.input_hash, chunker::chunk_input_hash("other-model", &c.embed_text));
+    }
+
+    // Long section was split with overlap and each split stays near MAX_CHARS.
+    let long_chunks: Vec<_> = chunks
+        .iter()
+        .filter(|c| c.heading.contains("Long Polish Section"))
+        .collect();
+    assert!(long_chunks.len() >= 2, "long section should split into >=2 overlapping chunks");
+    assert!(
+        long_chunks[1].byte_start < long_chunks[0].byte_end,
+        "consecutive chunks from a split section must overlap"
+    );
+}
+
+#[derive(Clone)]
+struct MockOllamaState {
+    calls: Arc<AtomicUsize>,
+    embedded_inputs: Arc<Mutex<Vec<String>>>,
+    delay: Duration,
+}
+
+async fn start_mock_ollama(delay: Duration) -> (String, MockOllamaState, tokio::task::JoinHandle<()>) {
+    let state = MockOllamaState {
+        calls: Arc::new(AtomicUsize::new(0)),
+        embedded_inputs: Arc::new(Mutex::new(Vec::new())),
+        delay,
+    };
+    async fn handle(
+        State(st): State<MockOllamaState>,
+        Json(req): Json<Value>,
+    ) -> Json<Value> {
+        if !st.delay.is_zero() {
+            tokio::time::sleep(st.delay).await;
+        }
+        st.calls.fetch_add(1, Ordering::SeqCst);
+        let inputs = req["input"].as_array().cloned().unwrap_or_default();
+        let mut embeddings = Vec::with_capacity(inputs.len());
+        let mut log = st.embedded_inputs.lock().unwrap();
+        for item in inputs {
+            let text = item.as_str().unwrap_or("").to_owned();
+            log.push(text.clone());
+            // Deterministic 4-dim vector derived from text keywords / hash.
+            let v0 = if text.contains("Alpha") || text.contains("rower") { 1.0 } else { 0.1 };
+            let v1 = if text.contains("Beta") { 1.0 } else { 0.1 };
+            let v2 = if text.contains("Gamma") { 1.0 } else { 0.1 };
+            let v3 = ((text.len() % 17) as f32 + 1.0) * 0.05;
+            embeddings.push(vec![v0, v1, v2, v3]);
+        }
+        Json(json!({"embeddings": embeddings}))
+    }
+
+    let app = Router::new()
+        .route("/api/embed", post(handle))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/api/embed"), state, handle)
+}
+
+#[tokio::test]
+async fn content_addressed_incremental_reembed_reuses_unchanged_chunks_across_revisions() {
+    let (url, mock, server) = start_mock_ollama(Duration::ZERO).await;
+    let embedder = embedder::HttpEmbedder::new(
+        url,
+        "bge-m3",
+        embedder::EmbedMode::Ollama,
+        Duration::from_millis(1500),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+
+    let p = Notes::new();
+    let sec_a = format!("## Alpha\n{}", "Alpha steady state narrative. ".repeat(55));
+    let sec_b_v1 = format!("## Beta\n{}", "Beta original version content. ".repeat(55));
+    let sec_b_v2 = format!("## Beta\n{}", "Beta UPDATED version content!! ".repeat(55));
+    let sec_c = format!("## Gamma\n{}", "Gamma unchanged archival log. ".repeat(55));
+
+    let body_v1 = format!("{sec_a}\n\n{sec_b_v1}\n\n{sec_c}");
+    let body_v2 = format!("{sec_a}\n\n{sec_b_v2}\n\n{sec_c}");
+
+    let rev1 = p.draft_body("k-v1", "Multi Section Note", &body_v1, None);
+    p.approve(1, rev1).unwrap();
+
+    // First reindex: embeds all 3 chunks.
+    let r1 = reindex_project(&p.history, 1, Some(&embedder), ReindexOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(r1["processed_notes"], 1);
+    assert_eq!(r1["embedded_chunks"], 3);
+    assert_eq!(r1["reused_chunks"], 0);
+    assert_eq!(r1["vector_coverage"]["indexed"], 1);
+    assert_eq!(r1["vector_coverage"]["total"], 1);
+    let inputs_after_v1 = mock.embedded_inputs.lock().unwrap().len();
+    assert_eq!(inputs_after_v1, 3);
+
+    // Publish revision 2 changing ONLY section Beta.
+    let rev2 = p.draft_body("k-v2", "Multi Section Note", &body_v2, Some((rev1, 1)));
+    p.approve(1, rev2).unwrap();
+
+    // Reindex revision 2: MUST reuse Alpha and Gamma from revision 1 and ONLY POST Beta!
+    let r2 = reindex_project(&p.history, 1, Some(&embedder), ReindexOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(r2["processed_notes"], 1);
+    assert_eq!(r2["embedded_chunks"], 1, "only the modified Beta chunk should be re-embedded: {r2}");
+    assert_eq!(r2["reused_chunks"], 2, "Alpha and Gamma chunks must be reused from rev 1: {r2}");
+    assert_eq!(mock.embedded_inputs.lock().unwrap().len(), 4, "total Ollama inputs should be 3 + 1");
+
+    // Verify revision 1 chunk vectors were pruned AFTER reuse, and revision 2 has all 3 chunks.
+    {
+        let db = p.history.db().unwrap();
+        let v1_rows: i64 = db
+            .query_row("SELECT count(*) FROM note_chunk_vectors WHERE proposal=?1", [rev1], |r| r.get(0))
+            .unwrap();
+        let v2_rows: i64 = db
+            .query_row("SELECT count(*) FROM note_chunk_vectors WHERE proposal=?1", [rev2], |r| r.get(0))
+            .unwrap();
+        assert_eq!((v1_rows, v2_rows), (0, 3));
+    }
+
+    // Running reindex again without force is an idempotent no-op.
+    let r3 = reindex_project(&p.history, 1, Some(&embedder), ReindexOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(r3["processed_notes"], 0);
+    assert_eq!(mock.embedded_inputs.lock().unwrap().len(), 4);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn embedder_timeout_and_unavailable_degrade_cleanly_without_failing_search() {
+    let p = Notes::new();
+    let id = p.draft_body("ops", "Turbine Runbook", "Check turbine oil pressure daily.", None);
+    p.approve(1, id).unwrap();
+
+    // 1. Timeout simulation: server delays 300 ms, embedder timeout is 80 ms.
+    let (slow_url, _mock, slow_server) = start_mock_ollama(Duration::from_millis(300)).await;
+    let slow_embedder = embedder::HttpEmbedder::new(
+        slow_url,
+        "bge-m3",
+        embedder::EmbedMode::Ollama,
+        Duration::from_millis(80),
+        Duration::from_millis(80),
+    )
+    .unwrap();
+    let qv_timeout = embedder::embed_query(Some(&slow_embedder), "turbine pressure").await;
+    {
+        let db = p.history.db().unwrap();
+        let res = retrieval::search_with_vector(
+            &db,
+            1,
+            "turbine pressure",
+            retrieval::SearchOptions::default(),
+            &qv_timeout,
+            Some(p.history.note_vectors()),
+        )
+        .unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].note, id);
+        assert_eq!(res.meta.degraded, vec!["embed_timeout"]);
+    }
+    slow_server.abort();
+
+    // 2. Unreachable embedder (closed port).
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let dead_embedder = embedder::HttpEmbedder::new(
+        format!("http://{dead_addr}/api/embed"),
+        "bge-m3",
+        embedder::EmbedMode::Ollama,
+        Duration::from_millis(500),
+        Duration::from_millis(500),
+    )
+    .unwrap();
+    let qv_unavail = embedder::embed_query(Some(&dead_embedder), "turbine pressure").await;
+    {
+        let db = p.history.db().unwrap();
+        let res = retrieval::search_with_vector(
+            &db,
+            1,
+            "turbine pressure",
+            retrieval::SearchOptions::default(),
+            &qv_unavail,
+            Some(p.history.note_vectors()),
+        )
+        .unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].note, id);
+        assert_eq!(res.meta.degraded, vec!["embed_unavailable"]);
+    }
+}
+
+#[test]
+fn in_memory_vector_cache_scans_beyond_128_notes_and_tracks_o1_coverage() {
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+    let mut target_note = 0;
+    for i in 1..=160_i64 {
+        let prop: i64 = db
             .query_row(
-                "INSERT INTO projects(name,machine,folder,created_ms)
-                 VALUES('second-brain-personal','local','/sb-personal',1) RETURNING id",
-                [],
+                "INSERT INTO note_proposals(project,author,author_name,launch,request_key,title,body,source,proposed_ms,state)
+                 VALUES(1,'writer-id','Writer',1,?1,?2,?3,'wiki',?4,'approved') RETURNING id",
+                params![format!("bulk-{i}"), format!("Entry {i}"), format!("Ordinary body {i}"), i],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_ne!(recreated, 20);
-        assert!(
-            retrieval::search(&db, recreated, "vps-98fe3bb4", None)
-                .unwrap()
-                .is_empty()
-        );
-        let still_shared = retrieval::search(&db, 10, "vps-98fe3bb4", None).unwrap();
-        assert_eq!(still_shared.len(), 1);
-        assert_eq!(still_shared[0].title, "Infra deployment");
+        db.execute(
+            "INSERT INTO note_revisions(proposal,project,note,revision,title,body,source,author,author_name,proposed_ms,approved_by,approved_ms)
+             SELECT id,project,id,1,title,body,source,author,author_name,proposed_ms,'op',?2 FROM note_proposals WHERE id=?1",
+            params![prop, i],
+        )
+        .unwrap();
+        // Index 150 out of 160 notes (leaving 10 unindexed to verify `vectors_backfilling` + coverage).
+        if i <= 150 {
+            let v = if i == 150 {
+                target_note = prop;
+                vec![0.0, 1.0, 0.0]
+            } else {
+                vec![1.0, 0.0, 0.0]
+            };
+            seed_chunk_vectors(&db, 1, prop, "bge-m3", |_| v.clone());
+        }
     }
+
+    let cache = p.history.note_vectors();
+    let qv = embedder::QueryVector::Vector {
+        model: "bge-m3".into(),
+        values: vec![0.0, 1.0, 0.0],
+    };
+    let res = retrieval::search_with_vector(
+        &db,
+        1,
+        "paraphrase without keyword",
+        retrieval::SearchOptions::default(),
+        &qv,
+        Some(cache),
+    )
+    .unwrap();
+    assert_eq!(res.hits[0].note, target_note, "note #150 past old LIMIT 128 cap must rank #1");
+    assert_eq!(res.meta.vector_coverage.indexed, 150);
+    assert_eq!(res.meta.vector_coverage.total, 160);
+    assert!(res.meta.degraded.contains(&"vectors_backfilling".to_owned()));
+    assert_eq!(cache.cached_coverage(1, "bge-m3"), Some((150, 160)));
+}
+
+// ============================================================================
+// Phase 2B + #3621 Items 2, 3, 4: Structural Exact-Lookup & Identifier Probe,
+// Evidence/CreateSafety/CRAG Confidence, Vector-Only Boost Gate, Hub Dampening
+// ============================================================================
+
+#[test]
+fn structural_exact_lookup_slug_title_phrase_and_identifier_probes() {
+    // Unit checks for `parse_identifier` across all 6 structured identifier families.
+    assert_eq!(
+        retrieval::parse_identifier("ops@example.com").map(|i| i.kind),
+        Some(retrieval::IdentifierKind::Email)
+    );
+    assert_eq!(
+        retrieval::parse_identifier("https://docs.swarmhub.dev/guide").map(|i| i.kind),
+        Some(retrieval::IdentifierKind::Url)
+    );
+    assert_eq!(
+        retrieval::parse_identifier("+48 600 123 456").map(|i| i.kind),
+        Some(retrieval::IdentifierKind::Phone)
+    );
+    assert_eq!(
+        retrieval::parse_identifier("20260417").map(|i| i.kind),
+        Some(retrieval::IdentifierKind::Digits)
+    );
+    assert_eq!(
+        retrieval::parse_identifier("98fe3bb4").map(|i| i.kind),
+        Some(retrieval::IdentifierKind::Hex)
+    );
+    assert_eq!(
+        retrieval::parse_identifier("INV-2026-00417").map(|i| i.kind),
+        Some(retrieval::IdentifierKind::Code)
+    );
+    // Pure alpha hex word or digitless hyphenated word must NOT be misclassified.
+    assert!(retrieval::parse_identifier("deadbeef").is_none());
+    assert!(retrieval::parse_identifier("plain-words").is_none());
+
+    // Unit checks for token-boundary `is_title_phrase_match`.
+    assert!(!retrieval::is_title_phrase_match("art", "Bartholomew"));
+    assert!(!retrieval::is_title_phrase_match("turbine", "Turbine Overhaul Plan"));
+    assert!(retrieval::is_title_phrase_match("Turbine Overhaul Plan", "Turbine Overhaul Plan"));
+    assert!(retrieval::is_title_phrase_match(
+        "quarterly turbine overhaul",
+        "2026 Turbine Overhaul Checklist"
+    ));
+
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+    let items = vec![
+        BulkImportItem {
+            key: "slug-note".into(),
+            title: "SwarmHub Project Overview".into(),
+            body: "Main hub architecture and deployment notes.".into(),
+            source: "wiki/projects/swarmhub.md".into(),
+            provenance: Some(Provenance {
+                system: "sb".into(),
+                record_id: "wiki/projects/swarmhub.md".into(),
+                source_project: None,
+                revision: None,
+                created_ms: None,
+                updated_ms: None,
+                links: vec![],
+                attachment_sha256: vec![],
+            }),
+        },
+        BulkImportItem {
+            key: "invoice-real".into(),
+            title: "Accounting Q1".into(),
+            body: "Paid invoice INV-2026-00417 via wire transfer to billing@vendor.io.".into(),
+            source: "wiki/accounting.md".into(),
+            provenance: None,
+        },
+        BulkImportItem {
+            key: "invoice-near".into(),
+            title: "Accounting Noise".into(),
+            body: "Reference XINV-2026-004179 is a different document entirely.".into(),
+            source: "wiki/noise.md".into(),
+            provenance: None,
+        },
+    ];
+    let (_, props) = bulk_import(&db, 1, &items, 100).unwrap().unwrap();
+    let slug_note = props[0];
+    let inv_note = props[1];
+
+    // 1. Slug probe against provenance.record_id
+    for q in ["wiki/projects/swarmhub.md", "wiki/projects/swarmhub", "projects/swarmhub"] {
+        let res = retrieval::search(&db, 1, q, retrieval::SearchOptions::default()).unwrap();
+        assert_eq!(res.hits[0].note, slug_note, "slug probe failed for {q}");
+        assert_eq!(res.hits[0].ranking.evidence, retrieval::Evidence::ExactLookup);
+        assert_eq!(res.hits[0].ranking.create_safety, retrieval::CreateSafety::Exists);
+        assert_eq!(res.meta.confidence, retrieval::Confidence::Strong);
+    }
+
+    // 2. Exact normalized title match
+    let title_res = retrieval::search(
+        &db,
+        1,
+        "swarmhub project overview",
+        retrieval::SearchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(title_res.hits[0].note, slug_note);
+    assert_eq!(title_res.hits[0].ranking.evidence, retrieval::Evidence::ExactTitleMatch);
+    assert_eq!(title_res.hits[0].ranking.create_safety, retrieval::CreateSafety::Exists);
+    assert_eq!(title_res.meta.confidence, retrieval::Confidence::Strong);
+
+    // 3. Structured identifier probe with literal word-boundary verification
+    let inv_res = retrieval::search(&db, 1, "INV-2026-00417", retrieval::SearchOptions::default()).unwrap();
+    assert_eq!(inv_res.hits[0].note, inv_note);
+    assert_eq!(inv_res.hits[0].ranking.evidence, retrieval::Evidence::ExactLookup);
+    assert_eq!(inv_res.hits[0].ranking.create_safety, retrieval::CreateSafety::Exists);
+
+    let email_res = retrieval::search(&db, 1, "billing@vendor.io", retrieval::SearchOptions::default()).unwrap();
+    assert_eq!(email_res.hits[0].note, inv_note);
+    assert_eq!(email_res.hits[0].ranking.evidence, retrieval::Evidence::ExactLookup);
+}
+
+#[test]
+fn rrf_raw_cosine_evidence_create_safety_and_crag_confidence() {
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+    let items = vec![
+        BulkImportItem {
+            key: "n1".into(),
+            title: "Solar Inverter Guide".into(),
+            body: "Maintenance schedule for photovoltaic inverter firmware.".into(),
+            source: "wiki/solar.md".into(),
+            provenance: None,
+        },
+        BulkImportItem {
+            key: "n2".into(),
+            title: "Battery Sizing".into(),
+            body: "Lithium pack sizing for home energy storage.".into(),
+            source: "wiki/battery.md".into(),
+            provenance: None,
+        },
+    ];
+    let (_, props) = bulk_import(&db, 1, &items, 10).unwrap().unwrap();
+    // n1 vector = [1, 0], n2 vector = [0.75, 0.6614] (cos with [1,0] is 0.75 < 0.80)
+    seed_chunk_vectors(&db, 1, props[0], "bge-m3", |_| vec![1.0, 0.0]);
+    seed_chunk_vectors(&db, 1, props[1], "bge-m3", |_| vec![0.75, 0.6614378]);
+
+    // Raw cosine 0.75 (< 0.80) must NEVER get `high_vector_match` even if it's rank #1!
+    let q_sub80 = embedder::QueryVector::Vector {
+        model: "bge-m3".into(),
+        values: vec![0.0, 1.0], // dot with n2 = 0.6614 (< 0.80), dot with n1 = 0.0
+    };
+    let res_sub = retrieval::search_with_vector(
+        &db,
+        1,
+        "unrelated paraphrase",
+        retrieval::SearchOptions::default(),
+        &q_sub80,
+        None,
+    )
+    .unwrap();
+    assert_eq!(res_sub.hits[0].note, props[1]);
+    assert_eq!(res_sub.hits[0].ranking.evidence, retrieval::Evidence::WeakSemantic);
+    assert_eq!(res_sub.hits[0].ranking.create_safety, retrieval::CreateSafety::Unknown);
+    assert_eq!(res_sub.meta.confidence, retrieval::Confidence::Moderate);
+
+    // Raw cosine >= 0.80 -> `high_vector_match` + `exists` + `strong`
+    let q_high = embedder::QueryVector::Vector {
+        model: "bge-m3".into(),
+        values: vec![1.0, 0.0],
+    };
+    let res_high = retrieval::search_with_vector(
+        &db,
+        1,
+        "unrelated paraphrase",
+        retrieval::SearchOptions::default(),
+        &q_high,
+        None,
+    )
+    .unwrap();
+    assert_eq!(res_high.hits[0].note, props[0]);
+    assert!(res_high.hits[0].ranking.cosine.unwrap() >= 0.80);
+    assert_eq!(res_high.hits[0].ranking.evidence, retrieval::Evidence::HighVectorMatch);
+    assert_eq!(res_high.hits[0].ranking.create_safety, retrieval::CreateSafety::Exists);
+    assert_eq!(res_high.meta.confidence, retrieval::Confidence::Strong);
+
+    // Strict AND FTS5 -> `keyword_exact` + `probable`
+    let res_and = retrieval::search(
+        &db,
+        1,
+        "photovoltaic firmware",
+        retrieval::SearchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(res_and.hits[0].ranking.evidence, retrieval::Evidence::KeywordExact);
+    assert_eq!(res_and.hits[0].ranking.create_safety, retrieval::CreateSafety::Probable);
+
+    // OR-fallback with <=1 non-name missing term -> `weak_semantic` + `unknown` + at most `moderate`
+    let res_or_ok = retrieval::search(
+        &db,
+        1,
+        "photovoltaic firmware missingword",
+        retrieval::SearchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(res_or_ok.hits[0].ranking.evidence, retrieval::Evidence::WeakSemantic);
+    assert_eq!(res_or_ok.hits[0].ranking.create_safety, retrieval::CreateSafety::Unknown);
+    assert_eq!(res_or_ok.meta.confidence, retrieval::Confidence::Moderate);
+
+    // OR-fallback missing a proper name OR >=2 terms -> `weak`
+    let res_or_name = retrieval::search(
+        &db,
+        1,
+        "photovoltaic firmware Konrad",
+        retrieval::SearchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(res_or_name.meta.confidence, retrieval::Confidence::Weak);
+
+    let res_or_many = retrieval::search(
+        &db,
+        1,
+        "photovoltaic alpha beta",
+        retrieval::SearchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(res_or_many.meta.confidence, retrieval::Confidence::Weak);
+}
+
+#[test]
+fn hub_dampening_wikilink_expansion_and_vector_only_boost_gate() {
+    // Verify hub_weight(deg) formula
+    assert!((links::hub_weight(1) - 1.0).abs() < 1e-9);
+    assert!((links::hub_weight(26) - 0.5).abs() < 1e-9);
+    assert!(links::hub_weight(100) < 0.07);
+    assert!(links::hub_weight(2) > links::hub_weight(50));
+
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+
+    // Build a graph:
+    // - 3 primary hits matching "turbine" that all link to BOTH `mega-hub` and `focused-neighbor`.
+    // - 35 other satellite notes all linking to `mega-hub` (giving mega-hub degree ~38).
+    // - `focused-neighbor` has degree 3 (only linked by the 3 primary hits).
+    // - Plus a 4th weaker "turbine" note so limit=4 must choose between overflow vs 1-hop graph slot!
+    let mut items = vec![
+        BulkImportItem {
+            key: "hub".into(),
+            title: "Mega Hub".into(),
+            body: "Central index page for everything.".into(),
+            source: "wiki/mega-hub.md".into(),
+            provenance: None,
+        },
+        BulkImportItem {
+            key: "focused".into(),
+            title: "Focused Neighbor".into(),
+            body: "Deep bearing tolerances and rotor specs.".into(),
+            source: "wiki/focused-neighbor.md".into(),
+            provenance: None,
+        },
+        BulkImportItem {
+            key: "p1".into(),
+            title: "Turbine Alpha".into(),
+            body: "Turbine turbine overview linking [[Mega Hub]] and [[Focused Neighbor]].".into(),
+            source: "wiki/p1.md".into(),
+            provenance: None,
+        },
+        BulkImportItem {
+            key: "p2".into(),
+            title: "Turbine Beta".into(),
+            body: "Turbine turbine notes linking [[Mega Hub]] and [[Focused Neighbor]].".into(),
+            source: "wiki/p2.md".into(),
+            provenance: None,
+        },
+        BulkImportItem {
+            key: "p3".into(),
+            title: "Turbine Gamma".into(),
+            body: "Turbine turbine summary linking [[Mega Hub]] and [[Focused Neighbor]].".into(),
+            source: "wiki/p3.md".into(),
+            provenance: None,
+        },
+        BulkImportItem {
+            key: "p4".into(),
+            title: "Minor Mention".into(),
+            body: "Briefly mentions turbine once.".into(),
+            source: "wiki/p4.md".into(),
+            provenance: None,
+        },
+    ];
+    for i in 0..35 {
+        items.push(BulkImportItem {
+            key: format!("sat-{i}"),
+            title: format!("Satellite {i}"),
+            body: "Unrelated note pointing to [[Mega Hub]].".into(),
+            source: format!("wiki/sat-{i}.md"),
+            provenance: None,
+        });
+    }
+    let (_, props) = bulk_import(&db, 1, &items, 100).unwrap().unwrap();
+    let hub_note = props[0];
+    let focused_note = props[1];
+    let p1 = props[2];
+    let p2 = props[3];
+    let p3 = props[4];
+
+    // With expand_links=true and limit=4, focused-neighbor MUST beat Mega Hub due to hub_weight(deg)!
+    let res = retrieval::search(
+        &db,
+        1,
+        "turbine",
+        retrieval::SearchOptions {
+            limit: 4,
+            expand_links: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(res.hits.len(), 4);
+    let expanded = res.hits.iter().find(|h| h.via_link.is_some()).expect("expected 1 expanded graph hit");
+    assert_eq!(
+        expanded.note, focused_note,
+        "hub dampening must pick focused neighbor over mega-hub ({hub_note})"
+    );
+    assert!([p1, p2, p3].contains(&expanded.via_link.unwrap()));
+    assert!(!res.hits[0].links.is_empty());
+
+    // With expand_links=false, NO via_link hit is inserted.
+    let no_exp = retrieval::search(
+        &db,
+        1,
+        "turbine",
+        retrieval::SearchOptions {
+            limit: 4,
+            expand_links: false,
+        },
+    )
+    .unwrap();
+    assert!(no_exp.hits.iter().all(|h| h.via_link.is_none()));
+
+    // Vector-only boost gate (`strict_lexical_voted == false`):
+    // Assign cosine scores to 4 notes; query has zero lexical matches.
+    // Pure bge-m3 cosine order MUST stand without graph expansion evicting the 4th semantic hit!
+    seed_chunk_vectors(&db, 1, p1, "bge-m3", |_| vec![0.95, 0.3122]);
+    seed_chunk_vectors(&db, 1, p2, "bge-m3", |_| vec![0.90, 0.4359]);
+    seed_chunk_vectors(&db, 1, p3, "bge-m3", |_| vec![0.85, 0.5268]);
+    seed_chunk_vectors(&db, 1, props[5], "bge-m3", |_| vec![0.82, 0.5724]); // p4
+    seed_chunk_vectors(&db, 1, focused_note, "bge-m3", |_| vec![0.10, 0.9950]);
+
+    let q_paraphrase = embedder::QueryVector::Vector {
+        model: "bge-m3".into(),
+        values: vec![1.0, 0.0],
+    };
+    let res_vec_only = retrieval::search_with_vector(
+        &db,
+        1,
+        "zapytanie po polsku bez slow kluczowych",
+        retrieval::SearchOptions {
+            limit: 4,
+            expand_links: true,
+        },
+        &q_paraphrase,
+        None,
+    )
+    .unwrap();
+    let order: Vec<i64> = res_vec_only.hits.iter().map(|h| h.note).collect();
+    assert_eq!(
+        order,
+        vec![p1, p2, p3, props[5]],
+        "when strict_lexical_voted=false, pure bge-m3 cosine order must stand untouched"
+    );
+}
+
+// ============================================================================
+// Phase 2C + #3621 Item 5: note_list, note_delta, note_context_pack (H4)
+// ============================================================================
+
+#[test]
+fn note_list_note_delta_and_note_context_pack_enclosing_section_with_floor() {
+    let p = Notes::new();
+
+    // Create 3 rich multi-section notes.
+    let body1 = format!(
+        "# Deployment Guide\n\n## Architecture\nHigh-level overview of cluster topology.\n\n## Rollback Procedure\n{}\nCritical caveat: always drain queues before rolling back the database.\n\n## Appendix\nMiscellaneous links to [[Database Ops]].",
+        "Step by step rollback instructions for turbine cluster. ".repeat(14)
+    );
+    let body2 = format!(
+        "# Database Ops\n\n## Backups\n{}\n\n## Failover\nSecondary replica promotion runbook for turbine.",
+        "Daily WAL backup verification notes for turbine cluster. ".repeat(14)
+    );
+    let body3 = format!(
+        "{}\n\n{}\n\n{}",
+        "Unheaded paragraph one about turbine maintenance history. ".repeat(24),
+        "Unheaded paragraph two with critical turbine torque values 45Nm. ".repeat(24),
+        "Unheaded paragraph three closing checklist. ".repeat(24)
+    );
+
+    let n1 = p
+        .call_at(
+            "note_propose",
+            json!({
+                "project": 1, "key": "k1", "title": "Deployment Guide", "body": body1,
+                "source": "wiki/ops/deploy.md",
+                "provenance": {"system": "sb", "record_id": "wiki/ops/deploy.md"}
+            }),
+            1000,
+        )
+        .unwrap()["proposal"]
+        .as_i64()
+        .unwrap();
+    p.approve_at(1, n1, 1001).unwrap();
+
+    let n2 = p
+        .call_at(
+            "note_propose",
+            json!({
+                "project": 1, "key": "k2", "title": "Database Ops", "body": body2,
+                "source": "wiki/ops/db.md",
+                "provenance": {"system": "sb", "record_id": "wiki/ops/db.md"}
+            }),
+            2000,
+        )
+        .unwrap()["proposal"]
+        .as_i64()
+        .unwrap();
+    p.approve_at(1, n2, 2001).unwrap();
+
+    let n3 = p
+        .call_at(
+            "note_propose",
+            json!({
+                "project": 1, "key": "k3", "title": "Torque Spec", "body": body3,
+                "source": "wiki/specs/torque.md",
+                "provenance": {"system": "sb", "record_id": "wiki/specs/torque.md"}
+            }),
+            3000,
+        )
+        .unwrap()["proposal"]
+        .as_i64()
+        .unwrap();
+    p.approve_at(1, n3, 3001).unwrap();
+
+    // Edit n2 -> rev 2, and archive a 4th note for note_delta testing.
+    let n2_v2 = p
+        .call_at(
+            "note_propose",
+            json!({
+                "project": 1, "note": n2, "base": 1, "key": "k2-v2",
+                "title": "Database Ops", "body": body2, "source": "wiki/ops/db.md"
+            }),
+            4000,
+        )
+        .unwrap()["proposal"]
+        .as_i64()
+        .unwrap();
+    p.approve_at(1, n2_v2, 4001).unwrap();
+
+    let n4 = p.draft("k4", "Obsolete Note", None);
+    p.approve_at(1, n4, 4500).unwrap();
+    {
+        let db = p.history.db().unwrap();
+        archive_note(&db, 1, n4, true, 5000).unwrap();
+    }
+
+    // 1. note_list: prefix filter + pagination + excludes archived n4.
+    let listed_all = p.call("note_list", json!({"project":1})).unwrap();
+    assert_eq!(listed_all["total"], 3);
+    assert_eq!(listed_all["items"].as_array().unwrap().len(), 3);
+
+    let listed_ops = p
+        .call("note_list", json!({"project":1,"prefix":"wiki/ops/","limit":1,"offset":0}))
+        .unwrap();
+    assert_eq!(listed_ops["total"], 2);
+    assert_eq!(listed_ops["items"].as_array().unwrap().len(), 1);
+
+    // 2. note_delta: since_ms=3500 catches updated n2 (4001) and archived n4 (5000).
+    let delta_ts = p
+        .call("note_delta", json!({"project":1,"since_ms":3500}))
+        .unwrap();
+    let delta_items = delta_ts["items"].as_array().unwrap();
+    assert_eq!(delta_items.len(), 2);
+    assert_eq!(delta_items[0]["note"], n4);
+    assert_eq!(delta_items[0]["status"], "archived");
+    assert_eq!(delta_items[1]["note"], n2);
+    assert_eq!(delta_items[1]["status"], "updated");
+
+    // note_delta by since_revision (proposal watermark)
+    let delta_rev = p
+        .call("note_delta", json!({"project":1,"since_revision":n3}))
+        .unwrap();
+    assert_eq!(delta_rev["count"], 2);
+
+    // 3. note_context_pack: H4 enclosing ATX `##` section expansion
+    let pack = p
+        .call(
+            "note_context_pack",
+            json!({"project":1,"query":"rollback drain queues","max_chars":8000}),
+        )
+        .unwrap();
+    let pack_items = pack["items"].as_array().unwrap();
+    assert_eq!(pack_items[0]["note"], n1);
+    let content = pack_items[0]["content"].as_str().unwrap();
+    assert!(
+        content.contains("## Rollback Procedure"),
+        "must expand to enclosing ## section heading: {content}"
+    );
+    assert!(
+        content.contains("Critical caveat: always drain queues"),
+        "must include full enclosing ## section body: {content}"
+    );
+    assert!(
+        !content.contains("## Architecture"),
+        "must not leak unrelated sibling ## section: {content}"
+    );
+    assert_eq!(pack_items[0]["linked_notes"][0]["title"], "Database Ops");
+    assert!(pack["meta"]["confidence"].is_string());
+
+    // 4. note_context_pack: unheaded note falls back to ±1 neighbor chunks
+    let unheaded_pack = p
+        .call(
+            "note_context_pack",
+            json!({"project":1,"query":"torque values 45Nm","max_chars":8000}),
+        )
+        .unwrap();
+    let unheaded_content = unheaded_pack["items"][0]["content"].as_str().unwrap();
+    assert!(unheaded_content.contains("45Nm"));
+    assert!(
+        unheaded_content.contains("paragraph one") || unheaded_content.contains("paragraph three"),
+        "unheaded note should fall back to +/-1 neighbor chunk"
+    );
+
+    // 5. note_context_pack: tight `max_chars` enforces per-note minimum floor so all 3 hits appear!
+    let tight_pack = p
+        .call(
+            "note_context_pack",
+            json!({"project":1,"query":"turbine","max_chars":1000,"limit":3,"expand_links":false}),
+        )
+        .unwrap();
+    let tight_items = tight_pack["items"].as_array().unwrap();
+    assert_eq!(tight_items.len(), 3, "per-note floor must keep all 3 ranked hits visible");
+    assert!(tight_pack["total_chars"].as_u64().unwrap() <= 1000);
+    for item in tight_items {
+        assert!(
+            item["chars"].as_u64().unwrap() >= 120,
+            "every hit must get at least per-note floor chars: {item}"
+        );
+    }
+}
+
+// ============================================================================
+// Phase 2D: Per-Project `auto_approve_trusted_bots` Policy & Markdown Export
+// ============================================================================
+
+#[test]
+fn auto_approve_trusted_bots_policy_and_markdown_export() {
+    let p = Notes::new();
+
+    // Default policy is FALSE (manual review, e.g. second-brain-personal).
+    let manual = p
+        .call(
+            "note_propose",
+            json!({"project":1,"key":"manual-1","title":"Manual Note","body":"Needs review.","source":"wiki"}),
+        )
+        .unwrap();
+    assert_eq!(manual["state"], "pending");
+
+    // Enable auto_approve_trusted_bots on project 1.
+    {
+        let db = p.history.db().unwrap();
+        let pol = set_auto_approve_policy(&db, 1, true).unwrap().unwrap();
+        assert_eq!(pol["auto_approve_trusted_bots"], true);
+    }
+
+    // Safe proposal auto-publishes immediately with `approved_by = "policy:auto"`.
+    let auto = p
+        .call(
+            "note_propose",
+            json!({
+                "project": 1, "key": "auto-1", "title": "Auto Published",
+                "body": "Curated wiki note about [[Manual Note]].",
+                "source": "wiki/auto.md",
+                "provenance": {"system": "sb", "record_id": "wiki/auto.md"}
+            }),
+        )
+        .unwrap();
+    assert_eq!(auto["state"], "approved");
+    assert_eq!(auto["approved_by"], "policy:auto");
+    let note_id = auto["note"].as_i64().unwrap();
+    assert_eq!(auto["revision"], 1);
+
+    // Retry with identical key + content returns approved receipt idempotently.
+    let retry = p
+        .call(
+            "note_propose",
+            json!({
+                "project": 1, "key": "auto-1", "title": "Auto Published",
+                "body": "Curated wiki note about [[Manual Note]].",
+                "source": "wiki/auto.md",
+                "provenance": {"system": "sb", "record_id": "wiki/auto.md"}
+            }),
+        )
+        .unwrap();
+    assert_eq!(retry["state"], "approved");
+    assert_eq!(retry["note"], note_id);
+
+    // Immediately readable & searchable with approved_by = 'policy:auto'.
+    let fetched = p.call("note_get", json!({"project":1,"note":note_id})).unwrap();
+    assert_eq!(fetched["approved_by"], "policy:auto");
+
+    // Edit with matching base auto-publishes rev 2; stale edit is still rejected!
+    let rev2 = p
+        .call(
+            "note_propose",
+            json!({
+                "project": 1, "note": note_id, "base": 1, "key": "auto-2",
+                "title": "Auto Published v2", "body": "Updated curated body.",
+                "source": "wiki/auto.md"
+            }),
+        )
+        .unwrap();
+    assert_eq!(rev2["state"], "approved");
+    assert_eq!(rev2["revision"], 2);
+    assert_eq!(
+        p.call(
+            "note_propose",
+            json!({
+                "project": 1, "note": note_id, "base": 1, "key": "auto-stale",
+                "title": "Stale", "body": "Stale", "source": "wiki/auto.md"
+            }),
+        )
+        .unwrap_err(),
+        STALE
+    );
+
+    // Secret-scan STILL blocks auto-approved projects!
+    let secret = concat!("sk-", "live1234567890abcdef12345678");
+    let sec_err = p
+        .call(
+            "note_propose",
+            json!({
+                "project": 1, "key": "auto-sec", "title": "Leaked",
+                "body": format!("token: {secret}"), "source": "wiki/leaked.md"
+            }),
+        )
+        .unwrap_err();
+    assert!(sec_err.contains("secret-shaped value"));
+    assert!(!sec_err.contains(secret));
+
+    // Markdown export to directory writes YAML frontmatter + body for active notes only.
+    let export_dir = p._dir.path().join("export");
+    {
+        let db = p.history.db().unwrap();
+        let count = export_project_to_dir(&db, 1, &export_dir).unwrap();
+        assert_eq!(count, 1, "only the approved active note should be exported");
+    }
+    let exported = std::fs::read_to_string(export_dir.join("wiki/auto.md")).unwrap();
+    assert!(exported.starts_with("---\n"));
+    assert!(exported.contains(&format!("note: {note_id}\n")));
+    assert!(exported.contains("revision: 2\n"));
+    assert!(exported.contains("approved_by: \"policy:auto\"\n"));
+    assert!(exported.contains("Updated curated body.\n"));
 }

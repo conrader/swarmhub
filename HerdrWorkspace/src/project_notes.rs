@@ -1,24 +1,46 @@
 //! Project Library. Only approved revisions are inputs to retrieval. The operator uses the
 //! workspace bearer API. Bot commands run inside the desk's authenticated launch transaction.
+mod chunker;
+mod embedder;
+mod links;
 mod retrieval;
 mod secret_scan;
 mod web;
+
+pub(crate) use embedder::VectorCache;
 pub(crate) use retrieval::prepare_search;
 pub(crate) use web::routes;
 
-use crate::{bots::Bot, projects};
+use crate::{Workspace, bots::Bot, history, projects};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Component, Path, PathBuf},
+};
 
 pub(crate) const MAX_BODY_CHARS: usize = 128_000;
 const MAX_BULK_IMPORT_ITEMS: usize = 500;
+const DEFAULT_LIST_LIMIT: usize = 40;
+const MAX_LIST_LIMIT: usize = 200;
+const DEFAULT_DELTA_LIMIT: usize = 50;
+const MAX_DELTA_LIMIT: usize = 200;
+const DEFAULT_CONTEXT_PACK_CHARS: usize = 8_000;
+const MIN_CONTEXT_PACK_CHARS: usize = 500;
+const MAX_CONTEXT_PACK_CHARS: usize = 64_000;
+const DEFAULT_CONTEXT_PACK_LIMIT: usize = 8;
+const MAX_CONTEXT_PACK_LIMIT: usize = 20;
+
 const IMPORT_AUTHOR_ID: &str = "workspace-operator";
 const IMPORT_AUTHOR_NAME: &str = "Workspace operator";
+pub(crate) const AUTO_APPROVE_BY: &str = "policy:auto";
 
 const MISSING: &str = "Project or note unavailable.";
 const STALE: &str = "The note has changed. Read the current revision before proposing an edit.";
+
+pub(crate) const CLI_USAGE: &str =
+    "Notes: notes export --project <name|id> --dir <path> [--db <sqlite-path>]";
 
 /// Source-system identities are distinct from the project/note/revision used for authorization.
 /// Links and digests are citations, never fetch instructions.
@@ -76,6 +98,10 @@ pub(crate) enum Command {
     NoteSearch {
         project: i64,
         query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        expand_links: Option<bool>,
     },
     NoteGet {
         project: i64,
@@ -91,6 +117,34 @@ pub(crate) enum Command {
         body: String,
         source: String,
         provenance: Option<Provenance>,
+    },
+    NoteList {
+        project: i64,
+        #[serde(default)]
+        prefix: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        offset: Option<usize>,
+    },
+    NoteDelta {
+        project: i64,
+        #[serde(default)]
+        since_ms: Option<i64>,
+        #[serde(default)]
+        since_revision: Option<i64>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    NoteContextPack {
+        project: i64,
+        query: String,
+        #[serde(default)]
+        max_chars: Option<usize>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        expand_links: Option<bool>,
     },
 }
 
@@ -110,7 +164,10 @@ impl Command {
         match self {
             Self::NoteSearch { project, .. }
             | Self::NoteGet { project, .. }
-            | Self::NotePropose { project, .. } => *project,
+            | Self::NotePropose { project, .. }
+            | Self::NoteList { project, .. }
+            | Self::NoteDelta { project, .. }
+            | Self::NoteContextPack { project, .. } => *project,
         }
     }
 }
@@ -133,8 +190,13 @@ pub(crate) fn definitions() -> Vec<Value> {
     vec![
         tool(
             "note_search",
-            "Search approved notes in one granted project. Results cite the exact revision.",
-            json!({"project":id,"query":string(256)}),
+            "Hybrid lexical + semantic search over approved notes in one granted project. Returns hits (with evidence & create_safety) and response meta (confidence, degraded, vector_coverage).",
+            json!({
+                "project": id,
+                "query": string(256),
+                "limit": {"type": "integer", "minimum": 1, "maximum": retrieval::MAX_SEARCH_LIMIT},
+                "expand_links": {"type": "boolean"}
+            }),
             &["project", "query"],
         ),
         tool(
@@ -145,15 +207,124 @@ pub(crate) fn definitions() -> Vec<Value> {
         ),
         tool(
             "note_propose",
-            "Propose a private draft for operator review. Reuse key for retries. For edits supply note and base revision together. Source is a plain-text citation.",
+            "Propose a draft for operator review (or auto-publish on projects with auto_approve_trusted_bots enabled). Reuse key for retries. For edits supply note and base revision together. Source is a plain-text citation.",
             json!({"project":id,"note":id,"base":id,"key":string(100),"title":string(160),"body":string(MAX_BODY_CHARS),"source":string(512),"provenance":provenance}),
             &["project", "key", "title", "body", "source"],
+        ),
+        tool(
+            "note_list",
+            "List active approved notes in one granted project with optional prefix filter and pagination.",
+            json!({
+                "project": id,
+                "prefix": {"type": "string", "maxLength": 256},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_LIMIT},
+                "offset": {"type": "integer", "minimum": 0}
+            }),
+            &["project"],
+        ),
+        tool(
+            "note_delta",
+            "List notes created, updated, or archived since a timestamp (since_ms) or revision watermark (since_revision).",
+            json!({
+                "project": id,
+                "since_ms": {"type": "integer", "minimum": 0},
+                "since_revision": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_DELTA_LIMIT}
+            }),
+            &["project"],
+        ),
+        tool(
+            "note_context_pack",
+            "Hybrid search that expands winning chunks to their enclosing Markdown sections, deduplicates overlaps, and packs excerpts + 1-hop linked titles within max_chars.",
+            json!({
+                "project": id,
+                "query": string(256),
+                "max_chars": {"type": "integer", "minimum": MIN_CONTEXT_PACK_CHARS, "maximum": MAX_CONTEXT_PACK_CHARS},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_CONTEXT_PACK_LIMIT},
+                "expand_links": {"type": "boolean"}
+            }),
+            &["project", "query"],
         ),
     ]
 }
 
 fn bounded(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= max && !value.contains('\0')
+}
+
+/// Async entry point for `bots::desk` so HTTP query embedding runs OUTSIDE SQLite locks and
+/// auto-approved revisions trigger background chunk embedding cleanly.
+pub(crate) async fn bot_command_async(
+    w: &Workspace,
+    key: &str,
+    command: Command,
+) -> Result<String, String> {
+    const HELPER: &str = "A helper may not write to bots, plan check-ins or record promises. Put what you need into your answer: the agent that started you reads it.";
+    const UNKNOWN_BOT: &str = "This agent does not belong to a bot that SwarmHub knows on this server, so nothing was sent or planned. Tell the person what you wanted to do.";
+    const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
+
+    // For search / context-pack, pre-embed query text outside SQLite locks (1500 ms fail-safe timeout).
+    let query_to_embed: Option<String> = match &command {
+        Command::NoteSearch { query, .. } | Command::NoteContextPack { query, .. }
+            if bounded(query, 256) =>
+        {
+            Some(query.clone())
+        }
+        _ => None,
+    };
+
+    let query_vec = if let Some(ref q) = query_to_embed {
+        // Quick authorization check before making any outbound embedder request.
+        let authorized = {
+            let db = w.history.db().map_err(|_| STORAGE.to_owned())?;
+            match crate::bots::of_launch(&db, key).map_err(|_| STORAGE.to_owned())? {
+                crate::bots::Who::Bot(bot) => {
+                    let project = command.project();
+                    bot.projects.contains(&project)
+                        && projects::can_use(&db, key, project).map_err(|_| STORAGE.to_owned())?
+                }
+                crate::bots::Who::Helper => return Err(HELPER.to_owned()),
+                crate::bots::Who::Nobody => return Err(UNKNOWN_BOT.to_owned()),
+            }
+        };
+        if !authorized {
+            return Err(MISSING.to_owned());
+        }
+        let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
+        embedder::embed_query(emb, q).await
+    } else {
+        embedder::QueryVector::Disabled
+    };
+
+    let project = command.project();
+    let cache = w.history.note_vectors();
+    let mut auto_approved: Option<i64> = None;
+
+    let outcome = crate::bots::write(&w.history, |ctx| {
+        let bot = match crate::bots::of_launch(ctx.db, key)? {
+            crate::bots::Who::Bot(bot) => *bot,
+            crate::bots::Who::Helper => return Ok(Err(HELPER.to_owned())),
+            crate::bots::Who::Nobody => return Ok(Err(UNKNOWN_BOT.to_owned())),
+        };
+        let (res, published) = bot_command_inner(
+            ctx.db,
+            key,
+            &bot,
+            command,
+            ctx.now,
+            &query_vec,
+            Some(cache),
+        )?;
+        auto_approved = published;
+        Ok(res)
+    })
+    .map_err(|_| STORAGE.to_owned())?;
+
+    if let Some(proposal) = auto_approved {
+        w.history.note_vectors().invalidate_project(project);
+        spawn_background_embed(w.history.clone(), project, vec![proposal]);
+    }
+    outcome
 }
 
 pub(crate) fn bot_command(
@@ -163,24 +334,108 @@ pub(crate) fn bot_command(
     command: Command,
     now: i64,
 ) -> rusqlite::Result<Result<String, String>> {
+    let (res, _) = bot_command_inner(
+        db,
+        key,
+        bot,
+        command,
+        now,
+        &embedder::QueryVector::Disabled,
+        None,
+    )?;
+    Ok(res)
+}
+
+fn bot_command_inner(
+    db: &Connection,
+    key: &str,
+    bot: &Bot,
+    command: Command,
+    now: i64,
+    query_vec: &embedder::QueryVector,
+    cache: Option<&VectorCache>,
+) -> rusqlite::Result<(Result<String, String>, Option<i64>)> {
     let project = command.project();
     if !bot.projects.contains(&project) || !projects::can_use(db, key, project)? {
-        return Ok(Err(MISSING.into()));
+        return Ok((Err(MISSING.into()), None));
     }
-    let result = match command {
-        Command::NoteSearch { query, .. } => {
+    let mut auto_approved_proposal: Option<i64> = None;
+    let result: Result<Value, String> = match command {
+        Command::NoteSearch {
+            query,
+            limit,
+            expand_links,
+            ..
+        } => {
             if !bounded(&query, 256) {
-                return Ok(Err("Use a query of 1–256 characters.".into()));
+                return Ok((Err("Use a query of 1–256 characters.".into()), None));
             }
-            Ok(json!(retrieval::search(
-                db,
-                project,
-                &query,
-                retrieval::model()
+            let opts = retrieval::SearchOptions {
+                limit: limit.unwrap_or(retrieval::DEFAULT_SEARCH_LIMIT),
+                expand_links: expand_links.unwrap_or(true),
+            };
+            Ok(json!(retrieval::search_with_vector(
+                db, project, &query, opts, query_vec, cache
             )?))
         }
-        Command::NoteGet { note, revision, .. } => {
-            get(db, project, note, revision, false)?.ok_or(MISSING)
+        Command::NoteGet { note, revision, .. } => get(db, project, note, revision, false)?
+            .ok_or_else(|| MISSING.to_owned()),
+        Command::NoteList {
+            prefix,
+            limit,
+            offset,
+            ..
+        } => {
+            if let Some(ref p) = prefix
+                && (p.chars().count() > 256 || p.contains('\0'))
+            {
+                return Ok((Err("Invalid prefix filter.".into()), None));
+            }
+            Ok(list_notes(
+                db,
+                project,
+                prefix.as_deref(),
+                limit.unwrap_or(DEFAULT_LIST_LIMIT),
+                offset.unwrap_or(0),
+            )?)
+        }
+        Command::NoteDelta {
+            since_ms,
+            since_revision,
+            limit,
+            ..
+        } => {
+            if since_ms.is_some_and(|v| v < 0) || since_revision.is_some_and(|v| v < 0) {
+                return Ok((Err("Invalid delta watermark.".into()), None));
+            }
+            Ok(delta_notes(
+                db,
+                project,
+                since_ms,
+                since_revision,
+                limit.unwrap_or(DEFAULT_DELTA_LIMIT),
+            )?)
+        }
+        Command::NoteContextPack {
+            query,
+            max_chars,
+            limit,
+            expand_links,
+            ..
+        } => {
+            if !bounded(&query, 256) {
+                return Ok((Err("Use a query of 1–256 characters.".into()), None));
+            }
+            let max_chars = max_chars
+                .unwrap_or(DEFAULT_CONTEXT_PACK_CHARS)
+                .clamp(MIN_CONTEXT_PACK_CHARS, MAX_CONTEXT_PACK_CHARS);
+            let limit = limit
+                .unwrap_or(DEFAULT_CONTEXT_PACK_LIMIT)
+                .clamp(1, MAX_CONTEXT_PACK_LIMIT);
+            let expand = expand_links.unwrap_or(true);
+            Ok(context_pack_with_vector(
+                db, project, &query, max_chars, limit, expand, query_vec, cache,
+            )?)
         }
         Command::NotePropose {
             note,
@@ -201,10 +456,10 @@ pub(crate) fn bot_command(
                 || note.is_some_and(|id| id <= 0)
                 || base.is_some_and(|id| id <= 0)
             {
-                return Ok(Err("Invalid draft fields or base revision.".into()));
+                return Ok((Err("Invalid draft fields or base revision.".into()), None));
             }
             if let Err(violation) = secret_scan::check_note(&title, &body, &source) {
-                return Ok(Err(violation.safe_message()));
+                return Ok((Err(violation.safe_message()), None));
             }
             let original = match (note, base) {
                 (Some(note), Some(base)) => db
@@ -222,14 +477,17 @@ pub(crate) fn bot_command(
                     || prior.record_id != next.record_id
                     || prior.source_project != next.source_project
                 {
-                    return Ok(Err(
-                        "An edit must retain the note's source record identity.".into(),
+                    return Ok((
+                        Err("An edit must retain the note's source record identity.".into()),
+                        None,
                     ));
                 }
             }
-            let provenance = provenance.or(original).map(|p| json!(p).to_string());
+            let merged_prov = provenance.or(original);
+            let source_id = merged_prov.as_ref().map(|p| p.record_id.clone());
+            let provenance_json = merged_prov.map(|p| json!(p).to_string());
             // Resolve retries before checking the head. A commit followed by a lost receipt can
-            // be retried even after the operator has published this proposal.
+            // be retried even after the operator or auto-policy has published this proposal.
             let prior = db
                 .query_row(
                     "SELECT id,note IS ?4 AND base IS ?5 AND title=?6 AND body=?7 AND source=?8 AND provenance IS ?9
@@ -243,29 +501,31 @@ pub(crate) fn bot_command(
                         title,
                         body,
                         source,
-                        provenance
+                        provenance_json
                     ],
                     |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
                 )
                 .optional()?;
             if let Some((id, same)) = prior {
                 if same {
-                    proposal_receipt(db, project, id)?.ok_or(MISSING)
+                    proposal_receipt(db, project, id)?.ok_or_else(|| MISSING.to_owned())
                 } else {
-                    Err("That proposal key already identifies different content.")
+                    Err("That proposal key already identifies different content.".to_owned())
                 }
             } else {
                 if let Some(note) = note {
                     match head(db, project, note)? {
-                        None => return Ok(Err(MISSING.into())),
-                        current if current != base => return Ok(Err(STALE.into())),
+                        None => return Ok((Err(MISSING.into()), None)),
+                        current if current != base => return Ok((Err(STALE.into()), None)),
                         _ => {}
                     }
                 }
+                let auto_approve = is_auto_approve_enabled(db, project)?;
+                let state = if auto_approve { "approved" } else { "pending" };
                 let id: i64 = db.query_row(
                     "INSERT INTO note_proposals
-                     (project,note,base,author,author_name,launch,request_key,title,body,source,proposed_ms,provenance)
-                     VALUES(?1,?2,?3,?4,?5,(SELECT id FROM journal WHERE launch_key=?6),?7,?8,?9,?10,?11,?12)
+                     (project,note,base,author,author_name,launch,request_key,title,body,source,proposed_ms,state,provenance)
+                     VALUES(?1,?2,?3,?4,?5,(SELECT id FROM journal WHERE launch_key=?6),?7,?8,?9,?10,?11,?12,?13)
                      RETURNING id",
                     params![
                         project,
@@ -279,15 +539,76 @@ pub(crate) fn bot_command(
                         body,
                         source,
                         now,
-                        provenance
+                        state,
+                        provenance_json
                     ],
                     |r| r.get(0),
                 )?;
-                Ok(json!({"proposal":id,"state":"pending"}))
+                if auto_approve {
+                    let target_note = note.unwrap_or(id);
+                    let next_rev = base.unwrap_or(0) + 1;
+                    db.execute(
+                        "INSERT INTO note_revisions
+                         (proposal,project,note,revision,title,body,source,author,author_name,proposed_ms,approved_by,approved_ms,provenance)
+                         SELECT id,project,coalesce(note,id),coalesce(base,0)+1,title,body,source,author,author_name,proposed_ms,?3,?4,provenance
+                         FROM note_proposals WHERE project=?1 AND id=?2",
+                        params![project, id, AUTO_APPROVE_BY, now],
+                    )?;
+                    links::sync_revision_links(
+                        db,
+                        project,
+                        id,
+                        target_note,
+                        &title,
+                        &body,
+                        source_id.as_deref(),
+                    )?;
+                    if let Some(cache) = cache {
+                        cache.invalidate_project(project);
+                    }
+                    auto_approved_proposal = Some(id);
+                    Ok(json!({
+                        "proposal": id,
+                        "state": "approved",
+                        "note": target_note,
+                        "revision": next_rev,
+                        "approved_by": AUTO_APPROVE_BY,
+                    }))
+                } else {
+                    Ok(json!({"proposal": id, "state": "pending"}))
+                }
             }
         }
     };
-    Ok(result.map(|v| v.to_string()).map_err(str::to_owned))
+    Ok((result.map(|v| v.to_string()), auto_approved_proposal))
+}
+
+pub(super) fn is_auto_approve_enabled(db: &Connection, project: i64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT auto_approve_trusted_bots FROM projects WHERE id = ?1",
+        [project],
+        |r| Ok(r.get::<_, i64>(0)? != 0),
+    )
+    .optional()
+    .map(|opt| opt.unwrap_or(false))
+}
+
+pub(super) fn set_auto_approve_policy(
+    db: &Connection,
+    project: i64,
+    enabled: bool,
+) -> rusqlite::Result<Option<Value>> {
+    let changed = db.execute(
+        "UPDATE projects SET auto_approve_trusted_bots = ?2 WHERE id = ?1",
+        params![project, i64::from(enabled)],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "project": project,
+        "auto_approve_trusted_bots": enabled,
+    })))
 }
 
 fn head(db: &Connection, project: i64, note: i64) -> rusqlite::Result<Option<i64>> {
@@ -364,6 +685,341 @@ fn get(
     Ok(row)
 }
 
+/// Lists active notes in `project` with optional case-insensitive prefix filter and pagination (2C).
+pub(super) fn list_notes(
+    db: &Connection,
+    project: i64,
+    prefix: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> rusqlite::Result<Value> {
+    let limit = limit.clamp(1, MAX_LIST_LIMIT);
+    let prefix_norm = prefix
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
+    let (total, items): (i64, Vec<Value>) = if let Some(ref pfx) = prefix_norm {
+        let like_pat = format!("{}%", escape_like(pfx));
+        let total: i64 = db.query_row(
+            "SELECT count(*) FROM current_project_notes
+             WHERE project = ?1
+               AND (
+                 lower(coalesce(json_extract(provenance, '$.record_id'), '')) LIKE ?2 ESCAPE '\\'
+                 OR lower(source) LIKE ?2 ESCAPE '\\'
+                 OR lower(title) LIKE ?2 ESCAPE '\\'
+               )",
+            params![project, like_pat],
+            |r| r.get(0),
+        )?;
+        let mut stmt = db.prepare(
+            "SELECT note, revision, title, source, json_extract(provenance, '$.record_id'), approved_ms
+             FROM current_project_notes
+             WHERE project = ?1
+               AND (
+                 lower(coalesce(json_extract(provenance, '$.record_id'), '')) LIKE ?2 ESCAPE '\\'
+                 OR lower(source) LIKE ?2 ESCAPE '\\'
+                 OR lower(title) LIKE ?2 ESCAPE '\\'
+               )
+             ORDER BY approved_ms DESC, note ASC
+             LIMIT ?3 OFFSET ?4",
+        )?;
+        let rows = stmt
+            .query_map(params![project, like_pat, limit as i64, offset as i64], |r| {
+                let approved_ms: i64 = r.get(5)?;
+                Ok(json!({
+                    "note": r.get::<_, i64>(0)?,
+                    "revision": r.get::<_, i64>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "source": r.get::<_, String>(3)?,
+                    "source_id": r.get::<_, Option<String>>(4)?,
+                    "approved_ms": approved_ms,
+                    "updated_ms": approved_ms,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        (total, rows)
+    } else {
+        let total: i64 = db.query_row(
+            "SELECT count(*) FROM current_project_notes WHERE project = ?1",
+            [project],
+            |r| r.get(0),
+        )?;
+        let mut stmt = db.prepare(
+            "SELECT note, revision, title, source, json_extract(provenance, '$.record_id'), approved_ms
+             FROM current_project_notes
+             WHERE project = ?1
+             ORDER BY approved_ms DESC, note ASC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![project, limit as i64, offset as i64], |r| {
+                let approved_ms: i64 = r.get(5)?;
+                Ok(json!({
+                    "note": r.get::<_, i64>(0)?,
+                    "revision": r.get::<_, i64>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "source": r.get::<_, String>(3)?,
+                    "source_id": r.get::<_, Option<String>>(4)?,
+                    "approved_ms": approved_ms,
+                    "updated_ms": approved_ms,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        (total, rows)
+    };
+
+    Ok(json!({
+        "project": project,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "items": items,
+    }))
+}
+
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Lists notes created, updated, or archived since `since_ms` and/or `since_revision` (2C).
+pub(super) fn delta_notes(
+    db: &Connection,
+    project: i64,
+    since_ms: Option<i64>,
+    since_revision: Option<i64>,
+    limit: usize,
+) -> rusqlite::Result<Value> {
+    let limit = limit.clamp(1, MAX_DELTA_LIMIT);
+    let effective_since_ms = since_ms.unwrap_or(0);
+
+    let mut stmt = db.prepare(
+        "SELECT r.proposal, r.note, r.revision, r.title, r.source,
+                json_extract(r.provenance, '$.record_id'), r.approved_ms, r.archived_ms
+         FROM note_revisions r
+         WHERE r.project = ?1
+           AND NOT EXISTS (
+             SELECT 1 FROM note_revisions newer
+             WHERE newer.project = r.project AND newer.note = r.note AND newer.revision > r.revision
+           )
+           AND (?2 IS NULL OR coalesce(r.archived_ms, r.approved_ms) >= ?2)
+           AND (?3 IS NULL OR r.proposal > ?3)
+         ORDER BY coalesce(r.archived_ms, r.approved_ms) DESC, r.proposal DESC
+         LIMIT ?4",
+    )?;
+    let filter_ms = if since_ms.is_some() || since_revision.is_none() {
+        Some(effective_since_ms)
+    } else {
+        None
+    };
+
+    let items: Vec<Value> = stmt
+        .query_map(params![project, filter_ms, since_revision, limit as i64], |r| {
+            let proposal: i64 = r.get(0)?;
+            let note: i64 = r.get(1)?;
+            let revision: i64 = r.get(2)?;
+            let title: String = r.get(3)?;
+            let source: String = r.get(4)?;
+            let source_id: Option<String> = r.get(5)?;
+            let approved_ms: i64 = r.get(6)?;
+            let archived_ms: Option<i64> = r.get(7)?;
+            let status = if archived_ms.is_some() {
+                "archived"
+            } else if revision == 1 {
+                "created"
+            } else {
+                "updated"
+            };
+            Ok(json!({
+                "proposal": proposal,
+                "note": note,
+                "revision": revision,
+                "title": title,
+                "source": source,
+                "source_id": source_id,
+                "status": status,
+                "approved_ms": approved_ms,
+                "archived_ms": archived_ms,
+                "updated_ms": archived_ms.unwrap_or(approved_ms),
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(json!({
+        "project": project,
+        "since_ms": filter_ms,
+        "since_revision": since_revision,
+        "count": items.len(),
+        "items": items,
+    }))
+}
+
+/// Hybrid search + enclosing ATX `##` section packing within `max_chars` with a per-note minimum
+/// floor so lower-ranked hits still appear (`2C` + `#3621` item 5).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn context_pack_with_vector(
+    db: &Connection,
+    project: i64,
+    query: &str,
+    max_chars: usize,
+    limit: usize,
+    expand_links: bool,
+    query_vec: &embedder::QueryVector,
+    cache: Option<&VectorCache>,
+) -> rusqlite::Result<Value> {
+    let search_res = retrieval::search_with_vector(
+        db,
+        project,
+        query,
+        retrieval::SearchOptions {
+            limit: limit.clamp(1, MAX_CONTEXT_PACK_LIMIT),
+            expand_links,
+        },
+        query_vec,
+        cache,
+    )?;
+
+    struct SectionDraft {
+        hit: retrieval::Hit,
+        section_text: String,
+        spans: Vec<(usize, usize)>,
+        linked_notes: Vec<Value>,
+    }
+
+    let mut drafts: Vec<SectionDraft> = Vec::with_capacity(search_res.hits.len());
+    let mut chunk_stmt = db.prepare(
+        "SELECT byte_start, byte_end FROM note_chunk_vectors WHERE proposal = ?1 ORDER BY chunk_index ASC",
+    )?;
+    let mut body_stmt = db.prepare(
+        "SELECT body FROM current_project_notes WHERE project = ?1 AND proposal = ?2",
+    )?;
+    let mut title_stmt = db.prepare(
+        "SELECT note, title FROM current_project_notes WHERE project = ?1 AND note = ?2",
+    )?;
+
+    for hit in search_res.hits {
+        let Some(body) = body_stmt
+            .query_row(params![project, hit.proposal], |r| r.get::<_, String>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        let stored_chunks: Vec<(usize, usize)> = chunk_stmt
+            .query_map([hit.proposal], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as usize,
+                    r.get::<_, i64>(1)?.max(0) as usize,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Expand winning chunk(s) to enclosing ATX `##` section (fallback ±1 neighbor chunk if unheaded).
+        let winning_span = hit
+            .best_chunk_span
+            .unwrap_or_else(|| retrieval::best_lexical_span(&body, query));
+        let expanded = chunker::enclosing_section_span(
+            &body,
+            winning_span.0,
+            winning_span.1,
+            &stored_chunks,
+        );
+        let merged_spans = chunker::merge_spans(vec![expanded]);
+        let section_text = merged_spans
+            .iter()
+            .filter_map(|&(s, e)| {
+                let s = s.min(body.len());
+                let e = e.min(body.len());
+                (s < e && body.is_char_boundary(s) && body.is_char_boundary(e))
+                    .then(|| body[s..e].trim())
+                    .filter(|t| !t.is_empty())
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let section_text = if section_text.is_empty() {
+            hit.snippet.clone()
+        } else {
+            section_text
+        };
+
+        // Resolve 1-hop linked titles/IDs.
+        let mut linked_notes = Vec::new();
+        for &link_id in hit.links.iter().take(4) {
+            if let Some((nid, ntitle)) = title_stmt
+                .query_row(params![project, link_id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()?
+            {
+                linked_notes.push(json!({"note": nid, "title": ntitle}));
+            }
+        }
+
+        drafts.push(SectionDraft {
+            hit,
+            section_text,
+            spans: merged_spans,
+            linked_notes,
+        });
+    }
+
+    let lengths: Vec<usize> = drafts
+        .iter()
+        .map(|d| d.section_text.chars().count())
+        .collect();
+    let budgets = chunker::allocate_pack_budgets(&lengths, max_chars);
+
+    let mut items = Vec::with_capacity(drafts.len());
+    let mut total_chars = 0usize;
+    for (draft, budget) in drafts.into_iter().zip(budgets) {
+        if budget == 0 {
+            continue;
+        }
+        let packed = chunker::truncate_clean(&draft.section_text, budget);
+        let char_count = packed.chars().count();
+        total_chars += char_count;
+        let spans_json: Vec<Value> = draft
+            .spans
+            .iter()
+            .map(|&(s, e)| json!({"byte_start": s, "byte_end": e}))
+            .collect();
+        let mut item = json!({
+            "project": draft.hit.project,
+            "note": draft.hit.note,
+            "revision": draft.hit.revision,
+            "title": draft.hit.title,
+            "source": draft.hit.source,
+            "source_id": draft.hit.source_id,
+            "approved_ms": draft.hit.approved_ms,
+            "ranking": draft.hit.ranking,
+            "content": packed,
+            "chars": char_count,
+            "spans": spans_json,
+            "links": draft.hit.links,
+            "linked_notes": draft.linked_notes,
+        });
+        if let Some(via) = draft.hit.via_link {
+            item["via_link"] = json!(via);
+        }
+        items.push(item);
+    }
+
+    Ok(json!({
+        "project": project,
+        "query": query,
+        "max_chars": max_chars,
+        "total_chars": total_chars,
+        "items": items,
+        "meta": search_res.meta,
+    }))
+}
+
 pub(super) fn archive_note(
     db: &Connection,
     project: i64,
@@ -391,6 +1047,7 @@ pub(super) fn archive_note(
              WHERE project=?1 AND note=?2 AND archived_ms IS NOT NULL",
             params![project, note],
         )?;
+        links::sync_unarchived_note(db, project, note)?;
     }
     let current_archived_ms: Option<i64> = db
         .query_row(
@@ -432,7 +1089,7 @@ pub(super) fn bulk_import(
     project: i64,
     items: &[BulkImportItem],
     now: i64,
-) -> rusqlite::Result<Result<Value, ImportError>> {
+) -> rusqlite::Result<Result<(Value, Vec<i64>), ImportError>> {
     if items.is_empty() || items.len() > MAX_BULK_IMPORT_ITEMS {
         return Ok(Err(ImportError::Input(format!(
             "Import between 1 and {MAX_BULK_IMPORT_ITEMS} notes per request."
@@ -488,6 +1145,7 @@ pub(super) fn bulk_import(
     }
 
     let mut receipts = Vec::with_capacity(items.len());
+    let mut imported_proposals = Vec::new();
     let mut imported = 0usize;
     let mut unchanged = 0usize;
     for item in items {
@@ -558,8 +1216,17 @@ pub(super) fn bulk_import(
              FROM note_proposals WHERE project=?1 AND id=?2",
             params![project, id, now],
         )?;
-        retrieval::index_revision(db, project, id, retrieval::model())?;
+        links::sync_revision_links(
+            db,
+            project,
+            id,
+            id,
+            &item.title,
+            &item.body,
+            item.provenance.as_ref().map(|p| p.record_id.as_str()),
+        )?;
         imported += 1;
+        imported_proposals.push(id);
         receipts.push(json!({
             "key": item.key,
             "proposal": id,
@@ -568,11 +1235,14 @@ pub(super) fn bulk_import(
             "status": "imported",
         }));
     }
-    Ok(Ok(json!({
-        "imported": imported,
-        "unchanged": unchanged,
-        "items": receipts,
-    })))
+    Ok(Ok((
+        json!({
+            "imported": imported,
+            "unchanged": unchanged,
+            "items": receipts,
+        }),
+        imported_proposals,
+    )))
 }
 
 fn proposal_receipt(db: &Connection, project: i64, id: i64) -> rusqlite::Result<Option<Value>> {
@@ -609,7 +1279,8 @@ fn review(
 ) -> rusqlite::Result<Result<Value, ReviewError>> {
     let draft = db
         .query_row(
-            "SELECT note,base,state,author,launch,title,body,source FROM note_proposals WHERE project=?1 AND id=?2",
+            "SELECT note,base,state,author,launch,title,body,source,json_extract(provenance,'$.record_id')
+             FROM note_proposals WHERE project=?1 AND id=?2",
             params![project, id],
             |r| {
                 Ok((
@@ -621,11 +1292,12 @@ fn review(
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
+                    r.get::<_, Option<String>>(8)?,
                 ))
             },
         )
         .optional()?;
-    let Some((target, base, state, author, launch, title, body, source)) = draft else {
+    let Some((target, base, state, author, launch, title, body, source, source_id)) = draft else {
         return Ok(Err(ReviewError::Missing));
     };
     let next = if approve { "approved" } else { "declined" };
@@ -638,12 +1310,9 @@ fn review(
         )));
     }
     if approve {
-        // Defense-in-depth: refuse publishing any draft containing secret-shaped values
-        // (including drafts queued before the secret-scan gate was installed).
         if let Err(violation) = secret_scan::check_note(&title, &body, &source) {
             return Ok(Err(ReviewError::SecretRejected(violation.safe_message())));
         }
-        // A queued draft cannot publish after its bot loses either its registration or its grant.
         let key = db
             .query_row(
                 "SELECT launch_key FROM journal WHERE id=?1",
@@ -675,13 +1344,434 @@ fn review(
              FROM note_proposals WHERE project=?1 AND id=?2",
             params![project, id, now],
         )?;
-        retrieval::index_revision(db, project, id, retrieval::model())?;
+        let published_note = target.unwrap_or(id);
+        links::sync_revision_links(
+            db,
+            project,
+            id,
+            published_note,
+            &title,
+            &body,
+            source_id.as_deref(),
+        )?;
     }
     db.execute(
         "UPDATE note_proposals SET state=?3 WHERE project=?1 AND id=?2",
         params![project, id, next],
     )?;
     Ok(proposal_receipt(db, project, id)?.ok_or(ReviewError::Missing))
+}
+
+// ---- Background incremental embedding & bounded reindex (2A + #3621 item 1)
+
+pub(super) fn spawn_background_embed(
+    history: history::History,
+    project: i64,
+    proposals: Vec<i64>,
+) {
+    if proposals.is_empty() {
+        return;
+    }
+    let Some(embedder) = embedder::configured_embedder() else {
+        return;
+    };
+    tokio::spawn(async move {
+        use embedder::Embedder as _;
+        let model = embedder.model().to_owned();
+        let mut any_committed = false;
+        for proposal in proposals {
+            let prepared = {
+                let Ok(db) = history.db() else {
+                    break;
+                };
+                match embedder::prepare_revision_for_embed(&db, project, proposal, &model) {
+                    Ok(Some(p)) => p,
+                    _ => continue,
+                }
+            };
+            let Ok((new_vecs, _stats)) =
+                embedder::compute_missing_vectors(&prepared, embedder, 32).await
+            else {
+                break;
+            };
+            if let Ok(db) = history.db()
+                && embedder::commit_revision_vectors(&db, &prepared, &model, &new_vecs)
+                    .unwrap_or(false)
+            {
+                any_committed = true;
+            }
+        }
+        if any_committed && let Ok(db) = history.db() {
+            let _ = history.note_vectors().refresh_project(&db, project, &model);
+        }
+    });
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ReindexOptions {
+    pub(super) batch_size: usize,
+    pub(super) max_notes: usize,
+    pub(super) force: bool,
+}
+
+impl Default for ReindexOptions {
+    fn default() -> Self {
+        Self {
+            batch_size: 32,
+            max_notes: 256,
+            force: false,
+        }
+    }
+}
+
+/// Bounded, resumable, idempotent backfill for `note_links` and `note_chunk_vectors`.
+/// Never holds the SQLite writer lock while calling the HTTP embedder.
+pub(super) async fn reindex_project(
+    history: &history::History,
+    project: i64,
+    embedder: Option<&dyn embedder::Embedder>,
+    options: ReindexOptions,
+) -> Result<Value, history::StoreError> {
+    let batch_size = options.batch_size.clamp(1, 128);
+    let max_notes = options.max_notes.clamp(1, 2000);
+    let model = embedder
+        .map(|e| e.model().to_owned())
+        .unwrap_or_else(embedder::configured_model_name);
+
+    // Step 1: Always refresh `note_links` and collect candidate proposals.
+    let (links_count, candidates, total_active) = {
+        let db = history.db()?;
+        let links_count = links::rebuild_project_links(&db, project)?;
+        let total_active: i64 = db.query_row(
+            "SELECT count(*) FROM current_project_notes WHERE project = ?1",
+            [project],
+            |r| r.get(0),
+        )?;
+        let candidates: Vec<i64> = if options.force {
+            let mut stmt = db.prepare(
+                "SELECT proposal FROM current_project_notes WHERE project = ?1 ORDER BY proposal ASC LIMIT ?2",
+            )?;
+            stmt.query_map(params![project, max_notes as i64], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = db.prepare(
+                "SELECT r.proposal
+                 FROM current_project_notes r
+                 WHERE r.project = ?1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM note_chunk_vectors c
+                     WHERE c.proposal = r.proposal AND c.model = ?2
+                   )
+                 ORDER BY r.proposal ASC
+                 LIMIT ?3",
+            )?;
+            stmt.query_map(params![project, model, max_notes as i64], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        (links_count, candidates, total_active.max(0) as usize)
+    };
+
+    let mut processed_notes = 0usize;
+    let mut embedded_chunks = 0usize;
+    let mut reused_chunks = 0usize;
+    let mut skipped_secret_chunks = 0usize;
+    let mut degraded: Vec<String> = Vec::new();
+
+    if let Some(embedder) = embedder {
+        for proposal in candidates {
+            let prepared = {
+                let db = history.db()?;
+                embedder::prepare_revision_for_embed(&db, project, proposal, &model)?
+            };
+            let Some(prepared) = prepared else {
+                continue;
+            };
+            match embedder::compute_missing_vectors(&prepared, embedder, batch_size).await {
+                Ok((new_vecs, stats)) => {
+                    let db = history.db()?;
+                    if embedder::commit_revision_vectors(&db, &prepared, &model, &new_vecs)? {
+                        processed_notes += 1;
+                        embedded_chunks += stats.embedded_chunks;
+                        reused_chunks += stats.reused_chunks;
+                        skipped_secret_chunks += stats.skipped_secret_chunks;
+                    }
+                }
+                Err(err) => {
+                    degraded.push(err.degraded_code().to_owned());
+                    break;
+                }
+            }
+        }
+    } else {
+        degraded.push("embed_disabled".to_owned());
+    }
+
+    let (indexed, total, remaining) = {
+        let db = history.db()?;
+        let matrix = history.note_vectors().refresh_project(&db, project, &model)?;
+        let remaining = total_active.saturating_sub(matrix.indexed_notes);
+        (matrix.indexed_notes, matrix.total_notes, remaining)
+    };
+
+    Ok(json!({
+        "project": project,
+        "model": model,
+        "links_indexed": links_count,
+        "processed_notes": processed_notes,
+        "embedded_chunks": embedded_chunks,
+        "reused_chunks": reused_chunks,
+        "skipped_secret_chunks": skipped_secret_chunks,
+        "remaining_notes": remaining,
+        "vector_coverage": {
+            "indexed": indexed,
+            "total": total,
+        },
+        "degraded": degraded,
+    }))
+}
+
+// ---- Markdown Export & CLI (2D)
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct ExportedFile {
+    pub(super) path: String,
+    pub(super) note: i64,
+    pub(super) revision: i64,
+    pub(super) title: String,
+    pub(super) content: String,
+}
+
+fn yaml_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn slugify_filename(title: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    let trimmed = out.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "note".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn safe_relative_md_path(candidate: &str) -> Option<String> {
+    let trimmed = candidate.trim().trim_start_matches("./");
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let mut clean_parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_str()?;
+                if s.is_empty() || s.starts_with('.') {
+                    return None;
+                }
+                clean_parts.push(s.to_owned());
+            }
+            _ => return None,
+        }
+    }
+    if clean_parts.is_empty() {
+        return None;
+    }
+    let mut joined = clean_parts.join("/");
+    if !joined.to_ascii_lowercase().ends_with(".md") {
+        joined.push_str(".md");
+    }
+    Some(joined)
+}
+
+pub(super) fn export_project_markdown(
+    db: &Connection,
+    project: i64,
+) -> rusqlite::Result<Vec<ExportedFile>> {
+    let mut stmt = db.prepare(
+        "SELECT note, revision, title, body, source, author, author_name, approved_by, approved_ms,
+                json_extract(provenance, '$.record_id')
+         FROM current_project_notes
+         WHERE project = ?1
+         ORDER BY note ASC",
+    )?;
+    let mut rows = stmt.query([project])?;
+    let mut used_paths: HashMap<String, usize> = HashMap::new();
+    let mut files = Vec::new();
+
+    while let Some(r) = rows.next()? {
+        let note: i64 = r.get(0)?;
+        let revision: i64 = r.get(1)?;
+        let title: String = r.get(2)?;
+        let body: String = r.get(3)?;
+        let source: String = r.get(4)?;
+        let author: String = r.get(5)?;
+        let author_name: String = r.get(6)?;
+        let approved_by: String = r.get(7)?;
+        let approved_ms: i64 = r.get(8)?;
+        let source_id: Option<String> = r.get(9)?;
+
+        let base_path = source_id
+            .as_deref()
+            .and_then(safe_relative_md_path)
+            .unwrap_or_else(|| format!("{}-{note}.md", slugify_filename(&title)));
+        let key_lower = base_path.to_lowercase();
+        let path = match used_paths.get_mut(&key_lower) {
+            None => {
+                used_paths.insert(key_lower, 1);
+                base_path
+            }
+            Some(count) => {
+                *count += 1;
+                let stem = base_path.strip_suffix(".md").unwrap_or(&base_path);
+                format!("{stem}-{note}.md")
+            }
+        };
+
+        let mut content = String::with_capacity(body.len() + 320);
+        content.push_str("---\n");
+        content.push_str(&format!("note: {note}\n"));
+        content.push_str(&format!("revision: {revision}\n"));
+        content.push_str(&format!("title: {}\n", yaml_quote(&title)));
+        content.push_str(&format!("source: {}\n", yaml_quote(&source)));
+        if let Some(ref sid) = source_id {
+            content.push_str(&format!("source_id: {}\n", yaml_quote(sid)));
+        }
+        content.push_str(&format!("author: {}\n", yaml_quote(&author)));
+        content.push_str(&format!("author_name: {}\n", yaml_quote(&author_name)));
+        content.push_str(&format!("approved_by: {}\n", yaml_quote(&approved_by)));
+        content.push_str(&format!("approved_ms: {approved_ms}\n"));
+        content.push_str("---\n\n");
+        content.push_str(&body);
+        if !body.ends_with('\n') {
+            content.push('\n');
+        }
+
+        files.push(ExportedFile {
+            path,
+            note,
+            revision,
+            title,
+            content,
+        });
+    }
+    Ok(files)
+}
+
+pub(super) fn export_project_to_dir(
+    db: &Connection,
+    project: i64,
+    dir: &Path,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(dir)?;
+    let canonical_root = std::fs::canonicalize(dir)?;
+    let files = export_project_markdown(db, project)?;
+    for file in &files {
+        let dest = canonical_root.join(&file.path);
+        if !dest.starts_with(&canonical_root) {
+            return Err(format!("Refusing unsafe export path: {}", file.path).into());
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, file.content.as_bytes())?;
+    }
+    Ok(files.len())
+}
+
+/// CLI handler for `swarmhub-herdr notes export --project <name|id> --dir <path> [--db <sqlite-path>]`.
+pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(2);
+    let Some(sub) = args.next() else {
+        return Err(format!("Usage: swarmhub-herdr {CLI_USAGE}").into());
+    };
+    if sub != "export" {
+        return Err(format!("Unknown notes subcommand. Usage: swarmhub-herdr {CLI_USAGE}").into());
+    }
+    let mut project_spec: Option<String> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut db_path: Option<PathBuf> = None;
+
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--project") => {
+                project_spec = Some(
+                    args.next()
+                        .and_then(|v| v.into_string().ok())
+                        .ok_or("Provide a project name or ID after --project.")?,
+                );
+            }
+            Some("--dir") => {
+                dir = Some(PathBuf::from(
+                    args.next().ok_or("Provide an output directory after --dir.")?,
+                ));
+            }
+            Some("--db") => {
+                db_path = Some(PathBuf::from(
+                    args.next().ok_or("Provide a SQLite path after --db.")?,
+                ));
+            }
+            _ => return Err(format!("Usage: swarmhub-herdr {CLI_USAGE}").into()),
+        }
+    }
+
+    let project_spec = project_spec.ok_or(format!("Missing --project. Usage: swarmhub-herdr {CLI_USAGE}"))?;
+    let dir = dir.ok_or(format!("Missing --dir. Usage: swarmhub-herdr {CLI_USAGE}"))?;
+    let sqlite_path = match db_path {
+        Some(p) => p,
+        None => match std::env::var_os("SWARMHUB_JOURNAL") {
+            Some(p) if !p.is_empty() => PathBuf::from(p),
+            _ => history::History::default_db_path()?,
+        },
+    };
+    let db = history::connection(&sqlite_path)?;
+    let project_id: i64 = if let Ok(id) = project_spec.parse::<i64>() {
+        db.query_row("SELECT id FROM projects WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| format!("No project found with id {id}."))?
+    } else {
+        db.query_row(
+            "SELECT id FROM projects WHERE lower(name) = lower(?1)",
+            [&project_spec],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| format!("No project found named '{project_spec}'."))?
+    };
+
+    let count = export_project_to_dir(&db, project_id, &dir)?;
+    println!("Exported {count} notes from project '{project_spec}' to {}.", dir.display());
+    Ok(())
 }
 
 #[cfg(test)]
