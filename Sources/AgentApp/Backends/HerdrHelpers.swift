@@ -325,12 +325,16 @@ struct HerdrHelperPolicy: Decodable, Sendable, Equatable {
     /// refuses a field it does not know.
     var stopUnansweredAfterSeconds: Int? = nil
     var difficulties: [String: Tier]
+    var review: Tier? = nil
 
     /// The `POST` body, in the bridge's own field names.
     var body: [String: Any] {
         var body: [String: Any] = ["max_running": maxRunning, "stop_after_seconds": stopAfterSeconds,
                                    "difficulties": difficulties.mapValues { ["template": $0.template, "model": $0.model] }]
         body["stop_unanswered_after_seconds"] = stopUnansweredAfterSeconds
+        if let review {
+            body["review"] = ["template": review.template, "model": review.model]
+        }
         return body
     }
 }
@@ -365,6 +369,7 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
     var runningRange = 0...16
     var stopAfterRange = 5...86_400
     var stopUnansweredRange = 60...604_800
+    var review: HerdrHelperPolicy.Tier? = nil
 
     init() {}
 
@@ -379,11 +384,13 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
         if let range = settings.bounds?.stopUnansweredAfterSeconds, range.min <= range.max { stopUnansweredRange = range.min...range.max }
         stopUnansweredSeconds = (settings.policy?.stopUnansweredAfterSeconds ?? settings.bounds?.stopUnansweredAfterSeconds?.default)
             .map { min(max($0, stopUnansweredRange.lowerBound), stopUnansweredRange.upperBound) }
+        review = settings.policy?.review
     }
 
     var policy: HerdrHelperPolicy {
         HerdrHelperPolicy(maxRunning: maxRunning, stopAfterSeconds: stopAfterSeconds, stopUnansweredAfterSeconds: stopUnansweredSeconds,
-                          difficulties: tiers.filter { !$0.value.template.isEmpty && !$0.value.model.isEmpty })
+                          difficulties: tiers.filter { !$0.value.template.isEmpty && !$0.value.model.isEmpty },
+                          review: review)
     }
 
     /// A difficulty with a template but no model yet cannot be saved.
