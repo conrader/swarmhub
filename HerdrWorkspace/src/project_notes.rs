@@ -462,6 +462,29 @@ pub(super) fn bulk_import(
                 violation.safe_message()
             ))));
         }
+        let provenance = item.provenance.as_ref().map(|p| json!(p).to_string());
+        let conflict: Option<bool> = db
+            .query_row(
+                "SELECT NOT (title=?4 AND body=?5 AND source=?6 AND provenance IS ?7)
+                 FROM note_proposals
+                 WHERE project=?1 AND author=?2 AND request_key=?3",
+                params![
+                    project,
+                    IMPORT_AUTHOR_ID,
+                    item.key,
+                    item.title,
+                    item.body,
+                    item.source,
+                    provenance
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if conflict == Some(true) {
+            return Ok(Err(ImportError::Conflict(
+                "That import key already identifies different content.",
+            )));
+        }
     }
 
     let mut receipts = Vec::with_capacity(items.len());

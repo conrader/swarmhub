@@ -47,7 +47,7 @@ struct GroupChatView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         ChatTopMarker()
-                        if !viewport.hasEarlier, group.grokHistoryCount > 0 || viewport.archivePage != nil {
+                        if !viewport.hasEarlier, (group.grokHistoryCount > 0 || viewport.archivePage != nil) {
                             GrokHistoryView(archiveID: group.id, count: group.grokHistoryCount, ownerName: group.name, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
                                 .id(viewport.archivePage == nil ? 0 : viewport.revision)
                         }
@@ -128,7 +128,9 @@ struct GroupChatView: View {
             .filter { $0.backend == .herdr }
             .map { store.herdrServer(for: $0) }
             .filter { seen.insert($0.id).inserted }
-        for server in servers where store.fleetTodosByServer[server.id] == nil {
+        for server in servers where store.fleetTodosByServer[server.id] == nil
+            && !store.fleetTodosUnsupported.contains(server.id)
+            && store.fleetTodosErrors[server.id] == nil {
             Task { await store.refreshFleetTodos(for: server) }
         }
     }

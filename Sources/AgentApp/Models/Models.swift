@@ -197,13 +197,13 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
     static let placeholderTitle = "Personal agent"
     /// Legacy subtitle stamped by older Grok Bot imports; scrubbed on load and never shown.
     private static let legacyImportedGrokTitle = "Imported from Grok Bot"
-    /// Returns `""` for empty or legacy placeholder titles ("Personal agent", "Imported from Grok Bot"); otherwise returns `title`.
+    /// Returns `""` for empty or legacy placeholder titles ("Personal agent", "Imported from Grok Bot"); otherwise returns the trimmed title.
     static func cleanedTitle(_ title: String) -> String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let lowered = trimmed.lowercased()
         if lowered == placeholderTitle.lowercased() || lowered == legacyImportedGrokTitle.lowercased() { return "" }
-        return title
+        return trimmed
     }
     static func isHiddenTitle(_ title: String) -> Bool { cleanedTitle(title).isEmpty }
     /// The persona as it leaves for the agent. An imported bot's persona came from Grok Bot data and may predate the

@@ -95,7 +95,7 @@ extension AppStore {
 
     private func applyIdentity(_ prepared: PreparedGrokBundle, mapped: AvatarMark, to bot: Bot) {
         bot.name = Self.importedGrokName(prepared.name)
-        bot.title = prepared.title
+        bot.title = Bot.cleanedTitle(prepared.title)
         if !prepared.description.isEmpty { bot.botDescription = prepared.description }
         if !prepared.instructions.isEmpty { bot.persona = prepared.instructions }
         bot.avatarMark = mapped; bot.avatarMarkMigrated = false

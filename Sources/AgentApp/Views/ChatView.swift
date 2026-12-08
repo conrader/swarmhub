@@ -127,7 +127,7 @@ struct ChatView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         ChatTopMarker()
-                        if !viewport.hasEarlier, bot.grokHistoryCount > 0 || viewport.archivePage != nil {
+                        if !viewport.hasEarlier, (bot.grokHistoryCount > 0 || viewport.archivePage != nil) {
                             GrokHistoryView(bot: bot, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
                                 .id(viewport.archivePage == nil ? 0 : viewport.revision)
                         }
@@ -367,7 +367,9 @@ struct ChatView: View {
                      onTodoMentionTrigger: {
                          guard bot.backend == .herdr else { return }
                          let server = store.herdrServer(for: bot)
-                         if store.fleetTodosByServer[server.id] == nil {
+                         if store.fleetTodosByServer[server.id] == nil,
+                            !store.fleetTodosUnsupported.contains(server.id),
+                            store.fleetTodosErrors[server.id] == nil {
                              Task { await store.refreshFleetTodos(for: server) }
                          }
                      },

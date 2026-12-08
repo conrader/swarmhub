@@ -57,7 +57,7 @@ struct TodoMentionItem: Identifiable, Equatable, Hashable, Sendable {
     /// Clean unambiguous completion inserted into the composer, e.g. `#1 (Run tests on mini-m4)` or `#promise-14 (Send invoice)`.
     var insertionText: String {
         let short = TodoMention.truncatedTitle(title)
-        return short.isEmpty ? token : "\(token) (\(short))"
+        return short.isEmpty ? "\(token) (\(kind.label))" : "\(token) (\(short))"
     }
 }
 
