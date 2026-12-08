@@ -8,7 +8,8 @@ struct ChatView: View {
     private let initialDraft: String
     @State private var activeBotID: UUID
     @State private var headerWidth: CGFloat = .infinity
-    @StateObject private var viewport = ChatViewport()
+    @StateObject private var viewportBox = ChatViewportBox()
+    private var viewport: ChatViewport { viewportBox.viewport }
     @State private var selection = MessageSelection()
     @State private var terminal: HerdrTerminalTarget?
     @State private var highlightedMessageID: UUID?
@@ -25,10 +26,10 @@ struct ChatView: View {
         _folds = StateObject(wrappedValue: ChatFolds(open: unfolded))
     }
     private var jumpToLatest: JumpToLatestButton {
-        JumpToLatestButton(scroll: store.chatScroll, conversationID: bot.id, hasLater: viewport.hasLater, action: viewport.latest)
+        JumpToLatestButton(scroll: store.chatScroll, conversationID: bot.id, viewport: viewport, action: viewport.latest)
     }
 
-    private static func splitRequests(
+    static func splitRequests(
         _ requests: [HerdrCreationProposal],
         page: ArraySlice<ChatMessage>
     ) -> ([UUID?: [HerdrCreationProposal]], [HerdrCreationProposal]) {
@@ -40,13 +41,12 @@ struct ChatView: View {
     }
 
     var body: some View {
+        let _ = (ChatScrollProfiler.chatViewBodyCount &+= 1)
         let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
         let shown = queue.transcript
         let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll, rows: shown, revision: bot.historyRevision)
         let commands = store.approvals(for: bot, in: nil, inboxes: approvalInboxes)
-        let page = shown[viewport.mountedRange.clamped(to: 0..<shown.count)]
         let requests = store.pendingHerdrBots(for: bot)
-        let (inlineRequests, otherRequests) = Self.splitRequests(requests, page: page)
         let appStore = store, botName = bot.name
         let _ = selection.show(rows: shown, order: queue.order, conversation: bot.id, revision: bot.historyRevision, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: botName) }
         let coding = store.hasActiveCodingAgent(bot)
@@ -140,51 +140,22 @@ struct ChatView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         ChatTopMarker()
-                        if !viewport.hasEarlier, (bot.grokHistoryCount > 0 || viewport.archivePage != nil) {
-                            GrokHistoryView(bot: bot, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
-                                .id(viewport.archivePage == nil ? 0 : viewport.revision)
-                        }
-                        if bot.messages.isEmpty && bot.grokHistoryCount == 0 { ChatWelcome(bot: bot) }
-                        if bot.showsReleaseNotesExample {
-                            ReleaseNotesExampleButton(entry: store.drafts.entry(for: bot.id)) {
-                                store.drafts.set(ReleaseNotesExample.prompt, for: bot.id)
-                                store.composerFocus = bot.id
-                            }
-                        }
-                        let openers = Self.openers(page)
-                        let answers = Self.answerMap(cached: queue.answerByQuestionID, tail: shown.suffix(4))
-                        let awaitingAnswerIDs = queue.awaitingAnswerIDs
-                        if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
-                        let lastShownIndex = shown.isEmpty ? nil : shown.count - 1
-                        let botID = bot.id
-                        let botName = bot.name
-                        ForEach(Array(zip(page.indices, page)), id: \.1.id) { index, message in
-                            MessageRowView(message: message, repliedMessage: message.replyToID.flatMap { id in queue.byID[id] },
-                                           answerMessage: message.role == .user ? answers[message.id] : nil,
-                                           isAfterLatestReply: awaitingAnswerIDs.contains(message.id),
-                                           onJump: { jump(to: $0) },
-                                           isHighlighted: highlightedMessageID == message.id,
-                                           actionTarget: .bot(botID: botID), reply: { store.replyTo = message }, author: author(of: message, openers: openers),
-                                           reviewBot: bot, proposals: inlineRequests[message.id] ?? [],
-                                           isLastShown: index == lastShownIndex,
-                                           botName: botName)
-                                .equatable()
-                                .id(message.id)
-                                .chatRow(message.id)
-                                .selectableMessage(message.id, in: selection)
-                                .environment(\.deferTranscriptTextViews, viewport.isTextViewDeferred(at: index, lastShownIndex: lastShownIndex))
-                        }
-                        if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
-                        if bot.backend == .herdr, !bot.isReadOnlyArchive, !viewport.hasLater {
-                            HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), inTranscript: true)
-                                .padding(.horizontal, 16)
-                        }
+                        ChatTranscriptRows(
+                            bot: bot,
+                            viewport: viewport,
+                            selection: selection,
+                            proxy: proxy,
+                            queue: queue,
+                            requests: requests,
+                            highlightedMessageID: highlightedMessageID,
+                            historyExpanded: historyExpanded,
+                            onJump: { jump(to: $0) }
+                        )
                         ChatBottomMarker()
-                    }.frame(maxWidth: 720).frame(maxWidth: .infinity).messageSelectionContent(selection).environment(\.chatFolds, folds)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity).trackChatViewport(viewport, follow: { !selection.characters.holdsScroll }).background(AppColor.chat)
+                    }.frame(maxWidth: 720).frame(maxWidth: .infinity).trackChatContent(viewport, follow: { !selection.characters.holdsScroll }).messageSelectionContent(selection).environment(\.chatFolds, folds)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).background(AppColor.chat)
                 // ⌘/⇧-click picks rows, ⌘C copies them; another conversation starts with none picked.
                 .messageSelection(selection, viewport: viewport).onChange(of: bot.id) { _, _ in selection.clear(); folds.state.foldAll() }
-                .task(id: ChatViewport.PositionKey(id: bot.id, revision: viewport.revision)) { await viewport.position(proxy: proxy) }
                 .onChange(of: shown.last?.content) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: commands) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { _, new in viewport.observeShownCount(new, for: bot.id, follow: !selection.characters.holdsScroll) }
@@ -192,7 +163,7 @@ struct ChatView: View {
                 }
             }
             Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
-            bottomBar(queue: queue, otherRequests: otherRequests, hasCommands: !commands.isEmpty)
+            bottomBar(queue: queue, requests: requests, hasCommands: !commands.isEmpty)
                 .background(AppColor.chat)
                 .layoutPriority(1)
         }.background(AppColor.chat)
@@ -315,7 +286,7 @@ struct ChatView: View {
 
     /// Under the transcript: whom a reply answers, what waits for the person, and the message box. One group, so
     /// that glass surfaces standing close together are drawn together.
-    private func bottomBar(queue: ChatQueuePresentation, otherRequests: [HerdrCreationProposal], hasCommands: Bool) -> some View {
+    private func bottomBar(queue: ChatQueuePresentation, requests: [HerdrCreationProposal], hasCommands: Bool) -> some View {
         VStack(spacing: 0) {
             ChatQueueSummary(queue: queue).id(bot.id)
             if store.helperSteeringDrafts[bot.id] == nil, let reply = store.replyTo { HStack { Image(systemName: "arrowshape.turn.up.left"); Text("Replying to \(reply.role == .user ? "you" : bot.name): \(store.displayLine(reply))").lineLimit(1); Spacer(); Button { store.replyTo = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 28).padding(.top, 8).frame(maxWidth: 768) }
@@ -335,16 +306,12 @@ struct ChatView: View {
                                 .buttonStyle(.link).font(.caption)
                         }
                         let server = store.herdrServer(for: bot)
-                        if viewport.hasLater {
-                            HerdrChatApprovals(bot: bot, server: server).id(bot.id.uuidString + server.id + server.address)
-                        } else if !hasCommands {
-                            HerdrPromptCard(bot: bot)
-                        }
+                        ChatBottomApprovals(bot: bot, server: server, hasCommands: hasCommands, viewport: viewport)
                     }
                     if store.createsHerdrBots(bot) {
                         if !bot.messages.isEmpty { HerdrIntroOffer(bot: bot) }
                         HerdrAboutYouCard(bot: bot)
-                        HerdrBotRequestCard(manager: bot, proposals: otherRequests)
+                        ChatBottomBotRequests(bot: bot, requests: requests, shown: queue.transcript, viewport: viewport)
                         HerdrModelChangeCard(manager: bot)
                         HerdrSleepRequestCard(manager: bot)
                     }
@@ -373,6 +340,106 @@ struct ChatView: View {
     }
 }
 
+/// Observes `viewport` solely for the transcript rows list so scrolling/sliding never invalidates `ChatView.body`.
+private struct ChatTranscriptRows: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var bot: Bot
+    @ObservedObject var viewport: ChatViewport
+    let selection: MessageSelection
+    let proxy: ScrollViewProxy
+    let queue: ChatQueuePresentation
+    let requests: [HerdrCreationProposal]
+    let highlightedMessageID: UUID?
+    let historyExpanded: Bool
+    let onJump: (UUID) -> Void
+
+    private func author(of message: ChatMessage, openers: Set<UUID>) -> Bot? {
+        if bot.sampleProfile != nil, let authorID = message.authorID, message.role == .assistant,
+           let author = store.bots.first(where: { $0.id == authorID && $0.sampleProfile != nil }) { return author }
+        return openers.contains(message.id) ? bot : nil
+    }
+
+    var body: some View {
+        let shown = queue.transcript
+        let page = shown[viewport.mountedRange.clamped(to: 0..<shown.count)]
+        let (inlineRequests, _) = ChatView.splitRequests(requests, page: page)
+        Group {
+            if !viewport.hasMountedEarlier, !viewport.hasEarlier, (bot.grokHistoryCount > 0 || viewport.archivePage != nil) {
+                GrokHistoryView(bot: bot, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
+                    .id(viewport.archivePage == nil ? 0 : viewport.revision)
+            }
+            if bot.messages.isEmpty && bot.grokHistoryCount == 0 { ChatWelcome(bot: bot) }
+            if bot.showsReleaseNotesExample {
+                ReleaseNotesExampleButton(entry: store.drafts.entry(for: bot.id)) {
+                    store.drafts.set(ReleaseNotesExample.prompt, for: bot.id)
+                    store.composerFocus = bot.id
+                }
+            }
+            let openers = ChatView.openers(page)
+            let answers = ChatView.answerMap(cached: queue.answerByQuestionID, tail: shown.suffix(4))
+            let awaitingAnswerIDs = queue.awaitingAnswerIDs
+            if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
+            let lastShownIndex = shown.isEmpty ? nil : shown.count - 1
+            let botID = bot.id
+            let botName = bot.name
+            ForEach(Array(zip(page.indices, page)), id: \.1.id) { index, message in
+                MessageRowView(message: message, repliedMessage: message.replyToID.flatMap { id in queue.byID[id] },
+                               answerMessage: message.role == .user ? answers[message.id] : nil,
+                               isAfterLatestReply: awaitingAnswerIDs.contains(message.id),
+                               onJump: onJump,
+                               isHighlighted: highlightedMessageID == message.id,
+                               actionTarget: .bot(botID: botID), reply: { store.replyTo = message }, author: author(of: message, openers: openers),
+                               reviewBot: bot, proposals: inlineRequests[message.id] ?? [],
+                               isLastShown: index == lastShownIndex,
+                               botName: botName)
+                    .equatable()
+                    .id(message.id)
+                    .chatRow(message.id)
+                    .selectableMessage(message.id, in: selection)
+                    .environment(\.deferTranscriptTextViews, viewport.isTextViewDeferred(at: index, lastShownIndex: lastShownIndex))
+            }
+            if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
+            if bot.backend == .herdr, !bot.isReadOnlyArchive, !viewport.hasLater, !viewport.hasMountedLater, viewport.mountedRange.upperBound >= shown.count {
+                HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), inTranscript: true)
+                    .padding(.horizontal, 16)
+            }
+        }
+        .task(id: ChatViewport.PositionKey(id: bot.id, revision: viewport.revision)) { await viewport.position(proxy: proxy) }
+    }
+}
+
+/// Observes `viewport.hasLater` locally inside `bottomBar`.
+private struct ChatBottomApprovals: View {
+    @ObservedObject var bot: Bot
+    let server: HerdrServer
+    let hasCommands: Bool
+    @ObservedObject var viewport: ChatViewport
+
+    var body: some View {
+        if viewport.hasLater || viewport.hasMountedLater {
+            HerdrChatApprovals(bot: bot, server: server).id(bot.id.uuidString + server.id + server.address)
+        } else if !hasCommands {
+            HerdrPromptCard(bot: bot)
+        }
+    }
+}
+
+/// Splits off-page bot creation requests without subscribing `ChatView.body` to `viewport.mountedRange`.
+private struct ChatBottomBotRequests: View {
+    @ObservedObject var bot: Bot
+    let requests: [HerdrCreationProposal]
+    let shown: [ChatMessage]
+    @ObservedObject var viewport: ChatViewport
+
+    var body: some View {
+        if !requests.isEmpty {
+            let page = shown[viewport.mountedRange.clamped(to: 0..<shown.count)]
+            let (_, otherRequests) = ChatView.splitRequests(requests, page: page)
+            HerdrBotRequestCard(manager: bot, proposals: otherRequests)
+        }
+    }
+}
+
 private struct ReleaseNotesExampleButton: View {
     @ObservedObject var entry: ComposerDrafts.Entry
     let activate: () -> Void
@@ -391,7 +458,7 @@ private struct ReleaseNotesExampleButton: View {
 private struct ChatComposerHost: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject var bot: Bot
-    @ObservedObject var viewport: ChatViewport
+    let viewport: ChatViewport
     let jump: JumpToLatestButton
     @State private var draft: String
     @State private var activeBotID: UUID

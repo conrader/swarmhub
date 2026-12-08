@@ -382,8 +382,32 @@ import Testing
         }
     }
 
+    private static func seedActiveHelpers(in store: AppStore, bots: [Bot]) {
+        for bot in bots {
+            let serverID = store.herdrServer(for: bot).id
+            let helper = HerdrClient.Helper(
+                address: "127.0.0.1:9100",
+                createdMs: 1_765_000_000_000,
+                name: "helper-\(bot.name)",
+                template: "claude",
+                task: "Active task",
+                state: "live"
+            )
+            let helpers = HerdrClient.Helpers(
+                core: "core-1",
+                parent: HerdrClient.AgentRef(address: "127.0.0.1:9001", createdMs: 1_765_000_000_000),
+                helpers: [helper]
+            )
+            store.herdrLive(.helpers(helpers), botID: bot.id, server: serverID)
+        }
+    }
+
     @Test func sidebarScrollAndLayoutLatencyMeetsBudget() async throws {
-        let (store, _, _) = Self.makeHeavyFixtureStore()
+        let (store, heavyBots, _) = Self.makeHeavyFixtureStore()
+        Self.seedActiveHelpers(in: store, bots: Array(heavyBots.prefix(4)))
+        for bot in heavyBots.prefix(3) {
+            store.beginTurn(in: bot, bot: bot, assistant: bot.messages.last)
+        }
         store.showInfo = true
         store.open(store.bots[0], remember: false)
 
@@ -407,11 +431,13 @@ import Testing
         let clipHeight = sidebarScroll.contentView.bounds.height
         let maxY = max(0, docHeight - clipHeight)
 
+        ChatScrollProfiler.reset()
         var scrollFrameMs: [Double] = []
         for step in 0..<20 {
             let fraction = CGFloat(step % 10) / 9.0
             let y = maxY * fraction
             let t0 = CACurrentMediaTime()
+            BotAvatarClock.shared.advanceFrameForTesting()
             sidebarScroll.contentView.scroll(to: NSPoint(x: 0, y: y))
             sidebarScroll.reflectScrolledClipView(sidebarScroll.contentView)
             window.displayIfNeeded()
@@ -419,6 +445,7 @@ import Testing
             CATransaction.flush()
             scrollFrameMs.append((CACurrentMediaTime() - t0) * 1000)
         }
+        let sidebarBodyDelta = ChatScrollProfiler.sidebarViewBodyCount
 
         let layoutStart = CACurrentMediaTime()
         for _ in 0..<20 {
@@ -430,14 +457,110 @@ import Testing
         let p50 = Self.percentile(sorted, 0.50)
         let p95 = Self.percentile(sorted, 0.95)
         let maxMs = sorted.last ?? 0
-        print(String(format: "SidebarScrollBenchmark scroll(n=%d): p50=%.2fms p95=%.2fms max=%.2fms | sidebarLayout(20x)=%.2fms",
-                     sorted.count, p50, p95, maxMs, layout20Ms))
+        print(String(format: "SidebarScrollBenchmark scroll(n=%d): p50=%.2fms p95=%.2fms max=%.2fms | sidebarLayout(20x)=%.2fms sidebarBody=%d",
+                     sorted.count, p50, p95, maxMs, layout20Ms, sidebarBodyDelta))
 
         if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
             #expect(p50 < 25.0, "Sidebar scroll p50 \(p50)ms exceeded 25ms budget")
             #expect(p95 < 60.0, "Sidebar scroll p95 \(p95)ms exceeded 60ms budget")
             #expect(maxMs < 120.0, "Sidebar scroll max \(maxMs)ms exceeded 120ms budget")
             #expect(layout20Ms < 25.0, "20x sidebarLayout computation \(layout20Ms)ms exceeded 25ms cache budget")
+            #expect(sidebarBodyDelta == 0, "SidebarView.body evaluated \(sidebarBodyDelta) times during pure scrolling")
+        }
+    }
+
+    @Test func fastTranscriptScrollLatencyMeetsBudget() async throws {
+        let (store, heavyBots, destinations) = Self.makeHeavyFixtureStore()
+        let activeBot = heavyBots[0] // 4,500 rich messages
+        // Add active helpers and an answering turn so sidebar/clock/status mirror a live 32-bot workspace.
+        Self.seedActiveHelpers(in: store, bots: Array(heavyBots.prefix(4)))
+        store.beginTurn(in: heavyBots[1], bot: heavyBots[1], assistant: heavyBots[1].messages.last)
+        store.showInfo = true
+        store.infoTab = .overview
+        store.open(activeBot, remember: false)
+
+        let (host, window) = Self.mountContentWindow(for: store)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        let targetRow = try #require(destinations[activeBot.id])
+        let readyDeadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while !Self.ready(host, row: targetRow) || store.chatScroll.isExpanding(activeBot.id) {
+            try #require(ContinuousClock.now < readyDeadline)
+            try await Task.sleep(for: .milliseconds(5))
+            window.displayIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+        }
+
+        let transcriptScroll = try #require(
+            Self.scrollViews(in: host).first { sv in
+                sv.bounds.width > 350 && (sv.documentView?.frame.height ?? 0) > sv.contentView.bounds.height * 2
+            },
+            "Expected scrollable transcript NSScrollView"
+        )
+
+        // Ensure clip view has settled at bottom.
+        window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        // Mark user upward scroll intent (mirroring MessageSelection's wheel/scroller monitor in the live app).
+        store.chatScroll.personScrolled(activeBot.id, delta: 1)
+        ChatScrollProfiler.reset()
+        let layoutBefore = host.layoutCount
+
+        // Simulate rapid continuous scrolling: 80 frames upward (crossing multiple growEarlier + trim boundaries),
+        // then 80 frames rapidly back down to the bottom (crossing growLater + atBottom).
+        var scrollFrameMs: [Double] = []
+        var y = transcriptScroll.contentView.bounds.origin.y
+        let step: CGFloat = 600
+        let totalFrames = 160
+
+        for frame in 0..<totalFrames {
+            let docHeight = transcriptScroll.documentView?.frame.height ?? 0
+            let clipHeight = transcriptScroll.contentView.bounds.height
+            let maxY = max(0, docHeight - clipHeight)
+            let isFlipped = transcriptScroll.contentView.isFlipped
+            let goingUp = frame < 80
+            let deltaY: CGFloat = goingUp ? (isFlipped ? -step : step) : (isFlipped ? step : -step)
+            y = min(maxY, max(0, y + deltaY))
+
+            let t0 = CACurrentMediaTime()
+            transcriptScroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+            transcriptScroll.reflectScrolledClipView(transcriptScroll.contentView)
+            window.displayIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            scrollFrameMs.append((CACurrentMediaTime() - t0) * 1000)
+            // Follow any anchor compensation applied to bounds.origin.y during prefetch.
+            y = transcriptScroll.contentView.bounds.origin.y
+        }
+
+        let sorted = scrollFrameMs.sorted()
+        let p50 = Self.percentile(sorted, 0.50)
+        let p95 = Self.percentile(sorted, 0.95)
+        let maxMs = sorted.last ?? 0
+        let layoutDelta = host.layoutCount - layoutBefore
+        print(String(
+            format: "FastTranscriptScrollBenchmark frames(n=%d): p50=%.2fms p95=%.2fms max=%.2fms | layouts=%d chatFrames=%d measured=%d chatBody=%d sidebarBody=%d msgRowBody=%d selRowBody=%d prefetches=%d",
+            sorted.count, p50, p95, maxMs, layoutDelta,
+            ChatScrollProfiler.chatFramesReduceCount,
+            ChatScrollProfiler.viewportMeasuredCount,
+            ChatScrollProfiler.chatViewBodyCount,
+            ChatScrollProfiler.sidebarViewBodyCount,
+            ChatScrollProfiler.messageRowBodyCount,
+            ChatScrollProfiler.selectableRowBodyCount,
+            ChatScrollProfiler.prefetchCount
+        ))
+
+        if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
+            #expect(p50 < 10.0, "Fast transcript scroll p50 \(p50)ms exceeded 10ms budget")
+            #expect(p95 < 20.0, "Fast transcript scroll p95 \(p95)ms exceeded 20ms budget")
+            #expect(maxMs < 120.0, "Fast transcript scroll max \(maxMs)ms exceeded 120ms budget")
+            #expect(ChatScrollProfiler.chatFramesReduceCount == 0, "Expected 0 ChatFrames reduces during scroll")
+            #expect(ChatScrollProfiler.viewportMeasuredCount == 0, "Expected 0 SwiftUI preference measured() calls during scroll")
+            #expect(ChatScrollProfiler.chatViewBodyCount == 0, "Expected 0 ChatView.body evaluations during scroll")
+            #expect(ChatScrollProfiler.sidebarViewBodyCount == 0, "Expected 0 SidebarView.body evaluations during transcript scroll")
         }
     }
 
