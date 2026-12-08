@@ -176,6 +176,7 @@ extension AppStore {
         let preceding = slot?.lastSteerDelivery
         let delivery = Task {
             await preceding?.value
+            var promotedToNext = false
             defer {
                 turns.inFlightSteers.remove(message.id)
                 slot?.guidanceReceipts[message.id] = nil
@@ -183,10 +184,13 @@ extension AppStore {
                     if let slot, isCurrent(slot.token), slot.steerAvailable, let bot = conversation as? Bot {
                         deliverStartupFollowUps(to: bot, turn: slot)
                     }
-                    if hasWaitingTurn(in: queued.conversation) { sendQueuedNextMessage() }
+                }
+                if promotedToNext || (queued.map { hasWaitingTurn(in: $0.conversation) } ?? false) {
+                    sendQueuedNextMessage()
                 }
             }
-            let state: NextMessageRecord.State
+            var state: NextMessageRecord.State = .removed
+            var promotedClaim: QueuedNextMessage?
             do {
                 guard steerHeldByTurn(message), let slot, isCurrent(slot.token), !slot.stopping, slot.botID == recipient else {
                     throw BackendError.unavailable(SteerCopy.endedFirst)
@@ -206,19 +210,57 @@ extension AppStore {
                     bot.goal?.objective += "\nFollow-up: " + value + files.map { "\nAttached file: " + $0.name }.joined()
                 }
             } catch {
-                let uncertain = steerDeliveryIsUncertain(error)
-                state = uncertain ? .uncertain : .removed
-                if uncertain {
-                    message.discardQuickAcknowledgement()
-                    message.metadata[SteerKey.steer] = "uncertain"
-                } else {
-                    markSteerFailure(message, recipient: recipient)
-                }
                 for key in turns.steers.keys { turns.steers[key]?.bubbles.removeAll { $0 === message } }
-                addWarning(error.localizedDescription, in: conversation, after: message)
+                if isTurnUnavailableSteerError(error),
+                   let recipient,
+                   canAutoPromoteSteer(message, recipient: recipient, in: conversation) {
+                    message.discardQuickAcknowledgement()
+                    message.metadata[SteerKey.failedRecipient] = nil
+                    message.metadata[TurnReplyText.origin] = nil
+                    message.metadata[SteerKey.steer] = "next"
+                    if conversation is GroupChat, message.metadata[TurnWaitCopy.recipients] == nil {
+                        message.metadata[TurnWaitCopy.recipients] = recipient.uuidString
+                    }
+                    let promoted = QueuedNextMessage(
+                        id: queued?.id ?? UUID(),
+                        conversation: conversation,
+                        bubble: message,
+                        kind: .steer,
+                        anchorID: queued?.anchorID ?? message.id,
+                        predecessor: queued?.predecessor ?? .conversation
+                    )
+                    if enqueueNextMessage(promoted) {
+                        promotedClaim = promoted
+                        promotedToNext = true
+                        chatScroll.personSent(conversation.id)
+                    } else {
+                        markSteerFailure(message, recipient: recipient)
+                        addWarning(error.localizedDescription, in: conversation, after: message)
+                    }
+                } else {
+                    let uncertain = steerDeliveryIsUncertain(error)
+                    state = uncertain ? .uncertain : .removed
+                    if uncertain {
+                        message.discardQuickAcknowledgement()
+                        message.metadata[SteerKey.steer] = "uncertain"
+                    } else {
+                        markSteerFailure(message, recipient: recipient)
+                    }
+                    addWarning(error.localizedDescription, in: conversation, after: message)
+                }
             }
             objectWillChange.send(); saveNow()
-            if let queued, !turns.saveFailing { recordNextMessage(queued, state) }
+            if let promoted = promotedClaim {
+                if turns.saveFailing {
+                    turns.nextMessages.removeAll { $0.id == promoted.id }
+                    markSteerFailure(message, recipient: recipient)
+                    addWarning(SteerCopy.endedFirst, in: conversation, after: message)
+                    promotedToNext = false
+                    objectWillChange.send()
+                }
+            } else if let queued, !turns.saveFailing {
+                recordNextMessage(queued, state)
+            }
         }
         slot?.lastSteerDelivery = delivery
         if slot?.goalAttempt != nil { slot?.guidanceReceipts[message.id] = delivery }
@@ -239,6 +281,46 @@ extension AppStore {
         case is DecodingError, is CancellationError, HerdrClient.Failure.unconfirmedDelivery: true
         default: false
         }
+    }
+
+    /// True when a steer was refused specifically because the running turn ended or is no longer
+    /// available (as opposed to an uncertain transport error or a permanent recipient/artifact/session error).
+    func isTurnUnavailableSteerError(_ error: Error) -> Bool {
+        if steerDeliveryIsUncertain(error) { return false }
+        let body: String
+        switch error {
+        case HerdrClient.Failure.http(409, let message), BackendError.http(409, let message):
+            body = message
+        case BackendError.unavailable(let message):
+            body = message
+        default:
+            body = error.localizedDescription
+        }
+        let lower = body.lowercased()
+        if lower.contains("recipient is unavailable")
+            || lower.contains("left the group")
+            || lower.contains("no steerable session")
+            || lower.contains("cannot receive this follow-up")
+            || lower.contains("file could not be attached")
+            || lower.contains("terminal changed")
+        {
+            return false
+        }
+        return lower.contains(SteerCopy.endedFirst.lowercased())
+            || lower.contains("no longer available")
+            || lower.contains("turn ended")
+            || lower.contains("answer ended")
+            || lower.contains("not ready for live guidance")
+    }
+
+    private func canAutoPromoteSteer(_ message: ChatMessage, recipient: UUID, in conversation: any Conversation) -> Bool {
+        guard storeRestoreOffer == nil,
+              bots.contains(where: { $0.id == recipient && !$0.isReadOnlyArchive }),
+              conversation.messages.contains(where: { $0 === message }) else { return false }
+        if let group = conversation as? GroupChat {
+            guard groups.contains(where: { $0 === group }), group.memberIDs.contains(recipient) else { return false }
+        }
+        return (try? validateArtifactAccess(message, botID: recipient)) != nil
     }
 
     /// The bubble still belongs to a running turn's steer bookkeeping.
