@@ -77,6 +77,7 @@ enum SwarmhubBlock {
 
     /// ```swarmhub fences: line range (an unclosed fence runs to the end, as while streaming) and body.
     static func fences(in text: String) -> [(lines: Range<Int>, body: String)] {
+        guard text.contains("```"), text.range(of: "swarmhub", options: .caseInsensitive) != nil else { return [] }
         let lines = text.components(separatedBy: "\n"); var result: [(Range<Int>, String)] = []; var index = 0
         while index < lines.count {
             let trimmed = lines[index].trimmingCharacters(in: .whitespaces)

@@ -247,9 +247,10 @@ enum ChoiceLifecycle {
         switch serverVerdict(source, key: key, now: now) {
         case .closed(let closure): return closure
         case .open:
-            switch local(source, key: key, messages: messages, position: position, now: now) {
+            let verdict = local(source, key: key, messages: messages, position: position, now: now)
+            switch verdict {
             case .answered, .answeredInChat:
-                return local(source, key: key, messages: messages, position: position, now: now)
+                return verdict
             default:
                 return nil
             }
@@ -283,8 +284,9 @@ struct HerdrServerCard: Decodable, Equatable, Sendable {
 extension AppStore {
     /// Why card `key` of `source` no longer waits for the person, or nil while it is open.
     func choiceClosure(_ source: ChatMessage, target: ConversationActionTarget, key: String) -> ChoiceClosure? {
+        if source.metadata[key] != nil { return .answered }
         guard let (_, conversation) = actionConversation(target),
-              let position = conversation.messages.lastIndex(where: { $0 === source }) else { return nil }
+              let position = rowPosition(of: source, in: conversation) else { return nil }
         return ChoiceLifecycle.closure(source, key: key, messages: conversation.messages, position: position,
                                        now: now())
     }
@@ -355,8 +357,11 @@ extension AppStore {
 
     /// Whether the person already asked card `key` of `source` again: "Ask again" is offered once.
     func askedChoiceAgain(_ source: ChatMessage, target: ConversationActionTarget, key: String) -> Bool {
-        guard let (_, conversation) = actionConversation(target) else { return false }
-        return conversation.messages.contains { $0.role == .user && $0.replyToID == source.id && $0.metadata[ChoiceLifecycle.askAgainKey] == key }
+        guard let (_, conversation) = actionConversation(target),
+              let position = rowPosition(of: source, in: conversation) else { return false }
+        return conversation.messages.suffix(from: position + 1).contains {
+            $0.role == .user && $0.replyToID == source.id && $0.metadata[ChoiceLifecycle.askAgainKey] == key
+        }
     }
 
     /// "Ask again" on an out-of-date card: the person asks the bot whether its question still holds.

@@ -29,6 +29,12 @@ struct WorkspaceAttentionSnapshot {
 @MainActor final class WorkspaceAttentionCache: ObservableObject {
     private unowned let store: AppStore
     private var cached: WorkspaceAttentionSnapshot?
+    private var cachedStoreSignature: Int?
+    private var cachedPresence: [UUID: HerdrAgentPresence] = [:]
+    private var cachedReadiness: [UUID: HerdrAgentReadiness] = [:]
+    private var cachedHelpers: [HerdrHelperParent: HerdrClient.Helpers] = [:]
+    private var cachedPrompts: [UUID: HerdrPrompt] = [:]
+    private var storeDirty = true
     private var inputs: [String: WorkspaceApprovalInbox] = [:]
     private var storeChanges: AnyCancellable?
     /// By bot or group id.
@@ -51,6 +57,7 @@ struct WorkspaceAttentionSnapshot {
         /// The newest reply's, while it is the newest.
         weak var reply: ChatMessage?
         var replySinks: [AnyCancellable] = []
+        var replyDeliverySinks: [AnyCancellable] = []
         var deliverySinks: [ObjectIdentifier: [AnyCancellable]] = [:]
         var deliveryRevision: Int?
     }
@@ -67,7 +74,7 @@ struct WorkspaceAttentionSnapshot {
 
     init(store: AppStore) {
         self.store = store
-        storeChanges = store.objectWillChange.sink { [weak self] in self?.cached = nil }
+        storeChanges = store.objectWillChange.sink { [weak self] in self?.storeDirty = true }
     }
 
     private func watch<P: Publisher>(_ publisher: P) -> AnyCancellable where P.Failure == Never {
@@ -90,14 +97,26 @@ struct WorkspaceAttentionSnapshot {
     private func watchReply(_ rows: [ChatMessage], in watch: inout Watch) {
         let last = rows.last(where: { $0.role == .assistant })
         guard last !== watch.reply || (last != nil && watch.replySinks.isEmpty) else { return }
+        if let previous = watch.reply, !watch.replyDeliverySinks.isEmpty {
+            watch.deliverySinks[ObjectIdentifier(previous)] = watch.replyDeliverySinks
+        }
         watch.reply = last
         watch.replySinks = []
+        watch.replyDeliverySinks = []
         guard let last else { return }
         subscribed += 1
-        watch.replySinks = [
-            self.watch(last.$turnState),
-            self.watch(last.$metadata.map { $0.filter { !Self.liveMetadata.contains($0.key) } }.removeDuplicates()),
-            self.watch(last.$isStreaming),
+        let shared: [AnyCancellable]
+        if let existing = watch.deliverySinks.removeValue(forKey: ObjectIdentifier(last)) {
+            shared = existing
+        } else {
+            shared = [
+                self.watch(last.$turnState),
+                self.watch(last.$metadata.map { $0.filter { !Self.liveMetadata.contains($0.key) } }.removeDuplicates()),
+                self.watch(last.$isStreaming)
+            ]
+        }
+        watch.replyDeliverySinks = shared
+        watch.replySinks = shared + [
             self.watch(last.$checkingSavedReply),
             last.$content.dropFirst().sink { [weak self, weak last] _ in
                 if last?.isStreaming == false { self?.invalidate() }
@@ -155,7 +174,7 @@ struct WorkspaceAttentionSnapshot {
                 watch.always = [self.watch(bot.$isHidden), self.watch(bot.$name), self.watch(bot.$canManageBots), self.watch(bot.$backend)]
             }
             if bot.isHidden {
-                watch.shown = nil; watch.reply = nil; watch.replySinks = []
+                watch.shown = nil; watch.reply = nil; watch.replySinks = []; watch.replyDeliverySinks = []
                 watch.deliverySinks = [:]; watch.deliveryRevision = nil
             } else {
                 if watch.shown == nil {
@@ -171,7 +190,7 @@ struct WorkspaceAttentionSnapshot {
             var watch = watches[group.id].flatMap { $0.owner === group ? $0 : nil } ?? Watch(owner: group)
             if watch.always.isEmpty { watch.always = [self.watch(group.$isHidden)] }
             if group.isHidden {
-                watch.shown = nil; watch.reply = nil; watch.replySinks = []
+                watch.shown = nil; watch.reply = nil; watch.replySinks = []; watch.replyDeliverySinks = []
                 watch.deliverySinks = [:]; watch.deliveryRevision = nil
             } else {
                 if watch.shown == nil {
@@ -226,8 +245,66 @@ struct WorkspaceAttentionSnapshot {
     /// Rows parsed by every chat's index so far.
     var parsedRows: Int { cardIndexes.values.reduce(0) { $0 + $1.parsed } }
 
+    private func storeSignature() -> Int {
+        var hasher = Hasher()
+        hasher.combine(store.lookupCaches.settingsGeneration)
+        hasher.combine(store.bots.count)
+        for bot in store.bots {
+            hasher.combine(bot.id)
+            hasher.combine(bot.isHidden)
+            hasher.combine(bot.isReadOnlyArchive)
+            hasher.combine(bot.isDemo)
+            hasher.combine(bot.historyRevision)
+            hasher.combine(bot.goal?.state.rawValue)
+            hasher.combine(bot.goal?.objective)
+            hasher.combine(bot.goal?.detail)
+            hasher.combine(bot.sampleReview?.rawValue)
+            hasher.combine(bot.unreadCount)
+            hasher.combine(bot.manualUnread)
+            hasher.combine(store.grokHistory.newestVisible(for: bot.id)?.dedupeKey)
+        }
+        hasher.combine(store.groups.count)
+        for group in store.groups {
+            hasher.combine(group.id)
+            hasher.combine(group.isHidden)
+            hasher.combine(group.historyRevision)
+            hasher.combine(group.memberIDs)
+            hasher.combine(group.unreadCount)
+            hasher.combine(group.manualUnread)
+            hasher.combine(store.grokHistory.newestVisible(for: group.id)?.dedupeKey)
+        }
+        hasher.combine(store.completedWorkspaceReviews.count)
+        for review in store.completedWorkspaceReviews { hasher.combine(review.id) }
+        hasher.combine(store.dismissedAttention.count)
+        for key in store.dismissedAttention.keys.sorted() {
+            hasher.combine(key)
+            hasher.combine(store.dismissedAttention[key])
+        }
+        hasher.combine(store.runningTurns.count)
+        for id in store.runningTurns.keys.sorted() { hasher.combine(id) }
+        hasher.combine(store.turns.nextMessages.count)
+        hasher.combine(store.applyingSleepOffers.count)
+        for key in store.applyingSleepOffers.keys.sorted() { hasher.combine(key) }
+        hasher.combine(store.herdrSettling.count)
+        return hasher.finalize()
+    }
+
     func snapshot(_ inboxes: [String: WorkspaceApprovalInbox]) -> WorkspaceAttentionSnapshot {
-        if let cached, inboxes == inputs { return cached }
+        let sig: Int
+        if let cached, inboxes == inputs {
+            if !storeDirty { return cached }
+            sig = storeSignature()
+            if cachedStoreSignature == sig,
+               cachedPresence == store.herdrAgentPresence,
+               cachedReadiness == store.herdrReadiness,
+               cachedHelpers == store.herdrHelpers,
+               cachedPrompts == store.herdrPrompts {
+                storeDirty = false
+                return cached
+            }
+        } else {
+            sig = storeSignature()
+        }
         watchInputs()
         inputs = inboxes
         let live = Set(store.bots.map(\.id) + store.groups.map(\.id))
@@ -235,6 +312,12 @@ struct WorkspaceAttentionSnapshot {
         turnIndexes = turnIndexes.filter { live.contains($0.key) }
         let result = WorkspaceAttentionSnapshot(store.workspaceActivity(inboxes: inboxes), store: store)
         cached = result
+        cachedStoreSignature = sig
+        cachedPresence = store.herdrAgentPresence
+        cachedReadiness = store.herdrReadiness
+        cachedHelpers = store.herdrHelpers
+        cachedPrompts = store.herdrPrompts
+        storeDirty = false
         builds += 1
         return result
     }

@@ -142,6 +142,30 @@ struct MenuBarSummary: Equatable {
 
     @MainActor static func build(from store: AppStore, inboxes: [String: WorkspaceApprovalInbox]? = nil) -> MenuBarSummary {
         let approvalInboxes = inboxes ?? store.workspaceApprovalInboxes
+        var hasher = Hasher()
+        hasher.combine(store.attentionCache.builds)
+        hasher.combine(store.bots.count)
+        for bot in store.bots {
+            hasher.combine(bot.id)
+            hasher.combine(bot.isHidden)
+            hasher.combine(bot.historyRevision)
+            hasher.combine(bot.unreadCount)
+            hasher.combine(bot.manualUnread)
+            hasher.combine(store.herdrAgentPresence[bot.id]?.isActive == true)
+        }
+        for group in store.groups {
+            hasher.combine(group.id)
+            hasher.combine(group.isHidden)
+        }
+        hasher.combine(store.runningTurns.count)
+        for key in store.runningTurns.keys.sorted() { hasher.combine(key) }
+        let cacheKey = hasher.finalize()
+        if let cached = store.lookupCaches.menuBarSummaryCache,
+           cached.key == cacheKey,
+           cached.helpers == store.herdrHelpers,
+           cached.inboxes == approvalInboxes {
+            return cached.summary
+        }
         let visibleBots = store.bots.filter { !$0.isHidden }
         let runningBotIDs = Set(store.runningTurns.values.compactMap(\.botID))
 
@@ -223,7 +247,7 @@ struct MenuBarSummary: Equatable {
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
 
-        return MenuBarSummary(
+        let summary = MenuBarSummary(
             visibleBotsCount: visibleBots.count,
             activeBotsCount: activeBots,
             runningHelpersCount: liveHelperIDs.count,
@@ -233,6 +257,8 @@ struct MenuBarSummary: Equatable {
             unreadMessagesCount: unreadMessages,
             attentionBots: attention
         )
+        store.lookupCaches.menuBarSummaryCache = (cacheKey, store.herdrHelpers, approvalInboxes, summary)
+        return summary
     }
 }
 

@@ -141,7 +141,7 @@ extension HerdrClient {
         var opencodeThreads: [NativeThread]? = nil
         var geminiThreads: [NativeThread]? = nil
         var nativeThreads: [NativeThread] { [codexThreads, claudeThreads, opencodeThreads, geminiThreads].compactMap { $0 }.flatMap { $0 } }
-        var hasSidebarSessions: Bool { !nativeThreads.isEmpty || !sidebarSessions.isEmpty }
+        var hasSidebarSessions: Bool { !nativeThreads.isEmpty || !helpers.isEmpty || lastResult != nil || !(recentSessions?.isEmpty ?? true) }
 
         var lastResult: Helper? = nil
         var recentSessions: [Helper]? = nil

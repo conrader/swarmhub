@@ -51,4 +51,9 @@ final class AppStoreLookupCaches: @unchecked Sendable {
     var rowPositions: [ObjectIdentifier: (chat: any Conversation, revision: Int, positions: [ObjectIdentifier: Int])] = [:]
     /// How often the recent-row index and a chat's row positions were built (tests read them).
     var recentRowBuilds = 0, rowPositionBuilds = 0
+
+    // MARK: Sidebar layout & menu bar summary
+
+    var sidebarLayoutCache: (key: Int, organisation: SidebarOrganisation, layout: SidebarLayout)?
+    var menuBarSummaryCache: (key: Int, helpers: [HerdrHelperParent: HerdrClient.Helpers], inboxes: [String: WorkspaceApprovalInbox], summary: MenuBarSummary)?
 }

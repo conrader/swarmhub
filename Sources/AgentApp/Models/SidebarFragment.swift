@@ -59,9 +59,8 @@ enum SidebarFragment {
     }
 
     /// Markdown reduced to plain text with whitespace collapsed to single spaces.
-    static func plain(_ markdown: String) -> String {
-        var text = String(markdown.prefix(scanLimit))
-        let rules: [(String, String)] = [
+    private static let plainRules: [(regex: NSRegularExpression, template: String)] = {
+        let specs: [(String, String)] = [
             (#"```[^\n]*"#, " "),                       // code fence lines (language tag included)
             (#"!\[([^\]]*)\]\([^)]*\)"#, "$1"),          // images → alt text
             (#"\[([^\]]+)\]\([^)]*\)"#, "$1"),           // links → label
@@ -73,20 +72,68 @@ enum SidebarFragment {
             (#"(?<!\w)_(?!\s)([^_\n]+?)_(?!\w)"#, "$1"),          // _italic_
             (#"`([^`]*)`"#, "$1"),                       // inline code
         ]
-        for (pattern, template) in rules {
-            text = text.replacingOccurrences(of: pattern, with: template, options: .regularExpression)
+        return specs.compactMap { pattern, template in
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            return (regex, template)
         }
-        return text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }()
+
+    private final class PlainCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: String] = [:]
+
+        func get(_ key: String) -> String? {
+            lock.lock(); defer { lock.unlock() }
+            return entries[key]
+        }
+
+        func set(_ value: String, for key: String) {
+            lock.lock(); defer { lock.unlock() }
+            if entries.count >= 256 { entries.removeAll(keepingCapacity: true) }
+            entries[key] = value
+        }
+    }
+
+    private static let plainCache = PlainCache()
+
+    static func plain(_ markdown: String) -> String {
+        let key = markdown.count <= scanLimit ? markdown : String(markdown.prefix(scanLimit))
+        if let cached = plainCache.get(key) { return cached }
+        var text = key
+        for (regex, template) in plainRules {
+            let range = NSRange(location: 0, length: (text as NSString).length)
+            text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+        }
+        let cleaned = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        plainCache.set(cleaned, for: key)
+        return cleaned
     }
 }
 
 /// Unsent composer text per chat (bot or group id), shared by the composers and the sidebar's "Draft:" line.
-/// Its own object so typing re-renders the composer and the sidebar, not every view observing the store.
+/// Its own object so typing re-renders the composer and only the edited chat's sidebar row, not the whole fleet.
 @MainActor final class ComposerDrafts: ObservableObject {
+    @MainActor final class Entry: ObservableObject {
+        @Published fileprivate(set) var text: String
+        init(_ text: String = "") { self.text = text }
+    }
+
     @Published private(set) var texts: [UUID: String] = [:]
+    private var entries: [UUID: Entry] = [:]
+
+    func entry(for id: UUID) -> Entry {
+        if let existing = entries[id] { return existing }
+        let created = Entry(texts[id] ?? "")
+        entries[id] = created
+        return created
+    }
+
     func text(for id: UUID) -> String { texts[id] ?? "" }
     func set(_ value: String, for id: UUID) {
         guard texts[id, default: ""] != value else { return }
         texts[id] = value.isEmpty ? nil : value
+        if let entry = entries[id], entry.text != value {
+            entry.text = value
+        }
     }
 }

@@ -9,6 +9,9 @@ import SwiftUI
     static let maxWindowSize = 360
     static let loadBatch = 80
     static let minOpeningRows = 60
+    static let initialTailMin = 3
+    static let initialTailCap = 5
+    static let openingExpandBatch = 30
     static let minKeepBeyondViewport = 120
     nonisolated static let bottomTolerance: CGFloat = 12
     static func prefetchMargin(for viewportHeight: CGFloat) -> CGFloat {
@@ -31,6 +34,10 @@ import SwiftUI
     private(set) var revision = 0
     private(set) var destination: Destination = .latest
     private(set) var range = 0..<0
+    /// Synchronous first-frame slice (`range` tail when opening at `.latest`, expanding smoothly to `range` right after).
+    private(set) var mountedRange = 0..<0
+    /// True during the first frame(s) of switching to a non-trivial chat so off-tail rows render lightweight text until settled.
+    @Published private(set) var deferNonTailTextViews = false
     /// The most recent anchor-preservation vertical delta (in viewport points), exposed for tests.
     private(set) var lastCompensationDelta: CGFloat = 0
     /// True while a smooth prepend/append is waiting for its newly mounted rows to measure and settle.
@@ -39,8 +46,12 @@ import SwiftUI
         return Date.now.timeIntervalSince(pending.createdAt) <= Self.pendingAnchorTimeout
     }
     private var conversation: UUID?
+    private var historyRevision: Int?
+    private var shownCountForArrived: Int?
     private var walkthroughStart: UUID?
     private var order: [UUID] = []
+    private var openingExpandTask: Task<Void, Never>?
+    private var openingExpandToken = 0
     private var needsOpen = true
     /// The opening page is sized from estimated row heights; if the rows turn out shorter, it grows (rarely).
     private var fitting = false
@@ -57,9 +68,13 @@ import SwiftUI
     private var holds = false
 
     /// `rows`: the shown messages, in `order`; their text sizes the opening page.
-    func show(_ id: UUID, order: [UUID], model: ChatScrollModel, rows: [ChatMessage] = []) {
+    func show(_ id: UUID, order: [UUID], model: ChatScrollModel, rows: [ChatMessage] = [], revision: Int? = nil) {
         if conversation != id {
+            openingExpandTask?.cancel()
+            openingExpandTask = nil
             self.order = order
+            self.historyRevision = revision
+            self.shownCountForArrived = order.count
             walkthroughStart = nil
             self.model = model
             conversation = id
@@ -67,28 +82,76 @@ import SwiftUI
             destination = .latest
             placed = nil
             pendingAnchor = nil
+            waitingForRow = nil
+            settled = false
+            holds = false
             needsOpen = true
             // Always mount the tail page ending at `order.count` (`hasLater == false`) and scroll to the newest.
             // Restore any previously expanded buffer for this conversation so switching chats never drops loaded history.
             let opening = openingPage(at: nil, rows: rows, viewport: model.viewportHeight)
             range = restoredOpeningRange(base: opening, cached: model.cachedBuffer(for: id))
+            let heavy = Self.hasHeavyTailContent(within: range, rows: rows)
+            mountedRange = heavy ? Self.initialTailWindow(within: range, rows: rows, viewport: model.viewportHeight) : range
+            deferNonTailTextViews = heavy && order.count > 6 && mountedRange.count > 1
             fitting = range.count < Self.pageSize
             recordBuffer()
-        } else if self.order != order {
+        } else {
+            if let revision, revision == historyRevision, self.order.count == order.count { return }
+            guard self.order != order else {
+                if let revision { self.historyRevision = revision }
+                return
+            }
+            let wasAligned = mountedRange == range
             let oldCount = range.count
             let first = range.first.map { self.order[$0] }
+            let mountedFirst = mountedRange.first.map { self.order[$0] }
             self.order = order
+            self.historyRevision = revision
             let start = first.flatMap { order.firstIndex(of: $0) } ?? min(range.lowerBound, order.count)
             // Preserve the reading page through a batch append or removal; following the tail is handled by arrived().
             range = start..<min(start + max(oldCount, Self.pageSize), order.count)
+            if wasAligned {
+                mountedRange = range
+            } else {
+                let mountedStart = mountedFirst.flatMap { order.firstIndex(of: $0) } ?? range.lowerBound
+                let clampedStart = max(range.lowerBound, min(mountedStart, range.upperBound))
+                mountedRange = clampedStart..<range.upperBound
+            }
             if let pending = pendingAnchor {
-                let mounted = Set(range.map { order[$0] })
+                let mounted = Set(mountedRange.map { order[$0] })
                 if !mounted.contains(pending.rowID) || !mounted.contains(pending.expectedRowID) {
                     pendingAnchor = nil
                 }
             }
             if walkthroughStart == nil { recordBuffer() }
         }
+    }
+
+    private static func hasHeavyTailContent(within target: Range<Int>, rows: [ChatMessage]) -> Bool {
+        guard rows.count >= target.upperBound else { return false }
+        let checkStart = max(target.lowerBound, target.upperBound - 20)
+        for i in checkStart..<target.upperBound {
+            let msg = rows[i]
+            if msg.content.utf8.count > 220 || !msg.attachments.isEmpty || msg.activity != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func initialTailWindow(within target: Range<Int>, rows: [ChatMessage], viewport: CGFloat) -> Range<Int> {
+        guard target.count > initialTailMin else { return target }
+        let minLower = max(target.lowerBound, target.upperBound - initialTailCap)
+        let maxLower = max(target.lowerBound, target.upperBound - initialTailMin)
+        guard rows.count >= target.upperBound else { return minLower..<target.upperBound }
+        let goal = max(viewport, 700)
+        var lower = target.upperBound
+        var filled: CGFloat = 0
+        while lower > minLower, (lower > maxLower || filled < goal) {
+            lower -= 1
+            filled += estimatedHeight(rows[lower])
+        }
+        return lower..<target.upperBound
     }
 
     private func restoredOpeningRange(base opening: Range<Int>, cached: ChatScrollModel.CachedBuffer?) -> Range<Int> {
@@ -269,7 +332,10 @@ import SwiftUI
             )
         }
         objectWillChange.send()
+        openingExpandTask?.cancel()
+        openingExpandTask = nil
         range = newRange
+        mountedRange = newRange
         recordBuffer()
         return true
     }
@@ -302,7 +368,10 @@ import SwiftUI
             )
         }
         objectWillChange.send()
+        openingExpandTask?.cancel()
+        openingExpandTask = nil
         range = newRange
+        mountedRange = newRange
         recordBuffer()
         return true
     }
@@ -372,6 +441,8 @@ import SwiftUI
 
     private func move(to target: Destination, range: Range<Int>, archive: GrokHistoryPage? = nil) {
         objectWillChange.send()
+        openingExpandTask?.cancel()
+        openingExpandTask = nil
         needsOpen = false
         fitting = false
         settled = false
@@ -381,6 +452,7 @@ import SwiftUI
         archivePage = archive
         destination = target
         self.range = range
+        self.mountedRange = range
         revision += 1
         if walkthroughStart == nil, archive == nil { recordBuffer() }
     }
@@ -536,6 +608,7 @@ import SwiftUI
         guard grown != range, range.count < Self.pageSize else { fitting = false; return false }
         objectWillChange.send()
         range = grown
+        mountedRange = grown
         recordBuffer()
         settled = false
         revision += 1
@@ -575,7 +648,57 @@ import SwiftUI
                 self.settle()
             }
         }
+        scheduleOpeningExpansionIfNeeded()
         return true
+    }
+
+    private func scheduleOpeningExpansionIfNeeded() {
+        guard mountedRange.lowerBound > range.lowerBound || deferNonTailTextViews, openingExpandTask == nil else { return }
+        let targetConversation = conversation
+        openingExpandToken &+= 1
+        let token = openingExpandToken
+        openingExpandTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.openingExpandToken == token {
+                    self.openingExpandTask = nil
+                }
+            }
+            // Wait briefly so rapid bot switches never allocate or tear down off-screen rows for skipped chats.
+            try? await Task.sleep(for: .milliseconds(250))
+            var anchorWaits = 0
+            while let self, !Task.isCancelled, self.conversation == targetConversation,
+                  self.mountedRange.lowerBound > self.range.lowerBound {
+                if self.pendingAnchor != nil, anchorWaits < 8 {
+                    anchorWaits += 1
+                    try? await Task.sleep(for: .milliseconds(12))
+                    continue
+                }
+                anchorWaits = 0
+                await Task.yield()
+                guard !Task.isCancelled, self.conversation == targetConversation else { break }
+                if self.pendingAnchor != nil { continue }
+                let oldMounted = self.mountedRange
+                let nextLower = max(self.range.lowerBound, oldMounted.lowerBound - Self.openingExpandBatch)
+                guard nextLower < oldMounted.lowerBound else { break }
+                let newMounted = nextLower..<oldMounted.upperBound
+                if let anchor = self.pickAnchor(within: newMounted) {
+                    self.pendingAnchor = PendingAnchor(
+                        rowID: anchor.id,
+                        oldMinY: anchor.minY,
+                        expectedRowID: self.order[nextLower],
+                        evictedRowID: nil
+                    )
+                }
+                self.objectWillChange.send()
+                self.mountedRange = newMounted
+            }
+            guard let self, !Task.isCancelled, self.conversation == targetConversation else { return }
+            if self.deferNonTailTextViews {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled, self.conversation == targetConversation else { return }
+                self.deferNonTailTextViews = false
+            }
+        }
     }
 
     private func report() {
@@ -601,10 +724,18 @@ import SwiftUI
         }
     }
 
+    func observeShownCount(_ count: Int, for id: UUID, follow: Bool = true) {
+        guard conversation == id else { return }
+        let previous = shownCountForArrived ?? count
+        shownCountForArrived = count
+        let delta = count - previous
+        if delta > 0 { arrived(delta, follow: follow) }
+    }
+
     func arrived(_ count: Int, follow: Bool = true) {
         guard let conversation, count > 0 else { return }
         if returnIfSent() { return }
-        beginOpening()
+        _ = beginOpening()
         if model?.arrived(conversation, count: count) == true, follow { latest() }
     }
 

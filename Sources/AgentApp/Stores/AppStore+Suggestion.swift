@@ -28,7 +28,7 @@ extension AppStore {
         guard bot.backend == .herdr, bot.sampleProfile == nil, !bot.isReadOnlyArchive, !bot.isDemo,
               selectedGroup == nil, selectedBot === bot, openConversation != nil,
               drafts.text(for: bot.id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              turn(in: bot) == nil, !bot.messages.contains(where: \.isStreaming),
+              turn(in: bot) == nil, !bot.messages.reversed().contains(where: \.isStreaming),
               let last = suggestionLast(bot), last.role == .assistant, last.turnState == nil || last.turnState == .finished,
               suggestions.asked[bot.id] != last.id,
               let client = try? herdrClient(for: herdrServer(for: bot)) else { return }
@@ -79,14 +79,24 @@ extension AppStore {
     /// The newest row `suggestionRows` keeps, found from the end without filtering the chat.
     private func suggestionLast(_ bot: Bot) -> ChatMessage? { bot.messages.last(where: suggestionKept) }
 
-    /// The person/bot messages of the chat, without steers and the app's own waiting lines.
+    /// The person/bot messages of the chat, without steers and the app's own waiting lines (newest `limit` only).
     private func suggestionRows(_ bot: Bot) -> [ChatMessage] {
-        bot.messages.filter(suggestionKept)
+        var rows: [ChatMessage] = []
+        rows.reserveCapacity(SuggestedMessage.lineLimit)
+        for message in bot.messages.reversed() where suggestionKept(message) {
+            rows.append(message)
+            if rows.count == SuggestedMessage.lineLimit { break }
+        }
+        rows.reverse()
+        return rows
     }
 
     /// The options of the open choice card in the bot's last reply, if it has one.
     private func suggestionChoice(_ row: ChatMessage, in bot: Bot) -> [String]? {
-        let open = OpenCardIndex().cards(in: bot.messages, revision: bot.historyRevision).filter { $0.messageID == row.id && $0.kind.isChoice }
+        // Nothing before `row` can open or close a choice card emitted by `row`.
+        guard let index = bot.messages.lastIndex(where: { $0 === row }) else { return nil }
+        let tail = Array(bot.messages[index...])
+        let open = OpenCardIndex().cards(in: tail, revision: 1).filter { $0.messageID == row.id && $0.kind.isChoice }
         guard let card = open.first else { return nil }
         var options: [String] = []
         if card.kind == .inferredChoice {

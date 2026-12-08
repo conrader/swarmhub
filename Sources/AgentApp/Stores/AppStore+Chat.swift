@@ -86,7 +86,9 @@ extension AppStore {
         let wasAway = showOnlyAttention
         if showOnlyAttention { showOnlyAttention = false }
         let switching = wasAway || selectedBot?.id != bot.id || selectedGroup != nil || openHerdrHelper != nil
-        selectedBot = bot; selectedGroup = nil; openHerdrHelper = helper
+        if selectedBot !== bot { selectedBot = bot }
+        if selectedGroup != nil { selectedGroup = nil }
+        if openHerdrHelper != helper { openHerdrHelper = helper }
         // Switching to a bot chat always opens at the newest message.
         if helper == nil, switching { chatScroll.toBottom(bot.id) }
         if let helper, revealInSidebar { revealSession(helper, for: bot) }

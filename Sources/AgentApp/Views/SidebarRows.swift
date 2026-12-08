@@ -30,7 +30,7 @@ private struct RowText: View {
     var headerInset: CGFloat = 0
     private var title: some View {
         HStack(spacing: 5) {
-            Text(name).font(.system(size: SidebarMetrics.nameSize, weight: unread ? .bold : .semibold))
+            Text(verbatim: name).font(.system(size: SidebarMetrics.nameSize, weight: unread ? .bold : .semibold))
                 .foregroundStyle(.primary).lineLimit(1).help(name)
             if let mainBotLabel { HerdrMainBotStar(label: mainBotLabel) }
         }
@@ -41,24 +41,18 @@ private struct RowText: View {
             Group {
                 if let program {
                     let runtime = Text(verbatim: program).font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(AppColor.secondaryText).lineLimit(1).help(program)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 5) {
-                            title.fixedSize()
-                            Spacer(minLength: 4)
-                            runtime.fixedSize()
-                        }
-                        VStack(alignment: .leading, spacing: 1) {
-                            title
-                            runtime
-                        }
+                        .foregroundStyle(AppColor.secondaryText).lineLimit(1).truncationMode(.tail).help(program)
+                    HStack(spacing: 5) {
+                        title.layoutPriority(1)
+                        Spacer(minLength: 4)
+                        runtime
                     }
                 } else {
                     title
                 }
             }.padding(.trailing, headerInset)
             // A blank fragment still takes its line, so every row is the same height.
-            Text(fragment.isEmpty ? " " : fragment).font(.system(size: SidebarMetrics.fragmentSize)).foregroundStyle(AppColor.secondaryText)
+            Text(verbatim: fragment.isEmpty ? " " : fragment).font(.system(size: SidebarMetrics.fragmentSize)).foregroundStyle(AppColor.secondaryText)
                 .lineLimit(1).truncationMode(.tail).help(fragment)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -109,9 +103,22 @@ struct SidebarBotBadge: View {
 
 /// A bot in the sidebar: its mark (with a badge when it needs attention), name, latest-message line and context actions.
 struct BotRow: View {
+    @ObservedObject var bot: Bot
+    let drafts: ComposerDrafts
+    let selected: Bool; @Binding var botToDelete: Bot?
+    var askNewSection: (UUID?) -> Void = { _ in }
+    var headerInset: CGFloat = 0
+
+    var body: some View {
+        BotRowBody(bot: bot, draftEntry: drafts.entry(for: bot.id), selected: selected,
+                   botToDelete: $botToDelete, askNewSection: askNewSection, headerInset: headerInset)
+    }
+}
+
+private struct BotRowBody: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.activityNow) private var fixedNow
-    @ObservedObject var bot: Bot; @ObservedObject var drafts: ComposerDrafts
+    @ObservedObject var bot: Bot; @ObservedObject var draftEntry: ComposerDrafts.Entry
     let selected: Bool; @Binding var botToDelete: Bot?
     var askNewSection: (UUID?) -> Void = { _ in }
     var headerInset: CGFloat = 0
@@ -123,13 +130,14 @@ struct BotRow: View {
         let answering = store.isAnswering(bot), coding = store.hasActiveCodingAgent(bot), attention = store.needsAttention(bot)
         let failed = store.hasConfirmedSendFailure(bot)
         let main = store.herdrMainBotLabel(bot)
+        let draftText = draftEntry.text
         // Sample bots say so instead of showing their canned last message.
         let fragment = { (now: Date) in
             // A bot on a quota fallback says on what, and until when.
-            if !answering, store.herdrPrompts[bot.id] == nil, !bot.isUnread, (drafts.texts[bot.id] ?? "").isEmpty,
+            if !answering, store.herdrPrompts[bot.id] == nil, !bot.isUnread, draftText.isEmpty,
                let line = store.herdrFallbackLine(for: bot, now: now) { return line }
             // An agent that waits at a question says so, whatever its last message was.
-            if let cap = bot.sessionCapCents, !answering, store.herdrPrompts[bot.id] == nil, !bot.isUnread, (drafts.texts[bot.id] ?? "").isEmpty {
+            if let cap = bot.sessionCapCents, !answering, store.herdrPrompts[bot.id] == nil, !bot.isUnread, draftText.isEmpty {
                 if let amount = store.herdrPresence(for: bot)?.usage?.opencodeCostUsd, amount.isFinite, amount > 0 {
                     let spent = amount < 0.0001 ? "<0.0001" : amount.formatted(.number.precision(.fractionLength(2...4)))
                     let limit = (Decimal(cap) / 100).formatted(.number.precision(.fractionLength(2)))
@@ -137,9 +145,14 @@ struct BotRow: View {
                 }
                 return HerdrBotRequest.capLabel(cap)
             }
-            if let summary = bot.sampleSidebarDetail, (drafts.texts[bot.id] ?? "").isEmpty { return summary }
-            return bot.isDemo ? SimpleCopy.sampleLabel : !answering && store.herdrPrompts[bot.id] != nil ? HerdrPrompt.sidebar : SidebarFragment.text(messages: bot.messages, draft: drafts.texts[bot.id], isWorking: answering,
-                                                                       archiveNewest: store.grokHistory.newestVisible(for: bot.id), working: store.workingLine(for: bot, now: now))
+            if let summary = bot.sampleSidebarDetail, draftText.isEmpty { return summary }
+            if bot.isDemo { return SimpleCopy.sampleLabel }
+            if !answering, store.herdrPrompts[bot.id] != nil { return HerdrPrompt.sidebar }
+            return bot.transcriptCache.sidebarFragment(
+                messages: bot.messages, revision: bot.historyRevision, draft: draftText,
+                isWorking: answering, archiveNewest: store.grokHistory.newestVisible(for: bot.id),
+                working: store.workingLine(for: bot, now: now)
+            )
         }
         Button { store.openAndFocusComposer(.bot(bot)) } label: {
             HStack(spacing: SidebarMetrics.markGap) {
@@ -167,15 +180,28 @@ struct BotRow: View {
 
 /// A group in the sidebar: its member cluster (no badge), name, "<Member>: …" line and the same context actions as a bot.
 struct GroupRow: View {
+    @ObservedObject var group: GroupChat
+    let drafts: ComposerDrafts
+    @Binding var botToDelete: GroupChat?
+    var askNewSection: (UUID?) -> Void = { _ in }
+
+    var body: some View {
+        GroupRowBody(group: group, draftEntry: drafts.entry(for: group.id),
+                     botToDelete: $botToDelete, askNewSection: askNewSection)
+    }
+}
+
+private struct GroupRowBody: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.activityNow) private var fixedNow
-    @ObservedObject var group: GroupChat; @ObservedObject var drafts: ComposerDrafts; @Binding var botToDelete: GroupChat?
+    @ObservedObject var group: GroupChat; @ObservedObject var draftEntry: ComposerDrafts.Entry; @Binding var botToDelete: GroupChat?
     var askNewSection: (UUID?) -> Void = { _ in }
     @State private var hovering = false
     var body: some View {
         let selected = !store.showOnlyAttention && store.selectedGroup?.id == group.id
         let working = store.isStreaming(in: group)
-        let fragment = { (now: Date) in SidebarFragment.text(messages: group.messages, draft: drafts.texts[group.id],
+        let draftText = draftEntry.text
+        let fragment = { (now: Date) in SidebarFragment.text(messages: group.messages, draft: draftText,
                                             isWorking: working,
                                             archiveNewest: store.grokHistory.newestVisible(for: group.id),
                                             author: { id in id.flatMap { id in store.bots.first { $0.id == id }?.name } },

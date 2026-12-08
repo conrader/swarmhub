@@ -1,0 +1,536 @@
+import AppKit
+import QuartzCore
+import SwiftUI
+import Testing
+@testable import AgentApp
+
+@MainActor @Suite(.serialized) struct BotSwitchBenchmarkTests {
+    private static func makeHeavyFixtureStore() -> (store: AppStore, heavyBots: [Bot], destinations: [UUID: UUID]) {
+        let store = AppStore(
+            storeURL: temporaryStore(),
+            autoStart: false,
+            readOnly: true,
+            keyStore: InMemoryKeyStore(),
+            defaults: isolatedDefaults()
+        )
+        store.grokBotPresent = false
+        let server = HerdrServer(id: "bench-ssh", name: "Studio", kind: .ssh, address: "http://127.0.0.1:8787", sshHost: "sb.tail9861ea.ts.net")
+        store.saveHerdrServers([server])
+
+        // Mirror Konrad's real MacBook store distribution (~32 bots, ~22k+ messages across heavy + normal bots).
+        let counts: [Int] = [
+            4500, 3800, 3200, 1400, 1200, 1100, 1000, 900,
+            700, 700, 550, 500, 440, 310, 250, 180,
+            140, 120, 120, 110, 75, 65, 60, 55,
+            50, 48, 20, 10, 5, 0, 0, 0
+        ]
+
+        var bots: [Bot] = []
+        var destinations: [UUID: UUID] = [:]
+        let baseDate = Date(timeIntervalSince1970: 1_765_000_000)
+
+        for (botIndex, msgCount) in counts.enumerated() {
+            let bot = Bot(name: "Bot-\(botIndex)", backend: .herdr)
+            bot.title = "Agent \(botIndex)"
+            bot.botDescription = "Benchmark agent \(botIndex) handling workspace tasks."
+            bot.persona = "Be concise, thorough, and verify every change."
+            if botIndex == 0 { store.setCanManageBots(bot, true) }
+            store.setHerdrServer(server.id, for: bot)
+
+            var rows: [ChatMessage] = []
+            rows.reserveCapacity(msgCount)
+            var lastUserID: UUID?
+            var lastQuestionID: UUID?
+
+            for i in 0..<msgCount {
+                let ts = baseDate.addingTimeInterval(Double(i) * 30)
+                if i % 5 == 0 {
+                    // Inter-bot exchange / system row (matching ~50% system/exchange share in real store.json)
+                    let row = ChatMessage(
+                        role: .system,
+                        content: "Bot-\((botIndex + 1) % counts.count) asked Bot-\(botIndex) to verify build #\(i).",
+                        createdAt: ts,
+                        metadata: [
+                            "herdrExchangeTitle": "Bot-\((botIndex + 1) % counts.count) → Bot-\(botIndex) · Ask",
+                            "herdrExchangeFrom": "Bot-\((botIndex + 1) % counts.count)",
+                            "herdrExchangeTo": bot.name,
+                            "herdrExchangeKind": "ask",
+                            "herdrExchangeState": "answered",
+                            "herdrExchangeWakes": "true",
+                            "herdrTeamEntry": "\(server.id):\(i)",
+                            "herdrHistoryPlaced": String(ts.timeIntervalSince1970)
+                        ]
+                    )
+                    rows.append(row)
+                } else if i % 5 == 1 {
+                    let hasAttachment = i > msgCount - 20 && i % 10 == 1
+                    let attachments: [ChatAttachment] = hasAttachment
+                        ? [ChatAttachment(id: UUID(), kind: .text, name: "report-\(i).md", mimeType: "text/markdown", byteCount: 1200, text: "# Report \(i)")]
+                        : []
+                    let meta: [String: String] = i % 25 == 1
+                        ? [SteerKey.steer: "delivered", "herdrTeamEntry": "\(server.id):\(i)", "herdrHistoryPlaced": String(ts.timeIntervalSince1970)]
+                        : (i == msgCount - 14 ? [SteerKey.steer: "failed"] : ["herdrTeamEntry": "\(server.id):\(i)", "herdrHistoryPlaced": String(ts.timeIntervalSince1970)])
+                    let row = ChatMessage(
+                        role: .user,
+                        content: "Please check step \(i) in [module-\(i)](https://example.org/mod/\(i)) and verify the latency.",
+                        createdAt: ts,
+                        metadata: meta,
+                        replyToID: i % 15 == 1 ? lastQuestionID : nil,
+                        attachments: attachments
+                    )
+                    lastUserID = row.id
+                    rows.append(row)
+                } else {
+                    let includeChoices = (i % 15 == 2)
+                    let includeCode = (i % 3 == 0)
+                    var text = """
+                    ## Status Update \(i)
+                    Completed check **#\(i)** across `Sources/AgentApp/Views` and verified https://example.org/build/\(i).
+
+                    - Checked [transcript cache](https://example.org/cache/\(i))
+                    - Verified `ChatViewport` range & scroll anchor
+                    - Audited `InfoPanel` and `BotTodosPanel`
+                    """
+                    if includeCode {
+                        text += """
+
+                        | Metric | Value | Status |
+                        | --- | --- | --- |
+                        | Switch \(i) | \(i % 40) ms | OK |
+
+                        ```swift
+                        func checkItem_\(i)(_ count: Int) -> Int {
+                            return count * 2 + \(i)
+                        }
+                        ```
+                        """
+                    }
+                    if includeChoices {
+                        text += """
+
+                        ```choices
+                        Should Bot-\(botIndex) proceed with step \(i)?
+                        - Proceed
+                        - Hold
+                        ```
+                        """
+                    }
+                    if botIndex == 0 && i == msgCount - 2 {
+                        text += """
+
+                        ```swarmhub
+                        {"op":"create_bot","name":"QAHelper"}
+                        ```
+                        """
+                    }
+                    var meta: [String: String] = [
+                        "herdrJournal": "\(server.id):\(i)",
+                        "herdrTeamEntry": "\(server.id):\(i)",
+                        "herdrHistoryPlaced": String(ts.timeIntervalSince1970)
+                    ]
+                    if let lastUserID { meta[TurnKey.forUser] = lastUserID.uuidString }
+                    if includeChoices && i < msgCount - 80 {
+                        meta["picked.1"] = "Proceed"
+                    }
+                    let row = ChatMessage(
+                        role: .assistant,
+                        content: text,
+                        createdAt: ts,
+                        metadata: meta,
+                        replyToID: i % 10 == 2 ? lastUserID : nil,
+                        turnState: .finished
+                    )
+                    if i % 6 == 2 {
+                        var activity = ToolActivity()
+                        for s in 0..<8 {
+                            activity.steps.append(ToolStep(
+                                name: s.isMultiple(of: 2) ? "read_file" : "run_command",
+                                preview: "Sources/AgentApp/File\(s).swift",
+                                startedAt: ts,
+                                finishedAt: ts.addingTimeInterval(0.4),
+                                failed: false,
+                                callID: "call-\(i)-\(s)",
+                                textOffset: s == 0 ? 0 : nil
+                            ))
+                        }
+                        activity.total = 8
+                        activity.endedAt = ts.addingTimeInterval(3.2)
+                        row.activity = activity
+                    }
+                    if includeChoices { lastQuestionID = row.id }
+                    rows.append(row)
+                }
+            }
+
+            if let last = rows.last {
+                destinations[bot.id] = last.id
+            }
+            bot.messages = rows
+            bots.append(bot)
+        }
+
+        store.bots = bots
+
+        // Populate realistic Fleet Todos & Helpers on the server so InfoPanel + Sidebar + Composer stay busy.
+        let todos: [FleetBotTodo] = bots.prefix(12).enumerated().flatMap { idx, bot in
+            let bID = bot.id.uuidString.lowercased()
+            return [
+                FleetBotTodo(id: idx * 10 + 1, botID: bID, botName: bot.name, title: "Investigate switch lag", status: "in_progress", source: "bot", createdMs: 1_765_000_000_000, updatedMs: 1_765_000_100_000),
+                FleetBotTodo(id: idx * 10 + 2, botID: bID, botName: bot.name, title: "Verify benchmark p95", status: "queued", source: "user", eta: "10m", createdMs: 1_765_000_050_000, updatedMs: 1_765_000_050_000),
+                FleetBotTodo(id: idx * 10 + 3, botID: bID, botName: bot.name, title: "Prior audit pass", status: "done", source: "helper", createdMs: 1_764_900_000_000, updatedMs: 1_764_950_000_000, completedMs: 1_764_950_000_000),
+            ]
+        }
+        store.fleetTodosByServer[server.id] = FleetTodosResponse(
+            generatedMs: 1_765_000_200_000,
+            promises: [FleetPromiseTodo(id: 1, botID: bots[0].id.uuidString.lowercased(), botName: bots[0].name, text: "Send benchmark report", dueMs: 1_765_086_400_000, createdMs: 1_765_000_000_000, overdue: false)],
+            handoffs: [],
+            goals: [FleetGoalTodo(id: 1, botID: bots[1].id.uuidString.lowercased(), botName: bots[1].name, objective: "Keep UI <30ms", state: "running", pause: nil, detail: "Profiling", updatedMs: 1_765_000_100_000)],
+            checkins: [],
+            liveChecklists: [FleetLiveChecklist(botID: bots[0].id.uuidString.lowercased(), botName: bots[0].name, launchKey: "chk-0", steps: [
+                HerdrTodoStep(title: "Profile MainActor", status: "done"),
+                HerdrTodoStep(title: "Eliminate O(N) scans", status: "in_progress"),
+                HerdrTodoStep(title: "Verify latency", status: "pending")
+            ])],
+            todos: todos
+        )
+        for bot in bots.prefix(6) {
+            store.liveSteps[bot.id] = [
+                HerdrTodoStep(title: "Step 1", status: "done"),
+                HerdrTodoStep(title: "Step 2", status: "in_progress")
+            ]
+            store.herdrAgentPresence[bot.id] = HerdrAgentPresence(
+                server: server,
+                agent: HerdrClient.Agent(
+                    address: "127.0.0.1:9001",
+                    name: bot.herdrAgentName,
+                    state: "ready",
+                    createdMs: 1_765_000_000_000,
+                    template: "claude",
+                    status: nil,
+                    sessionUsage: HerdrClient.SessionUsage(contextTokens: 32_000, windowTokens: 100_000, totalTokens: 15_400, opencodeCostUsd: 0.14)
+                ),
+                program: "Claude"
+            )
+        }
+
+        return (store, Array(bots.prefix(5)), destinations)
+    }
+
+    private static func percentile(_ sorted: [Double], _ p: Double) -> Double {
+        guard !sorted.isEmpty else { return 0 }
+        let idx = min(sorted.count - 1, max(0, Int(ceil(Double(sorted.count) * p)) - 1))
+        return sorted[idx]
+    }
+
+    private static func mountContentWindow(for store: AppStore) -> (host: NSHostingView<AnyView>, window: NSWindow) {
+        _ = NSApplication.shared
+        let size = CGSize(width: 1280, height: 760)
+        let host = NSHostingView(
+            rootView: AnyView(
+                ContentView()
+                    .environmentObject(store)
+                    .defaultAppStorage(store.defaults)
+                    .frame(width: size.width, height: size.height)
+            )
+        )
+        let window = NSWindow(
+            contentRect: CGRect(origin: .zero, size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.orderFrontRegardless()
+        window.displayIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        CATransaction.flush()
+        return (host, window)
+    }
+
+    private static func ready(_ view: NSView, row: UUID) -> Bool {
+        if let text = view as? TranscriptTextView,
+           text.row == .message(row),
+           !text.visibleRect.intersection(text.bounds).isEmpty {
+            return true
+        }
+        return view.subviews.contains { ready($0, row: row) }
+    }
+
+    private static func scrollViews(in view: NSView) -> [NSScrollView] {
+        var found: [NSScrollView] = []
+        if let sv = view as? NSScrollView { found.append(sv) }
+        for child in view.subviews { found.append(contentsOf: scrollViews(in: child)) }
+        return found
+    }
+
+    @Test func heavyFleetBotSwitchLatencyMeetsBudget() async throws {
+        let (store, heavyBots, destinations) = Self.makeHeavyFixtureStore()
+        try #require(store.bots.count == 32)
+        store.showInfo = true
+        store.infoTab = .overview
+
+        let starter = store.bots[10]
+        store.open(starter, remember: false)
+
+        let (host, window) = Self.mountContentWindow(for: store)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        func switchAndMeasure(to bot: Bot) async throws -> (syncFrameMs: Double, totalVisibleMs: Double) {
+            let targetRow = try #require(destinations[bot.id])
+            let start = CACurrentMediaTime()
+            store.openAndFocusComposer(.bot(bot))
+            window.displayIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            let syncFrameMs = (CACurrentMediaTime() - start) * 1000
+
+            let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+            while !Self.ready(host, row: targetRow) {
+                try #require(ContinuousClock.now < deadline, "Timed out waiting for bot \(bot.name) destination row \(targetRow)")
+                try await Task.sleep(for: .milliseconds(1))
+                window.displayIfNeeded()
+                host.layoutSubtreeIfNeeded()
+                CATransaction.flush()
+            }
+            let totalVisibleMs = (CACurrentMediaTime() - start) * 1000
+            return (syncFrameMs, totalVisibleMs)
+        }
+
+        // Prime starter chat once.
+        _ = try await switchAndMeasure(to: starter)
+
+        // 1. Cold switches into the 5 heaviest bots (4,500 down to 1,200 messages).
+        var coldTotals: [Double] = []
+        var coldSyncs: [Double] = []
+        for bot in heavyBots {
+            let m = try await switchAndMeasure(to: bot)
+            coldSyncs.append(m.syncFrameMs)
+            coldTotals.append(m.totalVisibleMs)
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        // 2. Warm switches alternating between the heaviest bots (both Overview and Todos inspector tabs).
+        var warmTotals: [Double] = []
+        var warmSyncs: [Double] = []
+        for i in 0..<16 {
+            if i == 8 { store.infoTab = .todos }
+            let bot = heavyBots[i % 4]
+            let m = try await switchAndMeasure(to: bot)
+            warmSyncs.append(m.syncFrameMs)
+            warmTotals.append(m.totalVisibleMs)
+            try await Task.sleep(for: .milliseconds(30))
+        }
+
+        let coldSorted = coldTotals.sorted()
+        let warmSorted = warmTotals.sorted()
+        let warmSyncSorted = warmSyncs.sorted()
+        let coldP50 = Self.percentile(coldSorted, 0.50)
+        let coldMax = coldSorted.last ?? 0
+        let warmP50 = Self.percentile(warmSorted, 0.50)
+        let warmP95 = Self.percentile(warmSorted, 0.95)
+        let warmMax = warmSorted.last ?? 0
+        let syncP50 = Self.percentile(warmSyncSorted, 0.50)
+        let syncMax = warmSyncSorted.last ?? 0
+
+        print(String(format: "BotSwitchBenchmark cold(n=%d): p50=%.2fms max=%.2fms | warm(n=%d): p50=%.2fms p95=%.2fms max=%.2fms | syncFrame: p50=%.2fms max=%.2fms",
+                     coldSorted.count, coldP50, coldMax,
+                     warmSorted.count, warmP50, warmP95, warmMax,
+                     syncP50, syncMax))
+
+        if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
+            #expect(warmP50 < 220.0, "Warm bot switch p50 \(warmP50)ms exceeded 220ms budget")
+            #expect(warmP95 < 360.0, "Warm bot switch p95 \(warmP95)ms exceeded 360ms budget")
+            #expect(warmMax < 500.0, "Warm bot switch max \(warmMax)ms exceeded 500ms budget")
+            #expect(coldP50 < 250.0, "Cold bot switch p50 \(coldP50)ms exceeded 250ms budget")
+            #expect(coldMax < 500.0, "Cold bot switch max \(coldMax)ms exceeded 500ms budget")
+        }
+    }
+
+    @Test func sidebarScrollAndLayoutLatencyMeetsBudget() async throws {
+        let (store, _, _) = Self.makeHeavyFixtureStore()
+        store.showInfo = true
+        store.open(store.bots[0], remember: false)
+
+        let (host, window) = Self.mountContentWindow(for: store)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        _ = store.attentionCache.snapshot([:])
+        window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+
+        let sidebarScroll = try #require(
+            Self.scrollViews(in: host).first { sv in
+                sv.bounds.width > 150 && sv.bounds.width <= SidebarMetrics.width.max + 40
+                    && (sv.documentView?.frame.height ?? 0) > sv.contentView.bounds.height
+            },
+            "Expected scrollable sidebar NSScrollView across 32-bot fleet"
+        )
+        let docHeight = try #require(sidebarScroll.documentView?.frame.height)
+        let clipHeight = sidebarScroll.contentView.bounds.height
+        let maxY = max(0, docHeight - clipHeight)
+
+        var scrollFrameMs: [Double] = []
+        for step in 0..<20 {
+            let fraction = CGFloat(step % 10) / 9.0
+            let y = maxY * fraction
+            let t0 = CACurrentMediaTime()
+            sidebarScroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+            sidebarScroll.reflectScrolledClipView(sidebarScroll.contentView)
+            window.displayIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            scrollFrameMs.append((CACurrentMediaTime() - t0) * 1000)
+        }
+
+        let layoutStart = CACurrentMediaTime()
+        for _ in 0..<20 {
+            _ = store.sidebarLayout
+        }
+        let layout20Ms = (CACurrentMediaTime() - layoutStart) * 1000
+
+        let sorted = scrollFrameMs.sorted()
+        let p50 = Self.percentile(sorted, 0.50)
+        let p95 = Self.percentile(sorted, 0.95)
+        let maxMs = sorted.last ?? 0
+        print(String(format: "SidebarScrollBenchmark scroll(n=%d): p50=%.2fms p95=%.2fms max=%.2fms | sidebarLayout(20x)=%.2fms",
+                     sorted.count, p50, p95, maxMs, layout20Ms))
+
+        if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
+            #expect(p50 < 25.0, "Sidebar scroll p50 \(p50)ms exceeded 25ms budget")
+            #expect(p95 < 60.0, "Sidebar scroll p95 \(p95)ms exceeded 60ms budget")
+            #expect(maxMs < 120.0, "Sidebar scroll max \(maxMs)ms exceeded 120ms budget")
+            #expect(layout20Ms < 25.0, "20x sidebarLayout computation \(layout20Ms)ms exceeded 25ms cache budget")
+        }
+    }
+
+    @Test func composerTypingAndDraftIsolationMeetsBudget() async throws {
+        let (store, heavyBots, _) = Self.makeHeavyFixtureStore()
+        let activeBot = heavyBots[0]
+        let bystanderEntry = store.drafts.entry(for: heavyBots[1].id)
+        store.showInfo = true
+        store.open(activeBot, remember: false)
+
+        let (host, window) = Self.mountContentWindow(for: store)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        _ = store.attentionCache.snapshot([:])
+        let attentionBuildsBefore = store.attentionCache.builds
+        let bystanderBefore = bystanderEntry.text
+
+        var keystrokeMs: [Double] = []
+        var typed = ""
+        for i in 0..<40 {
+            typed.append(i.isMultiple(of: 8) ? " " : "a")
+            let t0 = CACurrentMediaTime()
+            store.drafts.set(typed, for: activeBot.id)
+            window.displayIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            keystrokeMs.append((CACurrentMediaTime() - t0) * 1000)
+        }
+
+        _ = store.attentionCache.snapshot([:])
+        let attentionDelta = store.attentionCache.builds - attentionBuildsBefore
+        #expect(bystanderEntry.text == bystanderBefore)
+
+        let sorted = keystrokeMs.sorted()
+        let p50 = Self.percentile(sorted, 0.50)
+        let p95 = Self.percentile(sorted, 0.95)
+        let maxMs = sorted.last ?? 0
+        print(String(format: "ComposerTypingBenchmark keys(n=%d): p50=%.2fms p95=%.2fms max=%.2fms | attentionBuildsDelta=%d",
+                     sorted.count, p50, p95, maxMs, attentionDelta))
+
+        if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
+            #expect(attentionDelta == 0, "Draft keystrokes should not rebuild fleet attention snapshot (delta=\(attentionDelta))")
+            #expect(p50 < 25.0, "Composer typing p50 \(p50)ms exceeded 25ms budget")
+            #expect(p95 < 50.0, "Composer typing p95 \(p95)ms exceeded 50ms budget")
+            #expect(maxMs < 100.0, "Composer typing max \(maxMs)ms exceeded 100ms budget")
+        }
+    }
+
+    @Test func liveFleetUpdatesAndTodoTicksMainActorBudget() async throws {
+        let (store, heavyBots, _) = Self.makeHeavyFixtureStore()
+        let activeBot = heavyBots[0]
+        let serverID = store.herdrServer(for: activeBot).id
+        let streaming = ChatMessage(role: .assistant, content: "Working on diagnostics…", isStreaming: true)
+        activeBot.messages.append(streaming)
+        store.showInfo = true
+        store.open(activeBot, remember: false)
+
+        let (host, window) = Self.mountContentWindow(for: store)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        _ = store.attentionCache.snapshot([:])
+        let buildsBefore = store.attentionCache.builds
+
+        var tickMs: [Double] = []
+        for i in 0..<30 {
+            let t0 = CACurrentMediaTime()
+            streaming.content += " token_\(i)"
+            streaming.metadata["status"] = "run_\(i % 3)"
+            store.liveSteps[activeBot.id] = [
+                HerdrTodoStep(title: "Profile MainActor", status: "done"),
+                HerdrTodoStep(title: "Stream tick \(i)", status: "in_progress")
+            ]
+            if i.isMultiple(of: 3) {
+                let helper = HerdrClient.Helper(
+                    address: "127.0.0.1:9100",
+                    createdMs: 1_765_000_000_000,
+                    name: "helper-bench",
+                    template: "claude",
+                    task: "Tick \(i)",
+                    state: "live"
+                )
+                let helpers = HerdrClient.Helpers(
+                    core: "core-1",
+                    parent: HerdrClient.AgentRef(address: "127.0.0.1:9001", createdMs: 1_765_000_000_000),
+                    helpers: [helper]
+                )
+                store.herdrLive(.helpers(helpers), botID: heavyBots[1].id, server: serverID)
+            }
+            if i.isMultiple(of: 5), let fleet = store.fleetTodosByServer[serverID] {
+                store.fleetTodosByServer[serverID] = FleetTodosResponse(
+                    generatedMs: fleet.generatedMs + 1000,
+                    promises: fleet.promises,
+                    handoffs: fleet.handoffs,
+                    goals: fleet.goals,
+                    checkins: fleet.checkins,
+                    liveChecklists: fleet.liveChecklists,
+                    todos: fleet.todos
+                )
+            }
+            window.displayIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            tickMs.append((CACurrentMediaTime() - t0) * 1000)
+        }
+
+        _ = store.attentionCache.snapshot([:])
+        let attentionDelta = store.attentionCache.builds - buildsBefore
+        let sorted = tickMs.sorted()
+        let p50 = Self.percentile(sorted, 0.50)
+        let p95 = Self.percentile(sorted, 0.95)
+        let maxMs = sorted.last ?? 0
+        print(String(format: "LiveTicksBenchmark ticks(n=%d): p50=%.2fms p95=%.2fms max=%.2fms | attentionBuildsDelta=%d",
+                     sorted.count, p50, p95, maxMs, attentionDelta))
+
+        if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
+            #expect(p50 < 95.0, "Live tick p50 \(p50)ms exceeded 95ms budget")
+            #expect(p95 < 140.0, "Live tick p95 \(p95)ms exceeded 140ms budget")
+            #expect(maxMs < 220.0, "Live tick max \(maxMs)ms exceeded 220ms budget")
+        }
+    }
+}

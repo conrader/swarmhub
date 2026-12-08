@@ -7,11 +7,69 @@ final class ChatTranscriptCache {
     private var revision: Int?
     /// Keyed by row identity; each entry holds its row, so no other row can take that identity while it is kept.
     private var subscriptions: [ObjectIdentifier: (row: ChatMessage, watch: AnyCancellable)] = [:]
+    private struct SidebarDateKey: Equatable {
+        let revision: Int
+        let count: Int
+        let lastID: UUID?
+        let lastDate: Date?
+        let lastLen: Int
+        let firstTime: Date?
+    }
+
+    private struct SidebarFragmentKey: Equatable {
+        let revision: Int
+        let count: Int
+        let lastID: UUID?
+        let lastLen: Int
+        let draft: String
+        let isWorking: Bool
+        let archiveID: String?
+        let working: String?
+    }
+
     private var cached: ChatQueuePresentation?
+    private var cachedSidebarDate: Date?
+    private var sidebarDateKey: SidebarDateKey?
+    private var cachedFragment: String?
+    private var fragmentKey: SidebarFragmentKey?
     private(set) var builds = 0
     /// Rows watched now, and watches made in all (tests read them).
     var watching: Int { subscriptions.count }
     private(set) var watchesMade = 0
+
+    func sidebarFragment(messages: [ChatMessage], revision: Int, draft: String?, isWorking: Bool,
+                         archiveNewest: ArchivedMessage?, working: String? = nil) -> String {
+        let last = messages.last
+        let key = SidebarFragmentKey(
+            revision: revision, count: messages.count, lastID: last?.id,
+            lastLen: last?.content.utf8.count ?? 0, draft: draft ?? "",
+            isWorking: isWorking, archiveID: archiveNewest?.dedupeKey, working: working
+        )
+        if let cachedFragment, fragmentKey == key {
+            return cachedFragment
+        }
+        let result = SidebarFragment.text(messages: messages, draft: draft, isWorking: isWorking,
+                                          archiveNewest: archiveNewest, working: working)
+        cachedFragment = result
+        fragmentKey = key
+        return result
+    }
+
+    func latestSidebarDate(_ messages: [ChatMessage], revision: Int) -> Date {
+        let last = messages.last
+        let key = SidebarDateKey(revision: revision, count: messages.count, lastID: last?.id, lastDate: last?.transcriptDate,
+                                 lastLen: last?.content.utf8.count ?? 0, firstTime: messages.first?.transcriptDate)
+        if let cachedSidebarDate, sidebarDateKey == key {
+            return cachedSidebarDate
+        }
+        var latest = Date.distantPast
+        for message in messages.reversed() where message.transcriptDate > latest && message.contributesToSidebarDate {
+            latest = message.transcriptDate
+        }
+        cachedSidebarDate = latest
+        sidebarDateKey = key
+        return latest
+    }
 
     func projection(_ messages: [ChatMessage], revision: Int) -> ChatQueuePresentation {
         if self.revision != revision {
@@ -44,9 +102,11 @@ struct ChatQueuePresentation {
     var waiting: [ChatMessage] = []
     var reason: String?
     private(set) var order: [UUID] = []
+    private(set) var answerByQuestionID: [UUID: ChatMessage] = [:]
 
     init(_ messages: [ChatMessage]) {
         transcript.reserveCapacity(messages.count)
+        order.reserveCapacity(messages.count)
         var previousWasWaiting = false
         for message in messages {
             if byID[message.id] == nil { byID[message.id] = message }
@@ -59,7 +119,13 @@ struct ChatQueuePresentation {
             }
             previousWasWaiting = message.isQueuedUserMessage
             if previousWasWaiting { waiting.append(message) }
-            if !message.isSilent { transcript.append(message); order.append(message.id) }
+            if !message.isSilent {
+                transcript.append(message)
+                order.append(message.id)
+                if message.role == .assistant, let questionID = message.replyToID, answerByQuestionID[questionID] == nil {
+                    answerByQuestionID[questionID] = message
+                }
+            }
         }
     }
 }

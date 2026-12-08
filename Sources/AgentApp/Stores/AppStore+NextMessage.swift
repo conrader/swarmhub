@@ -77,10 +77,10 @@ extension AppStore {
     }
 
     /// Shown under a failed steer bubble that is not already waiting (a "next" left over from a quit counts as failed).
-    func canSendAsNextMessage(_ bubble: ChatMessage) -> Bool {
+    func canSendAsNextMessage(_ bubble: ChatMessage, in knownConversation: Conversation? = nil) -> Bool {
         guard bubble.role == .user, let state = bubble.metadata[SteerKey.steer] else { return false }
         let waiting = turns.nextMessages.contains { $0.bubble === bubble }
-        return (state == "failed" || state == "next" && !waiting) && conversation(containing: bubble.id) != nil
+        return (state == "failed" || state == "next" && !waiting) && (knownConversation ?? conversation(containing: bubble.id)) != nil
     }
 
     /// "Send as next message" pressed. False when the bubble is not a failed steer or its chat can't send.

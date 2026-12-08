@@ -33,8 +33,14 @@ extension AppStore {
         objectWillChange.send(); save()
     }
 
-    func rememberSelection(bot: Bot) { defaults.set(Self.chatKey(bot: bot.id), forKey: Self.lastChatKey) }
-    func rememberSelection(group: GroupChat) { defaults.set(Self.chatKey(group: group.id), forKey: Self.lastChatKey) }
+    func rememberSelection(bot: Bot) {
+        let key = Self.chatKey(bot: bot.id)
+        if defaults.string(forKey: Self.lastChatKey) != key { defaults.set(key, forKey: Self.lastChatKey) }
+    }
+    func rememberSelection(group: GroupChat) {
+        let key = Self.chatKey(group: group.id)
+        if defaults.string(forKey: Self.lastChatKey) != key { defaults.set(key, forKey: Self.lastChatKey) }
+    }
     static func chatKey(bot id: UUID) -> String { "bot:\(id.uuidString.lowercased())" }
     static func chatKey(group id: UUID) -> String { "group:\(id.uuidString.lowercased())" }
 }

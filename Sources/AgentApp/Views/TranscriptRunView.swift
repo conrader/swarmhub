@@ -3,6 +3,7 @@ import SwiftUI
 
 private struct TranscriptRowKey: EnvironmentKey { static let defaultValue: TranscriptRowID? = nil }
 private struct TranscriptControllerKey: EnvironmentKey { static let defaultValue: TranscriptSelection? = nil }
+private struct DeferTranscriptTextViewsKey: EnvironmentKey { static let defaultValue = false }
 extension EnvironmentValues {
     var transcriptRow: TranscriptRowID? {
         get { self[TranscriptRowKey.self] }
@@ -12,16 +13,25 @@ extension EnvironmentValues {
         get { self[TranscriptControllerKey.self] }
         set { self[TranscriptControllerKey.self] = newValue }
     }
+    var deferTranscriptTextViews: Bool {
+        get { self[DeferTranscriptTextViewsKey.self] }
+        set { self[DeferTranscriptTextViewsKey.self] = newValue }
+    }
 }
 
 struct TranscriptRunView: View {
     @Environment(\.transcriptRow) private var row
     @Environment(\.transcriptSelection) private var selection
+    @Environment(\.deferTranscriptTextViews) private var deferTextViews
     let run: TranscriptText.Run
     var style: TranscriptFont = .body
     var body: some View {
         if let row, let selection {
-            NativeRun(run: run, style: style, row: row, selection: selection)
+            if deferTextViews {
+                FastRunView(run: run, style: style)
+            } else {
+                NativeRun(run: run, style: style, row: row, selection: selection)
+            }
         } else {
             Text(run.value.highlightingInlineCode).textSelection(.enabled)
         }
@@ -38,8 +48,46 @@ extension AttributedString {
     }
 }
 
-enum TranscriptFont: Equatable {
+enum TranscriptFont: Equatable, Hashable {
     case body, bold, heading(Int), code, marker, caption
+
+    private struct FontKey: Hashable {
+        let style: TranscriptFont
+        let code: Bool
+        let bold: Bool
+        let italic: Bool
+    }
+
+    private struct RenderKey: Hashable {
+        let value: AttributedString
+        let style: TranscriptFont
+    }
+
+    @MainActor private static var fontCache: [FontKey: NSFont] = [:]
+    @MainActor private static var attributedCache: [RenderKey: NSAttributedString] = [:]
+    @MainActor private static var sizeCache: [RenderKey: [CGFloat: CGSize]] = [:]
+    @MainActor private static let measureStorage = NSTextStorage()
+    @MainActor private static let measureLayout: NSLayoutManager = {
+        let layout = NSLayoutManager()
+        measureStorage.addLayoutManager(layout)
+        return layout
+    }()
+    @MainActor private static let measureContainer: NSTextContainer = {
+        let container = NSTextContainer(size: CGSize(width: 1, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        measureLayout.addTextContainer(container)
+        return container
+    }()
+    @MainActor private static let defaultParagraph: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.lineSpacing = 3
+        return p.copy() as! NSParagraphStyle
+    }()
+    @MainActor private static let codeParagraph: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.lineSpacing = 0
+        return p.copy() as! NSParagraphStyle
+    }()
 
     @MainActor var font: NSFont {
         switch self {
@@ -53,23 +101,128 @@ enum TranscriptFont: Equatable {
         }
     }
 
+    @MainActor private func resolvedFont(code: Bool, bold: Bool, italic: Bool) -> NSFont {
+        let key = FontKey(style: self, code: code, bold: bold, italic: italic)
+        if let cached = Self.fontCache[key] { return cached }
+        let base = font
+        var face = code ? NSFont.monospacedSystemFont(ofSize: base.pointSize, weight: .regular) : base
+        if bold { face = NSFontManager.shared.convert(face, toHaveTrait: .boldFontMask) }
+        if italic { face = NSFontManager.shared.convert(face, toHaveTrait: .italicFontMask) }
+        Self.fontCache[key] = face
+        return face
+    }
+
     @MainActor func render(_ value: AttributedString) -> NSAttributedString {
-        let result = NSMutableAttributedString(string: "")
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = self == .code ? 0 : 3
+        let key = RenderKey(value: value, style: self)
+        if let cached = Self.attributedCache[key] { return cached }
+        let paragraph = self == .code ? Self.codeParagraph : Self.defaultParagraph
+        let color = self == .marker ? NSColor.controlAccentColor : NSColor.labelColor
+        var result: NSMutableAttributedString?
+        let built: NSAttributedString
         for run in value.runs {
             let intent = run.inlinePresentationIntent ?? []
-            var face = intent.contains(.code) ? NSFont.monospacedSystemFont(ofSize: font.pointSize, weight: .regular) : font
-            if intent.contains(.stronglyEmphasized) { face = NSFontManager.shared.convert(face, toHaveTrait: .boldFontMask) }
-            if intent.contains(.emphasized) { face = NSFontManager.shared.convert(face, toHaveTrait: .italicFontMask) }
-            var attrs: [NSAttributedString.Key: Any] = [.font: face, .paragraphStyle: paragraph,
-                .foregroundColor: self == .marker ? NSColor.controlAccentColor : NSColor.labelColor]
-            if intent.contains(.code) { attrs[.backgroundColor] = AppColor.inlineCodeFill }
+            let isCode = intent.contains(.code)
+            let face = resolvedFont(code: isCode, bold: intent.contains(.stronglyEmphasized), italic: intent.contains(.emphasized))
+            var attrs: [NSAttributedString.Key: Any] = [.font: face, .paragraphStyle: paragraph, .foregroundColor: color]
+            if isCode { attrs[.backgroundColor] = AppColor.inlineCodeFill }
             if let link = run.link { attrs[.link] = link }
             if intent.contains(.strikethrough) { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-            result.append(NSAttributedString(string: String(value[run.range].characters), attributes: attrs))
+            let piece = NSAttributedString(string: String(value[run.range].characters), attributes: attrs)
+            if let result {
+                result.append(piece)
+            } else if run.range.upperBound == value.endIndex {
+                if Self.attributedCache.count >= 2048 { Self.attributedCache.removeAll(keepingCapacity: true) }
+                Self.attributedCache[key] = piece
+                return piece
+            } else {
+                let mutable = NSMutableAttributedString(attributedString: piece)
+                result = mutable
+            }
         }
-        return result
+        built = result ?? NSAttributedString(string: "")
+        if Self.attributedCache.count >= 2048 { Self.attributedCache.removeAll(keepingCapacity: true) }
+        Self.attributedCache[key] = built
+        return built
+    }
+
+    @MainActor static func cachedSize(for value: AttributedString, style: TranscriptFont, width: CGFloat) -> CGSize? {
+        sizeCache[RenderKey(value: value, style: style)]?[width]
+    }
+
+    @MainActor static func cacheSize(_ size: CGSize, for value: AttributedString, style: TranscriptFont, width: CGFloat) {
+        if sizeCache.count >= 2048 { sizeCache.removeAll(keepingCapacity: true) }
+        let key = RenderKey(value: value, style: style)
+        var widths = sizeCache[key] ?? [:]
+        if widths.count >= 8 { widths.removeAll(keepingCapacity: true) }
+        widths[width] = size
+        sizeCache[key] = widths
+    }
+
+    @MainActor static func measure(_ attributed: NSAttributedString, value: AttributedString, style: TranscriptFont, width: CGFloat) -> CGSize {
+        if let cached = cachedSize(for: value, style: style, width: width) { return cached }
+        let container = measureContainer
+        container.containerSize = CGSize(width: width, height: .greatestFiniteMagnitude)
+        measureStorage.setAttributedString(attributed)
+        measureLayout.ensureLayout(for: container)
+        let used = measureLayout.usedRect(for: container)
+        let size = CGSize(width: min(width, ceil(used.width)), height: max(ceil(used.height), ceil(style.font.ascender - style.font.descender)))
+        cacheSize(size, for: value, style: style, width: width)
+        return size
+    }
+
+    @MainActor static func draw(_ attributed: NSAttributedString, width: CGFloat) {
+        let container = measureContainer
+        container.containerSize = CGSize(width: max(1, width), height: .greatestFiniteMagnitude)
+        measureStorage.setAttributedString(attributed)
+        measureLayout.ensureLayout(for: container)
+        let range = measureLayout.glyphRange(for: container)
+        measureLayout.drawBackground(forGlyphRange: range, at: .zero)
+        measureLayout.drawGlyphs(forGlyphRange: range, at: .zero)
+    }
+}
+
+private struct FastRunView: NSViewRepresentable {
+    let run: TranscriptText.Run
+    let style: TranscriptFont
+
+    func makeNSView(context: Context) -> TranscriptFastLabel { TranscriptFastLabel() }
+
+    func updateNSView(_ view: TranscriptFastLabel, context: Context) {
+        if view.value != run.value || view.style != style {
+            view.value = run.value
+            view.style = style
+            view.attributed = style.render(run.value)
+            view.measuredSizes.removeAll(keepingCapacity: true)
+            view.needsDisplay = true
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView view: TranscriptFastLabel, context: Context) -> CGSize? {
+        let width = max(1, proposal.width ?? CGFloat.greatestFiniteMagnitude)
+        let current = view.style == style && view.value == run.value
+        if current, let cached = view.measuredSizes[width] { return cached }
+        let attributed = current ? (view.attributed ?? style.render(run.value)) : style.render(run.value)
+        let size = TranscriptFont.measure(attributed, value: run.value, style: style, width: width)
+        if current {
+            if view.measuredSizes.count >= 8 { view.measuredSizes.removeAll(keepingCapacity: true) }
+            view.measuredSizes[width] = size
+        }
+        return size
+    }
+}
+
+private final class TranscriptFastLabel: NSView {
+    var value: AttributedString?
+    var style: TranscriptFont?
+    var attributed: NSAttributedString?
+    var measuredSizes: [CGFloat: CGSize] = [:]
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let attributed, !bounds.isEmpty else { return }
+        TranscriptFont.draw(attributed, width: bounds.width)
     }
 }
 
@@ -90,6 +243,17 @@ private struct NativeRun: NSViewRepresentable {
         view.textContainer?.lineFragmentPadding = 0
         view.textContainer?.widthTracksTextView = true
         view.isVerticallyResizable = false
+        view.isContinuousSpellCheckingEnabled = false
+        view.isGrammarCheckingEnabled = false
+        view.isAutomaticSpellingCorrectionEnabled = false
+        view.isAutomaticLinkDetectionEnabled = false
+        view.isAutomaticDataDetectionEnabled = false
+        view.isAutomaticDashSubstitutionEnabled = false
+        view.isAutomaticQuoteSubstitutionEnabled = false
+        view.isAutomaticTextReplacementEnabled = false
+        view.usesFindBar = false
+        view.usesFindPanel = false
+        view.allowsDocumentBackgroundColorChange = false
         return view
     }
 
@@ -112,13 +276,24 @@ private struct NativeRun: NSViewRepresentable {
         selection.paint(view)
     }
 
-    static func dismantleNSView(_ view: TranscriptTextView, coordinator: ()) { view.selection?.detach(view) }
+    static func dismantleNSView(_ view: TranscriptTextView, coordinator: ()) {
+        view.selection?.detach(view)
+        view.selection = nil
+        view.row = nil
+    }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView view: TranscriptTextView, context: Context) -> CGSize? {
-        guard let container = view.textContainer, let layout = view.layoutManager else { return nil }
         let width = max(1, proposal.width ?? CGFloat.greatestFiniteMagnitude)
         let current = view.style == style && view.value == run.value
         if current, let size = view.measuredSizes[width] { return size }
+        if let cached = TranscriptFont.cachedSize(for: run.value, style: style, width: width) {
+            if current {
+                if view.measuredSizes.count >= 8 { view.measuredSizes.removeAll(keepingCapacity: true) }
+                view.measuredSizes[width] = cached
+            }
+            return cached
+        }
+        guard let container = view.textContainer, let layout = view.layoutManager else { return nil }
         let original = container.containerSize
         defer { container.containerSize = original }
         container.containerSize = CGSize(width: width, height: .greatestFiniteMagnitude)
@@ -128,6 +303,7 @@ private struct NativeRun: NSViewRepresentable {
         if current {
             if view.measuredSizes.count >= 8 { view.measuredSizes.removeAll(keepingCapacity: true) }
             view.measuredSizes[width] = size
+            TranscriptFont.cacheSize(size, for: run.value, style: style, width: width)
         }
         return size
     }

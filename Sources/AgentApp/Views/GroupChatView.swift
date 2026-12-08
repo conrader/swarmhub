@@ -53,7 +53,7 @@ struct GroupChatView: View {
                         }
                         if group.messages.isEmpty { Text("Message everyone, or address one bot with @name.").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12) }
                         if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
-                        ForEach(shown[viewport.range]) { message in
+                        ForEach(shown[viewport.mountedRange.clamped(to: 0..<shown.count)]) { message in
                             GroupMessageRow(message: message, author: message.authorID.flatMap { id in store.bots.first { $0.id == id } },
                                             repliedMessage: message.replyToID.flatMap { id in group.messages.first { $0.id == id } }, groupID: group.id).id(message.id).chatRow(message.id)
                                 .selectableMessage(message.id, in: selection)
