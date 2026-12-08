@@ -16,7 +16,7 @@ import Testing
         store.selectedBot = bot
         store.showInfo = false
         let tabs = store.infoTabs(for: bot)
-        #expect(tabs == [.overview, .approvals, .routines, .model, .team, .skills, .media, .desktop])
+        #expect(tabs == [.overview, .todos, .approvals, .routines, .model, .team, .skills, .media, .desktop])
         // One browser per server: only the main bot shows the Desktop tab, unless the server named another bot.
         #expect(!store.infoTabs(for: other).contains(.desktop))
         store.browserBoxBots[store.herdrServer(for: other).id] = .bot(other.id.uuidString.lowercased())

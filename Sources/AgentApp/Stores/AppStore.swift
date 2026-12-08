@@ -41,8 +41,16 @@ import AppKit
     @Published var showingTodos = false
     /// Live checklist steps for each bot's active turn, keyed by `bot.id`.
     @Published var liveSteps: [UUID: [HerdrTodoStep]] = [:]
-    /// Latest `/api/fleet/todos` snapshot per server id, used for the sidebar open-count badge.
+    /// Latest `/api/fleet/todos` snapshot per server id, used for the sidebar open-count badge, right-panel Todos tab, and `#` autocomplete.
     @Published var fleetTodosByServer: [String: FleetTodosResponse] = [:]
+    var fleetTodosInFlight: Set<String> = []
+    @Published var fleetTodosUnsupported: Set<String> = []
+    @Published var fleetTodosErrors: [String: String] = [:]
+
+    static let inspectorTabKey = "swarmhub.inspector.tab"
+    static let inspectorVisibleKey = "swarmhub.inspector.visible"
+    static let inspectorTodosScopeKey = "swarmhub.inspector.todosScope"
+    private var restoringInspectorPreferences = false
 
     var fleetTodoOpenCount: Int {
         if !fleetTodosByServer.isEmpty {
@@ -58,7 +66,7 @@ import AppKit
         revealDetails()
     }
     /// A deliberate open or close takes precedence over each window’s initial layout.
-    @Published var inspectorVisibilityChoice: Bool?
+    @Published var inspectorVisibilityChoice: Bool? { didSet { persistInspectorVisibility() } }
     var showInfo: Bool {
         get { inspectorVisibilityChoice ?? true }
         set { inspectorVisibilityChoice = newValue }
@@ -219,7 +227,8 @@ import AppKit
     lazy var grokBotPresent: Bool = GrokLocator.live().isPresent
     /// The sidebar column is collapsed (the window has no title bar, so the toggle lives in the sidebar row and the headers).
     @Published var sidebarHidden = false
-    @Published var infoTab = AgentInfoTab.overview
+    @Published var infoTab = AgentInfoTab.overview { didSet { persistInspectorTab() } }
+    @Published var inspectorTodosScope: InspectorTodosScope = .currentBot { didSet { persistInspectorTodosScope() } }
     @Published var editingBot: Bot?; @Published var errorMessage: String? { didSet { pendingError = nil } }
     var pendingError: DismissedError?
     /// A message the transcript should scroll to after opening a media item or search result.
@@ -227,6 +236,8 @@ import AppKit
     @Published var scrollTarget: ChatMessageLocation?
     /// A saved document on its way from the Media tab into a chat's composer.
     @Published var pendingComposerAttachment: PendingComposerAttachment?
+    /// A todo `#` mention handed from the right-panel Todos tab into the active chat's composer.
+    @Published var pendingComposerInsertion: PendingComposerInsertion?
     /// The one-time caption under the composer after the first steer.
     @Published var steerHint: String?
     /// Group chats; `selectedGroup` wins over `selectedBot` in the detail column.
@@ -400,9 +411,44 @@ import AppKit
         }
         // A fresh install starts empty; the setup window or "Look around with sample agents" fills it.
         if !demoMode, !readOnly, persistenceEnabled { migrateSampleBots(); migrateRetiredGeminiTemplates(); migrateToOneServer(); restoreLedger() }
+        if persistenceEnabled { restoreInspectorPreferences() }
         selectVisibleChat()
         launchWorkEnabled = !demoMode && autoStart
         if connectivity != nil { listenForConnectivity() }
+    }
+
+    private func restoreInspectorPreferences() {
+        guard persistenceEnabled else { return }
+        restoringInspectorPreferences = true
+        defer { restoringInspectorPreferences = false }
+        if let raw = defaults.string(forKey: Self.inspectorTabKey), let tab = AgentInfoTab(rawValue: raw) {
+            infoTab = tab
+        }
+        if defaults.object(forKey: Self.inspectorVisibleKey) != nil {
+            inspectorVisibilityChoice = defaults.bool(forKey: Self.inspectorVisibleKey)
+        }
+        if let raw = defaults.string(forKey: Self.inspectorTodosScopeKey), let scope = InspectorTodosScope(rawValue: raw) {
+            inspectorTodosScope = scope
+        }
+    }
+
+    private func persistInspectorTab() {
+        guard persistenceEnabled, !restoringInspectorPreferences else { return }
+        defaults.set(infoTab.rawValue, forKey: Self.inspectorTabKey)
+    }
+
+    private func persistInspectorVisibility() {
+        guard persistenceEnabled, !restoringInspectorPreferences else { return }
+        if let choice = inspectorVisibilityChoice {
+            defaults.set(choice, forKey: Self.inspectorVisibleKey)
+        } else {
+            defaults.removeObject(forKey: Self.inspectorVisibleKey)
+        }
+    }
+
+    private func persistInspectorTodosScope() {
+        guard persistenceEnabled, !restoringInspectorPreferences else { return }
+        defaults.set(inspectorTodosScope.rawValue, forKey: Self.inspectorTodosScopeKey)
     }
 
     func pruneExpiredInboxDecisions() {

@@ -192,7 +192,14 @@ struct ChatView: View {
             }
             .task(id: bot.id) { UISmokeProbe.renderedChats.insert(bot.id)
                 // The chat is on screen: its agent is started ahead of the first message when it has none.
-                if bot.backend == .herdr, store.launchWorkEnabled { Task { await store.refreshHerdrAgentReading(for: bot) }; await store.herdrChatShown(bot) }
+                if bot.backend == .herdr, store.launchWorkEnabled {
+                    Task { await store.refreshHerdrAgentReading(for: bot) }
+                    let server = store.herdrServer(for: bot)
+                    if store.fleetTodosByServer[server.id] == nil {
+                        Task { await store.refreshFleetTodos(for: server) }
+                    }
+                    await store.herdrChatShown(bot)
+                }
                 store.refreshSuggestion(for: bot, opened: true) }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 if bot.backend == .herdr, store.launchWorkEnabled { store.herdrChatReturned(bot) }
@@ -219,6 +226,8 @@ struct ChatView: View {
                 store.noteComposerTyping(bot, hasDraft: hasInput)
             }
             .onChange(of: store.pendingComposerAttachment) { _, _ in takePendingAttachment() }
+            .onChange(of: store.pendingComposerInsertion) { _, _ in takePendingInsertion() }
+            .onAppear { takePendingInsertion() }
     }
     private var missionButton: some View {
         let mission = store.liveMission(for: bot)
@@ -353,7 +362,16 @@ struct ChatView: View {
                      ComposerView(text: $draft, attachments: attachments, jump: jumpToLatest, isStreaming: store.isStreaming(in: bot), canSteer: store.canSteer(in: bot), awaitingSteer: store.turn(in: bot)?.awaitingSteerCapability == true, hint: store.steerHint ?? store.herdrFirstReplyHint(for: bot),
                      send: send, stop: { store.stop(bot) }, attach: attach, pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
                      reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
-                     mentionMembers: store.directMentionMembers, isGroupChat: false,
+                     mentionMembers: store.directMentionMembers,
+                     todoMentionItems: store.todoMentionItems(for: bot),
+                     onTodoMentionTrigger: {
+                         guard bot.backend == .herdr else { return }
+                         let server = store.herdrServer(for: bot)
+                         if store.fleetTodosByServer[server.id] == nil {
+                             Task { await store.refreshFleetTodos(for: server) }
+                         }
+                     },
+                     isGroupChat: false,
                      manageActions: store.createsHerdrBots(bot) ? [.newBot, .getToKnowMe] : [],
                      manage: { action in if let updated = action.insertingRequest(in: draft) { draft = updated } else if store.startHerdrIntro(for: bot, again: true) { store.chatScroll.personSent(bot.id) } },
                      wantsFocus: store.composerFocus == bot.id, tookFocus: { store.composerFocus = nil }, recipient: bot.name,
@@ -373,6 +391,13 @@ struct ChatView: View {
     private func takePendingAttachment() {
         guard let pending = store.pendingComposerAttachment, pending.botID == bot.id else { return }
         intake.items.append(pending.attachment); store.pendingComposerAttachment = nil
+    }
+    /// Right-panel Todos → `#` puts a todo mention into this chat's composer and focuses it.
+    private func takePendingInsertion() {
+        guard let pending = store.pendingComposerInsertion, pending.conversationID == bot.id else { return }
+        draft = TodoMention.insert(pending.text, into: draft)
+        store.pendingComposerInsertion = nil
+        store.composerFocus = bot.id
     }
     private func attach(_ urls: [URL]) { intake.attach(urls, store: store) }
     private func send() {
