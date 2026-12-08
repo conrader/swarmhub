@@ -12,7 +12,7 @@ final class ChatTranscriptCache {
         let count: Int
         let lastID: UUID?
         let lastDate: Date?
-        let lastLen: Int
+        let lastContentRevision: Int
         let firstTime: Date?
     }
 
@@ -20,11 +20,15 @@ final class ChatTranscriptCache {
         let revision: Int
         let count: Int
         let lastID: UUID?
-        let lastLen: Int
         let draft: String
         let isWorking: Bool
         let archiveID: String?
         let working: String?
+    }
+
+    private struct FragmentRowStamp {
+        let row: ChatMessage
+        let contentRevision: Int
     }
 
     private var cached: ChatQueuePresentation?
@@ -32,6 +36,7 @@ final class ChatTranscriptCache {
     private var sidebarDateKey: SidebarDateKey?
     private var cachedFragment: String?
     private var fragmentKey: SidebarFragmentKey?
+    private var fragmentInspected: [FragmentRowStamp] = []
     private(set) var builds = 0
     /// Rows watched now, and watches made in all (tests read them).
     var watching: Int { subscriptions.count }
@@ -39,26 +44,42 @@ final class ChatTranscriptCache {
 
     func sidebarFragment(messages: [ChatMessage], revision: Int, draft: String?, isWorking: Bool,
                          archiveNewest: ArchivedMessage?, working: String? = nil) -> String {
-        let last = messages.last
         let key = SidebarFragmentKey(
-            revision: revision, count: messages.count, lastID: last?.id,
-            lastLen: last?.content.utf8.count ?? 0, draft: draft ?? "",
-            isWorking: isWorking, archiveID: archiveNewest?.dedupeKey, working: working
+            revision: revision, count: messages.count, lastID: messages.last?.id,
+            draft: draft ?? "", isWorking: isWorking,
+            archiveID: archiveNewest?.dedupeKey, working: working
         )
-        if let cachedFragment, fragmentKey == key {
+        if let cachedFragment, fragmentKey == key, fragmentInspectedMatches(messages) {
             return cachedFragment
         }
-        let result = SidebarFragment.text(messages: messages, draft: draft, isWorking: isWorking,
-                                          archiveNewest: archiveNewest, working: working)
-        cachedFragment = result
+        let result = SidebarFragment.textWithInspectedCount(
+            messages: messages, draft: draft, isWorking: isWorking,
+            archiveNewest: archiveNewest, working: working
+        )
+        cachedFragment = result.text
         fragmentKey = key
-        return result
+        fragmentInspected = messages.suffix(result.inspectedCount).map {
+            FragmentRowStamp(row: $0, contentRevision: $0.contentRevision)
+        }
+        return result.text
+    }
+
+    private func fragmentInspectedMatches(_ messages: [ChatMessage]) -> Bool {
+        let suffixStart = messages.count - fragmentInspected.count
+        guard suffixStart >= 0 else { return false }
+        for (offset, stamp) in fragmentInspected.enumerated() {
+            let row = messages[suffixStart + offset]
+            if row !== stamp.row || row.contentRevision != stamp.contentRevision {
+                return false
+            }
+        }
+        return true
     }
 
     func latestSidebarDate(_ messages: [ChatMessage], revision: Int) -> Date {
         let last = messages.last
         let key = SidebarDateKey(revision: revision, count: messages.count, lastID: last?.id, lastDate: last?.transcriptDate,
-                                 lastLen: last?.content.utf8.count ?? 0, firstTime: messages.first?.transcriptDate)
+                                 lastContentRevision: last?.contentRevision ?? 0, firstTime: messages.first?.transcriptDate)
         if let cachedSidebarDate, sidebarDateKey == key {
             return cachedSidebarDate
         }

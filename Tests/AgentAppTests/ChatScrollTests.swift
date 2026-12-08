@@ -810,3 +810,23 @@ import SwiftUI
         #expect(model.cachedBuffers[chats[recent]]?.anchorFirstID == anchors[recent])
     }
 }
+
+@MainActor @Test func switchingConversationsClearsArchivePageAndAdvancesRevision() {
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let botA = UUID()
+    let botB = UUID()
+    let rowsA = (0..<10).map { ChatMessage(role: .assistant, content: "A\($0)") }
+    let rowsB = (0..<10).map { ChatMessage(role: .assistant, content: "B\($0)") }
+
+    viewport.show(botA, order: rowsA.map(\.id), model: model, rows: rowsA)
+    let archived = ArchivedMessage(id: "arch-1", seq: 1, role: "assistant", author: "BotA",
+                                   text: "Imported message", timestamp: .now, hidden: false, channel: "chat", to: nil)
+    viewport.showArchive(GrokHistoryPage(messages: [archived], index: 0))
+    #expect(viewport.archivePage?.key == "arch-1")
+    let revBeforeSwitch = viewport.revision
+
+    viewport.show(botB, order: rowsB.map(\.id), model: model, rows: rowsB)
+    #expect(viewport.archivePage == nil)
+    #expect(viewport.revision > revBeforeSwitch)
+}

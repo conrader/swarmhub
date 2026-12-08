@@ -144,6 +144,14 @@ struct MenuBarSummary: Equatable {
         let approvalInboxes = inboxes ?? store.workspaceApprovalInboxes
         var hasher = Hasher()
         hasher.combine(store.attentionCache.builds)
+        hasher.combine(store.attentionCache.invalidationGeneration)
+        hasher.combine(store.dismissedAttention.count)
+        for key in store.dismissedAttention.keys.sorted() {
+            hasher.combine(key)
+            hasher.combine(store.dismissedAttention[key])
+        }
+        hasher.combine(store.completedWorkspaceReviews.count)
+        for review in store.completedWorkspaceReviews { hasher.combine(review.id) }
         hasher.combine(store.bots.count)
         for bot in store.bots {
             hasher.combine(bot.id)

@@ -41,6 +41,7 @@ struct WorkspaceAttentionSnapshot {
     private var watches: [UUID: Watch] = [:]
     private var notify: Task<Void, Never>?
     private(set) var builds = 0
+    private(set) var invalidationGeneration = 0
     /// Every subscription made so far (tests: a rebuild makes none).
     private(set) var subscribed = 0
     private var cardIndexes: [UUID: OpenCardIndex] = [:]
@@ -85,6 +86,7 @@ struct WorkspaceAttentionSnapshot {
     /// Publishes on this cache once per run of changes, after the change (the publishers above fire before it).
     private func invalidate() {
         cached = nil
+        invalidationGeneration &+= 1
         guard notify == nil else { return }
         notify = Task { [weak self] in
             guard let self else { return }
@@ -281,7 +283,12 @@ struct WorkspaceAttentionSnapshot {
             hasher.combine(store.dismissedAttention[key])
         }
         hasher.combine(store.runningTurns.count)
-        for id in store.runningTurns.keys.sorted() { hasher.combine(id) }
+        for id in store.runningTurns.keys.sorted() {
+            hasher.combine(id)
+            hasher.combine(store.runningTurns[id]?.stopping == true)
+        }
+        hasher.combine(store.herdrStoppingBots.count)
+        for id in store.herdrStoppingBots.sorted() { hasher.combine(id) }
         hasher.combine(store.turns.nextMessages.count)
         hasher.combine(store.applyingSleepOffers.count)
         for key in store.applyingSleepOffers.keys.sorted() { hasher.combine(key) }

@@ -29,6 +29,11 @@ import SwiftUI
     }
     private static let pendingAnchorTimeout: TimeInterval = 1.5
 
+    struct PositionKey: Equatable {
+        let id: UUID
+        let revision: Int
+    }
+
     enum Destination: Equatable { case latest, row(UUID, UnitPoint), archive(String) }
     private(set) var archivePage: GrokHistoryPage?
     private(set) var revision = 0
@@ -79,6 +84,7 @@ import SwiftUI
             self.model = model
             conversation = id
             _ = model.takeUnreadOpening(id)
+            archivePage = nil
             destination = .latest
             placed = nil
             pendingAnchor = nil
@@ -86,6 +92,8 @@ import SwiftUI
             settled = false
             holds = false
             needsOpen = true
+            visible = ChatVisibleRows()
+            self.revision += 1
             // Always mount the tail page ending at `order.count` (`hasLater == false`) and scroll to the newest.
             // Restore any previously expanded buffer for this conversation so switching chats never drops loaded history.
             let opening = openingPage(at: nil, rows: rows, viewport: model.viewportHeight)
@@ -668,15 +676,25 @@ import SwiftUI
             var anchorWaits = 0
             while let self, !Task.isCancelled, self.conversation == targetConversation,
                   self.mountedRange.lowerBound > self.range.lowerBound {
-                if self.pendingAnchor != nil, anchorWaits < 8 {
-                    anchorWaits += 1
-                    try? await Task.sleep(for: .milliseconds(12))
-                    continue
+                if let pending = self.pendingAnchor {
+                    if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
+                        self.pendingAnchor = nil
+                    } else if anchorWaits < 8 {
+                        anchorWaits += 1
+                        try? await Task.sleep(for: .milliseconds(12))
+                        continue
+                    }
                 }
                 anchorWaits = 0
                 await Task.yield()
                 guard !Task.isCancelled, self.conversation == targetConversation else { break }
-                if self.pendingAnchor != nil { continue }
+                if let pending = self.pendingAnchor {
+                    if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
+                        self.pendingAnchor = nil
+                    } else {
+                        continue
+                    }
+                }
                 let oldMounted = self.mountedRange
                 let nextLower = max(self.range.lowerBound, oldMounted.lowerBound - Self.openingExpandBatch)
                 guard nextLower < oldMounted.lowerBound else { break }

@@ -87,4 +87,97 @@ private func block(_ json: String) -> String { "```swarmhub\n\(json)\n```" }
         part1.content = "No bot needed after all."
         #expect(store.pendingHerdrBots(for: main).isEmpty)
     }
+
+    @Test func sidebarFragmentCacheUpdatesOnSameLengthAndHiddenTrailingRowEdits() {
+        let cache = ChatTranscriptCache()
+        let assistant = ChatMessage(role: .assistant, content: "Alpha build")
+        let notice = ChatMessage(role: .system, content: "System notice")
+        let rows = [assistant, notice]
+
+        #expect(cache.sidebarFragment(messages: rows, revision: 1, draft: nil, isWorking: false, archiveNewest: nil) == "Alpha build")
+
+        // Same-length in-place edit on the assistant row behind a trailing system notice, without bumping revision.
+        assistant.content = "Bravo build"
+        #expect(cache.sidebarFragment(messages: rows, revision: 1, draft: nil, isWorking: false, archiveNewest: nil) == "Bravo build")
+
+        // Same-length in-place edit on a single trailing message.
+        let single = [assistant]
+        #expect(cache.sidebarFragment(messages: single, revision: 2, draft: nil, isWorking: false, archiveNewest: nil) == "Bravo build")
+        assistant.content = "Charl build"
+        #expect(cache.sidebarFragment(messages: single, revision: 2, draft: nil, isWorking: false, archiveNewest: nil) == "Charl build")
+    }
+
+    @Test func menuBarSummaryInvalidatesOnAttentionCacheInvalidationAndDismissal() {
+        let (store, main) = mainBotStore()
+        let choiceRow = ChatMessage(
+            role: .assistant,
+            content: """
+            ```choices
+            Pick one?
+            - Option A
+            - Option B
+            ```
+            """
+        )
+        main.messages = [ChatMessage(role: .user, content: "Choose"), choiceRow]
+        _ = store.attentionCache.snapshot([:])
+
+        let initial = MenuBarSummary.build(from: store)
+        #expect(initial.openChoiceCardsCount == 1)
+        #expect(initial.attentionCount == 1)
+
+        // Answering/replacing the choice row triggers WorkspaceAttentionCache.invalidate() -> invalidationGeneration advances.
+        let genBefore = store.attentionCache.invalidationGeneration
+        choiceRow.content = "Resolved."
+        #expect(store.attentionCache.invalidationGeneration > genBefore)
+
+        let afterEdit = MenuBarSummary.build(from: store)
+        #expect(afterEdit.openChoiceCardsCount == 0)
+        #expect(afterEdit.attentionCount == 0)
+
+        // Dismissing an open choice also updates MenuBarSummary immediately.
+        let choiceRow2 = ChatMessage(
+            role: .assistant,
+            content: """
+            ```choices
+            Pick again?
+            - Yes
+            - No
+            ```
+            """
+        )
+        main.messages.append(choiceRow2)
+        _ = store.attentionCache.snapshot([:])
+        let beforeDismiss = MenuBarSummary.build(from: store)
+        #expect(beforeDismiss.openChoiceCardsCount == 1)
+
+        if let card = store.attentionCache.openCards(in: .bot(main)).first {
+            store.dismiss(.card(card, in: .bot(main)))
+        }
+        let afterDismiss = MenuBarSummary.build(from: store)
+        #expect(afterDismiss.openChoiceCardsCount == 0)
+    }
+
+    @Test func workspaceAttentionCacheInvalidatesWhenTurnTransitionsToStopping() {
+        let (store, main) = mainBotStore()
+        let row = ChatMessage(role: .assistant, content: "Working...", isStreaming: true)
+        main.messages = [ChatMessage(role: .user, content: "Go"), row]
+        let turn = store.beginTurn(in: main, bot: main, assistant: row)
+
+        let first = store.attentionCache.snapshot([:])
+        #expect(first.activity.contains { $0.chat.id == main.id && $0.section == .working })
+        let buildsBefore = store.attentionCache.builds
+
+        turn.stopping = true
+        store.objectWillChange.send()
+        let second = store.attentionCache.snapshot([:])
+        #expect(store.attentionCache.builds == buildsBefore + 1)
+        #expect(second.activity.isEmpty)
+
+        // herdrStoppingBots transitions also invalidate the snapshot.
+        let buildsBeforeHerdr = store.attentionCache.builds
+        store.herdrStoppingBots.insert(main.id)
+        _ = store.attentionCache.snapshot([:])
+        #expect(store.attentionCache.builds == buildsBeforeHerdr + 1)
+    }
 }

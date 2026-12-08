@@ -102,7 +102,7 @@ struct GroupChatView: View {
                     .frame(maxWidth: .infinity).glassGroup(spacing: 4)
                 }
                 .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
-                .task(id: viewport.revision) { await viewport.position(proxy: proxy) }
+                .task(id: ChatViewport.PositionKey(id: group.id, revision: viewport.revision)) { await viewport.position(proxy: proxy) }
                 .onChange(of: shown.last?.content) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: commands) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { old, new in viewport.arrived(new - old, follow: !selection.characters.holdsScroll) }

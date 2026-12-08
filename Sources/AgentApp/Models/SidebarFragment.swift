@@ -13,20 +13,28 @@ enum SidebarFragment {
     /// `working`: the running reply's Thinking, Typing or Working line.
     static func text(messages: [ChatMessage], draft: String?, isWorking: Bool, archiveNewest: @autoclosure () -> ArchivedMessage?,
                      author: ((UUID?) -> String?)? = nil, working: String? = nil) -> String {
-        if let draft, case let value = plain(draft), !value.isEmpty { return "Draft: " + value }
-        if isWorking { return working ?? ChatActivityPhase.thinking.label }
+        textWithInspectedCount(messages: messages, draft: draft, isWorking: isWorking,
+                               archiveNewest: archiveNewest(), author: author, working: working).text
+    }
+
+    static func textWithInspectedCount(messages: [ChatMessage], draft: String?, isWorking: Bool, archiveNewest: @autoclosure () -> ArchivedMessage?,
+                                       author: ((UUID?) -> String?)? = nil, working: String? = nil) -> (text: String, inspectedCount: Int) {
+        if let draft, case let value = plain(draft), !value.isEmpty { return ("Draft: " + value, 0) }
+        if isWorking { return (working ?? ChatActivityPhase.thinking.label, 0) }
+        var inspectedCount = 0
         for message in messages.reversed() {
+            inspectedCount += 1
             guard message.role != .system && !message.isSilent, message.metadata[HerdrIntro.Key.kind] == nil else { continue }
             let passedOn = message.role == .user && message.metadata[HerdrBotRelay.Key.kind] != nil
             let body = plain(preview(message))
             let value = body.isEmpty ? (message.attachments.first.map { "Attachment: " + $0.name } ?? "") : body
             guard !value.isEmpty else { continue }
-            return prefixed(value, isUser: message.role == .user && !passedOn, author: message.role == .assistant ? author?(message.authorID) : nil)
+            return (prefixed(value, isUser: message.role == .user && !passedOn, author: message.role == .assistant ? author?(message.authorID) : nil), inspectedCount)
         }
         if let line = archiveNewest(), case let value = plain(line.text), !value.isEmpty {
-            return prefixed(value, isUser: line.role == "user", author: author == nil ? nil : line.author)
+            return (prefixed(value, isUser: line.role == "user", author: author == nil ? nil : line.author), inspectedCount)
         }
-        return ""
+        return ("", inspectedCount)
     }
 
     /// The text a row reads as outside its transcript: a reply without its ```swarmhub fences, or, when the reply is
