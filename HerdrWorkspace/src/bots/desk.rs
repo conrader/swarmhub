@@ -32,6 +32,10 @@ const TICK: Duration = Duration::from_secs(2);
 const WATCH: Duration = Duration::from_secs(20);
 /// An agent that has shown a prompt for this long is flagged.
 const BLOCKED_MS: i64 = 60_000;
+/// Startup window after an Antigravity terminal launches during which transient auth probes are debounced.
+const AGY_AUTH_STARTUP_WINDOW_MS: i64 = 60_000;
+/// How long an Antigravity `"auth"` block during startup must persist before alerting the person.
+const AGY_AUTH_DEBOUNCE_MS: i64 = 20_000;
 /// A Gemini CLI agent that stays working/permission-blocked this long is checked for a cancelled turn or expired auth.
 const GEMINI_RECOVERY_MS: i64 = 25_000;
 /// A live bot terminal that stays in a non-quota `"error"` state this long is closed so queued work can launch fresh.
@@ -2531,6 +2535,11 @@ fn retry_pending_recovery_bookkeeping(
     committed_any
 }
 
+fn is_antigravity_agent(agent: &Terminal) -> bool {
+    agent.template.as_deref() == Some("antigravity")
+        || agent.status.as_ref().is_some_and(|s| s.app == "antigravity")
+}
+
 /// Notes what the main bot is told about.
 async fn watch(w: &Workspace, seen: &mut Seen) {
     watch_at(w, seen, now()).await;
@@ -2671,7 +2680,17 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
                 .and_then(|s| s.kind.as_deref())
                 == Some("auth");
             let since = *seen.blocked.entry(key.to_owned()).or_insert(at);
-            if !is_auth && at - since < BLOCKED_MS {
+            if is_auth {
+                let in_agy_startup = is_antigravity_agent(agent)
+                    && i64::try_from(agent.created_ms)
+                        .ok()
+                        .is_some_and(|created| {
+                            at >= created && at - created < AGY_AUTH_STARTUP_WINDOW_MS
+                        });
+                if in_agy_startup && at - since < AGY_AUTH_DEBOUNCE_MS {
+                    continue;
+                }
+            } else if at - since < BLOCKED_MS {
                 continue;
             }
             if let Some((bot, helper)) = owner(key) {
@@ -5104,6 +5123,136 @@ Started the background server.\n\
             .unwrap();
         assert_eq!(addr, "");
         assert_eq!(created_ms, 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn agy_transient_startup_auth_probe_is_suppressed() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Main", "Admin"]);
+        let key = testing::session(&history, "Admin", "t1");
+        let bot = testing::bot(&history, "Admin");
+        let t0 = 1_000_000_i64;
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address": "t1",
+            "created_ms": t0 as u64,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "antigravity",
+            "status": {"state": "blocked", "app": "antigravity", "kind": "auth", "msg": "Sign in required"},
+            "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let send_calls = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("desk-agy-auth-transient.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed, send_calls);
+        let w = test_workspace(&history, socket);
+
+        let mut seen = Seen::default();
+        let first_probe = t0 + 1_000;
+        watch_at(&w, &mut seen, first_probe).await;
+        watch_at(&w, &mut seen, first_probe + AGY_AUTH_DEBOUNCE_MS - 1).await;
+
+        let auth_flags = || -> i64 {
+            history
+                .db()
+                .unwrap()
+                .query_row("SELECT count(*) FROM bot_flags WHERE kind='auth'", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(auth_flags(), 0, "transient startup auth probe must not trigger an auth alert");
+        assert_eq!(seen.blocked.get(&key).copied(), Some(first_probe));
+
+        // Agent finishes initializing and clears the transient auth state before the debounce expires.
+        terminals.lock().unwrap()[0]["status"] =
+            serde_json::json!({"state": "idle", "app": "antigravity"});
+        watch_at(&w, &mut seen, first_probe + AGY_AUTH_DEBOUNCE_MS).await;
+
+        assert_eq!(auth_flags(), 0);
+        assert!(!seen.blocked.contains_key(&key));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn agy_persistent_startup_auth_failure_still_alerts() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Main", "Admin"]);
+        let key = testing::session(&history, "Admin", "t1");
+        let bot = testing::bot(&history, "Admin");
+        let t0 = 1_000_000_i64;
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address": "t1",
+            "created_ms": t0 as u64,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "antigravity",
+            "status": {"state": "blocked", "app": "antigravity", "kind": "auth", "msg": "Sign in required"},
+            "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let send_calls = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("desk-agy-auth-persistent.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, killed, send_calls);
+        let w = test_workspace(&history, socket);
+
+        let mut seen = Seen::default();
+        let first_probe = t0 + 1_000;
+        watch_at(&w, &mut seen, first_probe).await;
+
+        let auth_flags = || -> i64 {
+            history
+                .db()
+                .unwrap()
+                .query_row("SELECT count(*) FROM bot_flags WHERE kind='auth'", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(auth_flags(), 0, "first startup probe is debounced");
+
+        // Auth failure persists past AGY_AUTH_DEBOUNCE_MS -> alert fires.
+        watch_at(&w, &mut seen, first_probe + AGY_AUTH_DEBOUNCE_MS).await;
+        assert_eq!(auth_flags(), 1, "persistent auth failure must trigger the auth alert");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn agy_mid_session_auth_expiry_alerts_immediately() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Main", "Admin"]);
+        let key = testing::session(&history, "Admin", "t1");
+        let bot = testing::bot(&history, "Admin");
+        let t0 = 1_000_000_i64;
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address": "t1",
+            "created_ms": t0 as u64,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "antigravity",
+            "status": {"state": "blocked", "app": "antigravity", "kind": "auth", "msg": "Session expired"},
+            "turn": 3,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let send_calls = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("desk-agy-auth-midsession.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, killed, send_calls);
+        let w = test_workspace(&history, socket);
+
+        let mut seen = Seen::default();
+        watch_at(&w, &mut seen, t0 + AGY_AUTH_STARTUP_WINDOW_MS).await;
+
+        let db = history.db().unwrap();
+        let flag_count: i64 = db
+            .query_row("SELECT count(*) FROM bot_flags WHERE kind='auth'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(flag_count, 1, "mid-session auth expiry must alert without startup debounce");
 
         server.abort();
     }
