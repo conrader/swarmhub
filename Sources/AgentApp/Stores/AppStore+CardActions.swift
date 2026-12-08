@@ -70,7 +70,9 @@ extension AppStore {
     }
 
     func canSendDraft(_ source: ChatMessage, at index: Int, bot: Bot, in conversation: any Conversation) -> Bool {
-        index >= 0 && source.metadata["draftSent.\(index)"] == nil && source.role == .assistant &&
+        let key = "draftSent.\(index)"
+        return index >= 0 && source.metadata[key] == nil && ChoiceLifecycle.draftClosure(for: source, key: key) == nil &&
+            source.role == .assistant &&
             !source.isStreaming && (source.turnState == nil || source.turnState == .finished) &&
             storeRestoreOffer == nil && !bot.isReadOnlyArchive &&
             (!(conversation is GroupChat) || source.authorID == bot.id) && conversation.messages.contains { $0 === source }

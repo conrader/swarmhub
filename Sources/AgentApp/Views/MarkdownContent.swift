@@ -647,6 +647,7 @@ struct DraftCardSendControl: Equatable {
     let buttonTitle: String
 
     let status: String?
+    var closure: ChoiceClosure? = nil
 
     @MainActor static func resolve(store: AppStore, message: ChatMessage, target: ConversationActionTarget?, index: Int, email: Bool = false, inbound: Bool = false) -> Self {
         if inbound {
@@ -662,6 +663,16 @@ struct DraftCardSendControl: Equatable {
             let detail = sent == "edited" ? "edited draft" : "“Send it”"
             let simulation = queued || sent == "edited" ? nil : message.metadata["draftSimulation.\(index)"]
             return Self(canEdit: false, canSend: false, buttonTitle: title, status: simulation ?? "\(title) \(detail)")
+        }
+        if let closure = ChoiceLifecycle.draftClosure(for: message, key: key) {
+            let title = switch closure {
+            case .withdrawn: "Cancelled"
+            case .answered: "Sent"
+            case .outOfDate: "Out of date"
+            default: "Closed"
+            }
+            let status = closure == .answered ? "Sent" : closure.reason(now: store.now())
+            return Self(canEdit: false, canSend: false, buttonTitle: title, status: status, closure: closure)
         }
         let enabled = destination.map { store.canSendDraft(message, at: index, bot: $0.0, in: $0.1) } ?? false
         return Self(canEdit: enabled, canSend: enabled && !email, buttonTitle: "Send",
@@ -723,82 +734,99 @@ struct DraftCardView: View {
                                                        email: draft.isEmail || current.isEmail, inbound: isInbound)
         let channelDetail = channelDetail(current, brand: brand)
         let editing = isEditing && sendControl.canEdit
+        let dimmedClosed = sendControl.closure != nil && sendControl.closure != .answered
         let showMetadata = editing || current.isEmail || current.from != nil || current.to != nil
             || current.subject != nil || channelDetail != nil || brand.isKnownIntegration
 
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                ChannelBadge(brand: brand, size: 24)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: channelTitle(current, brand: brand))
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(brand.isKnownIntegration ? brand.accentColor : .primary)
-                    Text(directionSubtitle(current, brand: brand))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if sendControl.canEdit {
-                    if current != draft {
-                        Button("Reset") { edits = draft }.buttonStyle(.link)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    ChannelBadge(brand: brand, size: 24)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(verbatim: channelTitle(current, brand: brand))
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(brand.isKnownIntegration ? brand.accentColor : .primary)
+                        Text(directionSubtitle(current, brand: brand))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
-                    Button(isEditing ? "Done editing" : "Edit") { isEditing.toggle() }
-                        .buttonStyle(.appleSecondary)
-                        .controlSize(.small)
+                    Spacer()
+                    if sendControl.canEdit {
+                        if current != draft {
+                            Button("Reset") { edits = draft }.buttonStyle(.link)
+                        }
+                        Button(isEditing ? "Done editing" : "Edit") { isEditing.toggle() }
+                            .buttonStyle(.appleSecondary)
+                            .controlSize(.small)
+                    } else if sendControl.closure != nil {
+                        Text(sendControl.buttonTitle)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(AppColor.raised, in: Capsule())
+                    }
                 }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(brand.headerTint(for: colorScheme))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(brand.headerTint(for: colorScheme))
 
-            if showMetadata {
-                Divider()
-                VStack(alignment: .leading, spacing: 6) {
-                    if current.isEmail {
-                        LabeledContent("From") { Text(current.from.map { "Requested: \($0)" } ?? "Awaiting verification") }
-                    } else if editing {
-                        LabeledContent("From") { TextField("Sender / account", text: field(\.from)).labelsHidden() }
-                    } else if let from = current.from {
-                        LabeledContent("From") { Text(from).fontWeight(.medium) }
-                    } else if brand.isKnownIntegration {
-                        LabeledContent("From") {
-                            Text("\(channelTitle(current, brand: brand)) (default account)")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    if let channelDetail { LabeledContent("Channel") { Text(channelDetail) } }
-                    if editing {
-                        LabeledContent("To") { TextField("To", text: field(\.to)).labelsHidden() }
+                if showMetadata {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
                         if current.isEmail {
-                            LabeledContent("Subject") { TextField("Subject", text: field(\.subject)).labelsHidden() }
+                            LabeledContent("From") { Text(current.from.map { "Requested: \($0)" } ?? "Awaiting verification") }
+                        } else if editing {
+                            LabeledContent("From") { TextField("Sender / account", text: field(\.from)).labelsHidden() }
+                        } else if let from = current.from {
+                            LabeledContent("From") { Text(from).fontWeight(.medium) }
+                        } else if brand.isKnownIntegration {
+                            LabeledContent("From") {
+                                Text("\(channelTitle(current, brand: brand)) (default account)")
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                    } else {
-                        if let to = current.to { LabeledContent("To") { Text(to).fontWeight(.medium) } }
-                        if let subject = current.subject { LabeledContent("Subject") { Text(subject).fontWeight(.medium) } }
-                    }
-                }.font(.caption).padding(12)
+                        if let channelDetail { LabeledContent("Channel") { Text(channelDetail) } }
+                        if editing {
+                            LabeledContent("To") { TextField("To", text: field(\.to)).labelsHidden() }
+                            if current.isEmail {
+                                LabeledContent("Subject") { TextField("Subject", text: field(\.subject)).labelsHidden() }
+                            }
+                        } else {
+                            if let to = current.to { LabeledContent("To") { Text(to).fontWeight(.medium) } }
+                            if let subject = current.subject { LabeledContent("Subject") { Text(subject).fontWeight(.medium) } }
+                        }
+                    }.font(.caption).padding(12)
+                }
+                Divider()
+                if editing {
+                    TextEditor(text: $edits.body)
+                        .accessibilityLabel("Body")
+                        .font(.callout)
+                        .scrollContentBackground(.hidden)
+                        .padding(6)
+                        .frame(height: 140)
+                        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 6))
+                        .padding(12)
+                } else {
+                    Text(verbatim: current.body).font(.callout).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).padding(12)
+                }
             }
-            Divider()
-            if editing {
-                TextEditor(text: $edits.body)
-                    .accessibilityLabel("Body")
-                    .font(.callout)
-                    .scrollContentBackground(.hidden)
-                    .padding(6)
-                    .frame(height: 140)
-                    .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 6))
-                    .padding(12)
-            } else {
-                Text(verbatim: current.body).font(.callout).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).padding(12)
-            }
+            .opacity(dimmedClosed ? 0.65 : 1)
             Divider()
             HStack {
                 if let status = sendControl.status {
-                    Text(status).font(.caption).foregroundStyle(.secondary)
+                    if let closure = sendControl.closure {
+                        Label(status, systemImage: closure == .answered ? "checkmark.circle" : "clock.badge.xmark")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(status).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 CopyButton(text: current.copyText, subject: "draft", iconOnly: false)
-                if !isInbound {
+                if !isInbound && sendControl.closure == nil {
                     if sendControl.canSend && brand.isKnownIntegration {
                         Button(sendControl.buttonTitle, action: send)
                             .buttonStyle(BrandedSendButtonStyle(background: brand.buttonBackground))

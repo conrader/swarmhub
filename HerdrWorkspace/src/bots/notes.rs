@@ -31,7 +31,7 @@ pub(crate) const RULINGS: &str = "- Decide routine ambiguities yourself; record 
 const FAN_OUT: &str = "Offload >30s work (code/builds/tests/audits/research) via `helper start --worktree --after \"NEXT STEP\"` & end turn; avoid `helper wait` in chat. Parallel: --worktree for code, no git stash, ≤2 release builds/host.";
 
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, no re-review on CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME` (it checks your checkout). The merge still follows your autonomy rules; PASS is not permission to merge.\n\
-- Every `choices` card names `recommended: OPTION`. SwarmHub never clicks or auto-answers a card for the person — wait for their reply. When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply: `bot card withdraw ID WHY`; unanswered cards close after 24 h unless `bot card keep ID`.\n";
+- Every `choices` card names `recommended: OPTION`. SwarmHub never clicks or auto-answers a card for the person — wait for their reply. When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply (incl. cancelled/replaced `draft`s): `bot card withdraw ID WHY` (`bot card list`); 24h expiry unless `bot card keep ID`.\n";
 
 /// A reply that holds a `choices` card with both a `default:` and a `deadline:` line: by the standing note, a
 /// question that blocks work. The app checks the default names an option; here the two lines are enough.
@@ -174,7 +174,7 @@ pub(crate) fn standing(
     }
     if bot.takes_initiative {
         note.push_str(&format!(
-            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, every weekday at 9:00, or `ci PR_URL` for zero-token GitHub CI failure wake). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
+            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, weekdays 9:00, or `ci PR_URL` on GitHub CI failures). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
         ));
     }
     note.push_str(&format!(
@@ -591,6 +591,7 @@ mod tests {
         assert!(!note.contains("default:") && !note.contains("deadline: 45m") && !note.contains("SwarmHub sends"));
         assert!(note.contains("When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply"));
         assert!(note.contains("bot card withdraw ID WHY") && note.contains("bot card keep ID"));
+        assert!(note.contains("`draft`s") && note.contains("bot card list"));
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));
         // The careful level asks before deleting, sending, spending or deploying; the standing operational
         // approvals are its only exceptions.

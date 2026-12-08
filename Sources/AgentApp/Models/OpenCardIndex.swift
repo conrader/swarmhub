@@ -9,6 +9,8 @@ struct OpenCard: Identifiable, Equatable {
 
         /// Choices go stale once the person writes again; messages and Page drafts wait until they are sent or decided.
         var isChoice: Bool { self == .choice || self == .multipleChoice || self == .inferredChoice }
+        /// Choices and outbound message drafts can be closed by server lifecycle state (`card_life`).
+        var hasLifecycle: Bool { isChoice || self == .message }
     }
 
     let kind: Kind

@@ -1220,6 +1220,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-project-notes-phase2.sql"),
         include_str!("migrate-bot-todos.sql"),
         include_str!("migrate-helper-review-kind.sql"),
+        include_str!("migrate-card-life-drafts.sql"),
     ]
 }
 
@@ -1341,6 +1342,17 @@ pub(crate) fn migrate(
                     "",
                 );
                 db.execute_batch(&idempotent)?;
+            } else {
+                db.execute_batch(script)?;
+            }
+        } else if target == 126 {
+            let has_kind: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bot_cards') WHERE name = 'kind')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_kind {
+                db.execute_batch("PRAGMA user_version = 126;")?;
             } else {
                 db.execute_batch(script)?;
             }

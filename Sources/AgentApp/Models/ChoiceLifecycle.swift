@@ -115,6 +115,38 @@ enum ChoiceLifecycle {
         return nil
     }
 
+    /// The block index of the `ordinal`th actionable outbound non-email `draft` card of a reply.
+    static func key(ofDraft ordinal: Int, in content: String) -> String? {
+        var seen = 0
+        for (index, block) in ChatCardParser.parseVisibleReply(content).enumerated() {
+            guard case .draft(let draft) = block, !draft.isEmail, !draft.isInbound else { continue }
+            if seen == ordinal { return "draftSent.\(index)" }
+            seen += 1
+        }
+        return nil
+    }
+
+    /// Server-reported closure for a draft card (`draftSent.<index>`), or nil while open.
+    /// Drafts never close from local `answeredInChat`; only server-reported state applies.
+    static func draftClosure(for source: ChatMessage, key: String) -> ChoiceClosure? {
+        switch serverVerdict(source, key: key, now: Date()) {
+        case .closed(let closure):
+            return closure == .answeredInChat ? nil : closure
+        case .open, .staleOpen, .none:
+            return nil
+        }
+    }
+
+    private static func draftSummary(_ draft: DraftCard) -> String {
+        let channel = draft.channel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let channelLabel = (channel?.isEmpty == false ? channel : nil) ?? "Message"
+        let trimmedTo = draft.to?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recipient = (trimmedTo?.isEmpty == false ? trimmedTo : nil).map { " to \($0)" } ?? ""
+        let collapsed = draft.body.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let preview = collapsed.count > 120 ? String(collapsed.prefix(120)) : collapsed
+        return preview.isEmpty ? "\(channelLabel)\(recipient)" : "\(channelLabel)\(recipient): \(preview)"
+    }
+
     /// The question each choice card of a reply asks, by its key.
     static func questions(in content: String) -> [String: String] { cards(in: content).mapValues(\.question) }
 
@@ -188,10 +220,30 @@ enum ChoiceLifecycle {
     /// reply holds its cards in order; a turn of several holds each reply's cards after the earlier replies' (counted
     /// from the feed), and the card found there must ask the same question with the same options, else none.
     static func key(of card: HerdrServerCard, in row: ChatMessage, journals: [Int], feed: [HerdrServerCard]) -> String? {
+        if card.isDraft {
+            guard journals.count > 1 else { return key(ofDraft: card.card, in: row.content) }
+            let earlier = journals.filter { $0 < card.journal }.reduce(0) { sum, journal in
+                sum + (feed.filter { $0.journal == journal && $0.isDraft }.map(\.card).max().map { $0 + 1 } ?? 0)
+            }
+            guard let key = key(ofDraft: earlier + card.card, in: row.content),
+                  let index = Int(key.dropFirst("draftSent.".count)) else { return nil }
+            let blocks = ChatCardParser.parseVisibleReply(row.content)
+            guard blocks.indices.contains(index), case .draft(let shown) = blocks[index] else { return nil }
+            if let json = card.options?.first,
+               let serverDraft = try? JSONDecoder().decode(DraftCard.self, from: Data(json.utf8)) {
+                guard shown.body == serverDraft.body && shown.channel == serverDraft.channel
+                        && shown.to == serverDraft.to && shown.from == serverDraft.from else { return nil }
+            } else if let question = card.question {
+                guard sameQuestion(draftSummary(shown)) == sameQuestion(question) else { return nil }
+            } else {
+                return nil
+            }
+            return key
+        }
         guard journals.count > 1 else { return key(ofCard: card.card, in: row.content) }
         guard let options = card.options, let question = card.question else { return nil }
         let earlier = journals.filter { $0 < card.journal }.reduce(0) { sum, journal in
-            sum + (feed.filter { $0.journal == journal }.map(\.card).max().map { $0 + 1 } ?? 0)
+            sum + (feed.filter { $0.journal == journal && !$0.isDraft }.map(\.card).max().map { $0 + 1 } ?? 0)
         }
         guard let key = key(ofCard: earlier + card.card, in: row.content), let shown = cards(in: row.content)[key],
               shown.options == options, questionKey(shown.question) == questionKey(question) else { return nil }
@@ -279,6 +331,10 @@ struct HerdrServerCard: Decodable, Equatable, Sendable {
     /// What the card asks and offers, to find it in a reply row that holds several journal replies.
     var question: String? = nil
     var options: [String]? = nil
+    /// `'choice'` (default when omitted on older servers) or `'draft'`.
+    var kind: String? = nil
+
+    var isDraft: Bool { kind == "draft" }
 }
 
 extension AppStore {
@@ -291,9 +347,9 @@ extension AppStore {
                                        now: now())
     }
 
-    /// Whether an open card of Needs Attention has closed by the lifecycle rules (only choices close this way).
+    /// Whether an open card of Needs Attention has closed by the lifecycle rules (choices and outbound drafts).
     func choiceCardClosed(_ card: OpenCard, in chat: SidebarChat) -> Bool {
-        guard card.kind.isChoice else { return false }
+        guard card.kind.hasLifecycle else { return false }
         let target: ConversationActionTarget
         switch chat {
         case .bot(let bot): target = .bot(botID: bot.id)
@@ -303,6 +359,9 @@ extension AppStore {
         }
         guard let (_, conversation) = actionConversation(target),
               let source = conversation.messages.last(where: { $0.id == card.messageID }) else { return false }
+        if card.kind == .message {
+            return ChoiceLifecycle.draftClosure(for: source, key: card.key) != nil
+        }
         return choiceClosure(source, target: target, key: card.key) != nil
     }
 
@@ -327,6 +386,7 @@ extension AppStore {
         guard let cards, !cards.isEmpty else { return false }
         let byBot = Dictionary(grouping: cards, by: \.bot)
         var changed = false
+        var stateChanged = false
         let prefix = server.id + ":"
         for bot in bots where bot.backend == .herdr && herdrServer(for: bot) == server {
             guard let mine = byBot[bot.id.uuidString.lowercased()] else { continue }
@@ -350,13 +410,15 @@ extension AppStore {
                 let value = ChoiceLifecycle.encode(state: card.state, askedMs: card.askedMs, note: card.note, reason: card.reason, seen: now())
                 let fresh = value.components(separatedBy: "\t")
                 let seenMs = saved.flatMap { $0.count > 4 ? Int64($0[4]) : nil } ?? 0
-                if saved.map({ Array($0.prefix(4)) }) != Array(fresh.prefix(4))
-                    || Double(seenMs) / 1000 < now().timeIntervalSince1970 - 3600 {
+                let prefixChanged = saved.map({ Array($0.prefix(4)) }) != Array(fresh.prefix(4))
+                if prefixChanged || Double(seenMs) / 1000 < now().timeIntervalSince1970 - 3600 {
                     row.metadata[ChoiceLifecycle.serverKey(key)] = value
                     changed = true
+                    if prefixChanged { stateChanged = true }
                 }
             }
         }
+        if stateChanged { attentionCache.invalidate() }
         return changed
     }
 

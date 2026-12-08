@@ -21,7 +21,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot final-status ID TEXT     record one final status for the work of a capped exchange
   swarmhub-herdr bot accept ID                take over the work of a hand-off
   swarmhub-herdr bot decline ID REASON        refuse an ask or a hand-off
-  swarmhub-herdr bot card list                your `choices` cards that are still open
+  swarmhub-herdr bot card list                your `choices` and `draft` cards that are still open
   swarmhub-herdr bot card withdraw ID REASON  close your card that no longer applies (the person sees why)
   swarmhub-herdr bot card keep ID             keep your card open past 24 hours
   swarmhub-herdr bot job submit KEY -         queue a managed fixture job from JSON on stdin
@@ -188,7 +188,7 @@ pub(crate) enum Ask {
     FleetNoteList,
     /// `bot trigger-quiet [SECONDS [MAX]]`: show or set the chat quiet period of trigger events.
     TriggerQuiet { seconds: Option<u64>, max_seconds: Option<u64> },
-    /// `bot card list|withdraw ID REASON|keep ID`: the bot's own `choices` cards (`card_life`).
+    /// `bot card list|withdraw ID REASON|keep ID`: the bot's own `choices` and `draft` cards (`card_life`).
     CardList,
     CardWithdraw { id: i64, reason: String },
     CardKeep { id: i64 },
