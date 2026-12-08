@@ -1219,7 +1219,7 @@ fn import_into_project_notes(
         }),
     };
 
-    let receipt = project_notes::bulk_import(&tx, project_id, &[item], now_ms)
+    let (receipt, _imported_ids) = project_notes::bulk_import(&tx, project_id, &[item], now_ms)
         .map_err(|e| IngestError::Storage(format!("project_notes import DB error: {e}")))?
         .map_err(|err| match err {
             ImportError::Input(msg) if msg.contains("secret-shaped") => {
