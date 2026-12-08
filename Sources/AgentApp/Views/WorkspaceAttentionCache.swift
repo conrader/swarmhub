@@ -96,7 +96,7 @@ struct WorkspaceAttentionSnapshot {
     }
 
     /// Publishes on this cache once per run of changes, after the change (the publishers above fire before it).
-    private func invalidate() {
+    func invalidate() {
         cached = nil
         openCardsCache.removeAll(keepingCapacity: true)
         invalidationGeneration &+= 1
@@ -242,11 +242,11 @@ struct WorkspaceAttentionSnapshot {
            cached.minute == minute,
            cached.sleeping == sleeping,
            cached.indexed == cards,
-           cards.allSatisfy({ !$0.kind.isChoice || closedCards[$0.id]?.stamp == store.choiceCardStamp($0, in: chat, revision: revision, minute: minute, indexedMessage: index.message(for: $0.messageID)) }) {
+           cards.allSatisfy({ !$0.kind.hasLifecycle || closedCards[$0.id]?.stamp == store.choiceCardStamp($0, in: chat, revision: revision, minute: minute, indexedMessage: index.message(for: $0.messageID)) }) {
             return cached.cards
         }
         let open = cards.filter { card in
-            guard card.kind.isChoice else { return true }
+            guard card.kind.hasLifecycle else { return true }
             // Read again only when the chat, the card's row, the bot's sleep or the minute changed.
             let stamp = store.choiceCardStamp(card, in: chat, revision: revision, minute: minute, indexedMessage: index.message(for: card.messageID))
             if let cached = closedCards[card.id], cached.stamp == stamp { return !cached.closed }

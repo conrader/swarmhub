@@ -206,61 +206,95 @@ struct BotAvatarProps: Equatable {
 }
 
 #if !canImport(UIKit)
-// TORVLI: (i) host each avatar canvas in a sizing-neutral child NSHostingView so 30 Hz clock ticks
-// never dirty the enclosing SidebarView / ChatView / InfoPanel SwiftUI layout graphs.
+// Pure AppKit NSView leaf for live avatars on macOS: zero child NSHostingView, zero SwiftUI ViewGraph,
+// zero needsLayout propagation on BotAvatarClock ticks (display-only via CALayer / NSView.draw).
 private struct BotAvatarCanvasHost: NSViewRepresentable {
     let model: BotAvatarModel
     let props: BotAvatarProps
     let applyRevision: Int
 
-    final class Container: NSView {
+    final class BotAvatarNSView: NSView {
         weak var model: BotAvatarModel?
         var props: BotAvatarProps
         var applyRevision: Int
-        let hosting: NSHostingView<BotAvatarCanvas>
 
         init(model: BotAvatarModel, props: BotAvatarProps, applyRevision: Int) {
             self.model = model
             self.props = props
             self.applyRevision = applyRevision
-            let hosting = NSHostingView(rootView: BotAvatarCanvas(model: model, applyRevision: applyRevision))
-            hosting.sizingOptions = []
-            hosting.wantsLayer = true
-            hosting.layer?.backgroundColor = NSColor.clear.cgColor
-            self.hosting = hosting
             super.init(frame: .zero)
             wantsLayer = true
+            layerContentsRedrawPolicy = .onSetNeedsDisplay
             layer?.backgroundColor = NSColor.clear.cgColor
-            addSubview(hosting)
+            layer?.isOpaque = false
+            attach(to: model)
         }
 
         @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
         override var isFlipped: Bool { true }
+        override var isOpaque: Bool { false }
+        override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric) }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-        override func layout() {
-            super.layout()
-            if hosting.frame != bounds {
-                hosting.frame = bounds
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil && bounds.width > 0 && bounds.height > 0 {
+                needsDisplay = true
             }
         }
-    }
 
-    func makeNSView(context: Context) -> Container {
-        Container(model: model, props: props, applyRevision: applyRevision)
-    }
+        override func setFrameSize(_ newSize: NSSize) {
+            let changed = newSize != frame.size
+            super.setFrameSize(newSize)
+            if changed && newSize.width > 0 && newSize.height > 0 {
+                needsDisplay = true
+            }
+        }
 
-    func updateNSView(_ view: Container, context: Context) {
-        if view.model !== model || view.props != props || view.applyRevision != applyRevision {
-            view.model = model
-            view.props = props
-            view.applyRevision = applyRevision
-            view.hosting.rootView = BotAvatarCanvas(model: model, applyRevision: applyRevision)
+        func attach(to model: BotAvatarModel?) {
+            model?.onTickDisplay = { [weak self] in
+                self?.requestTickRedraw()
+            }
+        }
+
+        func requestTickRedraw() {
+            guard let window, window.isVisible, !isHiddenOrHasHiddenAncestor, !visibleRect.isEmpty else { return }
+            needsDisplay = true
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            guard let cg = NSGraphicsContext.current?.cgContext,
+                  let model,
+                  bounds.width > 0, bounds.height > 0 else { return }
+            model.draw(cgContext: cg, size: bounds.size)
         }
     }
 
-    static func dismantleNSView(_ view: Container, coordinator: ()) {
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: BotAvatarNSView, context: Context) -> CGSize? {
+        let full = props.size * BOT_AVATAR_OVERSCAN
+        return proposal.replacingUnspecifiedDimensions(by: CGSize(width: full, height: full))
+    }
+
+    func makeNSView(context: Context) -> BotAvatarNSView {
+        BotAvatarNSView(model: model, props: props, applyRevision: applyRevision)
+    }
+
+    func updateNSView(_ view: BotAvatarNSView, context: Context) {
+        if view.model !== model || view.props != props || view.applyRevision != applyRevision {
+            if view.model !== model {
+                view.model?.onTickDisplay = nil
+                view.model = model
+                view.attach(to: model)
+            }
+            view.props = props
+            view.applyRevision = applyRevision
+            view.needsDisplay = true
+        }
+    }
+
+    static func dismantleNSView(_ view: BotAvatarNSView, coordinator: ()) {
+        view.model?.onTickDisplay = nil
         view.model = nil
     }
 }
@@ -306,6 +340,8 @@ final class BotAvatarModel {
     private var frozen = false
     private var restOnly = false
     private var lastDrawnFrame = -1
+    private var tickFrame = 0
+    var onTickDisplay: (() -> Void)?
     // TORVLI: (h) lock-protected draw snapshot so rendersAsynchronously: true never races with main-thread apply/tick.
     private let drawLock = NSLock()
     private var hasDrawState = false
@@ -427,6 +463,7 @@ final class BotAvatarModel {
         if !restOnly {
             drawLock.lock()
             drawPose = sim.pose
+            tickFrame &+= 1
             drawLock.unlock()
         }
         let cost = CFAbsoluteTimeGetCurrent() - t0
@@ -434,7 +471,33 @@ final class BotAvatarModel {
         _lastTick = cost
         drawLock.unlock()
         BotAvatarClock.shared.recordTick(cost)
+        if !restOnly {
+            onTickDisplay?()
+        }
     }
+
+    #if !canImport(UIKit)
+    func draw(cgContext: CGContext, size: CGSize) {
+        drawLock.lock()
+        guard hasDrawState else { drawLock.unlock(); return }
+        let pose = drawPose
+        let cfg = drawCfg
+        let frame = tickFrame
+        let countDraw = drawRunning && frame != lastDrawnFrame
+        lastDrawnFrame = frame
+        drawLock.unlock()
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let box = size.width / BOT_AVATAR_OVERSCAN
+        drawBotAvatarFrame(cgContext, box: box, pose: pose, cfg: cfg, state: render)
+        let cost = CFAbsoluteTimeGetCurrent() - t0
+        drawLock.lock()
+        _lastDraw = cost
+        drawLock.unlock()
+        if countDraw {
+            BotAvatarClock.shared.recordDraw(cost)
+        }
+    }
+    #endif
 
     func draw(_ ctx: inout GraphicsContext, size: CGSize, frame: Int) {
         drawLock.lock()

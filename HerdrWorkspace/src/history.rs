@@ -1220,6 +1220,8 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-project-notes-phase2.sql"),
         include_str!("migrate-bot-todos.sql"),
         include_str!("migrate-helper-review-kind.sql"),
+        include_str!("migrate-note-chunk-trim.sql"),
+        include_str!("migrate-card-life-drafts.sql"),
     ]
 }
 
@@ -1341,6 +1343,37 @@ pub(crate) fn migrate(
                     "",
                 );
                 db.execute_batch(&idempotent)?;
+            } else {
+                db.execute_batch(script)?;
+            }
+        } else if target == 126 {
+            let has_chunk_table: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'note_chunk_vectors')",
+                [],
+                |row| row.get(0),
+            )?;
+            let mut touched = false;
+            if has_chunk_table {
+                let compacted = crate::project_notes::compact_legacy_f32_vectors(db)?;
+                let trimmed = db.execute(
+                    "UPDATE note_chunk_vectors SET text = '' WHERE text <> ''",
+                    [],
+                )?;
+                touched = trimmed > 0 || compacted > 0;
+            }
+            // Commit user_version = 126 only after the data rewrite has succeeded.
+            db.execute_batch(script)?;
+            if touched {
+                let _ = db.execute_batch("VACUUM;");
+            }
+        } else if target == 127 {
+            let has_kind: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bot_cards') WHERE name = 'kind')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_kind {
+                db.execute_batch("PRAGMA user_version = 127;")?;
             } else {
                 db.execute_batch(script)?;
             }

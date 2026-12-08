@@ -591,11 +591,11 @@ final class PlasticState {
     /** the texels: a bitmap context whose data is rewritten, and the
         image made from it when the texels change */
     var texelCtx: CGContext? = nil
-    var image: Image? = nil
+    var cgImage: CGImage? = nil
     /** side gradients sampled from the matcap: the near shoulder, the rim, the far shoulder */
-    var near: GraphicsContext.Shading? = nil
-    var rimG: GraphicsContext.Shading? = nil
-    var far: GraphicsContext.Shading? = nil
+    var near: AvatarShading? = nil
+    var rimG: AvatarShading? = nil
+    var far: AvatarShading? = nil
     /** how many frames the plastic drew (for the demo's counters) */
     var texelUpdates = 0
     var matcapBuilds = 0
@@ -609,16 +609,16 @@ private let BIN = 1.0 / 48
     return abs(a[0] - b[0]) >= BIN || abs(a[1] - b[1]) >= BIN || abs(a[2] - b[2]) >= BIN
 }
 
-private func sideGradient(_ mc: [Float], _ nz: Double, _ dark: Double) -> GraphicsContext.Shading {
+private func sideGradient(_ mc: [Float], _ nz: Double, _ dark: Double) -> AvatarShading {
     let rr = (1 - nz * nz).squareRoot(), k = 1 - dark
-    var stops: [Gradient.Stop] = []
+    var stops: [AvatarGradientStop] = []
     stops.reserveCapacity(CONIC_STOPS + 1)
     for s in 0...CONIC_STOPS {
         let phi = (Double(s) / Double(CONIC_STOPS)) * Double.pi * 2
         let c = sampleMatcap(mc, rr * cos(phi), rr * sin(phi))
-        stops.append(Gradient.Stop(color: Color(.sRGB, red: floor(c[0] * k) / 255, green: floor(c[1] * k) / 255, blue: floor(c[2] * k) / 255, opacity: 1), location: Double(s) / Double(CONIC_STOPS)))
+        stops.append(AvatarGradientStop(r: floor(c[0] * k) / 255, g: floor(c[1] * k) / 255, b: floor(c[2] * k) / 255, a: 1, location: Double(s) / Double(CONIC_STOPS)))
     }
-    return .conicGradient(Gradient(stops: stops), center: CGPoint(x: 50, y: 50), angle: .zero)
+    return .conicGradient(stops: stops, center: CGPoint(x: 50, y: 50), angleRadians: 0)
 }
 
 private let sRGBSpace = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -628,7 +628,7 @@ private let sRGBSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 /// Call inside the body transform. Returns false when the form is not
 /// built yet (it is being built in the background): draw the stock slices
 /// that frame.
-func drawPlasticCap(_ ctx: inout GraphicsContext, path: Path, cgPath: CGPath, key: String, rig: PlasticRig, st: PlasticState, base: BotColor, mat: BotAvatarMaterial, merged: Bool) -> Bool {
+func drawPlasticCap<C: AvatarCanvas>(_ ctx: inout C, cgPath: CGPath, key: String, rig: PlasticRig, st: PlasticState, base: BotColor, mat: BotAvatarMaterial, merged: Bool) -> Bool {
     let N = botAvatarTier(rig.dev)
     guard let form = formFor(key: key, path: cgPath, N: N, halfDepth: rig.halfDepth, sync: rig.still) else { return false }
     let f = capFrame(rig)
@@ -689,12 +689,10 @@ func drawPlasticCap(_ ctx: inout GraphicsContext, path: Path, cgPath: CGPath, ke
         st.imgVersion = st.mixVersion
         st.imgAoK = aoK
         st.imgForm = form
-        if let cg = tc.makeImage() {
-            st.image = Image(decorative: cg, scale: 1).interpolation(.high)
-        }
+        st.cgImage = tc.makeImage()
         st.texelUpdates += 1
     }
-    guard let image = st.image else { return false }
+    guard let cgImage = st.cgImage else { return false }
 
     if st.near == nil {
         st.near = sideGradient(st.mc, 0.55, 0)
@@ -733,10 +731,10 @@ func drawPlasticCap(_ ctx: inout GraphicsContext, path: Path, cgPath: CGPath, ke
             while end + 1 < PLASTIC_SLICES - 1 && sliceAffine(end + 1).1 == kind { end += 1 }
             let (mid, _) = sliceAffine((j + end) / 2)
             let inv = mid.inverted()
-            var u = Path()
+            let u = CGMutablePath()
             for i in j...end {
                 let (t, _) = sliceAffine(i)
-                u.addPath(path, transform: t.concatenating(inv))
+                u.addPath(cgPath, transform: t.concatenating(inv))
             }
             ctx.transform = mid.concatenating(ctm)
             ctx.fill(u, with: kind == 0 ? near : kind == 1 ? rimG : far)
@@ -746,7 +744,7 @@ func drawPlasticCap(_ ctx: inout GraphicsContext, path: Path, cgPath: CGPath, ke
         for j in 0..<(PLASTIC_SLICES - 1) {
             let (t, kind) = sliceAffine(j)
             ctx.transform = t.concatenating(ctm)
-            ctx.fill(path, with: kind == 0 ? near : kind == 1 ? rimG : far)
+            ctx.fill(cgPath, with: kind == 0 ? near : kind == 1 ? rimG : far)
         }
     }
     ctx.transform = ctm
@@ -768,7 +766,7 @@ func drawPlasticCap(_ ctx: inout GraphicsContext, path: Path, cgPath: CGPath, ke
         .concatenating(ctm)
     /* the texels as a fill of the outline: one primitive, no clip pass */
     ctx.transform = capM
-    ctx.fill(path, with: .tiledImage(image, origin: CGPoint(x: -PAD, y: -PAD), scale: SPAN / Double(N)))
+    ctx.fill(cgPath, with: .tiledImage(cgImage, origin: CGPoint(x: -PAD, y: -PAD), scale: SPAN / Double(N)))
     ctx.transform = ctm
 
     /* 3. large avatars: the texture is upscaled 2–3×, so a crisp hairline of
@@ -776,14 +774,14 @@ func drawPlasticCap(_ ctx: inout GraphicsContext, path: Path, cgPath: CGPath, ke
     if rig.dev >= 256 && mat.rim > 0 && mat.highlight > 0 {
         var c = ctx
         c.transform = capM
-        c.clip(to: path)
+        c.clip(to: cgPath)
         let al = min(0.5, 0.3 * mat.rim * min(1.4, mat.highlight))
-        let g = Gradient(stops: [
-            .init(color: Color(.sRGB, red: 235 / 255, green: 244 / 255, blue: 1, opacity: al), location: 0),
-            .init(color: Color(.sRGB, red: 235 / 255, green: 244 / 255, blue: 1, opacity: 0.35 * al), location: 0.45),
-            .init(color: Color(.sRGB, red: 235 / 255, green: 244 / 255, blue: 1, opacity: 0), location: 0.75),
-        ])
-        c.stroke(path, with: .linearGradient(g, startPoint: CGPoint(x: 50 + lxy.0 * 50, y: 50 + lxy.1 * 50), endPoint: CGPoint(x: 50 - lxy.0 * 50, y: 50 - lxy.1 * 50)), style: StrokeStyle(lineWidth: 1.3, lineJoin: .round))
+        let stops: [AvatarGradientStop] = [
+            AvatarGradientStop(r: 235 / 255, g: 244 / 255, b: 1, a: al, location: 0),
+            AvatarGradientStop(r: 235 / 255, g: 244 / 255, b: 1, a: 0.35 * al, location: 0.45),
+            AvatarGradientStop(r: 235 / 255, g: 244 / 255, b: 1, a: 0, location: 0.75),
+        ]
+        c.stroke(cgPath, with: .linearGradient(stops: stops, start: CGPoint(x: 50 + lxy.0 * 50, y: 50 + lxy.1 * 50), end: CGPoint(x: 50 - lxy.0 * 50, y: 50 - lxy.1 * 50)), lineWidth: 1.3, lineCap: .butt, lineJoin: .round)
     }
     return true
 }

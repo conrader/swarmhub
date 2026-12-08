@@ -141,4 +141,27 @@ import Testing
         again.resumeRestoredNextMessages()
         #expect(again.isIdle(saved) && !again.hasWaitingTurn(in: saved) && backend.calls.all.count == 16)
     }
+
+    @Test func anErroredSessionEndSettlesTurnAndUnblocksQueue() async throws {
+        let backend = ScriptedTurnBackend(steerless: true), (store, chat) = steerStore(backend)
+        #expect(store.send(text: "First"))
+        try await backend.calls.wait { $0 == ["send:First"] }
+        #expect(store.send(text: "Second"))
+        let first = try #require(chat.messages.first { $0.role == .user && $0.content == "First" })
+        let second = try #require(chat.messages.first { $0.role == .user && $0.content == "Second" })
+        let detail = "FAILED_PRECONDITION (code 400): User location is not supported for the API use."
+        await backend.fail(StreamBreak(delivered: true, underlying: HerdrClient.Failure.agentError(detail)))
+        try await waitUntil { store.isIdle(chat) && !store.hasWaitingTurn(in: chat) && !store.anyTurnRunning }
+        let errored = try #require(chat.messages.first { $0.role == .assistant && $0.metadata[TurnKey.forUser] == first.id.uuidString })
+        #expect(errored.turnState == .incomplete && errored.metadata[TurnKey.why] == "error")
+        #expect(errored.deliveryReceipt == nil)
+        #expect(chat.messages.contains { $0.role == .system && $0.content == "\(chat.name): \(detail)" })
+        #expect(chat.messages.contains { $0.role == .system && $0.content == TurnWaitCopy.predecessorNotConfirmed })
+        #expect(store.turns.nextMessages.isEmpty && store.canSendAsNextMessage(second))
+        #expect(store.send(text: "Fresh"))
+        try await backend.calls.wait { $0 == ["send:First", "send:Fresh"] }
+        await backend.emit(.token("Recovered"), .completed); await backend.end()
+        try await waitUntil { store.isIdle(chat) && !store.hasWaitingTurn(in: chat) && !store.anyTurnRunning }
+        #expect(chat.messages.contains { $0.role == .assistant && $0.turnState == .finished && $0.content == "Recovered" })
+    }
 }

@@ -210,4 +210,34 @@ private func block(_ json: String) -> String { "```swarmhub\n\(json)\n```" }
         draftRow.metadata[card.key] = "sent"
         #expect(store.attentionCache.openCards(in: .bot(main)).isEmpty)
     }
+
+    @Test func openCardsAndSnapshotInvalidateWhenServerWithdrawsDraftOnNonNewestRow() throws {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let server = HerdrServer(id: "s1", name: "Local", kind: .local, address: "http://127.0.0.1:8787")
+        store.saveHerdrServers([server])
+        let bot = Bot(name: "Comms", backend: .herdr)
+        store.bots = [bot]
+        store.setHerdrServer(server.id, for: bot)
+
+        let draftRow = ChatMessage(
+            role: .assistant,
+            content: "```draft\nchannel: WhatsApp\nto: Anna\n\nHi Anna.\n```",
+            metadata: ["herdrJournal": "\(server.id):55"],
+            turnState: .finished
+        )
+        let newerRow = ChatMessage(role: .assistant, content: "Cancelled that draft.", turnState: .finished)
+        bot.messages = [draftRow, newerRow]
+
+        #expect(store.attentionCache.snapshot([:]).count == 1)
+        #expect(store.attentionCache.openCards(in: .bot(bot)).map(\.key) == ["draftSent.0"])
+
+        let withdrawn = HerdrServerCard(
+            id: 1, bot: bot.id.uuidString.lowercased(), journal: 55, card: 0, state: "withdrawn",
+            reason: "Withdrawn by the bot: Cancelled", note: "Cancelled",
+            askedMs: 1_800_000_000_000, kind: "draft"
+        )
+        #expect(store.applyServerCards([withdrawn], on: server))
+        #expect(store.attentionCache.openCards(in: .bot(bot)).isEmpty)
+        #expect(store.attentionCache.snapshot([:]).count == 0)
+    }
 }

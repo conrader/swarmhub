@@ -2,8 +2,21 @@ import SwiftUI
 
 /// Shows the workspace session’s pending command in its chat or inspector.
 struct HerdrChatApprovals: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+    let server: HerdrServer
+    var group: GroupChat? = nil
+    var inTranscript = false
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrChatApprovalsBody(store: relay.store, bot: bot, server: server, group: group, inTranscript: inTranscript)
+        }
+    }
+}
+
+private struct HerdrChatApprovalsBody: View {
+    let store: AppStore
+    let bot: Bot
     let server: HerdrServer
     var group: GroupChat? = nil
     var inTranscript = false
@@ -33,7 +46,27 @@ struct HerdrChatApprovals: View {
 }
 
 struct HerdrApprovalReview: View {
-    @EnvironmentObject private var store: AppStore
+    let request: HerdrClient.Approval
+    let server: HerdrServer
+    let bot: Bot
+    var group: GroupChat? = nil
+    var openInboxChat: (() -> Void)?
+    var inboxChatName: String?
+    var inspect: (() -> Void)?
+    var keyboardDecisions = false
+    let didDecide: () -> Void
+
+    var body: some View {
+        StoreAware { relay in
+            HerdrApprovalReviewBody(store: relay.store, request: request, server: server, bot: bot, group: group,
+                                    openInboxChat: openInboxChat, inboxChatName: inboxChatName, inspect: inspect,
+                                    keyboardDecisions: keyboardDecisions, didDecide: didDecide)
+        }
+    }
+}
+
+private struct HerdrApprovalReviewBody: View {
+    let store: AppStore
     let request: HerdrClient.Approval
     let server: HerdrServer
     let bot: Bot
@@ -189,7 +222,18 @@ struct CommandReviewNote: View {
 }
 
 struct HerdrCommandRules: View {
-    @EnvironmentObject private var store: AppStore
+    let botID: UUID
+    let server: HerdrServer
+
+    var body: some View {
+        StoreAware { relay in
+            HerdrCommandRulesBody(store: relay.store, botID: botID, server: server)
+        }
+    }
+}
+
+private struct HerdrCommandRulesBody: View {
+    let store: AppStore
     @Environment(\.workspaceApprovals) private var inboxes
     let botID: UUID
     let server: HerdrServer

@@ -594,20 +594,25 @@ private struct PlainSurfaceShadow: ViewModifier {
     }
 }
 
-/// Controls at the top or the bottom edge of something that scrolls. With the material they float: what scrolls
-/// passes beneath them and softens at that edge, as under the system's own bars (`safeAreaBar`, a soft scroll edge
-/// effect). Without it they stand on `backing`, where nothing shows through, exactly as before.
+/// Controls docked at the top or the bottom edge of something that scrolls, laid out in a plain `VStack`
+/// rather than `safeAreaBar`/`safeAreaInset` so `InsetViewLayout` never measures a `LazyVStack` on layout passes.
 private struct FloatingBar<Bar: View>: ViewModifier {
     let edge: VerticalEdge
     let backing: Color
     @ViewBuilder let bar: () -> Bar
-    private let glass = GlassState()
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), glass.isOn {
-            content.safeAreaBar(edge: edge, spacing: 0) { bar() }.scrollEdgeEffectStyle(.soft, for: edge == .top ? .top : .bottom)
-        } else {
-            content.safeAreaInset(edge: edge, spacing: 0) { bar().background(backing) }
+        VStack(spacing: 0) {
+            if edge == .top {
+                bar().background(backing).layoutPriority(1)
+                Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
+            }
+            // Isolate the scrollable content from VStack's sizeThatFits probes so StackLayout never measures a LazyVStack.
+            Color.clear.overlay { content }
+            if edge == .bottom {
+                Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
+                bar().background(backing).layoutPriority(1)
+            }
         }
     }
 }

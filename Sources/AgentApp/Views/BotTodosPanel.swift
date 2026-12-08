@@ -2,10 +2,12 @@ import SwiftUI
 
 /// Compact, scannable right-panel Todos view for a single bot (used in `InfoPanel` for `.todos`).
 struct BotTodosPanel: View {
-    @ObservedObject var bot: Bot
+    let bot: Bot
 
     var body: some View {
-        InspectorTodosContent(target: .bot(bot))
+        BotStoreAware(bot: bot) { relay in
+            InspectorTodosContent(store: relay.store, target: .bot(bot))
+        }
     }
 }
 
@@ -14,7 +16,9 @@ struct GroupTodosPanel: View {
     @ObservedObject var group: GroupChat
 
     var body: some View {
-        InspectorTodosContent(target: .group(group))
+        StoreAware { relay in
+            InspectorTodosContent(store: relay.store, target: .group(group))
+        }
     }
 }
 
@@ -60,7 +64,7 @@ private struct InspectorTodosContent: View {
         var id: String { "\(server.id):\(item.id)" }
     }
 
-    @EnvironmentObject private var store: AppStore
+    let store: AppStore
     @Environment(\.timeZone) private var timeZone
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -571,7 +575,7 @@ private struct InspectorTodosContent: View {
     }
 
     private var scopePicker: some View {
-        Picker("Todo scope", selection: $store.inspectorTodosScope) {
+        Picker("Todo scope", selection: Binding(get: { store.inspectorTodosScope }, set: { store.inspectorTodosScope = $0 })) {
             Text(target.scopeLabel).tag(InspectorTodosScope.currentBot)
             Text("All fleet").tag(InspectorTodosScope.allFleet)
         }

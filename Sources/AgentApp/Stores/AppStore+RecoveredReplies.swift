@@ -216,6 +216,7 @@ extension AppStore {
         }
         let targetRow = earlier.first ?? answer
         targetRow.metadata["herdrJournal"] = "\(serverID):\(reply.id)"
+        lookupCaches.invalidateServerCards()
         let replyToId = reply.replyToId ?? reply.answerTo?.id ?? reply.replyTo?.id ?? receiptTaskID
         Self.applyHerdrReplyCorrelation(
             to: targetRow,

@@ -88,7 +88,6 @@ struct HelperStepDuration: View {
     let end: Int64?
     var duration: Int64? = nil
     let running: Bool
-    @ObservedObject private var visibility = AppVisibility.shared
 
     nonisolated static func milliseconds(start: Int64?, end: Int64?, duration: Int64?, now: Int64?) -> Int64? {
         if let duration, duration >= 0 { return duration }
@@ -98,8 +97,12 @@ struct HelperStepDuration: View {
 
     var body: some View {
         if running, let start, start > 0, end == nil, duration == nil {
-            TimelineView(.periodic(from: Date(timeIntervalSince1970: Double(start) / 1000), by: LiveTick.interval(inFront: visibility.anyWindowShown))) { tick in
-                caption(now: Int64(tick.date.timeIntervalSince1970 * 1000))
+            LiveDurationText(
+                font: .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular),
+                alignment: .left
+            ) { now in
+                guard let ms = Self.milliseconds(start: start, end: end, duration: duration, now: Int64(now.timeIntervalSince1970 * 1000)) else { return nil }
+                return "· " + ActivityCopy.duration(Double(ms) / 1000, compact: true)
             }
         } else {
             caption(now: nil)

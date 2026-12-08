@@ -325,12 +325,16 @@ struct HerdrHelperPolicy: Decodable, Sendable, Equatable {
     /// refuses a field it does not know.
     var stopUnansweredAfterSeconds: Int? = nil
     var difficulties: [String: Tier]
+    var review: Tier? = nil
 
     /// The `POST` body, in the bridge's own field names.
     var body: [String: Any] {
         var body: [String: Any] = ["max_running": maxRunning, "stop_after_seconds": stopAfterSeconds,
                                    "difficulties": difficulties.mapValues { ["template": $0.template, "model": $0.model] }]
         body["stop_unanswered_after_seconds"] = stopUnansweredAfterSeconds
+        if let review {
+            body["review"] = ["template": review.template, "model": review.model]
+        }
         return body
     }
 }

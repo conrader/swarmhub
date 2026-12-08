@@ -6,7 +6,8 @@ struct GroupChatView: View {
     @Environment(\.workspaceApprovals) private var approvalInboxes
     @EnvironmentObject private var store: AppStore; @ObservedObject var group: GroupChat
     @State private var draft: String; private var intake: AttachmentIntake { store.attachmentIntake(for: group.id) }
-    @StateObject private var viewport = ChatViewport()
+    @StateObject private var viewportBox = ChatViewportBox()
+    private var viewport: ChatViewport { viewportBox.viewport }
     @State private var selection = MessageSelection()
     @State private var composerWantsFocus = false
     @Environment(\.visibleWorkspaceDetails) private var windowVisibility
@@ -18,7 +19,7 @@ struct GroupChatView: View {
     }
 
     private var jumpToLatest: JumpToLatestButton {
-        JumpToLatestButton(scroll: store.chatScroll, conversationID: group.id, hasLater: viewport.hasLater, action: viewport.latest)
+        JumpToLatestButton(scroll: store.chatScroll, conversationID: group.id, viewport: viewport, action: viewport.latest)
     }
 
     var body: some View {
@@ -43,78 +44,66 @@ struct GroupChatView: View {
                 ShowDetailsItem()
             }.padding(.horizontal, ChromeMetrics.headerPadding).frame(height: 54).windowDragStrip(probe: "chat_header").background(AppColor.chat)
             Rectangle().fill(AppColor.separator).frame(height: 0.5)
-            ScrollViewReader { proxy in
+            // Isolate ScrollView from VStack's sizeThatFits probes so StackLayout gives it the exact remaining frame.
+            Color.clear.overlay {
+                ScrollViewReader { proxy in
                 let _ = viewport.attach(proxy)
                 ScrollView {
                     VStack(spacing: 0) {
                         ChatTopMarker()
-                        if !viewport.hasEarlier, (group.grokHistoryCount > 0 || viewport.archivePage != nil) {
-                            GrokHistoryView(archiveID: group.id, count: group.grokHistoryCount, ownerName: group.name, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
-                                .id(viewport.archivePage == nil ? 0 : viewport.revision)
-                        }
-                        if group.messages.isEmpty { Text("Message everyone, or address one bot with @name.").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12) }
-                        if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
-                        ForEach(shown[viewport.mountedRange.clamped(to: 0..<shown.count)]) { message in
-                            GroupMessageRow(message: message, author: message.authorID.flatMap { id in store.bots.first { $0.id == id } },
-                                            repliedMessage: message.replyToID.flatMap { id in group.messages.first { $0.id == id } }, groupID: group.id).id(message.id).chatRow(message.id)
-                                .selectableMessage(message.id, in: selection)
-                        }
-                        if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
-                        if !viewport.hasLater {
-                            ForEach(members) { bot in
-                                if bot.backend == .herdr {
-                                    HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), group: group, inTranscript: true)
-                                        .padding(.horizontal, 16)
-                                }
-                            }
-                        }
+                        GroupTranscriptRows(
+                            group: group,
+                            members: members,
+                            viewport: viewport,
+                            selection: selection,
+                            proxy: proxy,
+                            shown: shown,
+                            historyExpanded: historyExpanded
+                        )
                         ChatBottomMarker()
-                    }.frame(maxWidth: 720).frame(maxWidth: .infinity).messageSelectionContent(selection)
-                }.trackChatViewport(viewport, follow: { !selection.characters.holdsScroll }).id(group.id).background(AppColor.chat)
+                    }.frame(maxWidth: 720).frame(maxWidth: .infinity).trackChatContent(viewport, follow: { !selection.characters.holdsScroll }).messageSelectionContent(selection)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).id(group.id).background(AppColor.chat)
                 // ⌘/⇧-click picks rows, ⌘C copies them; another group starts with none picked.
                 .messageSelection(selection, viewport: viewport).onChange(of: group.id) { _, _ in selection.clear() }
-                // Opens where it was left; new rows and streaming text follow only at the bottom.
-                // The message box floats at the bottom: the transcript passes beneath it.
-                .floatingBar(edge: .bottom, backing: AppColor.chat) {
-                    VStack(spacing: 0) {
-                    if store.helperSteeringDrafts[group.id] == nil, let reply = store.replyTo {
-                        HStack { Image(systemName: "arrowshape.turn.up.left"); Text("Replying to \(authorName(reply)): \(store.displayLine(reply))").lineLimit(1); Spacer(); Button { store.replyTo = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }
-                            .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 28).padding(.top, 8).frame(maxWidth: 768)
-                    }
-                    reviewTray(members)
-                    ChatQueueSummary(queue: queue).id(group.id)
-                    if let guidance = store.helperSteeringDrafts[group.id] {
-                        HelperSteeringComposer(draft: guidance, chatID: group.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
-                    } else {
-                        mentionFeedback.font(.callout).padding(.horizontal)
-                        AttachmentComposer(intake: intake) { attachments in
-                         ComposerView(text: $draft, attachments: attachments, jump: jumpToLatest, isStreaming: store.isStreaming(in: group), canStop: store.canStop(in: group), canSteer: store.canSteer(in: group), hint: store.steerHint,
-                                     send: { send() }, stop: { store.stop(group) }, attach: { intake.attach($0, store: store) },
-                                     pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
-                                     reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
-                                     mentionMembers: GroupRouting.mentionable(store.routingMembers(of: group)),
-                                     todoMentionItems: store.todoMentionItems(for: group),
-                                     onTodoMentionTrigger: { refreshMissingGroupTodos() },
-                                     isGroupChat: true,
-                                     wantsFocus: composerWantsFocus,
-                                     tookFocus: {
-                                         composerWantsFocus = false
-                                         if store.composerFocusSignal.target == group.id { store.composerFocus = nil }
-                                     },
-                                     recipient: group.name,
-                                     goalCommand: { store.handleGoalCommand($0, in: group) })
-                        }
-                    }
-                    }
-                    .frame(maxWidth: .infinity).glassGroup(spacing: 4)
-                }
                 .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
-                .task(id: ChatViewport.PositionKey(id: group.id, revision: viewport.revision)) { await viewport.position(proxy: proxy) }
                 .onChange(of: shown.last?.content) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: commands) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { old, new in viewport.arrived(new - old, follow: !selection.characters.holdsScroll) }
                 .onDisappear { viewport.cancelOpeningExpansion() }
+                }
             }
+            Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
+            VStack(spacing: 0) {
+                if store.helperSteeringDrafts[group.id] == nil, let reply = store.replyTo {
+                    HStack { Image(systemName: "arrowshape.turn.up.left"); Text("Replying to \(authorName(reply)): \(store.displayLine(reply))").lineLimit(1); Spacer(); Button { store.replyTo = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }
+                        .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 28).padding(.top, 8).frame(maxWidth: 768)
+                }
+                reviewTray(members)
+                ChatQueueSummary(queue: queue).id(group.id)
+                if let guidance = store.helperSteeringDrafts[group.id] {
+                    HelperSteeringComposer(draft: guidance, chatID: group.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
+                } else {
+                    mentionFeedback.font(.callout).padding(.horizontal)
+                    AttachmentComposer(intake: intake) { attachments in
+                     ComposerView(text: $draft, attachments: attachments, jump: jumpToLatest, isStreaming: store.isStreaming(in: group), canStop: store.canStop(in: group), canSteer: store.canSteer(in: group), hint: store.steerHint,
+                                 send: { send() }, stop: { store.stop(group) }, attach: { intake.attach($0, store: store) },
+                                 pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
+                                 reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
+                                 mentionMembers: GroupRouting.mentionable(store.routingMembers(of: group)),
+                                 todoMentionItems: store.todoMentionItems(for: group),
+                                 onTodoMentionTrigger: { refreshMissingGroupTodos() },
+                                 isGroupChat: true,
+                                 wantsFocus: composerWantsFocus,
+                                 tookFocus: {
+                                     composerWantsFocus = false
+                                     if store.composerFocusSignal.target == group.id { store.composerFocus = nil }
+                                 },
+                                 recipient: group.name,
+                                 goalCommand: { store.handleGoalCommand($0, in: group) })
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity).glassGroup(spacing: 4).background(AppColor.chat).layoutPriority(1)
         }.background(AppColor.chat)
             .environment(\.appStoreRef, store.storeRef)
             .background(ComposerFocusListener(chatID: group.id, signal: store.composerFocusSignal) { composerWantsFocus = true })
@@ -155,7 +144,7 @@ struct GroupChatView: View {
     @ViewBuilder private func reviewTray(_ members: [Bot]) -> some View {
         let pending = members.filter { bot in
             let approvals = store.approvals(for: bot, in: group, inboxes: approvalInboxes)
-            if !approvals.isEmpty { return viewport.hasLater }
+            if !approvals.isEmpty { return viewport.hasLater || viewport.hasMountedLater }
             return store.herdrPrompt(for: bot, in: group) != nil || needsTerminal(bot)
         }
         if !pending.isEmpty {
@@ -226,6 +215,48 @@ struct GroupChatView: View {
     private func submit(_ value: String, items: [ChatAttachment], confirmed: [UUID]?) {
         viewport.latest() // Sending always returns to the newest, wherever the person was reading.
         if store.send(text: value, attachments: items, to: group, recipientIDs: confirmed) { draft = ""; intake.items = [] }
+    }
+}
+
+/// Observes `viewport` solely for the group transcript rows list so scrolling never invalidates `GroupChatView.body`.
+private struct GroupTranscriptRows: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var group: GroupChat
+    let members: [Bot]
+    @ObservedObject var viewport: ChatViewport
+    let selection: MessageSelection
+    let proxy: ScrollViewProxy
+    let shown: [ChatMessage]
+    let historyExpanded: Bool
+
+    var body: some View {
+        Group {
+            if !viewport.hasMountedEarlier, !viewport.hasEarlier, (group.grokHistoryCount > 0 || viewport.archivePage != nil) {
+                GrokHistoryView(archiveID: group.id, count: group.grokHistoryCount, ownerName: group.name, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
+                    .id(viewport.archivePage == nil ? 0 : viewport.revision)
+            }
+            if group.messages.isEmpty {
+                Text("Message everyone, or address one bot with @name.").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
+            }
+            if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
+            ForEach(shown[viewport.mountedRange.clamped(to: 0..<shown.count)]) { message in
+                GroupMessageRow(message: message, author: message.authorID.flatMap { id in store.bots.first { $0.id == id } },
+                                repliedMessage: message.replyToID.flatMap { id in group.messages.first { $0.id == id } }, groupID: group.id)
+                    .id(message.id)
+                    .chatRow(message.id)
+                    .selectableMessage(message.id, in: selection)
+            }
+            if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
+            if !viewport.hasLater, !viewport.hasMountedLater, viewport.mountedRange.upperBound >= shown.count {
+                ForEach(members) { bot in
+                    if bot.backend == .herdr {
+                        HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), group: group, inTranscript: true)
+                            .padding(.horizontal, 16)
+                    }
+                }
+            }
+        }
+        .task(id: ChatViewport.PositionKey(id: group.id, revision: viewport.revision)) { await viewport.position(proxy: proxy) }
     }
 }
 

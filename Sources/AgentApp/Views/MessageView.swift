@@ -71,6 +71,7 @@ struct MessageView: View {
 struct MessageRowView: View, @MainActor Equatable {
     @Environment(\.appStoreRef) private var storeRef
     @Environment(\.deferTranscriptTextViews) private var deferTextViews
+    @Environment(\.chatRowRegistry) private var chatRowRegistry
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     @ObservedObject var message: ChatMessage
     let messageRevision: Int
@@ -157,9 +158,10 @@ struct MessageRowView: View, @MainActor Equatable {
     }
 
     var body: some View {
+        let _ = (ChatScrollProfiler.messageRowBodyCount &+= 1)
         row
             .environment(\.deferTranscriptTextViews, deferTextViews && !hoverUpgrade)
-            .onHover { if $0 && deferTextViews && !hoverUpgrade { hoverUpgrade = true } }
+            .onHover { if $0 && deferTextViews && !hoverUpgrade && chatRowRegistry?.isActivelyScrolling != true { hoverUpgrade = true } }
             .task(id: message.id) {
             // A reply read from the team history links the files its turn published by their paths on the bot's
             // machine. Fetch those publications once, so the links open them and the images show.
@@ -454,7 +456,19 @@ struct MessageRowView: View, @MainActor Equatable {
 }
 
 private struct MessageSteerCaption: View {
-    @EnvironmentObject private var store: AppStore
+    @ObservedObject var message: ChatMessage
+    let knownConversation: (any Conversation)?
+    let caption: String
+
+    var body: some View {
+        StoreAware { relay in
+            MessageSteerCaptionBody(store: relay.store, message: message, knownConversation: knownConversation, caption: caption)
+        }
+    }
+}
+
+private struct MessageSteerCaptionBody: View {
+    let store: AppStore
     @ObservedObject var message: ChatMessage
     let knownConversation: (any Conversation)?
     let caption: String
@@ -467,7 +481,23 @@ private struct MessageSteerCaption: View {
 }
 
 private struct MessageLiveStatusSection: View {
-    @EnvironmentObject private var store: AppStore
+    @ObservedObject var message: ChatMessage
+    let knownConversation: (any Conversation)?
+    let mine: Bool
+    let answerMessage: ChatMessage?
+    let showsWaitingForAnswer: Bool
+    let onJump: ((UUID) -> Void)?
+
+    var body: some View {
+        StoreAware { relay in
+            MessageLiveStatusSectionBody(store: relay.store, message: message, knownConversation: knownConversation,
+                                         mine: mine, answerMessage: answerMessage, showsWaitingForAnswer: showsWaitingForAnswer, onJump: onJump)
+        }
+    }
+}
+
+private struct MessageLiveStatusSectionBody: View {
+    let store: AppStore
     @ObservedObject var message: ChatMessage
     let knownConversation: (any Conversation)?
     let mine: Bool

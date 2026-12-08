@@ -954,12 +954,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "card_list",
-            "description": "List your `choices` cards that are still open, with their numbers.",
+            "description": "List your `choices` and `draft` cards that are still open, with their numbers.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "card_withdraw",
-            "description": "Close your own `choices` card that no longer applies (a new version, a decision made elsewhere). The person sees it greyed out with your reason.",
+            "description": "Close your own `choices` or `draft` card that no longer applies (a new version, cancelled/replaced draft, or decision made elsewhere). The person sees it greyed out with your reason.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -972,7 +972,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "card_keep",
-            "description": "Keep your `choices` card open past 24 hours (cards close as out of date after a day).",
+            "description": "Keep your `choices` or `draft` card open past 24 hours (cards close as out of date after a day).",
             "inputSchema": {
                 "type": "object",
                 "properties": { "id": { "type": "integer", "description": "The card's number from card_list." } },

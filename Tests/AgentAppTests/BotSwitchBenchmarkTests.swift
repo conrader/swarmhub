@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuartzCore
 import SwiftUI
 import Testing
@@ -223,10 +224,18 @@ import Testing
         return sorted[idx]
     }
 
-    private static func mountContentWindow(for store: AppStore) -> (host: NSHostingView<AnyView>, window: NSWindow) {
+    private final class CountingHostingView: NSHostingView<AnyView> {
+        var layoutCount = 0
+        override func layout() {
+            layoutCount &+= 1
+            super.layout()
+        }
+    }
+
+    private static func mountContentWindow(for store: AppStore) -> (host: CountingHostingView, window: NSWindow) {
         _ = NSApplication.shared
         let size = CGSize(width: 1280, height: 760)
-        let host = NSHostingView(
+        let host = CountingHostingView(
             rootView: AnyView(
                 ContentView()
                     .environmentObject(store)
@@ -248,6 +257,27 @@ import Testing
         host.layoutSubtreeIfNeeded()
         CATransaction.flush()
         return (host, window)
+    }
+
+    private static func avatarContainerViews(in view: NSView) -> [NSView] {
+        var found: [NSView] = []
+        if String(describing: type(of: view)) == "BotAvatarNSView" {
+            found.append(view)
+        }
+        for child in view.subviews {
+            found.append(contentsOf: avatarContainerViews(in: child))
+        }
+        return found
+    }
+
+    private static func displayDirtySubtree(_ view: NSView) {
+        if view.needsDisplay {
+            view.displayIfNeeded()
+        }
+        view.layer?.displayIfNeeded()
+        for child in view.subviews {
+            displayDirtySubtree(child)
+        }
     }
 
     private static func ready(_ view: NSView, row: UUID) -> Bool {
@@ -344,16 +374,40 @@ import Testing
                      syncP50, syncMax))
 
         if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
-            #expect(warmP50 < 220.0, "Warm bot switch p50 \(warmP50)ms exceeded 220ms budget")
-            #expect(warmP95 < 360.0, "Warm bot switch p95 \(warmP95)ms exceeded 360ms budget")
-            #expect(warmMax < 500.0, "Warm bot switch max \(warmMax)ms exceeded 500ms budget")
-            #expect(coldP50 < 250.0, "Cold bot switch p50 \(coldP50)ms exceeded 250ms budget")
-            #expect(coldMax < 500.0, "Cold bot switch max \(coldMax)ms exceeded 500ms budget")
+            #expect(warmP50 < 40.0, "Warm bot switch p50 \(warmP50)ms exceeded 40ms budget")
+            #expect(warmP95 < 80.0, "Warm bot switch p95 \(warmP95)ms exceeded 80ms budget")
+            #expect(warmMax < 120.0, "Warm bot switch max \(warmMax)ms exceeded 120ms budget")
+            #expect(coldP50 < 200.0, "Cold bot switch p50 \(coldP50)ms exceeded 200ms budget")
+            #expect(coldMax < 350.0, "Cold bot switch max \(coldMax)ms exceeded 350ms budget")
+        }
+    }
+
+    private static func seedActiveHelpers(in store: AppStore, bots: [Bot]) {
+        for bot in bots {
+            let serverID = store.herdrServer(for: bot).id
+            let helper = HerdrClient.Helper(
+                address: "127.0.0.1:9100",
+                createdMs: 1_765_000_000_000,
+                name: "helper-\(bot.name)",
+                template: "claude",
+                task: "Active task",
+                state: "live"
+            )
+            let helpers = HerdrClient.Helpers(
+                core: "core-1",
+                parent: HerdrClient.AgentRef(address: "127.0.0.1:9001", createdMs: 1_765_000_000_000),
+                helpers: [helper]
+            )
+            store.herdrLive(.helpers(helpers), botID: bot.id, server: serverID)
         }
     }
 
     @Test func sidebarScrollAndLayoutLatencyMeetsBudget() async throws {
-        let (store, _, _) = Self.makeHeavyFixtureStore()
+        let (store, heavyBots, _) = Self.makeHeavyFixtureStore()
+        Self.seedActiveHelpers(in: store, bots: Array(heavyBots.prefix(4)))
+        for bot in heavyBots.prefix(3) {
+            store.beginTurn(in: bot, bot: bot, assistant: bot.messages.last)
+        }
         store.showInfo = true
         store.open(store.bots[0], remember: false)
 
@@ -377,11 +431,13 @@ import Testing
         let clipHeight = sidebarScroll.contentView.bounds.height
         let maxY = max(0, docHeight - clipHeight)
 
+        ChatScrollProfiler.reset()
         var scrollFrameMs: [Double] = []
         for step in 0..<20 {
             let fraction = CGFloat(step % 10) / 9.0
             let y = maxY * fraction
             let t0 = CACurrentMediaTime()
+            BotAvatarClock.shared.advanceFrameForTesting()
             sidebarScroll.contentView.scroll(to: NSPoint(x: 0, y: y))
             sidebarScroll.reflectScrolledClipView(sidebarScroll.contentView)
             window.displayIfNeeded()
@@ -389,6 +445,7 @@ import Testing
             CATransaction.flush()
             scrollFrameMs.append((CACurrentMediaTime() - t0) * 1000)
         }
+        let sidebarBodyDelta = ChatScrollProfiler.sidebarViewBodyCount
 
         let layoutStart = CACurrentMediaTime()
         for _ in 0..<20 {
@@ -400,14 +457,110 @@ import Testing
         let p50 = Self.percentile(sorted, 0.50)
         let p95 = Self.percentile(sorted, 0.95)
         let maxMs = sorted.last ?? 0
-        print(String(format: "SidebarScrollBenchmark scroll(n=%d): p50=%.2fms p95=%.2fms max=%.2fms | sidebarLayout(20x)=%.2fms",
-                     sorted.count, p50, p95, maxMs, layout20Ms))
+        print(String(format: "SidebarScrollBenchmark scroll(n=%d): p50=%.2fms p95=%.2fms max=%.2fms | sidebarLayout(20x)=%.2fms sidebarBody=%d",
+                     sorted.count, p50, p95, maxMs, layout20Ms, sidebarBodyDelta))
 
         if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
             #expect(p50 < 25.0, "Sidebar scroll p50 \(p50)ms exceeded 25ms budget")
             #expect(p95 < 60.0, "Sidebar scroll p95 \(p95)ms exceeded 60ms budget")
             #expect(maxMs < 120.0, "Sidebar scroll max \(maxMs)ms exceeded 120ms budget")
             #expect(layout20Ms < 25.0, "20x sidebarLayout computation \(layout20Ms)ms exceeded 25ms cache budget")
+            #expect(sidebarBodyDelta == 0, "SidebarView.body evaluated \(sidebarBodyDelta) times during pure scrolling")
+        }
+    }
+
+    @Test func fastTranscriptScrollLatencyMeetsBudget() async throws {
+        let (store, heavyBots, destinations) = Self.makeHeavyFixtureStore()
+        let activeBot = heavyBots[0] // 4,500 rich messages
+        // Add active helpers and an answering turn so sidebar/clock/status mirror a live 32-bot workspace.
+        Self.seedActiveHelpers(in: store, bots: Array(heavyBots.prefix(4)))
+        store.beginTurn(in: heavyBots[1], bot: heavyBots[1], assistant: heavyBots[1].messages.last)
+        store.showInfo = true
+        store.infoTab = .overview
+        store.open(activeBot, remember: false)
+
+        let (host, window) = Self.mountContentWindow(for: store)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        let targetRow = try #require(destinations[activeBot.id])
+        let readyDeadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while !Self.ready(host, row: targetRow) || store.chatScroll.isExpanding(activeBot.id) {
+            try #require(ContinuousClock.now < readyDeadline)
+            try await Task.sleep(for: .milliseconds(5))
+            window.displayIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+        }
+
+        let transcriptScroll = try #require(
+            Self.scrollViews(in: host).first { sv in
+                sv.bounds.width > 350 && (sv.documentView?.frame.height ?? 0) > sv.contentView.bounds.height * 2
+            },
+            "Expected scrollable transcript NSScrollView"
+        )
+
+        // Ensure clip view has settled at bottom.
+        window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        // Mark user upward scroll intent (mirroring MessageSelection's wheel/scroller monitor in the live app).
+        store.chatScroll.personScrolled(activeBot.id, delta: 1)
+        ChatScrollProfiler.reset()
+        let layoutBefore = host.layoutCount
+
+        // Simulate rapid continuous scrolling: 80 frames upward (crossing multiple growEarlier + trim boundaries),
+        // then 80 frames rapidly back down to the bottom (crossing growLater + atBottom).
+        var scrollFrameMs: [Double] = []
+        var y = transcriptScroll.contentView.bounds.origin.y
+        let step: CGFloat = 600
+        let totalFrames = 160
+
+        for frame in 0..<totalFrames {
+            let docHeight = transcriptScroll.documentView?.frame.height ?? 0
+            let clipHeight = transcriptScroll.contentView.bounds.height
+            let maxY = max(0, docHeight - clipHeight)
+            let isFlipped = transcriptScroll.contentView.isFlipped
+            let goingUp = frame < 80
+            let deltaY: CGFloat = goingUp ? (isFlipped ? -step : step) : (isFlipped ? step : -step)
+            y = min(maxY, max(0, y + deltaY))
+
+            let t0 = CACurrentMediaTime()
+            transcriptScroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+            transcriptScroll.reflectScrolledClipView(transcriptScroll.contentView)
+            window.displayIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            scrollFrameMs.append((CACurrentMediaTime() - t0) * 1000)
+            // Follow any anchor compensation applied to bounds.origin.y during prefetch.
+            y = transcriptScroll.contentView.bounds.origin.y
+        }
+
+        let sorted = scrollFrameMs.sorted()
+        let p50 = Self.percentile(sorted, 0.50)
+        let p95 = Self.percentile(sorted, 0.95)
+        let maxMs = sorted.last ?? 0
+        let layoutDelta = host.layoutCount - layoutBefore
+        print(String(
+            format: "FastTranscriptScrollBenchmark frames(n=%d): p50=%.2fms p95=%.2fms max=%.2fms | layouts=%d chatFrames=%d measured=%d chatBody=%d sidebarBody=%d msgRowBody=%d selRowBody=%d prefetches=%d",
+            sorted.count, p50, p95, maxMs, layoutDelta,
+            ChatScrollProfiler.chatFramesReduceCount,
+            ChatScrollProfiler.viewportMeasuredCount,
+            ChatScrollProfiler.chatViewBodyCount,
+            ChatScrollProfiler.sidebarViewBodyCount,
+            ChatScrollProfiler.messageRowBodyCount,
+            ChatScrollProfiler.selectableRowBodyCount,
+            ChatScrollProfiler.prefetchCount
+        ))
+
+        if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
+            #expect(p50 < 10.0, "Fast transcript scroll p50 \(p50)ms exceeded 10ms budget")
+            #expect(p95 < 20.0, "Fast transcript scroll p95 \(p95)ms exceeded 20ms budget")
+            #expect(maxMs < 120.0, "Fast transcript scroll max \(maxMs)ms exceeded 120ms budget")
+            #expect(ChatScrollProfiler.chatFramesReduceCount == 0, "Expected 0 ChatFrames reduces during scroll")
+            #expect(ChatScrollProfiler.viewportMeasuredCount == 0, "Expected 0 SwiftUI preference measured() calls during scroll")
+            #expect(ChatScrollProfiler.chatViewBodyCount == 0, "Expected 0 ChatView.body evaluations during scroll")
+            #expect(ChatScrollProfiler.sidebarViewBodyCount == 0, "Expected 0 SidebarView.body evaluations during transcript scroll")
         }
     }
 
@@ -567,17 +720,26 @@ import Testing
         let attentionBuildsBefore = store.attentionCache.builds
         let retiredBuildsBefore = store.lookupCaches.retiredServersBuilds
         let codingBuildsBefore = store.lookupCaches.activeCodingBotsBuilds
+        let avatarHosts = Self.avatarContainerViews(in: host)
+        #expect(avatarHosts.count >= 5, "Expected mounted AppKit BotAvatarCanvasHost containers (found \(avatarHosts.count))")
+        #expect(avatarHosts.allSatisfy { $0.subviews.isEmpty }, "Expected pure AppKit BotAvatarNSView leaves with 0 child NSHostingViews")
+        let layoutCountBefore = host.layoutCount
+        let drawsBefore = BotAvatarClock.shared.stats.draws
 
-        // 1. 48 clock ticks (2s @ 24Hz) must isolate canvas redraws without dirtying parent views or rebuilding attention.
+        // 1. 48 clock ticks (2s @ 24Hz) must redraw via pure AppKit display without triggering NSWindow/NSHostingView layout.
         var clockTickMs: [Double] = []
         for _ in 0..<48 {
             let t0 = CACurrentMediaTime()
             BotAvatarClock.shared.advanceFrameForTesting()
+            #expect(!host.needsLayout, "BotAvatarClock tick must never dirty root NSHostingView needsLayout")
+            Self.displayDirtySubtree(host)
             window.displayIfNeeded()
             host.layoutSubtreeIfNeeded()
             CATransaction.flush()
             clockTickMs.append((CACurrentMediaTime() - t0) * 1000)
         }
+        let avatarLayoutDelta = host.layoutCount - layoutCountBefore
+        let avatarDrawsDelta = BotAvatarClock.shared.stats.draws - drawsBefore
 
         // 2. 20 background presence token/cost polls + focus clears must not trigger attention rebuilds or layout spikes.
         var pollTickMs: [Double] = []
@@ -630,6 +792,8 @@ import Testing
                      attentionDelta, retiredDelta, codingDelta))
 
         if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
+            #expect(avatarLayoutDelta == 0, "Expected 0 NSWindow/NSHostingView layout passes across 48 avatar ticks (delta=\(avatarLayoutDelta))")
+            #expect(avatarDrawsDelta > 0, "Expected AppKit avatar NSViews to draw on clock ticks (drawsDelta=\(avatarDrawsDelta))")
             #expect(attentionDelta == 0, "Idle avatar ticks and token/focus polls should not rebuild attention snapshot (delta=\(attentionDelta))")
             #expect(retiredDelta == 0, "retiredHerdrServers cache should hit with no Settings changes (delta=\(retiredDelta))")
             #expect(codingDelta == 0, "activeCodingBots cache should hit while herdrHelpers did not change (delta=\(codingDelta))")
@@ -638,6 +802,52 @@ import Testing
             #expect(pollP50 < 10.0, "Idle poll tick p50 \(pollP50)ms exceeded 10ms budget")
             #expect(pollP95 < 20.0, "Idle poll tick p95 \(pollP95)ms exceeded 20ms budget")
         }
+    }
+
+    @Test func applyServerCardsRepeatPollIsZeroParseAndSubMillisecond() {
+        let (store, _, _) = Self.makeHeavyFixtureStore()
+        let server = store.herdrServer(for: store.bots[0])
+        var cards: [HerdrServerCard] = []
+        var nextID = 1
+        for bot in store.bots {
+            let botID = bot.id.uuidString.lowercased()
+            for row in bot.messages where row.role == .assistant {
+                guard let journalStr = row.metadata["herdrJournal"]?.split(separator: ":").last,
+                      let journal = Int(journalStr),
+                      row.content.contains("```choices") else { continue }
+                cards.append(HerdrServerCard(
+                    id: nextID,
+                    bot: botID,
+                    journal: journal,
+                    card: 0,
+                    state: "withdrawn",
+                    reason: "Withdrawn",
+                    note: "done",
+                    askedMs: 1_765_000_000_000,
+                    question: "Should \(bot.name) proceed?",
+                    options: ["Proceed", "Hold"]
+                ))
+                nextID += 1
+            }
+        }
+        #expect(cards.count >= 50)
+        #expect(store.applyServerCards(cards, on: server))
+
+        let evalsBefore = store.lookupCaches.serverCardsEvaluations
+        let parsesBefore = ChoiceLifecycle.cardParseCount
+        var repeatMs: [Double] = []
+        for _ in 0..<20 {
+            let t0 = CACurrentMediaTime()
+            let changed = store.applyServerCards(cards, on: server)
+            repeatMs.append((CACurrentMediaTime() - t0) * 1000)
+            #expect(!changed)
+        }
+        let maxMs = repeatMs.max() ?? 0
+        let p50Ms = Self.percentile(repeatMs.sorted(), 0.50)
+        print(String(format: "ApplyServerCardsRepeatPollBenchmark cards=%d: p50=%.4fms max=%.4fms", cards.count, p50Ms, maxMs))
+        #expect(store.lookupCaches.serverCardsEvaluations == evalsBefore, "Repeat poll with identical cards must short-circuit in O(1)")
+        #expect(ChoiceLifecycle.cardParseCount == parsesBefore, "Repeat poll with identical cards must perform 0 markdown parses")
+        #expect(maxMs < 0.5, "Repeat poll took \(maxMs)ms, expected <0.5ms")
     }
 
     @Test func postSwitchExpansionMeetsFrameSpikeBudget() async throws {
@@ -721,5 +931,245 @@ import Testing
             #expect(postP95 < 160.0, "Post-switch expansion frame p95 \(postP95)ms exceeded 160ms budget")
             #expect(postMax < 300.0, "Post-switch expansion max single-frame spike \(postMax)ms exceeded 300ms budget")
         }
+    }
+
+    @MainActor @Test func liveDurationTickerSwitchesCadenceAndRefreshesOnVisibilityChange() {
+        let visibility = PassthroughSubject<Bool, Never>()
+        let ticker = LiveDurationTicker(visible: visibility.eraseToAnyPublisher(), initialInFront: false)
+        var ticks = 0
+        let token = NSObject()
+        ticker.add(ObjectIdentifier(token)) { _ in ticks += 1 }
+        #expect(ticker.timerInterval == 60)
+        #expect(ticks == 0)
+
+        visibility.send(true)
+        #expect(ticker.timerInterval == 1)
+        #expect(ticks == 1)
+
+        visibility.send(false)
+        #expect(ticker.timerInterval == 60)
+        #expect(ticks == 1)
+
+        ticker.remove(ObjectIdentifier(token))
+        #expect(ticker.timerInterval == 0)
+    }
+
+    @Test func warmPoolLRUEvictionAndDeletionCleanupHasZeroLeaks() async throws {
+        let store = AppStore(
+            storeURL: temporaryStore(),
+            autoStart: false,
+            readOnly: true,
+            keyStore: InMemoryKeyStore(),
+            defaults: isolatedDefaults()
+        )
+        store.grokBotPresent = false
+        store.showInfo = true
+        let total = WarmBotPoolController.capacity + 4
+
+        struct PoolHarness: View {
+            @ObservedObject var controller: WarmBotPoolController
+            let store: AppStore
+            var body: some View {
+                let bot = store.selectedBot
+                HStack(spacing: 0) {
+                    WarmChatPoolRepresentable(controller: controller, store: store, activeBot: bot)
+                    WarmInspectorPoolRepresentable(
+                        controller: controller,
+                        store: store,
+                        activeBot: bot,
+                        infoTab: store.infoTab,
+                        isVisible: bot != nil
+                    )
+                }
+                .environment(\.storeRelay, store.sharedRelay)
+                .environmentObject(store)
+                .defaultAppStorage(store.defaults)
+                .frame(width: 1000, height: 640)
+            }
+        }
+
+        let controller = WarmBotPoolController()
+        let host = NSHostingView(rootView: PoolHarness(controller: controller, store: store))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 640),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.orderFrontRegardless()
+        defer {
+            controller.tearDownAll()
+            window.contentView = nil
+            window.close()
+        }
+
+        weak var weakEvicted0: Bot?
+        weak var weakEvicted1: Bot?
+        weak var weakDeletedWarm: Bot?
+        weak var weakDeletedActive: Bot?
+        var evicted0ID = UUID()
+        var evicted1ID = UUID()
+        var warmTargetID = UUID()
+        var activeTargetID = UUID()
+
+        func populateAndExercise() {
+            var created: [Bot] = []
+            for i in 0..<total {
+                let bot = Bot(name: "Pool-\(i)", backend: .mock, messages: [
+                    ChatMessage(role: .user, content: "Hello \(i)"),
+                    ChatMessage(role: .assistant, content: "Reply \(i)", turnState: .finished)
+                ])
+                created.append(bot)
+            }
+            store.bots = created
+            evicted0ID = created[0].id
+            evicted1ID = created[1].id
+            warmTargetID = created[total - 3].id
+            activeTargetID = created[total - 1].id
+            weakEvicted0 = created[0]
+            weakEvicted1 = created[1]
+            weakDeletedWarm = created[total - 3]
+            weakDeletedActive = created[total - 1]
+
+            for bot in created {
+                store.open(bot, remember: false)
+                window.displayIfNeeded()
+                host.layoutSubtreeIfNeeded()
+                CATransaction.flush()
+            }
+        }
+
+        populateAndExercise()
+
+        #expect(controller.cachedChatCount == WarmBotPoolController.capacity)
+        #expect(controller.cachedInspectorCount == WarmBotPoolController.capacity)
+        #expect(!controller.cachedBotIDs.contains(evicted0ID))
+        #expect(!controller.cachedBotIDs.contains(evicted1ID))
+        #expect(controller.isChatActive(activeTargetID))
+        #expect(controller.isInspectorActive(activeTargetID))
+
+        // Drop store references to evicted bots 0 & 1; the pool must have already released them.
+        store.bots.removeAll { $0.id == evicted0ID || $0.id == evicted1ID }
+        try await Task.sleep(for: .milliseconds(20))
+        window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        #expect(weakEvicted0 == nil, "LRU-evicted bot 0 leaked a strong reference")
+        #expect(weakEvicted1 == nil, "LRU-evicted bot 1 leaked a strong reference")
+
+        // Delete a warm hidden bot -> immediate eviction via store.$bots reconciliation & zero leak.
+        if let warmBot = store.bots.first(where: { $0.id == warmTargetID }) {
+            store.delete(warmBot)
+        }
+        #expect(!controller.cachedBotIDs.contains(warmTargetID))
+        try await Task.sleep(for: .milliseconds(20))
+        window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        #expect(weakDeletedWarm == nil, "Deleted warm bot leaked a strong reference")
+
+        // Delete the currently active pooled bot -> evicts cleanly and advances without crashing.
+        if let activeBot = store.bots.first(where: { $0.id == activeTargetID }) {
+            store.delete(activeBot)
+        }
+        #expect(!controller.cachedBotIDs.contains(activeTargetID))
+        #expect(!controller.isChatActive(activeTargetID))
+        #expect(!controller.isInspectorActive(activeTargetID))
+        try await Task.sleep(for: .milliseconds(20))
+        window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        #expect(weakDeletedActive == nil, "Deleted active pooled bot leaked a strong reference")
+    }
+
+    @Test func warmPoolHiddenUpdatesPreserveBottomPinningAndIsolateBroadcasts() async throws {
+        let store = AppStore(
+            storeURL: temporaryStore(),
+            autoStart: false,
+            readOnly: true,
+            keyStore: InMemoryKeyStore(),
+            defaults: isolatedDefaults()
+        )
+        store.grokBotPresent = false
+        store.showInfo = true
+
+        func makeMessages(prefix: String, count: Int) -> [ChatMessage] {
+            (0..<count).map { idx in
+                ChatMessage(
+                    role: idx.isMultiple(of: 2) ? .user : .assistant,
+                    content: "\(prefix) message #\(idx) with markdown **bold** and `code`.",
+                    turnState: idx.isMultiple(of: 2) ? nil : .finished
+                )
+            }
+        }
+
+        let botA = Bot(name: "Alpha", backend: .mock, messages: makeMessages(prefix: "Alpha", count: 80))
+        let botB = Bot(name: "Beta", backend: .mock, messages: makeMessages(prefix: "Beta", count: 80))
+        store.bots = [botA, botB]
+        let initialLastA = try #require(botA.messages.last?.id)
+        let lastB = try #require(botB.messages.last?.id)
+        store.open(botA, remember: false)
+
+        let (host, window) = Self.mountContentWindow(for: store)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        // Verify StoreRelay suppresses unrelated broadcasts while hidden and catches up on reveal.
+        let hiddenRelay = StoreRelay(store: store, bot: botA, active: false)
+        var relayEmissions = 0
+        let cancellable = hiddenRelay.objectWillChange.sink { _ in relayEmissions += 1 }
+        defer { cancellable.cancel() }
+        store.objectWillChange.send()
+        botB.objectWillChange.send()
+        store.chatScroll.objectWillChange.send()
+        #expect(relayEmissions == 0, "Hidden StoreRelay must suppress unrelated broadcasts")
+        let revealOutcome = hiddenRelay.setActive(true)
+        #expect(revealOutcome.synced)
+        #expect(relayEmissions == 1)
+
+        // Wait for Bot A's initial bottom row to appear and verify draft isolation.
+        let deadline1 = ContinuousClock.now.advanced(by: .seconds(10))
+        while !Self.ready(host, row: initialLastA) {
+            try #require(ContinuousClock.now < deadline1)
+            try await Task.sleep(for: .milliseconds(2))
+            window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        }
+        #expect(store.chatScroll.follows(botA.id))
+        store.drafts.set("unsent draft for alpha", for: botA.id)
+
+        // Switch to Bot B and settle so Bot A moves to warm hidden pool.
+        store.openAndFocusComposer(.bot(botB))
+        let deadline2 = ContinuousClock.now.advanced(by: .seconds(10))
+        while !Self.ready(host, row: lastB) {
+            try #require(ContinuousClock.now < deadline2)
+            try await Task.sleep(for: .milliseconds(2))
+            window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        }
+        #expect(!Self.ready(host, row: initialLastA), "Hidden Bot A rows should no longer be visible while Bot B is active")
+
+        // While Bot A is hidden in the pool, new messages arrive on A.
+        var appendedLastID = UUID()
+        for idx in 1...3 {
+            let newMsg = ChatMessage(
+                role: .assistant,
+                content: "Alpha arrived while hidden #\(idx)",
+                turnState: .finished
+            )
+            botA.messages.append(newMsg)
+            appendedLastID = newMsg.id
+        }
+        store.chatScroll.arrived(botA.id, count: 3)
+
+        // Return to Bot A -> newly arrived message must render cleanly and remain pinned to bottom.
+        store.openAndFocusComposer(.bot(botA))
+        window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        let deadline3 = ContinuousClock.now.advanced(by: .seconds(10))
+        while !Self.ready(host, row: appendedLastID) {
+            try #require(ContinuousClock.now < deadline3, "Timed out waiting for newly arrived message on revealed warm bot")
+            try await Task.sleep(for: .milliseconds(2))
+            window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        }
+        #expect(store.chatScroll.follows(botA.id), "Warm bot previously at bottom should stay pinned to bottom after receiving messages while hidden")
+        #expect(store.drafts.text(for: botA.id) == "unsent draft for alpha")
+        #expect(!Self.ready(host, row: lastB))
     }
 }

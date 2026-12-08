@@ -236,6 +236,7 @@ import Testing
         let entry = try #require(backend.notes.first { $0.marker == HerdrBackend.draftMarker })
         #expect(backend.launchInstructions?.contains(entry.note) == true)
         #expect(entry.note.contains("swarmhub-herdr propose-email") && entry.note.contains("do not authorize email"))
+        #expect(entry.note.contains("bot card withdraw ID WHY") && entry.note.contains("bot card list"))
         let fence = try #require(entry.note.range(of: "```draft"))
         #expect(ChatCardParser.parse(String(entry.note[fence.lowerBound...])) == [
             .draft(.init(to: "maya@example.com", subject: "Launch update", body: "Hi Maya, we're ready to launch.", channel: "Email")),
@@ -467,5 +468,165 @@ extension DraftReviewCardTests {
 
         let normalJson = "Here is the config:\n```json\n{\"port\":8080,\"debug\":true}\n```"
         #expect(SwarmhubBlock.visibleText(normalJson) == normalJson)
+    }
+
+    @Test func serverWithdrawnDraftDisablesSendHidesSendButtonAndLeavesNeedsAttention() async throws {
+        let fixture = ServerFixture { _ in (503, [:]) }
+        let store = fixture.store
+        let bot = Bot(name: "Comms", backend: .herdr)
+        store.bots = [bot]
+        store.setHerdrServer(fixture.server.id, for: bot)
+
+        let draftMarkdown = """
+        Here is a WhatsApp draft.
+
+        ```draft
+        channel: WhatsApp
+        to: Anna
+
+        Hi Anna, see you at 9.
+        ```
+
+        ```choices
+        Also update the calendar?
+        - Yes
+        - No
+        ```
+        """
+        let draftMessage = ChatMessage(role: .assistant, content: draftMarkdown,
+                                       metadata: ["herdrJournal": "\(fixture.server.id):91"])
+        let followUp = ChatMessage(role: .assistant, content: "Actually, hold off on messaging Anna.")
+        bot.messages = [ChatMessage(role: .user, content: "Message Anna"), draftMessage, followUp]
+
+        // Initially open: draft + choice are in Needs Attention, Send is enabled.
+        let initialCards = store.attentionCache.openCards(in: .bot(bot))
+        #expect(Set(initialCards.map(\.kind)) == [.message, .choice])
+        #expect(store.canSendDraft(draftMessage, at: 1, bot: bot, in: bot))
+        #expect(DraftCardSendControl.resolve(store: store, message: draftMessage, target: .bot(botID: bot.id), index: 1).canSend)
+
+        // Plain user reply closes the choice locally, but never closes the draft.
+        bot.messages.append(ChatMessage(role: .user, content: "Let me check my calendar first."))
+        #expect(store.attentionCache.openCards(in: .bot(bot)).map(\.kind) == [.message])
+        #expect(store.canSendDraft(draftMessage, at: 1, bot: bot, in: bot))
+
+        // Server withdraws the draft card via `card_life::feed` with `kind: "draft"`.
+        let botID = bot.id.uuidString.lowercased()
+        let json = """
+        {"items":[],"more":false,"cards":[
+          {"id":42,"bot":"\(botID)","journal":91,"card":0,"kind":"draft","state":"withdrawn","reason":"Withdrawn by the bot: Superseded by call","note":"Superseded by call","asked_ms":1800000000000,"kept":false},
+          {"id":41,"bot":"\(botID)","journal":91,"card":0,"state":"open","reason":"Open","note":null,"asked_ms":1800000000000,"kept":false}
+        ]}
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let page = try decoder.decode(HerdrClient.TeamPage.self, from: Data(json.utf8))
+        #expect(store.applyServerCards(page.cards, on: fixture.server))
+        #expect(!store.applyServerCards(page.cards, on: fixture.server))
+
+        // Draft is now closed: canSendDraft is false, performCardAction refuses, Needs Attention hides it.
+        #expect(!store.canSendDraft(draftMessage, at: 1, bot: bot, in: bot))
+        let draftBlock = try #require(ChatCardParser.parseVisibleReply(draftMessage.content)[1] as ChatBlock?)
+        #expect(!store.performCardAction(target: .bot(botID: bot.id), sourceID: draftMessage.id, index: 1, expected: draftBlock))
+        #expect(store.attentionCache.openCards(in: .bot(bot)).isEmpty)
+        #expect(store.attentionCache.snapshot([:]).count == 0)
+
+        let control = DraftCardSendControl.resolve(store: store, message: draftMessage, target: .bot(botID: bot.id), index: 1)
+        #expect(!control.canEdit && !control.canSend)
+        #expect(control.closure == .withdrawn("Superseded by call"))
+        #expect(control.status == "Withdrawn by the bot: Superseded by call")
+
+        // Mounted DraftCardView hides the Send button and shows the withdrawn badge & reason.
+        guard case .draft(let draft) = draftBlock else { Issue.record("Expected draft block"); return }
+        let view = DraftCardView(message: draftMessage, target: .bot(botID: bot.id), index: 1, draft: draft, shownContent: draftMessage.content)
+        try await withMountedBlock(view.environmentObject(store), fixture: fixture) { host in
+            let text = try await mountedText(host)
+            #expect(text.contains("Cancelled"))
+            #expect(text.contains("Withdrawn by the bot: Superseded by call"))
+            #expect(!text.contains("Send"))
+        }
+    }
+
+    @Test func multiReplyDraftCardMatchesByServerDraftFields() throws {
+        let fixture = ServerFixture { _ in (503, [:]) }
+        let store = fixture.store
+        let bot = Bot(name: "Comms", backend: .herdr)
+        store.bots = [bot]
+        store.setHerdrServer(fixture.server.id, for: bot)
+
+        let row = ChatMessage(
+            role: .assistant,
+            content: "```draft\nchannel: WhatsApp\nto: Anna\n\nFirst\n```\n\n```draft\nchannel: Slack\nto: #ops\n\nSecond\n```",
+            metadata: ["herdrJournal": "\(fixture.server.id):101 \(fixture.server.id):102"]
+        )
+        bot.messages = [row]
+        let botID = bot.id.uuidString.lowercased()
+        let firstOptions = try #require(DraftCard(to: "Anna", body: "First", channel: "WhatsApp").approvedFields)
+            .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined()
+        let secondOptions = try #require(DraftCard(to: "#ops", body: "Second", channel: "Slack").approvedFields)
+            .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined()
+        let cards = [
+            HerdrServerCard(
+                id: 9, bot: botID, journal: 101, card: 0, state: "open",
+                reason: "Open", note: nil,
+                askedMs: 1_800_000_000_000, question: "WhatsApp to Anna: First",
+                options: [firstOptions], kind: "draft"
+            ),
+            HerdrServerCard(
+                id: 10, bot: botID, journal: 102, card: 0, state: "withdrawn",
+                reason: "Withdrawn by the bot: Wrong channel", note: "Wrong channel",
+                askedMs: 1_800_000_000_000, question: "Slack to #ops: Second",
+                options: [secondOptions], kind: "draft"
+            ),
+        ]
+        #expect(store.applyServerCards(cards, on: fixture.server))
+        #expect(store.canSendDraft(row, at: 0, bot: bot, in: bot))
+        #expect(!store.canSendDraft(row, at: 1, bot: bot, in: bot))
+        #expect(ChoiceLifecycle.draftClosure(for: row, key: "draftSent.1") == .withdrawn("Wrong channel"))
+        #expect(store.attentionCache.openCards(in: .bot(bot)).map(\.key) == ["draftSent.0"])
+    }
+
+    @Test func queuedDraftSendIsBlockedWhenWithdrawnBeforeDispatch() async throws {
+        let backend = GroupBackend(name: "Comms")
+        let server = HerdrServer(id: "s1", name: "Local", kind: .local, address: "http://127.0.0.1:8787")
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { _ in backend },
+                             keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        store.saveHerdrServers([server])
+        let source = ChatMessage(
+            role: .assistant,
+            content: "```draft\nchannel: WhatsApp\nto: Anna\n\nHi Anna.\n```",
+            metadata: ["herdrJournal": "\(server.id):88"],
+            turnState: .finished
+        )
+        let prior = ChatMessage(role: .user, content: "Earlier")
+        let answer = ChatMessage(role: .assistant, content: "Working", isStreaming: true, metadata: [TurnKey.forUser: prior.id.uuidString])
+        let bot = Bot(name: "Comms", backend: .herdr, messages: [source, prior, answer])
+        store.bots = [bot]
+        store.setHerdrServer(server.id, for: bot)
+        let turn = store.beginTurn(in: bot, bot: bot, assistant: answer)
+        let expected = try #require(ChatCardParser.parseVisibleReply(source.content).first)
+        #expect(store.performCardAction(target: .bot(botID: bot.id), sourceID: source.id, index: 0, expected: expected))
+        let claim = try #require(store.turns.nextMessages.first)
+        #expect(source.metadata["draftSent.0"] == "1")
+        #expect(DraftCard.permitsLegacyDelivery(claim.bubble, in: bot))
+
+        let fields = try #require(DraftCard(to: "Anna", body: "Hi Anna.", channel: "WhatsApp").approvedFields)
+            .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined()
+        let withdrawn = HerdrServerCard(
+            id: 11, bot: bot.id.uuidString.lowercased(), journal: 88, card: 0, state: "withdrawn",
+            reason: "Withdrawn by the bot: Wrong channel", note: "Wrong channel",
+            askedMs: 1_800_000_000_000, question: "WhatsApp to Anna: Hi Anna.", options: [fields], kind: "draft"
+        )
+        #expect(store.applyServerCards([withdrawn], on: server))
+        #expect(!DraftCard.permitsLegacyDelivery(claim.bubble, in: bot))
+
+        answer.isStreaming = false
+        answer.turnState = .finished
+        store.endTurn(turn.token)
+        store.sendQueuedNextMessage()
+        try await waitUntil { store.isIdle(bot) }
+        #expect(backend.sent.all.isEmpty)
+        #expect(store.turns.nextMessages.isEmpty)
+        #expect(source.metadata["draftSent.0"] == nil)
+        #expect(ChoiceLifecycle.draftClosure(for: source, key: "draftSent.0") == .withdrawn("Wrong channel"))
     }
 }
