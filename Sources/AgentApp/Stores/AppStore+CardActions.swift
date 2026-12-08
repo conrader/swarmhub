@@ -27,11 +27,12 @@ extension DraftCard {
             return false
         }
         let blocks = ChatCardParser.parseVisibleReply(source.content)
-        guard blocks.indices.contains(index), case .draft(let draft) = blocks[index], !draft.isEmail else { return false }
+        guard blocks.indices.contains(index), case .draft(let draft) = blocks[index], !draft.isEmail, !draft.isInbound else { return false }
         let json = row.content.hasPrefix(editedPrefix) ? String(row.content.dropFirst(editedPrefix.count))
             : row.metadata[ChoiceReply.quoteKey]
         guard let json else { return row.content == "Send it" }
-        return (try? JSONDecoder().decode(Self.self, from: Data(json.utf8)))?.isEmail == false
+        guard let decoded = try? JSONDecoder().decode(Self.self, from: Data(json.utf8)) else { return false }
+        return !decoded.isEmail && !decoded.isInbound
     }
 
     var approvedFields: String? {
@@ -205,6 +206,7 @@ extension AppStore {
             text = pageDecision.reply
             value = pageDecision.rawValue
         case .draft(let original):
+            guard !original.isInbound, editedDraft?.isInbound != true else { return false }
             guard canSendDraft(source, at: index, bot: bot, in: conversation) else { return false }
             guard !original.isEmail, editedDraft?.isEmail != true else {
                 presentError("Email requires a verified sender and signed approval in the workspace.", reason: .card, bot: bot)

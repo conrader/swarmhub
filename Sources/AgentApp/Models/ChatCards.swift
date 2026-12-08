@@ -181,10 +181,19 @@ struct DraftCard: Hashable, Codable {
     var channel: String? = nil
     var from: String? = nil
     var emailFence: Bool? = nil
+    var direction: String? = nil
 
     var isEmail: Bool {
-        emailFence == true || channel?.caseInsensitiveCompare("Email") == .orderedSame
-            || subject != nil || from != nil
+        if emailFence == true || subject != nil { return true }
+        let brand = ChannelBrand.detect(channel: channel, from: from, isEmail: false)
+        if brand.isEmailChannel { return true }
+        let hasChannel = channel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        return !hasChannel && from != nil
+    }
+
+    var isInbound: Bool {
+        guard let direction = direction?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
+        return direction == "inbound" || direction == "incoming" || direction == "received"
     }
 }
 
@@ -300,35 +309,42 @@ enum ChatCardParser {
             return .pageDraft(draft)
         case "draft", "email", "message":
             var draft = DraftCard(body: "")
-            var beforeFrom: (DraftCard, Int)?
-            var from: String?
             let emailFence = language.lowercased() == "email"
+            var headerLines: [(key: String, value: String)] = []
             var rest = body[...]
             headers: while let line = rest.first, let colon = line.firstIndex(of: ":") {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 switch key {
-                case "to": draft.to = value
-                case "from":
-                    if beforeFrom == nil { beforeFrom = (draft, rest.startIndex) }
-                    from = value
-                case "subject": draft.subject = value
-                case "channel", "via": draft.channel = value.isEmpty ? nil : value
+                case "to", "from", "account", "subject", "channel", "via", "direction":
+                    headerLines.append((key, value))
                 default: break headers
                 }
                 rest = rest.dropFirst()
             }
-            if rest.first?.trimmingCharacters(in: .whitespaces).isEmpty == true { rest = rest.dropFirst() }
+            let hasBlankLineAfter = rest.first?.trimmingCharacters(in: .whitespaces).isEmpty == true
+            let hasCoreHeader = headerLines.contains { $0.key == "to" || $0.key == "subject" || $0.key == "channel" || $0.key == "via" }
+            if emailFence || hasBlankLineAfter || hasCoreHeader {
+                for (key, value) in headerLines {
+                    switch key {
+                    case "to": draft.to = value
+                    case "from", "account":
+                        if key == "from" || draft.from == nil {
+                            draft.from = value.isEmpty ? nil : value
+                        }
+                    case "subject": draft.subject = value
+                    case "channel", "via": draft.channel = value.isEmpty ? nil : value
+                    case "direction": draft.direction = value.isEmpty ? nil : value.lowercased()
+                    default: break
+                    }
+                }
+                if hasBlankLineAfter { rest = rest.dropFirst() }
+            } else {
+                rest = body[...]
+            }
             if emailFence {
                 if draft.channel == nil { draft.channel = "Email" }
-                if !draft.isEmail { draft.emailFence = true }
-            }
-            if draft.isEmail {
-                draft.from = from
-            } else if let (prior, firstFrom) = beforeFrom {
-                // In legacy non-email cards, the From line begins the body.
-                draft = prior
-                rest = body[firstFrom...]
+                else if draft.channel?.caseInsensitiveCompare("Email") != .orderedSame { draft.emailFence = true }
             }
             draft.body = rest.joined(separator: "\n")
             return .draft(draft)

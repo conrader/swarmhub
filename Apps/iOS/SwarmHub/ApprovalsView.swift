@@ -51,9 +51,16 @@ private struct ApprovalRowView: View, Equatable {
     }
 
     var body: some View {
+        let brand = ChannelBrand.detect(channel: approval.tool, hintText: formattedArguments ?? approval.arguments)
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: 8) {
+                if brand.isKnownIntegration {
+                    ChannelBadge(brand: brand, size: 22)
+                }
                 Text(approval.tool).font(.headline)
+                if brand.isKnownIntegration {
+                    ChannelBrandPill(brand: brand)
+                }
                 Spacer()
                 Text(approval.agent).font(.caption).foregroundStyle(.secondary)
             }

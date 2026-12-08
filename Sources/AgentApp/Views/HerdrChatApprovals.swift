@@ -50,19 +50,28 @@ struct HerdrApprovalReview: View {
         VStack(alignment: .leading, spacing: 8) {
             let tool = HerdrClient.Approval.visible(request.tool)
             let folder = HerdrClient.Approval.visible(request.cwd)
+            let channelBrand = ChannelBrand.detect(channel: tool, hintText: request.arguments)
             if let openInboxChat {
                 Button(action: openInboxChat) {
                     HStack {
                         BotAvatar(bot: bot, size: 20)
                         Text(verbatim: bot.name).font(.headline)
                         if let inboxChatName, inboxChatName != bot.name { Text(verbatim: inboxChatName).font(.caption) }
+                        if channelBrand.isKnownIntegration {
+                            ChannelBrandPill(brand: channelBrand)
+                        }
                         Spacer()
                         Text("\(request.provider) · \(tool)").font(.caption).foregroundStyle(.secondary)
                         Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel("Open " + (inboxChatName ?? bot.name) + " chat")
             } else {
-                Text((group == nil ? "" : bot.name + " · ") + "\(request.provider) requests \(tool)").font(.headline)
+                HStack(spacing: 8) {
+                    if channelBrand.isKnownIntegration {
+                        ChannelBadge(brand: channelBrand, size: 20)
+                    }
+                    Text((group == nil ? "" : bot.name + " · ") + "\(request.provider) requests \(tool)").font(.headline)
+                }
             }
             if inspect == nil, let address = request.address, let created = request.createdMs {
                 Text("\(request.launchModel ?? "Model unreported") · \(address)/\(String(created))").font(.caption)

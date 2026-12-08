@@ -587,7 +587,10 @@ struct DraftCardSendControl: Equatable {
 
     let status: String?
 
-    @MainActor static func resolve(store: AppStore, message: ChatMessage, target: ConversationActionTarget?, index: Int, email: Bool = false) -> Self {
+    @MainActor static func resolve(store: AppStore, message: ChatMessage, target: ConversationActionTarget?, index: Int, email: Bool = false, inbound: Bool = false) -> Self {
+        if inbound {
+            return Self(canEdit: false, canSend: false, buttonTitle: "Send", status: nil)
+        }
         let key = "draftSent.\(index)"
         let destination = target.flatMap(store.actionConversation)
         if let sent = message.metadata[key] {
@@ -607,6 +610,7 @@ struct DraftCardSendControl: Equatable {
 
 struct DraftCardView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var message: ChatMessage
     let target: ConversationActionTarget?
     let index: Int
@@ -627,26 +631,51 @@ struct DraftCardView: View {
         _edits = State(initialValue: draft)
     }
 
-    private func title(_ current: DraftCard) -> String {
-        if current.isEmail { return "Review email" }
-        if let channel = current.channel { return "Review \(channel)" }
-        return "Review message"
+    private func channelTitle(_ current: DraftCard, brand: ChannelBrand) -> String {
+        if let channel = current.channel?.trimmingCharacters(in: .whitespacesAndNewlines), !channel.isEmpty {
+            if brand == .gmail && channel.caseInsensitiveCompare("Email") == .orderedSame {
+                return "Gmail"
+            }
+            return channel
+        }
+        return brand.displayName
     }
-    private func channelDetail(_ current: DraftCard) -> String? {
-        guard let channel = current.channel, current.isEmail, channel.caseInsensitiveCompare("Email") != .orderedSame else { return nil }
+
+    private func directionSubtitle(_ current: DraftCard, brand: ChannelBrand) -> String {
+        if current.isInbound { return "Inbound message" }
+        if current.isEmail { return "Email preview" }
+        return brand.isKnownIntegration ? "Outbound \(brand.displayName) draft" : "Outbound draft"
+    }
+
+    private func channelDetail(_ current: DraftCard, brand: ChannelBrand) -> String? {
+        guard let channel = current.channel, current.isEmail,
+              channel.caseInsensitiveCompare("Email") != .orderedSame,
+              channel.caseInsensitiveCompare(brand.displayName) != .orderedSame else { return nil }
         return channel
     }
 
     var body: some View {
         let current = self.current
+        let brand = ChannelBrand.detect(channel: current.channel, from: current.from, isEmail: current.isEmail)
+        let isInbound = draft.isInbound || current.isInbound
         let sendControl = DraftCardSendControl.resolve(store: store, message: message, target: target, index: index,
-                                                       email: draft.isEmail || current.isEmail)
-        let channelDetail = channelDetail(current)
+                                                       email: draft.isEmail || current.isEmail, inbound: isInbound)
+        let channelDetail = channelDetail(current, brand: brand)
         let editing = isEditing && sendControl.canEdit
+        let showMetadata = editing || current.isEmail || current.from != nil || current.to != nil
+            || current.subject != nil || channelDetail != nil || brand.isKnownIntegration
+
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Label(title(current), systemImage: current.isEmail ? "envelope" : "bubble.left.and.text.bubble.right")
-                    .font(.callout.weight(.semibold))
+            HStack(spacing: 10) {
+                ChannelBadge(brand: brand, size: 24)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: channelTitle(current, brand: brand))
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(brand.isKnownIntegration ? brand.accentColor : .primary)
+                    Text(directionSubtitle(current, brand: brand))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 if sendControl.canEdit {
                     if current != draft {
@@ -656,12 +685,25 @@ struct DraftCardView: View {
                         .buttonStyle(.appleSecondary)
                         .controlSize(.small)
                 }
-            }.padding(12)
-            if editing || current.isEmail || current.to != nil || current.subject != nil || channelDetail != nil {
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(brand.headerTint(for: colorScheme))
+
+            if showMetadata {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
                     if current.isEmail {
                         LabeledContent("From") { Text(current.from.map { "Requested: \($0)" } ?? "Awaiting verification") }
+                    } else if editing {
+                        LabeledContent("From") { TextField("Sender / account", text: field(\.from)).labelsHidden() }
+                    } else if let from = current.from {
+                        LabeledContent("From") { Text(from).fontWeight(.medium) }
+                    } else if brand.isKnownIntegration {
+                        LabeledContent("From") {
+                            Text("\(channelTitle(current, brand: brand)) (default account)")
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     if let channelDetail { LabeledContent("Channel") { Text(channelDetail) } }
                     if editing {
@@ -670,7 +712,7 @@ struct DraftCardView: View {
                             LabeledContent("Subject") { TextField("Subject", text: field(\.subject)).labelsHidden() }
                         }
                     } else {
-                        if let to = current.to { LabeledContent("To") { Text(to) } }
+                        if let to = current.to { LabeledContent("To") { Text(to).fontWeight(.medium) } }
                         if let subject = current.subject { LabeledContent("Subject") { Text(subject).fontWeight(.medium) } }
                     }
                 }.font(.caption).padding(12)
@@ -695,11 +737,33 @@ struct DraftCardView: View {
                 }
                 Spacer()
                 CopyButton(text: current.copyText, subject: "draft", iconOnly: false)
-                Button(sendControl.buttonTitle, action: send)
-                    .buttonStyle(NeutralPrimaryButtonStyle())
-                    .disabled(!sendControl.canSend)
+                if !isInbound {
+                    if sendControl.canSend && brand.isKnownIntegration {
+                        Button(sendControl.buttonTitle, action: send)
+                            .buttonStyle(BrandedSendButtonStyle(background: brand.buttonBackground))
+                            .disabled(!sendControl.canSend)
+                    } else {
+                        Button(sendControl.buttonTitle, action: send)
+                            .buttonStyle(NeutralPrimaryButtonStyle())
+                            .disabled(!sendControl.canSend)
+                    }
+                }
             }.padding(10)
-        }.frame(maxWidth: 500, alignment: .leading).background(AppColor.card, in: RoundedRectangle(cornerRadius: 11)).overlay(RoundedRectangle(cornerRadius: 11).stroke(AppColor.separator, lineWidth: 0.5))
+        }
+        .frame(maxWidth: 500, alignment: .leading)
+        .background(AppColor.card)
+        .overlay(alignment: .leading) {
+            if brand.isKnownIntegration {
+                Rectangle()
+                    .fill(brand.accentColor)
+                    .frame(width: 3.5)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(brand.borderColor(for: colorScheme), lineWidth: brand.isKnownIntegration ? 1 : 0.5)
+        )
     }
 
     private func field(_ keyPath: WritableKeyPath<DraftCard, String?>) -> Binding<String> {
@@ -715,6 +779,23 @@ struct DraftCardView: View {
                                    editedDraft: current == draft ? nil : current, shownContent: shownContent) {
             isEditing = false
         }
+    }
+}
+
+private struct BrandedSendButtonStyle: ButtonStyle {
+    let background: Color
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(background.opacity(configuration.isPressed ? 0.8 : (isEnabled ? 1 : 0.45)))
+            )
     }
 }
 
