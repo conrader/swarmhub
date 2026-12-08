@@ -5,7 +5,7 @@ import SwiftUI
 struct ComposerView: View {
     @Binding var text: String; @Binding var attachments: [ChatAttachment]
     var jump: JumpToLatestButton? = nil
-    let isStreaming: Bool; var canSteer = false; var awaitingSteer = false
+    let isStreaming: Bool; var canStop = false; var isStopping = false; var canSteer = false; var awaitingSteer = false
     /// P28 D2: a one-time caption under the composer after the first steer.
     var hint: String? = nil
     let send: () -> Void; let stop: () -> Void
@@ -40,6 +40,7 @@ struct ComposerView: View {
     @State private var imagePicker = false
     @State private var importing = false; @State private var editorMonitor: Any?; @FocusState private var focused: Bool
     private var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
+    private var showsStop: Bool { isStreaming || canStop || isStopping }
     var placeholder: String {
         if isStreaming && canSteer { return SteerCopy.placeholder }
         if isStreaming && awaitingSteer { return "Add a follow-up…" }
@@ -171,14 +172,15 @@ struct ComposerView: View {
                     .composerSlot("composer_attach")
                 if !manageActions.isEmpty { ManageBotsMenu(actions: manageActions, perform: manage) { Image(systemName: "plus") }.composerSlot("composer_manage") }
                 input.chromeProbe("composer_input")
-                if isStreaming && hasContent {
+                if showsStop && hasContent {
                     Button(action: submit) { Image(systemName: "arrow.turn.down.right").font(.system(size: 11, weight: .semibold)) }
                         .buttonStyle(ComposerRoundButtonStyle(prominent: false)).accessibilityLabel(followUpHelp).help(followUpHelp)
                         .disabled(!reading.isEmpty).composerSlot("composer_steer")
                 }
-                if isStreaming {
+                if showsStop {
                     Button(action: stop) { Image(systemName: "stop.fill").font(.system(size: 10, weight: .semibold)) }
                         .buttonStyle(ComposerRoundButtonStyle(prominent: true)).accessibilityLabel("Stop response").help("Stop")
+                        .disabled(isStopping)
                         .composerSlot("composer_send")
                 } else {
                     Button(action: submit) { Image(systemName: "arrow.up").font(.system(size: 12, weight: .semibold)) }

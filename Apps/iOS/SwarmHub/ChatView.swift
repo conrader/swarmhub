@@ -179,24 +179,46 @@ struct ChatView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(alignment: .bottom, spacing: 8) {
+                let working = store.isBotWorking(bot, in: connection) || chat.sending
+                let hasDraft = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let stopping = store.isStopping(bot)
                 TextField("Message \(bot.name)", text: $draft, axis: .vertical)
                     .lineLimit(1...6).focused($typing)
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
                     .accessibilityIdentifier("chat.input")
-                Button {
-                    let text = draft
-                    syncDraftToStore(immediately: false)
-                    store.submit(text, to: bot, in: connection)
-                    if connection == store.connectionID, store.chats[bot.id]?.draft.isEmpty == true, !draft.isEmpty {
-                        draft = ""
-                        lastSyncedDraft = ""
+                if working && !hasDraft {
+                    Button {
+                        Task { await store.stop(bot, in: connection) }
+                    } label: {
+                        Image(systemName: "stop.circle.fill").font(.system(size: 30))
                     }
-                } label: {
-                    Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
+                    .disabled(stopping)
+                    .accessibilityLabel("Stop").accessibilityIdentifier("chat.stop")
+                } else {
+                    if working {
+                        Button {
+                            Task { await store.stop(bot, in: connection) }
+                        } label: {
+                            Image(systemName: "stop.circle.fill").font(.system(size: 30))
+                        }
+                        .disabled(stopping)
+                        .accessibilityLabel("Stop").accessibilityIdentifier("chat.stop")
+                    }
+                    Button {
+                        let text = draft
+                        syncDraftToStore(immediately: false)
+                        store.submit(text, to: bot, in: connection)
+                        if connection == store.connectionID, store.chats[bot.id]?.draft.isEmpty == true, !draft.isEmpty {
+                            draft = ""
+                            lastSyncedDraft = ""
+                        }
+                    } label: {
+                        Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
+                    }
+                    .disabled(!chat.canSend(draft))
+                    .accessibilityLabel("Send").accessibilityIdentifier("chat.send")
                 }
-                .disabled(!chat.canSend(draft))
-                .accessibilityLabel("Send").accessibilityIdentifier("chat.send")
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)

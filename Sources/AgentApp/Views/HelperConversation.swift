@@ -209,13 +209,19 @@ struct HelperChatComposer: View {
     @EnvironmentObject private var store: AppStore
     let target: HelperSteeringTarget
     let bot: Bot
+    var canStop = false
+    var isStopping = false
+    var stop: (() -> Void)? = nil
     @State private var text: String
     @State private var error = false
     @FocusState private var focused: Bool
 
-    init(target: HelperSteeringTarget, bot: Bot, draft: String) {
+    init(target: HelperSteeringTarget, bot: Bot, draft: String, canStop: Bool = false, isStopping: Bool = false, stop: (() -> Void)? = nil) {
         self.target = target
         self.bot = bot
+        self.canStop = canStop
+        self.isStopping = isStopping
+        self.stop = stop
         _text = State(initialValue: draft)
     }
 
@@ -237,10 +243,18 @@ struct HelperChatComposer: View {
                         guard !press.modifiers.contains(.shift) else { return .ignored }
                         send(); return .handled
                     }
-                Button(action: send) { Image(systemName: "arrow.up") }
-                    .buttonStyle(ComposerRoundButtonStyle(prominent: true))
-                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityLabel("Send to " + target.name)
+                if (canStop || isStopping), let stop, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button(action: stop) { Image(systemName: "stop.fill").font(.system(size: 10, weight: .semibold)) }
+                        .buttonStyle(ComposerRoundButtonStyle(prominent: true))
+                        .disabled(isStopping)
+                        .accessibilityLabel("Stop " + target.name)
+                        .help("Stop")
+                } else {
+                    Button(action: send) { Image(systemName: "arrow.up") }
+                        .buttonStyle(ComposerRoundButtonStyle(prominent: true))
+                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityLabel("Send to " + target.name)
+                }
             }.padding(10).background(AppColor.card, in: RoundedRectangle(cornerRadius: 16))
         }.frame(maxWidth: 768).padding(.horizontal, compactHeight ? 0 : 18).padding(.vertical, compactHeight ? 0 : 8)
             .onChange(of: store.helperComposerFocus == target.id, initial: true) { _, requested in

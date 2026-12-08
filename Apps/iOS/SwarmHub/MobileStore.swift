@@ -34,6 +34,7 @@ import SwiftUI
 
     private(set) var chats: [String: Chat] = [:]
     private(set) var heldBursts: [String: HeldBurst] = [:]
+    private(set) var stoppingBots: Set<String> = []
     @ObservationIgnored var burstQuiet: Duration = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ? .zero : .seconds(5)
     @ObservationIgnored var burstTypingQuiet: Duration = .seconds(8)
     /// The Mac's arrangement of the list, from a workspace that keeps it.
@@ -517,6 +518,58 @@ import SwiftUI
     private func liveSession(of bot: Bot, in workspace: Workspace?) -> SessionRef? {
         guard let workspace, let agent = Self.liveAgent(of: bot, in: workspace) else { return nil }
         return SessionRef(core: workspace.core, address: agent.address, createdMs: agent.createdMs)
+    }
+
+    func isStopping(_ bot: Bot) -> Bool {
+        stoppingBots.contains(bot.id)
+    }
+
+    func isBotWorking(_ bot: Bot, in connection: UUID) -> Bool {
+        guard connection == connectionID, let workspace,
+              let agent = Self.liveAgent(of: bot, in: workspace) else { return false }
+        return agent.status?.state == "working" || agent.status?.state == "blocked" || agent.ready == false
+    }
+
+    func stop(_ bot: Bot, in connection: UUID) async {
+        guard let api = api(for: connection), !stoppingBots.contains(bot.id) else { return }
+        stoppingBots.insert(bot.id)
+        defer { stoppingBots.remove(bot.id) }
+        do {
+            let currentWorkspace: Workspace
+            if let existing = workspace, Self.liveAgent(of: bot, in: existing) != nil {
+                currentWorkspace = existing
+            } else {
+                currentWorkspace = try await api.workspace()
+                guard connection == connectionID else { return }
+                workspace = currentWorkspace
+                rebuildListSnapshot()
+            }
+            guard let agent = Self.liveAgent(of: bot, in: currentWorkspace) else {
+                if connection == connectionID {
+                    chats[bot.id]?.problem = "\(bot.name) has no active session to stop."
+                }
+                return
+            }
+            let outcome = try await api.interrupt(agent)
+            guard connection == connectionID else { return }
+            switch outcome {
+            case .stopped:
+                chats[bot.id]?.problem = nil
+            case .stillWorking:
+                chats[bot.id]?.problem = "\(bot.name) is still working."
+            case .unconfirmed:
+                chats[bot.id]?.problem = "Stop sent, but \(bot.name) did not confirm."
+            }
+            if let nextWorkspace = try? await api.workspace(), connection == connectionID {
+                if workspace != nextWorkspace {
+                    workspace = nextWorkspace
+                    rebuildListSnapshot()
+                }
+            }
+        } catch {
+            guard connection == connectionID else { return }
+            chats[bot.id]?.problem = "Could not stop \(bot.name): \(error.localizedDescription)"
+        }
     }
 
     private func resolveSession(_ bot: Bot, api: WorkspaceAPI, connection: UUID) async throws -> SessionRef? {

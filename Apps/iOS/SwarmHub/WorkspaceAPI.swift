@@ -197,6 +197,25 @@ struct WorkspaceAPI: Sendable {
     func closePromise(botID: String, promiseID: Int, state: String = "done") async throws {
         let _: Empty = try await post("/api/bots/\(Self.segment(botID))/promises/\(promiseID)/close", json: ["state": state])
     }
+
+    enum InterruptOutcome: String, Sendable, Equatable {
+        case stopped
+        case stillWorking
+        case unconfirmed
+    }
+
+    func interrupt(_ agent: Agent) async throws -> InterruptOutcome {
+        struct Outcome: Decodable { let outcome: String? }
+        let result: Outcome = try await post(
+            "/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/interrupt",
+            json: [String: String]()
+        )
+        switch result.outcome {
+        case "stopped", "exited": return .stopped
+        case "still_working": return .stillWorking
+        default: return .unconfirmed
+        }
+    }
 }
 
 // MARK: - What the server sends
