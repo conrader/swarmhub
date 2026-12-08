@@ -453,6 +453,7 @@ import Testing
             let text = try await mountedText(host)
             #expect(text.contains("No open todos for Jarvis."))
             #expect(!text.contains("Scheduled Check-ins"))
+            // `check-in #66` avoids Vision OCR flakiness on "Daily" ("Dally" at .caption size).
             #expect(!text.contains("check-in #66"))
         }
 

@@ -286,8 +286,10 @@ pub(super) fn admit(
     if let Some((fingerprint, folder)) = wanted.review_check {
         super::save_check(&tx, &key, fingerprint, folder)?;
     } else {
-        // Zero-token automatic todo tracking for non-review helpers.
-        crate::bots::todos::on_helper_started(&tx, wanted.parent_key, record, &name, wanted.task, at)?;
+        // Zero-token automatic todo tracking for non-review helpers; never abort helper admission on tracking failure.
+        if let Err(err) = crate::bots::todos::on_helper_started(&tx, wanted.parent_key, record, &name, wanted.task, at) {
+            eprintln!("swarmhub-herdr: helper todo tracking failed: {err}");
+        }
     }
     tx.commit()?;
     Ok(Ok(Admitted {

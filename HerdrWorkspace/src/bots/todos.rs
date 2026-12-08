@@ -108,12 +108,14 @@ pub(crate) fn extract_helper_title(task: &str) -> String {
         if line.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("task:")) {
             line = line[5..].trim_start();
         }
-        let cleaned = collapse_line(line, HELPER_TITLE_MAX_CHARS);
+        let masked = crate::secret_mask::mask(line);
+        let cleaned = collapse_line(&masked, HELPER_TITLE_MAX_CHARS);
         if !cleaned.is_empty() {
             return cleaned;
         }
     }
-    let fallback = collapse_line(task, HELPER_TITLE_MAX_CHARS);
+    let masked_fallback = crate::secret_mask::mask(task);
+    let fallback = collapse_line(&masked_fallback, HELPER_TITLE_MAX_CHARS);
     if fallback.is_empty() {
         "Helper task".to_owned()
     } else {
@@ -213,6 +215,14 @@ pub(crate) fn create(
         Ok(eta) => eta,
         Err(why) => return Ok(Err(why)),
     };
+    let bot_exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bots WHERE id = ?1 AND removed_ms IS NULL)",
+        [bot_id],
+        |row| row.get(0),
+    )?;
+    if !bot_exists {
+        return Ok(Err("This bot is no longer registered.".into()));
+    }
     let id: i64 = db.query_row(
         "INSERT INTO bot_todos (bot, title, status, source, eta, created_ms, updated_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
@@ -254,7 +264,7 @@ pub(crate) fn transition(
          SET status = ?3,
              detail = CASE
                  WHEN ?4 IS NOT NULL THEN ?4
-                 WHEN ?3 IN ('queued', 'in_progress') THEN NULL
+                 WHEN ?3 IN ('queued', 'in_progress', 'done', 'dismissed') THEN NULL
                  ELSE detail
              END,
              eta = CASE WHEN ?5 IS NOT NULL THEN ?5 ELSE eta END,
@@ -528,6 +538,9 @@ fn apply_review_verdict(
             Some(1)
         } else if review_branch == Some(branch.as_str())
             && !matches!(branch.as_str(), "main" | "master")
+            && (repo.trim().is_empty()
+                || review_path == repo_path
+                || review_path.starts_with(&repo_path))
         {
             Some(2)
         } else {
@@ -1131,12 +1144,14 @@ mod tests {
             assert_eq!(alpha_open[0].status, "failed");
             assert_eq!(alpha_open[1].status, "in_review");
 
-            // Parent bot or user can still explicitly close `in_review` with `done` anytime.
+            // Parent bot or user can still explicitly close `in_review` with `done` anytime;
+            // clearing stale prior detail when no new explicit detail is supplied.
             let closed = transition(&db, "alpha", todo_concerns, "done", None, None, 20_000)
                 .unwrap()
                 .unwrap()
                 .unwrap();
             assert_eq!(closed.status, "done");
+            assert_eq!(closed.detail, None);
             assert_eq!(closed.completed_ms, Some(20_000));
 
             // Sending a follow-up to an `in_review` helper reopens it to `in_progress`.
@@ -1162,5 +1177,91 @@ mod tests {
             assert_eq!(retried.detail.as_deref(), Some("Verified by review (PASS)"));
             assert!(retried.completed_ms.is_some());
         }
+    }
+
+    #[test]
+    fn extract_helper_title_masks_secrets() {
+        let secret = concat!("gh", "p_", "123456789012345678901234567890123456");
+        let extracted = extract_helper_title(&format!("Fix auth using {secret} now"));
+        assert!(!extracted.contains(secret));
+        assert!(extracted.contains("[secret hidden:"));
+    }
+
+    #[test]
+    fn create_rejects_unknown_or_removed_bot_without_orphan_row() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let err = create(&db, "missing-bot", "Orphan check", "queued", "user", None, 1000)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "This bot is no longer registered.");
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM bot_todos WHERE bot = 'missing-bot'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn transition_to_done_or_dismissed_clears_stale_detail_unless_explicit() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let created = create(&db, "alpha", "Verify fix", "queued", "user", None, 1000)
+            .unwrap()
+            .unwrap();
+        let failed = transition(&db, "alpha", created.id, "failed", Some("Tests failed"), None, 2000)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.detail.as_deref(), Some("Tests failed"));
+
+        let done = transition(&db, "alpha", created.id, "done", None, None, 3000)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.detail, None);
+
+        let failed_again = transition(&db, "alpha", created.id, "failed", Some("Flaky"), None, 4000)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed_again.detail.as_deref(), Some("Flaky"));
+
+        let dismissed = transition(&db, "alpha", created.id, "dismissed", None, None, 5000)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(dismissed.detail, None);
+    }
+
+    #[test]
+    fn apply_review_verdict_does_not_match_unrelated_repo_checkout_by_branch_alone() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO journal (id, launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms)
+             VALUES (10, 'alpha-parent', 'core', 't1', 100, 'alpha-1', 'task', 'sent', 'parent', 1000),
+                    (11, 'wt-alpha', 'core', 't2', 200, 'fix-t1', 'task', 'sent', 'Fix bug', 2000),
+                    (12, 'rev-other-repo', 'core', 't3', 300, 'rev-t1', 'task', 'sent', 'Review other', 3000);
+             INSERT INTO helpers (launch, parent_key, name, difficulty, template, model)
+             VALUES (11, 'alpha-parent', 'fix-bug', 'medium', 'code', 'big'),
+                    (12, 'alpha-parent', 'rev-other', 'easy', 'code', 'small');
+             INSERT INTO helper_worktrees (launch, repo, dir, branch, created_ms)
+             VALUES (11, '/Users/dev/repo-a', 'fix-bug-aaa', 'feat/shared-name', 1000);
+             INSERT INTO bot_state (key, value)
+             VALUES ('review_helper:rev-other-repo', '1'),
+                    ('review_check:rev-other-repo', 'v2 head=abc ref=refs/heads/feat/shared-name tree=00ff'),
+                    ('review_dir:rev-other-repo', '/Users/dev/repo-b');",
+        )
+        .unwrap();
+
+        let todo_id = on_helper_started(&db, "alpha-parent", 11, "fix-bug", "Fix bug", 2000)
+            .unwrap()
+            .unwrap();
+        assert!(on_helper_replied(&db, "wt-alpha", "Done", 3000).unwrap());
+        assert!(!on_helper_replied(&db, "rev-other-repo", "PASS\nLooks good.", 4000).unwrap());
+
+        let todo = one(&db, "alpha", todo_id).unwrap().unwrap();
+        assert_eq!(todo.status, "in_review");
+        assert_eq!(todo.detail.as_deref(), Some("Awaiting review"));
     }
 }
