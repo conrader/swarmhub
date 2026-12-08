@@ -22,7 +22,9 @@ import SwiftUI
         let expectedRowID: UUID
         /// An evicted row (when trimming beyond `maxWindowSize`) whose absence confirms old rows left layout.
         let evictedRowID: UUID?
+        let createdAt: Date = .now
     }
+    private static let pendingAnchorTimeout: TimeInterval = 1.5
 
     enum Destination: Equatable { case latest, row(UUID, UnitPoint), archive(String) }
     private(set) var archivePage: GrokHistoryPage?
@@ -32,7 +34,10 @@ import SwiftUI
     /// The most recent anchor-preservation vertical delta (in viewport points), exposed for tests.
     private(set) var lastCompensationDelta: CGFloat = 0
     /// True while a smooth prepend/append is waiting for its newly mounted rows to measure and settle.
-    var isPrefetchPending: Bool { pendingAnchor != nil }
+    var isPrefetchPending: Bool {
+        guard let pending = pendingAnchor else { return false }
+        return Date.now.timeIntervalSince(pending.createdAt) <= Self.pendingAnchorTimeout
+    }
     private var conversation: UUID?
     private var walkthroughStart: UUID?
     private var order: [UUID] = []
@@ -460,6 +465,10 @@ import SwiftUI
 
     private func applyPendingAnchor(to frames: ChatVisibleRows) -> Bool {
         guard var pending = pendingAnchor, frames.height > 0 else { return false }
+        if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
+            pendingAnchor = nil
+            return false
+        }
         let expectedPresent = frames.rows[pending.expectedRowID] != nil
         let evictedGone = pending.evictedRowID.map { frames.rows[$0] == nil } ?? true
         guard expectedPresent && evictedGone else {
