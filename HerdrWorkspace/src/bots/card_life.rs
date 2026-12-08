@@ -512,7 +512,25 @@ fn clicked_draft(
                     return Ok(false);
                 }
             }
-            return Ok(edited.channel == mine.channel && (edited.to == mine.to || edited.body == mine.body));
+            if draft_count_in_reply == 1 {
+                return Ok(edited.channel == mine.channel && (edited.to == mine.to || edited.body == mine.body));
+            }
+            // Without an "In reply to" quote of the original card, only match if this sibling is uniquely identified.
+            let siblings: Vec<DraftFields> = db
+                .prepare_cached("SELECT options FROM bot_cards WHERE reply=?1 AND kind='draft'")?
+                .query_map([reply], |row| row.get::<_, Option<String>>(0))?
+                .filter_map(|r| r.ok().flatten())
+                .filter_map(|json| serde_json::from_str::<DraftFields>(&json).ok())
+                .collect();
+            let same_body = siblings.iter().filter(|d| d.channel == edited.channel && d.body == edited.body).count();
+            if edited.channel == mine.channel && edited.body == mine.body && same_body == 1 {
+                return Ok(true);
+            }
+            let same_target = siblings
+                .iter()
+                .filter(|d| d.channel == edited.channel && (d.to == edited.to || d.body == edited.body))
+                .count();
+            return Ok(same_target == 1 && edited.channel == mine.channel && (edited.to == mine.to || edited.body == mine.body));
         }
     }
     Ok(false)
@@ -1265,5 +1283,26 @@ mod tests {
         assert_eq!(f.states(), ["open"]);
         assert_eq!(f.evaluate(NOON + 7 * 24 * HOUR + MINUTE), 1);
         assert_eq!(f.states(), ["out_of_date"]);
+    }
+
+    #[test]
+    fn editing_and_sending_one_of_two_drafts_to_same_recipient_leaves_sibling_open() {
+        let two_same_recipient = "```draft\nchannel: WhatsApp\nto: Anna\n\nFirst message to Anna.\n```\n\n```draft\nchannel: WhatsApp\nto: Anna\n\nSecond message to Anna.\n```";
+        // Quoted edited send closes ONLY the quoted draft, leaving the sibling open.
+        let f = Fixture::new();
+        f.reply(two_same_recipient, NOON);
+        f.person(
+            "In reply to “{\"body\":\"First message to Anna.\",\"channel\":\"WhatsApp\",\"to\":\"Anna\"}”\n\
+             Send this edited draft:\n{\"body\":\"First message to Anna (edited).\",\"channel\":\"WhatsApp\",\"to\":\"Anna\"}",
+        );
+        assert_eq!(f.evaluate(NOON + MINUTE), 1);
+        assert_eq!(f.states(), ["answered", "open"]);
+
+        // Unquoted edited send when two siblings share the same channel and recipient is ambiguous: neither closes.
+        let f = Fixture::new();
+        f.reply(two_same_recipient, NOON);
+        f.person("Send this edited draft:\n{\"body\":\"First message to Anna (edited).\",\"channel\":\"WhatsApp\",\"to\":\"Anna\"}");
+        assert_eq!(f.evaluate(NOON + MINUTE), 0);
+        assert_eq!(f.states(), ["open", "open"]);
     }
 }

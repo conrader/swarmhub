@@ -26,6 +26,7 @@ extension DraftCard {
               let source = conversation.messages.first(where: { $0.id == row.replyToID && $0.role == .assistant }) else {
             return false
         }
+        guard ChoiceLifecycle.draftClosure(for: source, key: key) == nil else { return false }
         let blocks = ChatCardParser.parseVisibleReply(source.content)
         guard blocks.indices.contains(index), case .draft(let draft) = blocks[index], !draft.isEmail, !draft.isInbound else { return false }
         let json = row.content.hasPrefix(editedPrefix) ? String(row.content.dropFirst(editedPrefix.count))
@@ -223,20 +224,25 @@ extension AppStore {
                 return false
             }
             key = "draftSent.\(index)"
+            let hasOtherDraft = blocks.enumerated().contains { offset, block in
+                if case .draft = block { return offset != index }
+                return false
+            }
+            let needsQuote = conversation.messages.last !== source || hasOtherDraft || !isIdle(conversation) ||
+                hasWaitingTurn(in: conversation) || turnCapacityProblem(for: [bot]) != nil
             if let editedDraft, editedDraft != original {
                 guard let fields = editedDraft.approvedFields else { return false }
                 source.metadata["draftFields.\(index)"] = fields
                 text = DraftCard.editedPrefix + fields
                 value = "edited"
+                if needsQuote {
+                    guard let originalFields = original.approvedFields else { return false }
+                    question = originalFields
+                }
             } else {
                 text = "Send it"
                 value = "1"
-                let hasOtherDraft = blocks.enumerated().contains { offset, block in
-                    if case .draft = block { return offset != index }
-                    return false
-                }
-                if conversation.messages.last !== source || hasOtherDraft || !isIdle(conversation) ||
-                    hasWaitingTurn(in: conversation) || turnCapacityProblem(for: [bot]) != nil {
+                if needsQuote {
                     // “Send it” needs the entire selected draft when it could refer to another.
                     guard let fields = original.approvedFields else { return false }
                     question = fields

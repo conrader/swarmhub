@@ -131,7 +131,11 @@ extension AppStore {
                 }
             }
             if !DraftCard.permitsLegacyDelivery(next.bubble, in: next.conversation) {
-                giveBackBubble(next, warning: "Email draft held. Review it in the workspace for signed approval.")
+                let closureWarning = next.bubble.metadata[ChoiceReply.cardKey].flatMap { key in
+                    next.conversation.messages.first(where: { $0.id == next.bubble.replyToID && $0.role == .assistant })
+                        .flatMap { ChoiceLifecycle.draftClosure(for: $0, key: key) }
+                }?.reason(now: now())
+                giveBackBubble(next, warning: closureWarning ?? "Email draft held. Review it in the workspace for signed approval.")
                 saveNow()
                 guard !turns.saveFailing, recordNextMessage(next, .removed) else { return }
                 turns.nextMessages.remove(at: index)

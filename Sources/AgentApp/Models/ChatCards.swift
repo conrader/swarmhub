@@ -274,7 +274,7 @@ enum ChatCardParser {
         guard length >= 3 else { return nil }
         let info = trimmed.dropFirst(length).trimmingCharacters(in: .whitespaces)
         guard mark != "`" || !info.contains("`") else { return nil }
-        return (mark, length, info.split(separator: " ").first.map(String.init) ?? "")
+        return (mark, length, info.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? "")
     }
 
     private static func closesFence(_ line: String, mark: Character, length: Int) -> Bool {

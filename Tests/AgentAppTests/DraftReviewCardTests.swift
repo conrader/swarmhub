@@ -584,4 +584,49 @@ extension DraftReviewCardTests {
         #expect(ChoiceLifecycle.draftClosure(for: row, key: "draftSent.1") == .withdrawn("Wrong channel"))
         #expect(store.attentionCache.openCards(in: .bot(bot)).map(\.key) == ["draftSent.0"])
     }
+
+    @Test func queuedDraftSendIsBlockedWhenWithdrawnBeforeDispatch() async throws {
+        let backend = GroupBackend(name: "Comms")
+        let server = HerdrServer(id: "s1", name: "Local", kind: .local, address: "http://127.0.0.1:8787")
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { _ in backend },
+                             keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        store.saveHerdrServers([server])
+        let source = ChatMessage(
+            role: .assistant,
+            content: "```draft\nchannel: WhatsApp\nto: Anna\n\nHi Anna.\n```",
+            metadata: ["herdrJournal": "\(server.id):88"],
+            turnState: .finished
+        )
+        let prior = ChatMessage(role: .user, content: "Earlier")
+        let answer = ChatMessage(role: .assistant, content: "Working", isStreaming: true, metadata: [TurnKey.forUser: prior.id.uuidString])
+        let bot = Bot(name: "Comms", backend: .herdr, messages: [source, prior, answer])
+        store.bots = [bot]
+        store.setHerdrServer(server.id, for: bot)
+        let turn = store.beginTurn(in: bot, bot: bot, assistant: answer)
+        let expected = try #require(ChatCardParser.parseVisibleReply(source.content).first)
+        #expect(store.performCardAction(target: .bot(botID: bot.id), sourceID: source.id, index: 0, expected: expected))
+        let claim = try #require(store.turns.nextMessages.first)
+        #expect(source.metadata["draftSent.0"] == "1")
+        #expect(DraftCard.permitsLegacyDelivery(claim.bubble, in: bot))
+
+        let fields = try #require(DraftCard(to: "Anna", body: "Hi Anna.", channel: "WhatsApp").approvedFields)
+            .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined()
+        let withdrawn = HerdrServerCard(
+            id: 11, bot: bot.id.uuidString.lowercased(), journal: 88, card: 0, state: "withdrawn",
+            reason: "Withdrawn by the bot: Wrong channel", note: "Wrong channel",
+            askedMs: 1_800_000_000_000, question: "WhatsApp to Anna: Hi Anna.", options: [fields], kind: "draft"
+        )
+        #expect(store.applyServerCards([withdrawn], on: server))
+        #expect(!DraftCard.permitsLegacyDelivery(claim.bubble, in: bot))
+
+        answer.isStreaming = false
+        answer.turnState = .finished
+        store.endTurn(turn.token)
+        store.sendQueuedNextMessage()
+        try await waitUntil { store.isIdle(bot) }
+        #expect(backend.sent.all.isEmpty)
+        #expect(store.turns.nextMessages.isEmpty)
+        #expect(source.metadata["draftSent.0"] == nil)
+        #expect(ChoiceLifecycle.draftClosure(for: source, key: "draftSent.0") == .withdrawn("Wrong channel"))
+    }
 }

@@ -221,10 +221,9 @@ enum ChoiceLifecycle {
     /// from the feed), and the card found there must ask the same question with the same options, else none.
     static func key(of card: HerdrServerCard, in row: ChatMessage, journals: [Int], feed: [HerdrServerCard]) -> String? {
         if card.isDraft {
-            guard journals.count > 1 else { return key(ofDraft: card.card, in: row.content) }
-            let earlier = journals.filter { $0 < card.journal }.reduce(0) { sum, journal in
+            let earlier = journals.count > 1 ? journals.filter { $0 < card.journal }.reduce(0) { sum, journal in
                 sum + (feed.filter { $0.journal == journal && $0.isDraft }.map(\.card).max().map { $0 + 1 } ?? 0)
-            }
+            } : 0
             guard let key = key(ofDraft: earlier + card.card, in: row.content),
                   let index = Int(key.dropFirst("draftSent.".count)) else { return nil }
             let blocks = ChatCardParser.parseVisibleReply(row.content)
@@ -235,7 +234,7 @@ enum ChoiceLifecycle {
                         && shown.to == serverDraft.to && shown.from == serverDraft.from else { return nil }
             } else if let question = card.question {
                 guard sameQuestion(draftSummary(shown)) == sameQuestion(question) else { return nil }
-            } else {
+            } else if journals.count > 1 {
                 return nil
             }
             return key
