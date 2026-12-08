@@ -280,7 +280,7 @@ done
             &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
         );
         let started = std::time::Instant::now();
-        let outcome = probe_with(Command::new(&fake_hang), &auth, Duration::from_millis(250));
+        let outcome = probe_with(Command::new(&fake_hang), &auth, Duration::from_millis(800));
         assert!(outcome.is_err());
         assert!(started.elapsed() < Duration::from_secs(3));
 

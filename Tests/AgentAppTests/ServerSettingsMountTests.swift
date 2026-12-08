@@ -51,12 +51,17 @@ import Vision
     let request = VNRecognizeTextRequest()
     request.recognitionLanguages = ["en-US"]
     try VNImageRequestHandler(cgImage: #require(bitmap.cgImage)).perform([request])
-    let bounds: CGRect = try #require(request.results?.compactMap { obs -> CGRect? in
-        guard let candidate = obs.topCandidates(1).first else { return nil }
-        if candidate.string == label { return obs.boundingBox }
-        guard let range = candidate.string.range(of: label) else { return nil }
+    let observations = request.results ?? []
+    let exactBounds = observations.compactMap { obs -> CGRect? in
+        guard let candidate = obs.topCandidates(1).first, candidate.string == label else { return nil }
+        return obs.boundingBox
+    }.first
+    let substringBounds = observations.compactMap { obs -> CGRect? in
+        guard let candidate = obs.topCandidates(1).first,
+              let range = candidate.string.range(of: label) else { return nil }
         return (try? candidate.boundingBox(for: range)?.boundingBox) ?? obs.boundingBox
-    }.first)
+    }.first
+    let bounds: CGRect = try #require(exactBounds ?? substringBounds)
     let y = host.isFlipped ? 1 - bounds.midY : bounds.midY
     let point = host.convert(CGPoint(x: bounds.midX * host.bounds.width, y: y * host.bounds.height), to: nil)
     for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
