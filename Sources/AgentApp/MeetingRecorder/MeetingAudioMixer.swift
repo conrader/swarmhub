@@ -68,11 +68,23 @@ final class AudioFloatRingBuffer: @unchecked Sendable {
 /// Pure 2-channel mixing, level metering, and deAPI-safe chunk planning (<= 45 min, < 20 MB).
 enum MeetingAudioMixer {
     static let sampleRate: Double = 48_000
-    static let defaultBitRate: Int = 40_000 // 40 kbps AAC (spec: 32-48 kbps, ~18 MB/h)
+    static let defaultBitRate: Int = 40_000 // 40 kbps AAC for mono; stereo >= 44.1 kHz clamps to 64 kbps
+    static let minimumStereoBitRate: Int = 64_000
+    static let minimumMonoBitRate: Int = 40_000
     static let maxChunkDurationSeconds: TimeInterval = 45 * 60 // 45 minutes
     static let maxChunkBytes: Int = 20_000_000 // deAPI 20 MB upload ceiling
     /// Safety margin below 20 MB when splitting AAC files by duration.
     static let targetMaxChunkBytes: Int = 18_500_000
+
+    /// Returns a CoreAudio-valid AAC-LC bitrate for the given sample rate and channel count.
+    /// macOS CoreAudio rejects < 64 kbps for 2-channel >= 44.1 kHz AAC-LC (error 560226676).
+    static func effectiveBitRate(requested: Int, sampleRate: Double, channels: Int) -> Int {
+        let clampedChannels = max(1, channels)
+        if clampedChannels >= 2 && sampleRate >= 44_100 {
+            return max(requested, minimumStereoBitRate)
+        }
+        return max(requested, minimumMonoBitRate)
+    }
 
     struct MixResult: Equatable, Sendable {
         let interleavedStereo: [Float]
@@ -266,7 +278,7 @@ final class MeetingDiskRecorder: @unchecked Sendable {
         return (leftURL, rightURL)
     }
 
-    /// Compresses the captured PCM file into 1..N M4A/AAC chunks (32-48 kbps, each <= 45 min & < 20 MB).
+    /// Compresses the captured PCM file into 1..N M4A/AAC chunks (each <= 45 min & < 20 MB).
     static func exportM4AChunks(
         from rawURL: URL,
         into directory: URL,
@@ -278,23 +290,20 @@ final class MeetingDiskRecorder: @unchecked Sendable {
         let sampleRate = input.fileFormat.sampleRate
         let channels = max(1, min(Int(input.fileFormat.channelCount), 2))
         let totalDuration = Double(input.length) / sampleRate
+        let effectiveBitRate = MeetingAudioMixer.effectiveBitRate(
+            requested: bitRateBps,
+            sampleRate: sampleRate,
+            channels: channels
+        )
         let plan = MeetingChunkPlanner.planChunks(
             totalDurationSeconds: max(totalDuration, 0.05),
-            bitRateBps: bitRateBps,
+            bitRateBps: effectiveBitRate,
             maxDurationSeconds: maxChunkDuration,
             maxBytes: maxChunkBytes
         )
         let effectivePlan = plan.isEmpty
             ? [AudioChunkRange(index: 0, startSeconds: 0, durationSeconds: max(totalDuration, 0.05))]
             : plan
-
-        let aacSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: sampleRate,
-            AVNumberOfChannelsKey: channels,
-            AVEncoderBitRateKey: bitRateBps,
-            AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
-        ]
 
         var outputURLs: [URL] = []
         let chunkReadFrames: AVAudioFrameCount = 16_384
@@ -310,11 +319,12 @@ final class MeetingDiskRecorder: @unchecked Sendable {
                 ? "audio.m4a"
                 : String(format: "audio-part-%02d.m4a", range.index + 1)
             let outURL = directory.appendingPathComponent(filename)
-            try? FileManager.default.removeItem(at: outURL)
 
-            let outFile = try AVAudioFile(
-                forWriting: outURL,
-                settings: aacSettings,
+            let outFile = try openAACFileForWriting(
+                url: outURL,
+                sampleRate: sampleRate,
+                channels: channels,
+                bitRateBps: effectiveBitRate,
                 commonFormat: input.processingFormat.commonFormat,
                 interleaved: input.processingFormat.isInterleaved
             )
@@ -329,5 +339,52 @@ final class MeetingDiskRecorder: @unchecked Sendable {
             outputURLs.append(outURL)
         }
         return outputURLs
+    }
+
+    private static func openAACFileForWriting(
+        url: URL,
+        sampleRate: Double,
+        channels: Int,
+        bitRateBps: Int,
+        commonFormat: AVAudioCommonFormat,
+        interleaved: Bool
+    ) throws -> AVAudioFile {
+        let baseSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: channels,
+            AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
+        ]
+
+        var candidateSettings: [[String: Any]] = []
+        var primary = baseSettings
+        primary[AVEncoderBitRateKey] = bitRateBps
+        candidateSettings.append(primary)
+
+        let scaledBitRate = max(bitRateBps, 64_000 * max(1, channels))
+        if scaledBitRate != bitRateBps {
+            var fallback = baseSettings
+            fallback[AVEncoderBitRateKey] = scaledBitRate
+            candidateSettings.append(fallback)
+        }
+
+        // Last resort: omit AVEncoderBitRateKey so CoreAudio selects a valid bitrate.
+        candidateSettings.append(baseSettings)
+
+        var lastError: Error?
+        for settings in candidateSettings {
+            try? FileManager.default.removeItem(at: url)
+            do {
+                return try AVAudioFile(
+                    forWriting: url,
+                    settings: settings,
+                    commonFormat: commonFormat,
+                    interleaved: interleaved
+                )
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError!
     }
 }

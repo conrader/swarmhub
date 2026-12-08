@@ -213,6 +213,79 @@ private final class MockMeetingUploader: MeetingUploading, @unchecked Sendable {
         }
     }
 
+    @Test func effectiveBitRateClampsStereo48kHzAndChunkPlannerAccountsFor64kbps() {
+        #expect(MeetingAudioMixer.effectiveBitRate(requested: 40_000, sampleRate: 48_000, channels: 2) == 64_000)
+        #expect(MeetingAudioMixer.effectiveBitRate(requested: 32_000, sampleRate: 44_100, channels: 2) == 64_000)
+        #expect(MeetingAudioMixer.effectiveBitRate(requested: 96_000, sampleRate: 48_000, channels: 2) == 96_000)
+        #expect(MeetingAudioMixer.effectiveBitRate(requested: 40_000, sampleRate: 48_000, channels: 1) == 40_000)
+
+        // At 64 kbps stereo, a 60-minute call exceeds 20 MB in one file and splits into 2 chunks < 20 MB each.
+        let oneHourStereo = MeetingChunkPlanner.planChunks(
+            totalDurationSeconds: 60 * 60,
+            bitRateBps: MeetingAudioMixer.effectiveBitRate(requested: MeetingAudioMixer.defaultBitRate, sampleRate: 48_000, channels: 2)
+        )
+        #expect(oneHourStereo.count == 2)
+        #expect(oneHourStereo.allSatisfy { MeetingChunkPlanner.estimatedBytes(durationSeconds: $0.durationSeconds, bitRateBps: 64_000) < MeetingAudioMixer.maxChunkBytes })
+    }
+
+    @Test func diskRecorderExportsStereo48kHzM4AWithDefaultBitRate() throws {
+        let dir = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sampleRate = 48_000.0
+        let recorder = try MeetingDiskRecorder(baseDirectory: dir, sampleRate: sampleRate, channelCount: 2)
+        let frames = Int(sampleRate * 2.0) // 2.0s stereo 48 kHz (exact Call mode format)
+        let left = (0..<frames).map { i in Float(0.3 * sin(2.0 * .pi * 440.0 * Double(i) / sampleRate)) }
+        let right = (0..<frames).map { i in Float(0.2 * sin(2.0 * .pi * 880.0 * Double(i) / sampleRate)) }
+        let mixed = MeetingAudioMixer.interleaveStereo(left: left, right: right)
+        recorder.appendStereoFrames(mixed.interleavedStereo)
+
+        let finished = recorder.finishWriting()
+        #expect(abs(finished.durationSeconds - 2.0) < 0.01)
+
+        let chunks = try MeetingDiskRecorder.exportM4AChunks(
+            from: finished.rawURL,
+            into: recorder.sessionDirectory
+        )
+        #expect(chunks.count == 1)
+        let url = try #require(chunks.first)
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        #expect(size > 1_024)
+        #expect(url.pathExtension == "m4a")
+
+        let exported = try AVAudioFile(forReading: url)
+        #expect(exported.fileFormat.channelCount == 2)
+        #expect(exported.length > 0)
+    }
+
+    @Test func diskRecorderExportsMono48kHzM4AWithDefaultBitRate() throws {
+        let dir = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sampleRate = 48_000.0
+        let recorder = try MeetingDiskRecorder(baseDirectory: dir, sampleRate: sampleRate, channelCount: 1)
+        let frames = Int(sampleRate * 2.0) // 2.0s mono 48 kHz (Voice note / mic-only fallback format)
+        let mono = (0..<frames).map { i in Float(0.3 * sin(2.0 * .pi * 440.0 * Double(i) / sampleRate)) }
+        recorder.appendStereoFrames(mono)
+
+        let finished = recorder.finishWriting()
+        #expect(abs(finished.durationSeconds - 2.0) < 0.01)
+
+        let chunks = try MeetingDiskRecorder.exportM4AChunks(
+            from: finished.rawURL,
+            into: recorder.sessionDirectory
+        )
+        #expect(chunks.count == 1)
+        let url = try #require(chunks.first)
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        #expect(size > 1_024)
+        #expect(url.pathExtension == "m4a")
+
+        let exported = try AVAudioFile(forReading: url)
+        #expect(exported.fileFormat.channelCount == 1)
+        #expect(exported.length > 0)
+    }
+
     @Test func priceEstimateMatchesSpecRatesForLocalAndDeAPI() {
         #expect(MeetingPriceEstimate.estimatedUSD(durationSeconds: 3600, engine: .local, diarize: true) == 0.0)
         #expect(MeetingPriceEstimate.formattedPrice(durationSeconds: 3600, engine: .local, diarize: true) == "$0.00")
