@@ -59,7 +59,26 @@ struct MarkdownContent: View {
 }
 
 private struct MarkdownChoicesCard: View {
-    @EnvironmentObject private var store: AppStore
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget?
+    let index: Int
+    let block: ChatBlock
+    let prompt: String
+    let promptRun: TranscriptText.Run?
+    let options: [String]
+    let recommended: String?
+    let shownContent: String
+
+    var body: some View {
+        StoreAware { relay in
+            MarkdownChoicesCardBody(store: relay.store, message: message, actionTarget: actionTarget, index: index, block: block,
+                                    prompt: prompt, promptRun: promptRun, options: options, recommended: recommended, shownContent: shownContent)
+        }
+    }
+}
+
+private struct MarkdownChoicesCardBody: View {
+    let store: AppStore
     @ObservedObject private var updates = SoftwareUpdateModel.shared
     @ObservedObject var message: ChatMessage
     let actionTarget: ConversationActionTarget?
@@ -88,7 +107,25 @@ private struct MarkdownChoicesCard: View {
 }
 
 private struct MarkdownMultiChoicesCard: View {
-    @EnvironmentObject private var store: AppStore
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget?
+    let index: Int
+    let block: ChatBlock
+    let prompt: String
+    let promptRun: TranscriptText.Run?
+    let options: [String]
+    let shownContent: String
+
+    var body: some View {
+        StoreAware { relay in
+            MarkdownMultiChoicesCardBody(store: relay.store, message: message, actionTarget: actionTarget, index: index,
+                                         block: block, prompt: prompt, promptRun: promptRun, options: options, shownContent: shownContent)
+        }
+    }
+}
+
+private struct MarkdownMultiChoicesCardBody: View {
+    let store: AppStore
     @ObservedObject var message: ChatMessage
     let actionTarget: ConversationActionTarget?
     let index: Int
@@ -111,7 +148,25 @@ private struct MarkdownMultiChoicesCard: View {
 }
 
 private struct MarkdownPageDraftCard: View {
-    @EnvironmentObject private var store: AppStore
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget?
+    let index: Int
+    let block: ChatBlock
+    let draft: PageDraft
+    let title: TranscriptText.Run?
+    let prose: [TranscriptText.Prose]
+    let shownContent: String
+
+    var body: some View {
+        StoreAware { relay in
+            MarkdownPageDraftCardBody(store: relay.store, message: message, actionTarget: actionTarget, index: index,
+                                      block: block, draft: draft, title: title, prose: prose, shownContent: shownContent)
+        }
+    }
+}
+
+private struct MarkdownPageDraftCardBody: View {
+    let store: AppStore
     @ObservedObject var message: ChatMessage
     let actionTarget: ConversationActionTarget?
     let index: Int
@@ -562,10 +617,21 @@ struct ClosedChoiceReason: View {
     let closure: ChoiceClosure
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            Label(closure.reason(now: context.date), systemImage: "clock.badge.xmark")
-                .font(.caption).foregroundStyle(.secondary)
+        Group {
+            if case .outOfDate = closure {
+                // Only `.outOfDate` depends on current time; align all out-of-date cards to one shared minute boundary.
+                TimelineView(.periodic(from: Date(timeIntervalSinceReferenceDate: 0), by: 60)) { context in
+                    label(now: context.date)
+                }
+            } else {
+                label(now: .now)
+            }
         }.accessibilityIdentifier("choice.closed")
+    }
+
+    private func label(now: Date) -> some View {
+        Label(closure.reason(now: now), systemImage: "clock.badge.xmark")
+            .font(.caption).foregroundStyle(.secondary)
     }
 }
 
@@ -670,7 +736,21 @@ struct DraftCardSendControl: Equatable {
 }
 
 struct DraftCardView: View {
-    @EnvironmentObject private var store: AppStore
+    let message: ChatMessage
+    let target: ConversationActionTarget?
+    let index: Int
+    let draft: DraftCard
+    let shownContent: String
+
+    var body: some View {
+        StoreAware { relay in
+            DraftCardViewBody(store: relay.store, message: message, target: target, index: index, draft: draft, shownContent: shownContent)
+        }
+    }
+}
+
+private struct DraftCardViewBody: View {
+    let store: AppStore
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var message: ChatMessage
     let target: ConversationActionTarget?
@@ -683,7 +763,8 @@ struct DraftCardView: View {
     }
     @State private var isEditing = false
 
-    init(message: ChatMessage, target: ConversationActionTarget?, index: Int, draft: DraftCard, shownContent: String) {
+    init(store: AppStore, message: ChatMessage, target: ConversationActionTarget?, index: Int, draft: DraftCard, shownContent: String) {
+        self.store = store
         self.message = message
         self.target = target
         self.index = index

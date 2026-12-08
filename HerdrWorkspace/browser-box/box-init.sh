@@ -60,7 +60,7 @@ BOX_IP="$(hostname -i | tr ' ' '\n' | grep -E '^[0-9]+\.' | head -1)"
 Xvnc :1 -geometry 1280x800 -depth 24 -nolisten tcp -auth "$XAUTHORITY" \
   -rfbport 5901 -interface "$BOX_IP" -UseIPv6=0 \
   -SecurityTypes None -AlwaysShared=1 \
-  -AcceptCutText=0 -SendCutText=0 -SetPrimary=0 -SendPrimary=0 \
+  -AcceptCutText=1 -SendCutText=1 -SetPrimary=0 -SendPrimary=0 \
   -FrameRate=60 -CompareFB=2 &
 pids+=($!)
 for _ in $(seq 1 600); do

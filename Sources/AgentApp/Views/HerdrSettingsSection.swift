@@ -382,14 +382,38 @@ struct LocalServiceRemoval: View {
 /// a placeholder: "no choice" reads as the agent program new bots use and the first model the server offers for it
 /// (which is what the bot's next agent is started on), and the running agent's own model is named beside it.
 struct HerdrAgentControls: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    struct Preset {
+        let templates: [HerdrClient.Template]
+        let models: [HerdrClient.Template.Model]
+        let helper: HerdrClient.BotAgentSettings
+    }
+    let bot: Bot
+    private let preset: Preset?
+
+    init(bot: Bot, preset: Preset? = nil) {
+        self.bot = bot
+        self.preset = preset
+    }
+
+    nonisolated static func restartNote(closed: Bool, starting: Bool) -> String {
+        HerdrAgentControlsBody.restartNote(closed: closed, starting: starting)
+    }
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrAgentControlsBody(store: relay.store, bot: bot, preset: preset)
+        }
+    }
+}
+
+private struct HerdrAgentControlsBody: View {
+    let store: AppStore
+    let bot: Bot
     @State private var template = ""; @State private var model = ""
     @State private var templates: [HerdrClient.Template]; @State private var models: [HerdrClient.Template.Model]
     @State private var note = ""; @State private var loaded = false; @State private var restarting = false
     @State private var showAdvanced = false
     @Environment(\.inspectorStartsAdvanced) private var renderOpen
-    /// The server's lists were read (a render passes them in); until then the default entries cannot be named.
     @State private var modelListError: String?
     @State private var modelListRequest: UUID?
     @State private var templateError: String?
@@ -397,12 +421,7 @@ struct HerdrAgentControls: View {
     @State private var switchTarget: HerdrPickerTarget?
     @State private var switching = false
     @State private var confirmFresh = false
-    struct Preset {
-        let templates: [HerdrClient.Template]
-        let models: [HerdrClient.Template.Model]
-        let helper: HerdrClient.BotAgentSettings
-    }
-    private let preset: Preset?
+    private let preset: HerdrAgentControls.Preset?
     private struct CatalogRequest: Equatable {
         let botID: UUID
         let server: HerdrServer
@@ -410,7 +429,8 @@ struct HerdrAgentControls: View {
     }
     @State private var catalogServer: HerdrServer?
 
-    init(bot: Bot, preset: Preset? = nil) {
+    init(store: AppStore, bot: Bot, preset: HerdrAgentControls.Preset? = nil) {
+        self.store = store
         self.bot = bot
         self.preset = preset
         _templates = State(initialValue: preset?.templates ?? [])
@@ -669,8 +689,18 @@ struct HerdrAgentControls: View {
 /// Overview's cards for a Herdr bot: the server its agent runs on, the role of a main bot, and the agent program and
 /// model by the server's names for them (a press opens the Model tab, where both are chosen).
 struct HerdrOverviewSection: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrOverviewSectionBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct HerdrOverviewSectionBody: View {
+    let store: AppStore
+    let bot: Bot
     var body: some View {
         let server = store.herdrServer(for: bot)
         VStack(alignment: .leading, spacing: 8) {

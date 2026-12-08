@@ -17,6 +17,7 @@ use std::{
 
 pub(crate) const DEFAULT_EMBED_URL: &str = "http://127.0.0.1:11434/api/embed";
 pub(crate) const DEFAULT_EMBED_MODEL: &str = "bge-m3";
+pub(crate) const DEFAULT_OLLAMA_KEEP_ALIVE: &str = "10m";
 pub(crate) const QUERY_EMBED_TIMEOUT: Duration = Duration::from_millis(1500);
 pub(crate) const INDEX_EMBED_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -68,6 +69,7 @@ pub(crate) struct HttpEmbedder {
     url: String,
     model: String,
     mode: EmbedMode,
+    keep_alive: String,
     query_timeout: Duration,
     index_timeout: Duration,
     client: reqwest::Client,
@@ -85,14 +87,38 @@ impl HttpEmbedder {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("Failed to initialize HTTP embedder client: {e}"))?;
+        let keep_alive = std::env::var("SWARMHUB_NOTE_EMBED_KEEP_ALIVE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_OLLAMA_KEEP_ALIVE.to_owned());
         Ok(Self {
             url: url.into(),
             model: model.into(),
             mode,
+            keep_alive,
             query_timeout,
             index_timeout,
             client,
         })
+    }
+
+    pub(crate) fn build_embed_payload(&self, texts: &[String], is_query: bool) -> serde_json::Value {
+        match self.mode {
+            EmbedMode::Ollama => json!({
+                "model": self.model,
+                "input": texts,
+                "keep_alive": self.keep_alive,
+            }),
+            EmbedMode::SbEmbed => json!({
+                "texts": texts,
+                "kind": if is_query { "query" } else { "passage" },
+            }),
+            EmbedMode::OpenAi => json!({
+                "model": self.model,
+                "input": texts,
+            }),
+        }
     }
 
     pub(crate) fn from_env() -> Option<Self> {
@@ -147,20 +173,7 @@ impl HttpEmbedder {
         } else {
             self.index_timeout
         };
-        let payload = match self.mode {
-            EmbedMode::Ollama => json!({
-                "model": self.model,
-                "input": texts,
-            }),
-            EmbedMode::SbEmbed => json!({
-                "texts": texts,
-                "kind": if is_query { "query" } else { "passage" },
-            }),
-            EmbedMode::OpenAi => json!({
-                "model": self.model,
-                "input": texts,
-            }),
-        };
+        let payload = self.build_embed_payload(texts, is_query);
         let body = serde_json::to_vec(&payload)
             .map_err(|e| EmbedError::Unavailable(format!("serialize error: {e}")))?;
 
@@ -327,6 +340,94 @@ pub(crate) fn configured_model_name() -> String {
         })
 }
 
+/// Converts IEEE-754 single-precision `f32` to IEEE-754 half-precision binary16 (`u16`)
+/// using round-to-nearest-even.
+pub(crate) fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+
+    if exp == 0xff {
+        // Inf or NaN
+        if mant == 0 {
+            return sign | 0x7c00;
+        }
+        let nan_mant = ((mant >> 13) as u16).max(1);
+        return sign | 0x7c00 | nan_mant;
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        // Overflow -> Inf
+        return sign | 0x7c00;
+    }
+    if unbiased < -25 {
+        // Underflow -> signed zero
+        return sign;
+    }
+    if unbiased < -14 {
+        // Subnormal f16 (including unbiased == -25 which rounds to 2^-24 when strictly above midpoint)
+        let shift = (-14 - unbiased) as u32;
+        let full_mant = 0x0080_0000 | mant;
+        let round_bit = 1u32 << (12 + shift);
+        let mut sub = full_mant >> (13 + shift);
+        let rem = full_mant & ((1u32 << (13 + shift)) - 1);
+        if rem > round_bit || (rem == round_bit && (sub & 1) != 0) {
+            sub += 1;
+        }
+        return sign | (sub as u16);
+    }
+
+    // Normal f16
+    let f16_exp = ((unbiased + 15) as u16) << 10;
+    let mut f16_mant = (mant >> 13) as u16;
+    let rem = mant & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (f16_mant & 1) != 0) {
+        f16_mant += 1;
+        if f16_mant == 0x0400 {
+            return sign | (f16_exp + 0x0400);
+        }
+    }
+    sign | f16_exp | f16_mant
+}
+
+/// Converts IEEE-754 half-precision binary16 (`u16`) to `f32`.
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x03ff) as u32;
+
+    let out_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            // Subnormal f16 -> normalize
+            let shift = mant.leading_zeros() - 21; // 32 - 11 = 21
+            let norm_mant = (mant << (shift + 13)) & 0x007f_ffff;
+            let f32_exp = (127 - 14 - shift) << 23;
+            sign | f32_exp | norm_mant
+        }
+    } else if exp == 0x1f {
+        // Inf or NaN
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        // Normal
+        let f32_exp = (exp + 127 - 15) << 23;
+        sign | f32_exp | (mant << 13)
+    };
+    f32::from_bits(out_bits)
+}
+
+pub(crate) fn encode_f16_le(vec: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vec.len() * 2);
+    for &x in vec {
+        bytes.extend_from_slice(&f32_to_f16(x).to_le_bytes());
+    }
+    bytes
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_f32_le(vec: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(vec.len() * 4);
     for &x in vec {
@@ -335,16 +436,28 @@ pub(crate) fn encode_f32_le(vec: &[f32]) -> Vec<u8> {
     bytes
 }
 
-pub(crate) fn decode_f32_le(bytes: &[u8], expected_dim: usize) -> Option<Vec<f32>> {
-    if expected_dim == 0 || bytes.len() != expected_dim * 4 {
+/// Decodes either IEEE-754 `f16` (`expected_dim * 2` bytes) or legacy `f32` (`expected_dim * 4` bytes).
+pub(crate) fn decode_vector_le(bytes: &[u8], expected_dim: usize) -> Option<Vec<f32>> {
+    if expected_dim == 0 {
         return None;
     }
-    let mut out = Vec::with_capacity(expected_dim);
-    for chunk in bytes.chunks_exact(4) {
-        let val = f32::from_le_bytes(chunk.try_into().ok()?);
-        out.push(if val.is_finite() { val } else { 0.0 });
+    if bytes.len() == expected_dim * 2 {
+        let mut out = Vec::with_capacity(expected_dim);
+        for chunk in bytes.chunks_exact(2) {
+            let val = f16_to_f32(u16::from_le_bytes(chunk.try_into().ok()?));
+            out.push(if val.is_finite() { val } else { 0.0 });
+        }
+        Some(out)
+    } else if bytes.len() == expected_dim * 4 {
+        let mut out = Vec::with_capacity(expected_dim);
+        for chunk in bytes.chunks_exact(4) {
+            let val = f32::from_le_bytes(chunk.try_into().ok()?);
+            out.push(if val.is_finite() { val } else { 0.0 });
+        }
+        Some(out)
+    } else {
+        None
     }
-    Some(out)
 }
 
 /// Outcome of embedding a search query ahead of the synchronous DB + matrix search.
@@ -381,6 +494,28 @@ pub(crate) async fn embed_query(
             code: err.degraded_code(),
         },
     }
+}
+
+/// Skips the outbound embedder call when `query` is a pure exact-ID lookup with an
+/// authoritative exact match in `db` for `project`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn embed_query_with_exact_id_skip(
+    db: Option<&Connection>,
+    project: i64,
+    embedder: Option<&dyn Embedder>,
+    query: &str,
+) -> QueryVector {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return QueryVector::Disabled;
+    }
+    if let Some(conn) = db
+        && super::retrieval::has_authoritative_exact_id_match(conn, project, trimmed)
+            .unwrap_or(false)
+    {
+        return QueryVector::Disabled;
+    }
+    embed_query(embedder, trimmed).await
 }
 
 // ---- Content-addressed incremental chunk embedding (#3621 item 1)
@@ -439,8 +574,15 @@ pub(crate) fn prepare_revision_for_embed(
         let hash: String = r.get(0)?;
         let dim: i64 = r.get(1)?;
         let blob: Vec<u8> = r.get(2)?;
-        if dim > 0 && blob.len() == (dim as usize) * 4 {
-            cached_vectors.entry(hash).or_insert((dim as usize, blob));
+        if dim > 0 {
+            let d = dim as usize;
+            if blob.len() == d * 2 {
+                cached_vectors.entry(hash).or_insert((d, blob));
+            } else if blob.len() == d * 4
+                && let Some(vals) = decode_vector_le(&blob, d)
+            {
+                cached_vectors.entry(hash).or_insert((d, encode_f16_le(&vals)));
+            }
         }
     }
 
@@ -496,7 +638,7 @@ pub(crate) fn commit_revision_vectors(
                 prepared.proposal,
                 chunk.chunk_index as i64,
                 chunk.heading,
-                chunk.text,
+                "",
                 chunk.byte_start as i64,
                 chunk.byte_end as i64,
                 chunk.input_hash,
@@ -553,12 +695,70 @@ pub(crate) async fn compute_missing_vectors(
         let vecs = embedder.embed_batch(texts_batch, false).await?;
         for (hash, vec) in hashes_batch.iter().zip(vecs) {
             let dim = vec.len();
-            let blob = encode_f32_le(&vec);
+            let blob = encode_f16_le(&vec);
             computed.insert(hash.clone(), (dim, blob));
         }
     }
     stats.embedded_chunks = computed.len();
     Ok((computed, stats))
+}
+
+/// Compacts legacy `f32` (`dim * 4` byte) blobs in `note_chunk_vectors` to IEEE-754 `f16` (`dim * 2` bytes)
+/// in bounded batches so large workspaces do not spike memory during migration.
+/// Returns the number of rows compacted.
+pub(crate) fn compact_legacy_f32_vectors(db: &Connection) -> rusqlite::Result<usize> {
+    const BATCH_SIZE: i64 = 500;
+    let has_table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'note_chunk_vectors')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(0);
+    }
+    let mut total_compacted = 0usize;
+    loop {
+        let rows: Vec<(i64, i64, usize, Vec<u8>)> = {
+            let mut stmt = db.prepare_cached(
+                "SELECT proposal, chunk_index, dim, vector
+                 FROM note_chunk_vectors
+                 WHERE dim > 0 AND length(vector) = dim * 4
+                 LIMIT ?1",
+            )?;
+            stmt.query_map([BATCH_SIZE], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)? as usize,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        if rows.is_empty() {
+            break;
+        }
+        let tx = db.unchecked_transaction()?;
+        let mut batch_compacted = 0usize;
+        {
+            let mut update = tx.prepare_cached(
+                "UPDATE note_chunk_vectors SET vector = ?3 WHERE proposal = ?1 AND chunk_index = ?2",
+            )?;
+            for (proposal, chunk_index, dim, blob) in rows {
+                if let Some(vals) = decode_vector_le(&blob, dim) {
+                    let f16_blob = encode_f16_le(&vals);
+                    update.execute(params![proposal, chunk_index, f16_blob])?;
+                    batch_compacted += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        total_compacted += batch_compacted;
+        if batch_compacted == 0 {
+            break;
+        }
+    }
+    Ok(total_compacted)
 }
 
 // ---- In-memory contiguous Vec<f32> per-project cosine matrix cache
@@ -567,7 +767,6 @@ pub(crate) async fn compute_missing_vectors(
 pub(crate) struct ChunkMeta {
     pub(crate) proposal: i64,
     pub(crate) heading: String,
-    pub(crate) text: String,
     pub(crate) byte_start: usize,
     pub(crate) byte_end: usize,
 }
@@ -602,7 +801,7 @@ impl ProjectMatrix {
         )?;
 
         let mut stmt = db.prepare(
-            "SELECT c.proposal, r.note, c.heading, c.text,
+            "SELECT c.proposal, r.note, c.heading,
                     c.byte_start, c.byte_end, c.dim, c.vector
              FROM note_chunk_vectors c
              JOIN current_project_notes r ON r.proposal = c.proposal
@@ -617,7 +816,7 @@ impl ProjectMatrix {
         let mut indexed_note_ids = HashSet::new();
 
         while let Some(r) = rows.next()? {
-            let row_dim: i64 = r.get(6)?;
+            let row_dim: i64 = r.get(5)?;
             if row_dim <= 0 {
                 continue;
             }
@@ -627,23 +826,21 @@ impl ProjectMatrix {
             } else if row_dim != dim {
                 continue;
             }
-            let blob: Vec<u8> = r.get(7)?;
-            let Some(vec) = decode_f32_le(&blob, dim) else {
+            let blob: Vec<u8> = r.get(6)?;
+            let Some(vec) = decode_vector_le(&blob, dim) else {
                 continue;
             };
             let proposal: i64 = r.get(0)?;
             let note: i64 = r.get(1)?;
             let heading: String = r.get(2)?;
-            let text: String = r.get(3)?;
-            let byte_start: i64 = r.get(4)?;
-            let byte_end: i64 = r.get(5)?;
+            let byte_start: i64 = r.get(3)?;
+            let byte_end: i64 = r.get(4)?;
 
             indexed_note_ids.insert(note);
             data.extend_from_slice(&vec);
             chunks.push(ChunkMeta {
                 proposal,
                 heading,
-                text,
                 byte_start: byte_start.max(0) as usize,
                 byte_end: byte_end.max(0) as usize,
             });

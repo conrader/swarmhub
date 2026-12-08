@@ -39,6 +39,7 @@ struct HerdrTurnFollower: Sendable {
     private var spendFailure: HerdrClient.Failure?
     private var agentState: String?
     private var agentMessage: String?
+    private var lastErrorDetail: String?
     private var loginPrompt: HerdrClient.AgentRef?
     private var nextLoginCheck: ContinuousClock.Instant?
 
@@ -112,6 +113,11 @@ struct HerdrTurnFollower: Sendable {
         }
         agentState = agent.status?.state ?? ""
         agentMessage = agent.status?.msg
+        if agentState == "error" {
+            lastErrorDetail = HerdrTurnStatus.cleanDetail(agentMessage) ?? "The agent reported an error."
+        } else if agentState?.isEmpty == false {
+            lastErrorDetail = nil
+        }
         let current = agentState == "blocked" && agent.status?.kind?.lowercased() == "auth" ? agent.ref : nil
         if current != loginPrompt { nextLoginCheck = nil }
         loginPrompt = current
@@ -208,6 +214,7 @@ struct HerdrTurnFollower: Sendable {
     func ended() throws -> String {
         if let spendFailure { throw spendFailure }
         if replies.isEmpty, !memoryProposals.isEmpty { return "" }
+        if replies.isEmpty, let lastErrorDetail { throw HerdrClient.Failure.agentError(lastErrorDetail) }
         guard !replies.isEmpty else { throw HerdrClient.Failure.ended }
         return answered
     }

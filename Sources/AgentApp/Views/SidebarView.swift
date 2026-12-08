@@ -44,6 +44,7 @@ struct SidebarView: View {
     }
 
     var body: some View {
+        let _ = (ChatScrollProfiler.sidebarViewBodyCount &+= 1)
         let archives = store.bots.filter { $0.grokHistoryCount > 0 }.map(\.id) + store.groups.filter { $0.grokHistoryCount > 0 }.map(\.id)
         VStack(spacing: 0) {
             if !belowWorkflowBar {
@@ -128,36 +129,36 @@ struct SidebarView: View {
                     }
                 }.padding(.horizontal, SidebarMetrics.listInset).padding(.top, 4)
             }.chromeProbe("sidebar_list")
-            // The bottom bar floats over the list where the Mac has Liquid Glass: the rows pass beneath it.
-            .floatingBar(edge: .bottom, backing: AppColor.sidebar) {
-                VStack(spacing: 0) {
-                    let quotas = store.herdrServers.flatMap { store.herdrAIQuotas[$0.id] ?? [] }
-                    if !quotas.isEmpty {
-                        HStack(spacing: 0) {
-                            AIQuotaFooter(quotas: quotas)
-                            if isVisible {
-                                let server = store.theHerdrServer
-                                QuotaServerLoad(server: server).id(server)
-                            }
-                        }.font(.caption).foregroundStyle(.secondary)
-                            .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
-                    }
-                    HStack {
-                        let endpoints = Set(store.herdrServers.filter { $0.kind == .ssh }.compactMap(\.sshEndpoint)
-                            .map { "\($0.host.lowercased()):\($0.port ?? 22)" })
-                        let sampleHosts = endpoints.isEmpty && store.showsSampleTeam
-                        let count = sampleHosts ? SampleWorkspace.hosts.count : endpoints.count
-                        Text(count == 1 ? "1 SSH host" : "\(count) SSH hosts")
-                            .help(sampleHosts ? "Sample SSH hosts: " + SampleWorkspace.hosts.joined(separator: ", ") : "Configured SSH hosts")
-                            .accessibilityLabel(sampleHosts ? "\(count) sample SSH hosts" : "\(count) SSH hosts")
-                        Spacer()
-                        Text(AppStore.botCount(store.bots.filter { !$0.isReadOnlyArchive }.count))
-                            .help("Bots in this workspace, including hidden bots")
+            Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
+            VStack(spacing: 0) {
+                let quotas = store.herdrServers.flatMap { store.herdrAIQuotas[$0.id] ?? [] }
+                if !quotas.isEmpty {
+                    HStack(spacing: 0) {
+                        AIQuotaFooter(quotas: quotas)
+                        if isVisible {
+                            let server = store.theHerdrServer
+                            QuotaServerLoad(server: server).id(server)
+                        }
                     }.font(.caption).foregroundStyle(.secondary)
                         .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
-                    bottomBar
                 }
+                HStack {
+                    let endpoints = Set(store.herdrServers.filter { $0.kind == .ssh }.compactMap(\.sshEndpoint)
+                        .map { "\($0.host.lowercased()):\($0.port ?? 22)" })
+                    let sampleHosts = endpoints.isEmpty && store.showsSampleTeam
+                    let count = sampleHosts ? SampleWorkspace.hosts.count : endpoints.count
+                    Text(count == 1 ? "1 SSH host" : "\(count) SSH hosts")
+                        .help(sampleHosts ? "Sample SSH hosts: " + SampleWorkspace.hosts.joined(separator: ", ") : "Configured SSH hosts")
+                        .accessibilityLabel(sampleHosts ? "\(count) sample SSH hosts" : "\(count) SSH hosts")
+                    Spacer()
+                    Text(AppStore.botCount(store.bots.filter { !$0.isReadOnlyArchive }.count))
+                        .help("Bots in this workspace, including hidden bots")
+                }.font(.caption).foregroundStyle(.secondary)
+                    .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
+                bottomBar
             }
+            .background(AppColor.sidebar)
+            .layoutPriority(1)
         }.background(AppColor.sidebar)
         .modifier(SidebarSectionPrompts(prompt: $sectionPrompt, sectionToDelete: $sectionToDelete))
         .alert(BotRemovalCopy.title(botToDelete?.name ?? "bot"), isPresented: Binding(get: { botToDelete != nil }, set: { if !$0 { botToDelete = nil } })) {
@@ -239,7 +240,7 @@ struct SidebarView: View {
     /// helper's row is the selected one.
     @ViewBuilder private func row(_ bot: Bot, groups: [SidebarSessionGroup]) -> some View {
         SidebarBotSessions(bot: bot, groups: groups) { headerInset in
-            BotRow(bot: bot, drafts: store.drafts, selected: !store.showOnlyAttention && selection == bot && store.selectedGroup == nil && store.openHerdrHelper?.botID != bot.id, botToDelete: $botToDelete, askNewSection: { sectionPrompt = .new($0) }, headerInset: headerInset)
+            BotRow(bot: bot, drafts: store.drafts, botToDelete: $botToDelete, askNewSection: { sectionPrompt = .new($0) }, headerInset: headerInset)
         }
     }
 }
@@ -250,17 +251,20 @@ private struct SidebarSessionScrollView<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView { content() }
-                .onChange(of: store.sidebarReveal?.request) {
-                    guard let reveal = store.sidebarReveal else { return }
-                    // LazyVStack may not have built the nested row yet. Materialize its bot first.
-                    proxy.scrollTo(reveal.target.parent.botID)
-                    DispatchQueue.main.async {
-                        guard store.openHerdrHelper != nil, store.sidebarReveal?.request == reveal.request else { return }
-                        proxy.scrollTo(reveal.target)
+        // Isolate ScrollView from VStack's sizeThatFits probes so StackLayout gives it the exact remaining frame.
+        Color.clear.overlay {
+            ScrollViewReader { proxy in
+                ScrollView { content() }
+                    .onChange(of: store.sidebarReveal?.request) {
+                        guard let reveal = store.sidebarReveal else { return }
+                        // LazyVStack may not have built the nested row yet. Materialize its bot first.
+                        proxy.scrollTo(reveal.target.parent.botID)
+                        DispatchQueue.main.async {
+                            guard store.openHerdrHelper != nil, store.sidebarReveal?.request == reveal.request else { return }
+                            proxy.scrollTo(reveal.target)
+                        }
                     }
-                }
+            }
         }
     }
 }

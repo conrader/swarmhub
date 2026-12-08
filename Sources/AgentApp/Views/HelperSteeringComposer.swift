@@ -1,7 +1,19 @@
 import SwiftUI
 
 struct HelperSteeringComposer: View {
-    @EnvironmentObject private var store: AppStore
+    let draft: HelperSteeringDraft
+    let chatID: UUID
+    let jump: JumpToLatestButton
+
+    var body: some View {
+        StoreAware { relay in
+            HelperSteeringComposerBody(store: relay.store, draft: draft, chatID: chatID, jump: jump)
+        }
+    }
+}
+
+private struct HelperSteeringComposerBody: View {
+    let store: AppStore
     @ObservedObject var draft: HelperSteeringDraft
     let chatID: UUID
     let jump: JumpToLatestButton

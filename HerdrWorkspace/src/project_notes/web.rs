@@ -117,13 +117,11 @@ async fn run_http_search(
     if q.chars().count() > 256 {
         return Err(Failure::Input("Use at most 256 search characters.").into());
     }
-    // Pre-embed query asynchronously OUTSIDE SQLite locks (1500 ms fail-safe timeout).
-    let query_vec = if !q.trim().is_empty() {
-        let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
-        embedder::embed_query(emb, &q).await
-    } else {
-        embedder::QueryVector::Disabled
-    };
+    // Pre-embed query asynchronously OUTSIDE SQLite locks (1500 ms fail-safe timeout),
+    // skipping Ollama when the query is a pure exact-ID lookup with an authoritative match.
+    let query_vec = super::maybe_embed_query_http(&w.history, project, &q)
+        .await
+        .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
 
     let permit = w
         .history
@@ -270,10 +268,9 @@ async fn context_pack(
     if !bounded(&input.q, 256) {
         return Err(Failure::Input("Use a query of 1–256 characters.").into());
     }
-    let query_vec = {
-        let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
-        embedder::embed_query(emb, &input.q).await
-    };
+    let query_vec = super::maybe_embed_query_http(&w.history, project, &input.q)
+        .await
+        .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
     let permit = w
         .history
         .reader_slot()

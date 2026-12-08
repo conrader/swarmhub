@@ -1709,3 +1709,290 @@ fn auto_approve_trusted_bots_policy_and_markdown_export() {
     assert!(exported.contains("approved_by: \"policy:auto\"\n"));
     assert!(exported.contains("Updated curated body.\n"));
 }
+
+fn test_prov(record_id: &str) -> Provenance {
+    Provenance {
+        system: "sb".into(),
+        record_id: record_id.into(),
+        source_project: None,
+        revision: None,
+        created_ms: None,
+        updated_ms: None,
+        links: vec![],
+        attachment_sha256: vec![],
+    }
+}
+
+#[test]
+fn exact_id_stem_match_beats_newer_body_mentions() {
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+
+    // Insert T-910.md with an older approved_ms (100), followed by newer body-mention notes (approved_ms 200, 300).
+    let older_items = vec![BulkImportItem {
+        key: "t910".into(),
+        title: "T-910: Phase 2 parity task".into(),
+        body: "Track exact lookup tie-breaking for T-910.".into(),
+        source: "wiki/tasks/T-910.md".into(),
+        provenance: Some(test_prov("wiki/tasks/T-910.md")),
+    }];
+    let (_, t910_props) = bulk_import(&db, 1, &older_items, 100).unwrap().unwrap();
+    let t910_prop = t910_props[0];
+
+    let newer_items = vec![
+        BulkImportItem {
+            key: "sb".into(),
+            title: "Second Brain Overview".into(),
+            body: "See T-910 for ranking details and T-910 benchmarks.".into(),
+            source: "wiki/sb.md".into(),
+            provenance: Some(test_prov("wiki/sb.md")),
+        },
+        BulkImportItem {
+            key: "board".into(),
+            title: "Task Board".into(),
+            body: "Active items: T-910, T-911, T-912.".into(),
+            source: "wiki/task-board.md".into(),
+            provenance: Some(test_prov("wiki/task-board.md")),
+        },
+    ];
+    bulk_import(&db, 1, &newer_items, 300).unwrap().unwrap();
+
+    let res = retrieval::search(&db, 1, "T-910", retrieval::SearchOptions::default()).unwrap();
+    assert!(res.hits.len() >= 3);
+    assert_eq!(res.hits[0].proposal, t910_prop);
+    assert_eq!(res.hits[0].source_id.as_deref(), Some("wiki/tasks/T-910.md"));
+    assert!(res.hits[0].ranking.exact_id, "T-910.md must set exact_id=true");
+    assert_eq!(res.hits[0].ranking.evidence, retrieval::Evidence::ExactLookup);
+    assert!(!res.hits[1].ranking.exact_id, "body mention must have exact_id=false");
+    assert!(!res.hits[2].ranking.exact_id, "body mention must have exact_id=false");
+}
+
+#[test]
+fn canonical_hub_and_long_75kb_doc_rank_first_for_d_euga_and_pz7w068() {
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+
+    // 1. Long 75KB canonical case hub for D-EUGA with 45 shorter notes mentioning D-EUGA
+    //    (exceeds FTS5 LIMIT 40 so BM25 length normalization alone would drop the 75KB doc).
+    let long_body = format!(
+        "D-EUGA — Ubezpieczenie samochodu.\n\n{}",
+        "Szczegoly polisy komunikacyjnej i dokumentacja pojazdu. ".repeat(1400)
+    );
+    assert!(long_body.len() > 75_000);
+
+    let mut items = vec![BulkImportItem {
+        key: "d-euga".into(),
+        title: "D-EUGA — Ubezpieczenie".into(),
+        body: long_body,
+        source: "wiki/cases/d-euga-ubezpieczenie.md".into(),
+        provenance: Some(test_prov("wiki/cases/d-euga-ubezpieczenie.md")),
+    }];
+    for i in 1..=45 {
+        items.push(BulkImportItem {
+            key: format!("short-{i}"),
+            title: format!("Short Note {i}"),
+            body: format!("D-EUGA D-EUGA D-EUGA mention in short note {i} with [[d-euga-ubezpieczenie]]."),
+            source: format!("wiki/notes/short-{i}.md"),
+            provenance: Some(test_prov(&format!("wiki/notes/short-{i}.md"))),
+        });
+    }
+    // 2. Canonical hub for PZ7W068 vs a single task mention (T-202.md).
+    items.push(BulkImportItem {
+        key: "t202".into(),
+        title: "T-202: Check PZ7W068".into(),
+        body: "PZ7W068 PZ7W068 task reminder.".into(),
+        source: "wiki/tasks/T-202.md".into(),
+        provenance: Some(test_prov("wiki/tasks/T-202.md")),
+    });
+    items.push(BulkImportItem {
+        key: "pz-hub".into(),
+        title: "PZ7W068 — Vehicle Case".into(),
+        body: "Canonical case hub for vehicle registration PZ7W068.".into(),
+        source: "wiki/cases/pz7w068-vehicle.md".into(),
+        provenance: Some(test_prov("wiki/cases/pz7w068-vehicle.md")),
+    });
+    for i in 1..=5 {
+        items.push(BulkImportItem {
+            key: format!("pz-ref-{i}"),
+            title: format!("Ref {i}"),
+            body: "Linked to [[pz7w068-vehicle]].".into(),
+            source: format!("wiki/notes/pz-ref-{i}.md"),
+            provenance: Some(test_prov(&format!("wiki/notes/pz-ref-{i}.md"))),
+        });
+    }
+
+    let (_, props) = bulk_import(&db, 1, &items, 100).unwrap().unwrap();
+    let d_euga_prop = props[0];
+    let pz_hub_prop = props[47];
+
+    let d_euga_res =
+        retrieval::search(&db, 1, "D-EUGA", retrieval::SearchOptions::default()).unwrap();
+    assert_eq!(
+        d_euga_res.hits[0].proposal, d_euga_prop,
+        "75KB canonical hub must rank #1 for D-EUGA"
+    );
+
+    let pz_res =
+        retrieval::search(&db, 1, "PZ7W068", retrieval::SearchOptions::default()).unwrap();
+    assert_eq!(
+        pz_res.hits[0].proposal, pz_hub_prop,
+        "canonical case hub must outrank T-202.md for PZ7W068"
+    );
+}
+
+#[test]
+fn f16_vector_roundtrip_legacy_f32_decode_and_storage_trim() {
+    // 1. f16 round-trip cosine accuracy (< 1e-3 error vs f32).
+    let raw: Vec<f32> = (0..1024)
+        .map(|i| ((i as f32 * 0.037).sin()) * 0.5 + ((i as f32 * 0.011).cos()) * 0.25)
+        .collect();
+    let norm: f32 = raw.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let unit: Vec<f32> = raw.iter().map(|x| x / norm).collect();
+
+    let f16_blob = embedder::encode_f16_le(&unit);
+    assert_eq!(f16_blob.len(), 1024 * 2);
+    let decoded_f16 = embedder::decode_vector_le(&f16_blob, 1024).unwrap();
+    let cos_f16: f32 = unit.iter().zip(decoded_f16.iter()).map(|(a, b)| a * b).sum();
+    assert!(
+        (1.0 - cos_f16).abs() < 1e-3,
+        "f16 cosine drift too large: {cos_f16}"
+    );
+
+    // 1b. f16 subnormal midpoint rounding (2^-25 -> 0, next f32 above 2^-25 -> 2^-24).
+    let midpoint = f32::from_bits(((-25i32 + 127) as u32) << 23); // 2^-25
+    let above_midpoint = f32::from_bits(((((-25i32 + 127) as u32) << 23)) + 1);
+    assert_eq!(embedder::f32_to_f16(midpoint), 0x0000);
+    assert_eq!(embedder::f32_to_f16(above_midpoint), 0x0001);
+
+    // 2. Backward-compatible decode of legacy f32 blobs.
+    let f32_blob = embedder::encode_f32_le(&unit);
+    assert_eq!(f32_blob.len(), 1024 * 4);
+    let decoded_f32 = embedder::decode_vector_le(&f32_blob, 1024).unwrap();
+    assert_eq!(decoded_f32, unit);
+
+    // 3. Migration/compaction trims duplicated text and compacts legacy f32 blobs to f16.
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+    let (_, props) = bulk_import(
+        &db,
+        1,
+        &[BulkImportItem {
+            key: "n1".into(),
+            title: "Vector Trim Note".into(),
+            body: "Alpha beta gamma delta epsilon.".into(),
+            source: "wiki/trim.md".into(),
+            provenance: None,
+        }],
+        10,
+    )
+    .unwrap()
+    .unwrap();
+    let prop = props[0];
+    db.execute(
+        "INSERT INTO note_chunk_vectors
+         (proposal, chunk_index, heading, text, byte_start, byte_end, input_hash, model, dim, vector)
+         VALUES (?1, 0, 'H', 'Duplicated text payload', 0, 31, 'h1', 'bge-m3', 1024, ?2)",
+        params![prop, f32_blob],
+    )
+    .unwrap();
+
+    let compacted = embedder::compact_legacy_f32_vectors(&db).unwrap();
+    assert_eq!(compacted, 1);
+    db.execute("UPDATE note_chunk_vectors SET text = '' WHERE text <> ''", [])
+        .unwrap();
+
+    let (stored_text, stored_len): (String, i64) = db
+        .query_row(
+            "SELECT text, length(vector) FROM note_chunk_vectors WHERE proposal = ?1",
+            [prop],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored_text, "");
+    assert_eq!(stored_len, 2048);
+
+    // ProjectMatrix::load still decodes and slices body via byte_start..byte_end.
+    let matrix = embedder::ProjectMatrix::load(&db, 1, "bge-m3").unwrap();
+    assert_eq!(matrix.chunks.len(), 1);
+    let qv = embedder::QueryVector::Vector {
+        model: "bge-m3".into(),
+        values: unit,
+    };
+    let res = retrieval::search_with_vector(
+        &db,
+        1,
+        "gamma",
+        retrieval::SearchOptions::default(),
+        &qv,
+        None,
+    )
+    .unwrap();
+    assert_eq!(res.hits[0].proposal, prop);
+    assert!(res.hits[0].snippet.contains("gamma"));
+}
+
+#[tokio::test]
+async fn ollama_keep_alive_payload_and_exact_id_short_circuit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Ollama payload includes explicit keep_alive.
+    let emb = embedder::HttpEmbedder::new(
+        "http://127.0.0.1:11434/api/embed",
+        "bge-m3",
+        embedder::EmbedMode::Ollama,
+        std::time::Duration::from_millis(1500),
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    let payload = emb.build_embed_payload(&["hello".to_owned()], true);
+    assert_eq!(payload["model"], "bge-m3");
+    assert_eq!(payload["keep_alive"], embedder::DEFAULT_OLLAMA_KEEP_ALIVE);
+
+    // 2. Exact-ID short-circuit skips embedder call when authoritative exact match exists,
+    //    but calls embedder for non-matching IDs or natural language queries.
+    struct CountingEmbedder(AtomicUsize);
+    impl embedder::Embedder for CountingEmbedder {
+        fn model(&self) -> &str {
+            "bge-m3"
+        }
+        fn embed_batch<'a>(
+            &'a self,
+            texts: &'a [String],
+            _is_query: bool,
+        ) -> embedder::EmbedFuture<'a> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let n = texts.len();
+            Box::pin(async move { Ok(vec![vec![1.0, 0.0, 0.0, 0.0]; n]) })
+        }
+    }
+
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+    bulk_import(
+        &db,
+        1,
+        &[BulkImportItem {
+            key: "t910".into(),
+            title: "T-910: Exact ID".into(),
+            body: "Body".into(),
+            source: "wiki/tasks/T-910.md".into(),
+            provenance: Some(test_prov("wiki/tasks/T-910.md")),
+        }],
+        10,
+    )
+    .unwrap()
+    .unwrap();
+
+    let counter = CountingEmbedder(AtomicUsize::new(0));
+    let qv_exact = embedder::embed_query_with_exact_id_skip(Some(&db), 1, Some(&counter), "T-910").await;
+    assert!(matches!(qv_exact, embedder::QueryVector::Disabled));
+    assert_eq!(counter.0.load(Ordering::SeqCst), 0, "must skip embedder for exact-ID match");
+
+    let qv_miss = embedder::embed_query_with_exact_id_skip(Some(&db), 1, Some(&counter), "T-999").await;
+    assert!(matches!(qv_miss, embedder::QueryVector::Vector { .. }));
+    assert_eq!(counter.0.load(Ordering::SeqCst), 1, "must call embedder when no exact-ID match");
+
+    let qv_nl = embedder::embed_query_with_exact_id_skip(Some(&db), 1, Some(&counter), "how does T-910 work").await;
+    assert!(matches!(qv_nl, embedder::QueryVector::Vector { .. }));
+    assert_eq!(counter.0.load(Ordering::SeqCst), 2, "must call embedder for multi-word queries");
+}

@@ -4,7 +4,18 @@ import SwiftUI
 /// Remember and Don't save. Nothing joins "About you" until Remember is pressed; the text itself is in Settings →
 /// General, where the person can read and change all of it.
 struct HerdrAboutYouCard: View {
-    @EnvironmentObject private var store: AppStore; @ObservedObject var bot: Bot
+    let bot: Bot
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrAboutYouCardBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct HerdrAboutYouCardBody: View {
+    let store: AppStore
+    let bot: Bot
     @State private var problem = ""
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -34,7 +45,18 @@ struct HerdrAboutYouCard: View {
 /// one the wizard kept): Start has it ask its few questions, Not now puts the offer away for good. "Get to know
 /// me" in the composer's + menu stays.
 struct HerdrIntroOffer: View {
-    @EnvironmentObject private var store: AppStore; @ObservedObject var bot: Bot
+    let bot: Bot
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrIntroOfferBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct HerdrIntroOfferBody: View {
+    let store: AppStore
+    let bot: Bot
 
     var body: some View {
         if store.offersHerdrIntro(bot) {

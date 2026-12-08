@@ -7,7 +7,22 @@ struct ReplyMediaPreview: View {
     var inGallery = false
     var expanded = false
     let open: () -> Void
-    @EnvironmentObject private var store: AppStore
+
+    var body: some View {
+        StoreAware { relay in
+            ReplyMediaPreviewBody(store: relay.store, link: link, messageID: messageID, isLocal: isLocal, inGallery: inGallery, expanded: expanded, open: open)
+        }
+    }
+}
+
+private struct ReplyMediaPreviewBody: View {
+    let store: AppStore
+    let link: ReplyMediaLink
+    let messageID: UUID
+    let isLocal: Bool
+    var inGallery = false
+    var expanded = false
+    let open: () -> Void
     @State private var file: URL?
     @State private var error: String?
 

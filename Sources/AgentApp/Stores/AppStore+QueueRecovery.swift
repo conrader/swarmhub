@@ -287,12 +287,12 @@ extension AppStore {
             if !last.isStreaming, last.turnState == .finished || (last.turnState == .stopped && last.metadata[TurnKey.why] == "stopped") {
                 return .ready
             }
-            if canRetry(last, in: next.conversation) {
+            if let bot = next.conversation as? Bot, canRecoverSavedReply(last, in: bot) { return .waiting }
+            if last.turnState == .notSent, canRetry(last, in: next.conversation) {
                 // A Retry in flight owns `last` as its turn's assistant (above). Without one, a reply that certainly
                 // never reached the bot cannot hold the chat; one the server may have (`ambiguous`) still does.
                 return last.metadata[TurnKey.ambiguous] == "1" || last.isStreaming ? .waiting : .failed
             }
-            if let bot = next.conversation as? Bot, canRecoverSavedReply(last, in: bot) { return .waiting }
             return .giveBack
         }
     }

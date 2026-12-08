@@ -14,12 +14,12 @@
 | File | Upstream blob | Here |
 |------|---------------|------|
 | `LICENSE` | `0e9405a2ee75ce720c665c04568fedda3c07906a` | unchanged |
-| `BotAvatar.swift` | `c8f70c4fb2d8b2571dcb0736002acc200f69436a` | patched (d), (g), (h) |
-| `BotAvatarClock.swift` | `45efd1c37d2f33f78f7fd462cf6af460e2d256f8` | patched (a), (c), (e), (h) |
+| `BotAvatar.swift` | `c8f70c4fb2d8b2571dcb0736002acc200f69436a` | patched (d), (g), (h), (i), (j) |
+| `BotAvatarClock.swift` | `45efd1c37d2f33f78f7fd462cf6af460e2d256f8` | patched (a), (c), (e), (h), (i) |
 | `BotAvatarColor.swift` | `864d02443302953928da395c4e578c81b790e3d9` | patched (b) |
-| `BotAvatarDraw.swift` | `91feb934bf84e67cc0cc59781916b6826dce3bc6` | patched (f), (h) |
+| `BotAvatarDraw.swift` | `91feb934bf84e67cc0cc59781916b6826dce3bc6` | patched (f), (h), (j) |
 | `BotAvatarEngine.swift` | `2c36ab42cceee37a81c8ea3391486b496369858a` | unchanged |
-| `BotAvatarPlastic.swift` | `8816c12be75ee87aa14cc57fc3a5ce3106e34a5b` | patched (h) |
+| `BotAvatarPlastic.swift` | `8816c12be75ee87aa14cc57fc3a5ce3106e34a5b` | patched (h), (j) |
 | `BotAvatarShapes.swift` | `bd02cd6f8eb6d100d6b63de241b80f8ad3f86930` | unchanged |
 | `BotAvatarStage.swift` | `522f2b093104ea666634e015c696728e853442bc` | patched (g), (h) |
 | `BotAvatarTypes.swift` | `475875a4a63fffedc3e6ae12d9b4996b304c0e55` | unchanged |
@@ -60,6 +60,11 @@
   the main thread (while still/paused avatars render directly without reading the clock), cap the macOS display link
   to 15–30 Hz (preferred 24), and add `subscriberCount` / `advanceFrameForTesting` for deterministic testing.
 
-No other patches were needed beyond (a)–(i) above (verified with `swift build` and Xcode iOS builds).
+- (j) `BotAvatar.swift`, `BotAvatarDraw.swift`, `BotAvatarPlastic.swift`, and added `BotAvatarCGCanvas.swift`: on macOS,
+  replace `BotAvatarCanvasHost`'s child `NSHostingView` with a pure AppKit `NSView` rendering directly via
+  `CGContext` (`draw(_:)`), driven by `needsDisplay = true` only when visible (`window.isVisible && !visibleRect.isEmpty`)
+  so 24 Hz clock ticks trigger zero `NSHostingView.layout()` / `NSWindow._layoutViewTree` passes.
+
+No other patches were needed beyond (a)–(j) above (verified with `swift build` and Xcode iOS builds).
 
 To re-check: `git hash-object Vendor/BotAvatarsKit/Sources/BotAvatarsKit/*.swift Vendor/BotAvatarsKit/LICENSE`.

@@ -271,7 +271,7 @@ struct HerdrClient: Sendable {
     }
 
     enum Failure: LocalizedError, Equatable {
-        case invalidURL, unauthorized, refusedHost, http(Int, String), noTemplate, ended, silent, waitingAtPrompt, unconfirmedDelivery, startNotObserved, notDelivered(String?)
+        case invalidURL, unauthorized, refusedHost, http(Int, String), noTemplate, ended, silent, waitingAtPrompt, unconfirmedDelivery, startNotObserved, notDelivered(String?), agentError(String)
         case signInRequired(AgentRef, String?)
         var errorDescription: String? {
             switch self {
@@ -285,6 +285,7 @@ struct HerdrClient: Sendable {
             case .silent: "The bot finished without a reply. If its chat shows a terminal prompt, choose Answer here to inspect it."
             // The server's own sentence says why and what to look at; without one, the same in the app's words.
             case .notDelivered(let why): why.map { "\($0) Choose Retry in chat once the bot is ready." } ?? "The bot did not get ready. Answer any terminal prompt in this chat, then choose Retry."
+            case .agentError(let detail): detail
             case .unconfirmedDelivery: "The workspace could not confirm delivery. Check the conversation before sending the message again."
             case .startNotObserved: "The bot may not have received your message. Check its terminal or chat before retrying."
             case .waitingAtPrompt: "The bot is waiting at a terminal prompt."

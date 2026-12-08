@@ -118,6 +118,9 @@ pub(crate) struct Policy {
     /// The same for hard helpers. Left out of the file: the longer of `stop_unanswered_after_seconds` and 7200.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_unanswered_hard_after_seconds: Option<u64>,
+    /// Optional pinned tier for `--review` helpers; when set, overrides cross-provider selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<Tier>,
     difficulties: BTreeMap<Difficulty, Tier>,
 }
 
@@ -143,6 +146,7 @@ impl Policy {
             stop_after_seconds: STOP_AFTER_SECONDS,
             stop_unanswered_after_seconds: STOP_UNANSWERED_AFTER_SECONDS,
             stop_unanswered_hard_after_seconds: None,
+            review: None,
             difficulties,
         }
     }
@@ -238,16 +242,15 @@ impl Policy {
             (1..=160).contains(&model.len())
                 && !model.chars().any(|c| c.is_control() || c.is_whitespace())
         };
+        let valid_tier = |tier: &Tier| valid_name(&tier.template) && plain(&tier.model);
         (policy.max_running <= MAX_RUNNING
             && STOP_AFTER_RANGE.contains(&policy.stop_after_seconds)
             && STOP_UNANSWERED_AFTER_RANGE.contains(&policy.stop_unanswered_after_seconds)
             && policy
                 .stop_unanswered_hard_after_seconds
                 .is_none_or(|seconds| STOP_UNANSWERED_AFTER_RANGE.contains(&seconds))
-            && policy
-                .difficulties
-                .values()
-                .all(|tier| valid_name(&tier.template) && plain(&tier.model)))
+            && policy.difficulties.values().all(valid_tier)
+            && policy.review.as_ref().is_none_or(valid_tier))
         .then_some(policy)
     }
 
@@ -460,6 +463,44 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o077, 0);
+    }
+
+    #[test]
+    fn review_tier_is_validated_and_round_tripped() {
+        let with_review = br#"{"max_running":3,"review":{"template":"swarmhub-antigravity","model":"gemini-4-neon-medium"},"difficulties":{"easy":{"template":"swarmhub-claude","model":"sonnet"}}}"#;
+        let policy = Policy::parse(with_review).unwrap();
+        assert_eq!(
+            policy.review,
+            Some(Tier {
+                template: "swarmhub-antigravity".into(),
+                model: "gemini-4-neon-medium".into()
+            })
+        );
+        // Save and reload preserves review; saving without review omits the key.
+        let scratch = tempfile::tempdir().unwrap();
+        let journal = scratch.path().join("workspace.sqlite3");
+        policy.save(&journal).unwrap();
+        let text = std::fs::read_to_string(scratch.path().join(FILE)).unwrap();
+        assert!(text.contains("\"review\""), "{text}");
+        assert_eq!(Policy::load(&journal).unwrap().review, policy.review);
+
+        let without_review = Policy::parse(SAMPLE.as_bytes()).unwrap();
+        assert_eq!(without_review.review, None);
+        without_review.save(&journal).unwrap();
+        let text_without = std::fs::read_to_string(scratch.path().join(FILE)).unwrap();
+        assert!(!text_without.contains("\"review\""), "{text_without}");
+
+        // Invalid review tiers are rejected just like invalid difficulties.
+        for bad in [
+            r#"{"max_running":1,"review":{"template":"Not Valid","model":"b"},"difficulties":{}}"#,
+            r#"{"max_running":1,"review":{"template":"a","model":""},"difficulties":{}}"#,
+            r#"{"max_running":1,"review":{"template":"a","model":" gemini-4-neon-medium"},"difficulties":{}}"#,
+            r#"{"max_running":1,"review":{"template":"a","model":"b c"},"difficulties":{}}"#,
+            r#"{"max_running":1,"review":{"template":"a"},"difficulties":{}}"#,
+            r#"{"max_running":1,"review":{"template":"a","model":"b","extra":1},"difficulties":{}}"#,
+        ] {
+            assert!(Policy::parse(bad.as_bytes()).is_none(), "{bad}");
+        }
     }
 }
 

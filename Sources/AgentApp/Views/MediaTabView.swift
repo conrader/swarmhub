@@ -2,11 +2,21 @@ import SwiftUI
 
 /// Every attachment, image and link in the bot's chat and threads, newest first; click jumps to the message.
 struct MediaTabView: View {
+    let bot: Bot
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            MediaTabViewBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct MediaTabViewBody: View {
     @Environment(\.timeZone) private var timeZone
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let store: AppStore
+    let bot: Bot
     @ObservedObject private var index: ChatMediaIndex
-    init(bot: Bot) {
+    init(store: AppStore, bot: Bot) {
+        self.store = store
         self.bot = bot
         index = bot.mediaIndex
     }
