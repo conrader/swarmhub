@@ -995,7 +995,7 @@ async fn update_todo(
     answered((|| {
         let patch: PatchTodo = body(
             &bytes,
-            "Send status (queued, in_progress, done, failed, or dismissed), and optionally detail and eta.",
+            "Send status (queued, in_progress, in_review, done, failed, or dismissed), and optionally detail and eta.",
         )?;
         let updated = for_bot(&w, &id, |ctx, bot| {
             super::todos::transition(

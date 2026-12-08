@@ -1115,6 +1115,14 @@ fn saved_check_strict(db: &rusqlite::Connection, helper_key: &str) -> rusqlite::
     Ok(Some((check, dir)))
 }
 
+/// The fingerprint and the folder kept for a review helper, if this launch is a review helper.
+pub(crate) fn review_check(
+    db: &rusqlite::Connection,
+    helper_key: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    saved_check_strict(db, helper_key)
+}
+
 /// The fingerprint and the folder kept for a review helper.
 #[cfg(test)]
 fn saved_check(db: &rusqlite::Connection, helper_key: &str) -> Option<(String, String)> {
@@ -2158,6 +2166,117 @@ mod tests {
         assert_eq!(failed_items[0].helper_launch, Some(crashed.record));
         assert_eq!(failed_items[0].status, "failed");
         assert_eq!(failed_items[0].detail.as_deref(), Some("Stopped before answering"));
+    }
+
+    #[test]
+    fn admit_worktree_helper_awaits_review_and_closes_on_linked_review_pass() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let parent_key = crate::bots::testing::session(&history, "Main", "t7");
+        let bot = crate::bots::testing::bot(&history, "Main");
+        let policy: Policy = serde_json::from_str(
+            r#"{"max_running":4,"difficulties":{"medium":{"template":"fixture","model":"small"}}}"#,
+        )
+        .unwrap();
+        let live = HashSet::new();
+
+        // 1. Start a worktree helper and remember its worktree plan.
+        let worker = {
+            let mut db = history.db().unwrap();
+            let admitted = admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("wt-feature"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "Implement independent review sign-off",
+                    review_check: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let plan = worktree::plan(
+                std::path::PathBuf::from("/work/swarmhub"),
+                &admitted.name,
+                &admitted.key,
+                Some("feat/review-signoff".into()),
+            );
+            worktree::remember(&db, admitted.record, &plan).unwrap();
+            (admitted, plan)
+        };
+        let (worker_admitted, plan) = worker;
+        let open = crate::bots::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(open.len(), 1);
+        let todo_id = open[0].id;
+        assert_eq!(open[0].status, "in_progress");
+
+        // 2. Worker answers cleanly -> transitions to `in_review`, NOT `done`.
+        assert!(crate::history::publish_reply(
+            history.file(),
+            &worker_admitted.key,
+            "Codex",
+            "Implemented and tested on branch feat/review-signoff.",
+            None,
+        )
+        .unwrap());
+        let awaiting = crate::bots::todos::one(&history.db().unwrap(), &bot.id, todo_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(awaiting.status, "in_review");
+        assert_eq!(awaiting.detail.as_deref(), Some("Awaiting review"));
+        assert_eq!(awaiting.completed_ms, None);
+
+        // 3. Admit a linked --review helper on that worktree folder + branch fingerprint.
+        let wt_folder = plan.path().to_string_lossy().into_owned();
+        let fp = format!("v2 head=123456 ref=refs/heads/{} tree=abcdef", plan.branch);
+        let reviewer = {
+            let mut db = history.db().unwrap();
+            admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("pr-reviewer"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "Review sanitized diff",
+                    review_check: Some((&fp, &wt_folder)),
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+        // Review helper never adds its own todo row.
+        assert_eq!(crate::bots::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap().len(), 1);
+
+        // 4. Reviewer answers PASS -> linked worktree todo auto-closes to `done`!
+        assert!(crate::history::publish_reply(
+            history.file(),
+            &reviewer.key,
+            "Claude",
+            "PASS\nVerified cleanly.",
+            None,
+        )
+        .unwrap());
+        let closed = crate::bots::todos::one(&history.db().unwrap(), &bot.id, todo_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.status, "done");
+        assert_eq!(closed.detail.as_deref(), Some("Verified by review (PASS)"));
+        assert!(closed.completed_ms.is_some());
     }
 
     #[tokio::test]

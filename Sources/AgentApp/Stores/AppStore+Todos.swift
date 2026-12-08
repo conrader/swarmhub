@@ -71,7 +71,7 @@ extension AppStore {
         return created
     }
 
-    /// Transitions a bot todo (`done`, `dismissed`, `queued`, `in_progress`, `failed`) on `server` and refreshes the snapshot.
+    /// Transitions a bot todo (`done`, `dismissed`, `queued`, `in_progress`, `in_review`, `failed`) on `server` and refreshes the snapshot.
     @discardableResult
     func updateTodo(
         _ todo: FleetBotTodo,
@@ -144,8 +144,8 @@ extension AppStore {
             (fleet?.todos ?? []).filter { $0.isOpen && !todoMatchesBot(bot, botID: $0.botID, botName: $0.botName) }
         )
 
-        // 1. Current bot's failed & in-progress bot todos (highest priority)
-        for todo in ownOpenTodos where todo.isFailed || todo.isInProgress {
+        // 1. Current bot's failed, in-review & in-progress bot todos (highest priority)
+        for todo in ownOpenTodos where todo.isFailed || todo.isInReview || todo.isInProgress {
             appendUnique(Self.makeTodoMention(todo, serverID: serverID, includeBotName: false, isCurrentBot: true))
         }
 
@@ -189,7 +189,7 @@ extension AppStore {
         }
 
         // 5. Other bots' todo items on the same server (tagged with their bot name; hand-offs excluded)
-        for todo in otherOpenTodos where todo.isFailed || todo.isInProgress {
+        for todo in otherOpenTodos where todo.isFailed || todo.isInReview || todo.isInProgress {
             appendUnique(Self.makeTodoMention(todo, serverID: serverID, includeBotName: true, isCurrentBot: false))
         }
         for checklist in fleet.liveChecklists where !checklist.steps.isEmpty && !todoMatchesBot(bot, botID: checklist.botID, botName: checklist.botName) {
@@ -240,11 +240,11 @@ extension AppStore {
             .map { herdrServer(for: $0) }
             .filter { seenServers.insert($0.id).inserted }
 
-        // Member bots' failed & in-progress bot todos
+        // Member bots' failed, in-review & in-progress bot todos
         for server in servers {
             guard let fleet = fleetTodosByServer[server.id] else { continue }
             let memberTodos = Self.sortedBotTodos(fleet.todos.filter { $0.isOpen && matchesAnyMember(botID: $0.botID, botName: $0.botName) })
-            for todo in memberTodos where todo.isFailed || todo.isInProgress {
+            for todo in memberTodos where todo.isFailed || todo.isInReview || todo.isInProgress {
                 appendUnique(Self.makeTodoMention(todo, serverID: server.id, includeBotName: true, isCurrentBot: true))
             }
         }
@@ -285,7 +285,7 @@ extension AppStore {
         for server in servers {
             guard let fleet = fleetTodosByServer[server.id] else { continue }
             let otherTodos = Self.sortedBotTodos(fleet.todos.filter { $0.isOpen && !matchesAnyMember(botID: $0.botID, botName: $0.botName) })
-            for todo in otherTodos where todo.isFailed || todo.isInProgress {
+            for todo in otherTodos where todo.isFailed || todo.isInReview || todo.isInProgress {
                 appendUnique(Self.makeTodoMention(todo, serverID: server.id, includeBotName: true, isCurrentBot: false))
             }
             for checklist in fleet.liveChecklists where !checklist.steps.isEmpty && !matchesAnyMember(botID: checklist.botID, botName: checklist.botName) {
@@ -335,6 +335,7 @@ extension AppStore {
     static func todoStatusLabel(_ todo: FleetBotTodo) -> String {
         switch todo.parsedStatus {
         case .failed: "Failed"
+        case .inReview: "In review"
         case .inProgress: "In progress"
         case .queued: "Queued"
         case .done: "Done"
@@ -345,6 +346,7 @@ extension AppStore {
     static func todoSymbol(_ todo: FleetBotTodo) -> String {
         switch todo.parsedStatus {
         case .failed: "exclamationmark.triangle.fill"
+        case .inReview: "checkmark.shield"
         case .inProgress: todo.parsedSource == .helper ? "bolt.circle.fill" : "circle.dotted"
         case .queued: "tray"
         case .done: "checkmark.circle.fill"
@@ -364,7 +366,8 @@ extension AppStore {
         if todo.parsedSource == .helper { parts.append("Helper") }
         if let eta = todo.eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty, todo.isQueued {
             parts.append("ETA \(eta)")
-        } else if let detail = todo.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty, todo.isFailed {
+        } else if let detail = todo.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty,
+                  todo.isFailed || todo.isInReview {
             parts.append(TodoMention.truncatedTitle(detail, limit: 36))
         }
         return TodoMentionItem(

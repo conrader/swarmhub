@@ -1664,7 +1664,7 @@ pub(crate) fn publish_reply_on(
             created_ms,
             &explicit_ids,
         )?;
-        let _ = crate::bots::todos::on_helper_replied(db, launch_key, reply_at);
+        let _ = crate::bots::todos::on_helper_replied(db, launch_key, clean_text, reply_at);
         return Ok(true);
     }
     Ok(event_key.is_some()

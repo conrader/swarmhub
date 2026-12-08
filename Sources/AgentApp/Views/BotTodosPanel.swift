@@ -144,6 +144,10 @@ private struct InspectorTodosContent: View {
         scopedBotTodos.filter(\.item.isFailed)
     }
 
+    private var inReviewTodos: [ScopedItem<FleetBotTodo>] {
+        scopedBotTodos.filter(\.item.isInReview)
+    }
+
     private var inProgressTodos: [ScopedItem<FleetBotTodo>] {
         scopedBotTodos.filter(\.item.isInProgress)
     }
@@ -257,6 +261,7 @@ private struct InspectorTodosContent: View {
             sum + list.steps.filter { !$0.isDone && !$0.isSkipped }.count
         }
         return failedTodos.count
+            + inReviewTodos.count
             + inProgressTodos.count
             + queuedTodos.count
             + openSteps
@@ -301,6 +306,7 @@ private struct InspectorTodosContent: View {
 
     private var hasOpenQueue: Bool {
         !failedTodos.isEmpty
+            || !inReviewTodos.isEmpty
             || !inProgressTodos.isEmpty
             || !queuedTodos.isEmpty
             || !checklists.isEmpty
@@ -370,7 +376,20 @@ private struct InspectorTodosContent: View {
                     }
                 }
 
-                // 2. In Progress (auto-tracked helpers + active todos + live turn steps + active goals)
+                // 2. In Review (worktree helpers awaiting independent review sign-off)
+                if !inReviewTodos.isEmpty {
+                    sectionHeader(
+                        "In Review",
+                        count: inReviewTodos.count,
+                        symbol: "checkmark.shield",
+                        tint: AppColor.caution
+                    )
+                    ForEach(inReviewTodos) { scoped in
+                        botTodoCard(scoped.item, on: scoped.server)
+                    }
+                }
+
+                // 3. In Progress (auto-tracked helpers + active todos + live turn steps + active goals)
                 if inProgressSectionCount > 0 {
                     sectionHeader("In Progress", count: inProgressSectionCount, symbol: "bolt.circle")
                     ForEach(inProgressTodos) { scoped in
@@ -634,6 +653,7 @@ private struct InspectorTodosContent: View {
         )
         let accentColor: Color = switch todo.parsedStatus {
         case .failed: AppColor.failure
+        case .inReview: AppColor.caution
         case .inProgress: Color.accentColor
         case .queued: .secondary
         case .done: AppColor.good
@@ -650,7 +670,7 @@ private struct InspectorTodosContent: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: todo.title)
-                        .font(todo.isFailed || todo.isInProgress ? .caption.weight(.medium) : .caption)
+                        .font(todo.isFailed || todo.isInReview || todo.isInProgress ? .caption.weight(.medium) : .caption)
                         .foregroundStyle(todo.isFailed ? AppColor.failure : .primary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -658,7 +678,11 @@ private struct InspectorTodosContent: View {
                     if let detail = todo.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
                         Text(verbatim: detail)
                             .font(.caption2)
-                            .foregroundStyle(todo.isFailed ? AppColor.failure.opacity(0.9) : .secondary)
+                            .foregroundStyle(
+                                todo.isFailed
+                                    ? AppColor.failure.opacity(0.9)
+                                    : (todo.isInReview ? AppColor.caution : .secondary)
+                            )
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -695,7 +719,10 @@ private struct InspectorTodosContent: View {
                     botLink(name: todo.botName, bot: bot)
                 }
                 if let helper = todo.helperName?.trimmingCharacters(in: .whitespacesAndNewlines), !helper.isEmpty {
-                    badge("#helper-\(helper)", color: todo.isFailed ? AppColor.failure : Color.accentColor)
+                    badge(
+                        "#helper-\(helper)",
+                        color: todo.isFailed ? AppColor.failure : (todo.isInReview ? AppColor.caution : Color.accentColor)
+                    )
                 } else if todo.parsedSource == .helper {
                     badge("Helper", color: accentColor)
                 }
@@ -707,6 +734,10 @@ private struct InspectorTodosContent: View {
                     Text(elapsedLabel(since: todo.createdMs))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
+                } else if todo.isInReview, todo.updatedMs > 0 {
+                    Text(formatDate(todo.updatedMs))
+                        .font(.caption2)
+                        .foregroundStyle(AppColor.caution.opacity(0.85))
                 } else if todo.isFailed, todo.updatedMs > 0 {
                     Text(formatDate(todo.updatedMs))
                         .font(.caption2)
@@ -719,6 +750,10 @@ private struct InspectorTodosContent: View {
             if todo.isFailed {
                 RoundedRectangle(cornerRadius: 8)
                     .strokeBorder(AppColor.failure.opacity(0.45), lineWidth: 1)
+                    .allowsHitTesting(false)
+            } else if todo.isInReview {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(AppColor.caution.opacity(0.35), lineWidth: 1)
                     .allowsHitTesting(false)
             }
         }
@@ -783,6 +818,9 @@ private struct InspectorTodosContent: View {
         case .failed:
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(AppColor.failure)
+        case .inReview:
+            Image(systemName: "checkmark.shield.fill")
+                .foregroundStyle(AppColor.caution)
         case .inProgress:
             if todo.parsedSource == .helper {
                 Image(systemName: "bolt.circle.fill")

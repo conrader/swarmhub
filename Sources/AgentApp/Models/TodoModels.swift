@@ -102,6 +102,7 @@ struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
     enum Status: String, Sendable, Equatable {
         case queued
         case inProgress = "in_progress"
+        case inReview = "in_review"
         case done
         case failed
         case dismissed
@@ -136,19 +137,21 @@ struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
     }
 
     var isFailed: Bool { parsedStatus == .failed }
+    var isInReview: Bool { parsedStatus == .inReview }
     var isInProgress: Bool { parsedStatus == .inProgress }
     var isQueued: Bool { parsedStatus == .queued }
     var isDone: Bool { parsedStatus == .done }
     var isDismissed: Bool { parsedStatus == .dismissed }
-    var isOpen: Bool { isFailed || isInProgress || isQueued }
+    var isOpen: Bool { isFailed || isInReview || isInProgress || isQueued }
 
     var priorityRank: Int {
         switch parsedStatus {
         case .failed: 0
-        case .inProgress: 1
-        case .queued: 2
-        case .done: 3
-        case .dismissed: 4
+        case .inReview: 1
+        case .inProgress: 2
+        case .queued: 3
+        case .done: 4
+        case .dismissed: 5
         }
     }
 

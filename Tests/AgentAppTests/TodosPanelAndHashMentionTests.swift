@@ -545,6 +545,18 @@ import Testing
                     updatedMs: nowMs - 120_000
                 ),
                 FleetBotTodo(
+                    id: 5,
+                    botID: botAID,
+                    botName: "Jarvis",
+                    title: "Independent review branch",
+                    status: "in_review",
+                    source: "helper",
+                    helperName: "review-branch",
+                    detail: "Awaiting review",
+                    createdMs: nowMs - 240_000,
+                    updatedMs: nowMs - 90_000
+                ),
+                FleetBotTodo(
                     id: 1,
                     botID: botAID,
                     botName: "Jarvis",
@@ -560,15 +572,18 @@ import Testing
         )
 
         store.inspectorTodosScope = .currentBot
-        try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 300), fixture: fixture, size: .init(width: 300, height: 520)) { host in
+        try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 300), fixture: fixture, size: .init(width: 300, height: 640)) { host in
             let text = try await mountedText(host)
-            // 3 open items (failed + in_progress + queued); done is collapsed, handoff excluded.
+            // 4 open items (failed + in_review + in_progress + queued); done is collapsed, handoff excluded.
             #expect(text.contains("1 failed"))
-            #expect(text.contains("3 open"))
+            #expect(text.contains("4 open"))
             #expect(text.contains("Add todo"))
             #expect(text.contains("Failed / Needs Attention"))
             #expect(text.contains("Timed out after 30m without answering"))
             #expect(text.contains("#helper-nightly-tests"))
+            #expect(text.contains("In Review"))
+            #expect(text.contains("Awaiting review"))
+            #expect(text.contains("#helper-review-branch"))
             #expect(text.contains("In Progress"))
             #expect(text.contains("#helper-smooth-scroll"))
             #expect(text.contains("Queued"))
@@ -580,12 +595,14 @@ import Testing
             #expect(!text.contains("Forbidden handoff item"))
             #expect(!text.contains("Hand-offs"))
 
-            // Strict priority order in rendered hierarchy: Failed -> In Progress -> Queued -> Completed today.
+            // Strict priority order in rendered hierarchy: Failed -> In Review -> In Progress -> Queued -> Completed today.
             let failedRange = try #require(text.range(of: "Nightly test runner"))
+            let inReviewRange = try #require(text.range(of: "Independent review branch"))
             let inProgressRange = try #require(text.range(of: "Smooth chat scroll"))
             let queuedRange = try #require(text.range(of: "Queued release notes"))
             let completedRange = try #require(text.range(of: "Completed today (1)"))
-            #expect(failedRange.lowerBound < inProgressRange.lowerBound)
+            #expect(failedRange.lowerBound < inReviewRange.lowerBound)
+            #expect(inReviewRange.lowerBound < inProgressRange.lowerBound)
             #expect(inProgressRange.lowerBound < queuedRange.lowerBound)
             #expect(queuedRange.lowerBound < completedRange.lowerBound)
         }
@@ -625,26 +642,29 @@ import Testing
                 FleetBotTodo(id: 50, botID: botBID, botName: "Builder", title: "Other bot failed helper", status: "failed", source: "helper", helperName: "other-fail", detail: "Crash", createdMs: 10, updatedMs: 50),
                 FleetBotTodo(id: 51, botID: botAID, botName: "Jarvis", title: "Queued deploy", status: "queued", source: "user", eta: "~15m", createdMs: 20, updatedMs: 20),
                 FleetBotTodo(id: 52, botID: botAID, botName: "Jarvis", title: "Active helper task", status: "in_progress", source: "helper", helperName: "smooth-chat-scroll", createdMs: 30, updatedMs: 30),
+                FleetBotTodo(id: 55, botID: botAID, botName: "Jarvis", title: "Awaiting sign-off helper", status: "in_review", source: "helper", helperName: "review-gate", detail: "Awaiting review", createdMs: 35, updatedMs: 35),
                 FleetBotTodo(id: 53, botID: botAID, botName: "Jarvis", title: "Failed helper task", status: "failed", source: "helper", helperName: "broken-build", detail: "Timed out", createdMs: 40, updatedMs: 40),
                 FleetBotTodo(id: 54, botID: botAID, botName: "Jarvis", title: "Done task excluded", status: "done", source: "bot", createdMs: 5, updatedMs: 60, completedMs: 60),
             ]
         )
 
         let items = store.todoMentionItems(for: botA)
-        // Current bot's failed -> in_progress -> queued come first, followed by other bot's failed; done & handoffs excluded.
-        #expect(items.map(\.token) == ["#helper-broken-build", "#helper-smooth-chat-scroll", "#todo-51", "#helper-other-fail"])
-        #expect(items.prefix(3).allSatisfy { $0.isCurrentBot })
+        // Current bot's failed -> in_review -> in_progress -> queued come first, followed by other bot's failed; done & handoffs excluded.
+        #expect(items.map(\.token) == ["#helper-broken-build", "#helper-review-gate", "#helper-smooth-chat-scroll", "#todo-51", "#helper-other-fail"])
+        #expect(items.prefix(4).allSatisfy { $0.isCurrentBot })
+        #expect(items[1].subtitle?.contains("In review") == true)
+        #expect(items[1].subtitle?.contains("Awaiting review") == true)
         #expect(items.last?.isCurrentBot == false)
         #expect(!items.contains { $0.title.contains("Done task excluded") })
         #expect(!items.contains { $0.title.contains("Never appear") })
 
         // Typing #helper matches helper-linked todos; typing #todo-51 matches the queued todo.
         let helperMatches = TodoMention.suggestions(for: "helper", in: items)
-        #expect(helperMatches.map(\.token) == ["#helper-broken-build", "#helper-smooth-chat-scroll", "#helper-other-fail"])
+        #expect(helperMatches.map(\.token) == ["#helper-broken-build", "#helper-review-gate", "#helper-smooth-chat-scroll", "#helper-other-fail"])
         let todoMatches = TodoMention.suggestions(for: "todo-51", in: items)
         #expect(todoMatches.map(\.token) == ["#todo-51"])
-        #expect(TodoMention.complete("Check #smooth", with: items[1]) == "Check #helper-smooth-chat-scroll (Active helper task) ")
-        #expect(TodoMention.complete("Prioritize #todo-51", with: items[2]) == "Prioritize #todo-51 (Queued deploy) ")
+        #expect(TodoMention.complete("Check #smooth", with: items[2]) == "Check #helper-smooth-chat-scroll (Active helper task) ")
+        #expect(TodoMention.complete("Prioritize #todo-51", with: items[3]) == "Prioritize #todo-51 (Queued deploy) ")
     }
 
     @Test func storeCreateAndUpdateTodoCallBotTodoEndpointsAndRefreshSnapshot() async throws {

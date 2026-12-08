@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS bot_todos (
   id INTEGER PRIMARY KEY,
   bot TEXT NOT NULL,
   title TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('queued', 'in_progress', 'done', 'failed', 'dismissed')),
+  status TEXT NOT NULL CHECK (status IN ('queued', 'in_progress', 'in_review', 'done', 'failed', 'dismissed')),
   source TEXT NOT NULL CHECK (source IN ('helper', 'bot', 'user')),
   helper_launch INTEGER,
   helper_name TEXT,

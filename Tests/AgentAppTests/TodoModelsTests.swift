@@ -250,6 +250,21 @@ import Testing
           "id": 11,
           "bot_id": "11111111-1111-1111-1111-111111111111",
           "bot_name": "SwarmHub",
+          "title": "Verify review sign-off",
+          "status": "in_review",
+          "source": "helper",
+          "helper_launch": 79,
+          "helper_name": "review-gate",
+          "eta": null,
+          "detail": "Awaiting review",
+          "created_ms": 1400,
+          "updated_ms": 1550,
+          "completed_ms": null
+        },
+        {
+          "id": 12,
+          "bot_id": "11111111-1111-1111-1111-111111111111",
+          "bot_name": "SwarmHub",
           "title": "Smooth scroll buffer",
           "status": "in_progress",
           "source": "helper",
@@ -262,7 +277,7 @@ import Testing
           "completed_ms": null
         },
         {
-          "id": 12,
+          "id": 13,
           "bot_id": "11111111-1111-1111-1111-111111111111",
           "bot_name": "SwarmHub",
           "title": "Cut v0.8.166",
@@ -277,7 +292,7 @@ import Testing
           "completed_ms": null
         },
         {
-          "id": 13,
+          "id": 14,
           "bot_id": "11111111-1111-1111-1111-111111111111",
           "bot_name": "SwarmHub",
           "title": "Already shipped",
@@ -286,7 +301,7 @@ import Testing
           "helper_launch": null,
           "helper_name": null,
           "eta": null,
-          "detail": null,
+          "detail": "Verified by review (PASS)",
           "created_ms": 900,
           "updated_ms": 1200,
           "completed_ms": 1200
@@ -295,18 +310,25 @@ import Testing
     }
     """#
     let response = try JSONDecoder().decode(FleetTodosResponse.self, from: Data(fullJSON.utf8))
-    #expect(response.todos.count == 4)
+    #expect(response.todos.count == 5)
     #expect(response.todos[0].parsedStatus == .failed)
     #expect(response.todos[0].parsedSource == .helper)
     #expect(response.todos[0].helperName == "flaky-build")
     #expect(response.todos[0].mentionToken == "#helper-flaky-build")
     #expect(response.todos[0].detail == "Timed out after 30m without answering")
-    #expect(response.todos[1].mentionToken == "#helper-smooth-scroll")
-    #expect(response.todos[2].mentionToken == "#todo-12")
-    #expect(response.todos[2].eta == "~10m")
-    #expect(response.todos[3].isDone)
-    #expect(!response.todos[3].isOpen)
-    // openBadgeCount includes failed + in_progress + queued (3), excluding done!
-    #expect(response.openBadgeCount == 3)
+    #expect(response.todos[1].parsedStatus == .inReview)
+    #expect(response.todos[1].isInReview)
+    #expect(response.todos[1].isOpen)
+    #expect(response.todos[1].mentionToken == "#helper-review-gate")
+    #expect(response.todos[1].detail == "Awaiting review")
+    #expect(response.todos[0].priorityRank < response.todos[1].priorityRank)
+    #expect(response.todos[1].priorityRank < response.todos[2].priorityRank)
+    #expect(response.todos[2].mentionToken == "#helper-smooth-scroll")
+    #expect(response.todos[3].mentionToken == "#todo-13")
+    #expect(response.todos[3].eta == "~10m")
+    #expect(response.todos[4].isDone)
+    #expect(!response.todos[4].isOpen)
+    // openBadgeCount includes failed + in_review + in_progress + queued (4), excluding done!
+    #expect(response.openBadgeCount == 4)
     #expect(!response.isEmpty)
 }
