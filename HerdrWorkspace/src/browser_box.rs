@@ -2346,8 +2346,9 @@ exec python3 -S '{fixture}' "$@"
         f.boxes.ensure(&f.data(), "ana").await.unwrap();
         f.boxes.stop(&f.data(), "ana", false).await.unwrap();
         f.boxes.ensure(&f.data(), "ana").await.unwrap();
-        assert_eq!(f.log().iter().filter(|l| l.starts_with("volume create ")).count(), 1);
+        assert_eq!(f.log().iter().filter(|l| l.starts_with("volume create ")).count(), 2);
         assert!(f.present("volume", &f.owner("ana").volume_name()));
+        assert!(f.present("volume", &f.owner("ana").files_volume_name()));
     }
 
     #[tokio::test]
