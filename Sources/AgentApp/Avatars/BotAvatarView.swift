@@ -5,7 +5,8 @@ import SwiftUI
 /// (hops overshoot); a classic avatar keeps them. `motion` picks the context; the parent passes `isWorking`
 /// (`AppStore.isWorking`) and, for list rows, `isHovered`. `probe` names the place for `--ui-smoke`.
 struct BotAvatar: View {
-    @ObservedObject var bot: Bot; var size: CGFloat = 38; var motion: AvatarMotionContext = .still
+    @Environment(\.storeRelay) private var envRelay
+    let bot: Bot; var size: CGFloat = 38; var motion: AvatarMotionContext = .still
     var isWorking = false; var isHovered = false; var probe: String? = nil
     var facing: AvatarFacing = .sidebar; var isWaiting = false
     var isSelected = false
@@ -14,6 +15,42 @@ struct BotAvatar: View {
     /// The bot that holds its server's Browser Box (`AppStore.isBrowserBot`): a globe in the bottom-left corner.
     var isBrowserBot = false
     var mainBotLabel: String? = nil
+    var body: some View {
+        if let envRelay, envRelay.bot === bot {
+            BotAvatarBody(bot: bot, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
+                          facing: facing, isWaiting: isWaiting, isSelected: isSelected, hasActiveCodingAgent: hasActiveCodingAgent,
+                          isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
+        } else {
+            StandaloneObservedBotAvatar(bot: bot, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
+                                        facing: facing, isWaiting: isWaiting, isSelected: isSelected, hasActiveCodingAgent: hasActiveCodingAgent,
+                                        isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
+        }
+    }
+
+    /// What the bottom-left corner shows: only the browser bot's globe. A running helper no longer puts a terminal there.
+    nonisolated static func cornerBadge(isBrowserBot: Bool, hasActiveCodingAgent: Bool) -> AvatarCornerBadge? {
+        isBrowserBot ? .browser : nil
+    }
+}
+
+private struct StandaloneObservedBotAvatar: View {
+    @ObservedObject var bot: Bot
+    let size: CGFloat; let motion: AvatarMotionContext; let isWorking: Bool; let isHovered: Bool
+    let probe: String?; let facing: AvatarFacing; let isWaiting: Bool; let isSelected: Bool
+    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?
+
+    var body: some View {
+        BotAvatarBody(bot: bot, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
+                      facing: facing, isWaiting: isWaiting, isSelected: isSelected, hasActiveCodingAgent: hasActiveCodingAgent,
+                      isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
+    }
+}
+
+private struct BotAvatarBody: View {
+    let bot: Bot
+    let size: CGFloat; let motion: AvatarMotionContext; let isWorking: Bool; let isHovered: Bool
+    let probe: String?; let facing: AvatarFacing; let isWaiting: Bool; let isSelected: Bool
+    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?
     @ObservedObject private var settings = AvatarMotionSettings.shared
     @ObservedObject private var activity = AvatarActivity.shared
     @ObservedObject private var reactions = AvatarReactions.shared
@@ -39,7 +76,7 @@ struct BotAvatar: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
-            if Self.cornerBadge(isBrowserBot: isBrowserBot, hasActiveCodingAgent: hasActiveCodingAgent) == .browser {
+            if BotAvatar.cornerBadge(isBrowserBot: isBrowserBot, hasActiveCodingAgent: hasActiveCodingAgent) == .browser {
                 BrowserBotBadge(avatarSize: size)
                     .offset(x: -1, y: 1).allowsHitTesting(false)
                     .accessibilityIdentifier("avatar.browserBot")
@@ -76,11 +113,6 @@ struct BotAvatar: View {
             report(look, mode)
         }
         .onDisappear { if let probe { UISmokeProbe.avatarFacts.removeValue(forKey: "\(probe)|\(bot.id)") } }
-    }
-
-    /// What the bottom-left corner shows: only the browser bot's globe. A running helper no longer puts a terminal there.
-    nonisolated static func cornerBadge(isBrowserBot: Bool, hasActiveCodingAgent: Bool) -> AvatarCornerBadge? {
-        isBrowserBot ? .browser : nil
     }
 
     private func report(_ look: AvatarLook, _ mode: AvatarMotionMode) {
@@ -150,14 +182,16 @@ struct ShowcaseMark: View {
 
 /// An empty chat's welcome: the bot's mark large, in the showcase context.
 struct ChatWelcome: View {
-    @EnvironmentObject private var store: AppStore
     let bot: Bot
     var body: some View {
-        VStack(spacing: 10) {
-            BotAvatar(bot: bot, size: 72, motion: .showcase, isWorking: store.isWorking(bot), probe: "showcase", facing: .down, isSelected: true)
-            Text("Say hello to \(bot.name)").font(.system(size: 17, weight: .semibold))
-            Text(store.createsHerdrBots(bot) ? "Ask for anything, or for a new bot to help." : "Ask for anything.").font(.callout).foregroundStyle(.secondary)
-        }.frame(maxWidth: .infinity).padding(.vertical, 36)
+        BotStoreAware(bot: bot) { relay in
+            let store = relay.store
+            VStack(spacing: 10) {
+                BotAvatar(bot: bot, size: 72, motion: .showcase, isWorking: store.isWorking(bot), probe: "showcase", facing: .down, isSelected: true)
+                Text("Say hello to \(bot.name)").font(.system(size: 17, weight: .semibold))
+                Text(store.createsHerdrBots(bot) ? "Ask for anything, or for a new bot to help." : "Ask for anything.").font(.callout).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity).padding(.vertical, 36)
+        }
     }
 }
 

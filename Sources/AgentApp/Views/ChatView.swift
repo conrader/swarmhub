@@ -2,9 +2,72 @@ import Combine
 import SwiftUI
 
 struct ChatView: View {
+    let bot: Bot
+    private let initialDraft: String
+    private let unfolded: Set<UUID>
+
+    /// `unfolded`: cards that start unfolded (renders); the app starts every card folded.
+    init(bot: Bot, initialDraft: String = "", unfolded: Set<UUID> = []) {
+        self.bot = bot
+        self.initialDraft = initialDraft
+        self.unfolded = unfolded
+    }
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            PooledChatView(relay: relay, bot: bot, initialDraft: initialDraft, unfolded: unfolded)
+        }
+    }
+
+    static func openers(_ shown: some Collection<ChatMessage>) -> Set<UUID> {
+        var found: Set<UUID> = [], previous: ChatMessage?
+        for message in shown where message.role != .system {
+            let trigger = message.metadata[TurnKey.forUser]
+            if message.role == .assistant,
+               previous?.role != .assistant || previous?.authorID != message.authorID ||
+               message.metadata["herdrTeamEntry"] != nil || (trigger != nil && trigger != previous?.metadata[TurnKey.forUser]) {
+                found.insert(message.id)
+            }
+            previous = message
+        }
+        return found
+    }
+
+    /// Maps each user question id to the first assistant message whose `replyToID` targets it.
+    static func answerByQuestionID(_ shown: some Collection<ChatMessage>) -> [UUID: ChatMessage] {
+        var map: [UUID: ChatMessage] = [:]
+        for message in shown where message.role == .assistant {
+            guard let questionID = message.replyToID, map[questionID] == nil else { continue }
+            map[questionID] = message
+        }
+        return map
+    }
+
+    /// Reuses the cached map and overlays any late `replyToID` assigned in place on recent tail turns.
+    static func answerMap(cached: [UUID: ChatMessage], tail: ArraySlice<ChatMessage>) -> [UUID: ChatMessage] {
+        var extra: [UUID: ChatMessage]?
+        for message in tail where message.role == .assistant {
+            guard let questionID = message.replyToID, cached[questionID] == nil else { continue }
+            if extra == nil { extra = cached }
+            if extra?[questionID] == nil { extra?[questionID] = message }
+        }
+        return extra ?? cached
+    }
+
+    /// User message IDs strictly after the latest assistant reply (excluding old pre-migration messages).
+    static func awaitingAnswerIDs(_ shown: [ChatMessage]) -> Set<UUID> {
+        let start = shown.lastIndex(where: { $0.role == .assistant }).map { $0 + 1 } ?? 0
+        guard start < shown.count else { return [] }
+        return Set(shown[start...].compactMap { $0.role == .user ? $0.id : nil })
+    }
+}
+
+struct PooledChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.compactWorkspace) private var compact
-    @EnvironmentObject private var store: AppStore; @ObservedObject var bot: Bot
+    @Environment(\.pooledHostActive) private var hostActive
+    @ObservedObject var relay: StoreRelay
+    let bot: Bot
     private let initialDraft: String
     @State private var activeBotID: UUID
     @State private var headerWidth: CGFloat = .infinity
@@ -17,8 +80,11 @@ struct ChatView: View {
     @Environment(\.workspaceApprovals) private var approvalInboxes
     @Environment(\.visibleWorkspaceDetails) private var windowVisibility
     @Environment(\.grokHistoryExpanded) private var historyExpanded
-    /// `unfolded`: cards that start unfolded (renders); the app starts every card folded.
-    init(bot: Bot, initialDraft: String = "", unfolded: Set<UUID> = []) {
+
+    private var store: AppStore { relay.store }
+
+    init(relay: StoreRelay, bot: Bot, initialDraft: String = "", unfolded: Set<UUID> = []) {
+        self.relay = relay
         self.bot = bot
         self.initialDraft = initialDraft
         _activeBotID = State(initialValue: bot.id)
@@ -151,8 +217,8 @@ struct ChatView: View {
                                 store.composerFocus = bot.id
                             }
                         }
-                        let openers = Self.openers(page)
-                        let answers = Self.answerMap(cached: queue.answerByQuestionID, tail: shown.suffix(4))
+                        let openers = ChatView.openers(page)
+                        let answers = ChatView.answerMap(cached: queue.answerByQuestionID, tail: shown.suffix(4))
                         let awaitingAnswerIDs = queue.awaitingAnswerIDs
                         if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
                         let lastShownIndex = shown.isEmpty ? nil : shown.count - 1
@@ -228,7 +294,23 @@ struct ChatView: View {
                 }
                 store.refreshSuggestion(for: bot, opened: true) }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                if bot.backend == .herdr, store.launchWorkEnabled { store.herdrChatReturned(bot) }
+                if hostActive, bot.backend == .herdr, store.launchWorkEnabled { store.herdrChatReturned(bot) }
+            }
+            .onChange(of: hostActive, initial: true) { _, active in
+                viewport.setPoolActive(active)
+                if active {
+                    let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
+                    viewport.syncForPoolReveal(order: queue.order, model: store.chatScroll, rows: queue.transcript, revision: bot.historyRevision, follow: !selection.characters.holdsScroll)
+                    UISmokeProbe.renderedChats.insert(bot.id)
+                    if bot.backend == .herdr, store.launchWorkEnabled {
+                        Task { await store.refreshHerdrAgentReading(for: bot) }
+                        Task { await store.herdrChatShown(bot) }
+                    }
+                    store.refreshSuggestion(for: bot, opened: true)
+                } else {
+                    terminal = nil
+                    highlightedMessageID = nil
+                }
             }
             .onDisappear { viewport.cancelOpeningExpansion() }
     }
@@ -264,47 +346,6 @@ struct ChatView: View {
         return openers.contains(message.id) ? bot : nil
     }
 
-    static func openers(_ shown: some Collection<ChatMessage>) -> Set<UUID> {
-        var found: Set<UUID> = [], previous: ChatMessage?
-        for message in shown where message.role != .system {
-            let trigger = message.metadata[TurnKey.forUser]
-            if message.role == .assistant,
-               previous?.role != .assistant || previous?.authorID != message.authorID ||
-               message.metadata["herdrTeamEntry"] != nil || (trigger != nil && trigger != previous?.metadata[TurnKey.forUser]) {
-                found.insert(message.id)
-            }
-            previous = message
-        }
-        return found
-    }
-
-    /// Maps each user question id to the first assistant message whose `replyToID` targets it.
-    static func answerByQuestionID(_ shown: some Collection<ChatMessage>) -> [UUID: ChatMessage] {
-        var map: [UUID: ChatMessage] = [:]
-        for message in shown where message.role == .assistant {
-            guard let questionID = message.replyToID, map[questionID] == nil else { continue }
-            map[questionID] = message
-        }
-        return map
-    }
-
-    /// Reuses the cached map and overlays any late `replyToID` assigned in place on recent tail turns.
-    static func answerMap(cached: [UUID: ChatMessage], tail: ArraySlice<ChatMessage>) -> [UUID: ChatMessage] {
-        var extra: [UUID: ChatMessage]?
-        for message in tail where message.role == .assistant {
-            guard let questionID = message.replyToID, cached[questionID] == nil else { continue }
-            if extra == nil { extra = cached }
-            if extra?[questionID] == nil { extra?[questionID] = message }
-        }
-        return extra ?? cached
-    }
-
-    /// User message IDs strictly after the latest assistant reply (excluding old pre-migration messages).
-    static func awaitingAnswerIDs(_ shown: [ChatMessage]) -> Set<UUID> {
-        let start = shown.lastIndex(where: { $0.role == .assistant }).map { $0 + 1 } ?? 0
-        guard start < shown.count else { return [] }
-        return Set(shown[start...].compactMap { $0.role == .user ? $0.id : nil })
-    }
 
     private func jump(to id: UUID) {
         store.scrollTarget = ChatMessageLocation(conversation: bot.id, message: id)
@@ -364,7 +405,7 @@ struct ChatView: View {
                 if let guidance = store.helperSteeringDrafts[bot.id] {
                     HelperSteeringComposer(draft: guidance, chatID: bot.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
                 } else {
-                    ChatComposerHost(bot: bot, initialDraft: initialDraft, viewport: viewport, jump: jumpToLatest)
+                    ChatComposerHost(relay: relay, bot: bot, initialDraft: initialDraft, viewport: viewport, jump: jumpToLatest)
                 }
             }
         }
@@ -389,17 +430,19 @@ private struct ReleaseNotesExampleButton: View {
 /// Hosts composer text, attachments, and focus state in an isolated subtree so typing keystrokes or
 /// clearing `composerFocus` never invalidates the enclosing transcript rows.
 private struct ChatComposerHost: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    @ObservedObject var relay: StoreRelay
+    let bot: Bot
     @ObservedObject var viewport: ChatViewport
     let jump: JumpToLatestButton
     @State private var draft: String
     @State private var activeBotID: UUID
     @State private var wantsFocus = false
 
+    private var store: AppStore { relay.store }
     private var intake: AttachmentIntake { store.attachmentIntake(for: bot.id) }
 
-    init(bot: Bot, initialDraft: String, viewport: ChatViewport, jump: JumpToLatestButton) {
+    init(relay: StoreRelay, bot: Bot, initialDraft: String, viewport: ChatViewport, jump: JumpToLatestButton) {
+        self.relay = relay
         self.bot = bot
         self.viewport = viewport
         self.jump = jump

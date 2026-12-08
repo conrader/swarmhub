@@ -2,14 +2,15 @@ import SwiftUI
 
 /// Compact top-bar button inside SwarmHub.app with live recording indicator and elapsed timer.
 struct MeetingRecorderToolbarButton: View {
-    @EnvironmentObject private var store: AppStore
     @State private var showingPopover = false
 
     var body: some View {
-        MeetingRecorderToolbarButtonBody(
-            recorder: store.meetingRecorder,
-            showingPopover: $showingPopover
-        )
+        StoreAware { relay in
+            MeetingRecorderToolbarButtonBody(
+                recorder: relay.store.meetingRecorder,
+                showingPopover: $showingPopover
+            )
+        }
     }
 }
 

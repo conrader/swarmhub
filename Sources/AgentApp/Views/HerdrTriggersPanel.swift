@@ -3,9 +3,27 @@ import SwiftUI
 /// The server triggers a bot owns: what each watches, whether it is running, what it last saw,
 /// and controls to pause, restart, delete or add one.
 struct HerdrTriggersPanel: View {
-    @EnvironmentObject private var store: AppStore
+    let bot: Bot
+    let server: HerdrServer
+    var inInspector = false
+    var collapsible = false
+    var sharedError: String? = nil
+    var refreshAll = 0
+    var reportConnection: (ScheduleSource, String?) -> Void = { _, _ in }
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrTriggersPanelBody(store: relay.store, bot: bot, server: server, inInspector: inInspector,
+                                   collapsible: collapsible, sharedError: sharedError,
+                                   refreshAll: refreshAll, reportConnection: reportConnection)
+        }
+    }
+}
+
+private struct HerdrTriggersPanelBody: View {
+    let store: AppStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ObservedObject var bot: Bot
+    let bot: Bot
     let server: HerdrServer
     var inInspector = false
     var collapsible = false

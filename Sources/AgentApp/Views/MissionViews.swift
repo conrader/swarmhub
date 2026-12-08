@@ -1,7 +1,17 @@
 import SwiftUI
 
 struct SleepingMissionWarning: View {
-    @EnvironmentObject private var store: AppStore
+    let bot: Bot
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            SleepingMissionWarningBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct SleepingMissionWarningBody: View {
+    let store: AppStore
     let bot: Bot
 
     var body: some View {
@@ -17,13 +27,25 @@ struct SleepingMissionWarning: View {
 
 /// The bot’s mission summary in the Details overview.
 struct MissionStatusView: View {
-    @EnvironmentObject private var store: AppStore
+    let bot: Bot
+    let mission: HerdrClient.ServerMission
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            MissionStatusViewBody(store: relay.store, bot: bot, mission: mission)
+        }
+    }
+}
+
+private struct MissionStatusViewBody: View {
+    @Environment(\.pooledHostActive) private var hostActive
+    let store: AppStore
     let bot: Bot
     let mission: HerdrClient.ServerMission
     @State private var busy = false
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { context in
+        TimelineView(.periodic(from: .now, by: hostActive ? 30 : 86_400)) { context in
             VStack(alignment: .leading, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Mission · \(MissionCopy.status(mission, now: context.date))").font(.caption.weight(.semibold))

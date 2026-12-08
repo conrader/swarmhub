@@ -31,12 +31,20 @@ import AppKit
     @Published var browserBoxWindows: Set<UUID> = []
     /// Window groups share chat selection. A headless store has no attached workspace.
     var focusedWorkspaceWindows: Set<UUID>?
-    @Published var selectedBot: Bot?
+    let workspaceSelection = WorkspaceSelection()
+    lazy var sharedRelay = StoreRelay(store: self)
+    var selectedBot: Bot? {
+        get { workspaceSelection.selectedBot }
+        set { if workspaceSelection.selectedBot !== newValue { workspaceSelection.selectedBot = newValue } }
+    }
     /// The running turn of each conversation, keyed by its id (`AppStore+TurnSlots.swift`).
     @Published var runningTurns: [UUID: ConversationTurn] = [:]
     var turnLimits: TurnLimits
     @Published var recentInboxDecisions: [InboxDecisionReceipt] = []
-    @Published var showOnlyAttention = false
+    var showOnlyAttention: Bool {
+        get { workspaceSelection.showOnlyAttention }
+        set { if workspaceSelection.showOnlyAttention != newValue { workspaceSelection.showOnlyAttention = newValue } }
+    }
     @Published var showingActivity = false
     @Published var showingTodos = false
     /// Live checklist steps for each bot's active turn, keyed by `bot.id`.
@@ -58,7 +66,10 @@ import AppKit
         }
         return liveSteps.values.filter { !$0.isEmpty }.count
     }
-    @Published var inspectorTerminal: TerminalBrowserRequest?
+    var inspectorTerminal: TerminalBrowserRequest? {
+        get { workspaceSelection.inspectorTerminal }
+        set { if workspaceSelection.inspectorTerminal != newValue { workspaceSelection.inspectorTerminal = newValue } }
+    }
 
     func previewInInspector(_ request: TerminalBrowserRequest, fallbackBot: Bot? = nil) {
         if !showOnlyAttention, selectedGroup == nil, selectedBot == nil, let fallbackBot { open(fallbackBot) }
@@ -117,7 +128,10 @@ import AppKit
     var personSettingsModels: [String: HerdrPersonSettings] = [:]
     /// Each direct or group session's last helper listing, its read state, and the helper open in the detail column.
     @Published var herdrHelpers: [HerdrHelperParent: HerdrClient.Helpers] = [:] { didSet { herdrHelpersRevision &+= 1 } }
-    @Published var openHerdrHelper: HerdrHelperSelection?
+    var openHerdrHelper: HerdrHelperSelection? {
+        get { workspaceSelection.openHerdrHelper }
+        set { if workspaceSelection.openHerdrHelper != newValue { workspaceSelection.openHerdrHelper = newValue } }
+    }
     @Published var herdrHelperReads: [HerdrHelperParent: HerdrHelperRead] = [:] { didSet { herdrHelpersRevision &+= 1 } }
     private(set) var herdrHelpersRevision = 0
     @Published var helperRosters: [String: HerdrHelperRoster] = [:]
@@ -259,8 +273,24 @@ import AppKit
     lazy var grokBotPresent: Bool = GrokLocator.live().isPresent
     /// The sidebar column is collapsed (the window has no title bar, so the toggle lives in the sidebar row and the headers).
     @Published var sidebarHidden = false
-    @Published var infoTab = AgentInfoTab.overview { didSet { persistInspectorTab() } }
-    @Published var inspectorTodosScope: InspectorTodosScope = .currentBot { didSet { persistInspectorTodosScope() } }
+    var infoTab: AgentInfoTab {
+        get { workspaceSelection.infoTab }
+        set {
+            if workspaceSelection.infoTab != newValue {
+                workspaceSelection.infoTab = newValue
+                persistInspectorTab()
+            }
+        }
+    }
+    var inspectorTodosScope: InspectorTodosScope {
+        get { workspaceSelection.inspectorTodosScope }
+        set {
+            if workspaceSelection.inspectorTodosScope != newValue {
+                workspaceSelection.inspectorTodosScope = newValue
+                persistInspectorTodosScope()
+            }
+        }
+    }
     @Published var editingBot: Bot?; @Published var errorMessage: String? { didSet { pendingError = nil } }
     var pendingError: DismissedError?
     /// A message the transcript should scroll to after opening a media item or search result.
@@ -274,7 +304,10 @@ import AppKit
     @Published var steerHint: String?
     /// Group chats; `selectedGroup` wins over `selectedBot` in the detail column.
     @Published var groups: [GroupChat] = []
-    @Published var selectedGroup: GroupChat?
+    var selectedGroup: GroupChat? {
+        get { workspaceSelection.selectedGroup }
+        set { if workspaceSelection.selectedGroup !== newValue { workspaceSelection.selectedGroup = newValue } }
+    }
     @Published var showingNewGroup = false
     var migratedGroupNames: [String] = []
     private(set) lazy var attachmentEncoder = AttachmentEncoder(directory: fileURL.deletingLastPathComponent().appending(path: "attachments", directoryHint: .isDirectory))

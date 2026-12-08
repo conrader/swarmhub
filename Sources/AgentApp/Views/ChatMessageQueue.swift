@@ -163,7 +163,17 @@ extension ChatMessage {
 }
 
 struct ChatQueueSummary: View {
-    @EnvironmentObject private var store: AppStore
+    let queue: ChatQueuePresentation
+
+    var body: some View {
+        StoreAware { relay in
+            ChatQueueSummaryBody(store: relay.store, queue: queue)
+        }
+    }
+}
+
+private struct ChatQueueSummaryBody: View {
+    let store: AppStore
     let queue: ChatQueuePresentation
     @State private var expanded = false
 

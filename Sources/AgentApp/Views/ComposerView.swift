@@ -38,6 +38,7 @@ struct ComposerView: View {
     @State private var commandNotice: String?
     @State private var noticeDraft: String?
     @State private var imagePicker = false
+    @Environment(\.pooledHostActive) private var hostActive
     @State private var importing = false; @State private var editorMonitor: Any?; @FocusState private var focused: Bool
     private var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
     private var showsStop: Bool { isStreaming || canStop || isStopping }
@@ -229,6 +230,14 @@ struct ComposerView: View {
                 attach(urls); scoped.forEach { $0.stopAccessingSecurityScopedResource() }
             }
             .onAppear(perform: installEditorMonitor).onDisappear { removeEditorMonitor() }
+            .onChange(of: hostActive) { _, active in
+                if active {
+                    installEditorMonitor()
+                } else {
+                    focused = false
+                    removeEditorMonitor()
+                }
+            }
             .onChange(of: mentionMembers) { removeEditorMonitor(); installEditorMonitor() }
             .onChange(of: todoMentionItems) { removeEditorMonitor(); installEditorMonitor() }
             .onChange(of: text) { _, draft in
@@ -328,9 +337,9 @@ struct ComposerView: View {
     /// Intercept menu keys before NSTextView uses them for caret movement, tabbing
     /// or newline insertion. Text paste and input-method composition stay in the editor.
     private func installEditorMonitor() {
-        guard editorMonitor == nil else { return }
+        guard hostActive, editorMonitor == nil else { return }
         editorMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard focused, event.window?.isKeyWindow == true, let editor = event.window?.firstResponder as? NSTextView,
+            guard hostActive, focused, event.window?.isKeyWindow == true, let editor = event.window?.firstResponder as? NSTextView,
                   !editor.hasMarkedText() else { return event }
             let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if modifiers.isEmpty, let choice = slashMenu.selection(for: text) {

@@ -1,7 +1,21 @@
 import SwiftUI
 
 struct HerdrHelperModelSection: View {
-    @EnvironmentObject private var store: AppStore
+    let bot: Bot
+    let server: HerdrServer
+    let templates: [HerdrClient.Template]
+    var approvalsOnly = false
+    var preset: HerdrClient.BotAgentSettings? = nil
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrHelperModelSectionBody(store: relay.store, bot: bot, server: server, templates: templates, approvalsOnly: approvalsOnly, preset: preset)
+        }
+    }
+}
+
+private struct HerdrHelperModelSectionBody: View {
+    let store: AppStore
     let bot: Bot
     let server: HerdrServer
     let templates: [HerdrClient.Template]
@@ -277,7 +291,20 @@ struct HerdrHelperModelSection: View {
 }
 
 private struct HelperModelPicker: View {
-    @EnvironmentObject private var store: AppStore
+    let server: HerdrServer
+    let template: HerdrClient.Template
+    @Binding var model: String
+    var preset: [HerdrClient.Template.Model]? = nil
+
+    var body: some View {
+        StoreAware { relay in
+            HelperModelPickerBody(store: relay.store, server: server, template: template, model: $model, preset: preset)
+        }
+    }
+}
+
+private struct HelperModelPickerBody: View {
+    let store: AppStore
     let server: HerdrServer
     let template: HerdrClient.Template
     @Binding var model: String

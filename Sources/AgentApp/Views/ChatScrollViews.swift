@@ -60,6 +60,7 @@ import SwiftUI
     private var order: [UUID] = []
     private var openingExpandTask: Task<Void, Never>?
     private var openingExpandToken = 0
+    private var isPoolActive = true
     private var needsOpen = true
     /// The opening page is sized from estimated row heights; if the rows turn out shorter, it grows (rarely).
     private var fitting = false
@@ -681,13 +682,43 @@ import SwiftUI
         return true
     }
 
+    func setPoolActive(_ active: Bool) {
+        guard isPoolActive != active else { return }
+        isPoolActive = active
+        if active {
+            scheduleOpeningExpansionIfNeeded()
+        } else {
+            cancelOpeningExpansion()
+        }
+    }
+
+    func syncForPoolReveal(order: [UUID], model: ChatScrollModel, rows: [ChatMessage], revision: Int?, follow: Bool) {
+        guard let conversation else { return }
+        if self.order != order || self.historyRevision != revision {
+            let delta = order.count - self.order.count
+            show(conversation, order: order, model: model, rows: rows, revision: revision)
+            if delta > 0 {
+                shownCountForArrived = order.count
+                arrived(delta, follow: follow)
+                return
+            }
+        }
+        if follow, model.follows(conversation) {
+            let notAtBottom = hasLater || destination != .latest
+                || (visible.height > 0 && visible.bottom.map { $0 > visible.height + Self.bottomTolerance } == true)
+            if notAtBottom {
+                latest()
+            }
+        }
+    }
+
     func cancelOpeningExpansion() {
         openingExpandTask?.cancel()
         openingExpandTask = nil
     }
 
     private func scheduleOpeningExpansionIfNeeded() {
-        guard mountedRange.lowerBound > range.lowerBound || deferNonTailTextViews, openingExpandTask == nil else { return }
+        guard isPoolActive, mountedRange.lowerBound > range.lowerBound || deferNonTailTextViews, openingExpandTask == nil else { return }
         let targetConversation = conversation
         if let targetConversation { model?.setOpeningExpansion(true, for: targetConversation) }
         openingExpandToken &+= 1
@@ -954,9 +985,34 @@ struct HistoryPageButton: View {
 }
 
 struct JumpToLatestButton: View {
-    @ObservedObject var scroll: ChatScrollModel
+    @Environment(\.storeRelay) private var envRelay
+    let scroll: ChatScrollModel
     let conversationID: UUID
     var hasLater: Bool = false
+    let action: () -> Void
+    var body: some View {
+        if envRelay != nil {
+            JumpToLatestLabel(scroll: scroll, conversationID: conversationID, hasLater: hasLater, action: action)
+        } else {
+            ObservedJumpToLatestButton(scroll: scroll, conversationID: conversationID, hasLater: hasLater, action: action)
+        }
+    }
+}
+
+private struct ObservedJumpToLatestButton: View {
+    @ObservedObject var scroll: ChatScrollModel
+    let conversationID: UUID
+    let hasLater: Bool
+    let action: () -> Void
+    var body: some View {
+        JumpToLatestLabel(scroll: scroll, conversationID: conversationID, hasLater: hasLater, action: action)
+    }
+}
+
+private struct JumpToLatestLabel: View {
+    let scroll: ChatScrollModel
+    let conversationID: UUID
+    let hasLater: Bool
     let action: () -> Void
     var body: some View {
         if let label = scroll.jumpLabel(conversationID) ?? (hasLater ? "Jump to latest" : nil) {

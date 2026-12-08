@@ -374,11 +374,11 @@ import Testing
                      syncP50, syncMax))
 
         if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
-            #expect(warmP50 < 220.0, "Warm bot switch p50 \(warmP50)ms exceeded 220ms budget")
-            #expect(warmP95 < 360.0, "Warm bot switch p95 \(warmP95)ms exceeded 360ms budget")
-            #expect(warmMax < 500.0, "Warm bot switch max \(warmMax)ms exceeded 500ms budget")
-            #expect(coldP50 < 250.0, "Cold bot switch p50 \(coldP50)ms exceeded 250ms budget")
-            #expect(coldMax < 500.0, "Cold bot switch max \(coldMax)ms exceeded 500ms budget")
+            #expect(warmP50 < 40.0, "Warm bot switch p50 \(warmP50)ms exceeded 40ms budget")
+            #expect(warmP95 < 80.0, "Warm bot switch p95 \(warmP95)ms exceeded 80ms budget")
+            #expect(warmMax < 120.0, "Warm bot switch max \(warmMax)ms exceeded 120ms budget")
+            #expect(coldP50 < 200.0, "Cold bot switch p50 \(coldP50)ms exceeded 200ms budget")
+            #expect(coldMax < 350.0, "Cold bot switch max \(coldMax)ms exceeded 350ms budget")
         }
     }
 
@@ -829,5 +829,224 @@ import Testing
 
         ticker.remove(ObjectIdentifier(token))
         #expect(ticker.timerInterval == 0)
+    }
+
+    @Test func warmPoolLRUEvictionAndDeletionCleanupHasZeroLeaks() async throws {
+        let store = AppStore(
+            storeURL: temporaryStore(),
+            autoStart: false,
+            readOnly: true,
+            keyStore: InMemoryKeyStore(),
+            defaults: isolatedDefaults()
+        )
+        store.grokBotPresent = false
+        store.showInfo = true
+        let total = WarmBotPoolController.capacity + 4
+
+        struct PoolHarness: View {
+            @ObservedObject var controller: WarmBotPoolController
+            let store: AppStore
+            var body: some View {
+                let bot = store.selectedBot
+                HStack(spacing: 0) {
+                    WarmChatPoolRepresentable(controller: controller, store: store, activeBot: bot)
+                    WarmInspectorPoolRepresentable(
+                        controller: controller,
+                        store: store,
+                        activeBot: bot,
+                        infoTab: store.infoTab,
+                        isVisible: bot != nil
+                    )
+                }
+                .environment(\.storeRelay, store.sharedRelay)
+                .environmentObject(store)
+                .defaultAppStorage(store.defaults)
+                .frame(width: 1000, height: 640)
+            }
+        }
+
+        let controller = WarmBotPoolController()
+        let host = NSHostingView(rootView: PoolHarness(controller: controller, store: store))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 640),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.orderFrontRegardless()
+        defer {
+            controller.tearDownAll()
+            window.contentView = nil
+            window.close()
+        }
+
+        weak var weakEvicted0: Bot?
+        weak var weakEvicted1: Bot?
+        weak var weakDeletedWarm: Bot?
+        weak var weakDeletedActive: Bot?
+        var evicted0ID = UUID()
+        var evicted1ID = UUID()
+        var warmTargetID = UUID()
+        var activeTargetID = UUID()
+
+        func populateAndExercise() {
+            var created: [Bot] = []
+            for i in 0..<total {
+                let bot = Bot(name: "Pool-\(i)", backend: .mock, messages: [
+                    ChatMessage(role: .user, content: "Hello \(i)"),
+                    ChatMessage(role: .assistant, content: "Reply \(i)", turnState: .finished)
+                ])
+                created.append(bot)
+            }
+            store.bots = created
+            evicted0ID = created[0].id
+            evicted1ID = created[1].id
+            warmTargetID = created[total - 3].id
+            activeTargetID = created[total - 1].id
+            weakEvicted0 = created[0]
+            weakEvicted1 = created[1]
+            weakDeletedWarm = created[total - 3]
+            weakDeletedActive = created[total - 1]
+
+            for bot in created {
+                store.open(bot, remember: false)
+                window.displayIfNeeded()
+                host.layoutSubtreeIfNeeded()
+                CATransaction.flush()
+            }
+        }
+
+        populateAndExercise()
+
+        #expect(controller.cachedChatCount == WarmBotPoolController.capacity)
+        #expect(controller.cachedInspectorCount == WarmBotPoolController.capacity)
+        #expect(!controller.cachedBotIDs.contains(evicted0ID))
+        #expect(!controller.cachedBotIDs.contains(evicted1ID))
+        #expect(controller.isChatActive(activeTargetID))
+        #expect(controller.isInspectorActive(activeTargetID))
+
+        // Drop store references to evicted bots 0 & 1; the pool must have already released them.
+        store.bots.removeAll { $0.id == evicted0ID || $0.id == evicted1ID }
+        try await Task.sleep(for: .milliseconds(20))
+        window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        #expect(weakEvicted0 == nil, "LRU-evicted bot 0 leaked a strong reference")
+        #expect(weakEvicted1 == nil, "LRU-evicted bot 1 leaked a strong reference")
+
+        // Delete a warm hidden bot -> immediate eviction via store.$bots reconciliation & zero leak.
+        if let warmBot = store.bots.first(where: { $0.id == warmTargetID }) {
+            store.delete(warmBot)
+        }
+        #expect(!controller.cachedBotIDs.contains(warmTargetID))
+        try await Task.sleep(for: .milliseconds(20))
+        window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        #expect(weakDeletedWarm == nil, "Deleted warm bot leaked a strong reference")
+
+        // Delete the currently active pooled bot -> evicts cleanly and advances without crashing.
+        if let activeBot = store.bots.first(where: { $0.id == activeTargetID }) {
+            store.delete(activeBot)
+        }
+        #expect(!controller.cachedBotIDs.contains(activeTargetID))
+        #expect(!controller.isChatActive(activeTargetID))
+        #expect(!controller.isInspectorActive(activeTargetID))
+        try await Task.sleep(for: .milliseconds(20))
+        window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        #expect(weakDeletedActive == nil, "Deleted active pooled bot leaked a strong reference")
+    }
+
+    @Test func warmPoolHiddenUpdatesPreserveBottomPinningAndIsolateBroadcasts() async throws {
+        let store = AppStore(
+            storeURL: temporaryStore(),
+            autoStart: false,
+            readOnly: true,
+            keyStore: InMemoryKeyStore(),
+            defaults: isolatedDefaults()
+        )
+        store.grokBotPresent = false
+        store.showInfo = true
+
+        func makeMessages(prefix: String, count: Int) -> [ChatMessage] {
+            (0..<count).map { idx in
+                ChatMessage(
+                    role: idx.isMultiple(of: 2) ? .user : .assistant,
+                    content: "\(prefix) message #\(idx) with markdown **bold** and `code`.",
+                    turnState: idx.isMultiple(of: 2) ? nil : .finished
+                )
+            }
+        }
+
+        let botA = Bot(name: "Alpha", backend: .mock, messages: makeMessages(prefix: "Alpha", count: 80))
+        let botB = Bot(name: "Beta", backend: .mock, messages: makeMessages(prefix: "Beta", count: 80))
+        store.bots = [botA, botB]
+        let initialLastA = try #require(botA.messages.last?.id)
+        let lastB = try #require(botB.messages.last?.id)
+        store.open(botA, remember: false)
+
+        let (host, window) = Self.mountContentWindow(for: store)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        // Verify StoreRelay suppresses unrelated broadcasts while hidden and catches up on reveal.
+        let hiddenRelay = StoreRelay(store: store, bot: botA, active: false)
+        var relayEmissions = 0
+        let cancellable = hiddenRelay.objectWillChange.sink { _ in relayEmissions += 1 }
+        defer { cancellable.cancel() }
+        store.objectWillChange.send()
+        botB.objectWillChange.send()
+        store.chatScroll.objectWillChange.send()
+        #expect(relayEmissions == 0, "Hidden StoreRelay must suppress unrelated broadcasts")
+        let revealOutcome = hiddenRelay.setActive(true)
+        #expect(revealOutcome.synced)
+        #expect(relayEmissions == 1)
+
+        // Wait for Bot A's initial bottom row to appear and verify draft isolation.
+        let deadline1 = ContinuousClock.now.advanced(by: .seconds(10))
+        while !Self.ready(host, row: initialLastA) {
+            try #require(ContinuousClock.now < deadline1)
+            try await Task.sleep(for: .milliseconds(2))
+            window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        }
+        #expect(store.chatScroll.follows(botA.id))
+        store.drafts.set("unsent draft for alpha", for: botA.id)
+
+        // Switch to Bot B and settle so Bot A moves to warm hidden pool.
+        store.openAndFocusComposer(.bot(botB))
+        let deadline2 = ContinuousClock.now.advanced(by: .seconds(10))
+        while !Self.ready(host, row: lastB) {
+            try #require(ContinuousClock.now < deadline2)
+            try await Task.sleep(for: .milliseconds(2))
+            window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        }
+        #expect(!Self.ready(host, row: initialLastA), "Hidden Bot A rows should no longer be visible while Bot B is active")
+
+        // While Bot A is hidden in the pool, new messages arrive on A.
+        var appendedLastID = UUID()
+        for idx in 1...3 {
+            let newMsg = ChatMessage(
+                role: .assistant,
+                content: "Alpha arrived while hidden #\(idx)",
+                turnState: .finished
+            )
+            botA.messages.append(newMsg)
+            appendedLastID = newMsg.id
+        }
+        store.chatScroll.arrived(botA.id, count: 3)
+
+        // Return to Bot A -> newly arrived message must render cleanly and remain pinned to bottom.
+        store.openAndFocusComposer(.bot(botA))
+        window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        let deadline3 = ContinuousClock.now.advanced(by: .seconds(10))
+        while !Self.ready(host, row: appendedLastID) {
+            try #require(ContinuousClock.now < deadline3, "Timed out waiting for newly arrived message on revealed warm bot")
+            try await Task.sleep(for: .milliseconds(2))
+            window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        }
+        #expect(store.chatScroll.follows(botA.id), "Warm bot previously at bottom should stay pinned to bottom after receiving messages while hidden")
+        #expect(store.drafts.text(for: botA.id) == "unsent draft for alpha")
+        #expect(!Self.ready(host, row: lastB))
     }
 }

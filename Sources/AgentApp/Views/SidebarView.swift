@@ -239,7 +239,7 @@ struct SidebarView: View {
     /// helper's row is the selected one.
     @ViewBuilder private func row(_ bot: Bot, groups: [SidebarSessionGroup]) -> some View {
         SidebarBotSessions(bot: bot, groups: groups) { headerInset in
-            BotRow(bot: bot, drafts: store.drafts, selected: !store.showOnlyAttention && selection == bot && store.selectedGroup == nil && store.openHerdrHelper?.botID != bot.id, botToDelete: $botToDelete, askNewSection: { sectionPrompt = .new($0) }, headerInset: headerInset)
+            BotRow(bot: bot, drafts: store.drafts, botToDelete: $botToDelete, askNewSection: { sectionPrompt = .new($0) }, headerInset: headerInset)
         }
     }
 }

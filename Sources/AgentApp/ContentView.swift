@@ -13,6 +13,7 @@ struct ContentView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
     @Environment(\.controlActiveState) private var windowActivity
+    @StateObject private var warmPool = WarmBotPoolController()
     @State private var readingWindow = UUID()
     @State private var pendingCommand: AppCommand?
     private struct DecisionTerminal: Identifiable {
@@ -66,6 +67,18 @@ struct ContentView: View {
 
     private func workspace(detailsVisible: Bool, compact: Bool) -> some View {
         let sidebarHidden = compact ? store.compactPane != .sidebar : store.sidebarHidden
+        let activeBot = store.selectedBot
+        let activeGroup = store.selectedGroup
+        let activeHelper = (!store.showOnlyAttention && activeGroup == nil && activeBot != nil)
+            ? store.openHerdrHelper.flatMap { $0.botID == activeBot?.id ? $0 : nil }
+            : nil
+        let directBot: Bot? = (!store.showOnlyAttention && activeGroup == nil && activeHelper == nil) ? activeBot : nil
+        let hasDetail = store.showOnlyAttention || activeGroup != nil || activeBot != nil
+        let hasInspector = store.showOnlyAttention
+            ? (activeGroup != nil || activeBot != nil || store.inspectorTerminal != nil)
+            : (activeGroup != nil || activeBot != nil)
+        let inspectorPresented = hasInspector && detailsVisible
+        let botInspectorVisible = inspectorPresented && store.inspectorTerminal == nil && activeGroup == nil && activeBot != nil
         // App commands and pane buttons own the preference. A split view can report
         // a temporary collapse while resizing, even after the window has widened.
         return NavigationSplitView(columnVisibility: .constant(sidebarHidden ? .detailOnly : .all)) {
@@ -77,30 +90,45 @@ struct ContentView: View {
         } detail: {
             VStack(spacing: 0) {
                 Group {
-                    if store.showOnlyAttention {
-                        let hasInspector = store.selectedGroup != nil || store.selectedBot != nil || store.inspectorTerminal != nil
-                        WorkspaceActivityView(attentionOnly: true)
-                            .frame(minWidth: ChromeMetrics.chatWidthWithInspector)
-                            .rightColumn(isPresented: hasInspector && detailsVisible, expandable: store.inspectorTerminal != nil) {
-                                inspector {
-                                    if let group = store.selectedGroup { GroupInfoPanel(group: group) }
-                                    else if let bot = store.selectedBot { InfoPanel(bot: bot) }
+                    if hasDetail {
+                        ZStack {
+                            if directBot != nil || warmPool.hasChatHosts {
+                                WarmChatPoolRepresentable(controller: warmPool, store: store, activeBot: directBot)
+                                    .opacity(directBot == nil ? 0 : 1)
+                                    .allowsHitTesting(directBot != nil)
+                                    .accessibilityHidden(directBot == nil)
+                            }
+                            if store.showOnlyAttention {
+                                WorkspaceActivityView(attentionOnly: true)
+                            } else if let group = activeGroup {
+                                GroupChatView(group: group, initialDraft: store.drafts.text(for: group.id)).id(group.id)
+                            } else if let bot = activeBot, let helper = activeHelper {
+                                // One of the bot's helper agents, read-only, in place of its chat.
+                                Group {
+                                    if let native = helper.native {
+                                        NativeSessionView(bot: bot, selection: helper, native: native)
+                                    } else {
+                                        HerdrHelperView(bot: bot, selection: helper)
+                                    }
+                                }.id(helper)
+                            }
+                        }
+                        .frame(minWidth: ChromeMetrics.chatWidthWithInspector)
+                        .rightColumn(isPresented: inspectorPresented, expandable: store.inspectorTerminal != nil) {
+                            inspector {
+                                if let group = activeGroup {
+                                    GroupInfoPanel(group: group)
+                                } else if let bot = activeBot {
+                                    WarmInspectorPoolRepresentable(
+                                        controller: warmPool,
+                                        store: store,
+                                        activeBot: bot,
+                                        infoTab: store.infoTab,
+                                        isVisible: botInspectorVisible
+                                    )
                                 }
                             }
-                    } else if let group = store.selectedGroup {
-                        GroupChatView(group: group, initialDraft: store.drafts.text(for: group.id)).id(group.id).frame(minWidth: ChromeMetrics.chatWidthWithInspector).rightColumn(isPresented: detailsVisible, expandable: store.inspectorTerminal != nil) { inspector { GroupInfoPanel(group: group) } }
-                    } else if let bot = store.selectedBot, let helper = store.openHerdrHelper, helper.botID == bot.id {
-                        // One of the bot's helper agents, read-only, in place of its chat.
-                        Group {
-                            if let native = helper.native {
-                                NativeSessionView(bot: bot, selection: helper, native: native)
-                            } else {
-                                HerdrHelperView(bot: bot, selection: helper)
-                            }
-                        }.id(helper).frame(minWidth: ChromeMetrics.chatWidthWithInspector)
-                            .rightColumn(isPresented: detailsVisible, expandable: store.inspectorTerminal != nil) { inspector { InfoPanel(bot: bot) } }
-                    } else if let bot = store.selectedBot {
-                        ChatView(bot: bot, initialDraft: store.drafts.text(for: bot.id)).frame(minWidth: ChromeMetrics.chatWidthWithInspector).rightColumn(isPresented: detailsVisible, expandable: store.inspectorTerminal != nil) { inspector { InfoPanel(bot: bot) } }
+                        }
                     } else {
                         SetupEmptyState()
                             .overlay(alignment: .topLeading) {
@@ -123,6 +151,12 @@ struct ContentView: View {
                     }
                     .layoutPriority(1)
                 }
+            }
+            .onChange(of: botInspectorVisible) { _, visible in
+                if !visible { warmPool.setInspectorVisible(false) }
+            }
+            .onChange(of: hasDetail) { _, active in
+                if !active { warmPool.deactivateAll() }
             }
             .disabled(store.storeRestoreOffer != nil).ignoresSafeArea(.container, edges: .top)
             .overlay(alignment: .top) { StoreRestorePrompt() }
@@ -163,10 +197,14 @@ struct ContentView: View {
         .preferredColorScheme(sampleBot == nil ? workspaceColorScheme : previewColorScheme ?? workspaceColorScheme)
         .environment(\.timeZone, store.personDisplayZone)
         .environment(\.appStoreRef, store.storeRef)
+        .environment(\.storeRelay, store.sharedRelay)
         .onChange(of: windowActivity, initial: true) { _, activity in
             store.workspaceFocusChanged(readingWindow, focused: activity == .key)
         }
-        .onDisappear { store.workspaceFocusChanged(readingWindow, focused: false) }
+        .onDisappear {
+            warmPool.tearDownAll()
+            store.workspaceFocusChanged(readingWindow, focused: false)
+        }
         .task { if store.storeRestoreOffer == nil { continueLaunch() } }
         .onChange(of: store.storeRestoreOffer) { _, offer in
             if offer == nil { continueLaunch() }

@@ -22,22 +22,23 @@ struct HerdrSkillsSection: View {
 /// alone, and says so. When one of the bot's projects on that server has a library of its own, the panel offers the
 /// choice between the two (`HerdrLibraryScopePicker`).
 struct HerdrSkillsPanel: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
     /// Renders and tests show a state without a server: of the switch list, of the shared library, of a project's own.
     var preset: HerdrSkillsModel? = nil
     var library: HerdrLibraryModel? = nil
     var scoped: HerdrLibraryModel? = nil
     var body: some View {
-        let server = store.herdrServer(for: bot)
-        HerdrSkillsPanelBody(bot: bot, server: server, shared: library ?? (preset == nil ? store.herdrLibraryModel(for: server) : .olderServer),
-                             legacy: preset ?? store.herdrSkillsModel(for: server), projects: store.herdrProjectsModel(for: server), scoped: scoped)
+        BotStoreAware(bot: bot) { relay in
+            let server = relay.store.herdrServer(for: bot)
+            HerdrSkillsPanelBody(store: relay.store, bot: bot, server: server, shared: library ?? (preset == nil ? relay.store.herdrLibraryModel(for: server) : .olderServer),
+                                 legacy: preset ?? relay.store.herdrSkillsModel(for: server), projects: relay.store.herdrProjectsModel(for: server), scoped: scoped)
+        }
     }
 }
 
 private struct HerdrSkillsPanelBody: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let store: AppStore
+    let bot: Bot
     let server: HerdrServer
     @ObservedObject var shared: HerdrLibraryModel
     @ObservedObject var legacy: HerdrSkillsModel
@@ -83,10 +84,22 @@ private struct HerdrSkillsPanelBody: View {
 /// programs the library is shared with, a search field, one switch per skill, what the last switch and sync did, and
 /// sharing with another agent program behind an explicit confirmation.
 struct HerdrSkillsContent: View {
-    @EnvironmentObject private var store: AppStore
+    let model: HerdrSkillsModel
+    let server: HerdrServer
+    let listHeight: CGFloat?
+    var inInspector = false
+
+    var body: some View {
+        StoreAware { relay in
+            HerdrSkillsContentBody(store: relay.store, model: model, server: server, listHeight: listHeight, inInspector: inInspector)
+        }
+    }
+}
+
+private struct HerdrSkillsContentBody: View {
+    let store: AppStore
     @ObservedObject var model: HerdrSkillsModel
     let server: HerdrServer
-    /// Settings keeps the list in a box of this height; nil lets it grow (the Details panel scrolls as a whole).
     let listHeight: CGFloat?
     var inInspector = false
     @State private var showSharing = false

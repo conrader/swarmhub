@@ -18,7 +18,18 @@ struct HerdrReplyFiles: View {
 }
 
 private struct HerdrMemoryProposalCard: View {
-    @EnvironmentObject private var store: AppStore
+    let serverID: String
+    let journalID: Int
+
+    var body: some View {
+        StoreAware { relay in
+            HerdrMemoryProposalCardBody(store: relay.store, serverID: serverID, journalID: journalID)
+        }
+    }
+}
+
+private struct HerdrMemoryProposalCardBody: View {
+    let store: AppStore
     let serverID: String
     let journalID: Int
     @State private var proposal: HerdrClient.MemoryProposal?
@@ -207,7 +218,19 @@ final class PublishedLocalFile {
 }
 
 private struct PublishedResultRow: View {
-    @EnvironmentObject private var store: AppStore
+    let messageID: UUID
+    let serverID: String
+    let item: HerdrPublishedResult
+
+    var body: some View {
+        StoreAware { relay in
+            PublishedResultRowBody(store: relay.store, messageID: messageID, serverID: serverID, item: item)
+        }
+    }
+}
+
+private struct PublishedResultRowBody: View {
+    let store: AppStore
     let messageID: UUID
     let serverID: String
     let item: HerdrPublishedResult

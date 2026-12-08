@@ -3,7 +3,7 @@ import SwiftUI
 enum ScheduleSource { case routines, checkins, triggers }
 
 struct ScheduleSections: View {
-    @ObservedObject var bot: Bot
+    let bot: Bot
     let server: HerdrServer
     @State private var failures: [ScheduleSource: String] = [:]
     @State private var refresh = 0
