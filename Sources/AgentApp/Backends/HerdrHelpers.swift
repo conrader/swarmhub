@@ -369,7 +369,6 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
     var runningRange = 0...16
     var stopAfterRange = 5...86_400
     var stopUnansweredRange = 60...604_800
-    var review: HerdrHelperPolicy.Tier? = nil
 
     init() {}
 
@@ -384,13 +383,11 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
         if let range = settings.bounds?.stopUnansweredAfterSeconds, range.min <= range.max { stopUnansweredRange = range.min...range.max }
         stopUnansweredSeconds = (settings.policy?.stopUnansweredAfterSeconds ?? settings.bounds?.stopUnansweredAfterSeconds?.default)
             .map { min(max($0, stopUnansweredRange.lowerBound), stopUnansweredRange.upperBound) }
-        review = settings.policy?.review
     }
 
     var policy: HerdrHelperPolicy {
         HerdrHelperPolicy(maxRunning: maxRunning, stopAfterSeconds: stopAfterSeconds, stopUnansweredAfterSeconds: stopUnansweredSeconds,
-                          difficulties: tiers.filter { !$0.value.template.isEmpty && !$0.value.model.isEmpty },
-                          review: review)
+                          difficulties: tiers.filter { !$0.value.template.isEmpty && !$0.value.model.isEmpty })
     }
 
     /// A difficulty with a template but no model yet cannot be saved.

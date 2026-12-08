@@ -121,12 +121,12 @@ async fn save(State(w): State<Workspace>, body: Bytes) -> Response {
     let Some(mut policy) = Policy::parse(&body) else {
         return refused(StatusCode::UNPROCESSABLE_ENTITY, SHAPE);
     };
-    keep_unsent(&body, &mut policy, w.history.file());
     match unfit(&w, &policy).await {
         Ok(None) => {}
         Ok(Some(problem)) => return refused(StatusCode::UNPROCESSABLE_ENTITY, &problem),
         Err(failure) => return failure.into_response(),
     }
+    keep_unsent(&body, &mut policy, w.history.file());
     if policy.save(w.history.file()).is_err() {
         return refused(
             StatusCode::INTERNAL_SERVER_ERROR,
