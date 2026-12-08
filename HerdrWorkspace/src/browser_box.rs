@@ -171,18 +171,53 @@ pub(crate) fn not_holder(holder: Option<&crate::bots::Bot>) -> String {
     }
 }
 
-/// Whether a launch gets the browser tool: the launch has MCP tools and is the agent of the bot that has the
-/// browser (helpers and agents of no bot never get one; `relay` refuses them too). The server's switch does
-/// not matter here: with the box off, every call is answered with how to turn it on (`relay::TOOL_OFF`).
+/// Resolves the bot whose Browser Box `launch_key` may use:
+/// - A direct bot launch (`Who::Bot(bot)`) is allowed iff `bot` is the current holder.
+/// - A non-review helper (`Who::Helper`) is allowed iff its owning parent bot is the current holder,
+///   routing the helper to its parent bot's Browser Box.
+/// - `--review` helpers, helpers of non-holder bots, and unknown launches are refused.
+pub(crate) fn browser_bot_for_launch(
+    db: &rusqlite::Connection,
+    data: &Path,
+    launch_key: &str,
+) -> Result<String, String> {
+    let current_holder = holder(db, data).map_err(|_| UNREADABLE.to_string())?;
+    match crate::bots::of_launch(db, launch_key) {
+        Ok(crate::bots::Who::Bot(bot)) => {
+            if current_holder.as_ref().is_some_and(|h| h.id == bot.id) {
+                Ok(bot.id)
+            } else {
+                Err(not_holder(current_holder.as_ref()))
+            }
+        }
+        Ok(crate::bots::Who::Helper) => {
+            if crate::helpers::is_review(db, launch_key) {
+                return Err(relay::REVIEW_HELPER.to_string());
+            }
+            let parent = crate::bots::helper_parent_bot(db, launch_key)
+                .map_err(|_| UNREADABLE.to_string())?;
+            match (parent, &current_holder) {
+                (Some(parent), Some(holder)) if parent.id == holder.id => Ok(parent.id),
+                (Some(_), _) => Err(not_holder(current_holder.as_ref())),
+                (None, _) => Err(relay::HELPERS.to_string()),
+            }
+        }
+        Ok(crate::bots::Who::Nobody) => Err(relay::NOT_A_BOT.to_string()),
+        Err(_) => Err(UNREADABLE.to_string()),
+    }
+}
+
+/// Whether a launch gets the browser tool: the launch has MCP tools and is either the agent of the bot
+/// that holds the browser or a non-review helper spawned by that holder bot (`relay` enforces the same
+/// check live on every connection and call). The server's switch does not matter here: with the box off,
+/// every call is answered with how to turn it on (`relay::TOOL_OFF`).
 pub(crate) fn browser_for(journal: &Path, launch_key: &str) -> bool {
     if std::env::var("SWARMHUB_DISABLE_MCP").as_deref() == Ok("1") {
         return false;
     }
     let data = journal.parent().unwrap_or(Path::new("."));
-    crate::history::connection(journal).is_ok_and(|db| {
-        matches!(crate::bots::of_launch(&db, launch_key), Ok(crate::bots::Who::Bot(bot))
-            if holder(&db, data).is_ok_and(|holder| holder.is_some_and(|h| h.id == bot.id)))
-    })
+    crate::history::connection(journal)
+        .is_ok_and(|db| browser_bot_for_launch(&db, data, launch_key).is_ok())
 }
 
 // MARK: Lifecycle

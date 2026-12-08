@@ -437,6 +437,32 @@ pub(crate) fn of_launch(db: &Connection, key: &str) -> rusqlite::Result<Who> {
     Ok(of_agent(db, &agent)?.map_or(Who::Nobody, |bot| Who::Bot(Box::new(bot))))
 }
 
+/// The registered bot that started this helper launch, if any.
+pub(crate) fn helper_parent_bot(db: &Connection, key: &str) -> rusqlite::Result<Option<Bot>> {
+    let parent: Option<(Option<String>, String)> = db
+        .query_row(
+            "SELECT j.parent_bot_id, h.parent_key
+             FROM helpers h
+             JOIN journal j ON j.id = h.launch
+             WHERE j.launch_key = ?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((parent_bot_id, parent_key)) = parent else {
+        return Ok(None);
+    };
+    if let Some(id) = parent_bot_id.as_deref().filter(|id| !id.is_empty())
+        && let Some(bot) = one(db, id)?
+    {
+        return Ok(Some(bot));
+    }
+    match of_launch(db, &parent_key)? {
+        Who::Bot(bot) => Ok(Some(*bot)),
+        _ => Ok(None),
+    }
+}
+
 /// What the app sends for one bot. A field that is left out keeps its value; a new bot gets the defaults.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

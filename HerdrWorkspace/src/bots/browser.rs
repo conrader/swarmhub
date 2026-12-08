@@ -138,7 +138,7 @@ pub(crate) fn standing(bot: &Bot, holder: Option<&Bot>, cmd: &str) -> String {
     );
     match holder {
         Some(holder) if holder.id == bot.id => {
-            let mut line = "\n- You have a browser: the swarmhub_browser tools (navigate, click, type, screenshot…). It is your own Browser Box; it starts by itself the first time you use it (allow ~30 s). The person can watch or take over from the Desktop tab. If a tool says Browser Box is off, tell them to turn it on in Settings → Servers. If something is off-screen, scroll it into view (or scroll the panel it's in: browser_mouse_move_xy over it, then browser_mouse_wheel); if that's not enough, resize the browser with browser_resize (up to 2560×1600). While the person has taken over, only looking works; when they ask you to go on, browser_take_back ends their take-over.".to_owned();
+            let mut line = "\n- You have a browser: the swarmhub_browser tools (navigate, click, type, screenshot…). It is your own Browser Box; it starts by itself the first time you use it (allow ~30 s). The person can watch or take over from the Desktop tab. If a tool says Browser Box is off, tell them to turn it on in Settings → Servers. If something is off-screen, scroll it into view (or scroll the panel it's in: browser_mouse_move_xy over it, then browser_mouse_wheel); if that's not enough, resize the browser with browser_resize (up to 2560×1600). While the person has taken over, only looking works; when they ask you to go on, browser_take_back ends their take-over. Offload multi-step browser tasks to a helper (`helper start --after \"NEXT STEP\"`), running at most one browser helper at a time so your main chat stays free to respond immediately, accept hand-offs, maintain your todo queue, and give accurate ETAs.".to_owned();
             if bot.main {
                 line.push_str(&main_move);
             }
@@ -263,10 +263,12 @@ mod tests {
         assert!(own.contains("it starts by itself the first time you use it (allow ~30 s)"));
         assert!(own.contains("Desktop tab") && own.contains("Settings → Servers"));
         assert!(own.contains("scroll it into view (or scroll the panel it's in") && own.contains("resize the browser with browser_resize (up to 2560×1600)") && own.contains("browser_take_back"));
+        assert!(own.contains("Offload multi-step browser tasks to a helper (`helper start --after \"NEXT STEP\"`), running at most one browser helper at a time so your main chat stays free to respond immediately, accept hand-offs, maintain your todo queue, and give accurate ETAs."));
         assert!(own.contains("swarmhub-herdr bot browser give \"NAME\"") && own.contains("swarmhub-herdr bot browser take"));
         // Non-main holder does not get move instructions.
         let shop_own = standing(&shop, Some(&shop), "swarmhub-herdr");
         assert!(shop_own.contains("You have a browser: the swarmhub_browser tools"));
+        assert!(shop_own.contains("Offload multi-step browser tasks to a helper"));
         assert!(!shop_own.contains("bot browser give"));
         // Main bot when another bot holds it gets both handoff and move instructions.
         let main_other = standing(&jarvis, Some(&shop), "swarmhub-herdr");

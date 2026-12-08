@@ -97,6 +97,11 @@ pub fn launch() -> Result<(), Error> {
     if is_helper {
         let home = home.as_deref().ok_or("Missing home directory.")?;
         install_helper_hook(home)?;
+        let browser = env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
+            && crate::browser_box::browser_for(&journal, &key);
+        if browser {
+            install_global_browser_mcp(home, path)?;
+        }
     } else {
         if !crate::gemini_agent::bridge_made(&folder) {
             return Err("Antigravity needs a SwarmHub bot workspace.".into());

@@ -5,7 +5,7 @@ use super::{
     Boxes, ChromeTool, Service,
     chrome::{self, Mode},
 };
-use crate::{Workspace, bots::Who};
+use crate::Workspace;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -45,8 +45,9 @@ const PROTOCOLS: [&str; 4] = ["2025-06-18", "2025-03-26", "2024-11-05", "2025-11
 
 const STOPPED: &str = "The browser box stopped during this call; try again.";
 const TOO_LARGE: &str = "The browser's answer was too large (over 4 MiB); ask for a smaller screenshot or a snapshot instead.";
-const HELPERS: &str = "Helpers have no browser yet.";
-const NOT_A_BOT: &str = "This session does not belong to a SwarmHub bot.";
+pub(super) const HELPERS: &str = "Helpers have no browser yet.";
+pub(super) const REVIEW_HELPER: &str = "Review helpers do not have browser access.";
+pub(super) const NOT_A_BOT: &str = "This session does not belong to a SwarmHub bot.";
 const PAUSED: &str = "The person has taken over the browser. Wait, or ask them to hand it back.";
 /// The tool a bot ends the person's take-over with, added to the box's own tools.
 const TAKE_BACK: &str = "browser_take_back";
@@ -88,7 +89,7 @@ pub(crate) const TOOL_OFF: &str =
 const KNOWN_TOOLS: &str = include_str!("tools.json");
 
 /// Who a launch key belongs to: the bot's id, or the refusal to send.
-pub(super) type Lookup = Arc<dyn Fn(&str) -> Result<String, &'static str> + Send + Sync>;
+pub(super) type Lookup = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
 pub(crate) fn socket_path(journal: &Path) -> PathBuf {
     journal.with_file_name("browser.sock")
@@ -288,12 +289,11 @@ fn feed(input: impl io::Read, state: &std::sync::Mutex<ClientState>) {
 
 // MARK: The bridge's side
 
-fn bot_of(who: Option<Who>) -> Result<String, &'static str> {
-    match who {
-        Some(Who::Bot(bot)) => Ok(bot.id),
-        Some(Who::Helper) => Err(HELPERS),
-        _ => Err(NOT_A_BOT),
-    }
+pub(super) fn lookup_for(history: crate::history::History, data: PathBuf) -> Lookup {
+    Arc::new(move |key| {
+        let db = history.db().map_err(|_| super::UNREADABLE.to_string())?;
+        super::browser_bot_for_launch(&db, &data, key)
+    })
 }
 
 /// Opens `browser.sock` next to the journal for the agents' `mcp-browser`.
@@ -309,10 +309,7 @@ pub(crate) fn listen(w: Workspace) -> io::Result<()> {
     let listener = UnixListener::bind(path)?;
     let data = super::data(&w).to_path_buf();
     let boxes = w.browser_boxes.clone();
-    let lookup: Lookup = Arc::new(move |key| {
-        let who = w.history.db().ok().and_then(|db| crate::bots::of_launch(&db, key).ok());
-        bot_of(who)
-    });
+    let lookup = lookup_for(w.history.clone(), data.clone());
     serve_on(listener, lookup, boxes, data);
     Ok(())
 }
@@ -348,7 +345,7 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
     }
     let bot = match serde_json::from_slice::<Hello>(&first) {
         Ok(hello) => lookup(&hello.launch),
-        Err(_) => Err(NOT_A_BOT),
+        Err(_) => Err(NOT_A_BOT.to_string()),
     };
     let bot = match bot {
         Ok(bot) => bot,
