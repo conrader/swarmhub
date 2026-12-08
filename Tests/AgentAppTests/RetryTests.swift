@@ -1,4 +1,5 @@
 import AppKit
+import os
 import SwiftUI
 import Testing
 @testable import AgentApp
@@ -165,6 +166,13 @@ import Testing
         try await Task.sleep(for: .milliseconds(80))
         let sendAgain = try #require(button("Send again", in: host))
         #expect(sendAgain.accessibilityPerformPress?() == true)
+        let title = "Send again (it may arrive twice)"
+        let confirmedText = try await mountedText(host)
+        #expect(confirmedText.contains(title))
+        #expect(incomplete.metadata[TurnKey.retry] == "confirm" && !store.anyTurnRunning)
+        #expect(await backend.calls.all.isEmpty)
+        let confirm = try #require(button(title, in: host))
+        #expect(confirm.accessibilityPerformPress?() == true)
         try await backend.calls.wait { $0.contains("send:Follow up on this") }
         await backend.emit(.token("Clean reply"), .completed)
         await backend.end()
@@ -178,7 +186,7 @@ import Testing
     }
 }
 
-@MainActor @Test func retryOnPartialIncompleteRowClearsStaleContentAndReusesRow() async throws {
+@MainActor @Test func retryOnPartialIncompleteRowConfirmsAndClearsStaleContent() async throws {
     let backend = ScriptedTurnBackend()
     let (store, bot) = steerStore(backend)
     let user = ChatMessage(role: .user, content: "Explain again")
@@ -189,6 +197,11 @@ import Testing
     #expect(TurnStateFooter.text(for: incomplete) == "Incomplete")
     #expect(TurnStateFooter.retryTitle(for: incomplete) == "Send again")
     #expect(store.canRetry(incomplete))
+    #expect(store.needsDuplicateDeliveryConfirmation(incomplete))
+
+    store.retry(incomplete)
+    #expect(incomplete.metadata[TurnKey.retry] == "confirm" && !store.anyTurnRunning, "first tap asks for duplicate-delivery confirmation")
+    #expect(await backend.calls.all.isEmpty)
 
     store.retry(incomplete)
     try await backend.calls.wait { $0.contains("send:Explain again") }
@@ -200,5 +213,82 @@ import Testing
     #expect(incomplete.turnState == .finished)
     #expect(incomplete.content == "Fresh complete answer")
     #expect(incomplete.metadata[TurnKey.why] == nil)
+    #expect(incomplete.metadata[TurnKey.retry] == nil)
     #expect(!store.canRetry(incomplete))
+}
+
+@MainActor @Test func steeredContinuationIncompleteRowIsExcludedFromCanRetry() {
+    let backend = ScriptedTurnBackend()
+    let (store, bot) = steerStore(backend)
+    let user = ChatMessage(role: .user, content: "Original prompt")
+    let part1 = ChatMessage(role: .assistant, content: "First part", metadata: [TurnKey.forUser: user.id.uuidString, TurnKey.part: "1", TurnReplyText.origin: "orig"], turnState: .finished)
+    let steer = ChatMessage(role: .user, content: "Follow this guidance instead", metadata: [SteerKey.steer: "delivered"])
+    let part2 = ChatMessage(role: .assistant, content: "Continued partial", metadata: [TurnKey.forUser: user.id.uuidString, TurnKey.part: "2", TurnReplyText.origin: "orig", TurnKey.why: "offline"], turnState: .incomplete)
+    bot.messages = [user, part1, steer, part2]
+
+    #expect(!store.canRetry(part2))
+    #expect(!store.canRetry(part2, in: bot))
+
+    // Even an empty placeholder moved below a delivered steer (marked with continuedAt) cannot be retried as the original prompt.
+    let continued = ChatMessage(role: .assistant, content: "", createdAt: user.createdAt.addingTimeInterval(1), metadata: [TurnKey.forUser: user.id.uuidString, TurnKey.why: "error"], turnState: .incomplete)
+    continued.continuedAt = steer.createdAt.addingTimeInterval(1)
+    bot.messages = [user, steer, continued]
+    #expect(!store.canRetry(continued))
+}
+
+@MainActor @Test(arguments: [true, false]) func groupRetryPreSaveFailureRestoresFullOriginalReply(failOnFirstSave: Bool) async throws {
+    let url = temporaryStore()
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let backend = ScriptedTurnBackend()
+    let (store, bot) = steerStore(backend, url: url)
+    let group = GroupChat(name: "Team", memberIDs: [bot.id])
+    store.groups.append(group)
+    store.flushNow()
+
+    let trigger = ChatMessage(role: .user, content: "Summarize status")
+    var activity = ToolActivity()
+    activity.total = 3
+    let results = HerdrReplyResults(serverID: "srv", items: [])
+    let receipt = HerdrDeliveryReceipt(server: HerdrServer.defaultID,
+        turn: .init(core: "core", address: "terminal", createdMs: 50, after: 6, launched: false), text: "Summarize status")
+    let summary = RunSummary(model: "Sol", seconds: 9, tools: 3)
+    let lastTextAt = Date(timeIntervalSince1970: 1_700_000_000)
+
+    let partial = ChatMessage(role: .assistant, content: "Partial group reply", metadata: [TurnKey.forUser: trigger.id.uuidString, TurnKey.why: "offline"], authorID: bot.id, turnState: .incomplete)
+    partial.activity = activity
+    partial.publishedResults = results
+    partial.deliveryReceipt = receipt
+    partial.runSummary = summary
+    partial.lastTextAt = lastTextAt
+    group.messages = [trigger, partial]
+
+    let foreign = Data("{\"version\":2,\"bots\":[],\"groups\":[]}".utf8)
+    if failOnFirstSave {
+        // Corrupt on disk after our flush so the first saveNow() in groupTurn fails.
+        try foreign.write(to: url, options: .atomic)
+    } else {
+        // Corrupt right after the first saveNow() succeeds so the second pre-send save (saveBeforeSending) fails.
+        let armed = OSAllocatedUnfairLock(initialState: true)
+        store.storeWriter.afterRename = {
+            if armed.withLock({ let was = $0; $0 = false; return was }) {
+                try? foreign.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    store.retry(partial, sendAnyway: true)
+    try await waitUntil { !store.anyTurnRunning && group.messages.contains(where: { $0.role == .system && $0.metadata[TurnKey.tone] == "warning" }) }
+
+    #expect(partial.turnState == .incomplete)
+    #expect(!partial.isStreaming)
+    #expect(partial.content == "Partial group reply")
+    #expect(partial.metadata[TurnKey.why] == "offline")
+    #expect(partial.metadata[TurnKey.forUser] == trigger.id.uuidString)
+    #expect(partial.activity == activity)
+    #expect(partial.publishedResults == results)
+    #expect(partial.deliveryReceipt == receipt)
+    #expect(partial.runSummary == summary)
+    #expect(partial.lastTextAt == lastTextAt)
+    #expect(group.activeMemberID == nil)
+    #expect(await backend.calls.all.isEmpty)
 }
