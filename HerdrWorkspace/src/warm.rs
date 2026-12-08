@@ -43,6 +43,8 @@ const START_WAIT_BOUNDS: std::ops::RangeInclusive<u64> = 30..=1800;
 const HELD_WAIT: Duration = Duration::from_secs(75);
 /// Bounded wait for an Antigravity bot's Browser Box MCP tool registration after `agy` reports idle.
 const MCP_READY_WAIT: Duration = Duration::from_secs(15);
+/// Settle window after `tools/list` completes on the relay if `agy` reuses cached schemas without rewriting mtimes.
+const MCP_LISTED_SETTLE: Duration = Duration::from_millis(400);
 
 /// Who waits for a warm agent to be ready.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -397,6 +399,7 @@ async fn ready_with_mcp_timeout(
     let age = Duration::from_millis((now().max(0) as u64).saturating_sub(agent.created_ms));
     let until = Instant::now() + wait.saturating_sub(age);
     let mut mcp_deadline: Option<Instant> = None;
+    let mut listed_at: Option<Instant> = None;
     let mut prev_fresh_count: usize = 0;
     loop {
         let current = w.core.agent(&agent.address, agent.created_ms).await?;
@@ -408,6 +411,9 @@ async fn ready_with_mcp_timeout(
             if !crate::antigravity_agent::browser_mcp_expected(&w.history, &current) {
                 return Ok(current);
             }
+            let listed = current
+                .launch_key()
+                .is_some_and(|key| w.browser_boxes.mcp_tools_listed(key));
             let fresh = home.map_or(0, |h| {
                 crate::antigravity_agent::mcp_cache_fresh_count(
                     h,
@@ -415,11 +421,13 @@ async fn ready_with_mcp_timeout(
                     current.created_ms,
                 )
             });
-            let listed = current
-                .launch_key()
-                .is_some_and(|key| w.browser_boxes.mcp_tools_listed(key));
-            if fresh > 0 && fresh == prev_fresh_count {
-                return Ok(current);
+            if listed {
+                let first_listed = *listed_at.get_or_insert_with(Instant::now);
+                if (fresh > 0 && fresh == prev_fresh_count)
+                    || first_listed.elapsed() >= MCP_LISTED_SETTLE
+                {
+                    return Ok(current);
+                }
             }
             prev_fresh_count = fresh;
             let deadline = *mcp_deadline
@@ -1165,8 +1173,11 @@ mod tests {
         let w = mock_core_workspace(&history, scratch.path().join("core.sock"), agent_json).await;
 
         let mcp_dir_writer = mcp_dir.clone();
+        let boxes = w.browser_boxes.clone();
+        let listed_key = key.clone();
         tokio::spawn(async move {
             sleep(Duration::from_millis(150)).await;
+            boxes.mark_mcp_tools_listed(&listed_key);
             std::fs::write(mcp_dir_writer.join("browser_click.json"), "{}").unwrap();
         });
 
@@ -1286,6 +1297,30 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(2),
             "expected bounded MCP timeout (~300ms), got {elapsed:?}",
+        );
+
+        // 3. Successful relay tools/list with unchanged cache mtimes (fresh == 0) still releases promptly.
+        let boxes_unchanged = w_jarvis.browser_boxes.clone();
+        let key_unchanged = jarvis_key.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(100)).await;
+            boxes_unchanged.mark_mcp_tools_listed(&key_unchanged);
+        });
+        let started_unchanged = Instant::now();
+        ready_with_mcp_timeout(
+            &w_jarvis,
+            &jarvis,
+            Wait::Held,
+            Duration::from_secs(5),
+            Some(&home),
+        )
+        .await
+        .unwrap();
+        let elapsed_unchanged = started_unchanged.elapsed();
+        assert!(
+            elapsed_unchanged >= Duration::from_millis(400)
+                && elapsed_unchanged < Duration::from_secs(2),
+            "expected prompt release after tools/list with unchanged cache, got {elapsed_unchanged:?}",
         );
     }
 }

@@ -745,14 +745,24 @@ fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
         Ok(file) => {
             let meta = file.metadata()?;
             if !meta.is_file() || meta.len() > MCP_CONFIG_MAX_BYTES as u64 {
-                return Err("Expected a ~/.gemini/config/mcp_config.json file.".into());
+                eprintln!(
+                    "Antigravity: {} is not a regular file within {} bytes; skipping browser MCP registration.",
+                    path.display(),
+                    MCP_CONFIG_MAX_BYTES,
+                );
+                return Ok(());
             }
             let perms = meta.permissions();
             let mut bytes = Vec::new();
             file.take(MCP_CONFIG_MAX_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)?;
             if bytes.len() > MCP_CONFIG_MAX_BYTES {
-                return Err("Unable to read ~/.gemini/config/mcp_config.json.".into());
+                eprintln!(
+                    "Antigravity: {} exceeds {} bytes; skipping browser MCP registration.",
+                    path.display(),
+                    MCP_CONFIG_MAX_BYTES,
+                );
+                return Ok(());
             }
             let root = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
                 json!({})
@@ -771,6 +781,13 @@ fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
             (Some(perms), root)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, json!({})),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            eprintln!(
+                "Antigravity: {} is a symlink; skipping browser MCP registration.",
+                path.display(),
+            );
+            return Ok(());
+        }
         Err(err) => return Err(err.into()),
     };
     let Some(root_obj) = root.as_object_mut() else {
@@ -2682,6 +2699,14 @@ mod tests {
         super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
         let mode = fs::metadata(&global_cfg).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
+
+        // Symlinked mcp_config.json skips with a warning without failing launch or overwriting target.
+        let outside = scratch.path().join("outside.json");
+        fs::write(&outside, "{}").unwrap();
+        fs::remove_file(&global_cfg).unwrap();
+        std::os::unix::fs::symlink(&outside, &global_cfg).unwrap();
+        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "{}");
     }
 
     #[test]
