@@ -130,7 +130,7 @@ struct HerdrBackend: AgentBackend {
     """
     static let draftMarker = "Drafts for approval"
     static let draftNote = """
-    \(draftMarker): For email, publish a workspace email draft with `swarmhub-herdr propose-email` for signed review. An email fence is only a preview. Chat replies such as “Send it” or “Send this edited draft” do not authorize email. For other outbound messages use a `draft` fence with optional `channel:` and `to:` headers, a blank line, then the exact body. On “Send this edited draft”, send the approved fields and body verbatim.
+    \(draftMarker): For email, publish a workspace email draft with `swarmhub-herdr propose-email` for signed review. An email fence is only a preview. Chat replies such as “Send it” or “Send this edited draft” do not authorize email. For other outbound messages use a `draft` fence with optional `channel:`, `from:`, and `to:` headers, a blank line, then the exact body. On “Send this edited draft”, send the approved fields and body verbatim.
 
     ```draft
     channel: Email

@@ -114,19 +114,34 @@ enum Transcript {
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// A reply as blocks to show: headings, list items and paragraphs, each with inline markdown.
-    enum Block: Equatable { case heading(String), item(String), text(String), code(String) }
+    /// A reply as blocks to show: headings, list items, paragraphs, code blocks, and channel draft cards.
+    enum Block: Equatable { case heading(String), item(String), text(String), code(String), draft(ChannelDraftCard) }
 
     static func blocks(_ text: String) -> [Block] {
-        var blocks: [Block] = [], paragraph: [String] = [], code: [String]? = nil
+        var blocks: [Block] = [], paragraph: [String] = [], code: (language: String, lines: [String])? = nil
         func flush() { if !paragraph.isEmpty { blocks.append(.text(paragraph.joined(separator: "\n"))); paragraph = [] } }
         for line in text.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if var open = code {
-                if trimmed.hasPrefix("```") { blocks.append(.code(open.joined(separator: "\n"))); code = nil } else { open.append(line); code = open }
+                if trimmed.hasPrefix("```") {
+                    if ["draft", "email", "message"].contains(open.language) {
+                        blocks.append(.draft(ChannelDraftCard.parse(language: open.language, lines: open.lines)))
+                    } else {
+                        blocks.append(.code(open.lines.joined(separator: "\n")))
+                    }
+                    code = nil
+                } else {
+                    open.lines.append(line)
+                    code = open
+                }
                 continue
             }
-            if trimmed.hasPrefix("```") { flush(); code = []; continue }
+            if trimmed.hasPrefix("```") {
+                flush()
+                let language = trimmed.dropFirst(3).split(separator: " ").first.map { String($0).lowercased() } ?? ""
+                code = (language, [])
+                continue
+            }
             if trimmed.isEmpty { flush(); continue }
             if trimmed.hasPrefix("#") {
                 let heading = trimmed.drop { $0 == "#" }
@@ -135,7 +150,13 @@ enum Transcript {
             if let item = listItem(trimmed), !trimmed.first!.isNumber { flush(); blocks.append(.item(item)); continue }
             paragraph.append(line)
         }
-        if let open = code { blocks.append(.code(open.joined(separator: "\n"))) }
+        if let open = code {
+            if ["draft", "email", "message"].contains(open.language) {
+                blocks.append(.draft(ChannelDraftCard.parse(language: open.language, lines: open.lines)))
+            } else {
+                blocks.append(.code(open.lines.joined(separator: "\n")))
+            }
+        }
         flush()
         return blocks
     }
@@ -244,6 +265,7 @@ enum RenderedBlock: Equatable, Sendable {
     case item(AttributedString)
     case text(AttributedString)
     case code(String)
+    case draft(ChannelDraftCard)
 }
 
 final class TranscriptRenderCache: @unchecked Sendable {
@@ -291,6 +313,7 @@ final class TranscriptRenderCache: @unchecked Sendable {
             case .item(let s): .item(inlineMarkdown(s))
             case .text(let s): .text(inlineMarkdown(s))
             case .code(let s): .code(s)
+            case .draft(let d): .draft(d)
             }
         }
     }

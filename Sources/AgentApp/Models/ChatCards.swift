@@ -181,10 +181,22 @@ struct DraftCard: Hashable, Codable {
     var channel: String? = nil
     var from: String? = nil
     var emailFence: Bool? = nil
+    var direction: String? = nil
 
     var isEmail: Bool {
-        emailFence == true || channel?.caseInsensitiveCompare("Email") == .orderedSame
-            || subject != nil || from != nil
+        if emailFence == true || subject != nil { return true }
+        if let channel = channel?.trimmingCharacters(in: .whitespacesAndNewlines), !channel.isEmpty {
+            let lower = channel.lowercased()
+            return lower == "email" || lower == "mail" || lower == "gmail"
+                || lower == "smtp" || lower == "imap"
+                || lower.contains("email") || lower.contains("mail")
+        }
+        return from != nil
+    }
+
+    var isInbound: Bool {
+        guard let direction = direction?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
+        return direction == "inbound" || direction == "incoming" || direction == "received"
     }
 }
 
@@ -300,8 +312,6 @@ enum ChatCardParser {
             return .pageDraft(draft)
         case "draft", "email", "message":
             var draft = DraftCard(body: "")
-            var beforeFrom: (DraftCard, Int)?
-            var from: String?
             let emailFence = language.lowercased() == "email"
             var rest = body[...]
             headers: while let line = rest.first, let colon = line.firstIndex(of: ":") {
@@ -309,11 +319,13 @@ enum ChatCardParser {
                 let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 switch key {
                 case "to": draft.to = value
-                case "from":
-                    if beforeFrom == nil { beforeFrom = (draft, rest.startIndex) }
-                    from = value
+                case "from", "account":
+                    if key == "from" || draft.from == nil {
+                        draft.from = value.isEmpty ? nil : value
+                    }
                 case "subject": draft.subject = value
                 case "channel", "via": draft.channel = value.isEmpty ? nil : value
+                case "direction": draft.direction = value.isEmpty ? nil : value.lowercased()
                 default: break headers
                 }
                 rest = rest.dropFirst()
@@ -321,14 +333,7 @@ enum ChatCardParser {
             if rest.first?.trimmingCharacters(in: .whitespaces).isEmpty == true { rest = rest.dropFirst() }
             if emailFence {
                 if draft.channel == nil { draft.channel = "Email" }
-                if !draft.isEmail { draft.emailFence = true }
-            }
-            if draft.isEmail {
-                draft.from = from
-            } else if let (prior, firstFrom) = beforeFrom {
-                // In legacy non-email cards, the From line begins the body.
-                draft = prior
-                rest = body[firstFrom...]
+                else if draft.channel?.caseInsensitiveCompare("Email") != .orderedSame { draft.emailFence = true }
             }
             draft.body = rest.joined(separator: "\n")
             return .draft(draft)
