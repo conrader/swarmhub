@@ -154,7 +154,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         // A group has members to show; a chat with one bot has only the two of you.
         case .members: return store.selectedGroup != nil
         case .toggleInfo: return store.selectedGroup != nil || store.selectedBot != nil
-        case .stopResponse: return store.openConversation.map(store.isStreaming(in:)) == true
+        case .stopResponse: return store.openConversation.map(store.canStop(in:)) == true
         case .previousChat, .nextChat: return store.visibleChatCount > 1
         default: return true
         }

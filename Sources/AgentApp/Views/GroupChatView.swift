@@ -87,7 +87,7 @@ struct GroupChatView: View {
                     } else {
                         mentionFeedback.font(.callout).padding(.horizontal)
                         AttachmentComposer(intake: intake) { attachments in
-                         ComposerView(text: $draft, attachments: attachments, jump: jumpToLatest, isStreaming: store.isStreaming(in: group), canSteer: store.canSteer(in: group), hint: store.steerHint,
+                         ComposerView(text: $draft, attachments: attachments, jump: jumpToLatest, isStreaming: store.isStreaming(in: group), canStop: store.canStop(in: group), canSteer: store.canSteer(in: group), hint: store.steerHint,
                                      send: { send() }, stop: { store.stop(group) }, attach: { intake.attach($0, store: store) },
                                      pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
                                      reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },

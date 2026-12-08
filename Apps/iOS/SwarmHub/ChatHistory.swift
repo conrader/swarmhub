@@ -60,6 +60,8 @@ extension MobileStore {
         var session: SessionRef?
         var loaded = false
         var problem: String?
+        var hasStopProblem = false
+        var clearStopProblemWhenIdle = false
         var draft = ""
         var draftRevision = 0
         var lastCompletedWrite: String?
@@ -117,6 +119,19 @@ extension MobileStore {
         mutating func dismissSendFailure(_ id: String) -> Bool {
             guard let line = lines.first(where: { $0.displayID == id }), showsSendFailureBadge(for: line) else { return false }
             return dismissedSendFailures.insert(id).inserted
+        }
+
+        mutating func setStopProblem(_ message: String, clearWhenIdle: Bool) {
+            problem = message
+            hasStopProblem = true
+            clearStopProblemWhenIdle = clearWhenIdle
+        }
+
+        mutating func clearStopProblem() {
+            guard hasStopProblem else { return }
+            problem = nil
+            hasStopProblem = false
+            clearStopProblemWhenIdle = false
         }
 
         mutating func select(_ newSession: SessionRef?) {

@@ -505,13 +505,13 @@ struct HerdrHelperView: View {
     }
 
     private var listed: HerdrClient.Helper? { store.herdrHelpers[selection.parent]?.sidebarSessions.first { $0.id == selection.helperID } }
+    private var shown: HerdrClient.Helper? { listed ?? helper }
+    private var unavailable: Bool { store.herdrHelperReads[selection.parent] == .unavailable }
 
     var body: some View {
-        let shown = listed ?? helper
         let back = store.backDestination(for: selection, of: bot)
         let pinActions = compactHeight && closeOverviewDetails == nil && !showDetails
         let backTitle = "Back to " + back.name
-        let unavailable = store.herdrHelperReads[selection.parent] == .unavailable
         VStack(spacing: 0) {
             HStack(spacing: 11) {
                 if let closeOverviewDetails {
@@ -690,7 +690,15 @@ struct HerdrHelperView: View {
 
     @ViewBuilder private var composer: some View {
         if !showDetails, closeOverviewDetails == nil, let target = store.steeringTarget(selection, of: bot) {
-            HelperChatComposer(target: target, bot: bot, draft: store.helperChatDrafts[target.id] ?? "").id(target.id)
+            let canStop = shown?.isWorking == true && listed?.isLive == true && !unavailable && !stopped
+            HelperChatComposer(
+                target: target,
+                bot: bot,
+                draft: store.helperChatDrafts[target.id] ?? "",
+                canStop: canStop,
+                isStopping: stopping,
+                stop: shown.map { current in { triggerStop(current) } }
+            ).id(target.id)
         }
     }
 
@@ -703,17 +711,21 @@ struct HerdrHelperView: View {
 
     private func stopButton(_ shown: HerdrClient.Helper) -> some View {
         Button("Stop helper", systemImage: "stop.circle") {
-            stopping = true
-            controlError = ""
-            Task {
-                defer { stopping = false }
-                do {
-                    try await store.stopHelper(shown, selection: selection, of: bot)
-                    stopped = true
-                    await store.refreshHerdrHelpers(on: store.herdrServer(for: bot).id)
-                } catch { controlError = error.localizedDescription }
-            }
+            triggerStop(shown)
         }.buttonStyle(.bordered).controlSize(.large).accessibilityIdentifier("helper.stop")
+    }
+
+    private func triggerStop(_ shown: HerdrClient.Helper) {
+        stopping = true
+        controlError = ""
+        Task {
+            defer { stopping = false }
+            do {
+                try await store.stopHelper(shown, selection: selection, of: bot)
+                stopped = true
+                await store.refreshHerdrHelpers(on: store.herdrServer(for: bot).id)
+            } catch { controlError = error.localizedDescription }
+        }
     }
 
     private func guide(_ helper: HerdrClient.Helper) {

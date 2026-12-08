@@ -469,6 +469,15 @@ struct HerdrBackend: AgentBackend {
         return try await client.interrupt(agent)
     }
 
+    /// Interrupts the specific live agent session captured when Stop was pressed.
+    func interrupt(agentRef: HerdrClient.AgentRef) async throws -> StopOutcome {
+        let workspace = try await client.workspace()
+        guard let agent = workspace.agents.first(where: {
+            $0.address == agentRef.address && $0.createdMs == agentRef.createdMs && $0.isLive
+        }) else { return .noActiveRun }
+        return try await client.interrupt(agent)
+    }
+
     /// Settings → Test: the bridge answers, Core is up, and how many templates it can start.
     func testConnection() async throws -> String {
         let workspace = try await client.workspace()
