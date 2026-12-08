@@ -9,7 +9,7 @@ enum AttachmentError: LocalizedError, Equatable {
     case locked(String), noText(String), copyRestricted(String)
     var errorDescription: String? {
         switch self {
-        case .unsupported(let name): "Can’t attach “\(name)”: only PNG, JPEG, GIF, WebP, movies, PDF, RTF, DOC, DOCX and text files (text up to 200 KB) can be sent."
+        case .unsupported(let name): "Can’t attach “\(name)”: only images, movies, PDF, RTF, DOC, DOCX and text files (text up to 200 KB) can be sent."
         case .tooLarge(let name, let limit): "Can’t attach “\(name)”: it is larger than \(limit)."
         case .unreadable(let name): "Can’t read “\(name)”."
         case .locked(let name): "“\(name)” is password-protected. Remove the password and attach it again."
@@ -26,7 +26,7 @@ struct AttachmentEncoder {
     static let maxImageEdge = 2048
     static let maxImageDataURLBytes = 5 * 1024 * 1024
     static let maxTextBytes = 200 * 1024
-    /// ImageIO type identifiers kept as images, with their MIME types.
+    /// ImageIO type identifiers passed through without transcoding when within size limits, with their MIME types.
     static let imageTypes: [String: String] = ["public.png": "image/png", "public.jpeg": "image/jpeg", "com.compuserve.gif": "image/gif", "org.webmproject.webp": "image/webp"]
 
     let directory: URL
@@ -94,8 +94,8 @@ struct AttachmentEncoder {
     }
 
     func prepare(imageData: Data, name: String) throws -> ChatAttachment {
-        let encoded = try Self.encodeImage(imageData, name: name)
-        return try store(encoded.data, kind: .image, mime: encoded.mime, name: name, ext: String(encoded.mime.split(separator: "/").last ?? "img"))
+        let encoded = try Self.encodeImageResult(imageData, name: name)
+        return try store(encoded.data, kind: .image, mime: encoded.mime, name: encoded.name, ext: String(encoded.mime.split(separator: "/").last ?? "img"))
     }
 
     private func store(_ data: Data, kind: ChatAttachment.Kind, mime: String, name: String, ext: String) throws -> ChatAttachment {
@@ -140,30 +140,56 @@ struct AttachmentEncoder {
         return text
     }
 
-    /// Passes a supported image through when it already fits; otherwise re-encodes it (PNG when it has
-    /// alpha, else JPEG at falling quality), shrinking the long edge until the data URL fits `maxBytes`.
+    /// Passes a supported image through when it already fits; otherwise transcodes or re-encodes it
+    /// (PNG when it has alpha, else JPEG at falling quality) with EXIF orientation baked in, shrinking the
+    /// long edge until the data URL fits `maxBytes`.
     static func encodeImage(_ data: Data, name: String = "image", maxEdge: Int = maxImageEdge, maxBytes: Int = maxImageDataURLBytes) throws -> (data: Data, mime: String) {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil), let type = CGImageSourceGetType(source) as String?,
-              let mime = imageTypes[type] else { throw AttachmentError.unsupported(name) }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+        let result = try encodeImageResult(data, name: name, maxEdge: maxEdge, maxBytes: maxBytes)
+        return (result.data, result.mime)
+    }
+
+    static func encodeImageResult(_ data: Data, name: String = "image", maxEdge: Int = maxImageEdge, maxBytes: Int = maxImageDataURLBytes) throws -> (data: Data, mime: String, name: String) {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source) as String?,
+              imageTypes[type] != nil || UTType(type)?.conforms(to: .image) == true else {
+            throw AttachmentError.unsupported(name)
+        }
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else { throw AttachmentError.unreadable(name) }
+        let rawIndex = CGImageSourceGetPrimaryImageIndex(source)
+        let index = (0..<count).contains(rawIndex) ? rawIndex : 0
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] ?? [:]
         let width = properties[kCGImagePropertyPixelWidth] as? Int ?? 0, height = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
         guard width > 0, height > 0 else { throw AttachmentError.unreadable(name) }
         let longEdge = max(width, height)
-        if longEdge <= maxEdge, dataURLLength(mime: mime, byteCount: data.count) <= maxBytes { return (data, mime) }
+        if let mime = imageTypes[type], longEdge <= maxEdge, dataURLLength(mime: mime, byteCount: data.count) <= maxBytes {
+            return (data, mime, name)
+        }
         let hasAlpha = properties[kCGImagePropertyHasAlpha] as? Bool ?? false
         var edge = min(longEdge, maxEdge)
-        while edge >= 256 {
+        while true {
             let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: edge]
-            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { throw AttachmentError.unreadable(name) }
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else { throw AttachmentError.unreadable(name) }
             let attempts: [(UTType, Double?)] = hasAlpha ? [(.png, nil)] : [(.jpeg, 0.85), (.jpeg, 0.7), (.jpeg, 0.5)]
             for (format, quality) in attempts {
-                if let encoded = encode(image, as: format, quality: quality), dataURLLength(mime: format.preferredMIMEType!, byteCount: encoded.count) <= maxBytes {
-                    return (encoded, format.preferredMIMEType!)
+                if let encoded = encode(image, as: format, quality: quality),
+                   let mime = format.preferredMIMEType,
+                   dataURLLength(mime: mime, byteCount: encoded.count) <= maxBytes {
+                    return (encoded, mime, normalizedImageName(name, sourceType: type, targetMime: mime))
                 }
             }
-            edge = edge * 3 / 4
+            let nextEdge = edge * 3 / 4
+            guard nextEdge >= 256 else { break }
+            edge = nextEdge
         }
         throw AttachmentError.tooLarge(name, "5 MB after encoding")
+    }
+
+    static func normalizedImageName(_ name: String, sourceType: String, targetMime: String) -> String {
+        if imageTypes[sourceType] == targetMime { return name }
+        let targetExt = targetMime == "image/png" ? "png" : "jpg"
+        let base = (name as NSString).pathExtension.isEmpty ? name : (name as NSString).deletingPathExtension
+        return "\(base).\(targetExt)"
     }
 
     static func encode(_ image: CGImage, as type: UTType, quality: Double?) -> Data? {

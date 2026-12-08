@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -118,15 +119,31 @@ enum PasteboardAttachments {
 
     private static func image(from item: NSPasteboardItem) -> Image? {
         // An image may also carry a text caption or source URL. Pick one image representation per item.
-        for type in [UTType.png, .jpeg, .gif, .webP] {
+        for type in [UTType.png, .jpeg, .gif, .webP, .heic, .heif] {
             if let data = item.data(forType: NSPasteboard.PasteboardType(type.identifier)),
                let ext = type.preferredFilenameExtension {
                 return Image(data: data, name: "Pasted image." + ext)
             }
         }
-        if let tiff = item.data(forType: .tiff), let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
-            return Image(data: png, name: "Pasted image.png")
+        if let tiff = item.data(forType: .tiff) {
+            if let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                return Image(data: png, name: "Pasted image.png")
+            }
+            return isReadableImage(tiff) ? Image(data: tiff, name: "Pasted image.tiff") : nil
         }
         return nil
+    }
+
+    private static func isReadableImage(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) != nil else { return false }
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else { return false }
+        let rawIndex = CGImageSourceGetPrimaryImageIndex(source)
+        let index = (0..<count).contains(rawIndex) ? rawIndex : 0
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] ?? [:]
+        let width = properties[kCGImagePropertyPixelWidth] as? Int ?? 0
+        let height = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
+        return width > 0 && height > 0
     }
 }
