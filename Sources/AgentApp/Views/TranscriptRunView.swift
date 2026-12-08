@@ -64,8 +64,29 @@ enum TranscriptFont: Equatable, Hashable {
     }
 
     @MainActor private static var fontCache: [FontKey: NSFont] = [:]
-    @MainActor private static var attributedCache: [RenderKey: NSAttributedString] = [:]
-    @MainActor private static var sizeCache: [RenderKey: [CGFloat: CGSize]] = [:]
+    private struct GenerationalCache<Key: Hashable, Value> {
+        private var current: [Key: Value] = [:]
+        private var previous: [Key: Value] = [:]
+        let cap: Int
+        init(cap: Int) { self.cap = cap }
+        mutating func get(_ key: Key) -> Value? {
+            if let v = current[key] { return v }
+            if let v = previous.removeValue(forKey: key) {
+                set(v, for: key)
+                return v
+            }
+            return nil
+        }
+        mutating func set(_ value: Value, for key: Key) {
+            if current.count >= cap {
+                previous = current
+                current.removeAll(keepingCapacity: true)
+            }
+            current[key] = value
+        }
+    }
+    @MainActor private static var attributedCache = GenerationalCache<RenderKey, NSAttributedString>(cap: 2048)
+    @MainActor private static var sizeCache = GenerationalCache<RenderKey, [CGFloat: CGSize]>(cap: 2048)
     @MainActor private static let measureStorage = NSTextStorage()
     @MainActor private static let measureLayout: NSLayoutManager = {
         let layout = NSLayoutManager()
@@ -127,7 +148,7 @@ enum TranscriptFont: Equatable, Hashable {
 
     @MainActor func render(_ value: AttributedString) -> NSAttributedString {
         let key = RenderKey(value: value, style: self)
-        if let cached = Self.attributedCache[key] { return cached }
+        if let cached = Self.attributedCache.get(key) { return cached }
         let paragraph = self == .code ? Self.codeParagraph : Self.defaultParagraph
         let color = self == .marker ? NSColor.controlAccentColor : NSColor.labelColor
         var result: NSMutableAttributedString?
@@ -144,8 +165,7 @@ enum TranscriptFont: Equatable, Hashable {
             if let result {
                 result.append(piece)
             } else if run.range.upperBound == value.endIndex {
-                if Self.attributedCache.count >= 2048 { Self.attributedCache.removeAll(keepingCapacity: true) }
-                Self.attributedCache[key] = piece
+                Self.attributedCache.set(piece, for: key)
                 return piece
             } else {
                 let mutable = NSMutableAttributedString(attributedString: piece)
@@ -153,22 +173,20 @@ enum TranscriptFont: Equatable, Hashable {
             }
         }
         built = result ?? NSAttributedString(string: "")
-        if Self.attributedCache.count >= 2048 { Self.attributedCache.removeAll(keepingCapacity: true) }
-        Self.attributedCache[key] = built
+        Self.attributedCache.set(built, for: key)
         return built
     }
 
     @MainActor static func cachedSize(for value: AttributedString, style: TranscriptFont, width: CGFloat) -> CGSize? {
-        sizeCache[RenderKey(value: value, style: style)]?[width]
+        sizeCache.get(RenderKey(value: value, style: style))?[width]
     }
 
     @MainActor static func cacheSize(_ size: CGSize, for value: AttributedString, style: TranscriptFont, width: CGFloat) {
-        if sizeCache.count >= 2048 { sizeCache.removeAll(keepingCapacity: true) }
         let key = RenderKey(value: value, style: style)
-        var widths = sizeCache[key] ?? [:]
+        var widths = sizeCache.get(key) ?? [:]
         if widths.count >= 8 { widths.removeAll(keepingCapacity: true) }
         widths[width] = size
-        sizeCache[key] = widths
+        sizeCache.set(widths, for: key)
     }
 
     @MainActor static func measure(_ attributed: NSAttributedString, value: AttributedString, style: TranscriptFont, width: CGFloat) -> CGSize {

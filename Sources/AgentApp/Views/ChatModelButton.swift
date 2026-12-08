@@ -1,8 +1,17 @@
 import SwiftUI
 
 struct ChatModelButton: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            ChatModelButtonBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct ChatModelButtonBody: View {
+    let store: AppStore
+    let bot: Bot
     @State private var failure: String?
 
     private var reading: HerdrAgentReading? { store.herdrAgentReadings[bot.id] }

@@ -456,7 +456,19 @@ struct MessageRowView: View, @MainActor Equatable {
 }
 
 private struct MessageSteerCaption: View {
-    @EnvironmentObject private var store: AppStore
+    @ObservedObject var message: ChatMessage
+    let knownConversation: (any Conversation)?
+    let caption: String
+
+    var body: some View {
+        StoreAware { relay in
+            MessageSteerCaptionBody(store: relay.store, message: message, knownConversation: knownConversation, caption: caption)
+        }
+    }
+}
+
+private struct MessageSteerCaptionBody: View {
+    let store: AppStore
     @ObservedObject var message: ChatMessage
     let knownConversation: (any Conversation)?
     let caption: String
@@ -469,7 +481,23 @@ private struct MessageSteerCaption: View {
 }
 
 private struct MessageLiveStatusSection: View {
-    @EnvironmentObject private var store: AppStore
+    @ObservedObject var message: ChatMessage
+    let knownConversation: (any Conversation)?
+    let mine: Bool
+    let answerMessage: ChatMessage?
+    let showsWaitingForAnswer: Bool
+    let onJump: ((UUID) -> Void)?
+
+    var body: some View {
+        StoreAware { relay in
+            MessageLiveStatusSectionBody(store: relay.store, message: message, knownConversation: knownConversation,
+                                         mine: mine, answerMessage: answerMessage, showsWaitingForAnswer: showsWaitingForAnswer, onJump: onJump)
+        }
+    }
+}
+
+private struct MessageLiveStatusSectionBody: View {
+    let store: AppStore
     @ObservedObject var message: ChatMessage
     let knownConversation: (any Conversation)?
     let mine: Bool

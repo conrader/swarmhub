@@ -427,8 +427,20 @@ struct HerdrHelperAgentsCard: View {
 
 /// Overview's helpers of a Herdr bot, each as a card, with how many run of the number the server allows. Nothing without helpers.
 struct HerdrHelpersSection: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+    static func count(_ list: HerdrClient.Helpers) -> String {
+        HerdrHelpersSectionBody.count(list)
+    }
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrHelpersSectionBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct HerdrHelpersSectionBody: View {
+    let store: AppStore
+    let bot: Bot
     var body: some View {
         if let list = store.herdrHelpers[bot.id], !list.helpers.isEmpty {
             VStack(alignment: .leading, spacing: 8) {

@@ -1,10 +1,7 @@
 import SwiftUI
 
 struct HerdrActiveHelpersSection: View {
-    @EnvironmentObject private var store: AppStore
     var bot: Bot? = nil
-
-    @State private var details: HerdrHelperOverview.Row?
 
     static func scopedOverview(_ overview: HerdrHelperOverview, for bot: Bot?, on server: HerdrServer?) -> HerdrHelperOverview {
         guard let bot else { return overview }
@@ -21,8 +18,21 @@ struct HerdrActiveHelpersSection: View {
     }
 
     var body: some View {
+        StoreAware { relay in
+            HerdrActiveHelpersSectionBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct HerdrActiveHelpersSectionBody: View {
+    let store: AppStore
+    var bot: Bot? = nil
+
+    @State private var details: HerdrHelperOverview.Row?
+
+    var body: some View {
         let server = bot.map { store.herdrServer(for: $0) }
-        let overview = Self.scopedOverview(store.herdrHelperOverview, for: bot, on: server)
+        let overview = HerdrActiveHelpersSection.scopedOverview(store.herdrHelperOverview, for: bot, on: server)
         if overview.hasBots {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Active helpers").font(.headline).accessibilityAddTraits(.isHeader)
@@ -65,7 +75,21 @@ struct HerdrActiveHelpersSection: View {
 }
 
 private struct ActiveHelperRow: View {
-    @ObservedObject var bot: Bot
+    let bot: Bot
+    let groupName: String?
+    let helper: HerdrClient.Helper
+    var omitBotName = false
+    let openDetails: () -> Void
+
+    var body: some View {
+        BotStoreAware(bot: bot) { _ in
+            ActiveHelperRowBody(bot: bot, groupName: groupName, helper: helper, omitBotName: omitBotName, openDetails: openDetails)
+        }
+    }
+}
+
+private struct ActiveHelperRowBody: View {
+    let bot: Bot
     let groupName: String?
     let helper: HerdrClient.Helper
     var omitBotName = false

@@ -710,8 +710,22 @@ enum BrowserBoxSection: Equatable {
 /// Details → Desktop. All the box's controls live on the holder; every other bot points to it.
 struct BrowserBoxPanel: View {
     let bot: Bot
-    @EnvironmentObject private var store: AppStore
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            BrowserBoxPanelBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct BrowserBoxPanelBody: View {
+    let bot: Bot
+    let store: AppStore
     @Environment(\.openWindow) private var openWindow
+
+    init(store: AppStore, bot: Bot) {
+        self.store = store
+        self.bot = bot
+    }
 
     var body: some View {
         switch store.browserBoxSection(for: bot) {
@@ -777,30 +791,65 @@ struct BrowserBoxWindow: View {
 }
 
 struct BrowserBoxContent: View {
+    let model: BrowserBoxModel
     let botName: String
     let server: HerdrServer
     let compact: Bool
     let floating: Binding<Bool>?
     let openWindow: (() -> Void)?
-    @EnvironmentObject private var store: AppStore
-    /// The store's session: it outlives this view, so leaving the chat keeps the connection.
+
+    init(model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, floating: Binding<Bool>? = nil, openWindow: (() -> Void)?) {
+        self.model = model; self.botName = botName; self.server = server; self.compact = compact; self.floating = floating; self.openWindow = openWindow
+    }
+
+    var body: some View {
+        StoreAware { relay in
+            BrowserBoxContentBody(store: relay.store, model: model, botName: botName, server: server, compact: compact, floating: floating, openWindow: openWindow)
+        }
+    }
+
+    static func statusLabel(state: BrowserBoxState?, problem: String?) -> String {
+        if let state { return state.label }
+        return problem == nil ? "Checking…" : "Disconnected"
+    }
+
+    static func showsDisconnectedCard(state: BrowserBoxState?, problem: String?, shownInWindow: Bool, chromeMode: Bool) -> Bool {
+        !chromeMode && !shownInWindow && state == nil && problem != nil
+    }
+
+    static func statusDotColor(state: BrowserBoxState?, problem: String?, link: BrowserBoxViewer.Link) -> Color {
+        if link == .controlling { return .orange }
+        switch state {
+        case .running: return AppColor.good
+        case .starting, .stopping: return AppColor.sky
+        case .none: return problem == nil ? .secondary : AppColor.caution
+        case .stopped, .off, .unknown: return .secondary
+        case .unavailable, .unknownBot: return AppColor.caution
+        }
+    }
+}
+
+private struct BrowserBoxContentBody: View {
+    let store: AppStore
+    let botName: String
+    let server: HerdrServer
+    let compact: Bool
+    let floating: Binding<Bool>?
+    let openWindow: (() -> Void)?
     @ObservedObject private var model: BrowserBoxModel
-    /// Observed directly so controls and screen state update immediately as `viewer.link` changes.
     @ObservedObject private var viewer: BrowserBoxViewer
-    /// The holder's browser mode: in Chrome mode the box's screen and its Watch / Take over are hidden.
     @ObservedObject private var chrome: BrowserChromeModel
     private var bot: UUID { model.bot }
-    /// The Desktop tab while the box's window draws the screen (the one web view is in the window then).
     private var shownInWindow: Bool { compact && model.inWindow }
     private var chromeMode: Bool { model.chromeMode }
-    /// The server's On/Off, offered while the box is off there.
     @StateObject private var serverSwitch = BrowserBoxSwitch()
     @State private var importing: PasswordImport?
     @State private var showKeysSheet = false
     @State private var importProblem: String?
     @State private var retrying = false
 
-    init(model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, floating: Binding<Bool>? = nil, openWindow: (() -> Void)?) {
+    init(store: AppStore, model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, floating: Binding<Bool>? = nil, openWindow: (() -> Void)?) {
+        self.store = store
         self.botName = botName; self.server = server; self.compact = compact; self.floating = floating; self.openWindow = openWindow
         _model = ObservedObject(wrappedValue: model)
         _viewer = ObservedObject(wrappedValue: model.viewer)
@@ -855,32 +904,12 @@ struct BrowserBoxContent: View {
         }
     }
 
-    static func statusLabel(state: BrowserBoxState?, problem: String?) -> String {
-        if let state { return state.label }
-        return problem == nil ? "Checking…" : "Disconnected"
-    }
-
-    static func showsDisconnectedCard(state: BrowserBoxState?, problem: String?, shownInWindow: Bool, chromeMode: Bool) -> Bool {
-        !chromeMode && !shownInWindow && state == nil && problem != nil
-    }
-
-    static func statusDotColor(state: BrowserBoxState?, problem: String?, link: BrowserBoxViewer.Link) -> Color {
-        if link == .controlling { return .orange }
-        switch state {
-        case .running: return AppColor.good
-        case .starting, .stopping: return AppColor.sky
-        case .none: return problem == nil ? .secondary : AppColor.caution
-        case .stopped, .off, .unknown: return .secondary
-        case .unavailable, .unknownBot: return AppColor.caution
-        }
-    }
-
     private var showsDisconnectedCard: Bool {
-        Self.showsDisconnectedCard(state: model.state, problem: model.problem, shownInWindow: shownInWindow, chromeMode: chromeMode)
+        BrowserBoxContent.showsDisconnectedCard(state: model.state, problem: model.problem, shownInWindow: shownInWindow, chromeMode: chromeMode)
     }
 
     private var statusDotColor: Color {
-        Self.statusDotColor(state: model.state, problem: model.problem, link: viewer.link)
+        BrowserBoxContent.statusDotColor(state: model.state, problem: model.problem, link: viewer.link)
     }
 
     private var header: some View {
@@ -895,7 +924,7 @@ struct BrowserBoxContent: View {
             Spacer(minLength: 4)
             HStack(spacing: 5) {
                 Circle().fill(statusDotColor).frame(width: 7, height: 7)
-                Text(Self.statusLabel(state: model.state, problem: model.problem))
+                Text(BrowserBoxContent.statusLabel(state: model.state, problem: model.problem))
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.primary)
                     .accessibilityIdentifier("browserBox.state")

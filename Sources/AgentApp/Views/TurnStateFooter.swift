@@ -3,8 +3,7 @@ import SwiftUI
 /// P16: the line under a reply row that did not simply finish: its state, Refresh (incomplete rows), Retry (not-sent rows),
 /// Plain, no animation.
 struct TurnStateFooter: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var message: ChatMessage
+    let message: ChatMessage
 
     static func isShown(for message: ChatMessage) -> Bool {
         guard message.role == .assistant, !message.isStreaming else { return false }
@@ -25,8 +24,20 @@ struct TurnStateFooter: View {
     }
 
     var body: some View {
+        StoreAware { relay in
+            TurnStateFooterBody(store: relay.store, message: message)
+        }
+    }
+}
+
+private struct TurnStateFooterBody: View {
+    let store: AppStore
+    @ObservedObject var message: ChatMessage
+
+    var body: some View {
+        let _ = TurnStateFooter.self
         HStack(spacing: 10) {
-            if let text = Self.text(for: message) {
+            if let text = TurnStateFooter.text(for: message) {
                 if message.isConfirmedSendFailure {
                     Label(text, systemImage: "exclamationmark.circle.fill").foregroundStyle(AppColor.failure)
                 } else {
@@ -34,9 +45,9 @@ struct TurnStateFooter: View {
                 }
             }
             if store.canRetry(message) {
-                Button(Self.retryTitle(for: message)) { store.retry(message) }
+                Button(TurnStateFooter.retryTitle(for: message)) { store.retry(message) }
                     .onChange(of: message.metadata[TurnKey.retry]) { _, step in
-                        if step == "confirm" { AccessibilityNotification.Announcement(Self.retryTitle(for: message)).post() }
+                        if step == "confirm" { AccessibilityNotification.Announcement(TurnStateFooter.retryTitle(for: message)).post() }
                     }
             }
         }

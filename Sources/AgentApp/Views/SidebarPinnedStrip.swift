@@ -50,7 +50,7 @@ private struct PinnedBotTile: View {
     var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
 
     @ViewBuilder private var content: some View {
-        let selected = !store.showOnlyAttention && store.selectedBot?.id == bot.id && store.selectedGroup == nil && store.openHerdrHelper?.botID != bot.id
+        let selected = store.workspaceSelection.isDirectBotSelected(bot.id)
         let coding = store.hasActiveCodingAgent(bot), attention = store.needsAttention(bot)
         let failed = store.hasConfirmedSendFailure(bot)
         let main = store.herdrMainBotLabel(bot)
@@ -83,7 +83,7 @@ private struct PinnedGroupTile: View {
     @State private var hovering = false
 
     var body: some View {
-        let selected = !store.showOnlyAttention && store.selectedGroup?.id == group.id
+        let selected = store.workspaceSelection.isGroupSelected(group.id)
         Button { store.openAndFocusComposer(.group(group)) } label: {
             PinnedTileFrame(name: group.name, unread: group.isUnread, selected: selected, hovering: hovering) {
                 GroupAvatarStack(group: group, members: store.members(of: group), size: SidebarMetrics.pinnedMark, isHovered: hovering,

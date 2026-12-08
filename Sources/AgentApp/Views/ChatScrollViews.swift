@@ -88,6 +88,7 @@ import SwiftUI
     private var order: [UUID] = []
     private var openingExpandTask: Task<Void, Never>?
     private var openingExpandToken = 0
+    private var isPoolActive = true
     private var needsOpen = true
     /// The opening page is sized from estimated row heights; if the rows turn out shorter, it grows (rarely).
     private var fitting = false
@@ -1292,6 +1293,36 @@ import SwiftUI
         return true
     }
 
+    func setPoolActive(_ active: Bool) {
+        guard isPoolActive != active else { return }
+        isPoolActive = active
+        if active {
+            scheduleOpeningExpansionIfNeeded()
+        } else {
+            cancelOpeningExpansion()
+        }
+    }
+
+    func syncForPoolReveal(order: [UUID], model: ChatScrollModel, rows: [ChatMessage], revision: Int?, follow: Bool) {
+        guard let conversation else { return }
+        if self.order != order || self.historyRevision != revision {
+            let delta = order.count - self.order.count
+            show(conversation, order: order, model: model, rows: rows, revision: revision)
+            if delta > 0 {
+                shownCountForArrived = order.count
+                arrived(delta, follow: follow)
+                return
+            }
+        }
+        if follow, model.follows(conversation) {
+            if hasLater || destination != .latest {
+                latest()
+            } else if visible.height > 0, visible.bottom.map({ $0 > visible.height + Self.bottomTolerance }) == true {
+                proxy?.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
+            }
+        }
+    }
+
     func cancelOpeningExpansion() {
         openingExpandTask?.cancel()
         openingExpandTask = nil
@@ -1300,7 +1331,7 @@ import SwiftUI
     private func scheduleOpeningExpansionIfNeeded() {
         let needsMountExpand = mountedRange.lowerBound > openingMountedLowerBound()
         let needsTextUpgrade = deferNonTailTextViews && upgradedRange != mountedRange
-        guard needsMountExpand || needsTextUpgrade, openingExpandTask == nil else { return }
+        guard isPoolActive, needsMountExpand || needsTextUpgrade, openingExpandTask == nil else { return }
         let targetConversation = conversation
         if let targetConversation { model?.setOpeningExpansion(true, for: targetConversation) }
         openingExpandToken &+= 1
@@ -1626,21 +1657,51 @@ struct HistoryPageButton: View {
 }
 
 struct JumpToLatestButton: View {
-    @ObservedObject var scroll: ChatScrollModel
+    @Environment(\.pooledHostActive) private var envHostActive
+    @Environment(\.pooledHostActiveBox) private var activeBox
+    let scroll: ChatScrollModel
     let conversationID: UUID
     var hasLater: Bool = false
     var viewport: ChatViewport? = nil
     let action: () -> Void
     var body: some View {
-        if let viewport {
-            ObservedJumpToLatestButton(scroll: scroll, conversationID: conversationID, viewport: viewport, action: action)
-        } else {
-            content(hasLater: hasLater)
+        if activeBox?.isActive ?? envHostActive {
+            if let viewport {
+                ObservedViewportJumpToLatestButton(scroll: scroll, conversationID: conversationID, viewport: viewport, action: action)
+            } else {
+                ObservedJumpToLatestButton(scroll: scroll, conversationID: conversationID, hasLater: hasLater, action: action)
+            }
         }
     }
+}
 
-    @ViewBuilder
-    fileprivate func content(hasLater: Bool) -> some View {
+/// Observes `scroll` and `viewport.hasLater` inside the button itself so neither hidden pool slots nor the enclosing chat view re-render.
+private struct ObservedViewportJumpToLatestButton: View {
+    @ObservedObject var scroll: ChatScrollModel
+    let conversationID: UUID
+    @ObservedObject var viewport: ChatViewport
+    let action: () -> Void
+    var body: some View {
+        JumpToLatestLabel(scroll: scroll, conversationID: conversationID, hasLater: viewport.hasLater, action: action)
+    }
+}
+
+private struct ObservedJumpToLatestButton: View {
+    @ObservedObject var scroll: ChatScrollModel
+    let conversationID: UUID
+    let hasLater: Bool
+    let action: () -> Void
+    var body: some View {
+        JumpToLatestLabel(scroll: scroll, conversationID: conversationID, hasLater: hasLater, action: action)
+    }
+}
+
+private struct JumpToLatestLabel: View {
+    let scroll: ChatScrollModel
+    let conversationID: UUID
+    let hasLater: Bool
+    let action: () -> Void
+    var body: some View {
         if let label = scroll.jumpLabel(conversationID) ?? (hasLater ? "Jump to latest" : nil) {
             Button(action: action) {
                 ViewThatFits(in: .horizontal) {
@@ -1653,18 +1714,6 @@ struct JumpToLatestButton: View {
             .accessibilityValue(Text(verbatim: label))
             .help("Jump to latest message")
         }
-    }
-}
-
-/// Observes `viewport.hasLater` inside the button itself so the enclosing chat view does not re-render on page changes.
-private struct ObservedJumpToLatestButton: View {
-    @ObservedObject var scroll: ChatScrollModel
-    let conversationID: UUID
-    @ObservedObject var viewport: ChatViewport
-    let action: () -> Void
-
-    var body: some View {
-        JumpToLatestButton(scroll: scroll, conversationID: conversationID, hasLater: viewport.hasLater, action: action)
     }
 }
 

@@ -342,22 +342,23 @@ private struct HerdrProjectsBody: View {
 /// Which projects a bot may use, as cards to switch on: in its settings and in its Details. The choice is saved at
 /// once; a running agent gets the new list at once and is told with the next message.
 struct HerdrBotProjectsSection: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
     var preset: HerdrProjectsModel? = nil
     /// Details shows nothing while the server has no project; the bot's settings say where to add one.
     var quietWhenEmpty = false
-    var staged: Binding<[HerdrBotProject]>?
+    var staged: Binding<[HerdrBotProject]>? = nil
 
     var body: some View {
-        HerdrBotProjectsBody(model: preset ?? store.herdrProjectsModel(for: store.herdrServer(for: bot)), bot: bot, quietWhenEmpty: quietWhenEmpty, staged: staged)
+        BotStoreAware(bot: bot) { relay in
+            HerdrBotProjectsBody(store: relay.store, model: preset ?? relay.store.herdrProjectsModel(for: relay.store.herdrServer(for: bot)), bot: bot, quietWhenEmpty: quietWhenEmpty, staged: staged)
+        }
     }
 }
 
 private struct HerdrBotProjectsBody: View {
-    @EnvironmentObject private var store: AppStore
+    let store: AppStore
     @ObservedObject var model: HerdrProjectsModel
-    @ObservedObject var bot: Bot
+    let bot: Bot
     let quietWhenEmpty: Bool
     let staged: Binding<[HerdrBotProject]>?
     @State private var note = ""

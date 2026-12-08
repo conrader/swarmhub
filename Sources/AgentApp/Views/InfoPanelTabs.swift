@@ -113,7 +113,8 @@ extension AppStore {
 
     /// The tab the panel shows: the chosen one when this agent has it, else Overview (`infoTab` itself is left alone so
     /// the choice comes back on an agent that has the tab).
-    func visibleInfoTab(for bot: Bot) -> AgentInfoTab { infoTabs(for: bot).contains(infoTab) ? infoTab : .overview }
+    func visibleInfoTab(for bot: Bot) -> AgentInfoTab { visibleInfoTab(for: bot, requested: infoTab) }
+    func visibleInfoTab(for bot: Bot, requested: AgentInfoTab) -> AgentInfoTab { infoTabs(for: bot).contains(requested) ? requested : .overview }
 
     /// Opens the panel on `tab`.
     func openInfoTab(_ tab: AgentInfoTab, at width: CGFloat? = nil) { inspectorTerminal = nil; infoTab = tab; revealDetails(at: width) }

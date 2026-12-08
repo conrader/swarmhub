@@ -105,12 +105,13 @@ struct SidebarBotBadge: View {
 struct BotRow: View {
     @ObservedObject var bot: Bot
     let drafts: ComposerDrafts
-    let selected: Bool; @Binding var botToDelete: Bot?
+    var selected: Bool? = nil
+    @Binding var botToDelete: Bot?
     var askNewSection: (UUID?) -> Void = { _ in }
     var headerInset: CGFloat = 0
 
     var body: some View {
-        BotRowBody(bot: bot, draftEntry: drafts.entry(for: bot.id), selected: selected,
+        BotRowBody(bot: bot, draftEntry: drafts.entry(for: bot.id), explicitSelected: selected,
                    botToDelete: $botToDelete, askNewSection: askNewSection, headerInset: headerInset)
     }
 }
@@ -119,7 +120,7 @@ private struct BotRowBody: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.activityNow) private var fixedNow
     @ObservedObject var bot: Bot; @ObservedObject var draftEntry: ComposerDrafts.Entry
-    let selected: Bool; @Binding var botToDelete: Bot?
+    let explicitSelected: Bool?; @Binding var botToDelete: Bot?
     var askNewSection: (UUID?) -> Void = { _ in }
     var headerInset: CGFloat = 0
     @State private var hovering = false
@@ -127,6 +128,7 @@ private struct BotRowBody: View {
     var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
 
     @ViewBuilder private var content: some View {
+        let selected = explicitSelected ?? store.workspaceSelection.isDirectBotSelected(bot.id)
         let answering = store.isAnswering(bot), coding = store.hasActiveCodingAgent(bot), attention = store.needsAttention(bot)
         let failed = store.hasConfirmedSendFailure(bot)
         let main = store.herdrMainBotLabel(bot)
@@ -202,7 +204,7 @@ private struct GroupRowBody: View {
     var askNewSection: (UUID?) -> Void = { _ in }
     @State private var hovering = false
     var body: some View {
-        let selected = !store.showOnlyAttention && store.selectedGroup?.id == group.id
+        let selected = store.workspaceSelection.isGroupSelected(group.id)
         let working = store.isStreaming(in: group)
         let draftText = draftEntry.text
         let fragment = { (now: Date) in SidebarFragment.text(messages: group.messages, draft: draftText,

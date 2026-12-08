@@ -1,28 +1,49 @@
 import SwiftUI
 
 struct InfoPanel: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
-    @Environment(\.workspaceApprovals) private var inboxes
+    let bot: Bot
     var modelPreset: HerdrAgentControls.Preset? = nil
     var skillsPreset: HerdrSkillsModel? = nil
 
     var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            PooledInfoPanel(relay: relay, bot: bot, modelPreset: modelPreset, skillsPreset: skillsPreset)
+        }
+    }
+}
+
+struct PooledInfoPanel: View {
+    @ObservedObject var relay: StoreRelay
+    let bot: Bot
+    @Environment(\.workspaceApprovals) private var inboxes
+    var modelPreset: HerdrAgentControls.Preset? = nil
+    var skillsPreset: HerdrSkillsModel? = nil
+    var activeBox: PooledHostActiveBox? = nil
+
+    private var store: AppStore { relay.store }
+    private var selectedTab: AgentInfoTab {
+        if let activeBox {
+            return store.visibleInfoTab(for: bot, requested: activeBox.infoTab)
+        }
+        return store.visibleInfoTab(for: bot)
+    }
+
+    var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                InfoTabBar(tabs: store.infoTabs(for: bot), selection: store.visibleInfoTab(for: bot)) { store.infoTab = $0 }
+                InfoTabBar(tabs: store.infoTabs(for: bot), selection: selectedTab) { store.infoTab = $0 }
                 CloseDetailsItem()
             }
             .padding(.trailing, 10)
             .frame(height: 54)
             .windowDragStrip(probe: "details_header")
             Divider()
-            if store.visibleInfoTab(for: bot) == .overview { identity }
+            if selectedTab == .overview { identity }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if let profile = bot.sampleProfile, store.visibleInfoTab(for: bot) != .media {
-                        SampleInspector(bot: bot, profile: profile, tab: store.visibleInfoTab(for: bot))
-                        if store.visibleInfoTab(for: bot) == .overview { groups }
+                    if let profile = bot.sampleProfile, selectedTab != .media {
+                        SampleInspector(bot: bot, profile: profile, tab: selectedTab)
+                        if selectedTab == .overview { groups }
                     } else {
                         panelContent
                     }
@@ -65,7 +86,7 @@ struct InfoPanel: View {
     }
 
     @ViewBuilder private var panelContent: some View {
-        switch store.visibleInfoTab(for: bot) {
+        switch selectedTab {
         case .overview: overview.id(bot.id)
         case .todos:
             let server = store.herdrServer(for: bot)

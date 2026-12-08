@@ -85,7 +85,20 @@ struct OrderedReply: View {
 }
 
 private struct InferredChoicesCardRow: View {
-    @EnvironmentObject private var store: AppStore
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget
+    let options: [ChatChoiceOption]
+    let shownContent: String
+
+    var body: some View {
+        StoreAware { relay in
+            InferredChoicesCardRowBody(store: relay.store, message: message, actionTarget: actionTarget, options: options, shownContent: shownContent)
+        }
+    }
+}
+
+private struct InferredChoicesCardRowBody: View {
+    let store: AppStore
     @ObservedObject var message: ChatMessage
     let actionTarget: ConversationActionTarget
     let options: [ChatChoiceOption]

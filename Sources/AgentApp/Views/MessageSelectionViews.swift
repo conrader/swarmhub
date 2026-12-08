@@ -122,7 +122,7 @@ import SwiftUI
         firstResponderObservation?.invalidate()
         firstResponderObservation = window?.observe(\.firstResponder, options: [.new]) { [weak self] window, _ in
             MainActor.assumeIsolated {
-                guard let self, self.reader?.window === window else { return }
+                guard let self, let reader = self.reader, reader.window === window, !reader.isHiddenOrHasHiddenAncestor else { return }
                 let responder = window.firstResponder
                 let inOtherText = (responder is NSText || responder is NSTextInputClient || responder is NSTextField)
                     && !(responder is TranscriptTextView)
@@ -218,12 +218,12 @@ import SwiftUI
     /// `eventWindow` is the window the event belongs to (the monitor passes `event.window`); passed in rather than read
     /// from the event, so the routing doesn't depend on AppKit resolving a window number.
     func handle(_ event: NSEvent, in eventWindow: NSWindow?) -> NSEvent? {
-        guard let window = reader?.window, eventWindow === window else { return event }
+        guard let reader, let window = reader.window, eventWindow === window, !reader.isHiddenOrHasHiddenAncestor else { return event }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
         switch event.type {
         case .scrollWheel:
             guard abs(event.scrollingDeltaY) > 0.001,
-                  let reader, let clip = reader.enclosingScrollView,
+                  let clip = reader.enclosingScrollView,
                   isScrollWheelInTranscript(event, clip: clip, in: window) else { return event }
             viewport?.attachScrollAdjuster(clip)
             viewport?.personScrolled(delta: event.scrollingDeltaY)
@@ -231,7 +231,7 @@ import SwiftUI
             return nil
         case .leftMouseDragged where characters.tracking:
             // A selection dragged above the transcript scrolls it up towards older messages.
-            if let clip = reader?.enclosingScrollView?.contentView {
+            if let clip = reader.enclosingScrollView?.contentView {
                 let point = clip.convert(event.locationInWindow, from: nil)
                 if clip.isFlipped ? point.y < clip.bounds.minY : point.y > clip.bounds.maxY { viewport?.personScrolled(delta: 1) }
             }
@@ -242,7 +242,7 @@ import SwiftUI
             return nil
         case .keyDown:
             // Page Up, Home and the up arrow that reach the transcript scroll it towards older messages.
-            if [116, 115, 126].contains(event.keyCode), let reader, let responder = window.firstResponder as? NSView,
+            if [116, 115, 126].contains(event.keyCode), let responder = window.firstResponder as? NSView,
                responder === reader || (responder.enclosingScrollView != nil && responder.enclosingScrollView === reader.enclosingScrollView) {
                 viewport?.personScrolled(delta: 1)
             }
@@ -260,7 +260,7 @@ import SwiftUI
         case .rightMouseDown: return menu(event, in: window)
         case .leftMouseDown:
             let hit = window.contentView.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
-            if let reader, let clip = reader.enclosingScrollView?.contentView,
+            if let clip = reader.enclosingScrollView?.contentView,
                let scroller = hit as? NSScroller,
                scroller.enclosingScrollView === reader.enclosingScrollView, let viewport {
                 // The scroller tracks the drag in the event-tracking run loop mode; the default mode runs once it is
@@ -281,7 +281,7 @@ import SwiftUI
                 }
                 // Whitespace in the transcript is a keyboard focus target too.
                 // Text fields and button editors retain their normal click handling.
-                if let hit, let scroll = reader?.enclosingScrollView,
+                if let hit, let scroll = reader.enclosingScrollView,
                    hit.enclosingScrollView === scroll,
                    !(hit is NSControl || hit is NSTextInputClient || hit is NSScroller) {
                     window.makeFirstResponder(reader)

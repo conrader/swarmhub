@@ -1,8 +1,18 @@
 import SwiftUI
 
 struct SampleWalkthroughBar: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            SampleWalkthroughBarBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct SampleWalkthroughBarBody: View {
+    let store: AppStore
+    let bot: Bot
 
     var body: some View {
         HStack {
