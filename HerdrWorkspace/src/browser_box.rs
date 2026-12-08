@@ -341,6 +341,8 @@ pub(crate) struct Boxes {
     pub(crate) workspace_of: std::sync::OnceLock<WorkspaceOf>,
     /// Which start each bot's current Chrome-mode tool is (`ChromeTool`); changed under the bot's start lock.
     chrome_tools: Mutex<HashMap<String, u64>>,
+    /// Launch keys whose `mcp-browser` relay session has answered `tools/list`.
+    mcp_tools_listed: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Default for Boxes {
@@ -363,6 +365,7 @@ impl Default for Boxes {
             #[cfg(test)]
             workspace_of: std::sync::OnceLock::new(),
             chrome_tools: Mutex::default(),
+            mcp_tools_listed: Mutex::default(),
         }
     }
 }
@@ -550,6 +553,21 @@ impl Boxes {
 
     pub(crate) fn set_zone(&self, zone: Zone) {
         let _ = self.zone.set(zone);
+    }
+
+    pub(crate) fn mark_mcp_tools_listed(&self, launch_key: &str) {
+        let mut listed = self.mcp_tools_listed.lock().unwrap_or_else(|e| e.into_inner());
+        if listed.len() >= 256 {
+            listed.clear();
+        }
+        listed.insert(launch_key.to_owned());
+    }
+
+    pub(crate) fn mcp_tools_listed(&self, launch_key: &str) -> bool {
+        self.mcp_tools_listed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(launch_key)
     }
 
     /// The box's zone and languages: the server's (unset or unreadable: UTC).
