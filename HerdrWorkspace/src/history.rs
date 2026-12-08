@@ -1346,21 +1346,24 @@ pub(crate) fn migrate(
                 db.execute_batch(script)?;
             }
         } else if target == 126 {
-            db.execute_batch(script)?;
             let has_chunk_table: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'note_chunk_vectors')",
                 [],
                 |row| row.get(0),
             )?;
+            let mut touched = false;
             if has_chunk_table {
+                let compacted = crate::project_notes::compact_legacy_f32_vectors(db)?;
                 let trimmed = db.execute(
                     "UPDATE note_chunk_vectors SET text = '' WHERE text <> ''",
                     [],
                 )?;
-                let compacted = crate::project_notes::compact_legacy_f32_vectors(db)?;
-                if trimmed > 0 || compacted > 0 {
-                    let _ = db.execute_batch("VACUUM;");
-                }
+                touched = trimmed > 0 || compacted > 0;
+            }
+            // Commit user_version = 126 only after the data rewrite has succeeded.
+            db.execute_batch(script)?;
+            if touched {
+                let _ = db.execute_batch("VACUUM;");
             }
         } else {
             db.execute_batch(script)?;

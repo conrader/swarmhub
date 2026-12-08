@@ -1858,6 +1858,12 @@ fn f16_vector_roundtrip_legacy_f32_decode_and_storage_trim() {
         "f16 cosine drift too large: {cos_f16}"
     );
 
+    // 1b. f16 subnormal midpoint rounding (2^-25 -> 0, next f32 above 2^-25 -> 2^-24).
+    let midpoint = f32::from_bits(((-25i32 + 127) as u32) << 23); // 2^-25
+    let above_midpoint = f32::from_bits(((((-25i32 + 127) as u32) << 23)) + 1);
+    assert_eq!(embedder::f32_to_f16(midpoint), 0x0000);
+    assert_eq!(embedder::f32_to_f16(above_midpoint), 0x0001);
+
     // 2. Backward-compatible decode of legacy f32 blobs.
     let f32_blob = embedder::encode_f32_le(&unit);
     assert_eq!(f32_blob.len(), 1024 * 4);

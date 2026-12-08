@@ -252,19 +252,21 @@ fn bounded(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= max && !value.contains('\0')
 }
 
-pub(crate) async fn maybe_embed_query(
+pub(crate) async fn maybe_embed_query_http(
     history: &crate::history::History,
     project: i64,
     query: &str,
-) -> embedder::QueryVector {
+) -> Option<embedder::QueryVector> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return embedder::QueryVector::Disabled;
+        return Some(embedder::QueryVector::Disabled);
     }
     if retrieval::is_potential_exact_id_query(trimmed) {
+        let permit = history.reader_slot()?;
         let history_clone = history.clone();
         let q_owned = trimmed.to_owned();
         let skip = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             history_clone
                 .read_snapshot(|db| {
                     retrieval::has_authoritative_exact_id_match(db, project, &q_owned)
@@ -274,11 +276,11 @@ pub(crate) async fn maybe_embed_query(
         .await
         .unwrap_or(false);
         if skip {
-            return embedder::QueryVector::Disabled;
+            return Some(embedder::QueryVector::Disabled);
         }
     }
     let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
-    embedder::embed_query(emb, trimmed).await
+    Some(embedder::embed_query(emb, trimmed).await)
 }
 
 /// Async entry point for `bots::desk` so HTTP query embedding runs OUTSIDE SQLite locks and
@@ -303,23 +305,31 @@ pub(crate) async fn bot_command_async(
     };
 
     let query_vec = if let Some(ref q) = query_to_embed {
-        // Quick authorization check before making any outbound embedder request.
-        let authorized = {
+        // Quick authorization + exact-ID short-circuit check before making any outbound embedder request.
+        let (authorized, skip_embed) = {
             let db = w.history.db().map_err(|_| STORAGE.to_owned())?;
-            match crate::bots::of_launch(&db, key).map_err(|_| STORAGE.to_owned())? {
+            let project = command.project();
+            let auth = match crate::bots::of_launch(&db, key).map_err(|_| STORAGE.to_owned())? {
                 crate::bots::Who::Bot(bot) => {
-                    let project = command.project();
                     bot.projects.contains(&project)
                         && projects::can_use(&db, key, project).map_err(|_| STORAGE.to_owned())?
                 }
                 crate::bots::Who::Helper => return Err(HELPER.to_owned()),
                 crate::bots::Who::Nobody => return Err(UNKNOWN_BOT.to_owned()),
-            }
+            };
+            let skip = auth
+                && retrieval::has_authoritative_exact_id_match(&db, project, q).unwrap_or(false);
+            (auth, skip)
         };
         if !authorized {
             return Err(MISSING.to_owned());
         }
-        maybe_embed_query(&w.history, command.project(), q).await
+        if skip_embed {
+            embedder::QueryVector::Disabled
+        } else {
+            let emb: Option<&dyn embedder::Embedder> = embedder::configured_embedder().map(|e| e as _);
+            embedder::embed_query(emb, q).await
+        }
     } else {
         embedder::QueryVector::Disabled
     };

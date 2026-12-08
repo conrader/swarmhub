@@ -362,22 +362,20 @@ pub(crate) fn f32_to_f16(val: f32) -> u16 {
         // Overflow -> Inf
         return sign | 0x7c00;
     }
-    if unbiased < -24 {
+    if unbiased < -25 {
         // Underflow -> signed zero
         return sign;
     }
     if unbiased < -14 {
-        // Subnormal f16
+        // Subnormal f16 (including unbiased == -25 which rounds to 2^-24 when strictly above midpoint)
         let shift = (-14 - unbiased) as u32;
         let full_mant = 0x0080_0000 | mant;
         let round_bit = 1u32 << (12 + shift);
-        let sticky_mask = round_bit - 1;
         let mut sub = full_mant >> (13 + shift);
         let rem = full_mant & ((1u32 << (13 + shift)) - 1);
         if rem > round_bit || (rem == round_bit && (sub & 1) != 0) {
             sub += 1;
         }
-        let _ = sticky_mask;
         return sign | (sub as u16);
     }
 
@@ -705,9 +703,11 @@ pub(crate) async fn compute_missing_vectors(
     Ok((computed, stats))
 }
 
-/// Compacts legacy `f32` (`dim * 4` byte) blobs in `note_chunk_vectors` to IEEE-754 `f16` (`dim * 2` bytes).
+/// Compacts legacy `f32` (`dim * 4` byte) blobs in `note_chunk_vectors` to IEEE-754 `f16` (`dim * 2` bytes)
+/// in bounded batches so large workspaces do not spike memory during migration.
 /// Returns the number of rows compacted.
 pub(crate) fn compact_legacy_f32_vectors(db: &Connection) -> rusqlite::Result<usize> {
+    const BATCH_SIZE: i64 = 500;
     let has_table: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'note_chunk_vectors')",
         [],
@@ -716,41 +716,49 @@ pub(crate) fn compact_legacy_f32_vectors(db: &Connection) -> rusqlite::Result<us
     if !has_table {
         return Ok(0);
     }
-    let rows: Vec<(i64, i64, usize, Vec<u8>)> = {
-        let mut stmt = db.prepare(
-            "SELECT proposal, chunk_index, dim, vector
-             FROM note_chunk_vectors
-             WHERE dim > 0 AND length(vector) = dim * 4",
-        )?;
-        stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)? as usize,
-                r.get::<_, Vec<u8>>(3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-    };
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    let tx = db.unchecked_transaction()?;
-    let mut compacted = 0usize;
-    {
-        let mut update = tx.prepare(
-            "UPDATE note_chunk_vectors SET vector = ?3 WHERE proposal = ?1 AND chunk_index = ?2",
-        )?;
-        for (proposal, chunk_index, dim, blob) in rows {
-            if let Some(vals) = decode_vector_le(&blob, dim) {
-                let f16_blob = encode_f16_le(&vals);
-                update.execute(params![proposal, chunk_index, f16_blob])?;
-                compacted += 1;
+    let mut total_compacted = 0usize;
+    loop {
+        let rows: Vec<(i64, i64, usize, Vec<u8>)> = {
+            let mut stmt = db.prepare_cached(
+                "SELECT proposal, chunk_index, dim, vector
+                 FROM note_chunk_vectors
+                 WHERE dim > 0 AND length(vector) = dim * 4
+                 LIMIT ?1",
+            )?;
+            stmt.query_map([BATCH_SIZE], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)? as usize,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        if rows.is_empty() {
+            break;
+        }
+        let tx = db.unchecked_transaction()?;
+        let mut batch_compacted = 0usize;
+        {
+            let mut update = tx.prepare_cached(
+                "UPDATE note_chunk_vectors SET vector = ?3 WHERE proposal = ?1 AND chunk_index = ?2",
+            )?;
+            for (proposal, chunk_index, dim, blob) in rows {
+                if let Some(vals) = decode_vector_le(&blob, dim) {
+                    let f16_blob = encode_f16_le(&vals);
+                    update.execute(params![proposal, chunk_index, f16_blob])?;
+                    batch_compacted += 1;
+                }
             }
         }
+        tx.commit()?;
+        total_compacted += batch_compacted;
+        if batch_compacted == 0 {
+            break;
+        }
     }
-    tx.commit()?;
-    Ok(compacted)
+    Ok(total_compacted)
 }
 
 // ---- In-memory contiguous Vec<f32> per-project cosine matrix cache

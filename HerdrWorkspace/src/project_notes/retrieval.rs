@@ -1274,6 +1274,8 @@ fn escape_like(s: &str) -> String {
 
 /// Direct SQLite probe for exact/prefix `title` or `source_id` stem/slug matches so large
 /// documents (75KB+) are never dropped by FTS5 BM25 length normalization `LIMIT 40`.
+/// Exact matches are queried separately from prefix matches so newer prefix-only hits
+/// cannot evict an older exact match.
 fn structural_note_probe(db: &Connection, project: i64, query: &str) -> rusqlite::Result<Vec<i64>> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -1288,37 +1290,29 @@ fn structural_note_probe(db: &Connection, project: i64, query: &str) -> rusqlite
         let slash_prefix = format!("%/{escaped}-%");
         let root_prefix = format!("{escaped}-%");
 
-        let mut stmt = db.prepare_cached(
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        // 1. Exact stem/filename/title matches (reserved window, never evicted by prefix hits).
+        let mut exact_stmt = db.prepare_cached(
             "SELECT proposal, title, json_extract(provenance, '$.record_id')
              FROM current_project_notes
              WHERE project = ?1
                AND (
                  lower(title) = ?2
-                 OR lower(title) LIKE ?3 ESCAPE '\\'
                  OR (
                    provenance IS NOT NULL AND (
-                     lower(json_extract(provenance, '$.record_id')) IN (?2, ?4)
+                     lower(json_extract(provenance, '$.record_id')) IN (?2, ?3)
+                     OR lower(json_extract(provenance, '$.record_id')) LIKE ?4 ESCAPE '\\'
                      OR lower(json_extract(provenance, '$.record_id')) LIKE ?5 ESCAPE '\\'
-                     OR lower(json_extract(provenance, '$.record_id')) LIKE ?6 ESCAPE '\\'
-                     OR lower(json_extract(provenance, '$.record_id')) LIKE ?7 ESCAPE '\\'
-                     OR lower(json_extract(provenance, '$.record_id')) LIKE ?8 ESCAPE '\\'
                    )
                  )
                )
              ORDER BY proposal DESC
-             LIMIT 40",
+             LIMIT 20",
         )?;
-        let rows = stmt.query_map(
-            params![
-                project,
-                q_no_md,
-                title_prefix_pat,
-                with_md,
-                slash_exact_md,
-                slash_exact,
-                slash_prefix,
-                root_prefix
-            ],
+        for row in exact_stmt.query_map(
+            params![project, q_no_md, with_md, slash_exact_md, slash_exact],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -1326,14 +1320,47 @@ fn structural_note_probe(db: &Connection, project: i64, query: &str) -> rusqlite
                     r.get::<_, Option<String>>(2)?,
                 ))
             },
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
+        )? {
             let (proposal, title, source_id) = row?;
-            if is_exact_source_id_match(trimmed, source_id.as_deref())
-                || is_slug_prefix_match(trimmed, source_id.as_deref())
-                || is_exact_title_match(trimmed, &title)
-                || is_title_prefix_match(trimmed, &title)
+            if (is_exact_source_id_match(trimmed, source_id.as_deref())
+                || is_exact_title_match(trimmed, &title))
+                && seen.insert(proposal)
+            {
+                out.push(proposal);
+            }
+        }
+
+        // 2. Title/slug prefix matches (e.g. D-EUGA -> D-EUGA — Ubezpieczenie / d-euga-ubezpieczenie.md).
+        let mut prefix_stmt = db.prepare_cached(
+            "SELECT proposal, title, json_extract(provenance, '$.record_id')
+             FROM current_project_notes
+             WHERE project = ?1
+               AND (
+                 lower(title) LIKE ?2 ESCAPE '\\'
+                 OR (
+                   provenance IS NOT NULL AND (
+                     lower(json_extract(provenance, '$.record_id')) LIKE ?3 ESCAPE '\\'
+                     OR lower(json_extract(provenance, '$.record_id')) LIKE ?4 ESCAPE '\\'
+                   )
+                 )
+               )
+             ORDER BY proposal DESC
+             LIMIT 40",
+        )?;
+        for row in prefix_stmt.query_map(
+            params![project, title_prefix_pat, slash_prefix, root_prefix],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )? {
+            let (proposal, title, source_id) = row?;
+            if (is_slug_prefix_match(trimmed, source_id.as_deref())
+                || is_title_prefix_match(trimmed, &title))
+                && seen.insert(proposal)
             {
                 out.push(proposal);
             }
@@ -2187,14 +2214,14 @@ pub(crate) fn search_with_vector(
     let build_hit = |rec: &NoteRecord, cand: &Cand, via_link: Option<i64>| -> Hit {
         let evidence = if cand.exact_lookup {
             Evidence::ExactLookup
-        } else if cand.exact_title || cand.title_or_slug_prefix {
+        } else if cand.exact_title {
             Evidence::ExactTitleMatch
         } else if cand
             .cosine
             .is_some_and(|c| c >= HIGH_VECTOR_COSINE_THRESHOLD)
         {
             Evidence::HighVectorMatch
-        } else if cand.strict_and || cand.ident_verified {
+        } else if cand.strict_and || cand.ident_verified || cand.title_or_slug_prefix {
             Evidence::KeywordExact
         } else {
             Evidence::WeakSemantic
