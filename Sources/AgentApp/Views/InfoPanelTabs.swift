@@ -8,7 +8,6 @@ extension AgentInfoTab {
         case .todos: "checklist"
         case .team: "person.2"
         case .model: "cpu"
-        case .routines: "clock.arrow.2.circlepath"
         case .skills: "puzzlepiece.extension"
         case .media: "photo.on.rectangle"
         case .desktop: "macwindow"
@@ -19,7 +18,7 @@ extension AgentInfoTab {
 
 extension AppStore {
     func infoTabs(for bot: Bot) -> [AgentInfoTab] {
-        if bot.sampleProfile != nil { return [.overview, .approvals, .routines, .model, .media] }
+        if bot.sampleProfile != nil { return [.overview, .todos, .approvals, .model, .media] }
         guard bot.backend == .herdr else { return [.overview, .media] }
         return hasBrowserBox(bot) ? AgentInfoTab.allCases : AgentInfoTab.allCases.filter { $0 != .desktop }
     }
@@ -127,12 +126,12 @@ struct InfoTabBar: View {
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 3) {
+            HStack(spacing: 6) {
                 primaryTabs
                 MoreInfoSections(tabs: Array(tabs.dropFirst(3)), selection: selection, select: select)
             }.fixedSize()
             MoreInfoSections(tabs: tabs, selection: selection, select: select)
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6)
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 10).padding(.trailing, 6)
     }
 
     private var primaryTabs: some View {
@@ -141,11 +140,11 @@ struct InfoTabBar: View {
                 let selected = selection == tab
                 Button { select(tab) } label: {
                     Text(tab.rawValue).font(.system(size: 12, weight: selected ? .semibold : .medium))
-                        .lineLimit(1).padding(.horizontal, 5).padding(.vertical, 5)
+                        .lineLimit(1).padding(.horizontal, 6).padding(.vertical, 4)
                         .foregroundStyle(selected ? Color.primary : AppColor.secondaryText)
                         .background {
                             if selected {
-                                let segment = RoundedRectangle(cornerRadius: 4)
+                                let segment = RoundedRectangle(cornerRadius: 5)
                                 segment.fill(AppColor.raised).overlay { segment.strokeBorder(AppColor.outline) }
                             }
                         }
@@ -154,8 +153,8 @@ struct InfoTabBar: View {
                     .accessibilityLabel(tab.rawValue).accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(2).background(AppColor.selection, in: RoundedRectangle(cornerRadius: 6))
-        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(AppColor.separator) }
+        .padding(2).background(AppColor.selection, in: RoundedRectangle(cornerRadius: 7))
+        .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(AppColor.separator) }
 
     }
 }
@@ -176,7 +175,7 @@ struct MoreInfoSections: View {
             }
             .buttonStyle(.appleSecondary)
             .controlSize(.mini).fixedSize()
-            .help("Routines, model, team, skills and media")
+            .help("Model, team, skills and media")
             .accessibilityLabel(tabs.contains(.overview) ? "Details section" : "More Details sections")
             .accessibilityAddTraits(tabs.contains(selection) ? .isSelected : [])
             .accessibilityValue(tabs.contains(selection) ? selection.rawValue : "")

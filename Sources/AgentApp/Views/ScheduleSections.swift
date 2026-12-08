@@ -23,7 +23,7 @@ struct ScheduleSections: View {
         let shared = failures[.triggers].flatMap { reason in
             failures[.routines] == reason || failures[.checkins] == reason ? reason : nil
         }
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             if let shared {
                 StatusCard(kind: .warning, title: "Server connection unavailable", detail: shared, inInspector: true) {
                     VStack(alignment: .leading) {
@@ -37,7 +37,7 @@ struct ScheduleSections: View {
                                sharedCheckinError: shared == failures[.checkins] ? shared : nil,
                                refreshAll: refresh, reportConnection: report)
             Divider()
-            HerdrTriggersPanel(bot: bot, server: server, inInspector: true, sharedError: shared, refreshAll: refresh, reportConnection: report)
+            HerdrTriggersPanel(bot: bot, server: server, inInspector: true, collapsible: true, sharedError: shared, refreshAll: refresh, reportConnection: report)
         }
     }
 

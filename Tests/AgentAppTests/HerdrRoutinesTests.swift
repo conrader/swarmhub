@@ -16,7 +16,7 @@ import Testing
         store.selectedBot = bot
         store.showInfo = false
         let tabs = store.infoTabs(for: bot)
-        #expect(tabs == [.overview, .todos, .approvals, .routines, .model, .team, .skills, .media, .desktop])
+        #expect(tabs == [.overview, .todos, .approvals, .model, .team, .skills, .media, .desktop])
         // One browser per server: only the main bot shows the Desktop tab, unless the server named another bot.
         #expect(!store.infoTabs(for: other).contains(.desktop))
         store.browserBoxBots[store.herdrServer(for: other).id] = .bot(other.id.uuidString.lowercased())
@@ -28,8 +28,9 @@ import Testing
         #expect(store.infoTabs(for: other).contains(.desktop) && store.infoTabs(for: bot).contains(.desktop))
         store.browserBoxBots = [:]
         #expect(AppCommand.routines.isEnabled(in: store))
+        #expect(AppCommand.routines.infoTab == .todos)
         AppCommand.routines.performWorkspaceAction(in: store)
-        #expect(store.showInfo && store.visibleInfoTab(for: bot) == .routines)
+        #expect(store.showInfo && store.visibleInfoTab(for: bot) == .todos)
 
         let sample = Bot(name: "Sample", backend: .mock)
         store.selectedBot = sample
@@ -38,7 +39,7 @@ import Testing
         #expect(store.visibleInfoTab(for: sample) == .overview)
 
         _ = NSApplication.shared
-        let bar = InfoTabBar(tabs: tabs, selection: .routines) { _ in }
+        let bar = InfoTabBar(tabs: tabs, selection: .todos) { _ in }
         // A fixed-size caption always asks for its full width. The ideal render shows
         // how much space the complete labels need before the spaces between tabs expand.
         let ideal = try #require(ImageRenderer(content: bar.fixedSize()).cgImage)
