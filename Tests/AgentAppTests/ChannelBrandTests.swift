@@ -129,4 +129,141 @@ struct ChannelBrandTests {
         #expect(decoded.direction == nil)
         #expect(!decoded.isEmail)
     }
+
+    @MainActor @Test(arguments: ["inbound", "incoming", "received"])
+    func inboundMessagesAreReadOnlyAndExcludedFromSendAndOpenCards(direction: String) throws {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let source = ChatMessage(role: .assistant, content: """
+        ```message
+        Channel: WhatsApp
+        From: +48 500 123 456
+        Direction: \(direction)
+
+        Hey, are we still on for 3pm?
+        ```
+        """)
+        let bot = Bot(name: "Comms", messages: [source])
+        store.bots = [bot]
+        let target = ConversationActionTarget.bot(botID: bot.id)
+        let block = try #require(ChatCardParser.parse(source.content).first)
+        guard case .draft(let draft) = block else { Issue.record("Expected draft card"); return }
+
+        #expect(draft.isInbound)
+        let control = DraftCardSendControl.resolve(store: store, message: source, target: target, index: 0,
+                                                   email: draft.isEmail, inbound: draft.isInbound)
+        #expect(!control.canEdit)
+        #expect(!control.canSend)
+
+        let openCards = OpenCardIndex().cards(in: bot.messages, revision: 1)
+        #expect(openCards.isEmpty)
+
+        #expect(!store.performCardAction(target: target, sourceID: source.id, index: 0, expected: block))
+        #expect(bot.messages.count == 1)
+        #expect(source.metadata["draftSent.0"] == nil)
+    }
+
+    @MainActor @Test(arguments: ["Outlook", "outlook", "Google Mail", "Gmail", "Email", "SMTP", "IMAP"])
+    func allEmailBrandedChannelsRequireSignedEmailApproval(channel: String) throws {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let source = ChatMessage(role: .assistant, content: """
+        ```draft
+        Channel: \(channel)
+        To: bob@example.com
+
+        Please approve this email.
+        ```
+        """)
+        let bot = Bot(name: "Comms", messages: [source])
+        store.bots = [bot]
+        let target = ConversationActionTarget.bot(botID: bot.id)
+        let block = try #require(ChatCardParser.parse(source.content).first)
+        guard case .draft(let draft) = block else { Issue.record("Expected draft card"); return }
+
+        let brand = ChannelBrand.detect(channel: draft.channel, from: draft.from, isEmail: draft.isEmail)
+        #expect(brand.isEmailChannel)
+        #expect(draft.isEmail)
+        #expect(!store.performCardAction(target: target, sourceID: source.id, index: 0, expected: block))
+        #expect(source.metadata["draftSent.0"] == nil)
+    }
+
+    @Test func standaloneLeadingFromLineWithoutHeaderBlockStaysInBody() {
+        let legacyBody = ChatCardParser.parse("""
+        ```draft
+        From: the team
+        Please review the attached notes.
+        ```
+        """)
+        if case .draft(let card)? = legacyBody.first {
+            #expect(card.from == nil)
+            #expect(!card.isEmail)
+            #expect(card.body == "From: the team\nPlease review the attached notes.")
+        } else {
+            Issue.record("Expected legacy draft card")
+        }
+
+        let blankLineHeader = ChatCardParser.parse("""
+        ```draft
+        From: Alice
+
+        Please review the attached notes.
+        ```
+        """)
+        if case .draft(let card)? = blankLineHeader.first {
+            #expect(card.from == "Alice")
+            #expect(card.isEmail)
+            #expect(card.body == "Please review the attached notes.")
+        } else {
+            Issue.record("Expected header-block draft card")
+        }
+
+        let accompaniedByTo = ChatCardParser.parse("""
+        ```draft
+        From: +48 500 123 456
+        To: Maya
+        Running 5 minutes late.
+        ```
+        """)
+        if case .draft(let card)? = accompaniedByTo.first {
+            #expect(card.from == "+48 500 123 456")
+            #expect(card.to == "Maya")
+            #expect(card.body == "Running 5 minutes late.")
+        } else {
+            Issue.record("Expected To-accompanied draft card")
+        }
+
+        let emailFence = ChatCardParser.parse("""
+        ```email
+        From: alice@example.com
+        Hello!
+        ```
+        """)
+        if case .draft(let card)? = emailFence.first {
+            #expect(card.from == "alice@example.com")
+            #expect(card.isEmail)
+            #expect(card.body == "Hello!")
+        } else {
+            Issue.record("Expected email fence draft card")
+        }
+    }
+
+    @Test func brandedSendButtonBackgroundMeetsWcagAAContrast() {
+        func linearize(_ channel: Double) -> Double {
+            channel <= 0.04045 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
+        }
+        func relativeLuminance(_ hex: UInt32) -> Double {
+            let r = linearize(Double((hex >> 16) & 0xFF) / 255.0)
+            let g = linearize(Double((hex >> 8) & 0xFF) / 255.0)
+            let b = linearize(Double(hex & 0xFF) / 255.0)
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        func contrastWithWhite(_ hex: UInt32) -> Double {
+            1.05 / (relativeLuminance(hex) + 0.05)
+        }
+
+        for brand in ChannelBrand.allCases {
+            let hex = brand.buttonBackgroundHex
+            #expect(contrastWithWhite(hex.light) >= 4.5, "Light button contrast failed for \(brand)")
+            #expect(contrastWithWhite(hex.dark) >= 4.5, "Dark button contrast failed for \(brand)")
+        }
+    }
 }

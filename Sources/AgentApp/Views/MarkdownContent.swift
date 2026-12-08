@@ -587,7 +587,10 @@ struct DraftCardSendControl: Equatable {
 
     let status: String?
 
-    @MainActor static func resolve(store: AppStore, message: ChatMessage, target: ConversationActionTarget?, index: Int, email: Bool = false) -> Self {
+    @MainActor static func resolve(store: AppStore, message: ChatMessage, target: ConversationActionTarget?, index: Int, email: Bool = false, inbound: Bool = false) -> Self {
+        if inbound {
+            return Self(canEdit: false, canSend: false, buttonTitle: "Send", status: nil)
+        }
         let key = "draftSent.\(index)"
         let destination = target.flatMap(store.actionConversation)
         if let sent = message.metadata[key] {
@@ -654,8 +657,9 @@ struct DraftCardView: View {
     var body: some View {
         let current = self.current
         let brand = ChannelBrand.detect(channel: current.channel, from: current.from, isEmail: current.isEmail)
+        let isInbound = draft.isInbound || current.isInbound
         let sendControl = DraftCardSendControl.resolve(store: store, message: message, target: target, index: index,
-                                                       email: draft.isEmail || current.isEmail)
+                                                       email: draft.isEmail || current.isEmail, inbound: isInbound)
         let channelDetail = channelDetail(current, brand: brand)
         let editing = isEditing && sendControl.canEdit
         let showMetadata = editing || current.isEmail || current.from != nil || current.to != nil
@@ -733,14 +737,16 @@ struct DraftCardView: View {
                 }
                 Spacer()
                 CopyButton(text: current.copyText, subject: "draft", iconOnly: false)
-                if sendControl.canSend && brand.isKnownIntegration {
-                    Button(sendControl.buttonTitle, action: send)
-                        .buttonStyle(BrandedSendButtonStyle(accent: brand.accentColor))
-                        .disabled(!sendControl.canSend)
-                } else {
-                    Button(sendControl.buttonTitle, action: send)
-                        .buttonStyle(NeutralPrimaryButtonStyle())
-                        .disabled(!sendControl.canSend)
+                if !isInbound {
+                    if sendControl.canSend && brand.isKnownIntegration {
+                        Button(sendControl.buttonTitle, action: send)
+                            .buttonStyle(BrandedSendButtonStyle(background: brand.buttonBackground))
+                            .disabled(!sendControl.canSend)
+                    } else {
+                        Button(sendControl.buttonTitle, action: send)
+                            .buttonStyle(NeutralPrimaryButtonStyle())
+                            .disabled(!sendControl.canSend)
+                    }
                 }
             }.padding(10)
         }
@@ -777,7 +783,7 @@ struct DraftCardView: View {
 }
 
 private struct BrandedSendButtonStyle: ButtonStyle {
-    let accent: Color
+    let background: Color
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
@@ -788,7 +794,7 @@ private struct BrandedSendButtonStyle: ButtonStyle {
             .padding(.vertical, 5)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(accent.opacity(configuration.isPressed ? 0.8 : (isEnabled ? 1 : 0.45)))
+                    .fill(background.opacity(configuration.isPressed ? 0.8 : (isEnabled ? 1 : 0.45)))
             )
     }
 }

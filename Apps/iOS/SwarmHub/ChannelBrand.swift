@@ -31,6 +31,8 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
 
     var isKnownIntegration: Bool { self != .other }
 
+    var isEmailChannel: Bool { self == .email || self == .gmail }
+
     private static func adaptive(light: UInt32, dark: UInt32) -> Color {
         Color(uiColor: UIColor { traits in
             let hex = traits.userInterfaceStyle == .dark ? dark : light
@@ -156,13 +158,10 @@ struct ChannelDraftCard: Equatable, Sendable {
 
     var isEmail: Bool {
         if emailFence || subject != nil { return true }
-        if let channel = channel?.trimmingCharacters(in: .whitespacesAndNewlines), !channel.isEmpty {
-            let lower = channel.lowercased()
-            return lower == "email" || lower == "mail" || lower == "gmail"
-                || lower == "smtp" || lower == "imap"
-                || lower.contains("email") || lower.contains("mail")
-        }
-        return from != nil
+        let brand = ChannelBrand.detect(channel: channel, from: from, isEmail: false)
+        if brand.isEmailChannel { return true }
+        let hasChannel = channel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        return !hasChannel && from != nil
     }
 
     var isInbound: Bool {
@@ -176,25 +175,40 @@ struct ChannelDraftCard: Equatable, Sendable {
     }
 
     static func parse(language: String, lines: [String]) -> ChannelDraftCard {
-        var card = ChannelDraftCard(body: "", emailFence: language.lowercased() == "email")
+        let emailFence = language.lowercased() == "email"
+        var card = ChannelDraftCard(body: "", emailFence: emailFence)
+        var headerLines: [(key: String, value: String)] = []
         var rest = lines[...]
         headers: while let line = rest.first, let colon = line.firstIndex(of: ":") {
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             switch key {
-            case "to": card.to = value
-            case "from", "account":
-                if key == "from" || card.from == nil {
-                    card.from = value.isEmpty ? nil : value
-                }
-            case "subject": card.subject = value
-            case "channel", "via": card.channel = value.isEmpty ? nil : value
-            case "direction": card.direction = value.isEmpty ? nil : value.lowercased()
+            case "to", "from", "account", "subject", "channel", "via", "direction":
+                headerLines.append((key, value))
             default: break headers
             }
             rest = rest.dropFirst()
         }
-        if rest.first?.trimmingCharacters(in: .whitespaces).isEmpty == true { rest = rest.dropFirst() }
+        let hasBlankLineAfter = rest.first?.trimmingCharacters(in: .whitespaces).isEmpty == true
+        let hasCoreHeader = headerLines.contains { $0.key == "to" || $0.key == "subject" || $0.key == "channel" || $0.key == "via" }
+        if emailFence || hasBlankLineAfter || hasCoreHeader {
+            for (key, value) in headerLines {
+                switch key {
+                case "to": card.to = value
+                case "from", "account":
+                    if key == "from" || card.from == nil {
+                        card.from = value.isEmpty ? nil : value
+                    }
+                case "subject": card.subject = value
+                case "channel", "via": card.channel = value.isEmpty ? nil : value
+                case "direction": card.direction = value.isEmpty ? nil : value.lowercased()
+                default: break
+                }
+            }
+            if hasBlankLineAfter { rest = rest.dropFirst() }
+        } else {
+            rest = lines[...]
+        }
         if card.emailFence && card.channel == nil {
             card.channel = "Email"
         }

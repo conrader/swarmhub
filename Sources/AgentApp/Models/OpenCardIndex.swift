@@ -157,6 +157,7 @@ final class OpenCardIndex {
                     let question = prompt.isEmpty ? options.joined(separator: " / ") : prompt
                     result.append(Candidate(kind: .multipleChoice, key: "picked.\(index)", binary: false, title: short(question)))
                 case .draft(let draft):
+                    guard !draft.isInbound else { break }
                     cards += 1
                     let channel = draft.channel ?? (draft.isEmail ? "Email" : "Message")
                     let recipient = draft.to.map { " to " + $0 } ?? ""

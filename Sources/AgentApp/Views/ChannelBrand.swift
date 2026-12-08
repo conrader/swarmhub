@@ -30,6 +30,8 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
 
     var isKnownIntegration: Bool { self != .other }
 
+    var isEmailChannel: Bool { self == .email || self == .gmail }
+
     /// Readable brand accent color for borders, labels, and prominent action buttons in both Light and Dark mode.
     var accentColor: Color {
         switch self {
@@ -44,6 +46,27 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         case .twitter: AppColor.adaptive(light: 0x3F4652, dark: 0x9BA3B4)
         case .other: AppColor.secondaryText
         }
+    }
+
+    /// Darker per-brand fill paired with `.white` text on Send buttons (>= 4.5:1 WCAG AA in Light and Dark mode).
+    var buttonBackgroundHex: (light: UInt32, dark: UInt32) {
+        switch self {
+        case .whatsapp: (0x15803D, 0x15803D)
+        case .gmail: (0xC5221F, 0xC5221F)
+        case .email: (0x0066CC, 0x0066CC)
+        case .telegram: (0x0E78AD, 0x0E78AD)
+        case .slack: (0x611F69, 0x7C2D86)
+        case .discord: (0x4752C4, 0x4752C4)
+        case .linkedin: (0x0A66C2, 0x0A66C2)
+        case .sms: (0x1C7D35, 0x1C7D35)
+        case .twitter: (0x14171A, 0x2F3640)
+        case .other: (0x3F4652, 0x4B5563)
+        }
+    }
+
+    var buttonBackground: Color {
+        let hex = buttonBackgroundHex
+        return AppColor.adaptive(light: hex.light, dark: hex.dark)
     }
 
     /// Solid badge fill used behind white vector glyphs.
