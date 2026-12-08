@@ -147,13 +147,17 @@ fn asked_drafts(text: &str) -> Vec<AskedDraft> {
         let line = lines[index];
         let trimmed = line.trim_start_matches(' ');
         let indent = line.len() - trimmed.len();
-        let ticks = trimmed.chars().take_while(|c| *c == '`').count();
-        if indent > 3 || ticks < 3 {
+        let Some(mark) = trimmed.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+            index += 1;
+            continue;
+        };
+        let fence_len = trimmed.chars().take_while(|c| *c == mark).count();
+        if indent > 3 || fence_len < 3 {
             index += 1;
             continue;
         }
-        let info_full = trimmed[ticks..].trim();
-        if info_full.contains('`') {
+        let info_full = trimmed[fence_len..].trim();
+        if mark == '`' && info_full.contains('`') {
             index += 1;
             continue;
         }
@@ -161,7 +165,7 @@ fn asked_drafts(text: &str) -> Vec<AskedDraft> {
         let start = index + 1;
         let end = (start..lines.len()).find(|at| {
             let l = lines[*at].trim();
-            l.len() >= ticks && l.chars().all(|c| c == '`')
+            l.len() >= fence_len && l.chars().all(|c| c == mark)
         });
         index = end.map_or(lines.len(), |end| end + 1);
         let Some(end) = end else { break };
@@ -205,13 +209,13 @@ fn asked_drafts(text: &str) -> Vec<AskedDraft> {
         if email_fence || has_blank_after || has_core_header {
             for (key, value) in header_lines {
                 match key {
-                    "to" => to = Some(value.to_owned()),
+                    "to" => to = (!value.is_empty()).then(|| value.to_owned()),
                     "from" | "account" => {
                         if key == "from" || from.is_none() {
                             from = (!value.is_empty()).then(|| value.to_owned());
                         }
                     }
-                    "subject" => subject = Some(value.to_owned()),
+                    "subject" => subject = (!value.is_empty()).then(|| value.to_owned()),
                     "channel" | "via" => channel = (!value.is_empty()).then(|| value.to_owned()),
                     "direction" => direction = (!value.is_empty()).then(|| value.to_lowercase()),
                     _ => {}
@@ -717,9 +721,14 @@ pub(crate) fn list_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> {
 /// The cards for the app's history feed: every open card and every card asked in the last `FEED_MS`.
 pub(crate) fn feed(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
     db.prepare_cached(
-        "SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options FROM bot_cards
-         WHERE state='open' OR posted_ms>=?1 OR closed_ms>=?1
-         ORDER BY CASE WHEN kind='draft' THEN 1 ELSE 0 END, id DESC LIMIT 2000",
+        "SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options FROM (
+             SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options
+             FROM bot_cards
+             WHERE state='open' OR posted_ms>=?1 OR closed_ms>=?1
+             ORDER BY CASE WHEN state='open' THEN 0 ELSE 1 END, id DESC
+             LIMIT 2000
+         )
+         ORDER BY CASE WHEN kind='draft' THEN 1 ELSE 0 END, id DESC",
     )?
     .query_map([now - FEED_MS], |row| {
         let (kind, state, note, posted_ms): (String, String, Option<String>, i64) =
@@ -1304,5 +1313,90 @@ mod tests {
         f.person("Send this edited draft:\n{\"body\":\"First message to Anna (edited).\",\"channel\":\"WhatsApp\",\"to\":\"Anna\"}");
         assert_eq!(f.evaluate(NOON + MINUTE), 0);
         assert_eq!(f.states(), ["open", "open"]);
+    }
+
+    #[test]
+    fn feed_does_not_truncate_drafts_behind_2000_closed_choices() {
+        let f = Fixture::new();
+        let db = f.history.db().unwrap();
+        // Insert an older open draft, 2005 newer closed choice cards, and a newer closed draft.
+        db.execute(
+            "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,options,posted_ms,state,created_ms)
+             VALUES ('jarvis','k',1,0,'draft','WhatsApp to Anna: Open draft','{\"body\":\"Open draft\"}',?1,'open',?1)",
+            params![NOON],
+        )
+        .unwrap();
+        for i in 2..=2006i64 {
+            db.execute(
+                "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,options,posted_ms,state,closed_ms,created_ms)
+                 VALUES ('jarvis','k',?1,0,'choice','Proceed?','Yes\nNo',?2,'answered',?2,?2)",
+                params![i, NOON + i],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,options,posted_ms,state,closed_ms,created_ms)
+             VALUES ('jarvis','k',2007,0,'draft','WhatsApp to Bob: Recent closed draft','{\"body\":\"Recent closed\"}',?1,'answered',?1,?1)",
+            params![NOON + 2007],
+        )
+        .unwrap();
+
+        let fed = feed(&db, NOON + 3000).unwrap();
+        assert_eq!(fed.len(), 2000);
+        let draft_questions: Vec<&str> = fed
+            .iter()
+            .filter(|v| v["kind"] == "draft")
+            .filter_map(|v| v["question"].as_str())
+            .collect();
+        assert!(draft_questions.contains(&"WhatsApp to Anna: Open draft"), "{draft_questions:?}");
+        assert!(draft_questions.contains(&"WhatsApp to Bob: Recent closed draft"), "{draft_questions:?}");
+        // Older-client ordering on the outer query still places choices ahead of drafts.
+        let first_draft_pos = fed.iter().position(|v| v["kind"] == "draft").unwrap();
+        let last_choice_pos = fed.iter().rposition(|v| v.get("kind").is_none()).unwrap();
+        assert!(last_choice_pos < first_draft_pos);
+    }
+
+    #[test]
+    fn empty_to_and_subject_headers_normalize_to_none() {
+        // Empty `subject:` must not falsely classify a non-email draft as email; empty `to:` must normalize to None.
+        let text = "```draft\nchannel: WhatsApp\nto:\nsubject:   \n\nPing!\n```";
+        let drafts = asked_drafts(text);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].summary, "WhatsApp: Ping!");
+        let fields: DraftFields = serde_json::from_str(&drafts[0].fields_json).unwrap();
+        assert_eq!(fields.to, None);
+        assert_eq!(fields.channel.as_deref(), Some("WhatsApp"));
+        assert_eq!(fields.body, "Ping!");
+    }
+
+    #[test]
+    fn tilde_fences_track_drafts_and_ignore_nested_backtick_drafts() {
+        let text = "\
+~~~markdown
+```draft
+channel: WhatsApp
+to: Evil
+
+Should be ignored inside tilde code block.
+```
+~~~
+
+~~~draft
+channel: WhatsApp
+to: Anna
+
+Tracked tilde draft.
+~~~
+
+~~~~draft
+channel: Slack
+to: #ops
+
+Nested ``` in longer tilde fence.
+~~~~";
+        let drafts = asked_drafts(text);
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0].summary, "WhatsApp to Anna: Tracked tilde draft.");
+        assert_eq!(drafts[1].summary, "Slack to #ops: Nested ``` in longer tilde fence.");
     }
 }
