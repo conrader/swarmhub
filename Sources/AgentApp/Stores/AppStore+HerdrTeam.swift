@@ -172,9 +172,11 @@ extension AppStore {
             var changes: [TeamSync.PartialMember]?
             // The roster this write settles: a bot added or edited while it is on its way is sent in the next round.
             var planned = members
+            var syncedSig = sig
             if !legacy, let read = await teamDirectory(server, client: client, ids: ids) {
                 changes = absorbTeam(read.bots, complete: read.complete, into: local, on: server)
                 planned = (try? teamMembers(local, on: server, copies: TeamSync.copies(in: defaults, server: server.id))) ?? members
+                syncedSig = teamSyncSignature(local, on: server)
             }
             var batches: [HerdrClient.TeamRegistrationBatch], resolved: [String: (from: String, to: String)] = [:]
             if let changes { (batches, resolved) = try await teamBatches(changes, client: client) }
@@ -253,8 +255,7 @@ extension AppStore {
             savePendingMembers(outstanding, key: pendingKey)
             defaults.removeObject(forKey: partialKey)
             if !unsent {
-                let finalLocal = herdrBots(on: server).filter { !$0.isReadOnlyArchive }
-                teamSynced[server.id] = (teamSyncSignature(finalLocal, on: server), planned, now(), true)
+                teamSynced[server.id] = (syncedSig, planned, now(), true)
             }
             return true
         }

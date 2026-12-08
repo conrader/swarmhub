@@ -55,6 +55,14 @@ struct ChatMessageLocation: Equatable, Sendable {
     private var cachedBufferOrder: [UUID] = []
     /// The transcript's height as last measured: what an opening page has to fill.
     var viewportHeight: CGFloat = 900
+    /// Conversations whose post-switch opening expansion (mounting + text-view upgrade) is still in progress.
+    private var expandingConversations: Set<UUID> = []
+
+    func setOpeningExpansion(_ active: Bool, for id: UUID) {
+        if active { expandingConversations.insert(id) } else { expandingConversations.remove(id) }
+    }
+
+    func isExpanding(_ id: UUID) -> Bool { expandingConversations.contains(id) }
 
     /// Remembers a conversation's mounted buffer (`anchorFirstID` + `count`, bounded by `ChatViewport.maxWindowSize`)
     /// across chat switches in an LRU cache capped at `maxCachedBuffers`.

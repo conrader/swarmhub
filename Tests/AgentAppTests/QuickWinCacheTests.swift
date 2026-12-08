@@ -180,4 +180,34 @@ private func block(_ json: String) -> String { "```swarmhub\n\(json)\n```" }
         _ = store.attentionCache.snapshot([:])
         #expect(store.attentionCache.builds == buildsBeforeHerdr + 1)
     }
+
+    @Test func openCardsCacheInvalidatesOnInPlaceDraftSentAndNewNonChoiceCard() throws {
+        let (store, main) = mainBotStore()
+        let draftRow = ChatMessage(
+            role: .assistant,
+            content: """
+            I drafted the reply.
+
+            ```draft
+            channel: WhatsApp
+            to: Anna
+
+            Hi Anna, see you at 9.
+            ```
+            """
+        )
+        draftRow.turnState = .incomplete
+        main.messages = [ChatMessage(role: .user, content: "Draft a message"), draftRow]
+
+        // 1. Newly-added non-choice card (finishing in-place without changing historyRevision) appears immediately.
+        #expect(store.attentionCache.openCards(in: .bot(main)).isEmpty)
+        draftRow.turnState = .finished
+        let opened = store.attentionCache.openCards(in: .bot(main))
+        #expect(opened.map(\.kind) == [.message])
+        let card = try #require(opened.first)
+
+        // 2. Marking the draft sent via in-place metadata edit invalidates the cache immediately.
+        draftRow.metadata[card.key] = "sent"
+        #expect(store.attentionCache.openCards(in: .bot(main)).isEmpty)
+    }
 }

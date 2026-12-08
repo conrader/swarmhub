@@ -45,7 +45,7 @@ struct WorkspaceAttentionSnapshot {
     private var cachedReadiness: [UUID: HerdrAgentReadiness] = [:]
     private var cachedHelpers: [HerdrHelperParent: HerdrClient.Helpers] = [:]
     private var cachedPrompts: [UUID: HerdrPrompt] = [:]
-    private var openCardsCache: [UUID: (revision: Int, minute: Int, sleeping: Bool, cards: [OpenCard])] = [:]
+    private var openCardsCache: [UUID: (revision: Int, minute: Int, sleeping: Bool, indexed: [OpenCard], cards: [OpenCard])] = [:]
     private var storeDirty = true
     private var inputs: [String: WorkspaceApprovalInbox] = [:]
     private var storeChanges: AnyCancellable?
@@ -241,7 +241,8 @@ struct WorkspaceAttentionSnapshot {
            cached.revision == revision,
            cached.minute == minute,
            cached.sleeping == sleeping,
-           cards.allSatisfy({ $0.kind.isChoice ? (closedCards[$0.id]?.stamp == store.choiceCardStamp($0, in: chat, revision: revision, minute: minute, indexedMessage: index.message(for: $0.messageID))) : true }) {
+           cached.indexed == cards,
+           cards.allSatisfy({ !$0.kind.isChoice || closedCards[$0.id]?.stamp == store.choiceCardStamp($0, in: chat, revision: revision, minute: minute, indexedMessage: index.message(for: $0.messageID)) }) {
             return cached.cards
         }
         let open = cards.filter { card in
@@ -253,7 +254,7 @@ struct WorkspaceAttentionSnapshot {
             closedCards[card.id] = (stamp, closed)
             return !closed
         }
-        openCardsCache[chat.id] = (revision, minute, sleeping, open)
+        openCardsCache[chat.id] = (revision, minute, sleeping, cards, open)
         return open
     }
 

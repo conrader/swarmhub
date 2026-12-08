@@ -681,16 +681,27 @@ import Testing
             openMsList.append((tOpen - tStart) * 1000)
             initialSwitchMsList.append((CACurrentMediaTime() - tStart) * 1000)
 
-            // Pump frames across 750ms after switch to cover the entire scheduleOpeningExpansionIfNeeded window.
-            let windowEnd = ContinuousClock.now.advanced(by: .milliseconds(750))
-            while ContinuousClock.now < windowEnd {
+            // Pump frames until post-switch transcript expansion (batched mounting + text-view upgrades) completes,
+            // measuring both main-thread wake overshoot across the 16ms sleep interval and the frame render pass.
+            let targetSleepMs = 16.0
+            let expandDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+            var completed = false
+            while ContinuousClock.now < expandDeadline {
+                let beforeSleep = CACurrentMediaTime()
                 try await Task.sleep(for: .milliseconds(16))
+                let wakeOvershootMs = max(0, (CACurrentMediaTime() - beforeSleep) * 1000 - targetSleepMs)
                 let f0 = CACurrentMediaTime()
                 window.displayIfNeeded()
                 host.layoutSubtreeIfNeeded()
                 CATransaction.flush()
-                postSwitchFrameMs.append((CACurrentMediaTime() - f0) * 1000)
+                let frameRenderMs = (CACurrentMediaTime() - f0) * 1000
+                postSwitchFrameMs.append(wakeOvershootMs + frameRenderMs)
+                if !store.chatScroll.isExpanding(bot.id) {
+                    completed = true
+                    break
+                }
             }
+            #expect(completed, "Transcript expansion did not complete within 5s for \(bot.name)")
         }
 
         let openP50 = Self.percentile(openMsList.sorted(), 0.50)

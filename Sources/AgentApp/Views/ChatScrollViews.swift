@@ -689,12 +689,16 @@ import SwiftUI
     private func scheduleOpeningExpansionIfNeeded() {
         guard mountedRange.lowerBound > range.lowerBound || deferNonTailTextViews, openingExpandTask == nil else { return }
         let targetConversation = conversation
+        if let targetConversation { model?.setOpeningExpansion(true, for: targetConversation) }
         openingExpandToken &+= 1
         let token = openingExpandToken
         openingExpandTask = Task { @MainActor [weak self] in
             defer {
-                if let self, self.openingExpandToken == token {
-                    self.openingExpandTask = nil
+                if let self {
+                    if let targetConversation { self.model?.setOpeningExpansion(false, for: targetConversation) }
+                    if self.openingExpandToken == token {
+                        self.openingExpandTask = nil
+                    }
                 }
             }
             // Wait briefly so rapid bot switches never allocate or tear down off-screen rows for skipped chats.

@@ -369,4 +369,45 @@ struct HerdrTeamRegistrationTests {
         #expect(try await store.ensureTeam(server))
         #expect(calls(host) == ["GET /api/bots", "GET /api/workspace", "POST /api/bots", "POST /api/bots/\(id)/remove"])
     }
+
+    @MainActor @Test func concurrentLocalChangeDuringRegistrationTriggersNextSync() async throws {
+        let posts = AwaitableLog<Data>()
+        let onFirstPost = LockedValue<(@Sendable () -> Void)?>(nil)
+        let (store, server, host) = fixture { request in
+            switch request.url?.path {
+            case "/api/workspace": return (200, ["core": "c", "agents": [], "templates": []])
+            case "/api/bots":
+                if request.httpMethod == "POST", let data = request.bodyData {
+                    posts.append(data)
+                    if let hook = onFirstPost.swap(nil) { hook() }
+                    return (200, [:])
+                }
+                return (200, ["bots": []])
+            default: return (404, [:])
+            }
+        }
+        let first = Bot(name: "First", backend: .herdr)
+        let second = Bot(name: "Second", backend: .herdr)
+        store.bots = [first]
+        _ = onFirstPost.swap {
+            Task { @MainActor in store.bots.append(second) }
+        }
+
+        #expect(try await store.ensureTeam(server))
+        // Yield so the MainActor task appending `second` runs before the next ensureTeam check,
+        // or ensure it has already been appended.
+        await Task.yield()
+        #expect(store.bots.count == 2)
+
+        #expect(try await store.ensureTeam(server))
+        #expect(try await store.ensureTeam(server))
+
+        let postBodies = posts.all
+        #expect(postBodies.count == 2)
+        let firstSent = try rows(postBodies[0]).compactMap { $0["id"] as? String }
+        let secondSent = try rows(postBodies[1]).compactMap { $0["id"] as? String }
+        #expect(firstSent == [first.id.uuidString.lowercased()])
+        #expect(Set(secondSent) == Set([first.id.uuidString.lowercased(), second.id.uuidString.lowercased()]))
+        #expect(calls(host).filter { $0 == "POST /api/bots" }.count == 2)
+    }
 }

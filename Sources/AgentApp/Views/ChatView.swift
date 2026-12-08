@@ -475,6 +475,7 @@ private struct ChatComposerHost: View {
         .onChange(of: store.pendingComposerAttachment) { _, _ in takePendingAttachment() }
         .onChange(of: store.pendingComposerInsertion) { _, _ in takePendingInsertion() }
         .onAppear {
+            takePendingAttachment()
             takePendingInsertion()
             if store.composerFocusSignal.target == bot.id { wantsFocus = true }
         }
