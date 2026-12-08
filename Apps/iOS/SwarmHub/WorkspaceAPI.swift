@@ -171,11 +171,37 @@ struct WorkspaceAPI: Sendable {
         let _: Empty = try await post("/api/approvals/\(Self.segment(id))", json: decision)
     }
 
-    func message(_ agent: Agent, core: String, text: String) async throws -> MessageReceipt {
-        let body = try JSONSerialization.data(withJSONObject: ["text": text, "expected_core": core])
-        let path = "/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/messages"
+    func multipartRequest(_ path: String, messageJSON: Data, files: [TaskAttachment], timeout: TimeInterval = 180) -> URLRequest {
+        let boundary = UUID().uuidString
+        var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\n".utf8)
+        body.append(messageJSON)
+        for file in files {
+            let mime = file.mime.range(of: #"^[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+$"#, options: .regularExpression) != nil
+                ? file.mime : "application/octet-stream"
+            body.append(Data("\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(file.uploadName)\"\r\nContent-Type: \(mime)\r\n\r\n".utf8))
+            body.append(file.data)
+        }
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        var upload = request(path, method: "POST", body: body, timeout: timeout)
+        upload.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        return upload
+    }
+
+    func message(_ agent: Agent, core: String, text: String, files: [TaskAttachment] = []) async throws -> MessageReceipt {
+        let effectiveText = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !files.isEmpty
+            ? TaskAttachment.emptyTextFallback
+            : text
+        let body = try JSONSerialization.data(withJSONObject: ["text": effectiveText, "expected_core": core])
+        let basePath = "/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/messages"
+        let req: URLRequest
+        if files.isEmpty {
+            req = request(basePath, method: "POST", body: body, timeout: 180)
+        } else {
+            try TaskAttachment.validate(files)
+            req = multipartRequest(basePath + "/with-files", messageJSON: body, files: files, timeout: 180)
+        }
         // Held sends can wait 75 seconds on the server before typing begins.
-        let (data, status) = try await response(for: request(path, method: "POST", body: body, timeout: 180), sendingTask: true)
+        let (data, status) = try await response(for: req, sendingTask: true)
         if status == 202 {
             var receipt = (try? decode(data, as: MessageReceipt.self)) ?? MessageReceipt()
             receipt.queued = true
@@ -185,8 +211,15 @@ struct WorkspaceAPI: Sendable {
     }
 
     /// Starts an agent; `body` is the JSON of `MobileStore.launchBody`.
-    func launch(_ body: Data) async throws -> Launched {
-        let (data, _) = try await response(for: request("/api/agents", method: "POST", body: body, timeout: 180), sendingTask: true)
+    func launch(_ body: Data, files: [TaskAttachment] = []) async throws -> Launched {
+        let req: URLRequest
+        if files.isEmpty {
+            req = request("/api/agents", method: "POST", body: body, timeout: 180)
+        } else {
+            try TaskAttachment.validate(files)
+            req = multipartRequest("/api/agents/with-files", messageJSON: body, files: files, timeout: 180)
+        }
+        let (data, _) = try await response(for: req, sendingTask: true)
         return try decode(data, as: Launched.self)
     }
 

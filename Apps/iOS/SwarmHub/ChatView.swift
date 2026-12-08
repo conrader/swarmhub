@@ -1,4 +1,6 @@
+import PhotosUI
 import SwiftUI
+import UIKit
 
 /// A bot's conversation: its newest session on the server, what the person wrote and what the bot answered, with
 /// the workspace's own lines between. Question cards answer with a tap.
@@ -11,7 +13,43 @@ struct ChatView: View {
     @State private var draft = ""
     @State private var lastSyncedDraft = ""
     @State private var draftSyncTask: Task<Void, Never>?
+    @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var pendingPhotos: [PendingPhoto] = []
+    @State private var lastSyncedAttachments: [TaskAttachment] = []
+    @State private var photoLoadTask: Task<Void, Never>?
+    @State private var photoProblem: String?
     @FocusState private var typing: Bool
+
+    struct PendingPhoto: Identifiable, Equatable {
+        enum State: Equatable {
+            case encoding
+            case ready(TaskAttachment)
+            case failed(String)
+        }
+        let id: UUID
+        var state: State
+
+        var attachment: TaskAttachment? {
+            if case .ready(let item) = state { return item }
+            return nil
+        }
+
+        var failureMessage: String? {
+            if case .failed(let reason) = state { return reason }
+            return nil
+        }
+    }
+
+    private var readyAttachments: [TaskAttachment] {
+        pendingPhotos.compactMap(\.attachment)
+    }
+
+    private var isEncodingPhotos: Bool {
+        pendingPhotos.contains {
+            if case .encoding = $0.state { return true }
+            return false
+        }
+    }
 
     private var chat: MobileStore.Chat { connection == store.connectionID ? store.chats[bot.id] ?? .init() : .init() }
     private var heldBurst: MobileStore.HeldBurst? { connection == store.connectionID ? store.heldBursts[bot.id] : nil }
@@ -31,9 +69,76 @@ struct ChatView: View {
     private func syncDraftToStore(immediately: Bool) {
         draftSyncTask?.cancel()
         draftSyncTask = nil
-        guard connection == store.connectionID, draft != lastSyncedDraft else { return }
+        let attachments = readyAttachments
+        guard connection == store.connectionID, (draft != lastSyncedDraft || attachments != lastSyncedAttachments) else { return }
         lastSyncedDraft = draft
-        store.setDraft(draft, for: bot, in: connection, immediately: immediately)
+        lastSyncedAttachments = attachments
+        store.setDraft(draft, attachments: attachments, for: bot, in: connection, immediately: immediately)
+    }
+
+    private func syncAttachmentsToStore(immediately: Bool = false) {
+        let attachments = readyAttachments
+        guard connection == store.connectionID, attachments != lastSyncedAttachments else { return }
+        lastSyncedAttachments = attachments
+        store.setDraftAttachments(attachments, for: bot, in: connection, immediately: immediately)
+    }
+
+    private func loadPickedPhotos(_ items: [PhotosPickerItem]) {
+        guard !items.isEmpty else { return }
+        let slotsLeft = max(0, TaskAttachment.maxCount - pendingPhotos.count)
+        let batch = Array(items.prefix(slotsLeft))
+        if items.count > slotsLeft {
+            photoProblem = ImageAttachmentError.tooMany(TaskAttachment.maxCount).localizedDescription
+        } else {
+            photoProblem = nil
+        }
+        guard !batch.isEmpty else { return }
+
+        let placeholders = batch.map { item in
+            (id: UUID(), item: item)
+        }
+        pendingPhotos.append(contentsOf: placeholders.map { PendingPhoto(id: $0.id, state: .encoding) })
+
+        let previousTask = photoLoadTask
+        photoLoadTask = Task {
+            await previousTask?.value
+            for (index, entry) in placeholders.enumerated() {
+                if Task.isCancelled { break }
+                let fallbackName = "photo-\(index + 1).jpg"
+                do {
+                    guard let data = try await entry.item.loadTransferable(type: Data.self) else {
+                        throw ImageAttachmentError.unreadable(fallbackName)
+                    }
+                    let encoded = try await Task.detached(priority: .userInitiated) {
+                        try ImageAttachmentEncoder.encode(data, name: fallbackName)
+                    }.value
+                    if Task.isCancelled { break }
+                    if let pos = pendingPhotos.firstIndex(where: { $0.id == entry.id }) {
+                        let candidate = readyAttachments + [encoded]
+                        do {
+                            try TaskAttachment.validate(candidate)
+                            pendingPhotos[pos].state = .ready(encoded)
+                            syncAttachmentsToStore()
+                        } catch {
+                            pendingPhotos[pos].state = .failed(error.localizedDescription)
+                            photoProblem = error.localizedDescription
+                        }
+                    }
+                } catch {
+                    if let pos = pendingPhotos.firstIndex(where: { $0.id == entry.id }) {
+                        let message = error.localizedDescription
+                        pendingPhotos[pos].state = .failed(message)
+                        photoProblem = message
+                    }
+                }
+            }
+        }
+    }
+
+    private func removePendingPhoto(_ id: UUID) {
+        pendingPhotos.removeAll { $0.id == id }
+        photoProblem = pendingPhotos.compactMap(\.failureMessage).first
+        syncAttachmentsToStore()
     }
 
     var body: some View {
@@ -53,30 +158,39 @@ struct ChatView: View {
                     }
                 } else {
                     ChatTranscriptView(chat: chat,
-                                       draftIsEmpty: draft.isEmpty,
+                                       draftIsEmpty: draft.isEmpty && pendingPhotos.isEmpty,
                                        heldBurst: heldBurst,
                                        loadOlder: { Task { await store.loadOlder(bot, in: connection) } },
                                        answer: { option, choices in Task { await store.answer(option, to: choices, from: bot, in: connection) } },
-                                       restore: { restored in
+                                       restore: { restoredText, restoredAttachments in
                                            draftSyncTask?.cancel()
                                            draftSyncTask = nil
-                                           draft = restored
-                                           lastSyncedDraft = restored
-                                           store.setDraft(restored, for: bot, in: connection, immediately: false)
+                                           photoLoadTask?.cancel()
+                                           photoLoadTask = nil
+                                           draft = restoredText
+                                           lastSyncedDraft = restoredText
+                                           pendingPhotos = restoredAttachments.map { PendingPhoto(id: $0.id, state: .ready($0)) }
+                                           lastSyncedAttachments = restoredAttachments
+                                           photoProblem = nil
+                                           store.setDraft(restoredText, attachments: restoredAttachments, for: bot, in: connection, immediately: false)
                                        },
                                        allowAnotherSend: { store.allowAnotherSend($0, for: bot, in: connection) },
                                        dismissSendFailure: { store.dismissSendFailure($0, for: bot, in: connection) },
                                        sendHeldNow: { store.flushHeldBurst(for: bot.id) },
                                        cancelHeld: {
-                                           guard let cancelled = store.cancelHeldBurst(for: bot.id) else { return }
+                                           guard let cancelled = store.cancelHeldBurstWithAttachments(for: bot.id) else { return }
                                            draftSyncTask?.cancel()
                                            draftSyncTask = nil
                                            let combined = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                               ? cancelled
-                                               : cancelled + "\n" + draft
+                                               ? cancelled.text
+                                               : (cancelled.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? draft : cancelled.text + "\n" + draft)
+                                           let combinedAttachments = cancelled.attachments + readyAttachments
                                            draft = combined
                                            lastSyncedDraft = combined
-                                           store.setDraft(combined, for: bot, in: connection, immediately: false)
+                                           pendingPhotos = combinedAttachments.map { PendingPhoto(id: $0.id, state: .ready($0)) }
+                                           lastSyncedAttachments = combinedAttachments
+                                           photoProblem = nil
+                                           store.setDraft(combined, attachments: combinedAttachments, for: bot, in: connection, immediately: false)
                                        })
                         .id(chat.session)
                 }
@@ -90,10 +204,18 @@ struct ChatView: View {
         .onAppear {
             draft = chat.draft
             lastSyncedDraft = chat.draft
+            pendingPhotos = chat.draftAttachments.map { PendingPhoto(id: $0.id, state: .ready($0)) }
+            lastSyncedAttachments = chat.draftAttachments
         }
         .onDisappear {
+            photoLoadTask?.cancel()
             syncDraftToStore(immediately: false)
             store.flushHeldBurst(for: bot.id)
+        }
+        .onChange(of: pickedPhotos) { _, next in
+            guard !next.isEmpty else { return }
+            pickedPhotos = []
+            loadPickedPhotos(next)
         }
         .onChange(of: phase) { _, next in
             if next != .active {
@@ -103,7 +225,8 @@ struct ChatView: View {
         }
         .onChange(of: draft) { _, next in
             if connection == store.connectionID {
-                store.noteComposerTyping(for: bot.id, hasDraft: !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                let hasDraft = !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingPhotos.isEmpty
+                store.noteComposerTyping(for: bot.id, hasDraft: hasDraft)
             }
             guard next != lastSyncedDraft else { return }
             draftSyncTask?.cancel()
@@ -119,6 +242,10 @@ struct ChatView: View {
             if draft == lastSyncedDraft && chat.draft != draft {
                 draft = chat.draft
                 lastSyncedDraft = chat.draft
+            }
+            if readyAttachments == lastSyncedAttachments && chat.draftAttachments != readyAttachments && !isEncodingPhotos {
+                pendingPhotos = chat.draftAttachments.map { PendingPhoto(id: $0.id, state: .ready($0)) }
+                lastSyncedAttachments = chat.draftAttachments
             }
         }
         .safeAreaInset(edge: .top) {
@@ -178,10 +305,34 @@ struct ChatView: View {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if let photoProblem {
+                Label(photoProblem, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !pendingPhotos.isEmpty {
+                attachmentPreviewStrip
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 let working = store.isBotWorking(bot, in: connection)
-                let hasDraft = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let hasDraft = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !readyAttachments.isEmpty
                 let stopping = store.isStopping(bot)
+                let slotsLeft = max(0, TaskAttachment.maxCount - pendingPhotos.count)
+                PhotosPicker(
+                    selection: $pickedPhotos,
+                    maxSelectionCount: max(1, slotsLeft),
+                    matching: .images,
+                    photoLibrary: .shared()
+                ) {
+                    Image(systemName: "photo.badge.plus")
+                        .font(.system(size: 22))
+                        .foregroundStyle(slotsLeft == 0 ? .tertiary : .secondary)
+                        .frame(width: 32, height: 34)
+                }
+                .disabled(slotsLeft == 0)
+                .accessibilityLabel("Attach photos")
+                .accessibilityIdentifier("chat.attachPhotos")
                 TextField("Message \(bot.name)", text: $draft, axis: .vertical)
                     .lineLimit(1...6).focused($typing)
                     .padding(.horizontal, 12).padding(.vertical, 8)
@@ -207,22 +358,83 @@ struct ChatView: View {
                     }
                     Button {
                         let text = draft
+                        let attachments = readyAttachments
                         syncDraftToStore(immediately: false)
-                        store.submit(text, to: bot, in: connection)
-                        if connection == store.connectionID, store.chats[bot.id]?.draft.isEmpty == true, !draft.isEmpty {
+                        store.submit(text, attachments: attachments, to: bot, in: connection)
+                        let clearedText = connection == store.connectionID && store.chats[bot.id]?.draft.isEmpty == true
+                        let clearedFiles = connection == store.connectionID && store.chats[bot.id]?.draftAttachments.isEmpty == true
+                        if clearedText && !draft.isEmpty {
                             draft = ""
                             lastSyncedDraft = ""
+                        }
+                        if clearedFiles && !pendingPhotos.isEmpty {
+                            pendingPhotos = []
+                            lastSyncedAttachments = []
+                            photoProblem = nil
                         }
                     } label: {
                         Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
                     }
-                    .disabled(!chat.canSend(draft))
+                    .disabled(isEncodingPhotos || !chat.canSend(draft, attachments: readyAttachments))
                     .accessibilityLabel("Send").accessibilityIdentifier("chat.send")
                 }
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(.bar)
+    }
+
+    private var attachmentPreviewStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(pendingPhotos) { item in
+                    ZStack(alignment: .topTrailing) {
+                        Group {
+                            switch item.state {
+                            case .encoding:
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(.quaternary)
+                                    .overlay { ProgressView().controlSize(.small) }
+                            case .ready(let attachment):
+                                if let image = UIImage(data: attachment.data) {
+                                    Image(uiImage: image)
+                                        .resizable()
+                                        .scaledToFill()
+                                } else {
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .fill(.quaternary)
+                                        .overlay { Image(systemName: "photo").foregroundStyle(.secondary) }
+                                }
+                            case .failed:
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(Color.red.opacity(0.15))
+                                    .overlay { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red) }
+                            }
+                        }
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(.separator.opacity(0.5), lineWidth: 0.5)
+                        )
+
+                        Button {
+                            removePendingPhoto(item.id)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 18))
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.white, .black.opacity(0.7))
+                        }
+                        .offset(x: 5, y: -5)
+                        .accessibilityLabel("Remove photo")
+                    }
+                    .padding(.top, 5)
+                    .padding(.trailing, 5)
+                }
+            }
+        }
+        .accessibilityIdentifier("chat.attachmentStrip")
     }
 }
 
@@ -254,6 +466,9 @@ struct HeldBurstView: View, Equatable {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {
+            if !burst.attachments.isEmpty {
+                AttachmentThumbnailGrid(attachments: burst.attachments, opacity: 0.65)
+            }
             ForEach(Array(burst.lines.enumerated()), id: \.offset) { _, text in
                 Text(text)
                     .textSelection(.enabled)
@@ -301,13 +516,41 @@ struct DayLine: View, Equatable {
     }
 }
 
+struct AttachmentThumbnailGrid: View, Equatable {
+    let attachments: [TaskAttachment]
+    var opacity: Double = 1.0
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(attachments) { attachment in
+                if let image = UIImage(data: attachment.data) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 72, height: 72)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .opacity(opacity)
+                } else {
+                    Label(attachment.name, systemImage: "photo")
+                        .font(.caption)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.accentColor.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(.white)
+                }
+            }
+        }
+    }
+}
+
 struct LineView: View, Equatable {
     let line: ChatLine
     /// The line's time ("14:05"), shown small under it.
     let time: String
     let restoreText: String?
+    let restoreAttachments: [TaskAttachment]
     let canRestore: Bool
-    let restore: ((String) -> Void)?
+    let restore: ((String, [TaskAttachment]) -> Void)?
     let reviewed: Bool
     let canReview: Bool
     let review: (() -> Void)?
@@ -320,13 +563,15 @@ struct LineView: View, Equatable {
     @State private var showsReview = false
     let choose: (String, ChatLine.Choices) -> Void
 
-    init(line: ChatLine, time: String = "", restoreText: String? = nil, restore: ((String) -> Void)? = nil,
+    init(line: ChatLine, time: String = "", restoreText: String? = nil, restoreAttachments: [TaskAttachment] = [],
+         restore: ((String, [TaskAttachment]) -> Void)? = nil,
          reviewed: Bool = false, review: (() -> Void)? = nil, dismissFailure: ((String) -> Void)? = nil,
          isHighlighted: Bool = false, isAwaitingAnswer: Bool = false, onJump: ((Int) -> Void)? = nil,
          choose: @escaping (String, ChatLine.Choices) -> Void) {
         self.line = line
         self.time = time
         self.restoreText = restoreText
+        self.restoreAttachments = restoreAttachments
         self.canRestore = restore != nil
         self.restore = restore
         self.reviewed = reviewed
@@ -345,6 +590,7 @@ struct LineView: View, Equatable {
         lhs.line == rhs.line
             && lhs.time == rhs.time
             && lhs.restoreText == rhs.restoreText
+            && lhs.restoreAttachments == rhs.restoreAttachments
             && lhs.canRestore == rhs.canRestore
             && lhs.reviewed == rhs.reviewed
             && lhs.canReview == rhs.canReview
@@ -385,10 +631,25 @@ struct LineView: View, Equatable {
                     if let answering = line.answering {
                         Text("In reply to “\(answering)”").font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                     }
-                    Text(line.text).textSelection(.enabled)
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(Color.accentColor.opacity(line.pending ? 0.45 : 0.9), in: RoundedRectangle(cornerRadius: 16))
-                        .foregroundStyle(.white)
+                    if !line.attachments.isEmpty {
+                        AttachmentThumbnailGrid(attachments: line.attachments, opacity: line.pending ? 0.65 : 1.0)
+                    } else if !line.attachmentNames.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(line.attachmentNames, id: \.self) { name in
+                                Label(name, systemImage: "photo")
+                                    .font(.caption)
+                                    .padding(.horizontal, 10).padding(.vertical, 6)
+                                    .background(Color.accentColor.opacity(line.pending ? 0.45 : 0.75), in: RoundedRectangle(cornerRadius: 12))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                    }
+                    if !line.text.isEmpty {
+                        Text(line.text).textSelection(.enabled)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(Color.accentColor.opacity(line.pending ? 0.45 : 0.9), in: RoundedRectangle(cornerRadius: 16))
+                            .foregroundStyle(.white)
+                    }
                     if let delivery = line.delivery {
                         if delivery.isConfirmedFailure {
                             Label(delivery.label, systemImage: "exclamationmark.circle.fill")
@@ -405,7 +666,7 @@ struct LineView: View, Equatable {
                                 }
                         }
                         if let restore, reviewed || delivery.isFailure {
-                            Button("Edit message") { restore(restoreText ?? line.text) }.font(.footnote)
+                            Button("Edit message") { restore(restoreText ?? line.text, restoreAttachments) }.font(.footnote)
                         }
                         if let dismissFailure {
                             Button("Dismiss failure badge") { dismissFailure(line.displayID) }.font(.footnote)
