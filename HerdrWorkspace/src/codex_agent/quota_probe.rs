@@ -75,12 +75,16 @@ pub(crate) fn has_codex_auth(auth_file: &Path) -> bool {
 }
 
 fn account_id_from_account_read(account: &Value) -> Option<&str> {
-    account["accountId"]
-        .as_str()
-        .or_else(|| account["account"]["accountId"].as_str())
-        .or_else(|| account["account"]["id"].as_str())
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
+    [
+        account["accountId"].as_str(),
+        account["account"]["accountId"].as_str(),
+        account["account"]["id"].as_str(),
+        account["account"]["email"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|id| !id.is_empty())
 }
 
 pub(crate) fn probe_with(
@@ -133,8 +137,18 @@ pub(crate) fn probe_and_save_for_core(
         return false;
     };
     match probe_with(command, auth_file, timeout) {
-        Ok(Some(snapshot)) => crate::ai_quota::save_codex_for_core(journal, core, &snapshot).is_ok(),
-        Ok(None) | Err(_) => false,
+        Ok(Some(snapshot)) => match crate::ai_quota::save_codex_for_core(journal, core, &snapshot) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("codex quota probe failed to save snapshot: {err}");
+                false
+            }
+        },
+        Ok(None) => false,
+        Err(err) => {
+            eprintln!("codex quota probe failed: {err}");
+            false
+        }
     }
 }
 
@@ -270,12 +284,34 @@ done
         assert!(outcome.is_err());
         assert!(started.elapsed() < Duration::from_secs(3));
 
-        if let Ok(text) = std::fs::read_to_string(&pid_file)
-            && let Ok(pid) = text.trim().parse::<libc::pid_t>()
-        {
-            // Give the OS a moment if needed, then verify the child is gone (ESRCH).
+        let text = std::fs::read_to_string(&pid_file).expect("pid file should be written");
+        let pid: libc::pid_t = text.trim().parse().expect("pid file should contain numeric pid");
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
             let alive = unsafe { libc::kill(pid, 0) } == 0;
-            assert!(!alive, "hanging codex probe child pid {pid} should be terminated");
+            if !alive {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "hanging codex probe child pid {pid} should be terminated"
+            );
+            std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    #[test]
+    fn account_id_falls_back_to_email_when_ids_absent() {
+        let account = json!({
+            "account": {"type": "chatgpt", "email": "dev@example.com"},
+            "requiresOpenaiAuth": false
+        });
+        assert_eq!(account_id_from_account_read(&account), Some("dev@example.com"));
+
+        let blank_id_with_email = json!({
+            "accountId": "  ",
+            "account": {"id": "", "email": "fallback@example.com"}
+        });
+        assert_eq!(account_id_from_account_read(&blank_id_with_email), Some("fallback@example.com"));
     }
 }
