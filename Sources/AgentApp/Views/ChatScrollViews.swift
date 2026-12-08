@@ -1,16 +1,38 @@
+import AppKit
 import SwiftUI
 
 /// Size the rows around the destination before scrolling. A lazy stack estimates the height
 /// of unmeasured rich-text rows, which can leave a restored offset outside the actual rows.
 /// A chat opens in place: its page is mounted and scrolled to its destination before the first frame is drawn.
 @MainActor final class ChatViewport: ObservableObject {
-    static let pageSize = 24
+    static let pageSize = 120
+    static let maxWindowSize = 360
+    static let loadBatch = 80
+    static let minOpeningRows = 60
+    static let minKeepBeyondViewport = 120
     nonisolated static let bottomTolerance: CGFloat = 12
+    static func prefetchMargin(for viewportHeight: CGFloat) -> CGFloat {
+        max(viewportHeight * 1.5, 1000)
+    }
+
+    private struct PendingAnchor {
+        let rowID: UUID
+        var oldMinY: CGFloat
+        /// A newly mounted row whose presence in `frames.rows` proves the updated range has laid out.
+        let expectedRowID: UUID
+        /// An evicted row (when trimming beyond `maxWindowSize`) whose absence confirms old rows left layout.
+        let evictedRowID: UUID?
+    }
+
     enum Destination: Equatable { case latest, row(UUID, UnitPoint), archive(String) }
     private(set) var archivePage: GrokHistoryPage?
     private(set) var revision = 0
     private(set) var destination: Destination = .latest
     private(set) var range = 0..<0
+    /// The most recent anchor-preservation vertical delta (in viewport points), exposed for tests.
+    private(set) var lastCompensationDelta: CGFloat = 0
+    /// True while a smooth prepend/append is waiting for its newly mounted rows to measure and settle.
+    var isPrefetchPending: Bool { pendingAnchor != nil }
     private var conversation: UUID?
     private var walkthroughStart: UUID?
     private var order: [UUID] = []
@@ -21,7 +43,9 @@ import SwiftUI
     private var waitingForRow: UUID?
     /// The revision whose destination is already scrolled to, in the layout that measured it.
     private var placed: Int?
+    private var pendingAnchor: PendingAnchor?
     private var proxy: (any ChatScrolling)?
+    private weak var scrollAdjuster: (any ChatScrollOffsetAdjusting)?
     private var visible = ChatVisibleRows()
     private weak var model: ChatScrollModel?
     /// A text selection held the view at the last measure.
@@ -37,10 +61,14 @@ import SwiftUI
             _ = model.takeUnreadOpening(id)
             destination = .latest
             placed = nil
+            pendingAnchor = nil
             needsOpen = true
             // Always mount the tail page ending at `order.count` (`hasLater == false`) and scroll to the newest.
-            fitting = true
-            range = openingPage(at: nil, rows: rows, viewport: model.viewportHeight)
+            // Restore any previously expanded buffer for this conversation so switching chats never drops loaded history.
+            let opening = openingPage(at: nil, rows: rows, viewport: model.viewportHeight)
+            range = restoredOpeningRange(base: opening, cached: model.cachedBuffer(for: id))
+            fitting = range.count < Self.pageSize
+            recordBuffer()
         } else if self.order != order {
             let oldCount = range.count
             let first = range.first.map { self.order[$0] }
@@ -48,7 +76,28 @@ import SwiftUI
             let start = first.flatMap { order.firstIndex(of: $0) } ?? min(range.lowerBound, order.count)
             // Preserve the reading page through a batch append or removal; following the tail is handled by arrived().
             range = start..<min(start + max(oldCount, Self.pageSize), order.count)
+            if let pending = pendingAnchor {
+                let mounted = Set(range.map { order[$0] })
+                if !mounted.contains(pending.rowID) || !mounted.contains(pending.expectedRowID) {
+                    pendingAnchor = nil
+                }
+            }
+            if walkthroughStart == nil { recordBuffer() }
         }
+    }
+
+    private func restoredOpeningRange(base opening: Range<Int>, cached: ChatScrollModel.CachedBuffer?) -> Range<Int> {
+        guard let cached, !order.isEmpty else { return opening }
+        let anchorLower = order.firstIndex(of: cached.anchorFirstID) ?? max(0, order.count - cached.count)
+        let countLower = max(0, order.count - cached.count)
+        var lower = min(opening.lowerBound, min(anchorLower, countLower))
+        lower = max(lower, max(0, order.count - Self.maxWindowSize))
+        return lower..<order.count
+    }
+
+    private func recordBuffer() {
+        guard let conversation, let firstIndex = range.first, firstIndex < order.count else { return }
+        model?.rememberBuffer(conversation, firstID: order[firstIndex], count: range.count)
     }
 
     private func page(around index: Int, size: Int = ChatViewport.pageSize) -> Range<Int> {
@@ -57,20 +106,20 @@ import SwiftUI
         return start..<min(order.count, start + size)
     }
 
-    /// Enough rows to fill the view one and a half times over by their estimated heights, at most a page: from the
-    /// row that opens at the top downwards (then upwards at the end of the chat), or upwards from the newest. Only
-    /// these rows are laid out; earlier ones join as the person scrolls up (scrollPastEdge).
+    /// Enough rows to fill a generous scrollable buffer (`max(viewport * 5.0, 4000)` and at least `minOpeningRows`,
+    /// capped at `pageSize`), so opening any chat immediately has 60–120 messages smoothly scrollable without seam hits.
     private func openingPage(at index: Int?, rows: [ChatMessage], viewport: CGFloat) -> Range<Int> {
         guard rows.count == order.count, !order.isEmpty else {
             let start = index.map { max(0, min($0, order.count - Self.pageSize)) } ?? max(0, order.count - Self.pageSize)
             return start..<min(order.count, start + Self.pageSize)
         }
-        let target = viewport * 1.5
+        let target = max(viewport * 5.0, 4000)
+        let minRows = min(order.count, min(Self.minOpeningRows, Self.pageSize))
         var lower = index ?? order.count, upper = lower, filled: CGFloat = 0
-        while upper < order.count, upper - lower < Self.pageSize, filled < target {
+        while upper < order.count, upper - lower < Self.pageSize, (filled < target || upper - lower < minRows) {
             filled += Self.estimatedHeight(rows[upper]); upper += 1
         }
-        while lower > 0, upper - lower < Self.pageSize, filled < target {
+        while lower > 0, upper - lower < Self.pageSize, (filled < target || upper - lower < minRows) {
             lower -= 1; filled += Self.estimatedHeight(rows[lower])
         }
         return lower..<upper
@@ -95,40 +144,162 @@ import SwiftUI
 
     func earlier() {
         guard hasEarlier else { return }
-        walkthroughStart = nil
-        let edge = range.lowerBound
-        let start = max(0, edge - Self.pageSize + 1)
-        move(to: .row(order[edge], .bottom), range: start..<(edge + 1))
+        _ = growEarlier()
     }
 
     func later() {
         guard hasLater else { return }
-        let start = range.upperBound - 1
-        move(to: .row(order[start], .top), range: start..<min(order.count, start + Self.pageSize))
+        _ = growLater()
     }
 
-    /// Keep the same boundary row under the pointer when wheel/trackpad scrolling crosses a page.
+    /// Proactively expands the mounted message window as scrolling approaches either buffer boundary,
+    /// keeping the user's current visual position anchored in place without hitting a hard seam.
+    @discardableResult
     func scrollPastEdge(delta: CGFloat) -> Bool {
-        guard settled, visible.height > 0 else { return false }
-        if delta > 0, hasEarlier, let top = visible.start, top >= -2 {
-            walkthroughStart = nil
-            let edge = range.lowerBound
-            let start = max(0, edge - Self.pageSize / 2)
-            move(to: .row(order[edge], .top), range: start..<min(order.count, start + Self.pageSize))
+        guard settled, pendingAnchor == nil, visible.height > 0 else { return false }
+        let margin = Self.prefetchMargin(for: visible.height)
+        if delta > 0, hasEarlier, let top = visible.start, top > -margin {
+            return growEarlier()
+        }
+        if delta < 0, hasLater, let bottom = visible.bottom, bottom < visible.height + margin {
+            return growLater()
+        }
+        return false
+    }
+
+    /// Processes a macOS scroll wheel / trackpad event.
+    /// Returns `true` ONLY when residual trackpad momentum should be suppressed at a hard seam while
+    /// a page transition or prepend is still settling; during normal scrolling and smooth early
+    /// prefetch, returns `false` so native macOS inertia glides uninterrupted.
+    func handleScrollWheel(delta: CGFloat, isMomentum: Bool) -> Bool {
+        if shouldSuppressMomentum(delta: delta, isMomentum: isMomentum) {
             return true
         }
-        if delta < 0, hasLater, let bottom = visible.bottom, bottom <= visible.height + Self.bottomTolerance {
-            let edge = range.upperBound - 1
-            let upper = min(order.count, edge + Self.pageSize)
-            if upper == order.count {
-                latest()
-            } else {
-                let start = max(0, edge - 4)
-                move(to: .row(order[edge], .bottom), range: start..<upper)
-            }
+        _ = scrollPastEdge(delta: delta)
+        return shouldSuppressMomentum(delta: delta, isMomentum: isMomentum)
+    }
+
+    /// True only for momentum wheel events arriving at a hard buffer seam while the viewport is
+    /// unsettled or awaiting anchor compensation for an in-flight batch load.
+    func shouldSuppressMomentum(delta: CGFloat, isMomentum: Bool) -> Bool {
+        guard isMomentum, visible.height > 0 else { return false }
+        let awaitingLayout = !settled || pendingAnchor != nil
+        guard awaitingLayout else { return false }
+        if delta > 0, hasEarlier || pendingAnchor != nil, let top = visible.start, top >= -2 {
+            return true
+        }
+        if delta < 0, hasLater || pendingAnchor != nil, let bottom = visible.bottom, bottom <= visible.height + Self.bottomTolerance {
             return true
         }
         return false
+    }
+
+    private func visibleIndexRange() -> ClosedRange<Int>? {
+        guard visible.height > 0 else { return nil }
+        var firstVisible: Int?
+        var lastVisible: Int?
+        for i in range {
+            guard let frame = visible.rows[order[i]] else { continue }
+            if frame.maxY > 0 && frame.minY < visible.height {
+                if firstVisible == nil { firstVisible = i }
+                lastVisible = i
+            }
+        }
+        if let firstVisible, let lastVisible { return firstVisible...lastVisible }
+        return nil
+    }
+
+    /// Picks a row present in both the current and next ranges whose exact `minY` we preserve across layout.
+    private func pickAnchor(within newRange: Range<Int>) -> (id: UUID, index: Int, minY: CGFloat)? {
+        guard visible.height > 0 else { return nil }
+        let overlapLower = max(range.lowerBound, newRange.lowerBound)
+        let overlapUpper = min(range.upperBound, newRange.upperBound)
+        guard overlapLower < overlapUpper else { return nil }
+        // Prefer the topmost currently visible row in the overlap.
+        for i in overlapLower..<overlapUpper {
+            let id = order[i]
+            if let frame = visible.rows[id], frame.maxY > 0 && frame.minY < visible.height {
+                return (id, i, frame.minY)
+            }
+        }
+        // Fallback: measured row in the overlap closest to the top of the viewport.
+        var best: (id: UUID, index: Int, minY: CGFloat, distance: CGFloat)?
+        for i in overlapLower..<overlapUpper {
+            let id = order[i]
+            guard let frame = visible.rows[id] else { continue }
+            let distance = abs(frame.minY)
+            if best == nil || distance < best!.distance {
+                best = (id, i, frame.minY, distance)
+            }
+        }
+        return best.map { ($0.id, $0.index, $0.minY) }
+    }
+
+    /// Prepends `batch` older messages in place, trimming far-away bottom rows only above `maxWindowSize`.
+    @discardableResult
+    private func growEarlier(batch: Int = ChatViewport.loadBatch) -> Bool {
+        guard hasEarlier, pendingAnchor == nil else { return false }
+        walkthroughStart = nil
+        let oldRange = range
+        let newLower = max(0, oldRange.lowerBound - batch)
+        guard newLower < oldRange.lowerBound else { return false }
+
+        var newUpper = oldRange.upperBound
+        if newUpper - newLower > Self.maxWindowSize {
+            let lastVisible = visibleIndexRange()?.upperBound ?? oldRange.lowerBound
+            let keepThrough = min(oldRange.upperBound, lastVisible + 1 + Self.minKeepBeyondViewport)
+            let targetUpper = max(newLower + Self.maxWindowSize, keepThrough)
+            newUpper = min(oldRange.upperBound, targetUpper)
+        }
+        let newRange = newLower..<newUpper
+        guard newRange != oldRange else { return false }
+
+        if let anchor = pickAnchor(within: newRange) {
+            let evicted = newUpper < oldRange.upperBound ? order[oldRange.upperBound - 1] : nil
+            pendingAnchor = PendingAnchor(
+                rowID: anchor.id,
+                oldMinY: anchor.minY,
+                expectedRowID: order[newLower],
+                evictedRowID: evicted
+            )
+        }
+        objectWillChange.send()
+        range = newRange
+        recordBuffer()
+        return true
+    }
+
+    /// Appends `batch` newer messages in place, trimming far-away top rows only above `maxWindowSize`.
+    @discardableResult
+    private func growLater(batch: Int = ChatViewport.loadBatch) -> Bool {
+        guard hasLater, pendingAnchor == nil else { return false }
+        let oldRange = range
+        let newUpper = min(order.count, oldRange.upperBound + batch)
+        guard newUpper > oldRange.upperBound else { return false }
+
+        var newLower = oldRange.lowerBound
+        if newUpper - newLower > Self.maxWindowSize {
+            let firstVisible = visibleIndexRange()?.lowerBound ?? (oldRange.upperBound - 1)
+            let keepFrom = max(oldRange.lowerBound, firstVisible - Self.minKeepBeyondViewport)
+            let targetLower = min(newUpper - Self.maxWindowSize, keepFrom)
+            newLower = max(oldRange.lowerBound, targetLower)
+        }
+        let newRange = newLower..<newUpper
+        guard newRange != oldRange else { return false }
+
+        if let anchor = pickAnchor(within: newRange) {
+            let evicted = newLower > oldRange.lowerBound ? order[oldRange.lowerBound] : nil
+            pendingAnchor = PendingAnchor(
+                rowID: anchor.id,
+                oldMinY: anchor.minY,
+                expectedRowID: order[newUpper - 1],
+                evictedRowID: evicted
+            )
+        }
+        objectWillChange.send()
+        range = newRange
+        recordBuffer()
+        return true
     }
 
     func reveal(_ request: ChatMessageLocation?, in store: AppStore) async {
@@ -171,7 +342,8 @@ import SwiftUI
     func latest() {
         guard let conversation else { return }
         model?.toBottom(conversation)
-        move(to: .latest, range: page(around: order.count))
+        let tailSize = walkthroughStart == nil ? max(Self.pageSize, min(range.count, Self.maxWindowSize)) : Self.pageSize
+        move(to: .latest, range: page(around: order.count, size: tailSize))
     }
 
     /// The person scrolled the transcript (wheel, trackpad, scroller, keys); `delta` > 0 is towards older messages.
@@ -199,11 +371,13 @@ import SwiftUI
         fitting = false
         settled = false
         waitingForRow = nil
+        pendingAnchor = nil
         if self.range != range || archivePage?.key != archive?.key { visible = ChatVisibleRows() }
         archivePage = archive
         destination = target
         self.range = range
         revision += 1
+        if walkthroughStart == nil, archive == nil { recordBuffer() }
     }
 
     func position(proxy: any ChatScrolling) async {
@@ -260,6 +434,8 @@ import SwiftUI
         holds = !follow
         // Sent from a card, Retry or steering: the answered card collapses or a row changes in place; back to the newest.
         if returnIfSent() { return }
+        // Apply pixel-exact scroll compensation as soon as a prepended/trimmed batch finishes layout.
+        if applyPendingAnchor(to: frames) { return }
         // Both in the same layout: a scroll already in place reports no new frames to grow the page on. Heights and
         // distances between rows are what the fit reads, and the scroll does not change them.
         let placedNow = placeInLayout(frames)
@@ -276,7 +452,60 @@ import SwiftUI
             } else if settled {
                 latest()
             }
-        } else if settled { report() }
+        } else if settled {
+            report()
+            prefetchIfNeeded(current: frames, previous: previous)
+        }
+    }
+
+    private func applyPendingAnchor(to frames: ChatVisibleRows) -> Bool {
+        guard var pending = pendingAnchor, frames.height > 0 else { return false }
+        let expectedPresent = frames.rows[pending.expectedRowID] != nil
+        let evictedGone = pending.evictedRowID.map { frames.rows[$0] == nil } ?? true
+        guard expectedPresent && evictedGone else {
+            // New range has not finished mounting yet; track any natural scroll movement of the anchor
+            // so we preserve the latest position once the new rows appear.
+            if let currentMinY = frames.rows[pending.rowID]?.minY {
+                pending.oldMinY = currentMinY
+                pendingAnchor = pending
+            }
+            return false
+        }
+        pendingAnchor = nil
+        guard let newMinY = frames.rows[pending.rowID]?.minY else { return false }
+        let deltaY = newMinY - pending.oldMinY
+        lastCompensationDelta = deltaY
+        guard abs(deltaY) > 0.5 else { return false }
+        if let scrollAdjuster {
+            let applied = scrollAdjuster.adjustVerticalScroll(by: deltaY)
+            if abs(applied) > 0.5 {
+                visible.shiftVertically(by: -applied)
+                return true
+            }
+        } else if let proxy {
+            proxy.scrollTo(pending.rowID, anchor: .top)
+            return true
+        }
+        return false
+    }
+
+    private func prefetchIfNeeded(current: ChatVisibleRows, previous: ChatVisibleRows) {
+        guard settled, pendingAnchor == nil, current.height > 0, previous.height > 0 else { return }
+        let margin = Self.prefetchMargin(for: current.height)
+        // Scrolling upward moves content downward in viewport space (`start` increases).
+        if hasEarlier,
+           let start = current.start, let prevStart = previous.start,
+           start > prevStart + 0.5, start > -margin,
+           !(destination == .latest && !hasLater && conversation.flatMap { model?.follows($0) } == true) {
+            growEarlier()
+            return
+        }
+        // Scrolling downward moves content upward in viewport space (`bottom` decreases).
+        if hasLater,
+           let bottom = current.bottom, let prevBottom = previous.bottom,
+           bottom < prevBottom - 0.5, bottom < current.height + margin {
+            growLater()
+        }
     }
 
     /// The estimate was high and the rows leave the view unfilled: the page grows, measured, and is scrolled to again.
@@ -298,6 +527,7 @@ import SwiftUI
         guard grown != range, range.count < Self.pageSize else { fitting = false; return false }
         objectWillChange.send()
         range = grown
+        recordBuffer()
         settled = false
         revision += 1
         return true
@@ -305,6 +535,11 @@ import SwiftUI
 
     /// The scroll view this viewport positions; set while its content is built.
     func attach(_ proxy: any ChatScrolling) { self.proxy = proxy }
+
+    /// The underlying macOS scroll view (or test stand-in) used for pixel-exact anchor preservation.
+    func attachScrollAdjuster(_ adjuster: (any ChatScrollOffsetAdjusting)?) {
+        self.scrollAdjuster = adjuster
+    }
 
     /// Scrolls to the destination in the layout that first measured its row, before that layout is drawn. The
     /// opening task would otherwise scroll a frame later: the chat drew at the top of its page first, then moved.
@@ -382,6 +617,28 @@ import SwiftUI
 @MainActor protocol ChatScrolling { func scrollTo<ID: Hashable>(_ id: ID, anchor: UnitPoint?) }
 extension ScrollViewProxy: ChatScrolling {}
 
+/// Pixel-exact vertical scroll offset adjuster backed by `NSScrollView` in the app or a mock in tests.
+@MainActor protocol ChatScrollOffsetAdjusting: AnyObject {
+    /// Scrolls the viewport downward by `deltaY` points (so content moves visually upward by `-deltaY`).
+    /// Returns the actual applied shift in viewport points after clamping to document bounds.
+    @discardableResult
+    func adjustVerticalScroll(by deltaY: CGFloat) -> CGFloat
+}
+
+extension NSScrollView: ChatScrollOffsetAdjusting {
+    @discardableResult
+    func adjustVerticalScroll(by deltaY: CGFloat) -> CGFloat {
+        guard abs(deltaY) > 0.5 else { return 0 }
+        let clip = contentView
+        let sign: CGFloat = clip.isFlipped ? 1 : -1
+        let before = clip.bounds.origin.y
+        let next = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: sign * deltaY))
+        clip.scroll(to: next.origin)
+        reflectScrolledClipView(clip)
+        return (next.origin.y - before) * sign
+    }
+}
+
 enum ChatScrollAnchor: Hashable { case imported(String); static let bottom = "bottom"; static let space = "chatScrollViewport" }
 
 struct ChatVisibleRows: Equatable {
@@ -390,6 +647,16 @@ struct ChatVisibleRows: Equatable {
     var start: CGFloat?
     var bottom: CGFloat?
     var height: CGFloat = 0
+
+    mutating func shiftVertically(by dy: CGFloat) {
+        guard dy != 0 else { return }
+        if let start { self.start = start + dy }
+        if let bottom { self.bottom = bottom + dy }
+        if let archiveFocus { self.archiveFocus = archiveFocus.offsetBy(dx: 0, dy: dy) }
+        for (id, rect) in rows {
+            rows[id] = rect.offsetBy(dx: 0, dy: dy)
+        }
+    }
 
     func tailMovedOutOfView(since old: Self) -> Bool {
         guard height > 0, old.height > 0, let bottom, let start, let oldStart = old.start, let oldBottom = old.bottom,

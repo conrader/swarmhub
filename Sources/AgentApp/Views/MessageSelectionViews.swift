@@ -15,6 +15,7 @@ import SwiftUI
     weak var reader: NSView? {
         didSet {
             characters.reader = reader
+            syncScrollView()
             windowDidChange(reader?.window)
         }
     }
@@ -23,10 +24,16 @@ import SwiftUI
     private var frames: [UUID: CGRect] = [:], inTranscript = false
     private var monitor: Any?, holders = 0
     private var firstResponderObservation: NSKeyValueObservation?
-    weak var viewport: ChatViewport?
+    weak var viewport: ChatViewport? {
+        didSet { syncScrollView() }
+    }
     private let copyText: (String) -> Void
 
     init(copyText: @escaping (String) -> Void = copyToPasteboard) { self.copyText = copyText }
+
+    func syncScrollView() {
+        viewport?.attachScrollAdjuster(reader?.enclosingScrollView)
+    }
 
     /// Every body pass: the rows that can be picked (top to bottom) and how each is copied. Never redraws.
     func show(rows: [ChatMessage], order: [UUID]? = nil, conversation: UUID? = nil, body: ((ChatMessage) -> String)? = nil, describe: @escaping (ChatMessage) -> CopiedMessage) {
@@ -149,8 +156,9 @@ import SwiftUI
                   let content = window.contentView,
                   let hit = content.hitTest(content.convert(event.locationInWindow, from: nil)),
                   (hit === clip || hit.enclosingScrollView === clip) else { return event }
+            viewport?.attachScrollAdjuster(clip)
             viewport?.personScrolled(delta: event.scrollingDeltaY)
-            guard viewport?.scrollPastEdge(delta: event.scrollingDeltaY) == true else { return event }
+            guard viewport?.handleScrollWheel(delta: event.scrollingDeltaY, isMomentum: !event.momentumPhase.isEmpty) == true else { return event }
             return nil
         case .leftMouseDragged where characters.tracking:
             // A selection dragged above the transcript scrolls it up towards older messages.
@@ -268,9 +276,14 @@ final class MessageSelectionReader: NSView, NSUserInterfaceValidations {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        selection?.syncScrollView()
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         selection?.windowDidChange(window)
+        selection?.syncScrollView()
     }
 
     @objc func copy(_ sender: Any?) {

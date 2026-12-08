@@ -81,7 +81,7 @@ import Testing
         viewport.later()
         #expect(selection.copiedText.hasPrefix(rows[0].content) && selection.copiedText.hasSuffix("Starting"))
         let readingPage = viewport.range
-        #expect(viewport.range.count == 24)
+        #expect(viewport.range.count == ChatViewport.pageSize + ChatViewport.loadBatch)
         for _ in 0..<4 {
             stream.content += " token"
             #expect(index.items(in: bot).count == 100)
