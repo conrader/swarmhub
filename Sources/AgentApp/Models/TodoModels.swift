@@ -37,6 +37,7 @@ struct FleetTodosResponse: Codable, Sendable, Equatable {
     let goals: [FleetGoalTodo]
     let checkins: [FleetCheckinTodo]
     let liveChecklists: [FleetLiveChecklist]
+    let todos: [FleetBotTodo]
 
     enum CodingKeys: String, CodingKey {
         case generatedMs = "generated_ms"
@@ -45,6 +46,7 @@ struct FleetTodosResponse: Codable, Sendable, Equatable {
         case goals
         case checkins
         case liveChecklists = "live_checklists"
+        case todos
     }
 
     init(
@@ -53,7 +55,8 @@ struct FleetTodosResponse: Codable, Sendable, Equatable {
         handoffs: [FleetHandoffTodo] = [],
         goals: [FleetGoalTodo] = [],
         checkins: [FleetCheckinTodo] = [],
-        liveChecklists: [FleetLiveChecklist] = []
+        liveChecklists: [FleetLiveChecklist] = [],
+        todos: [FleetBotTodo] = []
     ) {
         self.generatedMs = generatedMs
         self.promises = promises
@@ -61,6 +64,7 @@ struct FleetTodosResponse: Codable, Sendable, Equatable {
         self.goals = goals
         self.checkins = checkins
         self.liveChecklists = liveChecklists
+        self.todos = todos
     }
 
     init(from decoder: Decoder) throws {
@@ -71,22 +75,154 @@ struct FleetTodosResponse: Codable, Sendable, Equatable {
         goals = try c.decodeIfPresent([FleetGoalTodo].self, forKey: .goals) ?? []
         checkins = try c.decodeIfPresent([FleetCheckinTodo].self, forKey: .checkins) ?? []
         liveChecklists = try c.decodeIfPresent([FleetLiveChecklist].self, forKey: .liveChecklists) ?? []
+        todos = try c.decodeIfPresent([FleetBotTodo].self, forKey: .todos) ?? []
     }
 
-    /// Open-count badge: open promises + active handoffs + active goals + non-empty live checklists.
+    /// Open-count badge: open bot todos (failed + in_progress + queued) + open promises + active handoffs + active goals + non-empty live checklists.
     var openBadgeCount: Int {
-        promises.count
+        todos.filter(\.isOpen).count
+            + promises.count
             + handoffs.count
             + goals.count
             + liveChecklists.filter { !$0.steps.isEmpty }.count
     }
 
     var isEmpty: Bool {
-        promises.isEmpty
+        todos.isEmpty
+            && promises.isEmpty
             && handoffs.isEmpty
             && goals.isEmpty
             && checkins.isEmpty
             && liveChecklists.allSatisfy { $0.steps.isEmpty }
+    }
+}
+
+/// A moderated per-bot task queue item (`bot_todos`), including zero-token auto-tracked helpers.
+struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
+    enum Status: String, Sendable, Equatable {
+        case queued
+        case inProgress = "in_progress"
+        case inReview = "in_review"
+        case done
+        case failed
+        case dismissed
+    }
+
+    enum Source: String, Sendable, Equatable {
+        case helper
+        case bot
+        case user
+    }
+
+    let id: Int
+    let botID: String
+    let botName: String
+    let title: String
+    let status: String
+    let source: String
+    let helperLaunch: Int?
+    let helperName: String?
+    let eta: String?
+    let detail: String?
+    let createdMs: Int64
+    let updatedMs: Int64
+    let completedMs: Int64?
+
+    var parsedStatus: Status {
+        Status(rawValue: status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .queued
+    }
+
+    var parsedSource: Source {
+        Source(rawValue: source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .user
+    }
+
+    var isFailed: Bool { parsedStatus == .failed }
+    var isInReview: Bool { parsedStatus == .inReview }
+    var isInProgress: Bool { parsedStatus == .inProgress }
+    var isQueued: Bool { parsedStatus == .queued }
+    var isDone: Bool { parsedStatus == .done }
+    var isDismissed: Bool { parsedStatus == .dismissed }
+    var isOpen: Bool { isFailed || isInReview || isInProgress || isQueued }
+
+    var priorityRank: Int {
+        switch parsedStatus {
+        case .failed: 0
+        case .inReview: 1
+        case .inProgress: 2
+        case .queued: 3
+        case .done: 4
+        case .dismissed: 5
+        }
+    }
+
+    var mentionToken: String {
+        if let helperName = helperName?.trimmingCharacters(in: .whitespacesAndNewlines), !helperName.isEmpty {
+            return "#helper-\(helperName)"
+        }
+        return "#todo-\(id)"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case botID = "bot_id"
+        case botName = "bot_name"
+        case title
+        case status
+        case source
+        case helperLaunch = "helper_launch"
+        case helperName = "helper_name"
+        case eta
+        case detail
+        case createdMs = "created_ms"
+        case updatedMs = "updated_ms"
+        case completedMs = "completed_ms"
+    }
+
+    init(
+        id: Int,
+        botID: String,
+        botName: String,
+        title: String,
+        status: String,
+        source: String,
+        helperLaunch: Int? = nil,
+        helperName: String? = nil,
+        eta: String? = nil,
+        detail: String? = nil,
+        createdMs: Int64 = 0,
+        updatedMs: Int64 = 0,
+        completedMs: Int64? = nil
+    ) {
+        self.id = id
+        self.botID = botID
+        self.botName = botName
+        self.title = title
+        self.status = status
+        self.source = source
+        self.helperLaunch = helperLaunch
+        self.helperName = helperName
+        self.eta = eta
+        self.detail = detail
+        self.createdMs = createdMs
+        self.updatedMs = updatedMs
+        self.completedMs = completedMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        botID = try c.decode(String.self, forKey: .botID)
+        botName = try c.decode(String.self, forKey: .botName)
+        title = try c.decode(String.self, forKey: .title)
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "queued"
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "user"
+        helperLaunch = try c.decodeIfPresent(Int.self, forKey: .helperLaunch)
+        helperName = try c.decodeIfPresent(String.self, forKey: .helperName)
+        eta = try c.decodeIfPresent(String.self, forKey: .eta)
+        detail = try c.decodeIfPresent(String.self, forKey: .detail)
+        createdMs = try c.decodeIfPresent(Int64.self, forKey: .createdMs) ?? 0
+        updatedMs = try c.decodeIfPresent(Int64.self, forKey: .updatedMs) ?? 0
+        completedMs = try c.decodeIfPresent(Int64.self, forKey: .completedMs)
     }
 }
 

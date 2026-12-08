@@ -4,6 +4,7 @@ import Observation
 /// A single todo item offered by `#` autocomplete in the chat composer or inserted from the right-panel Todos tab.
 struct TodoMentionItem: Identifiable, Equatable, Hashable, Sendable {
     enum Kind: String, CaseIterable, Equatable, Hashable, Sendable {
+        case todo
         case step
         case promise
         case goal
@@ -11,6 +12,7 @@ struct TodoMentionItem: Identifiable, Equatable, Hashable, Sendable {
 
         var label: String {
             switch self {
+            case .todo: "Todo"
             case .step: "Step"
             case .promise: "Promise"
             case .goal: "Goal"
@@ -20,6 +22,7 @@ struct TodoMentionItem: Identifiable, Equatable, Hashable, Sendable {
 
         var defaultSymbol: String {
             switch self {
+            case .todo: "checklist"
             case .step: "checklist"
             case .promise: "checkmark.circle"
             case .goal: "flag"

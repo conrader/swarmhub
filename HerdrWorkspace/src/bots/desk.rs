@@ -268,6 +268,40 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             status,
             summary,
         } => crate::triggers::record_outcome(ctx, &bot, event_id, &status, &summary)?,
+        Ask::TodoAdd { title, eta, active } => {
+            let status = if active { "in_progress" } else { "queued" };
+            super::todos::create(ctx.db, &bot.id, &title, status, "bot", eta.as_deref(), ctx.now)?
+                .map(|todo| format!("#todo-{}", todo.id))
+        }
+        Ask::TodoStart { id } => {
+            match super::todos::transition(ctx.db, &bot.id, id, "in_progress", None, None, ctx.now)? {
+                Ok(Some(_)) => Ok(format!("Started #todo-{id}.")),
+                Ok(None) => Err(format!("You have no todo #{id}. See yours with: {cmd} bot todo list")),
+                Err(why) => Err(why),
+            }
+        }
+        Ask::TodoDone { id } => {
+            match super::todos::transition(ctx.db, &bot.id, id, "done", None, None, ctx.now)? {
+                Ok(Some(_)) => Ok(format!("Completed #todo-{id}.")),
+                Ok(None) => Err(format!("You have no todo #{id}. See yours with: {cmd} bot todo list")),
+                Err(why) => Err(why),
+            }
+        }
+        Ask::TodoFail { id, reason } => {
+            match super::todos::transition(ctx.db, &bot.id, id, "failed", Some(&reason), None, ctx.now)? {
+                Ok(Some(_)) => Ok(format!("Marked #todo-{id} failed.")),
+                Ok(None) => Err(format!("You have no todo #{id}. See yours with: {cmd} bot todo list")),
+                Err(why) => Err(why),
+            }
+        }
+        Ask::TodoDismiss { id } => {
+            match super::todos::transition(ctx.db, &bot.id, id, "dismissed", None, None, ctx.now)? {
+                Ok(Some(_)) => Ok(format!("Dismissed #todo-{id}.")),
+                Ok(None) => Err(format!("You have no todo #{id}. See yours with: {cmd} bot todo list")),
+                Err(why) => Err(why),
+            }
+        }
+        Ask::TodoList => Ok(super::todos::list_text(ctx.db, &bot)?),
     })
 }
 

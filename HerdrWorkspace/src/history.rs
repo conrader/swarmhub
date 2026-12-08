@@ -1218,6 +1218,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-disable-card-defaults.sql"),
         include_str!("migrate-project-notes-phase1.sql"),
         include_str!("migrate-project-notes-phase2.sql"),
+        include_str!("migrate-bot-todos.sql"),
     ]
 }
 
@@ -1641,6 +1642,7 @@ pub(crate) fn publish_reply_on(
     event_key: Option<&str>,
 ) -> Result<bool, StoreError> {
     let (explicit_ids, clean_text) = parse_reply_to_tag(text);
+    let reply_at = now();
     let inserted: Option<(i64, String, Option<String>, Option<i64>)> = db
         .query_row(
             "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms, event_key)
@@ -1648,7 +1650,7 @@ pub(crate) fn publish_reply_on(
              FROM journal WHERE launch_key = ?1
              ON CONFLICT(reply_for, event_key) WHERE event_key IS NOT NULL DO NOTHING
              RETURNING id, core_id, address, created_ms",
-            params![launch_key, clean_text, source, now(), event_key],
+            params![launch_key, clean_text, source, reply_at, event_key],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
@@ -1662,6 +1664,7 @@ pub(crate) fn publish_reply_on(
             created_ms,
             &explicit_ids,
         )?;
+        let _ = crate::bots::todos::on_helper_replied(db, launch_key, clean_text, reply_at);
         return Ok(true);
     }
     Ok(event_key.is_some()
@@ -2491,5 +2494,63 @@ mod tests {
             .unwrap();
         assert_eq!(answers_task, Some(followup_id));
         assert_eq!(reply_to_id, None);
+    }
+
+    #[test]
+    fn bot_todos_migration_v124_creates_table_and_indexes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("db")).unwrap();
+        let db = history.db().unwrap();
+        let version: usize = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, latest_version());
+        assert!(version >= 124);
+        for (kind, name) in [
+            ("table", "bot_todos"),
+            ("index", "bot_todos_by_bot_status"),
+            ("index", "bot_todos_by_helper_launch"),
+        ] {
+            let exists: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = ?1 AND name = ?2)",
+                    params![kind, name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "{kind} {name} must exist after migration v124");
+        }
+        // Check constraints reject invalid status and source.
+        assert!(
+            db.execute(
+                "INSERT INTO bot_todos (bot, title, status, source, created_ms, updated_ms)
+                 VALUES ('alpha', 'Bad status', 'bogus', 'user', 1, 1)",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            db.execute(
+                "INSERT INTO bot_todos (bot, title, status, source, created_ms, updated_ms)
+                 VALUES ('alpha', 'Bad source', 'queued', 'bogus', 1, 1)",
+                [],
+            )
+            .is_err()
+        );
+        // Unique partial index prevents duplicate helper_launch rows while allowing multiple NULLs.
+        db.execute(
+            "INSERT INTO bot_todos (bot, title, status, source, helper_launch, created_ms, updated_ms)
+             VALUES ('alpha', 'One', 'queued', 'user', NULL, 1, 1),
+                    ('alpha', 'Two', 'queued', 'user', NULL, 2, 2),
+                    ('alpha', 'Helper A', 'in_progress', 'helper', 42, 3, 3)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            db.execute(
+                "INSERT INTO bot_todos (bot, title, status, source, helper_launch, created_ms, updated_ms)
+                 VALUES ('alpha', 'Helper A dup', 'in_progress', 'helper', 42, 4, 4)",
+                [],
+            )
+            .is_err()
+        );
     }
 }

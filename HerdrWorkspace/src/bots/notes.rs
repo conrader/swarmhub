@@ -178,7 +178,8 @@ pub(crate) fn standing(
         ));
     }
     note.push_str(&format!(
-        "- Record promises via MCP `promise_record` or `{cmd} promise add --by 30m \"WHAT\"`; close: `{cmd} promise done ID`."
+        "- Record promises via MCP `promise_record` or `{cmd} promise add --by 30m \"WHAT\"`; close: `{cmd} promise done ID`.\n\
+         - Park deferrable/quota-delayed work: `{cmd} bot todo add [--eta \"10m\"] \"TITLE\"` (`list|start|done|fail|dismiss`); offer \"Add to Todo list for later\" when it can wait."
     ));
     note.push_str(mission);
     if fleet_configured {
@@ -560,6 +561,8 @@ mod tests {
             "swarmhub-herdr bot handoff NAME",
             "swarmhub-herdr checkin in 30m",
             "swarmhub-herdr promise add --by 30m",
+            "swarmhub-herdr bot todo add [--eta \"10m\"] \"TITLE\"",
+            "Add to Todo list for later",
             "swarmhub-herdr bot job submit KEY -",
             "bot completion inbox",
             "swarmhub-herdr bot park file ID -",

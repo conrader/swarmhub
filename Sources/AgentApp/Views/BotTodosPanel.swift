@@ -68,7 +68,13 @@ private struct InspectorTodosContent: View {
 
     @State private var loading = false
     @State private var closingPromises: Set<String> = []
+    @State private var updatingTodos: Set<String> = []
     @State private var actionError: String?
+    @State private var showCompletedToday = false
+    @State private var showingQuickAdd = false
+    @State private var draftTitle = ""
+    @State private var draftETA = ""
+    @State private var addingTodo = false
 
     private var scope: InspectorTodosScope { store.inspectorTodosScope }
 
@@ -77,6 +83,11 @@ private struct InspectorTodosContent: View {
         case .bot(let bot): [bot]
         case .group(let group): store.members(of: group)
         }
+    }
+
+    private var quickAddTarget: (bot: Bot, server: HerdrServer)? {
+        guard let bot = targetBots.first(where: { $0.backend == .herdr }) else { return nil }
+        return (bot, store.herdrServer(for: bot))
     }
 
     private var primaryServers: [HerdrServer] {
@@ -102,6 +113,51 @@ private struct InspectorTodosContent: View {
 
     private func matchesTarget(botID: String, botName: String) -> Bool {
         targetBots.contains { store.todoMatchesBot($0, botID: botID, botName: botName) }
+    }
+
+    private var scopedBotTodos: [ScopedItem<FleetBotTodo>] {
+        let raw = activeServers.flatMap { server in
+            (store.fleetTodosByServer[server.id]?.todos ?? [])
+                .filter { scope == .allFleet || matchesTarget(botID: $0.botID, botName: $0.botName) }
+                .map { ScopedItem(server: server, item: $0) }
+        }
+        return raw.sorted { lhs, rhs in
+            let l = lhs.item
+            let r = rhs.item
+            if l.priorityRank != r.priorityRank { return l.priorityRank < r.priorityRank }
+            if l.isQueued {
+                if l.createdMs != r.createdMs { return l.createdMs < r.createdMs }
+                return l.id < r.id
+            }
+            if l.isDone {
+                let lDone = l.completedMs ?? l.updatedMs
+                let rDone = r.completedMs ?? r.updatedMs
+                if lDone != rDone { return lDone > rDone }
+                return l.id > r.id
+            }
+            if l.updatedMs != r.updatedMs { return l.updatedMs > r.updatedMs }
+            return l.id > r.id
+        }
+    }
+
+    private var failedTodos: [ScopedItem<FleetBotTodo>] {
+        scopedBotTodos.filter(\.item.isFailed)
+    }
+
+    private var inReviewTodos: [ScopedItem<FleetBotTodo>] {
+        scopedBotTodos.filter(\.item.isInReview)
+    }
+
+    private var inProgressTodos: [ScopedItem<FleetBotTodo>] {
+        scopedBotTodos.filter(\.item.isInProgress)
+    }
+
+    private var queuedTodos: [ScopedItem<FleetBotTodo>] {
+        scopedBotTodos.filter(\.item.isQueued)
+    }
+
+    private var doneTodos: [ScopedItem<FleetBotTodo>] {
+        scopedBotTodos.filter(\.item.isDone)
     }
 
     private var checklists: [ScopedChecklist] {
@@ -191,11 +247,26 @@ private struct InspectorTodosContent: View {
         .sorted { ($0.item.nextMs ?? Int64.max) < ($1.item.nextMs ?? Int64.max) }
     }
 
+    private var inProgressSectionCount: Int {
+        let stepCount = checklists.reduce(0) { $0 + $1.steps.count }
+        return inProgressTodos.count + stepCount + goals.count
+    }
+
+    private var queuedSectionCount: Int {
+        queuedTodos.count + promises.count
+    }
+
     private var openCount: Int {
         let openSteps = checklists.reduce(0) { sum, list in
             sum + list.steps.filter { !$0.isDone && !$0.isSkipped }.count
         }
-        return openSteps + promises.count + goals.count
+        return failedTodos.count
+            + inReviewTodos.count
+            + inProgressTodos.count
+            + queuedTodos.count
+            + openSteps
+            + promises.count
+            + goals.count
     }
 
     /// Fleet-wide actual todo open count (excluding hand-offs) for the empty-state switch link.
@@ -211,6 +282,7 @@ private struct InspectorTodosContent: View {
         }
         for server in servers {
             guard let fleet = store.fleetTodosByServer[server.id] else { continue }
+            total += fleet.todos.filter(\.isOpen).count
             for checklist in fleet.liveChecklists where !checklist.steps.isEmpty {
                 if let uuid = UUID(uuidString: checklist.botID), coveredBotIDs.contains(uuid) { continue }
                 total += checklist.steps.filter { !$0.isDone && !$0.isSkipped }.count
@@ -232,8 +304,19 @@ private struct InspectorTodosContent: View {
         showsCheckins ? checkins : []
     }
 
+    private var hasOpenQueue: Bool {
+        !failedTodos.isEmpty
+            || !inReviewTodos.isEmpty
+            || !inProgressTodos.isEmpty
+            || !queuedTodos.isEmpty
+            || !checklists.isEmpty
+            || !promises.isEmpty
+            || !goals.isEmpty
+            || !visibleCheckins.isEmpty
+    }
+
     private var isEmpty: Bool {
-        checklists.isEmpty && promises.isEmpty && goals.isEmpty && visibleCheckins.isEmpty
+        !hasOpenQueue && doneTodos.isEmpty
     }
 
     private var showsBotTag: Bool {
@@ -263,6 +346,10 @@ private struct InspectorTodosContent: View {
             header
             scopePicker
 
+            if showingQuickAdd, let addTarget = quickAddTarget {
+                quickAddCard(bot: addTarget.bot, server: addTarget.server)
+            }
+
             if let actionError {
                 noticeRow(symbol: "exclamationmark.triangle.fill", color: AppColor.failure, text: actionError)
             }
@@ -273,33 +360,72 @@ private struct InspectorTodosContent: View {
                 noticeRow(symbol: "arrow.up.circle", color: .secondary, text: unsupportedNotice)
             }
 
-            if isEmpty {
+            if !hasOpenQueue {
                 emptyState
             } else {
-                if !checklists.isEmpty {
-                    sectionHeader("Live Steps", count: checklists.reduce(0) { $0 + $1.steps.count }, symbol: "checklist")
+                // 1. Failed / Needs Attention (sticky until resolved or dismissed)
+                if !failedTodos.isEmpty {
+                    sectionHeader(
+                        "Failed / Needs Attention",
+                        count: failedTodos.count,
+                        symbol: "exclamationmark.triangle.fill",
+                        tint: AppColor.failure
+                    )
+                    ForEach(failedTodos) { scoped in
+                        botTodoCard(scoped.item, on: scoped.server)
+                    }
+                }
+
+                // 2. In Review (worktree helpers awaiting independent review sign-off)
+                if !inReviewTodos.isEmpty {
+                    sectionHeader(
+                        "In Review",
+                        count: inReviewTodos.count,
+                        symbol: "checkmark.shield",
+                        tint: AppColor.caution
+                    )
+                    ForEach(inReviewTodos) { scoped in
+                        botTodoCard(scoped.item, on: scoped.server)
+                    }
+                }
+
+                // 3. In Progress (auto-tracked helpers + active todos + live turn steps + active goals)
+                if inProgressSectionCount > 0 {
+                    sectionHeader("In Progress", count: inProgressSectionCount, symbol: "bolt.circle")
+                    ForEach(inProgressTodos) { scoped in
+                        botTodoCard(scoped.item, on: scoped.server)
+                    }
                     ForEach(checklists) { list in
                         liveChecklistCard(list)
                     }
-                }
-                if !promises.isEmpty {
-                    sectionHeader("Open Promises", count: promises.count, symbol: "checkmark.circle")
-                    ForEach(promises) { scoped in
-                        promiseCard(scoped.item, on: scoped.server)
-                    }
-                }
-                if !goals.isEmpty {
-                    sectionHeader("Active Goals", count: goals.count, symbol: "flag")
                     ForEach(goals) { scoped in
                         goalCard(scoped.item, on: scoped.server)
                     }
                 }
+
+                // 3. Queued (pending queued todos + open promises)
+                if queuedSectionCount > 0 {
+                    sectionHeader("Queued", count: queuedSectionCount, symbol: "tray.full")
+                    ForEach(queuedTodos) { scoped in
+                        botTodoCard(scoped.item, on: scoped.server)
+                    }
+                    ForEach(promises) { scoped in
+                        promiseCard(scoped.item, on: scoped.server)
+                    }
+                }
+
+                // 4. Scheduled Check-ins (All fleet & group views only)
                 if !visibleCheckins.isEmpty {
                     sectionHeader("Scheduled Check-ins", count: visibleCheckins.count, symbol: "clock")
                     ForEach(visibleCheckins) { scoped in
                         checkinCard(scoped.item, on: scoped.server)
                     }
                 }
+            }
+
+            // 5. Recently Done (24h) — compact collapsed disclosure
+            if !doneTodos.isEmpty {
+                completedTodaySection
             }
         }
         .accessibilityElement(children: .contain)
@@ -318,6 +444,14 @@ private struct InspectorTodosContent: View {
             Text("Todos")
                 .font(.subheadline.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
+            if !failedTodos.isEmpty {
+                Text("\(failedTodos.count) failed")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(AppColor.failure)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(AppColor.failure.opacity(0.14), in: Capsule())
+            }
             if openCount > 0 {
                 Text("\(openCount) open")
                     .font(.caption2.monospacedDigit().weight(.semibold))
@@ -327,6 +461,31 @@ private struct InspectorTodosContent: View {
                     .background(Color.accentColor.opacity(0.14), in: Capsule())
             }
             Spacer(minLength: 4)
+            if quickAddTarget != nil {
+                Button {
+                    showingQuickAdd.toggle()
+                    if !showingQuickAdd {
+                        draftTitle = ""
+                        draftETA = ""
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus")
+                            .font(.caption2.weight(.bold))
+                        Text("Add todo")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(showingQuickAdd ? Color.accentColor : .secondary)
+                    .padding(.horizontal, 6)
+                    .frame(height: 20)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Add a queued todo (0 LLM tokens)")
+                .accessibilityLabel("Add todo")
+                .accessibilityIdentifier("inspector.todos.add")
+            }
             if loading {
                 ProgressView()
                     .controlSize(.mini)
@@ -346,6 +505,80 @@ private struct InspectorTodosContent: View {
             .accessibilityLabel("Refresh todos")
             .accessibilityIdentifier("inspector.todos.refresh")
         }
+    }
+
+    private func quickAddCard(bot: Bot, server: HerdrServer) -> some View {
+        let trimmedTitle = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 6) {
+            TextField("Queue a task for \(bot.name)…", text: $draftTitle)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption)
+                .disabled(addingTodo)
+                .onSubmit {
+                    guard !trimmedTitle.isEmpty, !addingTodo else { return }
+                    Task { await submitQuickAdd(for: bot, on: server) }
+                }
+                .accessibilityIdentifier("inspector.todos.add.title")
+            HStack(spacing: 6) {
+                TextField("ETA (e.g. ~10m)", text: $draftETA)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption2)
+                    .frame(maxWidth: 110)
+                    .disabled(addingTodo)
+                    .onSubmit {
+                        guard !trimmedTitle.isEmpty, !addingTodo else { return }
+                        Task { await submitQuickAdd(for: bot, on: server) }
+                    }
+                    .accessibilityIdentifier("inspector.todos.add.eta")
+                Spacer(minLength: 4)
+                Button("Cancel") {
+                    showingQuickAdd = false
+                    draftTitle = ""
+                    draftETA = ""
+                }
+                .buttonStyle(.plain)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .disabled(addingTodo)
+                Button {
+                    Task { await submitQuickAdd(for: bot, on: server) }
+                } label: {
+                    if addingTodo {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Text("Queue")
+                            .font(.caption2.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .disabled(trimmedTitle.isEmpty || addingTodo)
+                .accessibilityIdentifier("inspector.todos.add.submit")
+            }
+        }
+        .inspectorCard(padding: 8)
+    }
+
+    private var completedTodaySection: some View {
+        DisclosureGroup(isExpanded: $showCompletedToday) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(doneTodos) { scoped in
+                    doneTodoRow(scoped.item, on: scoped.server)
+                }
+            }
+            .padding(.top, 4)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(AppColor.good)
+                    .accessibilityHidden(true)
+                Text("Completed today (\(doneTodos.count))")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityIdentifier("inspector.todos.completedToday")
     }
 
     private var scopePicker: some View {
@@ -390,22 +623,224 @@ private struct InspectorTodosContent: View {
         .inspectorCard(padding: 8)
     }
 
-    private func sectionHeader(_ title: String, count: Int, symbol: String) -> some View {
+    private func sectionHeader(_ title: String, count: Int, symbol: String, tint: Color = .secondary) -> some View {
         HStack(spacing: 5) {
             Image(systemName: symbol)
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(tint)
                 .accessibilityHidden(true)
             Text(title)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(tint)
             Text("\(count)")
                 .font(.caption2.monospacedDigit())
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(tint == .secondary ? AnyShapeStyle(.tertiary) : AnyShapeStyle(tint.opacity(0.8)))
         }
         .padding(.top, 2)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
+    }
+
+    private func botTodoCard(_ todo: FleetBotTodo, on server: HerdrServer) -> some View {
+        let key = "\(server.id):\(todo.id)"
+        let isBusy = updatingTodos.contains(key)
+        let bot = findBot(id: todo.botID, name: todo.botName, on: server)
+        let mention = AppStore.makeTodoMention(
+            todo,
+            serverID: server.id,
+            includeBotName: showsBotTag,
+            isCurrentBot: matchesTarget(botID: todo.botID, botName: todo.botName)
+        )
+        let accentColor: Color = switch todo.parsedStatus {
+        case .failed: AppColor.failure
+        case .inReview: AppColor.caution
+        case .inProgress: Color.accentColor
+        case .queued: .secondary
+        case .done: AppColor.good
+        case .dismissed: .secondary
+        }
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .top, spacing: 6) {
+                todoIcon(todo)
+                    .font(.caption)
+                    .frame(width: 14, alignment: .center)
+                    .padding(.top, 1)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: todo.title)
+                        .font(todo.isFailed || todo.isInReview || todo.isInProgress ? .caption.weight(.medium) : .caption)
+                        .foregroundStyle(todo.isFailed ? AppColor.failure : .primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if let detail = todo.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+                        Text(verbatim: detail)
+                            .font(.caption2)
+                            .foregroundStyle(
+                                todo.isFailed
+                                    ? AppColor.failure.opacity(0.9)
+                                    : (todo.isInReview ? AppColor.caution : .secondary)
+                            )
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                HStack(spacing: 3) {
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 18, height: 18)
+                    } else {
+                        inlineActionButton(
+                            symbol: "checkmark",
+                            tint: AppColor.good,
+                            help: "Mark done",
+                            accessibilityLabel: "Mark \(todo.title) done"
+                        ) {
+                            Task { await transitionTodo(todo, to: "done", on: server) }
+                        }
+                        inlineActionButton(
+                            symbol: "xmark",
+                            tint: .secondary,
+                            help: "Dismiss",
+                            accessibilityLabel: "Dismiss \(todo.title)"
+                        ) {
+                            Task { await transitionTodo(todo, to: "dismissed", on: server) }
+                        }
+                    }
+                    mentionButton(mention)
+                }
+            }
+
+            HStack(spacing: 5) {
+                if showsBotTag {
+                    botLink(name: todo.botName, bot: bot)
+                }
+                if let helper = todo.helperName?.trimmingCharacters(in: .whitespacesAndNewlines), !helper.isEmpty {
+                    badge(
+                        "#helper-\(helper)",
+                        color: todo.isFailed ? AppColor.failure : (todo.isInReview ? AppColor.caution : Color.accentColor)
+                    )
+                } else if todo.parsedSource == .helper {
+                    badge("Helper", color: accentColor)
+                }
+                if let eta = todo.eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty, todo.isQueued {
+                    badge("ETA \(eta)", color: .secondary)
+                }
+                Spacer(minLength: 2)
+                if todo.isInProgress, todo.createdMs > 0 {
+                    Text(elapsedLabel(since: todo.createdMs))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else if todo.isInReview, todo.updatedMs > 0 {
+                    Text(formatDate(todo.updatedMs))
+                        .font(.caption2)
+                        .foregroundStyle(AppColor.caution.opacity(0.85))
+                } else if todo.isFailed, todo.updatedMs > 0 {
+                    Text(formatDate(todo.updatedMs))
+                        .font(.caption2)
+                        .foregroundStyle(AppColor.failure.opacity(0.8))
+                }
+            }
+        }
+        .inspectorCard(padding: 9)
+        .overlay {
+            if todo.isFailed {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(AppColor.failure.opacity(0.45), lineWidth: 1)
+                    .allowsHitTesting(false)
+            } else if todo.isInReview {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(AppColor.caution.opacity(0.35), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func doneTodoRow(_ todo: FleetBotTodo, on server: HerdrServer) -> some View {
+        let bot = findBot(id: todo.botID, name: todo.botName, on: server)
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption2)
+                .foregroundStyle(AppColor.good.opacity(0.85))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: todo.title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                HStack(spacing: 5) {
+                    if showsBotTag {
+                        botLink(name: todo.botName, bot: bot)
+                    }
+                    if let helper = todo.helperName, !helper.isEmpty {
+                        Text("#helper-\(helper)")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    if let completed = todo.completedMs ?? (todo.updatedMs > 0 ? todo.updatedMs : nil) {
+                        Text(formatDate(completed))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+            Spacer(minLength: 2)
+        }
+        .padding(.vertical, 2)
+        .padding(.horizontal, 4)
+    }
+
+    private func inlineActionButton(
+        symbol: String,
+        tint: Color,
+        help: String,
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 20, height: 18)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    @ViewBuilder private func todoIcon(_ todo: FleetBotTodo) -> some View {
+        switch todo.parsedStatus {
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(AppColor.failure)
+        case .inReview:
+            Image(systemName: "checkmark.shield.fill")
+                .foregroundStyle(AppColor.caution)
+        case .inProgress:
+            if todo.parsedSource == .helper {
+                Image(systemName: "bolt.circle.fill")
+                    .foregroundStyle(Color.accentColor)
+                    .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+            } else {
+                Image(systemName: "circle.dotted")
+                    .foregroundStyle(Color.accentColor)
+                    .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+            }
+        case .queued:
+            Image(systemName: "circle")
+                .foregroundStyle(.secondary)
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(AppColor.good)
+        case .dismissed:
+            Image(systemName: "minus.circle")
+                .foregroundStyle(.secondary)
+        }
     }
 
     private func liveChecklistCard(_ list: ScopedChecklist) -> some View {
@@ -683,6 +1118,19 @@ private struct InspectorTodosContent: View {
             .formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: timeZone))
     }
 
+    private func elapsedLabel(since ms: Int64) -> String {
+        let elapsedSeconds = max(0, Int((Date().timeIntervalSince1970 * 1000 - Double(ms)) / 1000))
+        if elapsedSeconds < 60 { return "<1m" }
+        let minutes = elapsedSeconds / 60
+        if minutes < 60 { return "\(minutes)m" }
+        let hours = minutes / 60
+        if hours < 24 {
+            let rem = minutes % 60
+            return rem == 0 ? "\(hours)h" : "\(hours)h \(rem)m"
+        }
+        return "\(hours / 24)d"
+    }
+
     private func refresh() async {
         let servers = activeServers
         guard !servers.isEmpty else { return }
@@ -702,6 +1150,42 @@ private struct InspectorTodosContent: View {
         defer { closingPromises.remove(key) }
         do {
             try await store.closePromise(promise, on: server)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func transitionTodo(_ todo: FleetBotTodo, to status: String, on server: HerdrServer) async {
+        let key = "\(server.id):\(todo.id)"
+        guard !updatingTodos.contains(key) else { return }
+        updatingTodos.insert(key)
+        actionError = nil
+        defer { updatingTodos.remove(key) }
+        do {
+            try await store.updateTodo(todo, status: status, on: server)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func submitQuickAdd(for bot: Bot, on server: HerdrServer) async {
+        let title = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, !addingTodo else { return }
+        let eta = draftETA.trimmingCharacters(in: .whitespacesAndNewlines)
+        addingTodo = true
+        actionError = nil
+        defer { addingTodo = false }
+        do {
+            try await store.createTodo(
+                for: bot.id.uuidString.lowercased(),
+                title: title,
+                status: "queued",
+                eta: eta.isEmpty ? nil : eta,
+                on: server
+            )
+            draftTitle = ""
+            draftETA = ""
+            showingQuickAdd = false
         } catch {
             actionError = error.localizedDescription
         }

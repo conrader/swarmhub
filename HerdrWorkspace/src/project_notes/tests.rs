@@ -453,13 +453,13 @@ fn migration_from_legacy_content_duplicating_fts_preserves_and_reindexes_notes()
     )
     .unwrap();
 
-    // Run full migration through v123 + prepare_search.
+    // Run full migration through latest version + prepare_search.
     crate::history::migrate(&db, None).unwrap();
 
     let version: usize = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 123);
+    assert_eq!(version, crate::history::latest_version());
 
     // Phase 2 tables & columns exist.
     let has_chunk_table: bool = db

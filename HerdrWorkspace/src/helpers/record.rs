@@ -63,7 +63,7 @@ pub(super) struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
     /// Whether a reply was saved after its latest task.
-    answered: bool,
+    pub(super) answered: bool,
     /// The latest saved reply; `/api/history/{core}/{address}/{created_ms}` has every reply in full.
     reply: Option<SavedReply>,
     #[serde(skip)]
@@ -265,10 +265,11 @@ pub(super) fn admit(
     if !core::valid_name(&terminal) {
         return Ok(Err("Choose a shorter helper name.".into()));
     }
+    let at = now();
     let (record, key): (i64, String) = tx.query_row(
         "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms,launch_runtime,launch_template,launch_tool_review)
          VALUES (lower(hex(randomblob(16))),?1,?2,'task','pending',?3,?4,?5,?6,?7) RETURNING id,launch_key",
-        params![wanted.core, terminal, wanted.task, now(), wanted.runtime, wanted.template, wanted.review_every_tool],
+        params![wanted.core, terminal, wanted.task, at, wanted.runtime, wanted.template, wanted.review_every_tool],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     tx.execute(
@@ -284,6 +285,11 @@ pub(super) fn admit(
     )?;
     if let Some((fingerprint, folder)) = wanted.review_check {
         super::save_check(&tx, &key, fingerprint, folder)?;
+    } else {
+        // Zero-token automatic todo tracking for non-review helpers; never abort helper admission on tracking failure.
+        if let Err(err) = crate::bots::todos::on_helper_started(&tx, wanted.parent_key, record, &name, wanted.task, at) {
+            eprintln!("swarmhub-herdr: helper todo tracking failed: {err}");
+        }
     }
     tx.commit()?;
     Ok(Ok(Admitted {
