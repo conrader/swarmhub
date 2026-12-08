@@ -222,6 +222,12 @@ import SwiftUI
         }
     }
 
+    private final class StoreAPIHolder: @unchecked Sendable {
+        @MainActor weak var store: MobileStore?
+    }
+
+    let meetingRecorder: MeetingRecorderController
+
     @ObservationIgnored private let keychain = KeychainCredentials()
     @ObservationIgnored private let defaults: UserDefaults
     private static let addressKey = "workspaceAddress", tokenAccount = "workspace-token"
@@ -232,9 +238,20 @@ import SwiftUI
     var pendingPairing: Pairing?
 
     /// `api`: a server to use as it is, without the saved one (tests).
-    init(defaults: UserDefaults = .standard, api given: WorkspaceAPI? = nil, journalDirectory: URL? = nil) {
+    init(
+        defaults: UserDefaults = .standard,
+        api given: WorkspaceAPI? = nil,
+        journalDirectory: URL? = nil,
+        recordingsDirectory: URL? = nil
+    ) {
         self.journalDirectory = journalDirectory ?? URL.applicationSupportDirectory.appendingPathComponent("ChatJournal", isDirectory: true)
         self.defaults = defaults
+        let apiHolder = StoreAPIHolder()
+        self.meetingRecorder = MeetingRecorderController(
+            uploader: HerdrMeetingUploadClient { apiHolder.store?.api },
+            recordingsDirectory: recordingsDirectory ?? PendingMeetingStore.defaultDirectory()
+        )
+        defer { apiHolder.store = self }
         if let given {
             address = given.base.absoluteString
             api = given

@@ -20,6 +20,7 @@ struct BotListView: View {
     @Environment(MobileStore.self) private var store
     @State private var search = ""
     @State private var path: [BotRoute] = []
+    @State private var showsMeetingRecorder = false
 
     private var sections: [BotListSection] {
         let query = search.trimmingCharacters(in: .whitespaces)
@@ -63,12 +64,21 @@ struct BotListView: View {
             .refreshable { await store.refresh(in: connection) }
             .navigationTitle("Bots")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    MeetingRecorderToolbarButton(recorder: store.meetingRecorder) {
+                        showsMeetingRecorder = true
+                    }
                     Menu("More", systemImage: "ellipsis.circle") {
+                        Button("Meeting Recorder", systemImage: "waveform.circle") {
+                            showsMeetingRecorder = true
+                        }
                         Button("Mark All as Read", systemImage: "envelope.open") { Task { await store.markAllRead(in: connection) } }
                             .disabled(!store.listSnapshot.hasUnread)
                     }
                 }
+            }
+            .sheet(isPresented: $showsMeetingRecorder) {
+                MeetingRecorderSheet(connection: connection)
             }
             .onChange(of: path.isEmpty, initial: true) { _, isEmpty in
                 PhoneAvatarActivity.shared.update(botsListAtRoot: isEmpty)
