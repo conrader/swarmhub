@@ -94,7 +94,12 @@ struct TurnOutcome: Equatable {
         case .notSent?:
             let reason = why.map { " (\($0))" } ?? ""
             return ambiguous ? "Not confirmed\(reason) — the bot may have it" : TurnKey.notSentLabel + reason
-        case .incomplete?: return "Incomplete"
+        case .incomplete?:
+            if empty {
+                let reason = why.map { " (\($0))" } ?? ""
+                return "No reply received\(reason)"
+            }
+            return "Incomplete"
         case .stopped?:
             if why == TurnKey.stopPending { return "Waiting for stop confirmation…" }
             if why == TurnKey.stopUnconfirmed { return "Stop unconfirmed. The bot may still be running." }

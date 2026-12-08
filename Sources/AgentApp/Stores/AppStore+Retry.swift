@@ -4,22 +4,30 @@ import Foundation
 extension AppStore {
     // MARK: Retry
 
-    /// Offered on a `notSent` reply row: in a bot chat any such row; in a group only a current member's newest row.
+    /// Offered on a `notSent` or idle, settled `incomplete` reply row: in a bot chat any such row; in a group only a current member's newest row.
     func canRetry(_ row: ChatMessage) -> Bool {
-        guard row.metadata[GoalKey.attempt] == nil, row.role == .assistant, row.turnState == .notSent, let conversation = conversation(containing: row.id) else { return false }
+        guard isRetryableState(row), let conversation = conversation(containing: row.id) else { return false }
         return canRetry(row, in: conversation)
+    }
+
+    private func isRetryableState(_ row: ChatMessage) -> Bool {
+        guard row.metadata[GoalKey.attempt] == nil, row.role == .assistant else { return false }
+        return row.turnState == .notSent || (row.turnState == .incomplete && !row.isStreaming && !row.checkingSavedReply)
     }
 
     /// `canRetry` for a row already known to be in `conversation`, without searching every chat for it.
     func canRetry(_ row: ChatMessage, in conversation: any Conversation) -> Bool {
-        guard row.metadata[GoalKey.attempt] == nil, row.role == .assistant, row.turnState == .notSent else { return false }
-        if let user = trigger(of: row, in: conversation),
-           !DraftCard.permitsLegacyDelivery(user, in: conversation) { return false }
+        guard isRetryableState(row) else { return false }
+        if row.turnState == .incomplete, !isIdle(conversation) { return false }
+        guard let user = trigger(of: row, in: conversation),
+              DraftCard.permitsLegacyDelivery(user, in: conversation) else { return false }
+        if row.turnState == .incomplete && user.isDraftSend { return false }
         if let group = conversation as? GroupChat {
-            guard let id = row.authorID, group.memberIDs.contains(id), let bot = bots.first(where: { $0.id == id }), (try? backend(for: bot)) != nil else { return false }
+            guard let id = row.authorID, group.memberIDs.contains(id), let bot = bots.first(where: { $0.id == id }),
+                  !bot.isReadOnlyArchive, (try? backend(for: bot)) != nil else { return false }
             return group.messages.last { $0.role == .assistant && $0.authorID == id } === row
         }
-        guard let bot = conversation as? Bot else { return false }
+        guard let bot = conversation as? Bot, !bot.isReadOnlyArchive else { return false }
         return (try? backend(for: bot)) != nil
     }
 
@@ -69,17 +77,29 @@ extension AppStore {
 
     private func performRetry(_ row: ChatMessage, bot: Bot, trigger: ChatMessage, conversation: any Conversation, group: GroupChat?, run: GroupRun?, token: UUID,
                               activeBackend: any AgentBackend, images: [String], files: [HerdrClient.TaskFile]) async {
-        guard !Task.isCancelled, isCurrent(token), !(run?.stopped ?? false), row.turnState == .notSent else { return }
+        guard !Task.isCancelled, isCurrent(token), !(run?.stopped ?? false),
+              row.turnState == .notSent || row.turnState == .incomplete else { return }
         if let group, let run {
             group.activeMemberID = bot.id
             await groupTurn(bot: bot, group: group, run: run, token: token, images: images, trigger: trigger, reusing: row, preparedFiles: files)
             return
         }
+        let priorState = row.turnState ?? .notSent
         let priorMetadata = row.metadata
+        let priorContent = row.content
+        let priorActivity = row.activity
+        let priorResults = row.publishedResults
+        let priorLastTextAt = row.lastTextAt
+        let priorReceipt = row.deliveryReceipt
+        let priorSummary = row.runSummary
+        row.content = ""; row.activity = nil; row.publishedResults = nil; row.lastTextAt = nil
+        row.deliveryReceipt = nil; row.runSummary = nil
         row.turnState = .incomplete; row.isStreaming = true
-        [TurnKey.why, TurnKey.ambiguous, TurnKey.retry, TurnKey.end].forEach { row.metadata[$0] = nil }
+        [TurnKey.why, TurnKey.ambiguous, TurnKey.retry, TurnKey.end, TurnKey.agent, "status"].forEach { row.metadata[$0] = nil }
         if let failure = saveBeforeSending() {
-            restoreRefusedRetry(row, metadata: priorMetadata, failure: failure, bot: bot, in: conversation)
+            row.content = priorContent; row.activity = priorActivity; row.publishedResults = priorResults
+            row.lastTextAt = priorLastTextAt; row.deliveryReceipt = priorReceipt; row.runSummary = priorSummary
+            restoreRefusedRetry(row, state: priorState, metadata: priorMetadata, failure: failure, bot: bot, in: conversation)
             return
         }
         let herdr = activeBackend is HerdrBackend
@@ -88,9 +108,9 @@ extension AppStore {
                           backend: activeBackend, token: token, files: files)
     }
 
-    func restoreRefusedRetry(_ row: ChatMessage, metadata: [String: String], failure: BackendError, bot: Bot, in conversation: any Conversation) {
+    func restoreRefusedRetry(_ row: ChatMessage, state: TurnState = .notSent, metadata: [String: String], failure: BackendError, bot: Bot, in conversation: any Conversation) {
         row.metadata = metadata
-        row.turnState = .notSent
+        row.turnState = state
         row.isStreaming = false
         addWarning("\(bot.name): \(failure.localizedDescription) The retry did not start.", in: conversation, after: row)
     }

@@ -45,13 +45,44 @@ import Testing
     #expect(row.turnState == .finished && row.metadata[TurnKey.retry] == nil && row.metadata[TurnKey.ambiguous] == nil)
 }
 
-@MainActor @Test func retryIsOfferedOnlyOnARowThatWasNotSent() {
+@MainActor @Test func retryIsOfferedOnNotSentAndSettledIncompleteRows() {
     let backend = ScriptedTurnBackend()
     let (store, bot, row) = unsentChat(backend)
     let finished = ChatMessage(role: .assistant, content: "done", turnState: .finished)
+    let stopped = ChatMessage(role: .assistant, content: "", turnState: .stopped)
     let incomplete = ChatMessage(role: .assistant, content: "half", turnState: .incomplete)
-    bot.messages += [finished, incomplete]
-    #expect(store.canRetry(row) && !store.canRetry(finished) && !store.canRetry(incomplete) && !store.canRetry(bot.messages[0]))
+    let streaming = ChatMessage(role: .assistant, content: "", isStreaming: true, turnState: .incomplete)
+    let checking = ChatMessage(role: .assistant, content: "", turnState: .incomplete)
+    checking.checkingSavedReply = true
+    bot.messages += [finished, stopped, incomplete, streaming, checking]
+    #expect(store.canRetry(row))
+    #expect(store.canRetry(incomplete))
+    #expect(!store.canRetry(finished) && !store.canRetry(stopped))
+    #expect(!store.canRetry(streaming) && !store.canRetry(checking))
+    #expect(!store.canRetry(bot.messages[0]))
+
+    // Not offered when the bot is a read-only archive, busy, or lacks a preceding user prompt.
+    bot.archivedMembers = []
+    #expect(!store.canRetry(incomplete))
+    bot.archivedMembers = nil
+
+    let turn = store.beginTurn(in: bot, bot: bot, assistant: nil)
+    #expect(!store.canRetry(incomplete))
+    store.endTurn(turn.token)
+    #expect(store.canRetry(incomplete))
+
+    let orphan = Bot(name: "Orphan", backend: .mock)
+    let orphanReply = ChatMessage(role: .assistant, content: "", turnState: .incomplete)
+    orphan.messages = [orphanReply]
+    store.bots.append(orphan)
+    #expect(!store.canRetry(orphanReply))
+
+    // Not offered for an incomplete draft-send row to avoid duplicate-sending an already-dispatched draft.
+    let card = ChatMessage(role: .assistant, content: "```draft\nTo: Maya\n\nHi\n```", metadata: ["draftSent.0": "1"])
+    let draftSend = ChatMessage(role: .user, content: "Send it", metadata: [ChoiceReply.cardKey: "draftSent.0"], replyToID: card.id)
+    let draftReply = ChatMessage(role: .assistant, content: "", turnState: .incomplete)
+    bot.messages += [card, draftSend, draftReply]
+    #expect(!store.canRetry(draftReply))
 }
 
 @MainActor @Test func aRetryThatFailsAgainLeavesTheRowNotSentWithItsWarning() async throws {
@@ -99,4 +130,75 @@ import Testing
         try await waitUntil { !store.anyTurnRunning }
         #expect(backend.calls.all.filter { $0.hasPrefix("send:") }.count == 1)
     }
+}
+
+@MainActor @Test func incompleteEmptyRowShowsSendAgainAndRetriesCleanly() async throws {
+    let backend = ScriptedTurnBackend()
+    let (store, bot) = steerStore(backend)
+    let targetMessage = ChatMessage(role: .assistant, content: "Earlier")
+    let user = ChatMessage(role: .user, content: "Follow up on this", replyToID: targetMessage.id)
+    let incomplete = ChatMessage(role: .assistant, content: "", metadata: [TurnKey.why: "error", TurnKey.forUser: user.id.uuidString], turnState: .incomplete)
+    bot.messages = [targetMessage, user, incomplete]
+
+    #expect(TurnStateFooter.isShown(for: incomplete))
+    #expect(TurnStateFooter.text(for: incomplete) == "No reply received (error)")
+    #expect(TurnStateFooter.retryTitle(for: incomplete) == "Send again")
+    #expect(store.canRetry(incomplete))
+
+    let fixture = ServerFixture { _ in (503, [:]) }
+    let app = NSApplication.shared
+    let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+    let original = app.accessibilityAttributeValue(enhanced)
+    app.accessibilitySetValue(true, forAttribute: enhanced)
+    defer { app.accessibilitySetValue(original ?? false, forAttribute: enhanced) }
+
+    func button(_ title: String, in element: AnyObject) -> AnyObject? {
+        if element.accessibilityRole?() == .button, element.accessibilityLabel?() == title { return element }
+        for child in element.accessibilityChildren?() ?? [] {
+            if let found = button(title, in: child as AnyObject) { return found }
+        }
+        return nil
+    }
+
+    try await withMountedBlock(TurnStateFooter(message: incomplete).environmentObject(store), fixture: fixture) { host in
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        let sendAgain = try #require(button("Send again", in: host))
+        #expect(sendAgain.accessibilityPerformPress?() == true)
+        try await backend.calls.wait { $0.contains("send:Follow up on this") }
+        await backend.emit(.token("Clean reply"), .completed)
+        await backend.end()
+        try await waitUntil { !store.anyTurnRunning }
+        #expect(bot.messages.count == 3, "reuses the incomplete row without leaving duplicates")
+        #expect(incomplete.turnState == .finished)
+        #expect(incomplete.content == "Clean reply")
+        #expect(incomplete.metadata[TurnKey.why] == nil)
+        #expect(user.replyToID == targetMessage.id)
+        #expect(!store.canRetry(incomplete))
+    }
+}
+
+@MainActor @Test func retryOnPartialIncompleteRowClearsStaleContentAndReusesRow() async throws {
+    let backend = ScriptedTurnBackend()
+    let (store, bot) = steerStore(backend)
+    let user = ChatMessage(role: .user, content: "Explain again")
+    let incomplete = ChatMessage(role: .assistant, content: "Stale partial", metadata: [TurnKey.why: "offline", TurnKey.forUser: user.id.uuidString], turnState: .incomplete)
+    bot.messages = [user, incomplete]
+
+    #expect(TurnStateFooter.isShown(for: incomplete))
+    #expect(TurnStateFooter.text(for: incomplete) == "Incomplete")
+    #expect(TurnStateFooter.retryTitle(for: incomplete) == "Send again")
+    #expect(store.canRetry(incomplete))
+
+    store.retry(incomplete)
+    try await backend.calls.wait { $0.contains("send:Explain again") }
+    await backend.emit(.token("Fresh complete answer"), .completed)
+    await backend.end()
+    try await waitUntil { !store.anyTurnRunning }
+
+    #expect(bot.messages.count == 2)
+    #expect(incomplete.turnState == .finished)
+    #expect(incomplete.content == "Fresh complete answer")
+    #expect(incomplete.metadata[TurnKey.why] == nil)
+    #expect(!store.canRetry(incomplete))
 }

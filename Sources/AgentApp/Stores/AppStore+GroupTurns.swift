@@ -56,7 +56,9 @@ extension AppStore {
         let priorMetadata = row?.metadata
         if let row {
             assistant = row; row.isStreaming = true; row.turnState = .incomplete
-            [TurnKey.why, TurnKey.ambiguous, TurnKey.retry, TurnKey.end].forEach { row.metadata[$0] = nil }
+            row.content = ""; row.activity = nil; row.publishedResults = nil; row.lastTextAt = nil
+            row.deliveryReceipt = nil; row.runSummary = nil
+            [TurnKey.why, TurnKey.ambiguous, TurnKey.retry, TurnKey.end, TurnKey.agent, "status"].forEach { row.metadata[$0] = nil }
         } else {
             assistant = ChatMessage(role: .assistant, content: "", isStreaming: true, metadata: [TurnKey.forUser: trigger.id.uuidString], authorID: bot.id, turnState: .incomplete)
             group.messages.append(assistant)
