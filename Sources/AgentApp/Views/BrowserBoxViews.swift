@@ -796,6 +796,7 @@ struct BrowserBoxContent: View {
     /// The server's On/Off, offered while the box is off there.
     @StateObject private var serverSwitch = BrowserBoxSwitch()
     @State private var importing: PasswordImport?
+    @State private var showKeysSheet = false
     @State private var importProblem: String?
     @State private var retrying = false
 
@@ -848,6 +849,9 @@ struct BrowserBoxContent: View {
         .onDisappear { model.detach() }
         .sheet(item: $importing) { job in
             PasswordImportSheet(job: job, botName: botName, model: model) { importing = nil }
+        }
+        .sheet(isPresented: $showKeysSheet) {
+            BrowserBoxKeysSheet(botName: botName, model: model) { showKeysSheet = false }
         }
     }
 
@@ -947,6 +951,18 @@ struct BrowserBoxContent: View {
                     .help("Import passwords from Chrome export…")
                     .accessibilityLabel("Import passwords from Chrome export…")
 
+                    Button {
+                        showKeysSheet = true
+                    } label: {
+                        Label("Passkeys & 2FA…", systemImage: "person.badge.key")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .disabled(state == nil)
+                    .help("Manage persistent passkeys and 2FA (TOTP) keys")
+                    .accessibilityLabel("Passkeys & 2FA…")
+
                     if state == .running || state == .starting {
                         Button {
                             Task { await model.stop() }
@@ -980,6 +996,15 @@ struct BrowserBoxContent: View {
                     .buttonStyle(.appleSecondary)
                     .controlSize(.small)
                     .disabled(state == nil || model.busy != nil)
+
+                    Button {
+                        showKeysSheet = true
+                    } label: {
+                        Label("Passkeys & 2FA…", systemImage: "person.badge.key")
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .disabled(state == nil)
                 }
             }
         }
