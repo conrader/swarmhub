@@ -283,7 +283,7 @@ async fn secret_scan_rejects_leaked_secret_without_echoing_and_writes_nothing_to
     let sb_dir = tempfile::tempdir().expect("temp sb dir");
     let config = base_config(sb_dir.path());
 
-    let leaked_secret = "sk-proj-AbCdEf1234567890SecretValueXYZ987654";
+    let leaked_secret = concat!("sk-", "proj-", "AbCdEf1234567890SecretValueXYZ987654");
     let meta = UploadMeta {
         title: "Ops Incident".into(),
         mode: CaptureMode::Call,
@@ -869,7 +869,12 @@ async fn verbatim_transcript_secret_scan_rejects_and_leaves_zero_orphan_dirs() {
         end: 50.0,
         speaker: Some("Konrad".into()),
         channel: Some("L".into()),
-        text: "By the way ghp_SecretTokenValue1234567890abcdef123456 is old.".into(),
+        text: concat!(
+            "By the way ghp",
+            "_",
+            "SecretTokenValue1234567890abcdef123456 is old."
+        )
+        .into(),
         engine: Some("apple-2ch".into()),
         cost_usd: Some(0.0),
         markers: vec![],
