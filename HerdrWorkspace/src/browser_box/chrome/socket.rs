@@ -216,7 +216,7 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
             drop(token);
             drop(permit);
             let (sink, stream) = socket.split();
-            run(link, stream, sink, active, crate::browser_box::data(&w)).await;
+            run(link, stream, sink, active, crate::browser_box::data(&w), Some(&w.history)).await;
         }
         First::Pair {
             code,
@@ -266,7 +266,7 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
             };
             eprintln!("Browser Box: Chrome on {mac} paired with {name}");
             let (sink, stream) = socket.split();
-            run(link, stream, sink, active, crate::browser_box::data(&w)).await;
+            run(link, stream, sink, active, crate::browser_box::data(&w), Some(&w.history)).await;
         }
     }
 }
@@ -434,6 +434,7 @@ pub(super) async fn run<I, O>(
     mut outgoing: O,
     active: Active,
     data: &Path,
+    history: Option<&crate::history::History>,
 ) where
     I: Stream<Item = Result<Message, axum::Error>> + Unpin,
     O: Sink<Message> + Unpin,
@@ -466,11 +467,21 @@ pub(super) async fn run<I, O>(
                         deadline = Instant::now() + SILENCE;
                         if let Ok(message) = serde_json::from_str::<Value>(&text) {
                             let dispatched = while_current(data, revision, async {
-                                link.receive(generation, message);
+                                link.receive(generation, message)
                             })
                             .await;
-                            if dispatched.is_none() {
+                            let Some(resumed) = dispatched else {
                                 break;
+                            };
+                            if resumed && !link.status().paused
+                                && let Some(history) = history
+                            {
+                                crate::browser_box::notify_holder(
+                                    history,
+                                    data,
+                                    None,
+                                    super::CHROME_RESUME_NOTICE,
+                                );
                             }
                         }
                     }
@@ -569,7 +580,7 @@ mod tests {
             Ok(Message::Text(event.to_string().into()))
         });
 
-        run(link.clone(), incoming, futures_util::sink::drain(), active, data).await;
+        run(link.clone(), incoming, futures_util::sink::drain(), active, data, None).await;
 
         assert_eq!(events.try_recv().unwrap(), current);
         assert_eq!(events.try_recv().unwrap(), json!({"event":"gone"}));
@@ -603,7 +614,7 @@ mod tests {
         let session_link = link.clone();
         let session_data = data.to_owned();
         let session = tokio::spawn(async move {
-            run(session_link, futures_util::stream::pending(), outgoing, active, &session_data).await;
+            run(session_link, futures_util::stream::pending(), outgoing, active, &session_data, None).await;
         });
 
         assert!(matches!(received.recv().await, Some(Message::Text(_))));

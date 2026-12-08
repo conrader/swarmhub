@@ -1528,8 +1528,54 @@ pub(crate) struct ToolHeld(#[allow(dead_code)] Held);
 
 // MARK: For the bridge
 
-fn data(w: &Workspace) -> &Path {
+pub(crate) fn data(w: &Workspace) -> &Path {
     w.history.file().parent().unwrap_or(Path::new("."))
+}
+
+/// Queues a wake notice in `bot_outbox` for the current Browser Box holder bot (if it exists, matches
+/// `expected_bot` when given, is not sleeping, and has no identical pending notice yet), then wakes `desk`.
+pub(crate) fn notify_holder(
+    history: &crate::history::History,
+    data: &Path,
+    expected_bot: Option<&str>,
+    text: &str,
+) -> bool {
+    let queued = crate::bots::write(history, |ctx| {
+        let Some(holder) = holder(ctx.db, data)? else {
+            return Ok(false);
+        };
+        if expected_bot.is_some_and(|expected| holder.id != expected) || holder.sleeping {
+            return Ok(false);
+        }
+        let duplicate: bool = ctx.db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM bot_outbox
+                WHERE bot=?1 AND cause='note' AND state='pending' AND text=?2
+            )",
+            rusqlite::params![holder.id, text],
+            |row| row.get(0),
+        )?;
+        if duplicate {
+            return Ok(false);
+        }
+        crate::bots::rules::post(
+            ctx,
+            crate::bots::rules::Post {
+                bot: &holder.id,
+                text,
+                cause: "note",
+                ..crate::bots::rules::Post::default()
+            },
+        )?;
+        Ok(true)
+    });
+    match queued {
+        Ok(true) => {
+            crate::bots::desk::kick();
+            true
+        }
+        _ => false,
+    }
 }
 
 pub(crate) async fn ensure(w: &Workspace, bot: &str) -> Result<(u16, Secrets), String> {

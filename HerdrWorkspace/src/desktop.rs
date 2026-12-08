@@ -46,6 +46,8 @@ const TICKET_AGE: Duration = Duration::from_secs(20);
 /// The ticket request started the box; this only covers a box that went away in between.
 const BOX_WAIT: Duration = Duration::from_secs(10);
 const LIMIT: usize = 64 * 1024;
+pub(crate) const BOX_HANDBACK_NOTICE: &str =
+    "[From SwarmHub] The person handed back control of the Browser Box. You can continue your browser actions now.";
 static TICKETS: Mutex<Vec<Grant>> = Mutex::new(Vec::new());
 static VIEWERS: Semaphore = Semaphore::const_new(12);
 static CONTROLLERS: LazyLock<Mutex<HashMap<String, Held>>> =
@@ -391,8 +393,9 @@ async fn open_box(
     if let Err(error) = browser_box::known(&w, &bot) {
         return error.into_response();
     }
+    let key = Screen::Box { bot: bot.clone() }.key();
     let control = if control {
-        match acquire(Screen::Box { bot: bot.clone() }.key()) {
+        match acquire(key.clone()) {
             Ok(control) => Some(control),
             Err(status) => return status.into_response(),
         }
@@ -410,12 +413,41 @@ async fn open_box(
         .max_frame_size(LIMIT)
         .on_upgrade(move |socket| async move {
             let _held = (viewer, watching);
-            match control {
-                // A bot taking the browser back closes the person's control connection.
-                Some(control) => tokio::select! { _ = transport(socket, stream) => {}, _ = control.released() => {} },
-                None => transport(socket, stream).await,
-            }
+            run_box_session(w, bot, key, control, socket, stream).await;
         })
+}
+
+async fn run_box_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    w: Workspace,
+    bot: String,
+    key: String,
+    control: Option<Control>,
+    socket: WebSocket,
+    stream: S,
+) {
+    match control {
+        // A bot taking the browser back closes the person's control connection.
+        Some(control) => {
+            let person_handed_back = tokio::select! {
+                biased;
+                _ = control.released() => false,
+                _ = transport(socket, stream) => true,
+            };
+            // Release control before notifying so the bot's very next browser call never hits PAUSED.
+            drop(control);
+            if person_handed_back {
+                notify_box_handback(&w, &bot, &key);
+            }
+        }
+        None => transport(socket, stream).await,
+    }
+}
+
+fn notify_box_handback(w: &Workspace, bot: &str, key: &str) -> bool {
+    if controlled(key) {
+        return false;
+    }
+    browser_box::notify_holder(&w.history, browser_box::data(w), Some(bot), BOX_HANDBACK_NOTICE)
 }
 
 async fn transport<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
@@ -554,5 +586,162 @@ mod tests {
         assert!(grant.control);
         assert!(matches!(grant.screen, Target::Box { ref bot } if bot == "ana"));
         assert!(consume_ticket(ticket).is_none());
+    }
+
+    fn test_workspace(names: &[&str]) -> (tempfile::TempDir, Workspace) {
+        let (dir, history) = crate::bots::testing::journal(names);
+        let w = Workspace {
+            core: crate::Core(dir.path().join("core.sock")),
+            history,
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: std::sync::Arc::new(browser_box::Boxes::default()),
+            port: 0,
+            token: "test-token".into(),
+        };
+        (dir, w)
+    }
+
+    fn pending_notes(w: &Workspace, bot: &str) -> Vec<String> {
+        let db = w.history.db().unwrap();
+        db.prepare(
+            "SELECT text FROM bot_outbox WHERE bot=?1 AND cause='note' AND state='pending' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([bot], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    }
+
+    async fn spawn_box_session(
+        w: Workspace,
+        bot: String,
+        key: String,
+        control: Option<Control>,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        tokio::io::DuplexStream,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (vnc_end, box_end) = duplex(4096);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let slot = std::sync::Arc::new(Mutex::new(Some((box_end, control, done_tx))));
+        let app: Router = Router::new().route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let (stream, control, done_tx) = slot.lock().unwrap().take().unwrap();
+                let w = w.clone();
+                let bot = bot.clone();
+                let key = key.clone();
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        run_box_session(w, bot, key, control, socket, stream).await;
+                        let _ = done_tx.send(());
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (client, _) = tokio_tungstenite::client_async("ws://localhost/", tcp)
+            .await
+            .unwrap();
+        (client, vnc_end, done_rx)
+    }
+
+    #[tokio::test]
+    async fn box_handback_releases_control_and_notifies_holder_bot_once() {
+        let (_dir, w) = test_workspace(&["operator-handback"]);
+        let bot = crate::bots::testing::id_of("operator-handback");
+        let key = Screen::Box { bot: bot.clone() }.key();
+
+        let control = acquire(key.clone()).unwrap();
+        assert!(controlled(&key));
+        let (mut client, _vnc, done) =
+            spawn_box_session(w.clone(), bot.clone(), key.clone(), Some(control)).await;
+        let _ = client.close(None).await;
+        drop(client);
+        timeout(Duration::from_secs(5), done).await.unwrap().unwrap();
+
+        assert!(!controlled(&key), "control must be released before notifying");
+        assert_eq!(pending_notes(&w, &bot), vec![BOX_HANDBACK_NOTICE]);
+
+        // A second hand-back while the first notice is still pending does not enqueue a duplicate.
+        let control2 = acquire(key.clone()).unwrap();
+        let (mut client2, _vnc2, done2) =
+            spawn_box_session(w.clone(), bot.clone(), key.clone(), Some(control2)).await;
+        let _ = client2.close(None).await;
+        drop(client2);
+        timeout(Duration::from_secs(5), done2).await.unwrap().unwrap();
+        assert_eq!(pending_notes(&w, &bot), vec![BOX_HANDBACK_NOTICE]);
+
+        // Immediate reconnect skips notifying while controlled is true.
+        let _reconnected = acquire(key.clone()).unwrap();
+        assert!(!notify_box_handback(&w, &bot, &key));
+    }
+
+    #[tokio::test]
+    async fn bot_take_back_does_not_queue_handback_notice() {
+        let (_dir, w) = test_workspace(&["operator-takeback"]);
+        let bot = crate::bots::testing::id_of("operator-takeback");
+        let key = Screen::Box { bot: bot.clone() }.key();
+
+        let control = acquire(key.clone()).unwrap();
+        let (_client, _vnc, done) =
+            spawn_box_session(w.clone(), bot.clone(), key.clone(), Some(control)).await;
+        assert!(take_back(&key, "Operator took the browser back.".into()));
+        timeout(Duration::from_secs(5), done).await.unwrap().unwrap();
+
+        assert!(!controlled(&key));
+        assert!(pending_notes(&w, &bot).is_empty());
+    }
+
+    #[tokio::test]
+    async fn watch_only_disconnect_does_not_queue_handback_notice() {
+        let (_dir, w) = test_workspace(&["operator-watch"]);
+        let bot = crate::bots::testing::id_of("operator-watch");
+        let key = Screen::Box { bot: bot.clone() }.key();
+
+        let (mut client, _vnc, done) =
+            spawn_box_session(w.clone(), bot.clone(), key.clone(), None).await;
+        let _ = client.close(None).await;
+        drop(client);
+        timeout(Duration::from_secs(5), done).await.unwrap().unwrap();
+
+        assert!(!controlled(&key));
+        assert!(pending_notes(&w, &bot).is_empty());
+    }
+
+    #[tokio::test]
+    async fn sleeping_or_unknown_bot_gets_no_handback_notice() {
+        let (_dir, w) = test_workspace(&["operator-sleep"]);
+        let bot = crate::bots::testing::id_of("operator-sleep");
+        {
+            let db = w.history.db().unwrap();
+            db.execute("UPDATE bots SET sleeping=1 WHERE id=?1", [&bot]).unwrap();
+        }
+        let key = Screen::Box { bot: bot.clone() }.key();
+        let control = acquire(key.clone()).unwrap();
+        let (mut client, _vnc, done) =
+            spawn_box_session(w.clone(), bot.clone(), key.clone(), Some(control)).await;
+        let _ = client.close(None).await;
+        drop(client);
+        timeout(Duration::from_secs(5), done).await.unwrap().unwrap();
+        assert!(pending_notes(&w, &bot).is_empty());
+
+        let unknown_key = Screen::Box { bot: "unknown-bot".into() }.key();
+        assert!(!notify_box_handback(&w, "unknown-bot", &unknown_key));
     }
 }

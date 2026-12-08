@@ -762,7 +762,7 @@ async fn silence_closes_after_sixty_seconds() {
     let active = super::socket::Active::new(&link, json!({"type":"welcome"}), None, set.pairing_revision);
     let session_link = link.clone();
     let session = tokio::spawn(async move {
-        super::socket::run(session_link, incoming, outgoing, active, root.path()).await;
+        super::socket::run(session_link, incoming, outgoing, active, root.path(), None).await;
     });
     assert!(matches!(from_server.recv().await, Some(Frame::Text(_))));
     assert!(link.status().connected);
@@ -1014,4 +1014,87 @@ async fn switching_to_the_box_unpairing_or_a_new_holder_ends_the_chrome_session(
         !admits(&link, &secret),
         "turning the browser box off ends the session"
     );
+}
+
+fn pending_chrome_notes(w: &Workspace, bot: &str) -> Vec<String> {
+    let db = w.history.db().unwrap();
+    db.prepare(
+        "SELECT text FROM bot_outbox WHERE bot=?1 AND cause='note' AND state='pending' ORDER BY id",
+    )
+    .unwrap()
+    .query_map([bot], |row| row.get(0))
+    .unwrap()
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn chrome_unpause_notifies_holder_bot_on_true_to_false_only() {
+    let r = rig(&["ana"]).await;
+    let bot = id_of("ana");
+    let token = r.paired_token();
+    let mut socket = r.open().await;
+    send(&mut socket, json!({"type":"hello","token":token,"version":"1.0.0"})).await;
+    assert_eq!(recv(&mut socket).await.unwrap()["type"], "welcome");
+    let deadline = tokio::time::Instant::now() + WAIT;
+
+    // false -> false queues nothing.
+    send(&mut socket, json!({"event":"state","paused":false,"attached":1})).await;
+    while r.status().await["attached"] != 1 {
+        assert!(tokio::time::Instant::now() < deadline, "state never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pending_chrome_notes(&r.w, &bot).is_empty());
+
+    // false -> true queues nothing; true -> true queues nothing.
+    send(&mut socket, json!({"event":"state","paused":true,"attached":1})).await;
+    while r.status().await["paused"] != true {
+        assert!(tokio::time::Instant::now() < deadline, "paused state never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    send(&mut socket, json!({"event":"state","paused":true,"attached":2})).await;
+    while r.status().await["attached"] != 2 {
+        assert!(tokio::time::Instant::now() < deadline, "attached=2 never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pending_chrome_notes(&r.w, &bot).is_empty());
+
+    // true -> false queues one resume notice for the holder bot.
+    send(&mut socket, json!({"event":"state","paused":false,"attached":0})).await;
+    while r.status().await["paused"] != false {
+        assert!(tokio::time::Instant::now() < deadline, "resumed state never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(pending_chrome_notes(&r.w, &bot), vec![super::CHROME_RESUME_NOTICE]);
+
+    // A second true -> false while the first notice is still pending is deduplicated.
+    send(&mut socket, json!({"event":"state","paused":true,"attached":1})).await;
+    while r.status().await["paused"] != true {
+        assert!(tokio::time::Instant::now() < deadline, "second pause never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    send(&mut socket, json!({"event":"state","paused":false,"attached":0})).await;
+    while r.status().await["paused"] != false {
+        assert!(tokio::time::Instant::now() < deadline, "second resume never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(pending_chrome_notes(&r.w, &bot), vec![super::CHROME_RESUME_NOTICE]);
+
+    // Clear pending notice and mark holder sleeping: true -> false queues nothing.
+    {
+        let db = r.w.history.db().unwrap();
+        db.execute("DELETE FROM bot_outbox WHERE bot=?1", [&bot]).unwrap();
+        db.execute("UPDATE bots SET sleeping=1 WHERE id=?1", [&bot]).unwrap();
+    }
+    send(&mut socket, json!({"event":"state","paused":true,"attached":1})).await;
+    while r.status().await["paused"] != true {
+        assert!(tokio::time::Instant::now() < deadline, "third pause never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    send(&mut socket, json!({"event":"state","paused":false,"attached":0})).await;
+    while r.status().await["paused"] != false {
+        assert!(tokio::time::Instant::now() < deadline, "third resume never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pending_chrome_notes(&r.w, &bot).is_empty());
 }
