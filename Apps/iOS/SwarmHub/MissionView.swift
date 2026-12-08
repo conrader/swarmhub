@@ -20,7 +20,7 @@ struct MissionStrip: View {
 }
 
 struct MissionView: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     let bot: Bot
     let connection: UUID

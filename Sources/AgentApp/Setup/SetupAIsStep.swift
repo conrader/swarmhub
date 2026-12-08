@@ -64,7 +64,7 @@ struct SetupAIRowView: View {
             }
             Spacer(minLength: 8)
             if row.canAdd && row.needsPreparationRetry && row.state != .notAdded && row.state != .working {
-                Button("Retry preparation") { add(row) }
+                Button(WizardCopy.aiRetryPreparation) { add(row) }
             }
             action
         }
@@ -103,7 +103,7 @@ struct SetupAIRowView: View {
         case .notInstalled(canInstall: true, _):
             Button(WizardCopy.aiInstall) { install(row) }.accessibilityLabel(WizardCopy.aiInstall + " " + row.name)
         case .notAdded where row.canAdd:
-            let title = row.needsPreparationRetry ? "Retry preparation" : WizardCopy.aiAdd
+            let title = row.needsPreparationRetry ? WizardCopy.aiRetryPreparation : WizardCopy.aiAdd
             Button(title) { add(row) }.accessibilityLabel(title + " " + row.name)
         case .signedOut(canSignIn: true):
             Button(WizardCopy.aiSignIn) { signIn(row) }.buttonStyle(.appleProminent).accessibilityLabel(WizardCopy.aiSignIn + " " + row.name)

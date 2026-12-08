@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 import AppKit
 @testable import AgentApp
@@ -52,6 +53,50 @@ private func json(_ request: URLRequest) -> [String: Any] {
     #expect(try await c.browserBoxState(bot: bot) == .unknownBot)
     #expect(BrowserBoxState.unknownBot.label.contains("isn’t set up on this server"))
     #expect(BrowserBoxState.unavailable.label.contains("isn’t available on this server"))
+}
+
+@MainActor @Test func statusPillAndDisconnectedCardReflectConnectionState() async {
+    // Initial in-flight check: still shows Checking… with neutral dot and no disconnected card.
+    #expect(BrowserBoxContent.statusLabel(state: nil, problem: nil) == "Checking…")
+    #expect(BrowserBoxContent.statusDotColor(state: nil, problem: nil, link: .idle) == .secondary)
+    #expect(!BrowserBoxContent.showsDisconnectedCard(state: nil, problem: nil, shownInWindow: false, chromeMode: false))
+
+    // Failed initial check: switches to Disconnected with caution dot and shows the disconnected card.
+    let lost = "The network connection was lost."
+    #expect(BrowserBoxContent.statusLabel(state: nil, problem: lost) == "Disconnected")
+    #expect(BrowserBoxContent.statusDotColor(state: nil, problem: lost, link: .idle) == AppColor.caution)
+    #expect(BrowserBoxContent.showsDisconnectedCard(state: nil, problem: lost, shownInWindow: false, chromeMode: false))
+    #expect(!BrowserBoxContent.showsDisconnectedCard(state: nil, problem: lost, shownInWindow: true, chromeMode: false))
+    #expect(!BrowserBoxContent.showsDisconnectedCard(state: nil, problem: lost, shownInWindow: false, chromeMode: true))
+
+    // Known states keep their existing pill labels, dot colors, and screen rendering.
+    #expect(BrowserBoxContent.statusLabel(state: .running, problem: lost) == "Running")
+    #expect(BrowserBoxContent.statusDotColor(state: .running, problem: lost, link: .idle) == AppColor.good)
+    #expect(!BrowserBoxContent.showsDisconnectedCard(state: .running, problem: lost, shownInWindow: false, chromeMode: false))
+    #expect(BrowserBoxContent.statusLabel(state: .stopped, problem: nil) == "Stopped")
+    #expect(BrowserBoxContent.statusDotColor(state: .stopped, problem: nil, link: .idle) == .secondary)
+    #expect(BrowserBoxContent.statusDotColor(state: .unavailable, problem: nil, link: .idle) == AppColor.caution)
+
+    // End-to-end model transition: failed poll -> disconnected, then recovered poll -> running.
+    let shouldFail = LockBox(true)
+    let (c, _) = client { request -> (Int, Any) in
+        if shouldFail.withLock({ $0 }) { return (0, URLError(.networkConnectionLost)) }
+        if request.url?.path == botPath { return (200, ["state": "running", "runtime": "docker"]) }
+        return (404, Data())
+    }
+    let model = BrowserBoxModel(bot: bot)
+    model.client = { c }
+    model.reachable = { _ in false }
+    await model.poll()
+    #expect(model.state == nil && model.problem != nil)
+    #expect(BrowserBoxContent.statusLabel(state: model.state, problem: model.problem) == "Disconnected")
+    #expect(BrowserBoxContent.showsDisconnectedCard(state: model.state, problem: model.problem, shownInWindow: false, chromeMode: false))
+
+    shouldFail.withLock { $0 = false }
+    await model.poll()
+    #expect(model.state == .running && model.problem == nil)
+    #expect(BrowserBoxContent.statusLabel(state: model.state, problem: model.problem) == "Running")
+    #expect(!BrowserBoxContent.showsDisconnectedCard(state: model.state, problem: model.problem, shownInWindow: false, chromeMode: false))
 }
 
 // MARK: Ticket and screen address
@@ -379,4 +424,360 @@ private func closedLoopbackPort() -> Int? {
         pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(socket, $0, length) == 0 && getsockname(socket, $0, &length) == 0 }
     }
     return bound ? Int(UInt16(bigEndian: address.sin_port)) : nil
+}
+
+// MARK: Clipboard bridge & stationary clicks
+
+@Test func boxInitEnablesRFBCutTextForChromeClipboard() throws {
+    let script = try String(contentsOf: repoRoot.appending(path: "HerdrWorkspace/browser-box/box-init.sh"), encoding: .utf8)
+    #expect(script.contains("-AcceptCutText=1 -SendCutText=1"))
+    #expect(!script.contains("-AcceptCutText=0"))
+    #expect(!script.contains("-SendCutText=0"))
+}
+
+@Test func viewerWiresClipboardAndStuckCaptureRecovery() throws {
+    let page = try String(contentsOf: repoRoot.appending(path: "Resources/BrowserBox/viewer.html"), encoding: .utf8)
+    #expect(page.contains("current.addEventListener(\"clipboard\""))
+    #expect(page.contains("rfb.clipboardPasteFrom(capped)"))
+    #expect(page.contains("sendCtrlShortcut"))
+    #expect(page.contains("pasteAndTrigger"))
+    #expect(page.contains("noVNC_mouse_capture_elem"))
+    #expect(page.contains("releaseStuckCapture"))
+}
+
+@MainActor @Test func viewerClipboardBridgeSyncsBothWaysAndDeduplicates() {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    var scripts: [String] = []
+    var macText: String? = "hello from mac"
+    var macChangeCount = 1
+    var written: [String] = []
+
+    viewer.evaluateJS = { scripts.append($0) }
+    viewer.readPasteboard = { (macText, macChangeCount) }
+    viewer.writePasteboard = { text in
+        written.append(text)
+        macText = text
+        macChangeCount += 1
+        return macChangeCount
+    }
+
+    // Remote clipboard events are ignored while watching.
+    viewer.received(["event": "ready"])
+    viewer.received(["event": "connect", "control": false])
+    viewer.received(["event": "clipboard", "text": "from linux while watching"])
+    #expect(written.isEmpty)
+    #expect(scripts.allSatisfy { !$0.contains("pasteText") })
+
+    // Taking control syncs the Mac clipboard into the remote browser.
+    viewer.received(["event": "connect", "control": true])
+    #expect(scripts.contains { $0.contains("pasteText(\"hello from mac\")") })
+
+    // Remote clipboard writes to NSPasteboard once and ignores duplicates.
+    viewer.received(["event": "clipboard", "text": "copied in linux chrome"])
+    viewer.received(["event": "clipboard", "text": "copied in linux chrome"])
+    #expect(written == ["copied in linux chrome"])
+
+    // Non-text pasteboard change on Mac clears lastSyncedClipboardText so re-copying the same text from remote writes it back.
+    macText = nil
+    macChangeCount += 1
+    viewer.syncClipboardToRemote()
+    viewer.received(["event": "clipboard", "text": "copied in linux chrome"])
+    #expect(written == ["copied in linux chrome", "copied in linux chrome"])
+
+    // Oversized remote clipboard text is capped.
+    let huge = String(repeating: "a", count: BrowserBoxViewer.maxClipboardCharacters + 500)
+    viewer.received(["event": "clipboard", "text": huge])
+    #expect(written.last?.count == BrowserBoxViewer.maxClipboardCharacters)
+}
+
+@MainActor @Test func viewerTranslatesCommandShortcutsAndEditActionsToLinuxCtrl() throws {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    var scripts: [String] = []
+    var macText: String? = "initial"
+    var macChangeCount = 1
+
+    viewer.evaluateJS = { scripts.append($0) }
+    viewer.readPasteboard = { (macText, macChangeCount) }
+
+    func keyDown(_ key: String, flags: NSEvent.ModifierFlags = .command) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: flags,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: key,
+            charactersIgnoringModifiers: key,
+            isARepeat: false,
+            keyCode: 0
+        ))
+    }
+
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+    )
+    let container = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+    let otherField = NSTextField(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
+    viewer.webView.frame = NSRect(x: 0, y: 24, width: 400, height: 276)
+    container.addSubview(otherField)
+    container.addSubview(viewer.webView)
+    window.contentView = container
+
+    // Not controlling: BrowserBoxViewer does not intercept Cmd+C/V even when webView is firstResponder.
+    viewer.received(["event": "ready"])
+    viewer.received(["event": "connect", "control": false])
+    window.makeFirstResponder(viewer.webView)
+    scripts.removeAll()
+    _ = viewer.webView.performKeyEquivalent(with: try keyDown("c"))
+    _ = viewer.webView.performKeyEquivalent(with: try keyDown("v"))
+    #expect(scripts.isEmpty)
+
+    // Controlling, but another view is firstResponder: Cmd+C/V must NOT be stolen by BrowserBoxWebView.
+    viewer.received(["event": "connect", "control": true])
+    window.makeFirstResponder(otherField)
+    scripts.removeAll()
+    #expect(!viewer.webView.performKeyEquivalent(with: try keyDown("c")))
+    #expect(!viewer.webView.performKeyEquivalent(with: try keyDown("v")))
+    #expect(scripts.isEmpty)
+
+    // Controlling with BrowserBoxWebView as firstResponder: Cmd+C/X/A translate to Linux Ctrl+C/X/A without leaking Meta.
+    window.makeFirstResponder(viewer.webView)
+    scripts.removeAll()
+
+    #expect(viewer.webView.performKeyEquivalent(with: try keyDown("c")))
+    #expect(viewer.webView.performKeyEquivalent(with: try keyDown("x")))
+    #expect(viewer.webView.performKeyEquivalent(with: try keyDown("a")))
+    #expect(scripts.contains { $0.contains("sendCtrlShortcut(\"c\")") })
+    #expect(scripts.contains { $0.contains("sendCtrlShortcut(\"x\")") })
+    #expect(scripts.contains { $0.contains("sendCtrlShortcut(\"a\")") })
+
+    // Cmd+V pushes updated Mac pasteboard before sending Ctrl+V.
+    scripts.removeAll()
+    macText = "fresh mac paste"
+    macChangeCount += 1
+    #expect(viewer.webView.performKeyEquivalent(with: try keyDown("v")))
+    #expect(scripts.contains { $0.contains("pasteAndTrigger(\"fresh mac paste\", 80)") })
+
+    // Edit menu paste:/copy: responder actions also route when controlling.
+    scripts.removeAll()
+    viewer.webView.copy(nil)
+    viewer.webView.paste(nil)
+    #expect(scripts.contains { $0.contains("sendCtrlShortcut(\"c\")") })
+    #expect(scripts.contains { $0.contains("pasteAndTrigger(\"fresh mac paste\", 20)") })
+}
+
+@MainActor @Test func webViewAcceptsFirstMouseAndDoesNotDragWindow() {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    #expect(viewer.webView.acceptsFirstMouse(for: nil))
+    #expect(!viewer.webView.mouseDownCanMoveWindow)
+}
+
+@MainActor @Test func stationaryClickInViewerDispatchesMouseDownAndUpWithoutPriorMove() async throws {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    let readyExpectation = LockBox(false)
+    let listener = try #require(closedLoopbackPort())
+    viewer.show(path: goodTicket, control: false, connection: URL(string: "http://127.0.0.1:\(listener)")!)
+    let deadline = Date().addingTimeInterval(10)
+    while Date() < deadline {
+        let loaded = try? await viewer.webView.evaluateJavaScript("typeof window.swarmBox === 'object'") as? Bool
+        if loaded == true { readyExpectation.withLock { $0 = true }; break }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(readyExpectation.withLock { $0 })
+
+    // Simulate a dangling capture overlay (e.g. missed mouseup) and verify a stationary mousedown directly on
+    // #noVNC_mouse_capture_elem (without a prior window blur) recovers and forwards mousedown to the canvas.
+    let result = try await viewer.webView.evaluateJavaScript("""
+    (() => {
+      window.RFB = function(target) {
+        const canvas = document.createElement('canvas');
+        canvas.width = 400; canvas.height = 300;
+        target.appendChild(canvas);
+        this._canvas = canvas;
+        this.viewOnly = false;
+        this.addEventListener = () => {};
+        this.disconnect = () => {};
+      };
+      window.swarmBox.connect('/desktop/session/' + 'A'.repeat(43), true);
+      const canvas = document.querySelector('#screen canvas');
+      const proxy = document.createElement('div');
+      proxy.id = 'noVNC_mouse_capture_elem';
+      proxy.style.cssText = 'position:fixed;inset:0;z-index:10000;';
+      let released = false, proxyDownCount = 0;
+      proxy.addEventListener('mouseup', () => { released = true; proxy.style.display = 'none'; });
+      proxy.addEventListener('mousedown', () => { proxyDownCount++; });
+      document.body.appendChild(proxy);
+      let downCount = 0, upCount = 0;
+      canvas.addEventListener('mousedown', () => downCount++);
+      canvas.addEventListener('mouseup', () => upCount++);
+      proxy.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, buttons: 1, clientX: 50, clientY: 50 }));
+      canvas.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, buttons: 0, clientX: 50, clientY: 50 }));
+      return { released, proxyDownCount, downCount, upCount };
+    })()
+    """) as? [String: Any]
+    #expect(result?["released"] as? Bool == true)
+    #expect(result?["proxyDownCount"] as? Int == 0)
+    #expect(result?["downCount"] as? Int == 1)
+    #expect(result?["upCount"] as? Int == 1)
+}
+
+// MARK: Passkeys & 2FA client models
+
+@Test func passkeysAndTotpClientDecodeAndSendExpectedRoutes() async throws {
+    let botKeysPath = "/api/bots/2ffd6e56-0000-4000-8000-00000000abcd/browser-box"
+    let (c, host) = client { request -> (Int, Any) in
+        let path = request.url?.path ?? ""
+        if request.httpMethod == "GET", path == botKeysPath + "/keys" {
+            return (200, [
+                "passkeys": [[
+                    "id": "AbCd+Ef/Gh==",
+                    "rpId": "github.com",
+                    "userName": "konrad",
+                    "signCount": 4,
+                    "createdAtMs": 1_700_000_000_000,
+                    "lastUsedAtMs": 1_700_000_500_000
+                ]],
+                "totp": [[
+                    "id": "totp-1",
+                    "issuer": "GitHub",
+                    "account": "konrad@acme.io",
+                    "digits": 6,
+                    "period": 30,
+                    "createdAtMs": 1_700_000_000_000
+                ]]
+            ])
+        }
+        if request.httpMethod == "POST", path == botKeysPath + "/totp" {
+            return (200, [
+                "id": "totp-2",
+                "issuer": "Stripe",
+                "account": "ops@acme.io",
+                "digits": 8,
+                "period": 30,
+                "createdAtMs": 1_700_000_100_000
+            ])
+        }
+        if request.httpMethod == "GET", path == botKeysPath + "/totp/totp-1/code" {
+            return (200, [
+                "id": "totp-1",
+                "issuer": "GitHub",
+                "account": "konrad@acme.io",
+                "code": "482910",
+                "secondsRemaining": 17,
+                "period": 30,
+                "digits": 6
+            ])
+        }
+        if request.httpMethod == "POST", path == botKeysPath + "/totp/totp-1/type" {
+            return (200, ["typed": true, "secondsRemaining": 17])
+        }
+        if request.httpMethod == "DELETE", path.hasPrefix(botKeysPath + "/passkeys/") || path == botKeysPath + "/totp/totp-1" {
+            return (200, ["deleted": true])
+        }
+        return (404, Data())
+    }
+
+    let keys = try await c.browserBoxKeys(bot: bot)
+    #expect(keys.passkeys.count == 1)
+    #expect(keys.passkeys[0].id == "AbCd+Ef/Gh==")
+    #expect(keys.passkeys[0].rpId == "github.com")
+    #expect(keys.passkeys[0].userName == "konrad")
+    #expect(keys.passkeys[0].signCount == 4)
+    #expect(keys.totp.count == 1)
+    #expect(keys.totp[0].issuer == "GitHub")
+
+    let added = try await c.addBrowserBoxTotpUri(bot: bot, uri: "otpauth://totp/Stripe:ops@acme.io?secret=JBSWY3DPEHPK3PXP")
+    #expect(added.id == "totp-2")
+    #expect(added.digits == 8)
+
+    let code = try await c.browserBoxTotpCode(bot: bot, totpId: "totp-1")
+    #expect(code.code == "482910")
+    #expect(code.secondsRemaining == 17)
+    #expect(BrowserBoxKeysSheet.formattedCode(code.code) == "482 910")
+    #expect(BrowserBoxKeysSheet.formattedCode("12345678") == "1234 5678")
+
+    try await c.typeBrowserBoxTotpCode(bot: bot, totpId: "totp-1")
+    try await c.deleteBrowserBoxPasskey(bot: bot, credentialId: "AbCd+Ef/Gh==")
+    try await c.deleteBrowserBoxTotp(bot: bot, totpId: "totp-1")
+
+    let recorded = MockHTTPProtocol.recorded(host)
+    #expect(recorded.contains { $0.httpMethod == "DELETE" && ($0.url?.absoluteString.contains("AbCd%2BEf%2FGh%3D%3D") == true) })
+}
+
+@MainActor @Test func keysModelManagesPasskeysAndTotpLifecycle() async throws {
+    let passkeys = LockBox([[
+        "id": "pk-1",
+        "rpId": "cloudflare.com",
+        "userName": "ops@acme.io",
+        "signCount": 1,
+        "createdAtMs": 1_700_000_000_000
+    ] as [String: Any]])
+    let totps = LockBox<[[String: Any]]>([])
+
+    let (c, _) = client { request -> (Int, Any) in
+        let path = request.url?.path ?? ""
+        if request.httpMethod == "GET", path.hasSuffix("/browser-box/keys") {
+            return (200, [
+                "passkeys": passkeys.withLock { $0 },
+                "totp": totps.withLock { $0 }
+            ])
+        }
+        if request.httpMethod == "POST", path.hasSuffix("/browser-box/totp") {
+            let entry: [String: Any] = [
+                "id": "t-1",
+                "issuer": "GitHub",
+                "account": "konrad",
+                "digits": 6,
+                "period": 30,
+                "createdAtMs": 1_700_000_000_000
+            ]
+            totps.withLock { $0.append(entry) }
+            return (200, entry)
+        }
+        if request.httpMethod == "GET", path.hasSuffix("/browser-box/totp/t-1/code") {
+            return (200, [
+                "id": "t-1",
+                "issuer": "GitHub",
+                "account": "konrad",
+                "code": "654321",
+                "secondsRemaining": 22,
+                "period": 30,
+                "digits": 6
+            ])
+        }
+        if request.httpMethod == "DELETE", path.hasSuffix("/passkeys/pk-1") {
+            passkeys.withLock { $0.removeAll() }
+            return (200, ["deleted": true])
+        }
+        if request.httpMethod == "DELETE", path.hasSuffix("/totp/t-1") {
+            totps.withLock { $0.removeAll() }
+            return (200, ["deleted": true])
+        }
+        return (404, ["error": "Not found"])
+    }
+
+    let keysModel = BrowserBoxKeysModel(bot: bot) { c }
+    await keysModel.refresh()
+    #expect(keysModel.passkeys.count == 1)
+    #expect(keysModel.totp.isEmpty)
+
+    let added = await keysModel.addTotpUri("otpauth://totp/GitHub:konrad?secret=JBSWY3DPEHPK3PXP")
+    #expect(added)
+    #expect(keysModel.totp.count == 1)
+    #expect(keysModel.codes["t-1"]?.code == "654321")
+
+    await keysModel.deletePasskey(keysModel.passkeys[0])
+    #expect(keysModel.passkeys.isEmpty)
+
+    await keysModel.deleteTotp(keysModel.totp[0])
+    #expect(keysModel.totp.isEmpty)
+    #expect(keysModel.codes.isEmpty)
 }

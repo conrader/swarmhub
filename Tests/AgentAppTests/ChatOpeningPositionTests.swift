@@ -194,23 +194,23 @@ import Testing
     harness.store.open(start, remember: false)
     _ = try await harness.open(start, settle: .milliseconds(100)) { _ in true }
 
-    // Some unread: three replies arrived while another chat was shown.
+    // Some unread: switching chats always opens immediately at the newest message.
     some.unreadCount = 3
-    let someAnchor = earliestUnread(some, count: 3)
-    let opened = try await harness.open(some) { isAtUnread($0, someAnchor) }
-    expectOpensAtUnread(opened, anchor: someAnchor)
+    let opened = try await harness.open(some) { $0.atBottom }
+    expectOpensAtNewest(opened, last: some.messages.last!.id)
 
     // None unread: the newest message.
     let newest = try await harness.open(none) { $0.atBottom }
     expectOpensAtNewest(newest, last: none.messages.last!.id)
 
-    // Unread far above the end of a 10,000-row transcript; only the rows around it are laid out.
+    // Even with 2,500 unread replies in a 10,000-row transcript, opening lands at the newest message
+    // and mounts a generous scrollable tail page (60..120 rows), not the whole transcript.
     long.unreadCount = 2_500
-    let longAnchor = earliestUnread(long, count: 2_500)
-    let far = try await harness.open(long) { isAtUnread($0, longAnchor) }
-    expectOpensAtUnread(far, anchor: longAnchor)
+    let far = try await harness.open(long) { $0.atBottom }
+    expectOpensAtNewest(far, last: long.messages.last!.id)
     let mounted = far.frames.map(\.mounted).max() ?? 0
-    #expect(mounted <= ChatViewport.pageSize, "a switch lays out one page of rows, not the transcript (\(mounted))")
+    #expect(mounted >= ChatViewport.minOpeningRows && mounted <= ChatViewport.pageSize,
+            "a switch lays out a generous scrollable tail page, not the transcript (\(mounted))")
 
     // A chat that fits the view with an unread reply: nothing scrolls, and the opening still settles. It is at its
     // newest, so its position is the bottom and no Jump to latest is offered.

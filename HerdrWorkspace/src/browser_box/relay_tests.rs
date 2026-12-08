@@ -507,7 +507,7 @@ async fn after_the_box_stops_the_next_call_starts_it_and_replays_initialize() {
 
 #[tokio::test]
 async fn a_helper_is_refused() {
-    let r = rig_with(Arc::new(|_| bot_of(Some(crate::bots::Who::Helper))), "").await;
+    let r = rig_with(Arc::new(|_| Err(HELPERS.to_string())), "").await;
     let mut c = r.open().await;
     assert_eq!(c.line().await.as_deref(), Some("{\"refused\":\"Helpers have no browser yet.\"}"));
     assert_eq!(c.line().await, None);
@@ -515,13 +515,10 @@ async fn a_helper_is_refused() {
 
 #[tokio::test]
 async fn an_unknown_launch_is_refused() {
-    let r = rig_with(Arc::new(|_| bot_of(Some(crate::bots::Who::Nobody))), "").await;
+    let r = rig_with(Arc::new(|_| Err(NOT_A_BOT.to_string())), "").await;
     let mut c = r.open().await;
     assert_eq!(c.line().await.as_deref(), Some("{\"refused\":\"This session does not belong to a SwarmHub bot.\"}"));
     assert_eq!(c.line().await, None);
-    let r = rig_with(Arc::new(|_| bot_of(None)), "").await;
-    let mut c = r.open().await;
-    assert_eq!(c.line().await.as_deref(), Some("{\"refused\":\"This session does not belong to a SwarmHub bot.\"}"));
 }
 
 #[tokio::test]
@@ -537,15 +534,20 @@ async fn a_box_that_cannot_start_answers_the_call_with_why() {
     assert_eq!(opened["result"]["capabilities"], json!({"tools":{}}));
     assert_eq!(opened["result"]["serverInfo"]["name"], "browser");
     c.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
-    // With no tool list kept yet, the list needs the box.
+    // Cold tools/list returns KNOWN_TOOLS (+ browser_take_back) immediately without starting the box.
     c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
-    let answer = c.recv().await;
-    let why = answer["error"]["message"].as_str().unwrap();
-    assert!(why.contains("Cannot connect to the Docker daemon"), "{answer}");
-    assert_eq!(answer, json!({"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":why}}));
+    let listed = c.recv().await;
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"browser_navigate"), "{names:?}");
+    assert!(names.contains(&"browser_take_back"), "{names:?}");
+    assert_eq!(r.runs("relay-broken"), 0);
+    // The first tools/call starts the box and surfaces Docker errors when Docker is unavailable.
     c.send(call(3, "browser_navigate", "x")).await;
+    let answer = c.recv().await;
+    let why = answer["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(why.contains("Cannot connect to the Docker daemon"), "{answer}");
     assert_eq!(
-        c.recv().await,
+        answer,
         json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":why}],"isError":true}})
     );
 }
@@ -587,7 +589,7 @@ async fn the_client_swallows_ok_and_prints_only_relayed_lines() {
     assert_eq!(reply["id"], 1);
     assert_eq!(text.lines().count(), 1, "{text}");
 
-    let r = rig_with(Arc::new(|_| bot_of(Some(crate::bots::Who::Helper))), "").await;
+    let r = rig_with(Arc::new(|_| Err(HELPERS.to_string())), "").await;
     let socket = r.socket.clone();
     let refused = tokio::task::spawn_blocking(move || {
         let mut output = Vec::new();
@@ -636,13 +638,23 @@ async fn opening_a_session_starts_no_box_until_the_first_call() {
 }
 
 #[tokio::test]
-async fn the_first_tool_list_starts_the_box_and_is_kept_for_later_sessions() {
+async fn cold_tool_list_skips_box_and_live_tool_list_is_kept_for_later_sessions() {
     let r = rig("relay-keep").await;
     let mut c = r.open().await;
     c.start().await;
+    // Cold tools/list returns KNOWN_TOOLS immediately without starting the box.
     c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
-    assert_eq!(c.recv().await["result"]["tools"][0]["name"], "fake_tool");
+    let listed = c.recv().await;
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"browser_navigate"), "{names:?}");
+    assert!(names.contains(&"browser_take_back"), "{names:?}");
+    assert_eq!(r.runs("relay-keep"), 0);
+    // The first tools/call starts the box; a tools/list on the live box caches its result.
+    c.send(call(3, "browser_navigate", "go")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "go");
     assert_eq!(r.runs("relay-keep"), 1);
+    c.send(json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})).await;
+    assert_eq!(c.recv().await["result"]["tools"][0]["name"], "fake_tool");
     let mut later = r.open().await;
     later.start().await;
     later.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
@@ -653,6 +665,45 @@ async fn the_first_tool_list_starts_the_box_and_is_kept_for_later_sessions() {
     assert_eq!(opened["result"]["serverInfo"]["name"], "fake");
     assert_eq!(opened["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(r.seen().iter().filter(|m| *m == "tools/list").count(), 1);
+}
+
+#[tokio::test]
+async fn cold_mcp_discovery_requests_return_empty_without_starting_box_or_chrome() {
+    let r = rig("relay-cold-discovery").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let tools = c.recv().await;
+    assert_eq!(tools["id"], 2);
+    assert!(tools["result"]["tools"].as_array().is_some_and(|a| !a.is_empty()));
+
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"resources/list"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":3,"result":{"resources":[]}}));
+
+    c.send(json!({"jsonrpc":"2.0","id":4,"method":"resources/templates/list"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":4,"result":{"resourceTemplates":[]}}));
+
+    c.send(json!({"jsonrpc":"2.0","id":5,"method":"prompts/list"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":5,"result":{"prompts":[]}}));
+
+    c.send(json!({"jsonrpc":"2.0","id":6,"method":"logging/setLevel","params":{"level":"info"}})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":6,"error":{"code":-32601,"message":"Method not found"}}));
+
+    c.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":6}})).await;
+    c.send(json!({"jsonrpc":"2.0","id":7,"method":"ping"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":7,"result":{}}));
+
+    assert_eq!(r.runs("relay-cold-discovery"), 0);
+    assert_eq!(r.chrome_spawns(), 0);
+    assert_eq!(r.boxes.state(&r.data(), "relay-cold-discovery"), "stopped");
+
+    // Subsequent tools/call still boots the box and connects normally.
+    c.send(call(8, "browser_navigate", "go")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "go");
+    assert_eq!(r.runs("relay-cold-discovery"), 1);
+    assert_eq!(r.chrome_spawns(), 0);
+    assert_eq!(r.boxes.state(&r.data(), "relay-cold-discovery"), "running");
+    assert_eq!(r.seen(), vec!["initialize", "notifications/initialized", "tools/call"]);
 }
 
 #[tokio::test]
@@ -713,16 +764,24 @@ async fn one_bots_kept_opening_never_reaches_another_bot() {
     let r = rig_with(lookup, "").await;
     let mut a = r.open_as(&"a".repeat(32)).await;
     a.start().await;
+    a.send(call(1, "browser_navigate", "a")).await;
+    assert_eq!(a.recv().await["result"]["content"][0]["text"], "a");
     a.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
     assert_eq!(a.recv().await["result"]["tools"][0]["name"], "fake_tool");
     assert_eq!(r.runs("relay-bot-a"), 1);
-    // Bot B opens with the plain local answer, and its first list starts its own box.
+    // Bot B opens with the plain local answer, cold tools/list does not start its box, and its first call starts its own box.
     let mut b = r.open_as(&"b".repeat(32)).await;
     b.start().await;
     b.send(json!({"jsonrpc":"2.0","id":5,"method":"initialize","params":{}})).await;
     assert_eq!(b.recv().await["result"]["serverInfo"]["name"], "browser");
     assert_eq!(r.runs("relay-bot-b"), 0);
     b.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let b_listed = b.recv().await;
+    assert!(b_listed["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "browser_navigate"));
+    assert_eq!(r.runs("relay-bot-b"), 0);
+    b.send(call(3, "browser_navigate", "b")).await;
+    assert_eq!(b.recv().await["result"]["content"][0]["text"], "b");
+    b.send(json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})).await;
     assert_eq!(b.recv().await["result"]["tools"][0]["name"], "fake_tool");
     assert_eq!(r.runs("relay-bot-b"), 1);
     assert_eq!(r.seen().iter().filter(|m| *m == "tools/list").count(), 2);
@@ -1411,16 +1470,8 @@ async fn tools_list_is_the_same_in_both_modes() {
             "{mode:?}: {names:?}"
         );
         assert!(names.contains(&"browser_take_back"), "{mode:?}: {names:?}");
-        assert_eq!(
-            r.chrome_spawns(),
-            usize::from(mode == Mode::Chrome),
-            "{mode:?}"
-        );
-        assert_eq!(
-            r.runs("chrome-tools"),
-            usize::from(mode == Mode::Box),
-            "{mode:?}"
-        );
+        assert_eq!(r.chrome_spawns(), 0, "{mode:?}");
+        assert_eq!(r.runs("chrome-tools"), 0, "{mode:?}");
     }
 }
 
@@ -1716,4 +1767,276 @@ async fn upload_rejects_traversal_in_files_path_non_strings_and_duplicate_basena
         !log.lines().any(|l| l.contains(" -- put ")),
         "rejected uploads must not stage anything: {log}"
     );
+}
+
+/// Inserts a helper launch row linked to `parent_key`, optionally marking it as a `--review` helper.
+fn insert_helper(
+    history: &crate::history::History,
+    parent_key: &str,
+    helper_key: &str,
+    name: &str,
+    review: bool,
+) {
+    let db = history.db().unwrap();
+    db.execute(
+        "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms)
+         VALUES (?1,'core',?2,'task','sent','Do browser work',1)",
+        rusqlite::params![helper_key, format!("{name}-helper")],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+         SELECT id,?1,?2,'easy','fixture','small' FROM journal WHERE launch_key=?3",
+        rusqlite::params![parent_key, name, helper_key],
+    )
+    .unwrap();
+    if review {
+        db.execute(
+            "INSERT INTO bot_state (key,value) VALUES (?1,'1')",
+            [format!("review_helper:{helper_key}")],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_state (key,value) VALUES (?1,'fp')",
+            [format!("review_check:{helper_key}")],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_state (key,value) VALUES (?1,'/tmp/review')",
+            [format!("review_dir:{helper_key}")],
+        )
+        .unwrap();
+    }
+}
+
+/// A relay rig wired to a real `testing::journal` with live `lookup_for` and `present` checks.
+async fn rig_with_history(
+    names: &[&str],
+    holder_name: &str,
+) -> (Rig, tempfile::TempDir, crate::history::History, PathBuf) {
+    let (scratch, history) = crate::bots::testing::journal(names);
+    let data = history.file().parent().unwrap().to_path_buf();
+    let dir = tempfile::tempdir().unwrap();
+    let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = door.local_addr().unwrap().port();
+    let bin = fake_cli(dir.path(), port, "");
+    crate::browser_box::lifecycle_tests::fake_cleanup_db(&data);
+    save(
+        &data,
+        &Settings {
+            enabled: true,
+            rootful_ok: true,
+            daemon: crate::browser_box::runtime::fixture_daemon(),
+            bot: Some(crate::bots::testing::id_of(holder_name)),
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let (kill, killed) = watch::channel(0u64);
+    let release = Arc::new(Notify::new());
+    let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let (seen, asked, release, closed) = (seen.clone(), asked.clone(), release.clone(), closed.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = door.accept().await {
+                tokio::spawn(fake_box(stream, seen.clone(), asked.clone(), killed.clone(), release.clone(), closed.clone()));
+            }
+        });
+    }
+    let boxes = Arc::new(Boxes::with_folders(vec![bin]));
+    let mode = Arc::new(StdMutex::new(Ok(Mode::Box)));
+    let mode_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    boxes.set_present(crate::browser_box::present(history.clone(), data.clone()));
+    assert!(boxes.runtime().await.is_some());
+    let socket = dir.path().join("browser.sock");
+    serve_on(
+        UnixListener::bind(&socket).unwrap(),
+        lookup_for(history.clone(), data.clone()),
+        boxes.clone(),
+        data.clone(),
+    );
+    let rig = Rig {
+        dir,
+        boxes,
+        socket,
+        seen,
+        asked,
+        kill,
+        release,
+        closed,
+        mode,
+        mode_reads,
+    };
+    (rig, scratch, history, data)
+}
+
+#[tokio::test]
+async fn holder_helper_gets_browser_access_routed_to_parent_box() {
+    let (r, _scratch, history, data) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let op_key = crate::bots::testing::session(&history, "Operator", "op-term");
+    let op_id = crate::bots::testing::id_of("Operator");
+    insert_helper(&history, &op_key, "op-helper-key", "browser-task", false);
+
+    assert!(crate::browser_box::browser_for(history.file(), "op-helper-key"));
+
+    let mut c = r.open_as("op-helper-key").await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "via-operator-helper")).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["result"]["content"][0]["text"], "via-operator-helper");
+    assert_eq!(r.boxes.state(&data, &op_id), "running");
+}
+
+#[tokio::test]
+async fn non_holder_helper_is_refused() {
+    let (r, _scratch, history, _data) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let jarvis_key = crate::bots::testing::session(&history, "Jarvis", "jarvis-term");
+    insert_helper(&history, &jarvis_key, "jarvis-helper-key", "other-task", false);
+
+    assert!(!crate::browser_box::browser_for(history.file(), "jarvis-helper-key"));
+
+    let mut c = r.open_as("jarvis-helper-key").await;
+    assert_eq!(
+        c.line().await.as_deref(),
+        Some("{\"refused\":\"Operator holds the Browser Box; hand browser work to Operator.\"}")
+    );
+    assert_eq!(c.line().await, None);
+}
+
+#[tokio::test]
+async fn review_helper_of_holder_is_refused() {
+    let (r, _scratch, history, _data) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let op_key = crate::bots::testing::session(&history, "Operator", "op-term");
+    insert_helper(&history, &op_key, "op-review-key", "review-1", true);
+
+    assert!(!crate::browser_box::browser_for(history.file(), "op-review-key"));
+
+    let mut c = r.open_as("op-review-key").await;
+    assert_eq!(
+        c.line().await.as_deref(),
+        Some("{\"refused\":\"Review helpers do not have browser access.\"}")
+    );
+    assert_eq!(c.line().await, None);
+}
+
+#[tokio::test]
+async fn switching_holder_immediately_revokes_previous_holders_helper() {
+    let (r, _scratch, history, data) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let op_key = crate::bots::testing::session(&history, "Operator", "op-term");
+    insert_helper(&history, &op_key, "op-helper-key", "browser-task", false);
+
+    let mut c = r.open_as("op-helper-key").await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "before-switch")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "before-switch");
+
+    // Switch Browser Box holder away from Operator to Jarvis.
+    crate::browser_box::set_holder(&data, Some(&crate::bots::testing::id_of("Jarvis")), "test").unwrap();
+    assert!(!crate::browser_box::browser_for(history.file(), "op-helper-key"));
+
+    // In-flight helper session is immediately refused on its next tool call.
+    c.send(call(3, "browser_navigate", "after-switch")).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(
+        reply["result"]["content"][0]["text"],
+        "Jarvis holds the Browser Box; hand browser work to Jarvis."
+    );
+    assert_eq!(r.seen().iter().filter(|m| *m == "tools/call").count(), 1);
+
+    // A new relay connection from Operator's helper is refused at handshake.
+    let mut fresh = r.open_as("op-helper-key").await;
+    assert_eq!(
+        fresh.line().await.as_deref(),
+        Some("{\"refused\":\"Jarvis holds the Browser Box; hand browser work to Jarvis.\"}")
+    );
+    assert_eq!(fresh.line().await, None);
+}
+
+#[tokio::test]
+async fn browser_totp_code_mcp_tool_and_secret_redaction() {
+    let r = rig("totp-mcp").await;
+    let mut c = r.open().await;
+    c.start().await;
+
+    // Cold tools/list advertises browser_totp_code alongside browser_take_back.
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let listed = c.recv().await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"browser_totp_code"), "{names:?}");
+
+    // None configured yet.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "browser_totp_code", "arguments": {}}
+    }))
+    .await;
+    let empty = c.recv().await;
+    assert!(empty["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("No 2FA (TOTP) keys are configured"));
+
+    // Add a TOTP key and passkey directly to the workspace store.
+    let totp = super::super::keys::add_totp(
+        &r.data(),
+        "totp-mcp",
+        super::super::keys::TotpDraft {
+            issuer: "GitHub".into(),
+            account: "alice@example.com".into(),
+            secret: "JBSWY3DPEHPK3PXP".into(),
+            digits: 6,
+            period: 30,
+            algorithm: super::super::keys::TotpAlgorithm::Sha1,
+        },
+    )
+    .unwrap();
+    super::super::keys::upsert_passkey(
+        &r.data(),
+        "totp-mcp",
+        super::super::keys::StoredPasskey {
+            id: "cred-1".into(),
+            rp_id: "github.com".into(),
+            user_handle: None,
+            user_name: Some("alice".into()),
+            private_key: "PRIVATE_KEY_NEVER_LEAKS".into(),
+            is_resident_key: true,
+            sign_count: 1,
+            created_at_ms: 1_000,
+            last_used_at_ms: None,
+        },
+    )
+    .unwrap();
+
+    // Bot gets current 6-digit code without seeing raw Base32 secret.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "browser_totp_code", "arguments": {"issuer_or_id": "github"}}
+    }))
+    .await;
+    let code_reply = c.recv().await;
+    let code_text = code_reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(code_text.contains("2FA code for GitHub (alice@example.com): "), "{code_text}");
+    assert!(!code_text.contains("JBSWY3DPEHPK3PXP"), "{code_text}");
+    assert!(!code_text.contains(&totp.id) || code_text.contains("valid for"));
+
+    // Relay also redacts passkey privateKey and TOTP Base32 secret if echoed by a box tool!
+    c.send(call(5, "browser_evaluate", "leak: PRIVATE_KEY_NEVER_LEAKS and JBSWY3DPEHPK3PXP")).await;
+    let redacted = c.recv().await;
+    let text = redacted["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("PRIVATE_KEY_NEVER_LEAKS"), "{text}");
+    assert!(!text.contains("JBSWY3DPEHPK3PXP"), "{text}");
+    assert!(text.contains("••••"), "{text}");
 }

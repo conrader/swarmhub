@@ -349,7 +349,7 @@ import SwiftUI
             let modelPanel = AnyView(InfoPanel(bot: bot, modelPreset: preset))
             write(other[12], await png(modelPanel, fixture, panel))
             write(inspector[0], await png(modelPanel, fixture, NSSize(width: ChromeMetrics.infoWidth.min, height: panel.height)))
-            fixture.infoTab = .routines
+            fixture.infoTab = .todos
             write(inspector[1], await png(AnyView(InfoPanel(bot: bot)), fixture, panel))
             fixture.infoTab = .media
             bot.messages = [ChatMessage(role: .user, content: "Review https://example.com/project/brief", createdAt: Date(timeIntervalSince1970: 1_780_000_000))]

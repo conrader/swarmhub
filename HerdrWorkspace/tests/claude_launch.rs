@@ -173,7 +173,8 @@ fn journal_with_launch(root: &Path, helper: bool) {
     // What the bot read (`bots::BOT`) also selects from these two.
     db.execute_batch(
         "CREATE TABLE bot_fallback_off (bot TEXT PRIMARY KEY);
-         CREATE TABLE bot_revisions (bot TEXT PRIMARY KEY, revision INTEGER NOT NULL);",
+         CREATE TABLE bot_revisions (bot TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+         CREATE TABLE bot_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     )
     .unwrap();
     db.execute("INSERT INTO journal(id,launch_key,agent) VALUES(1,?1,'jarvis-1a2b')", [KEY]).unwrap();
@@ -202,7 +203,7 @@ fn the_main_bots_launch_has_the_browser_with_the_box_off_too() {
     let (settings, args) = launch(&mut claude(root.path()));
     assert!(!mcp_config(&args).contains("mcp-browser"));
     assert!(!settings["permissions"]["allow"].as_array().is_some_and(|a| a.contains(&json!("mcp__swarmhub_browser__*"))));
-    // Chosen by the person (Settings → Browser Box), it has it again.
+    // Given the browser by the person (Settings → Browser Box) or the main bot (`bot browser give`), it has it again.
     fs::write(root.path().join("browser-box.json"), r#"{"enabled":false,"bot":"jarvis-id"}"#).unwrap();
     let (_, args) = launch(&mut claude(root.path()));
     assert!(mcp_config(&args).contains("mcp-browser"));
@@ -266,4 +267,100 @@ fn every_tool_review_denies_browser_calls_when_the_desk_is_unreachable() {
     for tool in ["mcp__swarmhub_browser__browser_navigate", "Bash"] {
         assert_eq!(review_tool(root.path(), tool, true)["permissionDecision"], "deny");
     }
+}
+
+#[test]
+fn claude_launch_sets_root_pid_and_capture_claude_reply_ignores_mismatched_root_pid() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(root.path().join("journal")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE journal(
+            id INTEGER PRIMARY KEY,
+            launch_key TEXT,
+            core_id TEXT DEFAULT 'core',
+            address TEXT,
+            created_ms INTEGER,
+            agent TEXT,
+            kind TEXT DEFAULT 'task',
+            state TEXT DEFAULT 'sent',
+            text TEXT DEFAULT '',
+            detail TEXT,
+            at_ms INTEGER DEFAULT 1,
+            reply_for TEXT,
+            event_key TEXT
+        );
+        CREATE TABLE helpers(launch INTEGER);
+        INSERT INTO journal(id,launch_key,agent) VALUES(1,'0123456789abcdef0123456789abcdef','jarvis-1a2b');",
+    )
+    .unwrap();
+
+    let pid_fixture = root.path().join("pid-claude");
+    fs::write(
+        &pid_fixture,
+        "#!/bin/sh\nprintf '%s:%s\\n' \"$$\" \"$SWARMHUB_CLAUDE_ROOT_PID\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&pid_fixture, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let workspace = root.path().join("bot-ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("SWARMHUB_CLAUDE_BIN", &pid_fixture)
+        .env("SWARMHUB_JOURNAL", root.path().join("journal"))
+        .env("SWARMHUB_LAUNCH_KEY", KEY)
+        .current_dir(&workspace)
+        .arg("run-claude")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "run-claude failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = String::from_utf8(out.stdout).unwrap();
+    let (self_pid, root_pid) = line.trim().split_once(':').unwrap();
+    assert!(!self_pid.is_empty());
+    assert_eq!(
+        self_pid, root_pid,
+        "SWARMHUB_CLAUDE_ROOT_PID must match the exec'd claude process PID"
+    );
+
+    let payload = json!({
+        "hook_event_name": "Stop",
+        "last_assistant_message": "Leaked child claude -p reply"
+    })
+    .to_string();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("SWARMHUB_JOURNAL", root.path().join("journal"))
+        .env("SWARMHUB_LAUNCH_KEY", KEY)
+        .env("SWARMHUB_CLAUDE_ROOT_PID", "999999")
+        .arg("capture-claude-reply")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let hook_out = child.wait_with_output().unwrap();
+    assert!(
+        hook_out.status.success(),
+        "capture-claude-reply failed: {}",
+        String::from_utf8_lossy(&hook_out.stderr)
+    );
+    let reply_count: i64 = db
+        .query_row("SELECT count(*) FROM journal WHERE kind='reply'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(reply_count, 0, "mismatched child claude reply hook must be ignored");
 }

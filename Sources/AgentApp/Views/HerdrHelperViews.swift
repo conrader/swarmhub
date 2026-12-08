@@ -230,8 +230,11 @@ struct HerdrHelperRow: View {
     @ViewBuilder private var sessionTime: some View {
         let start = Date(timeIntervalSince1970: Double(helper.createdMs) / 1000)
         if helper.isWorking && helper.createdMs > 1_000_000_000_000 {
-            TimelineView(.periodic(from: .now, by: 1)) { tick in
-                Text(ActivityCopy.duration(max(0, tick.date.timeIntervalSince(start)), compact: true)).monospacedDigit()
+            LiveDurationText(
+                font: .monospacedSystemFont(ofSize: 10, weight: .regular),
+                alignment: .right
+            ) { now in
+                ActivityCopy.duration(max(0, now.timeIntervalSince(start)), compact: true)
             }
         } else if helper.showingAnswer, let end = helper.reply?.atMs, Double(end) >= Double(helper.createdMs) {
             Text(ActivityCopy.duration((Double(end) - Double(helper.createdMs)) / 1000, compact: true)).monospacedDigit()
@@ -300,23 +303,31 @@ struct NativeThreadDuration: View {
     var body: some View {
         let state = stateOverride ?? thread.state
         if state == "working", thread.createdMs > 0 {
-            // The sidebar, header and task card change seconds on the same session boundary.
-            let start = Date(timeIntervalSince1970: Double(thread.createdMs) / 1000)
-            TimelineView(.periodic(from: start, by: 1)) { tick in
-                caption(state, now: Int64((tick.date.timeIntervalSince1970 * 1000).rounded()))
+            LiveDurationText(
+                font: showsStatus
+                    ? .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+                    : .monospacedSystemFont(ofSize: 10, weight: .regular),
+                alignment: showsStatus ? .left : .right
+            ) { now in
+                Self.captionText(thread: thread, state: state, showsStatus: showsStatus, now: Int64((now.timeIntervalSince1970 * 1000).rounded()))
             }
         } else {
             caption(state, now: nil)
         }
     }
 
-    @ViewBuilder private func caption(_ state: String, now: Int64?) -> some View {
+    private static func captionText(thread: HerdrClient.NativeThread, state: String, showsStatus: Bool, now: Int64?) -> String? {
         let status = showsStatus ? HerdrClient.NativeThread.statusLabel(state) : nil
         if let ms = thread.elapsedMs(nowMs: now, state: state) {
             let elapsed = ActivityCopy.duration(Double(ms) / 1000, compact: true)
-            Text(verbatim: [status, elapsed].compactMap { $0 }.joined(separator: " · "))
-        } else if let status {
-            Text(verbatim: status)
+            return [status, elapsed].compactMap { $0 }.joined(separator: " · ")
+        }
+        return status
+    }
+
+    @ViewBuilder private func caption(_ state: String, now: Int64?) -> some View {
+        if let text = Self.captionText(thread: thread, state: state, showsStatus: showsStatus, now: now) {
+            Text(verbatim: text)
         }
     }
 }
@@ -416,8 +427,20 @@ struct HerdrHelperAgentsCard: View {
 
 /// Overview's helpers of a Herdr bot, each as a card, with how many run of the number the server allows. Nothing without helpers.
 struct HerdrHelpersSection: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+    static func count(_ list: HerdrClient.Helpers) -> String {
+        HerdrHelpersSectionBody.count(list)
+    }
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrHelpersSectionBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct HerdrHelpersSectionBody: View {
+    let store: AppStore
+    let bot: Bot
     var body: some View {
         if let list = store.herdrHelpers[bot.id], !list.helpers.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
@@ -505,13 +528,13 @@ struct HerdrHelperView: View {
     }
 
     private var listed: HerdrClient.Helper? { store.herdrHelpers[selection.parent]?.sidebarSessions.first { $0.id == selection.helperID } }
+    private var shown: HerdrClient.Helper? { listed ?? helper }
+    private var unavailable: Bool { store.herdrHelperReads[selection.parent] == .unavailable }
 
     var body: some View {
-        let shown = listed ?? helper
         let back = store.backDestination(for: selection, of: bot)
         let pinActions = compactHeight && closeOverviewDetails == nil && !showDetails
         let backTitle = "Back to " + back.name
-        let unavailable = store.herdrHelperReads[selection.parent] == .unavailable
         VStack(spacing: 0) {
             HStack(spacing: 11) {
                 if let closeOverviewDetails {
@@ -690,7 +713,15 @@ struct HerdrHelperView: View {
 
     @ViewBuilder private var composer: some View {
         if !showDetails, closeOverviewDetails == nil, let target = store.steeringTarget(selection, of: bot) {
-            HelperChatComposer(target: target, bot: bot, draft: store.helperChatDrafts[target.id] ?? "").id(target.id)
+            let canStop = shown?.isWorking == true && listed?.isLive == true && !unavailable && !stopped
+            HelperChatComposer(
+                target: target,
+                bot: bot,
+                draft: store.helperChatDrafts[target.id] ?? "",
+                canStop: canStop,
+                isStopping: stopping,
+                stop: shown.map { current in { triggerStop(current) } }
+            ).id(target.id)
         }
     }
 
@@ -703,17 +734,21 @@ struct HerdrHelperView: View {
 
     private func stopButton(_ shown: HerdrClient.Helper) -> some View {
         Button("Stop helper", systemImage: "stop.circle") {
-            stopping = true
-            controlError = ""
-            Task {
-                defer { stopping = false }
-                do {
-                    try await store.stopHelper(shown, selection: selection, of: bot)
-                    stopped = true
-                    await store.refreshHerdrHelpers(on: store.herdrServer(for: bot).id)
-                } catch { controlError = error.localizedDescription }
-            }
+            triggerStop(shown)
         }.buttonStyle(.bordered).controlSize(.large).accessibilityIdentifier("helper.stop")
+    }
+
+    private func triggerStop(_ shown: HerdrClient.Helper) {
+        stopping = true
+        controlError = ""
+        Task {
+            defer { stopping = false }
+            do {
+                try await store.stopHelper(shown, selection: selection, of: bot)
+                stopped = true
+                await store.refreshHerdrHelpers(on: store.herdrServer(for: bot).id)
+            } catch { controlError = error.localizedDescription }
+        }
     }
 
     private func guide(_ helper: HerdrClient.Helper) {

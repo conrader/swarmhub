@@ -259,6 +259,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
     flow.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: offer)))
     #expect(flow.herdrReady && flow.moreChosen.isEmpty)
     #expect(flow.mainBot.template == "cc" && flow.mainBot.model == HerdrModelChoice.recommended)
+    throughAIs(&flow)
     flow.selectMainProgram(codex)
     #expect(flow.mainBot.template == "cx" && flow.moreChosen.isEmpty)
     flow.selectMainProgram(claude)
@@ -266,7 +267,8 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(HerdrModelChoice.suggested(program: "Codex", offered: codex.models)?.id == "gpt-sol")
     #expect(HerdrModelChoice.suggested(program: "OpenCode", offered: [model("openrouter/qwen/example")]) == nil)
     flow.mainBot.model = "opus"
-    throughAIs(&flow)
+    flow.apply(.back)
+    flow.apply(.advance)
     #expect(flow.step == .mainBot && flow.mainBot.model == "opus", "a signed-in AI the person chose keeps its model")
 }
 

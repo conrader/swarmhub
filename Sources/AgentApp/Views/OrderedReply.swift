@@ -49,7 +49,6 @@ extension ChatMessage {
 /// P43: an assistant reply drawn in the order it happened — text, the steps it ran, the text after them. A reply without
 /// ordered steps (no steps, or saved before P43) is its text with one Steps row below, as before.
 struct OrderedReply: View {
-    @EnvironmentObject private var store: AppStore
     @Environment(\.transcriptSelection) private var selection
     @ObservedObject var message: ChatMessage
     var actionTarget: ConversationActionTarget?
@@ -80,12 +79,37 @@ struct OrderedReply: View {
         let shownContent = message.content
         if let actionTarget,
            let options = layout.inferredChoices {
-            let status = store.choiceStatus(message, target: actionTarget, key: ChatChoiceInference.answerKey,
-                                            binary: ChoiceReply.isYesNo(options.map(\.label)))
-            if status.enabled || status.picked != nil {
-                ChoicesCard(prompt: "", options: options, picked: status.picked, enabled: status.enabled) { answer in
-                    store.answerInferredChoice(target: actionTarget, source: message, shownContent: shownContent, answer: answer)
-                }
+            InferredChoicesCardRow(message: message, actionTarget: actionTarget, options: options, shownContent: shownContent)
+        }
+    }
+}
+
+private struct InferredChoicesCardRow: View {
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget
+    let options: [ChatChoiceOption]
+    let shownContent: String
+
+    var body: some View {
+        StoreAware { relay in
+            InferredChoicesCardRowBody(store: relay.store, message: message, actionTarget: actionTarget, options: options, shownContent: shownContent)
+        }
+    }
+}
+
+private struct InferredChoicesCardRowBody: View {
+    let store: AppStore
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget
+    let options: [ChatChoiceOption]
+    let shownContent: String
+
+    var body: some View {
+        let status = store.choiceStatus(message, target: actionTarget, key: ChatChoiceInference.answerKey,
+                                        binary: ChoiceReply.isYesNo(options.map(\.label)))
+        if status.enabled || status.picked != nil {
+            ChoicesCard(prompt: "", options: options, picked: status.picked, enabled: status.enabled) { answer in
+                store.answerInferredChoice(target: actionTarget, source: message, shownContent: shownContent, answer: answer)
             }
         }
     }

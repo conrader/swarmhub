@@ -16,6 +16,18 @@ struct ChatLine: Identifiable, Equatable, Sendable {
     var delivery: MessageDelivery? = nil
     /// Retain the identity of a local bubble when its journal row arrives.
     var localID: String? = nil
+    /// The server's journal row ID when this line came from session history.
+    var journalID: Int? = nil
+    /// The journal row ID of the user message this bot reply answers, when reported.
+    var replyToID: Int? = nil
+    /// A short excerpt of the user message this bot reply answers, when reported.
+    var replyToExcerpt: String? = nil
+    /// The journal row ID of the bot reply that answered this user message, when reported.
+    var answerID: Int? = nil
+    /// Local image attachments for optimistic/pending outbox bubbles.
+    var attachments: [TaskAttachment] = []
+    /// Attachment filenames parsed from server history when local image bytes are absent.
+    var attachmentNames: [String] = []
     var displayID: String { localID ?? id }
 
     struct Choices: Equatable, Sendable {
@@ -49,19 +61,26 @@ enum Transcript {
         let id = "h\(item.id)"
         switch item.kind {
         case "task":
-            var line = task(item.text, id: id, at: item.atMs, state: item.state)
-            if line?.role == .person { line?.delivery = MessageDelivery(journalState: item.state, detail: item.detail) }
+            let fileNames = (item.files ?? []).map(\.name)
+            var line = task(item.text, id: id, at: item.atMs, state: item.state, fileNames: fileNames)
+            line?.journalID = item.id
+            if line?.role == .person {
+                line?.delivery = MessageDelivery(journalState: item.state, detail: item.detail)
+                line?.answerID = item.answerId
+            }
             return line
         case "reply":
             let (text, choices) = reply(item.text)
             guard !text.isEmpty || choices != nil else { return nil }
-            return ChatLine(id: id, role: .bot, text: text, atMs: item.atMs, choices: choices)
+            let replyToID = item.replyToId ?? item.replyToIds?.first
+            return ChatLine(id: id, role: .bot, text: text, atMs: item.atMs, choices: choices,
+                            journalID: item.id, replyToID: replyToID, replyToExcerpt: item.replyToExcerpt)
         default:
             return nil
         }
     }
 
-    static func task(_ raw: String, id: String, at: Int64, state: String) -> ChatLine? {
+    static func task(_ raw: String, id: String, at: Int64, state: String, fileNames: [String] = []) -> ChatLine? {
         var text = raw
         if text.hasPrefix(instructionsLead), let range = text.range(of: firstTaskMarker) {
             text = String(text[range.upperBound...])
@@ -87,9 +106,28 @@ enum Transcript {
             let answer = String(text[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             return ChatLine(id: id, role: .person, text: answer, atMs: at, answering: quoted, pending: pending)
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return ChatLine(id: id, role: .person, text: trimmed, atMs: at, pending: pending)
+        var attachmentNames: [String] = []
+        let attachedMarker = "\n\nAttached files (name and terminal path):\n"
+        if let range = text.range(of: attachedMarker) {
+            let jsonPart = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let data = jsonPart.data(using: .utf8),
+               let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                let parsed = rows.compactMap { $0["name"] as? String }
+                if parsed.count == rows.count {
+                    attachmentNames = parsed
+                    text = String(text[..<range.lowerBound])
+                }
+            }
+        }
+        if !fileNames.isEmpty {
+            attachmentNames = fileNames
+        }
+        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !attachmentNames.isEmpty && trimmed == TaskAttachment.emptyTextFallback {
+            trimmed = ""
+        }
+        guard !trimmed.isEmpty || !attachmentNames.isEmpty else { return nil }
+        return ChatLine(id: id, role: .person, text: trimmed, atMs: at, pending: pending, attachmentNames: attachmentNames)
     }
 
     static func stripProfile(_ text: String) -> String {
@@ -100,19 +138,34 @@ enum Transcript {
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// A reply as blocks to show: headings, list items and paragraphs, each with inline markdown.
-    enum Block: Equatable { case heading(String), item(String), text(String), code(String) }
+    /// A reply as blocks to show: headings, list items, paragraphs, code blocks, and channel draft cards.
+    enum Block: Equatable { case heading(String), item(String), text(String), code(String), draft(ChannelDraftCard) }
 
     static func blocks(_ text: String) -> [Block] {
-        var blocks: [Block] = [], paragraph: [String] = [], code: [String]? = nil
+        var blocks: [Block] = [], paragraph: [String] = [], code: (language: String, lines: [String])? = nil
         func flush() { if !paragraph.isEmpty { blocks.append(.text(paragraph.joined(separator: "\n"))); paragraph = [] } }
         for line in text.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if var open = code {
-                if trimmed.hasPrefix("```") { blocks.append(.code(open.joined(separator: "\n"))); code = nil } else { open.append(line); code = open }
+                if trimmed.hasPrefix("```") {
+                    if ["draft", "email", "message"].contains(open.language) {
+                        blocks.append(.draft(ChannelDraftCard.parse(language: open.language, lines: open.lines)))
+                    } else {
+                        blocks.append(.code(open.lines.joined(separator: "\n")))
+                    }
+                    code = nil
+                } else {
+                    open.lines.append(line)
+                    code = open
+                }
                 continue
             }
-            if trimmed.hasPrefix("```") { flush(); code = []; continue }
+            if trimmed.hasPrefix("```") {
+                flush()
+                let language = trimmed.dropFirst(3).split(separator: " ").first.map { String($0).lowercased() } ?? ""
+                code = (language, [])
+                continue
+            }
             if trimmed.isEmpty { flush(); continue }
             if trimmed.hasPrefix("#") {
                 let heading = trimmed.drop { $0 == "#" }
@@ -121,7 +174,13 @@ enum Transcript {
             if let item = listItem(trimmed), !trimmed.first!.isNumber { flush(); blocks.append(.item(item)); continue }
             paragraph.append(line)
         }
-        if let open = code { blocks.append(.code(open.joined(separator: "\n"))) }
+        if let open = code {
+            if ["draft", "email", "message"].contains(open.language) {
+                blocks.append(.draft(ChannelDraftCard.parse(language: open.language, lines: open.lines)))
+            } else {
+                blocks.append(.code(open.lines.joined(separator: "\n")))
+            }
+        }
         flush()
         return blocks
     }
@@ -221,4 +280,80 @@ enum Transcript {
             return nil
         }
     }
+}
+
+/// Pre-parsed markdown blocks for a bot reply, cached by `(lineID, text)` so SwiftUI re-renders
+/// never re-parse blocks or inline `AttributedString(markdown:)` on every keystroke or poll.
+enum RenderedBlock: Equatable, Sendable {
+    case heading(AttributedString)
+    case item(AttributedString)
+    case text(AttributedString)
+    case code(String)
+    case draft(ChannelDraftCard)
+}
+
+final class TranscriptRenderCache: @unchecked Sendable {
+    static let shared = TranscriptRenderCache()
+
+    struct Key: Hashable, Sendable {
+        let lineID: String
+        let text: String
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: [RenderedBlock]] = [:]
+    private var order: [Key] = []
+    private let capacity: Int
+    private var misses = 0
+
+    init(capacity: Int = 512) {
+        self.capacity = max(16, capacity)
+    }
+
+    func renderedBlocks(lineID: String, text: String) -> [RenderedBlock] {
+        let key = Key(lineID: lineID, text: text)
+        if let cached = lock.withLock({ entries[key] }) {
+            return cached
+        }
+        let rendered = Self.render(text)
+        lock.withLock {
+            misses += 1
+            if entries[key] == nil {
+                order.append(key)
+                if order.count > capacity {
+                    let evicted = order.removeFirst()
+                    entries.removeValue(forKey: evicted)
+                }
+            }
+            entries[key] = rendered
+        }
+        return rendered
+    }
+
+    static func render(_ text: String) -> [RenderedBlock] {
+        Transcript.blocks(text).map { block in
+            switch block {
+            case .heading(let s): .heading(inlineMarkdown(s))
+            case .item(let s): .item(inlineMarkdown(s))
+            case .text(let s): .text(inlineMarkdown(s))
+            case .code(let s): .code(s)
+            case .draft(let d): .draft(d)
+            }
+        }
+    }
+
+    static func inlineMarkdown(_ text: String) -> AttributedString {
+        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+    }
+
+    func removeAll() {
+        lock.withLock {
+            entries.removeAll()
+            order.removeAll()
+            misses = 0
+        }
+    }
+
+    var count: Int { lock.withLock { entries.count } }
+    var missCount: Int { lock.withLock { misses } }
 }

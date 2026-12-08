@@ -82,3 +82,65 @@ private func expectSameViewport(_ actual: NSRect, _ expected: NSRect, sourceLoca
     let text = try await recognizedLines(in: image).joined(separator: " ")
     #expect(text.contains("Sonnet") && text.contains("Sol"), "Both model names should fit the minimum chat width: \(text)")
 }
+
+@MainActor @Test func zeroHistoryGrokBotHidesHistoryBannerAndLegacySigns() async throws {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { _ in MockBackend() },
+                         keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "CleanBot", title: "Imported from Grok Bot", description: "", backend: .herdr)
+    bot.grokSourceID = "legacy-grok-id"
+    bot.grokHistoryCount = 0
+    store.bots = [bot]
+    store.open(bot)
+    UISmokeProbe.historyHeaders.removeValue(forKey: bot.id)
+    let updater = AppUpdater(environment: ["SWARMHUB_DISABLE_UPDATES": "1"])
+
+    let chatData = try #require(await HeadlessSetup.png(ChatView(bot: bot), store: store, updater: updater,
+                                                        size: NSSize(width: 600, height: 420)))
+    let chatImage = try #require(NSBitmapImageRep(data: chatData)?.cgImage)
+    let chatText = try await recognizedLines(in: chatImage).joined(separator: " ")
+    #expect(UISmokeProbe.historyHeaders[bot.id] == nil, "Zero-history bot should not mount GrokHistoryView")
+    #expect(!chatText.localizedCaseInsensitiveContains("Grok history"), "Unexpected Grok history banner: \(chatText)")
+    #expect(!chatText.localizedCaseInsensitiveContains("Imported from Grok Bot"), "Unexpected legacy subtitle: \(chatText)")
+
+    let infoData = try #require(await HeadlessSetup.png(InfoPanel(bot: bot), store: store, updater: updater,
+                                                        size: NSSize(width: 340, height: 420)))
+    let infoImage = try #require(NSBitmapImageRep(data: infoData)?.cgImage)
+    let infoText = try await recognizedLines(in: infoImage).joined(separator: " ")
+    #expect(!infoText.localizedCaseInsensitiveContains("Imported from Grok Bot"), "Unexpected legacy subtitle in InfoPanel: \(infoText)")
+    #expect(!infoText.localizedCaseInsensitiveContains("No specific description in Grok"), "Unexpected Grok description prompt: \(infoText)")
+}
+
+@MainActor @Test func todosTabCombinesTodosRoutinesAndTriggersAndSkillsTabHostsSharedSkills() async throws {
+    let fixture = ServerFixture { request in
+        switch request.url?.path {
+        case "/api/routines": (200, ["routines": []])
+        case "/api/triggers": (200, ["triggers": []])
+        case "/api/workspace": (200, ["core": "c1", "agents": []])
+        case "/api/profiles": (200, ["profiles": []])
+        default: (200, [:])
+        }
+    }
+    let store = fixture.store
+    store.launchWorkEnabled = false
+    store.saveHerdrServers([fixture.server])
+    let bot = Bot(name: "Scout", backend: .herdr)
+    store.bots = [bot]
+    store.open(bot)
+
+    // .todos hosts Todos on top, Routines below, and Triggers below that — NOT Shared skills.
+    store.openInfoTab(.todos)
+    try await withAccessibleBlock(InfoPanel(bot: bot).frame(width: 320, height: 640), fixture: fixture, size: .init(width: 320, height: 640)) { host in
+        let text = try await mountedText(host)
+        #expect(text.contains("Todos"))
+        #expect(text.contains("Routines"))
+        #expect(text.contains("Triggers"))
+        #expect(!text.contains("Shared skills"))
+    }
+
+    // .skills hosts Shared skills below HerdrSkillsPanel.
+    store.openInfoTab(.skills)
+    try await withAccessibleBlock(InfoPanel(bot: bot).frame(width: 320, height: 640), fixture: fixture, size: .init(width: 320, height: 640)) { host in
+        let text = try await mountedText(host)
+        #expect(text.contains("Shared skills"))
+    }
+}

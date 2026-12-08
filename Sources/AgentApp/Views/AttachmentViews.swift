@@ -1,17 +1,27 @@
 import AppKit
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
 /// Thumbnails in a sent bubble; click to preview.
 struct AttachmentThumbnails: View {
     let attachments: [ChatAttachment]
-    @EnvironmentObject private var store: AppStore
     var body: some View {
-        let layout = attachments.contains { $0.kind == .video }
+        StoreAware { relay in
+            AttachmentThumbnailsBody(store: relay.store, attachments: attachments)
+        }
+    }
+}
+
+private struct AttachmentThumbnailsBody: View {
+    let store: AppStore
+    let attachments: [ChatAttachment]
+    var body: some View {
+        let layout = attachments.contains { $0.kind == .video && !$0.mimeType.hasPrefix("audio/") }
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(LibraryFlow(spacing: 6))
         layout {
             ForEach(attachments) { item in
-                if item.kind == .video, let url = store.attachmentURL(item) {
+                if item.kind == .video, !item.mimeType.hasPrefix("audio/"), let url = store.attachmentURL(item) {
                     ChatVideo(url: url).frame(maxWidth: 420).frame(height: 208).accessibilityLabel(item.name)
                 } else {
                     AttachmentTile(attachment: item, imageBounds: attachments.count == 1
@@ -23,7 +33,18 @@ struct AttachmentThumbnails: View {
 }
 
 struct AttachmentTile: View {
-    @EnvironmentObject private var store: AppStore
+    let attachment: ChatAttachment
+    let imageBounds: CGSize
+    var remove: (() -> Void)? = nil
+    var body: some View {
+        StoreAware { relay in
+            AttachmentTileBody(store: relay.store, attachment: attachment, imageBounds: imageBounds, remove: remove)
+        }
+    }
+}
+
+private struct AttachmentTileBody: View {
+    let store: AppStore
     let attachment: ChatAttachment
     let imageBounds: CGSize
     var remove: (() -> Void)? = nil
@@ -78,6 +99,7 @@ struct AttachmentTile: View {
 enum AttachmentPreview {
     static let maxPreviewCharacters = 20_000
     static func symbol(for attachment: ChatAttachment) -> String {
+        if attachment.mimeType.hasPrefix("audio/") { return "waveform" }
         if attachment.kind == .video { return "film" }
         return attachment.kind == .image || attachment.mimeType.hasPrefix("image/") ? "photo" : DocumentKind(mimeType: attachment.mimeType) != nil ? "doc.richtext" : "doc.text"
     }
@@ -118,15 +140,31 @@ enum PasteboardAttachments {
 
     private static func image(from item: NSPasteboardItem) -> Image? {
         // An image may also carry a text caption or source URL. Pick one image representation per item.
-        for type in [UTType.png, .jpeg, .gif, .webP] {
+        for type in [UTType.png, .jpeg, .gif, .webP, .heic, .heif] {
             if let data = item.data(forType: NSPasteboard.PasteboardType(type.identifier)),
                let ext = type.preferredFilenameExtension {
                 return Image(data: data, name: "Pasted image." + ext)
             }
         }
-        if let tiff = item.data(forType: .tiff), let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
-            return Image(data: png, name: "Pasted image.png")
+        if let tiff = item.data(forType: .tiff) {
+            if let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                return Image(data: png, name: "Pasted image.png")
+            }
+            return isReadableImage(tiff) ? Image(data: tiff, name: "Pasted image.tiff") : nil
         }
         return nil
+    }
+
+    private static func isReadableImage(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) != nil else { return false }
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else { return false }
+        let rawIndex = CGImageSourceGetPrimaryImageIndex(source)
+        let index = (0..<count).contains(rawIndex) ? rawIndex : 0
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] ?? [:]
+        let width = properties[kCGImagePropertyPixelWidth] as? Int ?? 0
+        let height = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
+        return width > 0 && height > 0
     }
 }

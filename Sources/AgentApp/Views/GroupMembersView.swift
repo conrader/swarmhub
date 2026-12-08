@@ -10,21 +10,77 @@ struct GroupInfoPanel: View {
     @State private var workflowBot: Bot?
     @State private var exportError: String?
 
+    private var hasHerdrMembers: Bool {
+        store.members(of: group).contains { $0.backend == .herdr }
+    }
+
+    private var showingTodos: Bool {
+        hasHerdrMembers && store.infoTab == .todos
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text(InspectorCopy.members).font(.system(size: 14, weight: .semibold)); Spacer()
+            HStack(spacing: 6) {
+                if hasHerdrMembers {
+                    groupTabBar
+                } else {
+                    Text(InspectorCopy.members).font(.system(size: 14, weight: .semibold))
+                }
+                Spacer(minLength: 4)
                 if let bot = store.members(of: group).first(where: { $0.backend == .herdr }) {
                     Button("Terminal", systemImage: "terminal") {
                         store.previewInInspector(.init(server: store.herdrServer(for: bot), groupID: group.id))
-                    }.controlSize(.small).accessibilityLabel("Show group terminals in Details")
+                    }.controlSize(.small).labelStyle(.iconOnly).help("Show group terminals in Details").accessibilityLabel("Show group terminals in Details")
                 }
                 CloseDetailsItem()
-            }.padding(.horizontal, 14).frame(height: 54).windowDragStrip(probe: "details_header")
+            }.padding(.horizontal, 12).frame(height: 54).windowDragStrip(probe: "details_header")
             Rectangle().fill(AppColor.separator).frame(height: 0.5)
-            ScrollView { content.padding(14).frame(maxWidth: .infinity, alignment: .leading) }
+            ScrollView {
+                Group {
+                    if showingTodos {
+                        GroupTodosPanel(group: group).id(group.id)
+                    } else {
+                        content
+                    }
+                }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            }
         }.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ChromeMetrics.infoWidth.ideal, maxWidth: .infinity).background(AppColor.panel)
             .onAppear { name = group.name }.onChange(of: group.id) { _, _ in name = group.name }
+    }
+
+    private var groupTabBar: some View {
+        HStack(spacing: 2) {
+            groupTabButton(title: InspectorCopy.members, selected: !showingTodos) {
+                if store.infoTab == .todos { store.infoTab = .overview }
+            }
+            groupTabButton(title: AgentInfoTab.todos.rawValue, selected: showingTodos) {
+                store.infoTab = .todos
+            }
+        }
+        .padding(2)
+        .background(AppColor.selection, in: RoundedRectangle(cornerRadius: 6))
+        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(AppColor.separator) }
+    }
+
+    private func groupTabButton(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                .lineLimit(1)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+                .foregroundStyle(selected ? Color.primary : AppColor.secondaryText)
+                .background {
+                    if selected {
+                        let segment = RoundedRectangle(cornerRadius: 4)
+                        segment.fill(AppColor.raised).overlay { segment.strokeBorder(AppColor.outline) }
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var content: some View {

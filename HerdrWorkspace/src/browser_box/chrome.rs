@@ -65,6 +65,8 @@ pub(crate) const DISCONNECTED: &str = "Konrad's Chrome disconnected during this 
 pub(crate) const NO_UPLOAD: &str = "browser_file_upload is not available in Konrad's Chrome yet.";
 pub(crate) const CHROME_PAUSED: &str =
     "Konrad paused you in his Chrome. Wait, or ask him to switch Pause off.";
+pub(crate) const CHROME_RESUME_NOTICE: &str =
+    "[From SwarmHub] The person resumed Chrome on this Mac (Pause off). You can continue your browser actions now.";
 /// A tool call while the bot's mode cannot be read: refused, never sent to the box instead.
 pub(crate) const MODE_UNREADABLE: &str =
     "The server could not read which browser this bot uses right now. Try again.";
@@ -355,10 +357,11 @@ impl Link {
     }
 
     /// A message from the socket of this generation: an answer to a call, or an event.
-    pub(super) fn receive(&self, generation: u64, message: Value) {
+    /// Returns `true` when Chrome transitioned from `paused = true` to `paused = false`.
+    pub(super) fn receive(&self, generation: u64, message: Value) -> bool {
         let mut state = self.state.lock().unwrap();
         let Some(conn) = state.conn.as_mut().filter(|c| c.generation == generation) else {
-            return;
+            return false;
         };
         if let Some(id) = message.get("id").and_then(Value::as_u64) {
             if let Some(answer) = conn.pending.remove(&id) {
@@ -370,10 +373,11 @@ impl Link {
                 };
                 let _ = answer.send(result);
             }
-            return;
+            return false;
         }
+        let mut resumed = false;
         match message.get("event").and_then(Value::as_str) {
-            Some("ping") | None => return,
+            Some("ping") | None => return false,
             Some("state") => {
                 let paused = message
                     .get("paused")
@@ -382,6 +386,7 @@ impl Link {
                 if paused && !state.paused {
                     state.paused_since_ms = Some(crate::history::now());
                 } else if !paused {
+                    resumed = state.paused;
                     state.paused_since_ms = None;
                     state.unpause_note = None;
                 }
@@ -392,6 +397,7 @@ impl Link {
             Some(_) => {}
         }
         let _ = self.events.send(message);
+        resumed
     }
 
     /// The socket of this generation closed.

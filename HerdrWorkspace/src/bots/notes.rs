@@ -21,18 +21,17 @@ pub(crate) const QUIET: &str = "NOTHING TO REPORT";
 /// Said at every check-in and mission cycle: a question the person has not answered is raised again, briefly.
 /// The same in few words, for a mission cycle typed in its shortest form.
 pub(crate) const STILL_WAITING_SHORT: &str = "Re-raise unanswered blocking cards as \"Still waiting: …\" lines.";
-pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks work is still unanswered, start your reply with one line per card, \"Still waiting: QUESTION (default: OPTION at TIME)\", not a new card; at its deadline SwarmHub sends you its default as the answer.";
+pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks work is still unanswered, start your reply with one line per card, \"Still waiting: QUESTION\", not a new card.";
 /// In the standing note: the check before merging into main (0.8.150 lost nine hours to a merge that broke the
-/// release build), and a question that blocks work has a safe default (sent by `card_defaults` at its deadline).
-/// In the standing note of every bot (0.8.150: one unanswered card stopped the whole chain overnight): decide what
-/// is routine, leave a one-line record of it, ask only about the four kinds of thing that need the person, and name a
-/// recommendation on every card (`card_defaults` makes a safe one the default when a deadline has no `default:`).
+/// release build). Decide what is routine, leave a one-line record of it, ask only about the kinds of thing that
+/// need the person, and name a `recommended:` option on every `choices` card (a mark only; SwarmHub never
+/// auto-answers cards).
 pub(crate) const RULINGS: &str = "- Decide routine ambiguities yourself; record each in one line (reply or `mission_note`): \"Decided: WHAT, because WHY; if wrong: COST\". Beyond the yeses above, ask only about the irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan.\n";
-/// Fan-out, folded into the helper line: parallelize across multiple helpers, a worktree each, no stash, a build cap.
-const FAN_OUT: &str = "Parallelize: start multiple helpers at once, --worktree for code, no git stash, ≤2 release builds/host.";
+/// Fan-out & helper-first rule, folded into the helper line: offload >30s work, parallelize, a worktree each, no stash, a build cap.
+const FAN_OUT: &str = "Offload >30s work (code/builds/tests/audits/research) via `helper start --worktree --after \"NEXT STEP\"` & end turn; avoid `helper wait` in chat. Parallel: --worktree for code, no git stash, ≤2 release builds/host.";
 
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, no re-review on CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME` (it checks your checkout). The merge still follows your autonomy rules; PASS is not permission to merge.\n\
-- Every `choices` card names `recommended: OPTION`; a blocking one ends with `default: SAFE OPTION` + `deadline: 45m`; unanswered, SwarmHub sends it only if exactly hold|wait|postpone|do nothing|not now [REF], revert|roll back REF, or don't merge|release|publish|deploy|push|send [REF] (REF: #N|vX.Y.Z). When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply: `bot card withdraw ID WHY`; they close after 24 h unless `bot card keep ID`.\n";
+- Every `choices` card names `recommended: OPTION`. SwarmHub never clicks or auto-answers a card for the person — wait for their reply. When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply (incl. cancelled/replaced `draft`s): `bot card withdraw ID WHY` (`bot card list`); 24h expiry unless `bot card keep ID`.\n";
 
 /// A reply that holds a `choices` card with both a `default:` and a `deadline:` line: by the standing note, a
 /// question that blocks work. The app checks the default names an option; here the two lines are enough.
@@ -161,25 +160,26 @@ pub(crate) fn standing(
             )
         };
         note.push_str(&format!(
-            "- {names} Prefer `swarmhub` MCP tools or shell commands. Messaging a bot is internal, never \"sending out\": it needs no yes from the person, and neither does answering a bot.\n  \
-             {cmd} bot ask NAME \"TEXT\"  ask; answer later, do not poll\n  \
+            "- {names} Use `swarmhub` MCP or shell. Messaging a bot is internal, never \"sending out\": it needs no yes from the person, nor does answering a bot.\n  \
+             {cmd} bot ask NAME \"TEXT\"  ask; don't poll\n  \
              {cmd} bot tell NAME \"TEXT\"  FYI, no answer\n  \
-             {cmd} bot handoff NAME \"TEXT\"  delegate; it reports back when done\n  \
-             {cmd} helper start --difficulty easy|medium|hard \"TASK\"  visible parallel work, not scripts; then `helper after NAME \"NEXT\"`. {FAN_OUT}\n  \
-             The other bot knows nothing of this chat: include all context. Never answer a tell (FYI) — not even to say \"noted\".\n"
+             {cmd} bot handoff NAME \"TEXT\"  delegate; reports back\n  \
+             {cmd} helper start --difficulty easy|medium|hard \"TASK\"  {FAN_OUT}\n  \
+             Other bots lack this chat's context; include it. Never answer a tell (FYI) — not even to say \"noted\".\n"
         ));
     } else {
         note.push_str(&format!(
-            "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. Run parallel/background work via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard \"TASK\"` (not detached shell scripts) so live steps and steering show in the sidebar. {FAN_OUT}\n"
+            "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. Run work via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard \"TASK\"` (not scripts) so steps show in the sidebar. {FAN_OUT}\n"
         ));
     }
     if bot.takes_initiative {
         note.push_str(&format!(
-            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, every weekday at 9:00, or `ci PR_URL` for zero-token GitHub CI failure wake). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
+            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, weekdays 9:00, or `ci PR_URL` on GitHub CI failures). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
         ));
     }
     note.push_str(&format!(
-        "- Record promises via MCP `promise_record` or `{cmd} promise add --by 30m \"WHAT\"`; close: `{cmd} promise done ID`."
+        "- Record promises via MCP `promise_record` or `{cmd} promise add --by 30m \"WHAT\"`; close: `{cmd} promise done ID`.\n\
+         - Park deferrable/quota-delayed work: `{cmd} bot todo add [--eta \"10m\"] \"TITLE\"` (`list|start|done|fail|dismiss`); offer \"Add to Todo list for later\" when it can wait."
     ));
     note.push_str(mission);
     if fleet_configured {
@@ -226,7 +226,8 @@ pub(crate) fn ask(cmd: &str, from: &str, id: i64, text: &str, set: &Settings) ->
     let from = line(from);
     format!(
         "{MESSAGE_LEAD} {from}, {PASSED_ON} ask #{id}\n{text}\n\
-         ({from} needs an answer. {} Answer with: {cmd} bot reply {id} \"YOUR ANSWER\" (or refuse: {cmd} bot decline {id} \"WHY\"). If the person must decide, only one bot asks them: either put the `choices` card in your chat and tell {from} in your reply that you are asking, or let {from} ask. If you must ask {from} something first, use: {cmd} bot ask \"{from}\" \"QUESTION\". Unanswered, it lapses {} from now.)",
+         ({from} needs an answer. {} If the person must decide, only one bot asks them: either put the `choices` card in your chat and tell {from} in your reply that you are asking, or let {from} ask. If you must ask {from} something first, use: {cmd} bot ask \"{from}\" \"QUESTION\". Unanswered, it lapses {} from now.)\n\
+         Before finishing your turn, close ask #{id} with: {cmd} bot reply {id} \"YOUR ANSWER\" (or: {cmd} bot decline {id} \"WHY\")",
         unseen(),
         span(set.ask_seconds)
     )
@@ -257,7 +258,8 @@ pub(crate) fn handoff(
     };
     format!(
         "FIRST run: {cmd} bot accept {id}\n{MESSAGE_LEAD} {from}, {PASSED_ON} hand-off #{id}\n{text}\n\
-         ({from} asks you to take this work over. {} Within {} run: {cmd} bot accept {id} (or: {cmd} bot decline {id} \"WHY\"). Accept work you can carry out. For a failed prerequisite, check the configured routes and attempt an in-scope fix. After a fix, retry the original task and verify it. Once accepted, report the result to {from} with: {cmd} bot reply {id} \"RESULT\".{person} If you must ask {from} something first, use: {cmd} bot ask \"{from}\" \"QUESTION\".)",
+         ({from} asks you to take this work over. {} Accept work you can carry out. For a failed prerequisite, check the configured routes and attempt an in-scope fix. After a fix, retry the original task and verify it.{person} If you must ask {from} something first, use: {cmd} bot ask \"{from}\" \"QUESTION\". Within {} run: {cmd} bot accept {id} (or: {cmd} bot decline {id} \"WHY\").)\n\
+         Before finishing your turn, run: {cmd} bot accept {id} — then report the result with: {cmd} bot reply {id} \"RESULT\"",
         unseen(),
         span(set.handoff_accept_seconds)
     )
@@ -329,19 +331,25 @@ pub(crate) fn stopped(who: &str, id: i64, kind: &str, why: &str) -> String {
 /// `accepted`: it had taken the work over; otherwise it gets a new accept clock now.
 pub(crate) fn given_back(cmd: &str, from: &str, id: i64, text: &str, accepted: bool, set: &Settings) -> String {
     let from = line(from);
-    let what = if accepted {
-        format!(
-            "Your session ended before you reported back. Continue, or report back with: {cmd} bot reply {id} \"RESULT\". \
-             If you cannot finish it, run: {cmd} bot decline {id} \"WHY\" and the work goes back to {from}."
+    let (what, closing) = if accepted {
+        (
+            format!(
+                "Your session ended before you reported back. Continue, or report back when finished; if you cannot finish it, run: {cmd} bot decline {id} \"WHY\" and the work goes back to {from}."
+            ),
+            format!("Before finishing your turn, report back with: {cmd} bot reply {id} \"RESULT\""),
         )
     } else {
-        format!(
-            "Your session ended before you accepted it. To continue, run: {cmd} bot accept {id}, then report back with: {cmd} bot reply {id} \"RESULT\". \
-             Or run: {cmd} bot decline {id} \"WHY\". Unaccepted, it lapses {} from now.",
-            span(set.handoff_accept_seconds)
+        (
+            format!(
+                "Your session ended before you accepted it. Or run: {cmd} bot decline {id} \"WHY\". Unaccepted, it lapses {} from now.",
+                span(set.handoff_accept_seconds)
+            ),
+            format!(
+                "Before finishing your turn, run: {cmd} bot accept {id} — then report back with: {cmd} bot reply {id} \"RESULT\""
+            ),
         )
     };
-    format!("{GIVEN_BACK_LEAD} You were working on hand-off #{id} from {from}: {text}\n({what})")
+    format!("{GIVEN_BACK_LEAD} You were working on hand-off #{id} from {from}: {text}\n({what})\n{closing}")
 }
 
 /// For the bot that sent a hand-off that is given back to its receiver after the receiver's session ended.
@@ -390,13 +398,14 @@ pub(crate) fn reminder(cmd: &str, from: &str, id: i64, kind: &str, left: Option<
     });
     if kind == "ask" {
         format!(
-            "{SERVER_LEAD} Your turn ended, and the ask #{id} from {from} is still open: what you write in your own chat does not reach {from}.\n\
-             (If you have the answer, send it now: {cmd} bot reply {id} \"YOUR ANSWER\". If you are still working on it, send it when you have it. If you will not answer, run: {cmd} bot decline {id} \"WHY\".{left})"
+            "{SERVER_LEAD} Your turn ended, and the ask #{id} from {from} is still open: what you write in your own chat does not reach {from}.{left}\n\
+             (If you are still working on it, send it when you have it.)\n\
+             Close ask #{id} now with: {cmd} bot reply {id} \"YOUR ANSWER\" (or: {cmd} bot decline {id} \"WHY\")"
         )
     } else {
         format!(
-            "{SERVER_LEAD} Your turn ended, and the hand-off #{id} from {from} is still open: you have neither accepted nor declined it.\n\
-             (Run: {cmd} bot accept {id}, or: {cmd} bot decline {id} \"WHY\".{left})"
+            "{SERVER_LEAD} Your turn ended, and the hand-off #{id} from {from} is still open: you have neither accepted nor declined it.{left}\n\
+             Run: {cmd} bot accept {id}, or: {cmd} bot decline {id} \"WHY\""
         )
     }
 }
@@ -509,6 +518,10 @@ mod tests {
             let note = standing(bot, &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
             for said in [
                 FAN_OUT,
+                "Offload >30s work",
+                "--worktree --after \"NEXT STEP\"",
+                "end turn",
+                "avoid `helper wait` in chat",
                 "--worktree for code",
                 "no git stash",
                 "≤2 release builds/host",
@@ -557,6 +570,8 @@ mod tests {
             "swarmhub-herdr bot handoff NAME",
             "swarmhub-herdr checkin in 30m",
             "swarmhub-herdr promise add --by 30m",
+            "swarmhub-herdr bot todo add [--eta \"10m\"] \"TITLE\"",
+            "Add to Todo list for later",
             "swarmhub-herdr bot job submit KEY -",
             "bot completion inbox",
             "swarmhub-herdr bot park file ID -",
@@ -570,11 +585,13 @@ mod tests {
         assert!(!note.contains("You are the main bot"));
         // 4,500 until 0.8.155, plus the rulings line every bot now reads.
         assert!(note.len() < 4_800, "{} bytes", note.len());
-        // The exact grammar `card_defaults::safe_default` accepts; check-ins carry the "Still waiting" wording.
-        assert!(note.contains("`default: SAFE OPTION`") && note.contains("deadline: 45m"));
-        assert!(note.contains("hold|wait|postpone|do nothing|not now [REF], revert|roll back REF, or don't merge|release|publish|deploy|push|send [REF] (REF: #N|vX.Y.Z)"));
+        // Bots are never told to add default:/deadline: 45m or expect SwarmHub to auto-answer cards.
+        assert!(note.contains("Every `choices` card names `recommended: OPTION`"));
+        assert!(note.contains("SwarmHub never clicks or auto-answers a card for the person — wait for their reply."));
+        assert!(!note.contains("default:") && !note.contains("deadline: 45m") && !note.contains("SwarmHub sends"));
         assert!(note.contains("When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply"));
-        assert!(note.contains("bot card withdraw ID") && note.contains("bot card keep ID"));
+        assert!(note.contains("bot card withdraw ID WHY") && note.contains("bot card keep ID"));
+        assert!(note.contains("`draft`s") && note.contains("bot card list"));
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));
         // The careful level asks before deleting, sending, spending or deploying; the standing operational
         // approvals are its only exceptions.
@@ -791,7 +808,8 @@ mod tests {
         let often = checkin("swarmhub-herdr", 8, "Look at CI.", Some("every 2 hours"), 0, chrono_tz::UTC);
         for text in [&once, &often] {
             assert!(text.contains("Still waiting: QUESTION"), "{text}");
-            assert!(text.contains("not a new card") && text.contains("SwarmHub sends you its default"), "{text}");
+            assert!(text.contains("not a new card"), "{text}");
+            assert!(!text.contains("default:") && !text.contains("SwarmHub sends"), "{text}");
         }
         // A quiet recurring check-in may not hide a card that still waits.
         assert!(often.contains("A card still waiting is never nothing new"));
@@ -892,5 +910,40 @@ mod tests {
         // The lines count only inside a choices fence.
         assert!(!blocks_work("default: A\ndeadline: 5m\n```text\nx\n```"));
         assert!(!blocks_work("```text\ndefault: A\ndeadline: 5m\n```"));
+    }
+
+    #[test]
+    fn ask_and_handoff_place_closing_command_at_very_end() {
+        let set = Settings::default();
+        let asked = ask("swarmhub-herdr", "Jarvis", 99, "Check deploy status.", &set);
+        let ask_last = asked.lines().last().unwrap();
+        assert!(
+            ask_last.contains("swarmhub-herdr bot reply 99 \"YOUR ANSWER\"")
+                && ask_last.contains("swarmhub-herdr bot decline 99 \"WHY\""),
+            "expected closing command on last line of ask, got: {ask_last}"
+        );
+
+        let handed = handoff("swarmhub-herdr", "Jarvis", 101, "Take over release.", &set, true);
+        let handoff_last = handed.lines().last().unwrap();
+        assert!(
+            handoff_last.contains("swarmhub-herdr bot accept 101")
+                && handoff_last.contains("swarmhub-herdr bot reply 101 \"RESULT\""),
+            "expected closing command on last line of handoff, got: {handoff_last}"
+        );
+
+        let resumed_open = given_back("swarmhub-herdr", "Jarvis", 102, "Finish fix.", false, &set);
+        let resumed_last = resumed_open.lines().last().unwrap();
+        assert!(
+            resumed_last.contains("swarmhub-herdr bot accept 102")
+                && resumed_last.contains("swarmhub-herdr bot reply 102 \"RESULT\""),
+            "expected closing command on last line of given_back, got: {resumed_last}"
+        );
+
+        let remind = reminder("swarmhub-herdr", "Jarvis", 99, "ask", Some(300));
+        let remind_last = remind.lines().last().unwrap();
+        assert!(
+            remind_last.contains("swarmhub-herdr bot reply 99 \"YOUR ANSWER\""),
+            "expected closing command on last line of reminder, got: {remind_last}"
+        );
     }
 }

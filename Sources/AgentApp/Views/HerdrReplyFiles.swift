@@ -18,7 +18,18 @@ struct HerdrReplyFiles: View {
 }
 
 private struct HerdrMemoryProposalCard: View {
-    @EnvironmentObject private var store: AppStore
+    let serverID: String
+    let journalID: Int
+
+    var body: some View {
+        StoreAware { relay in
+            HerdrMemoryProposalCardBody(store: relay.store, serverID: serverID, journalID: journalID)
+        }
+    }
+}
+
+private struct HerdrMemoryProposalCardBody: View {
+    let store: AppStore
     let serverID: String
     let journalID: Int
     @State private var proposal: HerdrClient.MemoryProposal?
@@ -28,6 +39,7 @@ private struct HerdrMemoryProposalCard: View {
     @State private var statusText: String?
     @State private var error: String?
     @State private var reloadToken = 0
+    @FocusState private var editorFocused: Bool
 
     private var server: HerdrServer? { store.herdrServer(id: serverID) }
 
@@ -66,10 +78,35 @@ private struct HerdrMemoryProposalCard: View {
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                     }
-                    TextField("Standing instruction to remember", text: $draft, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
-                        .lineLimit(2...5)
-                        .disabled(acting)
+                    ZStack(alignment: .topLeading) {
+                        Text(draft.isEmpty ? "Standing instruction to remember" : draft + "\n")
+                            .font(.callout)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .hidden()
+                        TextEditor(text: $draft)
+                            .focused($editorFocused)
+                            .font(.callout)
+                            .scrollContentBackground(.hidden)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 6)
+                            .disabled(acting)
+                            .opacity(acting ? 0.55 : 1)
+                            .accessibilityLabel("Standing instruction to remember")
+                        if draft.isEmpty {
+                            Text("Standing instruction to remember")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(minHeight: 72, maxHeight: 180, alignment: .topLeading)
+                    .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .editorOutline(focused: editorFocused, corner: 8)
                     if let error {
                         Text(error).font(.caption).foregroundStyle(AppColor.caution)
                     }
@@ -181,7 +218,19 @@ final class PublishedLocalFile {
 }
 
 private struct PublishedResultRow: View {
-    @EnvironmentObject private var store: AppStore
+    let messageID: UUID
+    let serverID: String
+    let item: HerdrPublishedResult
+
+    var body: some View {
+        StoreAware { relay in
+            PublishedResultRowBody(store: relay.store, messageID: messageID, serverID: serverID, item: item)
+        }
+    }
+}
+
+private struct PublishedResultRowBody: View {
+    let store: AppStore
     let messageID: UUID
     let serverID: String
     let item: HerdrPublishedResult

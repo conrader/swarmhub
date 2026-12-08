@@ -683,18 +683,137 @@ class SimpleCdpClient {
   }
 }
 
-async function withPageCdp(upstreamPort, targetIdHint, fn) {
+export const FOREGROUND_ACTION_METHODS = new Set([
+  "Page.navigate",
+  "Page.reload",
+  "Page.bringToFront",
+  "Page.captureScreenshot",
+  "Page.navigateToHistoryEntry",
+  "Input.dispatchMouseEvent",
+  "Input.dispatchKeyEvent",
+  "Input.insertText",
+  "Input.imeSetComposition",
+  "DOM.focus",
+  "DOM.scrollIntoViewIfNeeded",
+  "DOM.setFileInputFiles",
+  "Runtime.evaluate",
+  "Runtime.callFunctionOn",
+]);
+
+function isInternalPageUrl(url) {
+  if (typeof url !== "string") return false;
+  const lower = url.trim().toLowerCase();
+  return (
+    lower.startsWith("devtools://") ||
+    lower.startsWith("chrome-extension://") ||
+    lower.startsWith("chrome-untrusted://")
+  );
+}
+
+async function activateTargetViaBrowserCdp(upstreamPort, targetId) {
+  if (!targetId) return;
+  let browserClient = null;
+  try {
+    const version = await httpRequestJson(upstreamPort, "/json/version");
+    if (!version || typeof version.webSocketDebuggerUrl !== "string") return;
+    const parsed = new URL(version.webSocketDebuggerUrl);
+    const { socket, leftover } = await connectRawWs(
+      parsed.hostname,
+      Number(parsed.port || upstreamPort),
+      parsed.pathname + parsed.search,
+    );
+    browserClient = new SimpleCdpClient(socket, leftover);
+    await browserClient.send("Target.activateTarget", { targetId }, 1500);
+  } catch {
+    // Best-effort activation; Page.bringToFront is also sent on the page client.
+  } finally {
+    browserClient?.close();
+  }
+}
+
+const PROBE_VISIBILITY_EXPR =
+  "({ visible: document.visibilityState === 'visible', focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false })";
+
+async function probePageVisibility(upstreamPort, page) {
+  let client = null;
+  try {
+    const parsed = new URL(page.webSocketDebuggerUrl);
+    const { socket, leftover } = await connectRawWs(
+      parsed.hostname,
+      Number(parsed.port || upstreamPort),
+      parsed.pathname + parsed.search,
+    );
+    client = new SimpleCdpClient(socket, leftover);
+    const res = await client.send(
+      "Runtime.evaluate",
+      { expression: PROBE_VISIBILITY_EXPR, returnByValue: true },
+      1500,
+    );
+    const val = res?.result?.value;
+    if (val && typeof val === "object") {
+      return { visible: Boolean(val.visible), focused: Boolean(val.focused) };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    client?.close();
+  }
+}
+
+export async function resolveActivePageTarget(
+  pages,
+  { targetIdHint = null, tabIndex = null, probeVisibility = null } = {},
+) {
+  if (!Array.isArray(pages) || pages.length === 0) {
+    throw new Error("No open browser tab found.");
+  }
+  if (tabIndex !== null && tabIndex !== undefined) {
+    if (typeof tabIndex !== "number" || !Number.isInteger(tabIndex) || tabIndex < 0) {
+      throw new Error("Tab index must be a non-negative integer.");
+    }
+    if (tabIndex >= pages.length) {
+      throw new Error(
+        `Tab index ${tabIndex} is out of range (${pages.length} open ${pages.length === 1 ? "tab" : "tabs"}).`,
+      );
+    }
+    return pages[tabIndex];
+  }
+  if (pages.length === 1) {
+    return pages[0];
+  }
+  if (typeof probeVisibility === "function") {
+    const probes = await Promise.all(
+      pages.map(async (page) => ({ page, state: await probeVisibility(page) })),
+    );
+    const visible = probes.filter((entry) => entry.state && entry.state.visible);
+    if (visible.length > 0) {
+      const focused = visible.filter((entry) => entry.state.focused);
+      const pool = focused.length > 0 ? focused : visible;
+      if (targetIdHint) {
+        const hinted = pool.find((entry) => entry.page.id === targetIdHint);
+        if (hinted) return hinted.page;
+      }
+      return (pool.find((entry) => originOf(entry.page.url) !== null) || pool[0]).page;
+    }
+  }
+  if (targetIdHint) {
+    const hinted = pages.find((p) => p.id === targetIdHint);
+    if (hinted) return hinted;
+  }
+  return pages.find((p) => originOf(p.url) !== null) || pages[0];
+}
+
+async function withPageCdp(upstreamPort, targetIdHint, fn, { tabIndex = null } = {}) {
   const targets = await httpRequestJson(upstreamPort, "/json/list");
   const pages = Array.isArray(targets)
     ? targets.filter((t) => t && t.type === "page" && t.webSocketDebuggerUrl)
     : [];
-  if (pages.length === 0) {
-    throw new Error("No open browser tab found.");
-  }
-  let target = targetIdHint ? pages.find((p) => p.id === targetIdHint) : null;
-  if (!target) {
-    target = pages.find((p) => originOf(p.url) !== null) || pages[0];
-  }
+  const target = await resolveActivePageTarget(pages, {
+    targetIdHint,
+    tabIndex,
+    probeVisibility: (page) => probePageVisibility(upstreamPort, page),
+  });
   const parsed = new URL(target.webSocketDebuggerUrl);
   const { socket, leftover } = await connectRawWs(
     parsed.hostname,
@@ -854,12 +973,15 @@ export function startVisualProxy(options = {}) {
   const controlPort = Number(options.controlPort ?? process.env.CONTROL_PORT ?? 9224);
   const loginDataPath = options.loginDataPath ?? process.env.LOGIN_DATA_PATH ?? "/profile/Default/Login Data";
   const glideDelayMs = Number(options.glideDelayMs ?? process.env.GLIDE_DELAY_MS ?? 150);
+  const foregroundThrottleMs = Number(options.foregroundThrottleMs ?? process.env.FOREGROUND_THROTTLE_MS ?? 1000);
 
   const state = {
     x: -100,
     y: -100,
     lastClickTs: 0,
     lastActiveTargetId: null,
+    lastActivatedTargetId: null,
+    lastActivatedAt: 0,
     narration: "",
     narrationTs: 0,
     narrationExplicit: false,
@@ -906,7 +1028,18 @@ export function startVisualProxy(options = {}) {
 
   async function handleFillSavedLogin(body) {
     const requestedUsername = typeof body?.username === "string" ? body.username.trim() : "";
-    return withPageCdp(upstreamPort, state.lastActiveTargetId, async (client) => {
+    const tabIndex = body?.tab !== undefined && body?.tab !== null ? body.tab : null;
+    return withPageCdp(
+      upstreamPort,
+      state.lastActiveTargetId,
+      async (client, target) => {
+      if (target?.id) {
+        state.lastActiveTargetId = target.id;
+        state.lastActivatedTargetId = target.id;
+        state.lastActivatedAt = Date.now();
+        await activateTargetViaBrowserCdp(upstreamPort, target.id);
+        await client.send("Page.bringToFront", {}, 1500).catch(() => {});
+      }
       const evalRes = await client.send("Runtime.evaluate", {
         expression: INSPECT_LOGIN_DOM_EXPR,
         returnByValue: true,
@@ -1014,7 +1147,7 @@ export function startVisualProxy(options = {}) {
         username: account.username,
         filledUsername,
       };
-    });
+    }, { tabIndex });
   }
 
   // ---- CDP HTTP + WebSocket Proxy Server ----
@@ -1111,6 +1244,25 @@ export function startVisualProxy(options = {}) {
       sendInternal("Runtime.evaluate", { expression: script, silent: true }, sessionId);
     }
 
+    function ensureTabForeground(sid, targetId, { skipBringToFront = false, force = false } = {}) {
+      if (!targetId) return;
+      state.lastActiveTargetId = targetId;
+      const now = Date.now();
+      const changed = targetId !== state.lastActivatedTargetId;
+      const expired = now - state.lastActivatedAt >= foregroundThrottleMs;
+      if (!force && !changed && !expired) {
+        return;
+      }
+      state.lastActivatedTargetId = targetId;
+      state.lastActivatedAt = now;
+      if (!isDirectPage) {
+        sendInternal("Target.activateTarget", { targetId }, null);
+      }
+      if (!skipBringToFront && sid) {
+        sendInternal("Page.bringToFront", {}, sid);
+      }
+    }
+
     const proxyHandle = {
       evalOnActivePages(expr) {
         for (const sid of pageSessions) {
@@ -1138,11 +1290,15 @@ export function startVisualProxy(options = {}) {
       }
 
       const sid = typeof msg.sessionId === "string" ? msg.sessionId : "";
-      if (sid && sessionTargetIds.has(sid)) {
-        state.lastActiveTargetId = sessionTargetIds.get(sid);
+      if (sid && pageSessions.has(sid) && sessionTargetIds.has(sid) && FOREGROUND_ACTION_METHODS.has(msg.method)) {
+        ensureTabForeground(sid, sessionTargetIds.get(sid), {
+          skipBringToFront: msg.method === "Page.bringToFront",
+        });
       }
       if (msg.method === "Target.activateTarget" && msg.params?.targetId) {
         state.lastActiveTargetId = msg.params.targetId;
+        state.lastActivatedTargetId = msg.params.targetId;
+        state.lastActivatedAt = Date.now();
       }
 
       if (msg.method === "Input.dispatchMouseEvent" && msg.params) {
@@ -1233,12 +1389,22 @@ export function startVisualProxy(options = {}) {
             pageSessions.add(sid);
             if (info.targetId) {
               sessionTargetIds.set(sid, info.targetId);
-              state.lastActiveTargetId = info.targetId;
             }
             installOverlay(sid);
+            if (info.targetId && !isInternalPageUrl(info.url)) {
+              ensureTabForeground(sid, info.targetId, { skipBringToFront: true, force: true });
+            }
           }
         } else if (msg && msg.method === "Target.detachedFromTarget") {
           const sid = msg.params?.sessionId;
+          const detachedTargetId = (sid ? sessionTargetIds.get(sid) : null) || msg.params?.targetId || null;
+          if (detachedTargetId && state.lastActiveTargetId === detachedTargetId) {
+            state.lastActiveTargetId = null;
+          }
+          if (detachedTargetId && state.lastActivatedTargetId === detachedTargetId) {
+            state.lastActivatedTargetId = null;
+            state.lastActivatedAt = 0;
+          }
           if (sid) {
             pageSessions.delete(sid);
             sessionTargetIds.delete(sid);

@@ -219,9 +219,7 @@ struct WorkspaceApprovalReader: ViewModifier {
             if inboxes[target.id] != inbox {
                 inboxes[target.id] = inbox
             }
-            if store.workspaceApprovalInboxes[target.id] != inbox {
-                store.workspaceApprovalInboxes[target.id] = inbox
-            }
+            store.updateWorkspaceApprovalInbox(inbox, for: target.id)
             let busy = target.frequent || !inbox.requests.isEmpty
             // Never slower: the server denies an unanswered approval after 45 s (`PollCadence.approvalPause`).
             do { try await Task.sleep(for: PollCadence.approvalPause(busy: busy)) } catch { return }

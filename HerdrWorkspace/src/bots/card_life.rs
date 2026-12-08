@@ -3,7 +3,7 @@
 //! (`cards` in the history feed it polls) and falls back to the same rules, read from the chat, on an older server.
 //!
 //! A card is open while all of these hold:
-//! - nobody clicked it ("Answered"; a default the server sent for the person counts as a click);
+//! - nobody clicked it ("Answered"; a historical default the server sent for the person still counts as a click);
 //! - the person has not written to the bot after it ("Answered in chat": a written answer or a change of topic,
 //!   either way the conversation moved on, even before the bot replies);
 //! - no newer card of the same bot asks the same question ("Replaced by a newer question"); a card the bot's
@@ -12,27 +12,24 @@
 //! - its bot was not removed ("The bot's session ended"; sleep and a context rotation are not an end: a sleeping
 //!   bot's card waits for it to wake).
 //!
-//! When unsure, a card stays open: a wrongly disabled approval is worse than a stale one. A card whose default still
-//! waits never goes out of date before its deadline and an hour (a click or typed message from the person still
-//! closes it and cancels its waiting default); "answered in chat" needs a message the person typed (`typed`: never a
-//! card's button, never "Ask again", never a row the app or the workspace sent for them) right after the card's
-//! reply; "answered" needs a click that quotes exactly the card's question; "replaced" needs the same question with
-//! the same options.
+//! When unsure, a card stays open: a wrongly disabled approval is worse than a stale one. "Answered in chat" needs a
+//! message the person typed (`typed`: never a card's button, never "Ask again", never a row the app or the workspace
+//! sent for them) right after the card's reply; "answered" needs a click that quotes exactly the card's question;
+//! "replaced" needs the same question with the same options.
 //!
-//! The bot may also withdraw its own card (`bot card withdraw ID WHY`). A card that closes takes its waiting
-//! default (`card_defaults`) with it. Nobody is told when a card closes: the app greys it out.
+//! The bot may also withdraw its own card (`bot card withdraw ID WHY`). Nobody is told when a card closes: the app
+//! greys it out.
 
 use super::{Bot, Ctx};
 use super::card_defaults::same_question;
 use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// A card older than this is out of date, unless its bot keeps it open.
 pub(crate) const MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 /// A kept card still closes after a week.
 pub(crate) const KEPT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-/// A card whose default still waits stays open until its deadline and this much more.
-pub(crate) const GRACE_MS: i64 = 60 * 60 * 1000;
 /// The feed sends every open card and the cards asked or closed in this window; the app keeps what it was sent.
 pub(crate) const FEED_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 
@@ -65,12 +62,226 @@ pub(crate) fn reason(state: &str, note: Option<&str>, posted_ms: i64, now: i64) 
     }
 }
 
-/// A bot's reply `reply` (journal id) of launch `key` ended: each of its `choices` cards is recorded open, and the
-/// bot's older open cards that ask the same question are replaced by it. Seeing the same reply again changes
-/// nothing. Returns how many cards were recorded.
+/// Serialized fields of an actionable outbound non-email `draft` card (stored in `bot_cards.options`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DraftFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to: Option<String>,
+    body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<String>,
+}
+
+struct AskedDraft {
+    ordinal: i64,
+    summary: String,
+    fields_json: String,
+}
+
+fn match_channel_token(value: &str) -> Option<&'static str> {
+    if value == "whatsapp" || value == "wa" || value.contains("whatsapp") {
+        return Some("whatsapp");
+    }
+    if value == "gmail" || value == "googlemail" || value == "google mail" || value.contains("gmail") {
+        return Some("gmail");
+    }
+    if value == "telegram" || value == "tg" || value.contains("telegram") {
+        return Some("telegram");
+    }
+    if value == "slack" || value.contains("slack") {
+        return Some("slack");
+    }
+    if value == "discord" || value.contains("discord") {
+        return Some("discord");
+    }
+    if value == "linkedin" || value.contains("linkedin") {
+        return Some("linkedin");
+    }
+    if matches!(value, "sms" | "imessage" | "text" | "messages" | "apple messages") || value.contains("imessage") {
+        return Some("sms");
+    }
+    if matches!(value, "x" | "twitter" | "x.com") || value.contains("twitter") {
+        return Some("twitter");
+    }
+    if matches!(value, "email" | "mail" | "smtp" | "imap" | "outlook")
+        || value.contains("email")
+        || value.contains("mail")
+    {
+        return Some("email");
+    }
+    None
+}
+
+fn is_gmail_address(value: &str) -> bool {
+    value.contains("@gmail.com") || value.contains("@googlemail.com")
+}
+
+fn looks_like_email_address(value: &str) -> bool {
+    let Some((_, domain)) = value.split_once('@') else {
+        return false;
+    };
+    domain.contains('.') && !value.contains(' ')
+}
+
+fn is_email_brand(channel: Option<&str>, from: Option<&str>) -> bool {
+    let norm_channel = channel.map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let norm_from = from.map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    if !norm_channel.is_empty()
+        && let Some(direct) = match_channel_token(&norm_channel)
+    {
+        return matches!(direct, "email" | "gmail");
+    }
+    if is_gmail_address(&norm_from) {
+        return true;
+    }
+    looks_like_email_address(&norm_from)
+}
+
+/// Parses outbound non-email, non-inbound `draft` / `message` fences matching `ChatCardParser` rules.
+fn asked_drafts(text: &str) -> Vec<AskedDraft> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let (mut found, mut ordinal, mut index) = (Vec::new(), 0i64, 0usize);
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        let Some(mark) = trimmed.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+            index += 1;
+            continue;
+        };
+        let fence_len = trimmed.chars().take_while(|c| *c == mark).count();
+        if indent > 3 || fence_len < 3 {
+            index += 1;
+            continue;
+        }
+        let info_full = trimmed[fence_len..].trim();
+        if mark == '`' && info_full.contains('`') {
+            index += 1;
+            continue;
+        }
+        let info = info_full.split_whitespace().next().unwrap_or("").to_lowercase();
+        let start = index + 1;
+        let end = (start..lines.len()).find(|at| {
+            let l = lines[*at].trim();
+            l.len() >= fence_len && l.chars().all(|c| c == mark)
+        });
+        index = end.map_or(lines.len(), |end| end + 1);
+        let Some(end) = end else { break };
+        if !matches!(info.as_str(), "draft" | "email" | "message") {
+            continue;
+        }
+        let body_lines = &lines[start..end];
+        let email_fence = info == "email";
+        let mut header_lines: Vec<(&str, &str)> = Vec::new();
+        let mut rest = body_lines;
+        while let Some(first) = rest.first() {
+            let Some((raw_key, raw_value)) = first.split_once(':') else {
+                break;
+            };
+            let key = raw_key.trim().to_lowercase();
+            let value = raw_value.trim();
+            let matched = match key.as_str() {
+                "to" => "to",
+                "from" => "from",
+                "account" => "account",
+                "subject" => "subject",
+                "channel" => "channel",
+                "via" => "via",
+                "direction" => "direction",
+                _ => break,
+            };
+            header_lines.push((matched, value));
+            rest = &rest[1..];
+        }
+        let has_blank_after = rest.first().is_some_and(|l| l.trim().is_empty());
+        let has_core_header = header_lines
+            .iter()
+            .any(|(k, _)| matches!(*k, "to" | "subject" | "channel" | "via"));
+        let (mut to, mut from, mut subject, mut channel, mut direction): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None, None, None);
+        if email_fence || has_blank_after || has_core_header {
+            for (key, value) in header_lines {
+                match key {
+                    "to" => to = (!value.is_empty()).then(|| value.to_owned()),
+                    "from" | "account" => {
+                        if key == "from" || from.is_none() {
+                            from = (!value.is_empty()).then(|| value.to_owned());
+                        }
+                    }
+                    "subject" => subject = (!value.is_empty()).then(|| value.to_owned()),
+                    "channel" | "via" => channel = (!value.is_empty()).then(|| value.to_owned()),
+                    "direction" => direction = (!value.is_empty()).then(|| value.to_lowercase()),
+                    _ => {}
+                }
+            }
+            if has_blank_after {
+                rest = &rest[1..];
+            }
+        } else {
+            rest = body_lines;
+        }
+        let mut flag_email_fence = false;
+        if email_fence {
+            if channel.is_none() {
+                channel = Some("Email".into());
+            } else if channel.as_deref().is_some_and(|c| !c.eq_ignore_ascii_case("email")) {
+                flag_email_fence = true;
+            }
+        }
+        let is_inbound = matches!(
+            direction.as_deref().map(str::trim).map(str::to_lowercase).as_deref(),
+            Some("inbound" | "incoming" | "received")
+        );
+        let has_channel = channel.as_deref().is_some_and(|c| !c.trim().is_empty());
+        let is_email = flag_email_fence
+            || subject.is_some()
+            || is_email_brand(channel.as_deref(), from.as_deref())
+            || (!has_channel && from.is_some());
+        if is_inbound || is_email {
+            continue;
+        }
+        let body = rest.join("\n");
+        let channel_label = channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Message");
+        let recipient = to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|t| format!(" to {t}"))
+            .unwrap_or_default();
+        let collapsed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let preview: String = collapsed.chars().take(120).collect();
+        let summary = if preview.is_empty() {
+            format!("{channel_label}{recipient}")
+        } else {
+            format!("{channel_label}{recipient}: {preview}")
+        };
+        let fields = DraftFields { to, body, channel, from };
+        let fields_json = serde_json::to_string(&fields).unwrap_or_default();
+        found.push(AskedDraft { ordinal, summary, fields_json });
+        ordinal += 1;
+    }
+    found
+}
+
+/// A bot's reply `reply` (journal id) of launch `key` ended: each of its `choices` and actionable outbound
+/// `draft` cards is recorded open, and the bot's older open `choices` cards that ask the same question are
+/// replaced by it. Seeing the same reply again changes nothing. Returns how many cards were recorded.
 pub(crate) fn record(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, text: &str) -> rusqlite::Result<usize> {
-    let asked = super::card_defaults::asked(&super::blocks::visible(text));
-    if asked.is_empty() {
+    let visible = super::blocks::visible(text);
+    let asked = super::card_defaults::asked(&visible);
+    let drafts = asked_drafts(&visible);
+    if asked.is_empty() && drafts.is_empty() {
         return Ok(0);
     }
     let ended: i64 = ctx
@@ -82,8 +293,8 @@ pub(crate) fn record(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, text: &str
     for card in &asked {
         let options = card.options.join("\n");
         let inserted = ctx.db.execute(
-            "INSERT INTO bot_cards (bot,launch_key,reply,card,question,options,posted_ms,state,created_ms)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,'open',?8) ON CONFLICT(reply,card) DO NOTHING",
+            "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,options,posted_ms,state,created_ms)
+             VALUES (?1,?2,?3,?4,'choice',?5,?6,?7,'open',?8) ON CONFLICT(reply,kind,card) DO NOTHING",
             params![bot.id, key, reply, card.ordinal, card.question, options, ended, ctx.now],
         )?;
         if inserted == 0 {
@@ -93,13 +304,25 @@ pub(crate) fn record(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, text: &str
         // The same question with the same options, asked again by the same bot in a later reply.
         let older: Vec<(i64, String)> = ctx
             .db
-            .prepare_cached("SELECT id,question FROM bot_cards WHERE bot=?1 AND state='open' AND reply<?2 AND options=?3")?
+            .prepare_cached(
+                "SELECT id,question FROM bot_cards WHERE bot=?1 AND kind='choice' AND state='open' AND reply<?2 AND options=?3",
+            )?
             .query_map(params![bot.id, reply, options], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         for (old, other) in older {
             if same_question(&other) == same_question(&card.question) {
                 close(ctx, old, "replaced", None)?;
             }
+        }
+    }
+    for draft in &drafts {
+        let inserted = ctx.db.execute(
+            "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,options,posted_ms,state,created_ms)
+             VALUES (?1,?2,?3,?4,'draft',?5,?6,?7,'open',?8) ON CONFLICT(reply,kind,card) DO NOTHING",
+            params![bot.id, key, reply, draft.ordinal, draft.summary, draft.fields_json, ended, ctx.now],
+        )?;
+        if inserted > 0 {
+            added += 1;
         }
     }
     Ok(added)
@@ -144,7 +367,7 @@ fn close(ctx: &Ctx<'_>, id: i64, state: &str, note: Option<&str>) -> rusqlite::R
         let default_state = if matches!(state, "answered" | "answered_in_chat") { "answered" } else { "superseded" };
         ctx.db.execute(
             "UPDATE bot_card_defaults SET state=?2,settled_ms=?3
-             WHERE state='waiting' AND (reply,card)=(SELECT reply,card FROM bot_cards WHERE id=?1)",
+             WHERE state='waiting' AND (reply,card)=(SELECT reply,card FROM bot_cards WHERE id=?1 AND kind='choice')",
             params![id, default_state, ctx.now],
         )?;
         // A default already queued is not typed any more (it then settles as expired and shows nothing).
@@ -152,7 +375,7 @@ fn close(ctx: &Ctx<'_>, id: i64, state: &str, note: Option<&str>) -> rusqlite::R
         ctx.db.execute(
             "UPDATE bot_outbox SET state='dropped' WHERE state='pending' AND id IN (
                SELECT outbox FROM bot_card_defaults WHERE state='queued'
-                 AND (reply,card)=(SELECT reply,card FROM bot_cards WHERE id=?1))",
+                 AND (reply,card)=(SELECT reply,card FROM bot_cards WHERE id=?1 AND kind='choice'))",
             [id],
         )?;
     }
@@ -247,20 +470,90 @@ fn automatic(task: &str) -> bool {
     task.lines().any(|line| AUTOMATIC.iter().any(|lead| line.trim_start().starts_with(lead)))
 }
 
+fn clicked_draft(
+    db: &rusqlite::Connection,
+    bot_id: &str,
+    reply: i64,
+    draft_count_in_reply: i64,
+    mine: Option<&DraftFields>,
+    task_text: &str,
+    between: bool,
+    task_id: i64,
+) -> rusqlite::Result<bool> {
+    if let Some((quote, body)) = quoted(task_text) {
+        let body = body.trim();
+        if body != SEND_DRAFT && !body.starts_with(SEND_EDITED) {
+            return Ok(false);
+        }
+        if quote.trim_start().starts_with('{') {
+            if let Ok(quoted_draft) = serde_json::from_str::<DraftFields>(quote)
+                && let Some(mine) = mine
+            {
+                return Ok(quoted_draft == *mine);
+            }
+            return Ok(false);
+        }
+        return Ok(between && draft_count_in_reply == 1);
+    }
+    let trimmed = task_text.trim();
+    if trimmed == SEND_DRAFT {
+        return Ok(between && draft_count_in_reply == 1);
+    }
+    if let Some(json) = trimmed.strip_prefix(SEND_EDITED).map(str::trim) {
+        if between && draft_count_in_reply == 1 {
+            return Ok(true);
+        }
+        if let Ok(edited) = serde_json::from_str::<DraftFields>(json)
+            && let Some(mine) = mine
+        {
+            if !between {
+                let has_newer_draft: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bot_cards WHERE bot=?1 AND kind='draft' AND reply>?2 AND reply<?3)",
+                    params![bot_id, reply, task_id],
+                    |row| row.get(0),
+                )?;
+                if has_newer_draft {
+                    return Ok(false);
+                }
+            }
+            if draft_count_in_reply == 1 {
+                return Ok(edited.channel == mine.channel && (edited.to == mine.to || edited.body == mine.body));
+            }
+            // Without an "In reply to" quote of the original card, only match if this sibling is uniquely identified.
+            let siblings: Vec<DraftFields> = db
+                .prepare_cached("SELECT options FROM bot_cards WHERE reply=?1 AND kind='draft'")?
+                .query_map([reply], |row| row.get::<_, Option<String>>(0))?
+                .filter_map(|r| r.ok().flatten())
+                .filter_map(|json| serde_json::from_str::<DraftFields>(&json).ok())
+                .collect();
+            let same_body = siblings.iter().filter(|d| d.channel == edited.channel && d.body == edited.body).count();
+            if edited.channel == mine.channel && edited.body == mine.body && same_body == 1 {
+                return Ok(true);
+            }
+            let same_target = siblings
+                .iter()
+                .filter(|d| d.channel == edited.channel && (d.to == edited.to || d.body == edited.body))
+                .count();
+            return Ok(same_target == 1 && edited.channel == mine.channel && (edited.to == mine.to || edited.body == mine.body));
+        }
+    }
+    Ok(false)
+}
+
 /// Closes every open card that no longer holds (see the module's rules). Returns how many closed.
 pub(crate) fn evaluate(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
-    let open: Vec<(i64, String, String, i64, i64, String, i64, bool)> = ctx
+    let open: Vec<(i64, String, String, i64, i64, String, String, Option<String>, i64, bool)> = ctx
         .db
         .prepare_cached(
-            "SELECT id,bot,launch_key,reply,card,question,posted_ms,kept FROM bot_cards WHERE state='open' ORDER BY id",
+            "SELECT id,bot,launch_key,reply,card,kind,question,options,posted_ms,kept FROM bot_cards WHERE state='open' ORDER BY id",
         )?
         .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?))
         })?
         .collect::<Result<_, _>>()?;
     let mut closed = 0;
-    for (id, bot_id, launch, reply, card, question, posted_ms, kept) in open {
-        let state = verdict(ctx, &bot_id, &launch, reply, card, &question, posted_ms, kept)?;
+    for (id, bot_id, launch, reply, card, kind, question, options, posted_ms, kept) in open {
+        let state = verdict(ctx, &bot_id, &launch, reply, card, &kind, &question, options.as_deref(), posted_ms, kept)?;
         if let Some(state) = state
             && close(ctx, id, state, None)?
         {
@@ -277,20 +570,23 @@ fn verdict(
     _launch: &str,
     reply: i64,
     card: i64,
+    kind: &str,
     question: &str,
+    options: Option<&str>,
     posted_ms: i64,
     kept: bool,
 ) -> rusqlite::Result<Option<&'static str>> {
-    // A default the server sent for the person answers the card as a click would; one still waiting or being typed
-    // keeps it open.
-    let (defaulted, pending): (bool, Option<i64>) = ctx.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bot_card_defaults WHERE reply=?1 AND card=?2 AND state='sent'),
-                (SELECT max(due_ms) FROM bot_card_defaults WHERE reply=?1 AND card=?2 AND state IN ('waiting','queued'))",
-        params![reply, card],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if defaulted && pending.is_none() {
-        return Ok(Some("answered"));
+    let is_draft = kind == "draft";
+    // A historical default the server already sent for the person still counts as answered.
+    if !is_draft {
+        let defaulted: bool = ctx.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_card_defaults WHERE reply=?1 AND card=?2 AND state='sent')",
+            params![reply, card],
+            |row| row.get(0),
+        )?;
+        if defaulted {
+            return Ok(Some("answered"));
+        }
     }
     // Only a removed bot's session truly ended: a sleeping bot's card waits for it to wake.
     let Some(bot) = super::one(ctx.db, bot_id)? else {
@@ -323,31 +619,44 @@ fn verdict(
             )?
             .query_map(params![bot.agent_name, reply], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        let mut wrote = false;
-        for (task, text) in &after {
-            if clicked(text, question) {
-                return Ok(Some("answered"));
+        if is_draft {
+            let draft_count: i64 = ctx.db.query_row(
+                "SELECT count(*) FROM bot_cards WHERE reply=?1 AND kind='draft'",
+                [reply],
+                |row| row.get(0),
+            )?;
+            let mine = options.and_then(|json| serde_json::from_str::<DraftFields>(json).ok());
+            for (task, text) in &after {
+                let between = next.is_none_or(|next| *task < next);
+                if clicked_draft(ctx.db, &bot.id, reply, draft_count, mine.as_ref(), text, between, *task)? {
+                    return Ok(Some("answered"));
+                }
             }
-            let between = next.is_none_or(|next| *task < next);
-            if between && typed(text) {
-                wrote = true;
+        } else {
+            let mut wrote = false;
+            for (task, text) in &after {
+                if clicked(text, question) {
+                    return Ok(Some("answered"));
+                }
+                let between = next.is_none_or(|next| *task < next);
+                if between && typed(text) {
+                    wrote = true;
+                }
             }
-        }
-        if wrote {
-            return Ok(Some("answered_in_chat"));
+            if wrote {
+                return Ok(Some("answered_in_chat"));
+            }
         }
     }
-    if ctx.now >= cutoff(posted_ms, kept, pending) {
+    if ctx.now >= cutoff(posted_ms, kept) {
         return Ok(Some("out_of_date"));
     }
     Ok(None)
 }
 
-/// When an open card goes out of date: a day after it was asked (a week if kept), and never before its waiting
-/// default's deadline and an hour.
-fn cutoff(posted_ms: i64, kept: bool, due: Option<i64>) -> i64 {
-    let age = if kept { KEPT_MS } else { MAX_AGE_MS };
-    (posted_ms + age).max(due.map_or(i64::MIN, |due| due + GRACE_MS))
+/// When an open card goes out of date: a day after it was asked (a week if kept).
+fn cutoff(posted_ms: i64, kept: bool) -> i64 {
+    posted_ms + if kept { KEPT_MS } else { MAX_AGE_MS }
 }
 
 /// `bot card withdraw ID WHY`: the bot closes its own open card.
@@ -384,12 +693,10 @@ pub(crate) fn keep(ctx: &Ctx<'_>, bot: &Bot, id: i64) -> rusqlite::Result<Result
 
 /// `bot card list`: the bot's open cards, newest first.
 pub(crate) fn list_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> {
-    let open: Vec<(i64, String, i64, bool, Option<i64>)> = ctx
+    let open: Vec<(i64, String, String, i64, bool)> = ctx
         .db
         .prepare_cached(
-            "SELECT c.id,c.question,c.posted_ms,c.kept,(SELECT max(d.due_ms) FROM bot_card_defaults d
-               WHERE d.reply=c.reply AND d.card=c.card AND d.state IN ('waiting','queued'))
-             FROM bot_cards c WHERE c.bot=?1 AND c.state='open' ORDER BY c.id DESC LIMIT 30",
+            "SELECT id,kind,question,posted_ms,kept FROM bot_cards WHERE bot=?1 AND state='open' ORDER BY id DESC LIMIT 30",
         )?
         .query_map([&bot.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
         .collect::<Result<_, _>>()?;
@@ -397,12 +704,15 @@ pub(crate) fn list_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> {
         return Ok("You have no open `choices` cards.".into());
     }
     let cmd = ctx.cmd;
-    let mut lines = vec!["Your open `choices` cards:".to_owned()];
-    for (id, question, posted_ms, kept, due) in open {
+    let has_drafts = open.iter().any(|(_, kind, _, _, _)| kind == "draft");
+    let header = if has_drafts { "Your open cards:" } else { "Your open `choices` cards:" };
+    let mut lines = vec![header.to_owned()];
+    for (id, kind, question, posted_ms, kept) in open {
         let question: String = question.chars().take(160).collect();
-        let left = format!("out of date in {}", ago(cutoff(posted_ms, kept, due) - ctx.now));
+        let left = format!("out of date in {}", ago(cutoff(posted_ms, kept) - ctx.now));
         let life = if kept { format!("kept open, {left}") } else { left };
-        lines.push(format!("#{id} {question} (asked {} ago; {life})", ago(ctx.now - posted_ms)));
+        let tag = if kind == "draft" { "[draft] " } else { "" };
+        lines.push(format!("#{id} {tag}{question} (asked {} ago; {life})", ago(ctx.now - posted_ms)));
     }
     lines.push(format!("Withdraw one that no longer applies: {cmd} bot card withdraw ID \"WHY\". Keep one open past 24 h: {cmd} bot card keep ID."));
     Ok(lines.join("\n"))
@@ -411,24 +721,36 @@ pub(crate) fn list_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> {
 /// The cards for the app's history feed: every open card and every card asked in the last `FEED_MS`.
 pub(crate) fn feed(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
     db.prepare_cached(
-        "SELECT id,bot,reply,card,state,note,posted_ms,kept,question,options FROM bot_cards
-         WHERE state='open' OR posted_ms>=?1 OR closed_ms>=?1 ORDER BY id DESC LIMIT 2000",
+        "SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options FROM (
+             SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options
+             FROM bot_cards
+             WHERE state='open' OR posted_ms>=?1 OR closed_ms>=?1
+             ORDER BY CASE WHEN state='open' THEN 0 ELSE 1 END, id DESC
+             LIMIT 2000
+         )
+         ORDER BY CASE WHEN kind='draft' THEN 1 ELSE 0 END, id DESC",
     )?
     .query_map([now - FEED_MS], |row| {
-        let (state, note, posted_ms): (String, Option<String>, i64) = (row.get(4)?, row.get(5)?, row.get(6)?);
-        Ok(json!({
+        let (kind, state, note, posted_ms): (String, String, Option<String>, i64) =
+            (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?);
+        let mut item = json!({
             "id": row.get::<_, i64>(0)?,
             "bot": row.get::<_, String>(1)?,
             "journal": row.get::<_, i64>(2)?,
             "card": row.get::<_, i64>(3)?,
+            "kind": kind,
             "reason": reason(&state, note.as_deref(), posted_ms, now),
             "state": state,
             "note": note,
             "asked_ms": posted_ms,
-            "kept": row.get::<_, bool>(7)?,
-            "question": row.get::<_, String>(8)?,
-            "options": row.get::<_, Option<String>>(9)?.unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>(),
-        }))
+            "kept": row.get::<_, bool>(8)?,
+            "question": row.get::<_, String>(9)?,
+            "options": row.get::<_, Option<String>>(10)?.unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>(),
+        });
+        if kind == "choice" && let Some(obj) = item.as_object_mut() {
+            obj.remove("kind");
+        }
+        Ok(item)
     })?
     .collect()
 }
@@ -575,25 +897,23 @@ mod tests {
     }
 
     #[test]
-    fn a_written_message_or_click_closes_a_card_with_a_waiting_default_and_cancels_the_default() {
-        // Plain-text reply closes immediately and settles the waiting default as answered so it never fires.
+    fn a_written_message_or_click_closes_a_card_with_legacy_default_lines_and_records_no_default() {
+        // Plain-text reply closes immediately; no bot_card_defaults row is ever recorded.
         let f = Fixture::new();
         f.reply(DEFAULTED, NOON);
+        let count: i64 = f.history.db().unwrap().query_row("SELECT count(*) FROM bot_card_defaults", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
         f.person("Wait, let me check #382 myself.");
         assert_eq!(f.evaluate(NOON + MINUTE), 1);
         assert_eq!(f.states(), ["answered_in_chat"]);
-        let default: String = f.history.db().unwrap().query_row("SELECT state FROM bot_card_defaults", [], |r| r.get(0)).unwrap();
-        assert_eq!(default, "answered");
         assert_eq!(testing::at(&f.history, NOON + 50 * MINUTE, &f.set, super::super::card_defaults::fire_due), 0);
 
-        // A click before the deadline closes immediately as answered and cancels the waiting default too.
+        // A click closes immediately as answered and never fires any default.
         let f = Fixture::new();
         f.reply(DEFAULTED, NOON);
         f.person("In reply to “Jarvis: Push the image, or release without the Browser Box?”\nPush the image");
         assert_eq!(f.evaluate(NOON + MINUTE), 1);
         assert_eq!(f.states(), ["answered"]);
-        let default: String = f.history.db().unwrap().query_row("SELECT state FROM bot_card_defaults", [], |r| r.get(0)).unwrap();
-        assert_eq!(default, "answered");
         assert_eq!(testing::at(&f.history, NOON + 50 * MINUTE, &f.set, super::super::card_defaults::fire_due), 0);
     }
 
@@ -649,16 +969,15 @@ mod tests {
     }
 
     #[test]
-    fn a_card_whose_default_still_waits_stays_open_until_its_deadline_and_an_hour() {
+    fn a_card_with_legacy_deadline_follows_normal_24h_expiry_and_sleep_does_not_close_it() {
         let f = Fixture::new();
         f.reply(&DEFAULTED.replace("deadline: 45m", "deadline: 30h"), NOON);
-        // A day old, but its default is still to come: open.
-        assert_eq!(f.evaluate(NOON + 25 * HOUR), 0);
-        assert_eq!(f.evaluate(NOON + 30 * HOUR + 59 * MINUTE), 0);
+        // Legacy deadline lines do not extend expiry beyond 24 hours (use `bot card keep ID` for that).
+        assert_eq!(f.evaluate(NOON + 23 * HOUR), 0);
         assert_eq!(f.states(), ["open"]);
-        assert_eq!(f.evaluate(NOON + 31 * HOUR), 1);
+        assert_eq!(f.evaluate(NOON + 24 * HOUR), 1);
         assert_eq!(f.states(), ["out_of_date"]);
-        // Nothing else closes it early either: a sleeping bot's default settles at its deadline.
+        // A sleeping bot's card stays open.
         let f = Fixture::new();
         f.reply(DEFAULTED, NOON);
         let bot = testing::bot(&f.history, "Jarvis");
@@ -697,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bot_withdraws_its_own_card_and_its_default_with_it() {
+    fn the_bot_withdraws_its_own_card() {
         let f = Fixture::new();
         f.reply(DEFAULTED, NOON);
         let id = f.ids()[0];
@@ -708,8 +1027,8 @@ mod tests {
         let done = f.run(NOON + MINUTE, |ctx, bot| withdraw(ctx, bot, id, "0.8.154 shipped without it"));
         assert!(done.as_ref().is_ok_and(|said| said.contains("Withdrew card #")), "{done:?}");
         assert_eq!(f.states(), ["withdrawn"]);
-        let default: String = f.history.db().unwrap().query_row("SELECT state FROM bot_card_defaults", [], |r| r.get(0)).unwrap();
-        assert_eq!(default, "superseded");
+        let count: i64 = f.history.db().unwrap().query_row("SELECT count(*) FROM bot_card_defaults", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
         assert_eq!(reason("withdrawn", Some("0.8.154 shipped without it"), NOON, NOON), "Withdrawn by the bot: 0.8.154 shipped without it");
         // Not twice, and never another bot's card.
         assert!(f.run(NOON + 2 * MINUTE, |ctx, bot| withdraw(ctx, bot, id, "again")).is_err());
@@ -740,7 +1059,7 @@ mod tests {
         history.db().unwrap().execute("UPDATE journal SET at_ms=?2 WHERE id=?1", params![second, NOON]).unwrap();
         testing::at(&history, NOON, &set, |ctx| rules::on_reply(ctx, &jarvis, &key, second, &later));
         let listed = testing::at(&history, NOON + HOUR, &set, |ctx| list_text(ctx, &jarvis));
-        assert!(listed.contains("Browser Box? (asked 1 h ago; out of date in 30 h)"), "{listed}");
+        assert!(listed.contains("Browser Box? (asked 1 h ago; out of date in 23 h)"), "{listed}");
         assert_eq!(testing::at(&history, NOON, &set, |ctx| list_text(ctx, &infra)), "You have no open `choices` cards.");
         assert!(testing::at(&history, NOON, &set, |ctx| withdraw(ctx, &infra, id, "not mine")).is_err());
         assert!(testing::at(&history, NOON, &set, |ctx| keep(ctx, &infra, id)).is_err());
@@ -768,26 +1087,29 @@ mod tests {
     }
 
     #[test]
-    fn a_default_sent_for_the_person_answers_the_card() {
+    fn legacy_default_never_fires_while_historical_sent_default_still_marks_answered() {
         let f = Fixture::new();
-        f.reply(DEFAULTED, NOON);
-        testing::at(&f.history, NOON + 45 * MINUTE, &f.set, super::super::card_defaults::fire_due);
-        // Queued but not typed yet: still open.
+        let reply = f.reply(DEFAULTED, NOON);
+        assert_eq!(testing::at(&f.history, NOON + 45 * MINUTE, &f.set, super::super::card_defaults::fire_due), 0);
+        // Never auto-answered when the deadline passes: stays open.
         f.evaluate(NOON + 46 * MINUTE);
         assert_eq!(f.states(), ["open"]);
-        f.history.db().unwrap().execute("UPDATE bot_outbox SET state='typed',task=-1", []).unwrap();
-        testing::at(&f.history, NOON + 47 * MINUTE, &f.set, super::super::card_defaults::delivered);
+        // A pre-existing historical `sent` default in the DB still marks its card answered.
+        f.history.db().unwrap().execute(
+            "INSERT INTO bot_card_defaults (bot,launch_key,reply,card,question,option,minutes,posted_ms,due_ms,state,created_ms,settled_ms)
+             VALUES ('jarvis-id',?1,?2,0,'Push?','Revert #382',45,?3,?4,'sent',?3,?4)",
+            params![f.key, reply, NOON, NOON + 45 * MINUTE],
+        ).unwrap();
         f.evaluate(NOON + 48 * MINUTE);
         assert_eq!(f.states(), ["answered"]);
     }
 
     #[test]
     fn an_old_open_card_closes_as_out_of_date_on_the_first_evaluation_without_telling_the_bot() {
-        // The migration copies the defaults still waiting; the first look closes those older than a day.
+        // Legacy waiting defaults do not extend 24h card expiry: both close as out_of_date after 24h.
         let f = Fixture::new();
         let db = f.history.db().unwrap();
         db.execute("DELETE FROM bot_cards", []).unwrap();
-        // One whose deadline passed while the server was down, one whose default is still days away.
         for (reply, minutes) in [(1, 45), (2, 5000)] {
             db.execute("INSERT INTO bot_card_defaults (bot,launch_key,reply,card,question,option,minutes,posted_ms,due_ms,state,created_ms)
                 VALUES ('jarvis-id',?1,?2,0,'Merge?','Hold',?3,?4,?5,'waiting',?4)", params![f.key, reply, minutes, NOON, NOON + minutes * MINUTE]).unwrap();
@@ -798,8 +1120,8 @@ mod tests {
         let before = outbox(&db);
         drop(db);
         assert_eq!(f.states(), ["open", "open"]);
-        assert_eq!(f.evaluate(NOON + 30 * HOUR), 1);
-        assert_eq!(f.states(), ["out_of_date", "open"]);
+        assert_eq!(f.evaluate(NOON + 30 * HOUR), 2);
+        assert_eq!(f.states(), ["out_of_date", "out_of_date"]);
         assert_eq!(outbox(&f.history.db().unwrap()), before, "no bot is told");
     }
 
@@ -871,5 +1193,210 @@ mod tests {
         assert!(typed("In reply to “Here is the email.”\nArchive it too."));
         assert!(!typed("In reply to “Jarvis: Also archive the thread?”\nYes"));
         assert!(!typed("Send it"));
+    }
+
+    const WHATSAPP_DRAFT: &str = "Here is the WhatsApp reply.\n\n```draft\nchannel: WhatsApp\nto: Anna\n\nHi Anna, the van comes at 9.\n```";
+    const INBOUND_DRAFT: &str = "```draft\nchannel: WhatsApp\ndirection: inbound\nto: Jarvis\n\nStill on for 9?\n```";
+    const EMAIL_DRAFT: &str = "```draft\nchannel: Email\nto: ana@example.com\nsubject: Lease\n\nHi Ana.\n```";
+
+    #[test]
+    fn outbound_non_email_drafts_record_alongside_choices_and_list_and_withdraw() {
+        let f = Fixture::new();
+        // Email and inbound drafts are not actionable cards in bot_cards; outbound WhatsApp draft + choice in the same reply both record without colliding.
+        let combined = format!("{EMAIL_DRAFT}\n\n{INBOUND_DRAFT}\n\n{WHATSAPP_DRAFT}\n\n{CARD}");
+        let reply = f.reply(&combined, NOON);
+        let db = f.history.db().unwrap();
+        let rows: Vec<(i64, String, i64, String, String)> = db
+            .prepare("SELECT id,kind,card,question,state FROM bot_cards ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].1, "choice");
+        assert_eq!(rows[0].2, 0);
+        assert_eq!(rows[1].1, "draft");
+        assert_eq!(rows[1].2, 0);
+        assert_eq!(rows[1].3, "WhatsApp to Anna: Hi Anna, the van comes at 9.");
+        assert_eq!(rows[1].4, "open");
+        let draft_id = rows[1].0;
+        drop(db);
+
+        // `bot card list` shows the draft clearly with `[draft]`, channel, recipient, preview, and ID.
+        let listed = f.run(NOON + HOUR, |ctx, bot| list_text(ctx, bot));
+        assert!(listed.contains(&format!("#{draft_id} [draft] WhatsApp to Anna: Hi Anna, the van comes at 9.")), "{listed}");
+        assert!(listed.contains("bot card withdraw ID"), "{listed}");
+
+        // Plain chat messages close the `choices` card as `answered_in_chat`, but leave the `draft` card open.
+        f.person("Actually let's wait on the lease.");
+        assert_eq!(f.evaluate(NOON + HOUR + MINUTE), 1);
+        assert_eq!(f.states(), ["answered_in_chat", "open"]);
+
+        // Feed JSON includes `kind: "draft"` for draft cards and omits `kind` for choice cards.
+        let fed = feed(&f.history.db().unwrap(), NOON + HOUR + MINUTE).unwrap();
+        assert_eq!(fed.len(), 2);
+        let draft_json = fed.iter().find(|v| v["kind"] == "draft").unwrap();
+        assert_eq!(draft_json["journal"], reply);
+        assert_eq!(draft_json["card"], 0);
+        assert_eq!(draft_json["state"], "open");
+        let choice_json = fed.iter().find(|v| v.get("kind").is_none()).unwrap();
+        assert_eq!(choice_json["journal"], reply);
+        assert_eq!(choice_json["state"], "answered_in_chat");
+
+        // `bot card withdraw ID WHY` closes the draft as `withdrawn` with the bot's reason.
+        let withdrew = f.run(NOON + 2 * HOUR, |ctx, bot| withdraw(ctx, bot, draft_id, "Superseded by phone call"));
+        assert!(withdrew.as_ref().is_ok_and(|s| s.contains("Withdrew card #")), "{withdrew:?}");
+        assert_eq!(f.states(), ["answered_in_chat", "withdrawn"]);
+        let fed_after = feed(&f.history.db().unwrap(), NOON + 2 * HOUR).unwrap();
+        let withdrawn_json = fed_after.iter().find(|v| v["kind"] == "draft").unwrap();
+        assert_eq!(withdrawn_json["state"], "withdrawn");
+        assert_eq!(withdrawn_json["note"], "Superseded by phone call");
+        assert_eq!(withdrawn_json["reason"], "Withdrawn by the bot: Superseded by phone call");
+    }
+
+    #[test]
+    fn drafts_close_when_sent_or_out_of_date_and_never_auto_replace() {
+        // 1. Unquoted "Send it" closes a single open draft in the latest reply.
+        let f = Fixture::new();
+        f.reply(WHATSAPP_DRAFT, NOON);
+        f.person("Send it");
+        assert_eq!(f.evaluate(NOON + MINUTE), 1);
+        assert_eq!(f.states(), ["answered"]);
+
+        // 2. Quoted "Send it" closes only the matching draft even after a newer reply or alongside another draft.
+        let f = Fixture::new();
+        let two = format!("{WHATSAPP_DRAFT}\n\n```draft\nchannel: Slack\nto: #ops\n\nDeploying now.\n```");
+        f.reply(&two, NOON);
+        f.reply("Checking status.", NOON + MINUTE);
+        f.person("In reply to “{\"body\":\"Hi Anna, the van comes at 9.\",\"channel\":\"WhatsApp\",\"to\":\"Anna\"}”\nSend it");
+        assert_eq!(f.evaluate(NOON + 2 * MINUTE), 1);
+        assert_eq!(f.states(), ["answered", "open"]);
+
+        // 3. Edited draft send closes the draft, and posting a second identical draft does not auto-replace the first.
+        let f = Fixture::new();
+        f.reply(WHATSAPP_DRAFT, NOON);
+        f.reply(WHATSAPP_DRAFT, NOON + MINUTE);
+        assert_eq!(f.states(), ["open", "open"]);
+        f.person("Send this edited draft:\n{\"body\":\"Hi Anna, the van comes at 10.\",\"channel\":\"WhatsApp\",\"to\":\"Anna\"}");
+        assert_eq!(f.evaluate(NOON + 2 * MINUTE), 1);
+        assert_eq!(f.states(), ["open", "answered"]);
+
+        // 4. Drafts expire after 24h unless kept via `bot card keep`.
+        let f = Fixture::new();
+        f.reply(WHATSAPP_DRAFT, NOON);
+        let id = f.ids()[0];
+        assert_eq!(f.evaluate(NOON + 23 * HOUR), 0);
+        assert!(f.run(NOON + 23 * HOUR, |ctx, bot| keep(ctx, bot, id)).is_ok());
+        assert_eq!(f.evaluate(NOON + 26 * HOUR), 0);
+        assert_eq!(f.states(), ["open"]);
+        assert_eq!(f.evaluate(NOON + 7 * 24 * HOUR + MINUTE), 1);
+        assert_eq!(f.states(), ["out_of_date"]);
+    }
+
+    #[test]
+    fn editing_and_sending_one_of_two_drafts_to_same_recipient_leaves_sibling_open() {
+        let two_same_recipient = "```draft\nchannel: WhatsApp\nto: Anna\n\nFirst message to Anna.\n```\n\n```draft\nchannel: WhatsApp\nto: Anna\n\nSecond message to Anna.\n```";
+        // Quoted edited send closes ONLY the quoted draft, leaving the sibling open.
+        let f = Fixture::new();
+        f.reply(two_same_recipient, NOON);
+        f.person(
+            "In reply to “{\"body\":\"First message to Anna.\",\"channel\":\"WhatsApp\",\"to\":\"Anna\"}”\n\
+             Send this edited draft:\n{\"body\":\"First message to Anna (edited).\",\"channel\":\"WhatsApp\",\"to\":\"Anna\"}",
+        );
+        assert_eq!(f.evaluate(NOON + MINUTE), 1);
+        assert_eq!(f.states(), ["answered", "open"]);
+
+        // Unquoted edited send when two siblings share the same channel and recipient is ambiguous: neither closes.
+        let f = Fixture::new();
+        f.reply(two_same_recipient, NOON);
+        f.person("Send this edited draft:\n{\"body\":\"First message to Anna (edited).\",\"channel\":\"WhatsApp\",\"to\":\"Anna\"}");
+        assert_eq!(f.evaluate(NOON + MINUTE), 0);
+        assert_eq!(f.states(), ["open", "open"]);
+    }
+
+    #[test]
+    fn feed_does_not_truncate_drafts_behind_2000_closed_choices() {
+        let f = Fixture::new();
+        let db = f.history.db().unwrap();
+        // Insert an older open draft, 2005 newer closed choice cards, and a newer closed draft.
+        db.execute(
+            "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,options,posted_ms,state,created_ms)
+             VALUES ('jarvis','k',1,0,'draft','WhatsApp to Anna: Open draft','{\"body\":\"Open draft\"}',?1,'open',?1)",
+            params![NOON],
+        )
+        .unwrap();
+        for i in 2..=2006i64 {
+            db.execute(
+                "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,options,posted_ms,state,closed_ms,created_ms)
+                 VALUES ('jarvis','k',?1,0,'choice','Proceed?','Yes\nNo',?2,'answered',?2,?2)",
+                params![i, NOON + i],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,options,posted_ms,state,closed_ms,created_ms)
+             VALUES ('jarvis','k',2007,0,'draft','WhatsApp to Bob: Recent closed draft','{\"body\":\"Recent closed\"}',?1,'answered',?1,?1)",
+            params![NOON + 2007],
+        )
+        .unwrap();
+
+        let fed = feed(&db, NOON + 3000).unwrap();
+        assert_eq!(fed.len(), 2000);
+        let draft_questions: Vec<&str> = fed
+            .iter()
+            .filter(|v| v["kind"] == "draft")
+            .filter_map(|v| v["question"].as_str())
+            .collect();
+        assert!(draft_questions.contains(&"WhatsApp to Anna: Open draft"), "{draft_questions:?}");
+        assert!(draft_questions.contains(&"WhatsApp to Bob: Recent closed draft"), "{draft_questions:?}");
+        // Older-client ordering on the outer query still places choices ahead of drafts.
+        let first_draft_pos = fed.iter().position(|v| v["kind"] == "draft").unwrap();
+        let last_choice_pos = fed.iter().rposition(|v| v.get("kind").is_none()).unwrap();
+        assert!(last_choice_pos < first_draft_pos);
+    }
+
+    #[test]
+    fn empty_to_and_subject_headers_normalize_to_none() {
+        // Empty `subject:` must not falsely classify a non-email draft as email; empty `to:` must normalize to None.
+        let text = "```draft\nchannel: WhatsApp\nto:\nsubject:   \n\nPing!\n```";
+        let drafts = asked_drafts(text);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].summary, "WhatsApp: Ping!");
+        let fields: DraftFields = serde_json::from_str(&drafts[0].fields_json).unwrap();
+        assert_eq!(fields.to, None);
+        assert_eq!(fields.channel.as_deref(), Some("WhatsApp"));
+        assert_eq!(fields.body, "Ping!");
+    }
+
+    #[test]
+    fn tilde_fences_track_drafts_and_ignore_nested_backtick_drafts() {
+        let text = "\
+~~~markdown
+```draft
+channel: WhatsApp
+to: Evil
+
+Should be ignored inside tilde code block.
+```
+~~~
+
+~~~draft
+channel: WhatsApp
+to: Anna
+
+Tracked tilde draft.
+~~~
+
+~~~~draft
+channel: Slack
+to: #ops
+
+Nested ``` in longer tilde fence.
+~~~~";
+        let drafts = asked_drafts(text);
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0].summary, "WhatsApp to Anna: Tracked tilde draft.");
+        assert_eq!(drafts[1].summary, "Slack to #ops: Nested ``` in longer tilde fence.");
     }
 }

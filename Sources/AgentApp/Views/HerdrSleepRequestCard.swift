@@ -1,9 +1,22 @@
 import SwiftUI
 
 struct HerdrSleepRequestCard: View {
-    @EnvironmentObject private var store: AppStore
+    let manager: Bot
+    var inInbox = false
+    var proposals: [AppStore.PendingHerdrSleep]? = nil
+    var showsRecords = true
+
+    var body: some View {
+        BotStoreAware(bot: manager) { relay in
+            HerdrSleepRequestCardBody(store: relay.store, manager: manager, inInbox: inInbox, proposals: proposals, showsRecords: showsRecords)
+        }
+    }
+}
+
+private struct HerdrSleepRequestCardBody: View {
+    let store: AppStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ObservedObject var manager: Bot
+    let manager: Bot
     var inInbox = false
     var proposals: [AppStore.PendingHerdrSleep]?
     var showsRecords = true

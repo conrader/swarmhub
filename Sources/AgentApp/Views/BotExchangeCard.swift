@@ -209,7 +209,17 @@ struct BotExchangeDeliveryBadge: View {
 /// Uses `@Environment(\.chatFolds)` so expanded state persists across lazy list scrolling.
 struct BotExchangeCard: View {
     let info: BotExchangeInfo
-    @EnvironmentObject private var store: AppStore
+
+    var body: some View {
+        StoreAware { relay in
+            BotExchangeCardBody(store: relay.store, info: info)
+        }
+    }
+}
+
+private struct BotExchangeCardBody: View {
+    let store: AppStore
+    let info: BotExchangeInfo
     @Environment(\.chatFolds) private var shared
     @StateObject private var own = ChatFolds()
 

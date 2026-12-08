@@ -1133,6 +1133,11 @@
      "username": {
       "type": "string",
       "description": "Optional saved username or email to select when multiple saved logins exist for this origin."
+     },
+     "tab": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional 0-based tab index to target. Omit to target the currently active/selected browser tab."
      }
     },
     "additionalProperties": false
@@ -1180,6 +1185,62 @@
    "annotations": {
     "title": "List Browser Box files",
     "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "browser_screen_snapshot",
+   "description": "Capture a screenshot of the full Browser Box X11 desktop (1280x800), including Chrome's address bar, tabs, and native Chrome UI popups (such as 'Save password?', 'Update password', permission prompts, translate, autofill, or OAuth dialogs) that browser_take_screenshot cannot see. Returns a PNG image and a summary of any open Chrome popup/dialog windows.",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "Capture full Browser Box screen",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "browser_chrome_ui_action",
+   "description": "Interact with Chrome's native UI popups and dialogs on the Browser Box X11 screen (1280x800), such as 'Save password?', 'Update password', permission prompts, translate, autofill, or OAuth dialogs. Use action='dismiss_popup' to focus any open Chrome popup and press Escape, or action='click' with integer x (0..1279) and y (0..799) coordinates from browser_screen_snapshot to click a specific button (e.g. Save, Never, Not now, Allow, Block, or close X).",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "action": {
+      "type": "string",
+      "enum": [
+       "dismiss_popup",
+       "click"
+      ],
+      "description": "Action to perform on Chrome native UI: 'dismiss_popup' focuses an open popup bubble if present and sends Escape; 'click' moves the X11 pointer and left-clicks at (x, y)."
+     },
+     "x": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1279,
+      "description": "X coordinate on the 1280x800 X11 screen (0..1279). Required when action is 'click'."
+     },
+     "y": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 799,
+      "description": "Y coordinate on the 1280x800 X11 screen (0..799). Required when action is 'click'."
+     }
+    },
+    "required": [
+     "action"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "Interact with Chrome native UI",
+    "readOnlyHint": false,
     "destructiveHint": false,
     "openWorldHint": false
    }

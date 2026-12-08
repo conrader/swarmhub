@@ -154,8 +154,7 @@ extension AppStore {
         }
         guard bot.notificationsEnabled, group?.isMuted != true else { return }
         if let notifier = herdrPromptBook.notifier { notifier(bot, group, prompt.notice) }
-        else if let group { notifyIfNeeded(group: group, bot: bot, message: prompt.notice) }
-        else { notifyIfNeeded(bot: bot, message: prompt.notice) }
+        else { notify(bot: bot, group: group, kind: prompt.needsSignIn ? .failure : .approval, body: prompt.notice) }
     }
 
     /// Reads what the waiting agent's terminal shows. A server that cannot be read leaves the prompt as it is.

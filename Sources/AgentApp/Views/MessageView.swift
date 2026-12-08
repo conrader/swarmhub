@@ -20,53 +20,203 @@ enum UserBubbleAppearance {
 
 struct MessageView: View {
     @EnvironmentObject private var store: AppStore
-    @AppStorage("accent") private var accent = AppTheme.defaultAccent
     @ObservedObject var message: ChatMessage
     let repliedMessage: ChatMessage?
+    let answerMessage: ChatMessage?
+    var isAfterLatestReply = false
+    let onJump: ((UUID) -> Void)?
+    var isHighlighted = false
     let reply: () -> Void
     /// Renders open the steps row.
     var stepsExpanded = false
     /// The chat its cards answer into.
     let actionTarget: ConversationActionTarget?
-    @State private var showingReactions = false
     static let tapbacks = ["👍", "❤️", "😂", "‼️", "?"]
     /// Set on the reply that opens a run of the bot's rows: its face and name go above it, in its colour.
     var author: Bot? = nil
     var showsRemovedAuthor = false
     var reviewBot: Bot?
     var proposals: [HerdrCreationProposal]
-    init(message: ChatMessage, repliedMessage: ChatMessage? = nil, actionTarget: ConversationActionTarget? = nil, reply: @escaping () -> Void = {}, author: Bot? = nil, showsRemovedAuthor: Bool = false, reviewBot: Bot? = nil, proposals: [HerdrCreationProposal] = []) {
-        self.actionTarget = actionTarget; self.message = message; self.repliedMessage = repliedMessage; self.reply = reply; self.author = author
+
+    init(message: ChatMessage, repliedMessage: ChatMessage? = nil, answerMessage: ChatMessage? = nil, isAfterLatestReply: Bool = false, onJump: ((UUID) -> Void)? = nil, isHighlighted: Bool = false, actionTarget: ConversationActionTarget? = nil, reply: @escaping () -> Void = {}, author: Bot? = nil, showsRemovedAuthor: Bool = false, reviewBot: Bot? = nil, proposals: [HerdrCreationProposal] = []) {
+        self.actionTarget = actionTarget; self.message = message; self.repliedMessage = repliedMessage
+        self.answerMessage = answerMessage; self.isAfterLatestReply = isAfterLatestReply; self.onJump = onJump; self.isHighlighted = isHighlighted
+        self.reply = reply; self.author = author
         self.showsRemovedAuthor = showsRemovedAuthor
         self.reviewBot = reviewBot; self.proposals = proposals
     }
+
+    var body: some View {
+        MessageRowView(
+            message: message,
+            repliedMessage: repliedMessage,
+            answerMessage: answerMessage,
+            isAfterLatestReply: isAfterLatestReply,
+            onJump: onJump,
+            isHighlighted: isHighlighted,
+            actionTarget: actionTarget,
+            reply: reply,
+            stepsExpanded: stepsExpanded,
+            author: author,
+            showsRemovedAuthor: showsRemovedAuthor,
+            reviewBot: reviewBot,
+            proposals: proposals,
+            isLastShown: false,
+            botName: reviewBot?.name ?? store.selectedBot?.name ?? "your bot"
+        )
+        .environment(\.appStoreRef, store.storeRef)
+    }
+}
+
+struct MessageRowView: View, @MainActor Equatable {
+    @Environment(\.appStoreRef) private var storeRef
+    @Environment(\.deferTranscriptTextViews) private var deferTextViews
+    @Environment(\.chatRowRegistry) private var chatRowRegistry
+    @AppStorage("accent") private var accent = AppTheme.defaultAccent
+    @ObservedObject var message: ChatMessage
+    let messageRevision: Int
+    let repliedMessage: ChatMessage?
+    let repliedRevision: Int
+    let answerMessage: ChatMessage?
+    let answerRevision: Int
+    var isAfterLatestReply = false
+    let onJump: ((UUID) -> Void)?
+    var isHighlighted = false
+    let reply: () -> Void
+    var stepsExpanded = false
+    let actionTarget: ConversationActionTarget?
+    var author: Bot? = nil
+    var showsRemovedAuthor = false
+    var reviewBot: Bot?
+    var proposals: [HerdrCreationProposal]
+    var isLastShown = false
+    var botName: String = "your bot"
+
+    @State private var showingReactions = false
+    @State private var hoveringQuote = false
+    @State private var hoveringJump = false
+    @State private var hoverUpgrade = false
+
+    init(
+        message: ChatMessage,
+        repliedMessage: ChatMessage? = nil,
+        answerMessage: ChatMessage? = nil,
+        isAfterLatestReply: Bool = false,
+        onJump: ((UUID) -> Void)? = nil,
+        isHighlighted: Bool = false,
+        actionTarget: ConversationActionTarget? = nil,
+        reply: @escaping () -> Void = {},
+        stepsExpanded: Bool = false,
+        author: Bot? = nil,
+        showsRemovedAuthor: Bool = false,
+        reviewBot: Bot? = nil,
+        proposals: [HerdrCreationProposal] = [],
+        isLastShown: Bool = false,
+        botName: String = "your bot"
+    ) {
+        self.message = message
+        self.messageRevision = message.contentRevision
+        self.repliedMessage = repliedMessage
+        self.repliedRevision = repliedMessage?.contentRevision ?? 0
+        self.answerMessage = answerMessage
+        self.answerRevision = answerMessage?.contentRevision ?? 0
+        self.isAfterLatestReply = isAfterLatestReply
+        self.onJump = onJump
+        self.isHighlighted = isHighlighted
+        self.actionTarget = actionTarget
+        self.reply = reply
+        self.stepsExpanded = stepsExpanded
+        self.author = author
+        self.showsRemovedAuthor = showsRemovedAuthor
+        self.reviewBot = reviewBot
+        self.proposals = proposals
+        self.isLastShown = isLastShown
+        self.botName = botName
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.message === rhs.message
+            && lhs.messageRevision == rhs.messageRevision
+            && lhs.repliedMessage?.id == rhs.repliedMessage?.id
+            && lhs.repliedRevision == rhs.repliedRevision
+            && lhs.answerMessage?.id == rhs.answerMessage?.id
+            && lhs.answerRevision == rhs.answerRevision
+            && lhs.isAfterLatestReply == rhs.isAfterLatestReply
+            && lhs.isHighlighted == rhs.isHighlighted
+            && lhs.stepsExpanded == rhs.stepsExpanded
+            && lhs.actionTarget == rhs.actionTarget
+            && lhs.author?.id == rhs.author?.id
+            && lhs.showsRemovedAuthor == rhs.showsRemovedAuthor
+            && lhs.reviewBot?.id == rhs.reviewBot?.id
+            && lhs.proposals == rhs.proposals
+            && lhs.isLastShown == rhs.isLastShown
+            && lhs.botName == rhs.botName
+    }
+
     private var userBubbleFill: AnyShapeStyle {
         accent == "Blue" ? AnyShapeStyle(AppColor.adaptive(Palette.userBubble)) : AnyShapeStyle(TintShapeStyle().opacity(0.16))
     }
 
     var body: some View {
-        row.task(id: message.id) {
+        let _ = (ChatScrollProfiler.messageRowBodyCount &+= 1)
+        row
+            .environment(\.deferTranscriptTextViews, deferTextViews && !hoverUpgrade)
+            .onHover { if $0 && deferTextViews && !hoverUpgrade && chatRowRegistry?.isActivelyScrolling != true { hoverUpgrade = true } }
+            .task(id: message.id) {
             // A reply read from the team history links the files its turn published by their paths on the bot's
             // machine. Fetch those publications once, so the links open them and the images show.
             guard case .bot(let botID)? = actionTarget, message.publishedResults?.files.isEmpty != false,
                   HerdrJournalReceipt(message) != nil, !message.isStreaming,
+                  let store = storeRef?.store,
                   let bot = store.bots.first(where: { $0.id == botID }), !message.localFileLinks.isEmpty else { return }
             await store.attachJournalPublications(to: message, in: bot)
         }
     }
 
+    private var mightHaveLiveUserStatus: Bool {
+        message.role == .user && (
+            isAfterLatestReply
+            || isLastShown
+            || message.isQueuedUserMessage
+            || message.isHeldForBurst
+            || message.failedSteerRecipient != nil
+            || message.metadata[SteerKey.steer] != nil
+            || message.metadata[SteerKey.correction] != nil
+        )
+    }
+
     private var row: some View {
-        let canSendAsNext = store.canSendAsNextMessage(message)
-        let showsLiveDelivery = store.deliveryStatusLine(for: message, now: store.now()) != nil
         let showsQueue = message.isQueuedUserMessage && !message.isSteer && !message.isCorrection
+        let knownConversation: (any Conversation)? = mightHaveLiveUserStatus
+            ? (actionTarget.flatMap { storeRef?.store.actionConversation($0)?.1 } ?? reviewBot)
+            : nil
         return HStack(alignment: .top, spacing: 0) {
             if mine { Spacer(minLength: 110) }
             VStack(alignment: mine ? .trailing : .leading, spacing: 7) {
-                if let quote = message.displayedChoiceQuote ?? repliedMessage.map(SidebarFragment.preview) {
-                    HStack(spacing: 5) {
-                        Rectangle().fill(.secondary.opacity(0.35)).frame(width: 2, height: 24)
-                        Text(quote).lineLimit(2)
-                    }.font(.caption).foregroundStyle(.secondary).help(quote)
+                let fallbackExcerpt = message.role == .assistant ? message.metadata[AppStore.herdrReplyToExcerptKey] : nil
+                if let quote = message.displayedChoiceQuote ?? repliedMessage.map(SidebarFragment.preview) ?? fallbackExcerpt {
+                    if let target = repliedMessage, let onJump {
+                        Button { onJump(target.id) } label: {
+                            HStack(spacing: 5) {
+                                Rectangle().fill(hoveringQuote ? Color.accentColor : Color.secondary.opacity(0.35)).frame(width: 2, height: 24)
+                                Text(quote).lineLimit(2).multilineTextAlignment(.leading)
+                            }
+                            .font(.caption)
+                            .foregroundStyle(hoveringQuote ? .primary : .secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(hoveringQuote ? 0.06 : 0)))
+                            .contentShape(RoundedRectangle(cornerRadius: 5))
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { hoveringQuote = $0 }
+                        .help(quote)
+                    } else {
+                        HStack(spacing: 5) {
+                            Rectangle().fill(.secondary.opacity(0.35)).frame(width: 2, height: 24)
+                            Text(quote).lineLimit(2)
+                        }.font(.caption).foregroundStyle(.secondary).help(quote)
+                    }
                 }
                 if let automatic = ChoiceReply.automaticCaption(message) {
                     Label(automatic, systemImage: "clock.arrow.circlepath").font(.caption2).foregroundStyle(.secondary)
@@ -75,8 +225,7 @@ struct MessageView: View {
                     if message.failedSteerRecipient != nil {
                         Label(TurnKey.notSentLabel, systemImage: "exclamationmark.circle.fill").font(.caption2).foregroundStyle(AppColor.failure)
                     } else {
-                        Label(canSendAsNext ? SteerCopy.notDelivered : caption, systemImage: "arrow.turn.down.right")
-                            .font(.caption2).foregroundStyle(.secondary)
+                        MessageSteerCaption(message: message, knownConversation: knownConversation, caption: caption)
                     }
                 }
                 if showsHeading {
@@ -104,24 +253,41 @@ struct MessageView: View {
                     HStack(alignment: .center, spacing: 6) {
                         Image(systemName: "clock").font(.caption2).foregroundStyle(.secondary)
                             .accessibilityLabel("Queued")
-                            .accessibilityHidden(showsLiveDelivery)
                         content
                     }
                     .contextMenu {
-                        if let claim = store.waitingDirectClaim(for: message) {
-                            Button("Cancel queued send") { store.cancelQueuedSend(claim) }
+                        if let claim = storeRef?.store.waitingDirectClaim(for: message) {
+                            Button("Cancel queued send") { storeRef?.store.cancelQueuedSend(claim) }
                         }
                         Button("Reply", action: reply)
-                        ForEach(Self.tapbacks, id: \.self) { emoji in
-                            Button(emoji) { store.toggleReaction(emoji, on: message) }
+                        ForEach(MessageView.tapbacks, id: \.self) { emoji in
+                            Button(emoji) { storeRef?.store.toggleReaction(emoji, on: message) }
                         }
                     }
                 } else { content }
-                if showsLiveDelivery {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(store.deliveryStatusLine(for: message, now: context.date) ?? "")
-                            .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                if mightHaveLiveUserStatus {
+                    MessageLiveStatusSection(
+                        message: message,
+                        knownConversation: knownConversation,
+                        mine: mine,
+                        answerMessage: answerMessage,
+                        showsWaitingForAnswer: showsWaitingForAnswer,
+                        onJump: onJump
+                    )
+                } else if mine, let answer = answerMessage, let onJump {
+                    Button { onJump(answer.id) } label: {
+                        Text("Jump to answer ↓")
+                            .font(.caption2)
+                            .foregroundStyle(hoveringJump ? .primary : .secondary)
                     }
+                    .buttonStyle(.plain)
+                    .onHover { hoveringJump = $0 }
+                    .accessibilityIdentifier("message.jumpToAnswer")
+                } else if showsWaitingForAnswer {
+                    Text("Waiting for answer")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .accessibilityIdentifier("message.waitingForAnswer")
                 }
                 if message.role == .system, let reviewer = message.commandReview { CommandReviewNote(reviewer: reviewer) }
                 if let bot = reviewBot, message.role == .assistant {
@@ -149,18 +315,41 @@ struct MessageView: View {
                     Text(summary.line).font(.caption).foregroundStyle(.secondary)
                         .help("Elapsed time and tool calls reported to SwarmHub. The model label comes from this reply’s session.")
                 }
-                if canSendAsNext {
-                    Button(SteerCopy.sendAsNext) { store.sendAsNextMessage(message) }
-                        .controlSize(.small).help("Sends this text as a normal message once the current answer ends")
-                }
                 if !message.reactions.isEmpty {
-                    HStack(spacing: 3) { ForEach(message.reactions, id: \.self) { emoji in Button { store.toggleReaction(emoji, on: message) } label: { Text(emoji).font(.caption).padding(4).background(AppColor.card, in: Capsule()).overlay(Capsule().stroke(AppColor.separator)) }.buttonStyle(.plain).help("Remove tapback") } }
+                    HStack(spacing: 3) { ForEach(message.reactions, id: \.self) { emoji in Button { storeRef?.store.toggleReaction(emoji, on: message) } label: { Text(emoji).font(.caption).padding(4).background(AppColor.card, in: Capsule()).overlay(Capsule().stroke(AppColor.separator)) }.buttonStyle(.plain).help("Remove tapback") } }
                 }
                 if TurnStateFooter.isShown(for: message) { TurnStateFooter(message: message) }
                 if !showsHeading && offersActions && !showsQueue && !message.isHeldForBurst { actions }
             }
             if !mine { Spacer(minLength: 80) }
         }.padding(.horizontal, 28).padding(.vertical, showsQueue ? 3 : 10)
+            .background {
+                if isHighlighted {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color.accentColor.opacity(0.14))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 2)
+                        .transition(.opacity)
+                }
+            }
+    }
+
+    private var showsWaitingForAnswer: Bool {
+        mine
+        && isAfterLatestReply
+        && answerMessage == nil
+        && message.metadata[AppStore.herdrTaskIDKey] != nil
+        && !message.isQueuedUserMessage
+        && !message.isHeldForBurst
+        && !message.isSteer
+        && !message.isCorrection
+        && message.failedSteerRecipient == nil
+        && UserBubbleStyle(message).outline != .failed
+        && message.turnState != .notSent
+        && message.turnState != .stopped
+        && message.metadata[TurnKey.why] == nil
+        && message.metadata[HelperGuidanceKey.helper] == nil
+        && reviewBot?.isReadOnlyArchive != true
     }
 
     private var showsHeading: Bool { message.role == .assistant && (author != nil || showsRemovedAuthor) }
@@ -174,11 +363,15 @@ struct MessageView: View {
     }
 
     private var offersActions: Bool {
-        message.role != .system && !message.isStreaming && !isEmptyReply && !store.isAppWritten(message)
+        message.role != .system && !message.isStreaming && !isEmptyReply && !isAppWrittenMessage
     }
 
     /// The person's own message sits on the right; what the app wrote for the agent does not.
-    private var mine: Bool { message.role == .user && !store.isAppWritten(message) }
+    private var mine: Bool { message.role == .user && !isAppWrittenMessage }
+
+    private var isAppWrittenMessage: Bool {
+        message.role == .user && (message.metadata[GoalKey.attempt] != nil || message.metadata[HerdrBotRelay.Key.kind] != nil || message.metadata[HerdrIntro.Key.kind] != nil)
+    }
 
     /// An empty assistant text row (not sent, stopped before a token) offers no tapback or reply.
     private var isEmptyReply: Bool {
@@ -194,7 +387,7 @@ struct MessageView: View {
             }
         }.buttonStyle(MessageActionStyle())
             .popover(isPresented: $showingReactions) {
-                HStack { ForEach(Self.tapbacks, id: \.self) { emoji in Button(emoji) { store.toggleReaction(emoji, on: message); showingReactions = false }.buttonStyle(.plain).padding(4).background(message.reactions.contains(emoji) ? AnyShapeStyle(TintShapeStyle().opacity(0.3)) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 6))
+                HStack { ForEach(MessageView.tapbacks, id: \.self) { emoji in Button(emoji) { storeRef?.store.toggleReaction(emoji, on: message); showingReactions = false }.buttonStyle(.plain).padding(4).background(message.reactions.contains(emoji) ? AnyShapeStyle(TintShapeStyle().opacity(0.3)) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 6))
                     .overlay { if message.reactions.contains(emoji) { RoundedRectangle(cornerRadius: 6).strokeBorder(.tint, lineWidth: 1.5) } }
                     .accessibilityAddTraits(message.reactions.contains(emoji) ? .isSelected : []) } }.padding(10)
             }
@@ -222,14 +415,14 @@ struct MessageView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if let passedOn = store.herdrPassedOnRow(message) {
+        if let passedOn = storeRef?.store.herdrPassedOnRow(message) {
             // A message between bots, on either side of it: one folded row in the colour of the bot whose words it is.
             PassedOnCard(row: passedOn)
         } else if message.role == .system {
             Label { literalBody } icon: { Image(systemName: message.metadata[TurnKey.tone] == "warning" ? "exclamationmark.triangle" : message.metadata[TurnWaitCopy.key] == "line" ? "clock" : "checkmark.circle") }.font(.caption).foregroundStyle(.secondary).padding(.vertical, 4)
         } else if let intro = message.metadata[HerdrIntro.Key.kind] {
             // The note that asks the main bot to introduce itself: one line says so, the note is the agent's to read.
-            Label(HerdrIntro.caption(bot: store.selectedBot?.name ?? "your bot", again: intro == HerdrIntro.again), systemImage: "hand.wave").font(.caption).foregroundStyle(.secondary).padding(.vertical, 4)
+            Label(HerdrIntro.caption(bot: botName, again: intro == HerdrIntro.again), systemImage: "hand.wave").font(.caption).foregroundStyle(.secondary).padding(.vertical, 4)
         } else if message.role == .user, message.metadata[GoalKey.attempt] != nil {
             Label { literalBody } icon: { Image(systemName: "scope") }.font(.caption).foregroundStyle(.secondary)
         } else if message.role == .user {
@@ -259,6 +452,117 @@ struct MessageView: View {
     }
     private var literalBody: some View {
         TranscriptRunView(run: .init(value: AttributedString(message.content), offset: 0), style: .caption)
+    }
+}
+
+private struct MessageSteerCaption: View {
+    @ObservedObject var message: ChatMessage
+    let knownConversation: (any Conversation)?
+    let caption: String
+
+    var body: some View {
+        StoreAware { relay in
+            MessageSteerCaptionBody(store: relay.store, message: message, knownConversation: knownConversation, caption: caption)
+        }
+    }
+}
+
+private struct MessageSteerCaptionBody: View {
+    let store: AppStore
+    @ObservedObject var message: ChatMessage
+    let knownConversation: (any Conversation)?
+    let caption: String
+
+    var body: some View {
+        let canSendAsNext = store.canSendAsNextMessage(message, in: knownConversation)
+        Label(canSendAsNext ? SteerCopy.notDelivered : caption, systemImage: "arrow.turn.down.right")
+            .font(.caption2).foregroundStyle(.secondary)
+    }
+}
+
+private struct MessageLiveStatusSection: View {
+    @ObservedObject var message: ChatMessage
+    let knownConversation: (any Conversation)?
+    let mine: Bool
+    let answerMessage: ChatMessage?
+    let showsWaitingForAnswer: Bool
+    let onJump: ((UUID) -> Void)?
+
+    var body: some View {
+        StoreAware { relay in
+            MessageLiveStatusSectionBody(store: relay.store, message: message, knownConversation: knownConversation,
+                                         mine: mine, answerMessage: answerMessage, showsWaitingForAnswer: showsWaitingForAnswer, onJump: onJump)
+        }
+    }
+}
+
+private struct MessageLiveStatusSectionBody: View {
+    let store: AppStore
+    @ObservedObject var message: ChatMessage
+    let knownConversation: (any Conversation)?
+    let mine: Bool
+    let answerMessage: ChatMessage?
+    let showsWaitingForAnswer: Bool
+    let onJump: ((UUID) -> Void)?
+    @State private var hoveringJump = false
+
+    var body: some View {
+        let canSendAsNext = store.canSendAsNextMessage(message, in: knownConversation)
+        let showsLiveDelivery = store.deliveryStatusLine(for: message, now: store.now()) != nil
+        let heldBurstBot = store.heldBurstBot(forLastRow: message)
+        if showsLiveDelivery || heldBurstBot != nil {
+            HStack(spacing: 6) {
+                if showsLiveDelivery {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(store.deliveryStatusLine(for: message, now: context.date) ?? "")
+                            .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                }
+                if let bot = heldBurstBot {
+                    if showsLiveDelivery {
+                        Text("·").font(.caption2).foregroundStyle(.tertiary)
+                    }
+                    Button("Send now") {
+                        store.flushBurst(for: bot, settle: true)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .help("Send now without waiting")
+                    .accessibilityIdentifier("message.burst.sendNow")
+
+                    Text("·").font(.caption2).foregroundStyle(.tertiary)
+
+                    Button("Cancel") {
+                        store.cancelHeldBurst(for: bot)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .help("Cancel sending and restore to the composer")
+                    .accessibilityIdentifier("message.burst.cancel")
+                }
+            }
+        }
+        if mine, let answer = answerMessage, let onJump {
+            Button { onJump(answer.id) } label: {
+                Text("Jump to answer ↓")
+                    .font(.caption2)
+                    .foregroundStyle(hoveringJump ? .primary : .secondary)
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveringJump = $0 }
+            .accessibilityIdentifier("message.jumpToAnswer")
+        } else if showsWaitingForAnswer && !showsLiveDelivery {
+            Text("Waiting for answer")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .accessibilityIdentifier("message.waitingForAnswer")
+        }
+        if canSendAsNext {
+            Button(SteerCopy.sendAsNext) { store.sendAsNextMessage(message) }
+                .controlSize(.small).help("Sends this text as a normal message once the current answer ends")
+        }
     }
 }
 

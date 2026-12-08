@@ -351,4 +351,41 @@ import Testing
         #expect(!store.askChoiceAgain(target: target, source: question, key: "picked.1", question: "Keep the old lease?"))
         #expect(bot.messages.count == 2)
     }
+
+    @Test func tabAnnotatedDraftFenceAlignsAndSingleJournalVerifiesFields() throws {
+        let (fixture, bot) = fixture()
+        let store = fixture.store
+        store.setHerdrServer(fixture.server.id, for: bot)
+        let row = ChatMessage(
+            role: .assistant,
+            content: "```draft\tmeta\nchannel: WhatsApp\nto: Anna\n\nTab draft.\n```\n\n```draft\nchannel: Slack\nto: #ops\n\nSecond draft.\n```",
+            createdAt: Self.noon,
+            metadata: ["herdrJournal": "\(fixture.server.id):90"]
+        )
+        bot.messages = [row]
+        let blocks = ChatCardParser.parseVisibleReply(row.content)
+        #expect(blocks.count == 2)
+        #expect(ChoiceLifecycle.key(ofDraft: 0, in: row.content) == "draftSent.0")
+        #expect(ChoiceLifecycle.key(ofDraft: 1, in: row.content) == "draftSent.1")
+
+        let id = bot.id.uuidString.lowercased()
+        let matchingOptions = try #require(DraftCard(to: "Anna", body: "Tab draft.", channel: "WhatsApp").approvedFields)
+            .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined()
+        let matching = HerdrServerCard(
+            id: 20, bot: id, journal: 90, card: 0, state: "withdrawn",
+            reason: "Withdrawn by the bot: Done", note: "Done",
+            askedMs: 1_800_000_000_000, question: "WhatsApp to Anna: Tab draft.",
+            options: [matchingOptions], kind: "draft"
+        )
+        let mismatched = HerdrServerCard(
+            id: 21, bot: id, journal: 90, card: 0, state: "withdrawn",
+            reason: "Withdrawn by the bot: Mismatch", note: "Mismatch",
+            askedMs: 1_800_000_000_000, question: "Slack to #ops: Second draft.",
+            options: nil, kind: "draft"
+        )
+        #expect(!store.applyServerCards([mismatched], on: fixture.server))
+        #expect(ChoiceLifecycle.draftClosure(for: row, key: "draftSent.0") == nil)
+        #expect(store.applyServerCards([matching], on: fixture.server))
+        #expect(ChoiceLifecycle.draftClosure(for: row, key: "draftSent.0") == .withdrawn("Done"))
+    }
 }

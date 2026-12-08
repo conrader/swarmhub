@@ -10,10 +10,22 @@ extension EnvironmentValues {
 
 /// The bridge owns this work, including while the app is closed.
 struct HerdrTeamActivity: View {
-    @Environment(\.inspectorVisible) private var visible
+    let bot: Bot
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrTeamActivityBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct HerdrTeamActivityBody: View {
+    @Environment(\.inspectorVisible) private var envVisible
+    @Environment(\.pooledHostActiveBox) private var activeBox
     @Environment(\.timeZone) private var timeZone
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    private var visible: Bool { envVisible && (activeBox?.isActive ?? true) }
+    let store: AppStore
+    let bot: Bot
     @State private var recent: [HerdrClient.TeamPage.Exchange] = []
     @State private var exchanges: [HerdrClient.TeamPage.Exchange] = []
     @State private var plans: [HerdrClient.BotCheckin] = []

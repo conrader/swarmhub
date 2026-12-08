@@ -8,6 +8,7 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
     let createdMs: UInt64
     let after: Int
     let taskDigest: Data
+    var taskID: Int? = nil
 
     init(server: String, turn: HerdrClient.Turn, text: String) {
         self.server = server
@@ -16,6 +17,7 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
         createdMs = turn.createdMs
         after = turn.after
         taskDigest = Self.digest(text)
+        taskID = turn.taskID
     }
 
     private static func digest(_ text: String) -> Data { Data(SHA256.hash(data: Data(text.utf8))) }
@@ -114,16 +116,47 @@ extension AppStore {
                 sendQueuedNextMessage()
             }
         }
-        let outcome: HerdrDeliveryReceipt.Outcome
+        guard let client = try? herdrClient(for: server) else {
+            return !Task.isCancelled && current()
+        }
+        var outcome: HerdrDeliveryReceipt.Outcome
         guard current() else { return false }
         do {
-            outcome = try await receipt.read(from: herdrClient(for: server))
+            outcome = try await receipt.read(from: client)
         } catch HerdrClient.Failure.http(let code, _) where code == 404 || code == 410 {
             outcome = .unresolved
         } catch {
             return !Task.isCancelled && current()
         }
         guard current() else { return false }
+        if case .waiting = outcome {
+            let workspace: HerdrClient.Workspace
+            do {
+                workspace = try await client.workspace()
+            } catch {
+                return !Task.isCancelled && current()
+            }
+            guard current() else { return false }
+            let sessionDead = workspace.core.map { core in
+                core != receipt.core || !workspace.agents.contains {
+                    $0.address == receipt.address && $0.createdMs == receipt.createdMs && $0.isLive
+                }
+            } ?? false
+            if sessionDead {
+                // Re-read history once to avoid a race where the reply landed right as the session exited.
+                do {
+                    outcome = try await receipt.read(from: client)
+                } catch HerdrClient.Failure.http(let code, _) where code == 404 || code == 410 {
+                    outcome = .unresolved
+                } catch {
+                    return !Task.isCancelled && current()
+                }
+                guard current() else { return false }
+                if case .waiting = outcome {
+                    outcome = .unresolved
+                }
+            }
+        }
         switch outcome {
         case .waiting: return true
         case .unresolved: break
@@ -173,6 +206,7 @@ extension AppStore {
             answer.content = reply.text
             if !prefix.isEmpty { answer.metadata[TurnReplyText.separator] = "\n\n" }
         }
+        let receiptTaskID = row.deliveryReceipt?.taskID
         answer.isStreaming = false
         answer.turnState = .finished
         answer.deliveryReceipt = nil
@@ -180,7 +214,20 @@ extension AppStore {
             answer.runSummary = RunSummary(model: model, modelSource: reply.codexRerouted == true ? .rerouted : .configured,
                                            seconds: answer.runSummary?.seconds, tools: answer.runSummary?.tools ?? answer.activity?.total ?? 0)
         }
-        (earlier.first ?? answer).metadata["herdrJournal"] = "\(serverID):\(reply.id)"
+        let targetRow = earlier.first ?? answer
+        targetRow.metadata["herdrJournal"] = "\(serverID):\(reply.id)"
+        lookupCaches.invalidateServerCards()
+        let replyToId = reply.replyToId ?? reply.answerTo?.id ?? reply.replyTo?.id ?? receiptTaskID
+        Self.applyHerdrReplyCorrelation(
+            to: targetRow,
+            replyToId: replyToId,
+            replyToExcerpt: reply.replyToExcerpt,
+            serverID: serverID,
+            in: conversation.messages
+        )
+        if reply.atMs != nil {
+            Self.recordHerdrReplyTimestamp(ended, on: targetRow, replyToId: replyToId, serverID: serverID, in: conversation.messages)
+        }
         for part in earlier + [answer] {
             for key in [TurnKey.why, TurnKey.agent, TurnKey.ambiguous, TurnKey.reconnecting, "status"] { part.metadata[key] = nil }
             if var activity = part.activity, activity.endedAt == nil {
@@ -191,6 +238,7 @@ extension AppStore {
         let shown = Set(earlier.flatMap { $0.publishedResults?.items.map(\.id) ?? [] })
         let remaining = results.filter { !shown.contains($0.id) }
         if !remaining.isEmpty { answer.publishedResults = HerdrReplyResults(serverID: serverID, items: remaining) }
+        reconcileUncertainSteers(in: conversation)
         if let group { groupReplyArrived(answer, state: .finished, from: bot, in: group) }
         else {
             bot.recoverGoalResult(in: answer)

@@ -5,7 +5,7 @@ import SwiftUI
 struct ComposerView: View {
     @Binding var text: String; @Binding var attachments: [ChatAttachment]
     var jump: JumpToLatestButton? = nil
-    let isStreaming: Bool; var canSteer = false; var awaitingSteer = false
+    let isStreaming: Bool; var canStop = false; var isStopping = false; var canSteer = false; var awaitingSteer = false
     /// P28 D2: a one-time caption under the composer after the first steer.
     var hint: String? = nil
     let send: () -> Void; let stop: () -> Void
@@ -15,8 +15,12 @@ struct ComposerView: View {
     var removeAttachment: ((ChatAttachment) -> Void)? = nil
     /// Bots offered when the user types `@`.
     var mentionMembers: [GroupRouting.Member] = []
+    /// Todo items offered when the user types `#`.
+    var todoMentionItems: [TodoMentionItem] = []
+    var onTodoMentionTrigger: (() -> Void)? = nil
     var isGroupChat = false
     @State var mentionMenu = MentionMenu()
+    @State var todoMentionMenu = TodoMentionMenu()
     /// P22: the manager bot's chat offers the Manage bots menu (each item fills this composer with a plain request).
     var manageActions: [ManageBotsAction] = []; var manage: (ManageBotsAction) -> Void = { _ in }
     /// Request keyboard focus for the editor when the destination opens or its sidebar row is selected again.
@@ -30,12 +34,21 @@ struct ComposerView: View {
     var makeSampleScreenshot: (() -> ChatAttachment?)?
     @State private var sampleScreenshotID: UUID?
     var goalCommand: (SlashCommand) -> String? = { _ in "Goals require a writable workspace bot chat." }
+    var voiceMemo: QuickVoiceMemoController? = nil
+    var voiceMemoTargetBotID: UUID? = nil
+    var onDeliverVoiceMemo: ((QuickVoiceMemoResult) -> Void)? = nil
     @State private var slashMenu = SlashMenu()
     @State private var commandNotice: String?
     @State private var noticeDraft: String?
     @State private var imagePicker = false
-    @State private var importing = false; @State private var editorMonitor: Any?; @FocusState private var focused: Bool
+    @Environment(\.pooledHostActive) private var envHostActive
+    @Environment(\.pooledHostActiveBox) private var activeBox
+    private var isHostActive: Bool { activeBox?.isActive ?? envHostActive }
+    @State private var importing = false; @State private var editorMonitorBox = EditorMonitorBox(); @State private var focused = false
+    @State private var focusRequestToken = 0
+    private func requestEditorFocus() { focusRequestToken &+= 1 }
     private var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
+    private var showsStop: Bool { isStreaming || canStop || isStopping }
     var placeholder: String {
         if isStreaming && canSteer { return SteerCopy.placeholder }
         if isStreaming && awaitingSteer { return "Add a follow-up…" }
@@ -59,7 +72,20 @@ struct ComposerView: View {
     }
     private func complete(_ member: GroupRouting.Member) {
         text = GroupRouting.complete(text, with: member.name)
-        focused = true
+        requestEditorFocus()
+    }
+    var todoSuggestions: [TodoMentionItem] {
+        guard !todoMentionItems.isEmpty, todoMentionMenu.dismissed != text,
+              let query = TodoMention.typedQuery(in: text) else { return [] }
+        return TodoMention.suggestions(for: query, in: todoMentionItems)
+    }
+    private var selectedTodoItem: TodoMentionItem? {
+        todoSuggestions.first { $0.id == todoMentionMenu.active } ?? todoSuggestions.first
+    }
+    private func completeTodo(_ item: TodoMentionItem) {
+        text = TodoMention.complete(text, with: item)
+        todoMentionMenu.reset()
+        requestEditorFocus()
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -91,6 +117,50 @@ struct ComposerView: View {
                             .background(selected ? AnyShapeStyle(TintShapeStyle()) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 6))
                     }
                 }.padding(4).background(AppColor.card, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).stroke(AppColor.separator, lineWidth: 0.5)).frame(maxWidth: 260)
+            } else if !todoSuggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(todoSuggestions) { item in
+                        let selected = item.id == selectedTodoItem?.id
+                        Button { completeTodo(item) } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: item.symbol)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(selected ? AnyShapeStyle(AppColor.onAccent) : AnyShapeStyle(.secondary))
+                                    .frame(width: 14, alignment: .center)
+                                    .accessibilityHidden(true)
+                                Text(verbatim: item.token)
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .fixedSize()
+                                Text(verbatim: item.title)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 4)
+                                if let subtitle = item.subtitle, !subtitle.isEmpty {
+                                    Text(verbatim: subtitle)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(selected ? AnyShapeStyle(AppColor.onAccent.opacity(0.85)) : AnyShapeStyle(.secondary))
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("\(item.token) \(item.title)")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .buttonStyle(.plain)
+                        .foregroundStyle(selected ? AnyShapeStyle(AppColor.onAccent) : AnyShapeStyle(.primary))
+                        .background(selected ? AnyShapeStyle(TintShapeStyle()) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                .padding(4)
+                .background(AppColor.card, in: RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(AppColor.separator, lineWidth: 0.5))
+                .frame(maxWidth: 380)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Todo mentions")
+                .accessibilityIdentifier("composer.todoMentions")
             }
             if !attachments.isEmpty || !reading.isEmpty {
                 ScrollView(.horizontal) {
@@ -110,14 +180,15 @@ struct ComposerView: View {
                     .composerSlot("composer_attach")
                 if !manageActions.isEmpty { ManageBotsMenu(actions: manageActions, perform: manage) { Image(systemName: "plus") }.composerSlot("composer_manage") }
                 input.chromeProbe("composer_input")
-                if isStreaming && hasContent {
+                if showsStop && hasContent {
                     Button(action: submit) { Image(systemName: "arrow.turn.down.right").font(.system(size: 11, weight: .semibold)) }
                         .buttonStyle(ComposerRoundButtonStyle(prominent: false)).accessibilityLabel(followUpHelp).help(followUpHelp)
                         .disabled(!reading.isEmpty).composerSlot("composer_steer")
                 }
-                if isStreaming {
+                if showsStop {
                     Button(action: stop) { Image(systemName: "stop.fill").font(.system(size: 10, weight: .semibold)) }
                         .buttonStyle(ComposerRoundButtonStyle(prominent: true)).accessibilityLabel("Stop response").help("Stop")
+                        .disabled(isStopping)
                         .composerSlot("composer_send")
                 } else {
                     Button(action: submit) { Image(systemName: "arrow.up").font(.system(size: 12, weight: .semibold)) }
@@ -136,7 +207,7 @@ struct ComposerView: View {
                             attachments.append(image)
                             sampleScreenshotID = image.id
                             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = SampleScreenshot.prompt }
-                            focused = true
+                            requestEditorFocus()
                         }
                         return
                     }
@@ -146,31 +217,54 @@ struct ComposerView: View {
                 if offersGoal {
                     Button("/goal") {
                         if !text.hasPrefix("/goal ") { text = "/goal " + text }
-                        focused = true
+                        requestEditorFocus()
                     }.help("Start a goal with this draft")
-                    GoalBudgetButton(draft: $text, sample: sampleChat) { focused = true }
+                    GoalBudgetButton(draft: $text, sample: sampleChat) { requestEditorFocus() }
+                }
+                if let voiceMemo {
+                    QuickVoiceMemoComposerControl(
+                        voiceMemo: voiceMemo,
+                        targetBotID: voiceMemoTargetBotID,
+                        onDeliver: onDeliverVoiceMemo
+                    )
                 }
                 Spacer(minLength: 4)
                 jump
                 Text("⌘↵ send").font(.caption.monospaced()).foregroundStyle(AppColor.secondaryText)
             }.buttonStyle(.bordered).controlSize(.small)
+            if let voiceMemo {
+                QuickVoiceMemoStatusBanner(voiceMemo: voiceMemo, onRetryDeliver: onDeliverVoiceMemo)
+            }
             if let commandNotice, noticeDraft == text { Text(commandNotice).font(.callout).textSelection(.enabled) }
             if let hint, hint != SteerCopy.hint || canSteer { Text(hint).font(.caption).foregroundStyle(AppColor.secondaryText).padding(.leading, ComposerMetrics.control + ComposerMetrics.spacing) }
         }.padding(8)
             .glassSurface(in: RoundedRectangle(cornerRadius: 10, style: .continuous), tint: AppColor.raised.opacity(AppGlass.surfaceTint))
             .editorOutline(focused: focused, corner: 10)
-            .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 14).frame(maxWidth: 768)
+            .background {
+        ComposerHostActiveObserver(activeBox: activeBox, envHostActive: envHostActive) { active in
+            if active {
+                installEditorMonitor()
+            } else {
+                focused = false
+                removeEditorMonitor()
+            }
+        }
+    }
+    .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 14).frame(maxWidth: 768)
             .fileImporter(isPresented: $importing, allowedContentTypes: imagePicker ? [.image] : [.item], allowsMultipleSelection: true) { result in
                 guard case .success(let urls) = result else { return }
                 let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
                 attach(urls); scoped.forEach { $0.stopAccessingSecurityScopedResource() }
             }
             .onAppear(perform: installEditorMonitor).onDisappear { removeEditorMonitor() }
-            .onChange(of: mentionMembers) { removeEditorMonitor(); installEditorMonitor() }
+            .onChange(of: mentionMembers) { installEditorMonitor() }
+            .onChange(of: todoMentionItems) { installEditorMonitor() }
             .onChange(of: text) { _, draft in
                 mentionMenu.reset()
+                todoMentionMenu.reset()
                 slashMenu.reset()
                 if draft != noticeDraft { commandNotice = nil }
+                if TodoMention.typedQuery(in: draft) != nil { onTodoMentionTrigger?() }
             }
     }
 
@@ -183,7 +277,15 @@ struct ComposerView: View {
             .padding(.vertical, ComposerMetrics.textInset).hidden()
             .frame(minHeight: ComposerMetrics.minInput, maxHeight: ComposerMetrics.maxInput).fixedSize(horizontal: false, vertical: true)
             .overlay {
-                TextEditor(text: $text).focused($focused).font(.body).scrollContentBackground(.hidden)
+                TextEditor(text: $text).font(.body).scrollContentBackground(.hidden)
+                    .background {
+                        ComposerEditorFocusBridge(
+                            focusRequestToken: focusRequestToken,
+                            isHostActive: isHostActive,
+                            onFocusChange: { focused = $0 },
+                            onDismantle: { editorMonitorBox.tearDown() }
+                        )
+                    }
                     .overlay(alignment: .topLeading) {
                         if text.isEmpty {
                             if let ghost = ComposerSuggestion.ghost(text: text, suggestion: suggestion, streaming: isStreaming) {
@@ -205,26 +307,30 @@ struct ComposerView: View {
                     }
                     .padding(.vertical, ComposerMetrics.textInset - ComposerMetrics.editorInset)
                     .onChange(of: wantsFocus, initial: true) { _, requested in
-                        if requested { focused = true }
+                        if requested { requestEditorFocus() }
                     }
                     .task(id: wantsFocus) {
                         guard wantsFocus else { return }
                         await Task.yield()
                         guard !Task.isCancelled else { return }
-                        focused = true
+                        requestEditorFocus()
                         tookFocus()
                     }
                     .accessibilityLabel("Message")
                     .accessibilityHint(slashMenu.selection(for: text).map { "Selected " + $0.rawValue + ". Use the arrows to choose, then Tab or Return to insert." } ?? "Type / to list chat commands.")
                     .onKeyPress(.return, phases: .down) { press in
                         if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true || press.modifiers.contains(.shift) { return .ignored }
+                        if let choice = slashMenu.selection(for: text) { insert(choice); return .handled }
                         if let member = selectedMember { complete(member); return .handled }
+                        if let todo = selectedTodoItem { completeTodo(todo); return .handled }
                         if reading.isEmpty { submit() }; return .handled
                     }
                     .onKeyPress(.tab, phases: .down) { press in
                         guard press.modifiers.isEmpty, (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return .ignored }
+                        if let choice = slashMenu.selection(for: text) { insert(choice); return .handled }
                         if let member = selectedMember { complete(member); return .handled }
-                        guard !isStreaming, let line = ComposerSuggestion.tabInsertion(text: text, suggestion: suggestion, menuOpen: !slashMenu.choices(for: text).isEmpty) else { return .ignored }
+                        if let todo = selectedTodoItem { completeTodo(todo); return .handled }
+                        guard !isStreaming, let line = ComposerSuggestion.tabInsertion(text: text, suggestion: suggestion, menuOpen: !slashMenu.choices(for: text).isEmpty || !suggestions.isEmpty || !todoSuggestions.isEmpty) else { return .ignored }
                         text = line
                         return .handled
                     }
@@ -234,7 +340,7 @@ struct ComposerView: View {
     private func insert(_ command: SlashCommand.Name) {
         commandNotice = nil
         text = command.insertion
-        focused = true
+        requestEditorFocus()
     }
 
     private func submit() {
@@ -246,7 +352,7 @@ struct ComposerView: View {
             slashMenu.reset()
             text = draft
             commandNotice = hint
-            focused = true
+            requestEditorFocus()
         case .notice(let notice): commandNotice = notice
         case .goal(let command):
             commandNotice = goalCommand(command)
@@ -258,9 +364,9 @@ struct ComposerView: View {
     /// Intercept menu keys before NSTextView uses them for caret movement, tabbing
     /// or newline insertion. Text paste and input-method composition stay in the editor.
     private func installEditorMonitor() {
-        guard editorMonitor == nil else { return }
-        editorMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard focused, event.window?.isKeyWindow == true, let editor = event.window?.firstResponder as? NSTextView,
+        guard isHostActive else { return }
+        editorMonitorBox.install { event in
+            guard isHostActive, focused, event.window?.isKeyWindow == true, let editor = event.window?.firstResponder as? NSTextView,
                   !editor.hasMarkedText() else { return event }
             let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if modifiers.isEmpty, let choice = slashMenu.selection(for: text) {
@@ -290,6 +396,18 @@ struct ComposerView: View {
                 }
                 return nil
             }
+            if modifiers.isEmpty, let todo = selectedTodoItem {
+                switch todoMentionMenu.handle(key: event.keyCode, choices: todoSuggestions, selected: todo, draft: text) {
+                case .highlight(let next):
+                    NSAccessibility.post(element: editor, notification: .announcementRequested,
+                                         userInfo: [.announcement: "\(next.token) \(next.title)",
+                                                    .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+                case .insert(let selection): if !event.isARepeat { completeTodo(selection) }
+                case .dismiss: break
+                case .unhandled: return event
+                }
+                return nil
+            }
             if modifiers == .command && (event.keyCode == 36 || event.keyCode == 76) {
                 if !event.isARepeat && reading.isEmpty { submit() }
                 return nil
@@ -304,7 +422,7 @@ struct ComposerView: View {
             return nil
         }
     }
-    private func removeEditorMonitor() { if let editorMonitor { NSEvent.removeMonitor(editorMonitor) }; editorMonitor = nil }
+    private func removeEditorMonitor() { editorMonitorBox.tearDown() }
 }
 
 /// When the suggested next message shows and when Tab may take it (it is only ever inserted, never sent).
@@ -398,5 +516,235 @@ private struct ReadingChip: View {
         case 53: dismissed = draft; return .dismiss
         default: return .unhandled
         }
+    }
+}
+
+@MainActor private final class EditorMonitorBox {
+    nonisolated(unsafe) private var monitor: Any?
+    private var onKeyDown: ((NSEvent) -> NSEvent?)?
+
+    deinit {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    func install(handler: @escaping (NSEvent) -> NSEvent?) {
+        onKeyDown = handler
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.onKeyDown?(event) ?? event
+        }
+    }
+
+    func tearDown() {
+        onKeyDown = nil
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+}
+
+private struct ComposerHostActiveObserver: View {
+    let activeBox: PooledHostActiveBox?
+    let envHostActive: Bool
+    let onChange: (Bool) -> Void
+
+    var body: some View {
+        let active = activeBox?.isActive ?? envHostActive
+        Color.clear.onChange(of: active) { _, next in
+            onChange(next)
+        }
+    }
+}
+
+/// Manages AppKit first-responder focus for `TextEditor` directly without SwiftUI `@FocusState`,
+/// preventing SwiftUI AttributeGraph focus cycles across pooled `NSHostingView`s and `NavigationSplitView`.
+private struct ComposerEditorFocusBridge: NSViewRepresentable {
+    let focusRequestToken: Int
+    let isHostActive: Bool
+    let onFocusChange: (Bool) -> Void
+    let onDismantle: () -> Void
+
+    final class BridgeView: NSView {
+        var onWindowChange: ((NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+
+    @MainActor final class Coordinator {
+        var lastFocusToken = 0
+        var lastHostActive = true
+        var pendingFocusRequest = false
+        var reportedFocused = false
+        var onFocusChange: (Bool) -> Void = { _ in }
+        var onDismantle: () -> Void = {}
+        weak var bridgeView: BridgeView?
+        weak var resolvedTextView: NSTextView?
+        private weak var observedWindow: NSWindow?
+        private var responderObserver: NSKeyValueObservation?
+        private var focusScheduled = false
+
+        deinit {
+            responderObserver?.invalidate()
+        }
+
+        func handleWindowChange(_ window: NSWindow?) {
+            if observedWindow !== window {
+                responderObserver?.invalidate()
+                responderObserver = nil
+                observedWindow = window
+                if let window {
+                    responderObserver = window.observe(\.firstResponder, options: [.initial, .new]) { [weak self] window, _ in
+                        Task { @MainActor [weak self, weak window] in
+                            guard let self, let window else { return }
+                            self.syncFocusedState(in: window)
+                        }
+                    }
+                } else {
+                    reportFocused(false)
+                }
+            }
+            if window != nil, pendingFocusRequest, lastHostActive {
+                scheduleMakeFirstResponder()
+            }
+        }
+
+        func update(focusRequestToken: Int, isHostActive: Bool, onFocusChange: @escaping (Bool) -> Void) {
+            self.onFocusChange = onFocusChange
+            let becameInactive = lastHostActive && !isHostActive
+            lastHostActive = isHostActive
+
+            if focusRequestToken != lastFocusToken {
+                lastFocusToken = focusRequestToken
+                if isHostActive {
+                    pendingFocusRequest = true
+                }
+            }
+
+            if becameInactive {
+                pendingFocusRequest = false
+                if let tv = findTextView(), let window = tv.window, window.firstResponder === tv {
+                    Task { @MainActor [weak window, weak tv] in
+                        if let window, let tv, window.firstResponder === tv {
+                            window.makeFirstResponder(nil)
+                        }
+                    }
+                }
+                reportFocused(false)
+            } else if pendingFocusRequest, isHostActive, bridgeView?.window != nil {
+                scheduleMakeFirstResponder()
+            }
+        }
+
+        func teardown() {
+            responderObserver?.invalidate()
+            responderObserver = nil
+            observedWindow = nil
+            resolvedTextView = nil
+            bridgeView = nil
+            pendingFocusRequest = false
+        }
+
+        private func scheduleMakeFirstResponder() {
+            guard !focusScheduled else { return }
+            focusScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.focusScheduled = false
+                self.attemptFocus(allowRetry: true)
+            }
+        }
+
+        private func attemptFocus(allowRetry: Bool) {
+            guard pendingFocusRequest, lastHostActive, let window = bridgeView?.window else { return }
+            guard let tv = findTextView() else {
+                if allowRetry {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.attemptFocus(allowRetry: false)
+                    }
+                }
+                return
+            }
+            pendingFocusRequest = false
+            if window.firstResponder !== tv {
+                window.makeFirstResponder(tv)
+            }
+            syncFocusedState(in: window)
+        }
+
+        private func syncFocusedState(in window: NSWindow) {
+            guard let tv = findTextView() else {
+                reportFocused(false)
+                return
+            }
+            reportFocused(lastHostActive && window.firstResponder === tv)
+        }
+
+        private func reportFocused(_ next: Bool) {
+            guard reportedFocused != next else { return }
+            reportedFocused = next
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.onFocusChange(self.reportedFocused)
+            }
+        }
+
+        private func findTextView() -> NSTextView? {
+            if let tv = resolvedTextView, tv.window != nil || tv.superview != nil {
+                return tv
+            }
+            var ancestor = bridgeView?.superview
+            for _ in 0..<6 {
+                guard let current = ancestor else { break }
+                if let tv = firstEditableTextView(in: current) {
+                    resolvedTextView = tv
+                    return tv
+                }
+                ancestor = current.superview
+            }
+            return nil
+        }
+
+        private func firstEditableTextView(in root: NSView) -> NSTextView? {
+            if let tv = root as? NSTextView, tv.isEditable, !tv.isFieldEditor {
+                return tv
+            }
+            for subview in root.subviews {
+                if let found = firstEditableTextView(in: subview) {
+                    return found
+                }
+            }
+            return nil
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> BridgeView {
+        let view = BridgeView(frame: .zero)
+        let coordinator = context.coordinator
+        coordinator.bridgeView = view
+        coordinator.onDismantle = onDismantle
+        view.onWindowChange = { [weak coordinator] window in
+            coordinator?.handleWindowChange(window)
+        }
+        coordinator.update(focusRequestToken: focusRequestToken, isHostActive: isHostActive, onFocusChange: onFocusChange)
+        return view
+    }
+
+    func updateNSView(_ nsView: BridgeView, context: Context) {
+        context.coordinator.onDismantle = onDismantle
+        context.coordinator.update(focusRequestToken: focusRequestToken, isHostActive: isHostActive, onFocusChange: onFocusChange)
+    }
+
+    static func dismantleNSView(_ nsView: BridgeView, coordinator: Coordinator) {
+        nsView.onWindowChange = nil
+        coordinator.onDismantle()
+        coordinator.teardown()
     }
 }

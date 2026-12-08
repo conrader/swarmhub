@@ -4,8 +4,9 @@ import Foundation
 enum ChatBlock: Equatable {
     case markdown(String)
     case code(language: String, body: String)
-    /// Question with options; picking one sends it as the user's reply. `fallback`: the option the app picks
-    /// when the person has not answered in time (`default:` and `deadline:` lines in the fence).
+    /// Question with options; picking one sends it as the user's reply. `fallback`: legacy `default:` and `deadline:`
+    /// metadata parsed and stripped from closed fences so older bots do not leak raw metadata into the question text
+    /// (automatic choice defaults are disabled and never trigger countdowns or auto-answers).
     /// `recommended`: the option the bot recommends (its `recommended:` line), which the card marks.
     case choices(prompt: String, options: [String], fallback: ChoiceFallback? = nil, recommended: String? = nil)
     case multiChoices(prompt: String, options: [String])
@@ -15,12 +16,9 @@ enum ChatBlock: Equatable {
     case image(alt: String, url: String)
 }
 
-/// What a `choices` card does when nobody answers: `minutes` after the reply that holds it ended, the workspace
-/// server sends `option` for the person, as their click would (`HerdrWorkspace/src/bots/card_defaults.rs`).
-/// Written in the fence as two lines, which do not show:
-///
-///     default: Revert #382 and release without it     (an option's text, or its number)
-///     deadline: 45m                                   (minutes; also 45, 2h, 1h30m)
+/// Legacy `default:` / `deadline:` metadata parsed from closed `choices` fences so older bots do not leak raw lines
+/// into the visible question, and so historical `Chosen automatically after ...` transcript entries still match their
+/// original card. Automatic choice defaults are disabled: SwarmHub never triggers countdowns or auto-answers cards.
 struct ChoiceFallback: Equatable, Hashable {
     let option: String
     let minutes: Int
@@ -183,10 +181,19 @@ struct DraftCard: Hashable, Codable {
     var channel: String? = nil
     var from: String? = nil
     var emailFence: Bool? = nil
+    var direction: String? = nil
 
     var isEmail: Bool {
-        emailFence == true || channel?.caseInsensitiveCompare("Email") == .orderedSame
-            || subject != nil || from != nil
+        if emailFence == true || subject != nil { return true }
+        let brand = ChannelBrand.detect(channel: channel, from: from, isEmail: false)
+        if brand.isEmailChannel { return true }
+        let hasChannel = channel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        return !hasChannel && from != nil
+    }
+
+    var isInbound: Bool {
+        guard let direction = direction?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
+        return direction == "inbound" || direction == "incoming" || direction == "received"
     }
 }
 
@@ -267,7 +274,7 @@ enum ChatCardParser {
         guard length >= 3 else { return nil }
         let info = trimmed.dropFirst(length).trimmingCharacters(in: .whitespaces)
         guard mark != "`" || !info.contains("`") else { return nil }
-        return (mark, length, info.split(separator: " ").first.map(String.init) ?? "")
+        return (mark, length, info.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? "")
     }
 
     private static func closesFence(_ line: String, mark: Character, length: Int) -> Bool {
@@ -302,35 +309,42 @@ enum ChatCardParser {
             return .pageDraft(draft)
         case "draft", "email", "message":
             var draft = DraftCard(body: "")
-            var beforeFrom: (DraftCard, Int)?
-            var from: String?
             let emailFence = language.lowercased() == "email"
+            var headerLines: [(key: String, value: String)] = []
             var rest = body[...]
             headers: while let line = rest.first, let colon = line.firstIndex(of: ":") {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 switch key {
-                case "to": draft.to = value
-                case "from":
-                    if beforeFrom == nil { beforeFrom = (draft, rest.startIndex) }
-                    from = value
-                case "subject": draft.subject = value
-                case "channel", "via": draft.channel = value.isEmpty ? nil : value
+                case "to", "from", "account", "subject", "channel", "via", "direction":
+                    headerLines.append((key, value))
                 default: break headers
                 }
                 rest = rest.dropFirst()
             }
-            if rest.first?.trimmingCharacters(in: .whitespaces).isEmpty == true { rest = rest.dropFirst() }
+            let hasBlankLineAfter = rest.first?.trimmingCharacters(in: .whitespaces).isEmpty == true
+            let hasCoreHeader = headerLines.contains { $0.key == "to" || $0.key == "subject" || $0.key == "channel" || $0.key == "via" }
+            if emailFence || hasBlankLineAfter || hasCoreHeader {
+                for (key, value) in headerLines {
+                    switch key {
+                    case "to": draft.to = value
+                    case "from", "account":
+                        if key == "from" || draft.from == nil {
+                            draft.from = value.isEmpty ? nil : value
+                        }
+                    case "subject": draft.subject = value
+                    case "channel", "via": draft.channel = value.isEmpty ? nil : value
+                    case "direction": draft.direction = value.isEmpty ? nil : value.lowercased()
+                    default: break
+                    }
+                }
+                if hasBlankLineAfter { rest = rest.dropFirst() }
+            } else {
+                rest = body[...]
+            }
             if emailFence {
                 if draft.channel == nil { draft.channel = "Email" }
-                if !draft.isEmail { draft.emailFence = true }
-            }
-            if draft.isEmail {
-                draft.from = from
-            } else if let (prior, firstFrom) = beforeFrom {
-                // In legacy non-email cards, the From line begins the body.
-                draft = prior
-                rest = body[firstFrom...]
+                else if draft.channel?.caseInsensitiveCompare("Email") != .orderedSame { draft.emailFence = true }
             }
             draft.body = rest.joined(separator: "\n")
             return .draft(draft)

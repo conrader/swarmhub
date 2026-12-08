@@ -2,9 +2,27 @@ import AppKit
 import SwiftUI
 
 struct HerdrRoutinesPanel: View {
-    @EnvironmentObject private var store: AppStore
+    let bot: Bot
+    let server: HerdrServer
+    var inInspector = false
+    var sharedListError: String? = nil
+    var sharedCheckinError: String? = nil
+    var refreshAll = 0
+    var reportConnection: (ScheduleSource, String?) -> Void = { _, _ in }
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrRoutinesPanelBody(store: relay.store, bot: bot, server: server, inInspector: inInspector,
+                                   sharedListError: sharedListError, sharedCheckinError: sharedCheckinError,
+                                   refreshAll: refreshAll, reportConnection: reportConnection)
+        }
+    }
+}
+
+private struct HerdrRoutinesPanelBody: View {
+    let store: AppStore
     @Environment(\.timeZone) private var timeZone
-    @ObservedObject var bot: Bot
+    let bot: Bot
     let server: HerdrServer
     var inInspector = false
     var sharedListError: String?
@@ -48,11 +66,16 @@ struct HerdrRoutinesPanel: View {
 
     private var agentName: String { bot.herdrAgentName }
     private var visibleRoutines: [Routine] { routinesForBot(routines ?? [], agentName: agentName, sessions: sessions, owner: bot.id) }
+    private var isLoading: Bool { loading || (routines == nil && listError == nil) || (checkins == nil && checkinError == nil) }
     private var busy: Bool { loading || changing }
-    private var liveTarget: HerdrClient.AgentRef? { bot.isReadOnlyArchive ? nil : sessions?.liveTarget }
+    private var liveTarget: HerdrClient.AgentRef? {
+        guard !bot.isReadOnlyArchive else { return nil }
+        return sessions?.liveTarget ?? store.herdrTerminalSession(for: bot)
+    }
+    private var totalScheduleCount: Int { visibleRoutines.count + (checkins?.count ?? 0) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             header
             if let actionError {
                 StatusCard(kind: .warning, title: "Schedule action failed", detail: actionError, inInspector: inInspector) {}
@@ -62,9 +85,9 @@ struct HerdrRoutinesPanel: View {
                 StatusCard(kind: .warning, title: "Couldn’t check for a live session", detail: sessionError, inInspector: inInspector) {
                     Button("Try again", action: reload).disabled(busy)
                 }
-            } else if routines != nil, listError == nil, liveTarget == nil, !bot.isReadOnlyArchive {
+            } else if !loading, sessions != nil, routines != nil, listError == nil, liveTarget == nil, !bot.isReadOnlyArchive {
                 Text("Send this bot a message to start a session, then refresh to create a routine.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .onChange(of: refreshAll) { reload() }
@@ -108,18 +131,43 @@ struct HerdrRoutinesPanel: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
-            Text("Routines").font(.headline).accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 4)
-            Button("New routine", systemImage: "plus") {
-                if let liveTarget { editing = .new(liveTarget) }
+        HStack(spacing: 6) {
+            Text("Routines").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            if totalScheduleCount > 0 {
+                Text("\(totalScheduleCount)")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.primary.opacity(0.07), in: Capsule())
             }
+            Spacer(minLength: 4)
+            if isLoading {
+                ProgressView().controlSize(.mini)
+            }
+            Button {
+                if let liveTarget { editing = .new(liveTarget) }
+            } label: {
+                Label("New", systemImage: "plus")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.appleSecondary)
+            .controlSize(.mini)
             .disabled(busy || listError != nil || routines == nil || liveTarget == nil)
             .help(liveTarget == nil ? "A live bot session is required" : "New routine")
-            Button("Refresh", systemImage: "arrow.clockwise", action: reload)
-                .labelStyle(.iconOnly).help("Refresh routines and check-ins").disabled(busy)
+            .accessibilityLabel("New routine")
+            Button(action: reload) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption.weight(.medium))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Refresh routines and check-ins")
+            .accessibilityLabel("Refresh routines and check-ins")
+            .disabled(busy)
         }
-        .controlSize(.small)
     }
 
     @ViewBuilder private var routineList: some View {
@@ -133,14 +181,13 @@ struct HerdrRoutinesPanel: View {
                 Button("Try again", action: reload).disabled(busy)
             }
         }
-        if loading || (routines == nil && listError == nil) || (checkins == nil && checkinError == nil) {
-            ProgressView("Loading schedules…").controlSize(.small)
-        } else if listError == nil, sessionError == nil, checkinError == nil, visibleRoutines.isEmpty, checkins?.isEmpty == true {
-            Text("No routines or check-ins yet.").foregroundStyle(.secondary)
+        if !isLoading, listError == nil, sessionError == nil, checkinError == nil, visibleRoutines.isEmpty, checkins?.isEmpty == true {
+            Text("No routines or check-ins yet.").font(.callout).foregroundStyle(.secondary)
         }
         ForEach(visibleRoutines) { routine in
             ScheduleDisclosure(title: routine.name, kind: "Routine", next: routine.nextAt.map { routineDate($0, in: timeZone) },
                                enabled: routine.state == .active, locked: busy || bot.isReadOnlyArchive || listError != nil,
+                               inInspector: inInspector,
                                setEnabled: { enabled in
                 change { update(try await $0.controlRoutine(routine.id, enabled ? .resume : .pause)) }
             }) {
@@ -152,22 +199,27 @@ struct HerdrRoutinesPanel: View {
                                next: item.paused ? nil : item.nextMs.map { routineDate($0, in: timeZone) },
                                enabled: item.enabled ?? !item.paused,
                                locked: busy || bot.isReadOnlyArchive || item.controlRevision == nil || checkinError != nil,
+                               inInspector: inInspector,
                                setEnabled: { enabled in
                 change { client in
                     let updated = try await client.setCheckin(item, for: bot.id, enabled: enabled)
                     if let index = checkins?.firstIndex(where: { $0.id == updated.id }) { checkins?[index] = updated }
                 }
             }) {
-                Text(item.what).textSelection(.enabled)
-                Text(item.trigger ?? item.schedule.url ?? item.schedule.kind)
-                Text(item.enabled == false ? "Paused" : item.paused ? "Bot initiative is off" : "Scheduled")
-                if let outcome = item.lastOutcome { Text("Last outcome · " + outcome) }
-                Button("Cancel check-in", role: .destructive) {
-                    change { client in
-                        let _: HerdrClient.TeamOK = try await client.post("/api/bots/\(bot.id.uuidString.lowercased())/checkins/\(item.id)/cancel", [:])
-                        checkins?.removeAll { $0.id == item.id }
-                    }
-                }.disabled(busy || bot.isReadOnlyArchive)
+                Divider()
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(item.what).font(.caption).textSelection(.enabled)
+                    Text(item.trigger ?? item.schedule.url ?? item.schedule.kind).font(.caption2).foregroundStyle(.secondary)
+                    Text(item.enabled == false ? "Paused" : item.paused ? "Bot initiative is off" : "Scheduled")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    if let outcome = item.lastOutcome { Text("Last outcome · " + outcome).font(.caption2).foregroundStyle(.secondary) }
+                    Button("Cancel check-in", role: .destructive) {
+                        change { client in
+                            let _: HerdrClient.TeamOK = try await client.post("/api/bots/\(bot.id.uuidString.lowercased())/checkins/\(item.id)/cancel", [:])
+                            checkins?.removeAll { $0.id == item.id }
+                        }
+                    }.controlSize(.small).disabled(busy || bot.isReadOnlyArchive)
+                }
             }
         }
     }
@@ -175,9 +227,10 @@ struct HerdrRoutinesPanel: View {
     private func routineCard(_ routine: Routine) -> some View {
         let isLive = sessions?.isLive(routine)
         return VStack(alignment: .leading, spacing: 8) {
+            Divider()
             HStack(alignment: .top, spacing: 6) {
-                Text(routine.name).font(.headline).frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(routine.schedule.summary(in: timeZone)).font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if routine.state == .paused {
                     FactChip(text: "Paused", symbol: "pause")
                 } else if isLive == false {
@@ -186,10 +239,9 @@ struct HerdrRoutinesPanel: View {
                     FactChip(text: "Active", tone: .good)
                 }
             }
-            Text(routine.task).textSelection(.enabled)
-            Text(routine.schedule.summary(in: timeZone)).font(.callout).foregroundStyle(.secondary)
+            Text(routine.task).font(.caption).textSelection(.enabled)
             if let next = routine.nextAt {
-                Text("Next run \(routineDate(next, in: timeZone))").font(.caption).foregroundStyle(.secondary)
+                Text("Next run \(routineDate(next, in: timeZone))").font(.caption2).foregroundStyle(.secondary)
             }
             if isLive == false {
                 Text("The original session has ended or is no longer connected.")
@@ -236,7 +288,6 @@ struct HerdrRoutinesPanel: View {
                 }
             }
         }
-        .appleCard(padding: 10, inInspector: inInspector)
     }
 
     private func webhookSettings(_ routine: Routine, source: HerdrClient.RoutineSchedule.Source?) -> some View {
@@ -409,6 +460,7 @@ struct ScheduleDisclosure<Detail: View>: View {
     let next: String?
     let enabled: Bool
     let locked: Bool
+    var inInspector = false
     let setEnabled: (Bool) -> Void
     @ViewBuilder var detail: () -> Detail
     @State var open = false
@@ -417,22 +469,28 @@ struct ScheduleDisclosure<Detail: View>: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button { open.toggle() } label: {
-                    HStack {
-                        Image(systemName: open ? "chevron.down" : "chevron.right").accessibilityHidden(true)
+                    HStack(spacing: 6) {
+                        Image(systemName: open ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 12)
+                            .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(title).font(.callout.weight(.semibold)).lineLimit(2)
+                            Text(title).font(.caption.weight(.semibold)).lineLimit(2)
                             Text([kind, next.map { "Next " + $0 }].compactMap { $0 }.joined(separator: " · "))
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.caption2).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityValue(open ? "Expanded" : "Collapsed")
                 Toggle(title, isOn: Binding(get: { enabled }, set: setEnabled))
-                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .labelsHidden().toggleStyle(.switch).controlSize(.mini)
                     .accessibilityLabel(title + " enabled").disabled(locked)
             }
             if open { detail() }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .appleCard(padding: 10, inInspector: inInspector)
     }
 }
 

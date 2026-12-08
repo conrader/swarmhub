@@ -26,7 +26,8 @@
     try {
       const suffix = view === "notes" ? "/notes?q=" + encodeURIComponent(query.value)
         : "/note-proposals" + (view === "reviewed" ? "?reviewed=true" : "");
-      const rows = await api(path + suffix);
+      const raw = await api(path + suffix);
+      const rows = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.hits) ? raw.hits : []);
       if (!valid()) return;
       for (const row of rows) {
         const li = document.createElement("li"), button = document.createElement("button");

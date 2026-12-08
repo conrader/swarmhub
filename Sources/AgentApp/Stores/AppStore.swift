@@ -1,7 +1,6 @@
 import Combine
 import Foundation
 import AppKit
-import UserNotifications
 
 @MainActor final class AppStore: ObservableObject {
     @Published var autonomyReceipts: [HerdrServer: AutonomyReceipt] = [:]
@@ -32,14 +31,45 @@ import UserNotifications
     @Published var browserBoxWindows: Set<UUID> = []
     /// Window groups share chat selection. A headless store has no attached workspace.
     var focusedWorkspaceWindows: Set<UUID>?
-    @Published var selectedBot: Bot?
+    let workspaceSelection = WorkspaceSelection()
+    lazy var sharedRelay = StoreRelay(store: self)
+    var selectedBot: Bot? {
+        get { workspaceSelection.selectedBot }
+        set { if workspaceSelection.selectedBot !== newValue { workspaceSelection.selectedBot = newValue } }
+    }
     /// The running turn of each conversation, keyed by its id (`AppStore+TurnSlots.swift`).
     @Published var runningTurns: [UUID: ConversationTurn] = [:]
     var turnLimits: TurnLimits
     @Published var recentInboxDecisions: [InboxDecisionReceipt] = []
-    @Published var showOnlyAttention = false
+    var showOnlyAttention: Bool {
+        get { workspaceSelection.showOnlyAttention }
+        set { if workspaceSelection.showOnlyAttention != newValue { workspaceSelection.showOnlyAttention = newValue } }
+    }
     @Published var showingActivity = false
-    @Published var inspectorTerminal: TerminalBrowserRequest?
+    @Published var showingTodos = false
+    /// Live checklist steps for each bot's active turn, keyed by `bot.id`.
+    @Published var liveSteps: [UUID: [HerdrTodoStep]] = [:]
+    /// Latest `/api/fleet/todos` snapshot per server id, used for the sidebar open-count badge, right-panel Todos tab, and `#` autocomplete.
+    @Published var fleetTodosByServer: [String: FleetTodosResponse] = [:]
+    var fleetTodosInFlight: Set<String> = []
+    @Published var fleetTodosUnsupported: Set<String> = []
+    @Published var fleetTodosErrors: [String: String] = [:]
+
+    static let inspectorTabKey = "swarmhub.inspector.tab"
+    static let inspectorVisibleKey = "swarmhub.inspector.visible"
+    static let inspectorTodosScopeKey = "swarmhub.inspector.todosScope"
+    private var restoringInspectorPreferences = false
+
+    var fleetTodoOpenCount: Int {
+        if !fleetTodosByServer.isEmpty {
+            return fleetTodosByServer.values.reduce(0) { $0 + $1.openBadgeCount }
+        }
+        return liveSteps.values.filter { !$0.isEmpty }.count
+    }
+    var inspectorTerminal: TerminalBrowserRequest? {
+        get { workspaceSelection.inspectorTerminal }
+        set { if workspaceSelection.inspectorTerminal != newValue { workspaceSelection.inspectorTerminal = newValue } }
+    }
 
     func previewInInspector(_ request: TerminalBrowserRequest, fallbackBot: Bot? = nil) {
         if !showOnlyAttention, selectedGroup == nil, selectedBot == nil, let fallbackBot { open(fallbackBot) }
@@ -47,7 +77,7 @@ import UserNotifications
         revealDetails()
     }
     /// A deliberate open or close takes precedence over each window’s initial layout.
-    @Published var inspectorVisibilityChoice: Bool?
+    @Published var inspectorVisibilityChoice: Bool? { didSet { persistInspectorVisibility() } }
     var showInfo: Bool {
         get { inspectorVisibilityChoice ?? true }
         set { inspectorVisibilityChoice = newValue }
@@ -97,8 +127,13 @@ import UserNotifications
     var personTimezoneObserver: AnyCancellable?
     var personSettingsModels: [String: HerdrPersonSettings] = [:]
     /// Each direct or group session's last helper listing, its read state, and the helper open in the detail column.
-    @Published var herdrHelpers: [HerdrHelperParent: HerdrClient.Helpers] = [:]; @Published var openHerdrHelper: HerdrHelperSelection?
-    @Published var herdrHelperReads: [HerdrHelperParent: HerdrHelperRead] = [:]
+    @Published var herdrHelpers: [HerdrHelperParent: HerdrClient.Helpers] = [:] { didSet { herdrHelpersRevision &+= 1 } }
+    var openHerdrHelper: HerdrHelperSelection? {
+        get { workspaceSelection.openHerdrHelper }
+        set { if workspaceSelection.openHerdrHelper != newValue { workspaceSelection.openHerdrHelper = newValue } }
+    }
+    @Published var herdrHelperReads: [HerdrHelperParent: HerdrHelperRead] = [:] { didSet { herdrHelpersRevision &+= 1 } }
+    private(set) var herdrHelpersRevision = 0
     @Published var helperRosters: [String: HerdrHelperRoster] = [:]
     var helperRosterObserved: [String: ContinuousClock.Instant] = [:]
     var legacyHelperParentServers: Set<HerdrServer> = []
@@ -110,7 +145,7 @@ import UserNotifications
     let lookupCaches = AppStoreLookupCaches()
     var teamPolling: Task<Void, Never>?
     var teamRegistrations: [String: Task<Bool, Error>] = [:]
-    var teamSynced: [String: ([HerdrClient.TeamMember], Date, Bool)] = [:]
+    var teamSynced: [String: (signature: Int, members: [HerdrClient.TeamMember], at: Date, ok: Bool)] = [:]
     /// Servers whose sidebar layout is being read or written now (`AppStore+SidebarLayoutSync.swift`).
     var sidebarLayoutSyncing: Set<String> = []
     /// Servers without `/api/app/layout`, and when to look again.
@@ -151,7 +186,29 @@ import UserNotifications
     var herdrMovingWork: Set<UUID> = []
     var herdrMovesCleaning: Set<UUID> = []
     @Published var checkingHerdrModelChoices: Set<UUID> = []
-    @Published var herdrAgentPresence: [UUID: HerdrAgentPresence] = [:]
+    private var _herdrAgentPresence: [UUID: HerdrAgentPresence] = [:]
+    let botUsageBook = BotUsageBook()
+    lazy var storeRef = AppStoreRef(self)
+
+    var herdrAgentPresence: [UUID: HerdrAgentPresence] {
+        get { _herdrAgentPresence }
+        set {
+            let old = _herdrAgentPresence
+            let structural = old.count != newValue.count || newValue.contains { id, value in
+                guard let prev = old[id] else { return true }
+                return !prev.structurallyEquals(value)
+            }
+            if structural { objectWillChange.send() }
+            _herdrAgentPresence = newValue
+            botUsageBook.sync(old: old, new: newValue)
+        }
+    }
+
+    func usageEntry(for bot: Bot) -> BotUsageEntry {
+        botUsageBook.entry(for: bot.id, current: herdrPresence(for: bot)?.usage)
+    }
+
+    @Published var herdrStoppingBots: Set<UUID> = []
     /// Latest workspace approval inboxes mirrored from `WorkspaceApprovalReader` so scenes outside `ContentView` (like the menu bar) can inspect pending approvals.
     @Published var workspaceApprovalInboxes: [String: WorkspaceApprovalInbox] = [:]
     /// What each Herdr bot's agent runs on, as last read from its server (`refreshHerdrAgentReading`): the Details
@@ -172,6 +229,7 @@ import UserNotifications
     /// Waiting terminal prompts, keyed by the bot or group conversation ID.
     @Published var herdrPrompts: [UUID: HerdrPrompt] = [:]
     var herdrPromptBook = HerdrPromptBook()
+    var notificationBook = NotificationBook()
     @Published var summarizingChats: Set<UUID> = []
     var herdrWarming: [UUID: Task<Void, Never>] = [:]
     @Published var serverAIRevision = 0
@@ -198,8 +256,16 @@ import UserNotifications
     /// The setup wizard's ending (`AppStore+SetupHerdr.swift`): the bot whose composer takes the keyboard once, and the
     /// chat it ended in with the number of messages it had then, which says that the first reply takes longer.
     let composerKeyboard = ComposerKeyboardHandoff()
+    let composerFocusSignal = ComposerFocusSignal()
     @Published var helperComposerFocus: HelperSteeringTarget.ID?
-    @Published var composerFocus: UUID?
+    var composerFocus: UUID? {
+        get { composerFocusSignal.target }
+        set {
+            if composerFocusSignal.target != newValue {
+                composerFocusSignal.target = newValue
+            }
+        }
+    }
     var herdrLanding: (bot: UUID, messages: Int)?
     /// Requests of a main bot's reply that the app is settling right now (`AppStore+HerdrBots.swift`): not offered meanwhile.
     var herdrReviewCreating: Set<String> = []
@@ -207,7 +273,24 @@ import UserNotifications
     lazy var grokBotPresent: Bool = GrokLocator.live().isPresent
     /// The sidebar column is collapsed (the window has no title bar, so the toggle lives in the sidebar row and the headers).
     @Published var sidebarHidden = false
-    @Published var infoTab = AgentInfoTab.overview
+    var infoTab: AgentInfoTab {
+        get { workspaceSelection.infoTab }
+        set {
+            if workspaceSelection.infoTab != newValue {
+                workspaceSelection.infoTab = newValue
+                persistInspectorTab()
+            }
+        }
+    }
+    var inspectorTodosScope: InspectorTodosScope {
+        get { workspaceSelection.inspectorTodosScope }
+        set {
+            if workspaceSelection.inspectorTodosScope != newValue {
+                workspaceSelection.inspectorTodosScope = newValue
+                persistInspectorTodosScope()
+            }
+        }
+    }
     @Published var editingBot: Bot?; @Published var errorMessage: String? { didSet { pendingError = nil } }
     var pendingError: DismissedError?
     /// A message the transcript should scroll to after opening a media item or search result.
@@ -215,14 +298,30 @@ import UserNotifications
     @Published var scrollTarget: ChatMessageLocation?
     /// A saved document on its way from the Media tab into a chat's composer.
     @Published var pendingComposerAttachment: PendingComposerAttachment?
+    /// A todo `#` mention handed from the right-panel Todos tab into the active chat's composer.
+    @Published var pendingComposerInsertion: PendingComposerInsertion?
     /// The one-time caption under the composer after the first steer.
     @Published var steerHint: String?
     /// Group chats; `selectedGroup` wins over `selectedBot` in the detail column.
     @Published var groups: [GroupChat] = []
-    @Published var selectedGroup: GroupChat?
+    var selectedGroup: GroupChat? {
+        get { workspaceSelection.selectedGroup }
+        set { if workspaceSelection.selectedGroup !== newValue { workspaceSelection.selectedGroup = newValue } }
+    }
     @Published var showingNewGroup = false
     var migratedGroupNames: [String] = []
     private(set) lazy var attachmentEncoder = AttachmentEncoder(directory: fileURL.deletingLastPathComponent().appending(path: "attachments", directoryHint: .isDirectory))
+    private(set) lazy var meetingRecorder: MeetingRecorderController = {
+        let dir = fileURL.deletingLastPathComponent().appending(path: "meeting-recordings", directoryHint: .isDirectory)
+        let uploader = HerdrMeetingUploadClient { [weak self] in
+            try await MainActor.run {
+                guard let self else { throw BackendError.unavailable("Workspace unavailable.") }
+                let server = self.selectedBot.map { self.herdrServer(for: $0) } ?? self.herdrServers[0]
+                return try self.herdrClient(for: server)
+            }
+        }
+        return MeetingRecorderController(uploader: uploader, recordingsDirectory: dir)
+    }()
     /// The clock (tests set it).
     var now: () -> Date = { .now }
     /// Waits before a user's turn that never left the Mac is sent again (none in tests unless a test sets them), and the
@@ -254,9 +353,13 @@ import UserNotifications
     /// Tests that do not look at bursts run with `.zero`, so their sends go out at once.
     /// The last 200 flushed bursts (rows and how each went), for tests; the same facts go to the unified log.
     var burstLog: [(rows: Int, outcome: BurstOutcome)] = []
-    var burstQuiet: Duration = TestRunGuard.isTestRun ? .zero : .seconds(2)
+    var burstQuiet: Duration = TestRunGuard.isTestRun ? .zero : .seconds(5)
+    /// How long a held burst waits while the person is actively typing or attaching a follow-up in the composer.
+    var burstTypingQuiet: Duration = TestRunGuard.isTestRun ? .zero : .seconds(8)
     /// How long a message about to start waits for its acknowledgement sentence (`AppStore+QuickAck.swift`).
     var forwardWait: Duration = QuickAck.forwardWait
+    /// Queued prompt-server claims that have already run their immediate first check and now poll on a 2s interval.
+    var promptQueueChecked: Set<UUID> = []
     let turns = TurnBook(); var autosaveInterval: Duration = .seconds(2); var connectivity: (any ConnectivitySource)?
     /// The summaries being made for imported bots' handoffs (`AppStore+GrokHandoff.swift`).
     let grokHandoffs = GrokHandoffBook()
@@ -324,6 +427,9 @@ import UserNotifications
         let directory = storeURL?.deletingLastPathComponent() ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appending(path: "AgentApp", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true); fileURL = storeURL ?? directory.appending(path: "store.json")
         storeWriter = StoreWriter(url: fileURL)
+        workspaceSelection.onDisplayZoneSync = { [weak self] in
+            self?.syncWorkspaceDisplayZone()
+        }
         if autoStart, !TestRunGuard.isTestRun { saveDelay = .seconds(2) }
         var liveStoreIsHealthy = false
         if !readOnly, !demoMode, storeURL == nil || exclusiveWriter {
@@ -384,9 +490,46 @@ import UserNotifications
         }
         // A fresh install starts empty; the setup window or "Look around with sample agents" fills it.
         if !demoMode, !readOnly, persistenceEnabled { migrateSampleBots(); migrateRetiredGeminiTemplates(); migrateToOneServer(); restoreLedger() }
+        if persistenceEnabled { restoreInspectorPreferences() }
         selectVisibleChat()
+        syncWorkspaceDisplayZone()
         launchWorkEnabled = !demoMode && autoStart
         if connectivity != nil { listenForConnectivity() }
+    }
+
+    private func restoreInspectorPreferences() {
+        guard persistenceEnabled else { return }
+        restoringInspectorPreferences = true
+        defer { restoringInspectorPreferences = false }
+        if let raw = defaults.string(forKey: Self.inspectorTabKey), let tab = AgentInfoTab.fromPersisted(raw) {
+            infoTab = tab
+            if raw != tab.rawValue { defaults.set(tab.rawValue, forKey: Self.inspectorTabKey) }
+        }
+        if defaults.object(forKey: Self.inspectorVisibleKey) != nil {
+            inspectorVisibilityChoice = defaults.bool(forKey: Self.inspectorVisibleKey)
+        }
+        if let raw = defaults.string(forKey: Self.inspectorTodosScopeKey), let scope = InspectorTodosScope(rawValue: raw) {
+            inspectorTodosScope = scope
+        }
+    }
+
+    private func persistInspectorTab() {
+        guard persistenceEnabled, !restoringInspectorPreferences else { return }
+        defaults.set(infoTab.rawValue, forKey: Self.inspectorTabKey)
+    }
+
+    private func persistInspectorVisibility() {
+        guard persistenceEnabled, !restoringInspectorPreferences else { return }
+        if let choice = inspectorVisibilityChoice {
+            defaults.set(choice, forKey: Self.inspectorVisibleKey)
+        } else {
+            defaults.removeObject(forKey: Self.inspectorVisibleKey)
+        }
+    }
+
+    private func persistInspectorTodosScope() {
+        guard persistenceEnabled, !restoringInspectorPreferences else { return }
+        defaults.set(inspectorTodosScope.rawValue, forKey: Self.inspectorTodosScopeKey)
     }
 
     func pruneExpiredInboxDecisions() {
@@ -773,11 +916,6 @@ import UserNotifications
         saveNow().map { .unavailable("Could not save this message in chat history. \($0)") }
     }
 
-    func notifyIfNeeded(bot: Bot, message: String) {
-        guard !SilentReply.isSilent(message), Bundle.main.bundleIdentifier != nil, bot.notificationsEnabled, UserDefaults.standard.bool(forKey: "notifications"), let app = NSApp, !app.isActive else { return }
-        let content = UNMutableNotificationContent(); content.title = bot.name; content.body = String(message.prefix(140)); content.sound = .default
-        UNUserNotificationCenter.current().add(.init(identifier: UUID().uuidString, content: content, trigger: nil))
-    }
     func backend(for bot: Bot) throws -> any AgentBackend {
         if let backendFactory { return try backendFactory(bot) }
         switch bot.backend {

@@ -60,7 +60,7 @@ BOX_IP="$(hostname -i | tr ' ' '\n' | grep -E '^[0-9]+\.' | head -1)"
 Xvnc :1 -geometry 1280x800 -depth 24 -nolisten tcp -auth "$XAUTHORITY" \
   -rfbport 5901 -interface "$BOX_IP" -UseIPv6=0 \
   -SecurityTypes None -AlwaysShared=1 \
-  -AcceptCutText=0 -SendCutText=0 -SetPrimary=0 -SendPrimary=0 \
+  -AcceptCutText=1 -SendCutText=1 -SetPrimary=0 -SendPrimary=0 \
   -FrameRate=60 -CompareFB=2 &
 pids+=($!)
 for _ in $(seq 1 600); do
@@ -68,6 +68,34 @@ for _ in $(seq 1 600); do
   sleep 0.1
 done
 [ -S /tmp/.X11-unix/X1 ] || { echo "box-init: Xvnc did not open its display within 60 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
+
+# Start a minimal EWMH window manager (Openbox) before Chrome so Chrome's native UI bubbles
+# ("Save password?", "Update password", permission prompts, translate, autofill) and OAuth popups
+# stay raised above the maximized browser window, inside 1280x800, and accept clicks/Escape cleanly.
+# Openbox is started again whenever it exits so a transient WM crash does not kill the box via `wait -n`.
+run_openbox() {
+  local quick=0 started child=""
+  trap '[ -n "$child" ] && kill "$child" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT
+  while :; do
+    started=$SECONDS
+    openbox --config-file /opt/swarmhub/openbox-rc.xml &
+    child=$!
+    wait "$child"
+    echo "box-init: Openbox exited ($?), starting it again" >&2
+    if (( SECONDS - started < 10 )); then quick=$((quick + 1)); else quick=0; fi
+    if (( quick >= 5 )); then
+      echo "box-init: Openbox keeps exiting at start" >&2
+      exit 1
+    fi
+    sleep 0.5
+  done
+}
+run_openbox &
+pids+=($!)
+for _ in $(seq 1 50); do
+  xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id #' && break
+  sleep 0.1
+done
 
 CHROME_FLAGS=(
   --user-data-dir=/profile
@@ -182,8 +210,8 @@ done
 socat TCP-LISTEN:5902,bind="$BOX_IP",range="$DOOR_IP"/32,fork,reuseaddr \
   EXEC:"node --no-warnings /opt/swarmhub/mcp-proxy.mjs" &
 # mcp-proxy wraps `playwright-mcp --caps vision --cdp-endpoint http://127.0.0.1:9223` and adds
-# `browser_fill_saved_login` and `browser_narrate`. `--caps vision` adds the mouse tools,
-# browser_mouse_wheel among them: it scrolls the panel under the mouse (a sidebar menu).
+# `browser_fill_saved_login`, `browser_narrate`, `browser_list_files`, `browser_screen_snapshot`,
+# and `browser_chrome_ui_action`. `--caps vision` adds the mouse tools, browser_mouse_wheel among them.
 pids+=($!)
 
 wait -n

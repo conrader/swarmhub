@@ -82,6 +82,7 @@ struct HerdrVaultPrompts: ViewModifier {
             for await result in group {
                 guard let (server, requests) = result, !Task.isCancelled,
                       store.herdrServer(id: server.id) == server else { continue }
+                store.notifyVaultRequestsIfNew(requests, serverID: server.id)
                 let prompts = requests.map { Prompt(server: server, request: $0) }
                 let seen = Set(prompts.map(\.id))
                 resolved[server.id]?.formIntersection(seen)

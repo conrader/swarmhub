@@ -162,7 +162,8 @@ extension AppStore {
 
     /// A pin only needs a full-width parent row if there is something to unfold.
     func sidebarSessionGroups(for bot: Bot, roots: [HerdrHelperParent]) -> [SidebarSessionGroup] {
-        Self.sortedSidebarRoots(roots).compactMap { root in
+        guard !roots.isEmpty else { return [] }
+        return Self.sortedSidebarRoots(roots).compactMap { root in
             var rows = sidebarRows(under: root, for: bot, includeNestedFolds: !sessionsExpanded(for: bot))
             if showOnlyAttention { rows = Self.unfinishedSessions(rows) }
             return rows.isEmpty ? nil : SidebarSessionGroup(id: root, rows: rows)

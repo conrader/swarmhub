@@ -55,6 +55,8 @@ extension HerdrClient {
             var page: RoutinePage? = nil
             let journal: Int?
             let message: Exchange?
+            var replyToId: Int? = nil
+            var replyToExcerpt: String? = nil
         }
         let items: [Entry]
         let more: Bool

@@ -127,6 +127,10 @@ struct WorkspaceAPI: Sendable {
         return try await get(path)
     }
 
+    func draftPreview(_ session: SessionRef) async throws -> DraftPreview {
+        try await get("/api/history/\(Self.segment(session.core))/\(Self.segment(session.address))/\(session.createdMs)/draft", timeout: 8)
+    }
+
     func botHistory(bot: String, after: Int? = nil, limit: Int = 200) async throws -> BotHistory {
         var path = "/api/bots/history?limit=\(limit)"
         if !bot.isEmpty { path += "&bot=\(Self.segment(bot))" }
@@ -155,6 +159,7 @@ struct WorkspaceAPI: Sendable {
     /// Which bot holds the server's Browser Box (`GET /api/browser-box/bot`); a server without the route has none.
     func browserBot() async throws -> BrowserHolder { try await get("/api/browser-box/bot") }
     func approvals() async throws -> Approvals { try await get("/api/approvals?pending_only=true") }
+    func fleetTodos() async throws -> FleetTodosSnapshot { try await get("/api/fleet/todos") }
 
     // MARK: Acting
 
@@ -166,11 +171,37 @@ struct WorkspaceAPI: Sendable {
         let _: Empty = try await post("/api/approvals/\(Self.segment(id))", json: decision)
     }
 
-    func message(_ agent: Agent, core: String, text: String) async throws -> MessageReceipt {
-        let body = try JSONSerialization.data(withJSONObject: ["text": text, "expected_core": core])
-        let path = "/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/messages"
+    func multipartRequest(_ path: String, messageJSON: Data, files: [TaskAttachment], timeout: TimeInterval = 180) -> URLRequest {
+        let boundary = UUID().uuidString
+        var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\n".utf8)
+        body.append(messageJSON)
+        for file in files {
+            let mime = file.mime.range(of: #"^[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+$"#, options: .regularExpression) != nil
+                ? file.mime : "application/octet-stream"
+            body.append(Data("\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(file.uploadName)\"\r\nContent-Type: \(mime)\r\n\r\n".utf8))
+            body.append(file.data)
+        }
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        var upload = request(path, method: "POST", body: body, timeout: timeout)
+        upload.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        return upload
+    }
+
+    func message(_ agent: Agent, core: String, text: String, files: [TaskAttachment] = []) async throws -> MessageReceipt {
+        let effectiveText = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !files.isEmpty
+            ? TaskAttachment.emptyTextFallback
+            : text
+        let body = try JSONSerialization.data(withJSONObject: ["text": effectiveText, "expected_core": core])
+        let basePath = "/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/messages"
+        let req: URLRequest
+        if files.isEmpty {
+            req = request(basePath, method: "POST", body: body, timeout: 180)
+        } else {
+            try TaskAttachment.validate(files)
+            req = multipartRequest(basePath + "/with-files", messageJSON: body, files: files, timeout: 180)
+        }
         // Held sends can wait 75 seconds on the server before typing begins.
-        let (data, status) = try await response(for: request(path, method: "POST", body: body, timeout: 180), sendingTask: true)
+        let (data, status) = try await response(for: req, sendingTask: true)
         if status == 202 {
             var receipt = (try? decode(data, as: MessageReceipt.self)) ?? MessageReceipt()
             receipt.queued = true
@@ -180,20 +211,50 @@ struct WorkspaceAPI: Sendable {
     }
 
     /// Starts an agent; `body` is the JSON of `MobileStore.launchBody`.
-    func launch(_ body: Data) async throws -> Launched {
-        let (data, _) = try await response(for: request("/api/agents", method: "POST", body: body, timeout: 180), sendingTask: true)
+    func launch(_ body: Data, files: [TaskAttachment] = []) async throws -> Launched {
+        let req: URLRequest
+        if files.isEmpty {
+            req = request("/api/agents", method: "POST", body: body, timeout: 180)
+        } else {
+            try TaskAttachment.validate(files)
+            req = multipartRequest("/api/agents/with-files", messageJSON: body, files: files, timeout: 180)
+        }
+        let (data, _) = try await response(for: req, sendingTask: true)
         return try decode(data, as: Launched.self)
     }
 
     func changeMission(bot: String, _ action: String) async throws {
         let _: Empty = try await post("/api/bots/\(Self.segment(bot))/mission/\(action)", json: [String: String]())
     }
+
+    func closePromise(botID: String, promiseID: Int, state: String = "done") async throws {
+        let _: Empty = try await post("/api/bots/\(Self.segment(botID))/promises/\(promiseID)/close", json: ["state": state])
+    }
+
+    enum InterruptOutcome: String, Sendable, Equatable {
+        case stopped
+        case stillWorking
+        case unconfirmed
+    }
+
+    func interrupt(_ agent: Agent) async throws -> InterruptOutcome {
+        struct Outcome: Decodable { let outcome: String? }
+        let result: Outcome = try await post(
+            "/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/interrupt",
+            json: [String: String]()
+        )
+        switch result.outcome {
+        case "stopped", "exited": return .stopped
+        case "still_working": return .stillWorking
+        default: return .unconfirmed
+        }
+    }
 }
 
 // MARK: - What the server sends
 
-struct Workspace: Decodable, Sendable {
-    struct Bridge: Decodable, Sendable { let version: String }
+struct Workspace: Decodable, Sendable, Equatable {
+    struct Bridge: Decodable, Sendable, Equatable { let version: String }
     struct Template: Decodable, Sendable, Equatable {
         let name: String
         var error: String? = nil
@@ -211,8 +272,8 @@ struct Workspace: Decodable, Sendable {
 
     var codejobs: [CodejobActivity.Job] { codejobActivity?.hosts?.flatMap(\.jobs) ?? [] }
 
-    struct CodejobActivity: Decodable, Sendable {
-        struct Host: Decodable, Sendable { let host: String; var jobs: [Job] = [] }
+    struct CodejobActivity: Decodable, Sendable, Equatable {
+        struct Host: Decodable, Sendable, Equatable { let host: String; var jobs: [Job] = [] }
         struct Job: Decodable, Sendable, Equatable {
             let owner: String
             let job: String
@@ -285,6 +346,12 @@ struct Profile: Decodable, Sendable {
     var sessions: [SessionRef] = []
 }
 
+struct HistoryTaskFile: Decodable, Sendable, Equatable, Identifiable {
+    let id: Int
+    let name: String
+    let bytes: Int
+}
+
 struct HistoryPage: Decodable, Sendable, Equatable {
     struct Item: Decodable, Sendable, Equatable, Identifiable {
         let id: Int
@@ -293,6 +360,11 @@ struct HistoryPage: Decodable, Sendable, Equatable {
         let text: String
         let atMs: Int64
         var detail: String? = nil
+        var replyToId: Int? = nil
+        var replyToExcerpt: String? = nil
+        var replyToIds: [Int]? = nil
+        var answerId: Int? = nil
+        var files: [HistoryTaskFile]? = nil
     }
     let items: [Item]
     let before: Int?

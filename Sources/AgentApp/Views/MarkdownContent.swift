@@ -4,8 +4,7 @@ import SwiftUI
 /// Assistant Markdown with inline cards: choices, drafts, link pills and images (see `ChatCardParser`); swarmhub blocks read
 /// as one folded line each (P51).
 struct MarkdownContent: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject private var updates = SoftwareUpdateModel.shared
+    @Environment(\.appStoreRef) private var storeRef
     @ObservedObject var message: ChatMessage
     /// Where the cards answer; nil (renders) shows them without actions.
     var actionTarget: ConversationActionTarget? = nil
@@ -28,37 +27,23 @@ struct MarkdownContent: View {
                 switch block {
                 case .markdown(let text):
                     ProseBlock(text: text, rendered: rendered.prose, parsedLinks: rendered.links, replyID: message.id, helperMedia: helperMedia, published: helperMedia?.published ?? message.publishedResults,
-                               localMedia: helperMedia.map { $0.server.kind == .local } ?? store.replyMediaIsOnThisMac(message, target: actionTarget),
-                               linkedFiles: helperMedia == nil ? store.linkedFiles(message, target: actionTarget) : nil)
+                               localMedia: helperMedia.map { $0.server.kind == .local } ?? storeRef?.store.replyMediaIsOnThisMac(message, target: actionTarget) ?? false,
+                               linkedFiles: helperMedia == nil ? storeRef?.store.linkedFiles(message, target: actionTarget) : nil)
                 case .code(_, let body):
                     if let run = rendered.run { CodeBlock(code: body, run: run) }
-                case .choices(let prompt, let options, let fallback, let recommended):
-                    let key = "picked.\(index)"
-                    let status = actionTarget.map { store.choiceStatus(message, target: $0, key: key, binary: ChoiceReply.isYesNo(options)) }
-                    let closed = index >= 0 ? actionTarget.flatMap { store.choiceClosure(message, target: $0, key: key) } : nil
-                    ChoicesCard(prompt: prompt, promptRun: rendered.run, options: options.map { ChatChoiceOption(label: $0, reply: $0) }, picked: status?.picked ?? message.metadata[key],
-                                enabled: index >= 0 && status?.enabled == true, recommended: ChoiceFallback.marked(recommended, serverLevel: store.serverLevel(actionTarget, updates: updates)), fallback: fallback.map { ChoicesCard.Fallback(choice: $0, posted: ChoiceFallback.posted(message), applied: store.serverAnswersChoiceDefaults(actionTarget, updates: updates)) },
-                                closed: closed, askAgain: actionTarget.flatMap { target -> (() -> Void)? in store.askedChoiceAgain(message, target: target, key: key) ? nil : { store.askChoiceAgain(target: target, source: message, key: key, question: ChoiceLifecycle.questions(in: message.content)[key] ?? prompt) } }) { answer in
-                        guard let actionTarget else { return }
-                        store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
-                                                expected: block, choice: answer, shownContent: shownContent)
-                    }
+                case .choices(let prompt, let options, _, let recommended):
+                    MarkdownChoicesCard(message: message, actionTarget: actionTarget, index: index, block: block,
+                                        prompt: prompt, promptRun: rendered.run, options: options,
+                                        recommended: recommended, shownContent: shownContent)
                 case .multiChoices(let prompt, let options):
-                    MultipleChoiceCard(prompt: prompt, promptRun: rendered.run, options: options, picked: message.metadata["picked.\(index)"],
-                        enabled: index >= 0 && actionTarget.map { store.choiceStatus(message, target: $0, key: "picked.\(index)", binary: false).enabled } == true,
-                        closed: index >= 0 ? actionTarget.flatMap { store.choiceClosure(message, target: $0, key: "picked.\(index)") } : nil) { answer in
-                        guard let actionTarget else { return }
-                        store.performCardAction(target: actionTarget, sourceID: message.id, index: index, expected: block, choice: answer, shownContent: shownContent)
-                    }.id(options)
+                    MarkdownMultiChoicesCard(message: message, actionTarget: actionTarget, index: index, block: block,
+                                             prompt: prompt, promptRun: rendered.run, options: options,
+                                             shownContent: shownContent)
+                        .id(options)
                 case .pageDraft(let draft):
-                    let key = "pageReview.\(index)"
-                    let status = actionTarget.map { store.choiceStatus(message, target: $0, key: key, binary: false) }
-                    PageDraftCard(draft: draft, title: rendered.run, prose: rendered.prose, canShorten: message.metadata[SampleWalkthrough.draftMarker] != "short", picked: status?.picked ?? message.metadata[key],
-                                  enabled: index >= 0 && !message.isStreaming && status?.enabled == true) { decision in
-                        guard let actionTarget else { return }
-                        store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
-                                                expected: block, pageDecision: decision, shownContent: shownContent)
-                    }
+                    MarkdownPageDraftCard(message: message, actionTarget: actionTarget, index: index, block: block,
+                                          draft: draft, title: rendered.run, prose: rendered.prose,
+                                          shownContent: shownContent)
                 case .draft(let draft):
                     DraftCardView(message: message, target: actionTarget, index: index, draft: draft, shownContent: shownContent).id(draft)
                 case .image(let alt, let url):
@@ -73,6 +58,136 @@ struct MarkdownContent: View {
     }
 }
 
+private struct MarkdownChoicesCard: View {
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget?
+    let index: Int
+    let block: ChatBlock
+    let prompt: String
+    let promptRun: TranscriptText.Run?
+    let options: [String]
+    let recommended: String?
+    let shownContent: String
+
+    var body: some View {
+        StoreAware { relay in
+            MarkdownChoicesCardBody(store: relay.store, message: message, actionTarget: actionTarget, index: index, block: block,
+                                    prompt: prompt, promptRun: promptRun, options: options, recommended: recommended, shownContent: shownContent)
+        }
+    }
+}
+
+private struct MarkdownChoicesCardBody: View {
+    let store: AppStore
+    @ObservedObject private var updates = SoftwareUpdateModel.shared
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget?
+    let index: Int
+    let block: ChatBlock
+    let prompt: String
+    let promptRun: TranscriptText.Run?
+    let options: [String]
+    let recommended: String?
+    let shownContent: String
+
+    var body: some View {
+        let key = "picked.\(index)"
+        let state = actionTarget.map { store.choiceState(message, target: $0, key: key, binary: ChoiceReply.isYesNo(options)) }
+        let picked = state?.picked ?? message.metadata[key]
+        let closed = index >= 0 ? state?.closed : nil
+        let canAskAgain = picked == nil && closed?.asksAgain == true
+        ChoicesCard(prompt: prompt, promptRun: promptRun, options: options.map { ChatChoiceOption(label: $0, reply: $0) }, picked: picked,
+                    enabled: index >= 0 && state?.enabled == true, recommended: ChoiceFallback.marked(recommended, serverLevel: store.serverLevel(actionTarget, updates: updates)),
+                    closed: closed, askAgain: canAskAgain ? actionTarget.flatMap { target -> (() -> Void)? in store.askedChoiceAgain(message, target: target, key: key) ? nil : { store.askChoiceAgain(target: target, source: message, key: key, question: ChoiceLifecycle.questions(in: message.content)[key] ?? prompt) } } : nil) { answer in
+            guard let actionTarget else { return }
+            store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
+                                    expected: block, choice: answer, shownContent: shownContent)
+        }
+    }
+}
+
+private struct MarkdownMultiChoicesCard: View {
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget?
+    let index: Int
+    let block: ChatBlock
+    let prompt: String
+    let promptRun: TranscriptText.Run?
+    let options: [String]
+    let shownContent: String
+
+    var body: some View {
+        StoreAware { relay in
+            MarkdownMultiChoicesCardBody(store: relay.store, message: message, actionTarget: actionTarget, index: index,
+                                         block: block, prompt: prompt, promptRun: promptRun, options: options, shownContent: shownContent)
+        }
+    }
+}
+
+private struct MarkdownMultiChoicesCardBody: View {
+    let store: AppStore
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget?
+    let index: Int
+    let block: ChatBlock
+    let prompt: String
+    let promptRun: TranscriptText.Run?
+    let options: [String]
+    let shownContent: String
+
+    var body: some View {
+        let key = "picked.\(index)"
+        let state = index >= 0 ? actionTarget.map { store.choiceState(message, target: $0, key: key, binary: false) } : nil
+        MultipleChoiceCard(prompt: prompt, promptRun: promptRun, options: options, picked: message.metadata[key],
+                           enabled: state?.enabled == true,
+                           closed: state?.closed) { answer in
+            guard let actionTarget else { return }
+            store.performCardAction(target: actionTarget, sourceID: message.id, index: index, expected: block, choice: answer, shownContent: shownContent)
+        }
+    }
+}
+
+private struct MarkdownPageDraftCard: View {
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget?
+    let index: Int
+    let block: ChatBlock
+    let draft: PageDraft
+    let title: TranscriptText.Run?
+    let prose: [TranscriptText.Prose]
+    let shownContent: String
+
+    var body: some View {
+        StoreAware { relay in
+            MarkdownPageDraftCardBody(store: relay.store, message: message, actionTarget: actionTarget, index: index,
+                                      block: block, draft: draft, title: title, prose: prose, shownContent: shownContent)
+        }
+    }
+}
+
+private struct MarkdownPageDraftCardBody: View {
+    let store: AppStore
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget?
+    let index: Int
+    let block: ChatBlock
+    let draft: PageDraft
+    let title: TranscriptText.Run?
+    let prose: [TranscriptText.Prose]
+    let shownContent: String
+
+    var body: some View {
+        let key = "pageReview.\(index)"
+        let status = actionTarget.map { store.choiceStatus(message, target: $0, key: key, binary: false) }
+        PageDraftCard(draft: draft, title: title, prose: prose, canShorten: message.metadata[SampleWalkthrough.draftMarker] != "short", picked: status?.picked ?? message.metadata[key],
+                      enabled: index >= 0 && !message.isStreaming && status?.enabled == true) { decision in
+            guard let actionTarget else { return }
+            store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
+                                    expected: block, pageDecision: decision, shownContent: shownContent)
+        }
+    }
+}
+
 struct ProseBlock: View {
     let text: String
     var rendered: [TranscriptText.Prose]? = nil
@@ -83,7 +198,7 @@ struct ProseBlock: View {
     var localMedia = false
     /// Where a remote bot's server sends files this reply only linked to (from that bot's own folder).
     var linkedFiles: LinkedBotFiles? = nil
-    @EnvironmentObject private var store: AppStore
+    @Environment(\.appStoreRef) private var storeRef
     @State private var selectedMedia: ReplyMediaLink?
     /// A linked path on a remote bot's machine this Mac cannot open: the name, and the server's reason when it refused.
     @State private var serverOnlyFile: (name: String, reason: String?)?
@@ -188,6 +303,7 @@ extension ProseBlock {
         openingLinked = file
         openingTask = Task { @MainActor in
             do {
+                guard let store = storeRef?.store else { return }
                 let data = try await store.linkedBotFile(file)
                 try Task.checkCancellation()
                 linkedFile = LinkedFilePreview(file: file, local: try PublishedLocalFile(data: data, title: file.name))
@@ -419,10 +535,6 @@ struct ChoicesCard: View {
     let enabled: Bool
     /// The option the bot recommends (`recommended:` in the fence): marked on its button.
     var recommended: String? = nil
-    /// The card's default, when the card came, and whether its server sends the default by itself: shown while the
-    /// card is open, with the time left only where the server keeps that promise.
-    struct Fallback { let choice: ChoiceFallback; let posted: Date; let applied: Bool }
-    var fallback: Fallback? = nil
     /// Why the card no longer waits for the person (`ChoiceLifecycle`): shown greyed out, its buttons inert, with the
     /// reason in small text; an out-of-date one offers to ask its question again.
     var closed: ChoiceClosure? = nil
@@ -463,20 +575,6 @@ struct ChoicesCard: View {
                 Label(picked, systemImage: "checkmark")
             }
             if enabled && !options.contains(where: isOther) { optionButton("Other", action: openOther) }
-            if enabled, let fallback {
-                if fallback.choice.needsConsent {
-                    Label(fallback.choice.consentNotice, systemImage: "hand.raised")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else if fallback.applied {
-                    TimelineView(.periodic(from: .now, by: 30)) { context in
-                        Label(fallback.choice.notice(posted: fallback.posted, now: context.date), systemImage: "clock")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                } else {
-                    Label(fallback.choice.unappliedNotice, systemImage: "clock.badge.questionmark")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
             if enabled && writingOther {
                 HStack {
                     TextField("Write your reply", text: $other)
@@ -519,10 +617,21 @@ struct ClosedChoiceReason: View {
     let closure: ChoiceClosure
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            Label(closure.reason(now: context.date), systemImage: "clock.badge.xmark")
-                .font(.caption).foregroundStyle(.secondary)
+        Group {
+            if case .outOfDate = closure {
+                // Only `.outOfDate` depends on current time; align all out-of-date cards to one shared minute boundary.
+                TimelineView(.periodic(from: Date(timeIntervalSinceReferenceDate: 0), by: 60)) { context in
+                    label(now: context.date)
+                }
+            } else {
+                label(now: .now)
+            }
         }.accessibilityIdentifier("choice.closed")
+    }
+
+    private func label(now: Date) -> some View {
+        Label(closure.reason(now: now), systemImage: "clock.badge.xmark")
+            .font(.caption).foregroundStyle(.secondary)
     }
 }
 
@@ -604,8 +713,12 @@ struct DraftCardSendControl: Equatable {
     let buttonTitle: String
 
     let status: String?
+    var closure: ChoiceClosure? = nil
 
-    @MainActor static func resolve(store: AppStore, message: ChatMessage, target: ConversationActionTarget?, index: Int, email: Bool = false) -> Self {
+    @MainActor static func resolve(store: AppStore, message: ChatMessage, target: ConversationActionTarget?, index: Int, email: Bool = false, inbound: Bool = false) -> Self {
+        if inbound {
+            return Self(canEdit: false, canSend: false, buttonTitle: "Send", status: nil)
+        }
         let key = "draftSent.\(index)"
         let destination = target.flatMap(store.actionConversation)
         if let sent = message.metadata[key] {
@@ -617,6 +730,16 @@ struct DraftCardSendControl: Equatable {
             let simulation = queued || sent == "edited" ? nil : message.metadata["draftSimulation.\(index)"]
             return Self(canEdit: false, canSend: false, buttonTitle: title, status: simulation ?? "\(title) \(detail)")
         }
+        if let closure = ChoiceLifecycle.draftClosure(for: message, key: key) {
+            let title = switch closure {
+            case .withdrawn: "Cancelled"
+            case .answered: "Sent"
+            case .outOfDate: "Out of date"
+            default: "Closed"
+            }
+            let status = closure == .answered ? "Sent" : closure.reason(now: store.now())
+            return Self(canEdit: false, canSend: false, buttonTitle: title, status: status, closure: closure)
+        }
         let enabled = destination.map { store.canSendDraft(message, at: index, bot: $0.0, in: $0.1) } ?? false
         return Self(canEdit: enabled, canSend: enabled && !email, buttonTitle: "Send",
                     status: email ? "Signed workspace approval required" : nil)
@@ -624,7 +747,22 @@ struct DraftCardSendControl: Equatable {
 }
 
 struct DraftCardView: View {
-    @EnvironmentObject private var store: AppStore
+    let message: ChatMessage
+    let target: ConversationActionTarget?
+    let index: Int
+    let draft: DraftCard
+    let shownContent: String
+
+    var body: some View {
+        StoreAware { relay in
+            DraftCardViewBody(store: relay.store, message: message, target: target, index: index, draft: draft, shownContent: shownContent)
+        }
+    }
+}
+
+private struct DraftCardViewBody: View {
+    let store: AppStore
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var message: ChatMessage
     let target: ConversationActionTarget?
     let index: Int
@@ -636,7 +774,8 @@ struct DraftCardView: View {
     }
     @State private var isEditing = false
 
-    init(message: ChatMessage, target: ConversationActionTarget?, index: Int, draft: DraftCard, shownContent: String) {
+    init(store: AppStore, message: ChatMessage, target: ConversationActionTarget?, index: Int, draft: DraftCard, shownContent: String) {
+        self.store = store
         self.message = message
         self.target = target
         self.index = index
@@ -645,79 +784,156 @@ struct DraftCardView: View {
         _edits = State(initialValue: draft)
     }
 
-    private func title(_ current: DraftCard) -> String {
-        if current.isEmail { return "Review email" }
-        if let channel = current.channel { return "Review \(channel)" }
-        return "Review message"
+    private func channelTitle(_ current: DraftCard, brand: ChannelBrand) -> String {
+        if let channel = current.channel?.trimmingCharacters(in: .whitespacesAndNewlines), !channel.isEmpty {
+            if brand == .gmail && channel.caseInsensitiveCompare("Email") == .orderedSame {
+                return "Gmail"
+            }
+            return channel
+        }
+        return brand.displayName
     }
-    private func channelDetail(_ current: DraftCard) -> String? {
-        guard let channel = current.channel, current.isEmail, channel.caseInsensitiveCompare("Email") != .orderedSame else { return nil }
+
+    private func directionSubtitle(_ current: DraftCard, brand: ChannelBrand) -> String {
+        if current.isInbound { return "Inbound message" }
+        if current.isEmail { return "Email preview" }
+        return brand.isKnownIntegration ? "Outbound \(brand.displayName) draft" : "Outbound draft"
+    }
+
+    private func channelDetail(_ current: DraftCard, brand: ChannelBrand) -> String? {
+        guard let channel = current.channel, current.isEmail,
+              channel.caseInsensitiveCompare("Email") != .orderedSame,
+              channel.caseInsensitiveCompare(brand.displayName) != .orderedSame else { return nil }
         return channel
     }
 
     var body: some View {
         let current = self.current
+        let brand = ChannelBrand.detect(channel: current.channel, from: current.from, isEmail: current.isEmail)
+        let isInbound = draft.isInbound || current.isInbound
         let sendControl = DraftCardSendControl.resolve(store: store, message: message, target: target, index: index,
-                                                       email: draft.isEmail || current.isEmail)
-        let channelDetail = channelDetail(current)
+                                                       email: draft.isEmail || current.isEmail, inbound: isInbound)
+        let channelDetail = channelDetail(current, brand: brand)
         let editing = isEditing && sendControl.canEdit
+        let dimmedClosed = sendControl.closure != nil && sendControl.closure != .answered
+        let showMetadata = editing || current.isEmail || current.from != nil || current.to != nil
+            || current.subject != nil || channelDetail != nil || brand.isKnownIntegration
+
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Label(title(current), systemImage: current.isEmail ? "envelope" : "bubble.left.and.text.bubble.right")
-                    .font(.callout.weight(.semibold))
-                Spacer()
-                if sendControl.canEdit {
-                    if current != draft {
-                        Button("Reset") { edits = draft }.buttonStyle(.link)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    ChannelBadge(brand: brand, size: 24)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(verbatim: channelTitle(current, brand: brand))
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(brand.isKnownIntegration ? brand.accentColor : .primary)
+                        Text(directionSubtitle(current, brand: brand))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
-                    Button(isEditing ? "Done editing" : "Edit") { isEditing.toggle() }
-                        .buttonStyle(.appleSecondary)
-                        .controlSize(.small)
-                }
-            }.padding(12)
-            if editing || current.isEmail || current.to != nil || current.subject != nil || channelDetail != nil {
-                Divider()
-                VStack(alignment: .leading, spacing: 6) {
-                    if current.isEmail {
-                        LabeledContent("From") { Text(current.from.map { "Requested: \($0)" } ?? "Awaiting verification") }
-                    }
-                    if let channelDetail { LabeledContent("Channel") { Text(channelDetail) } }
-                    if editing {
-                        LabeledContent("To") { TextField("To", text: field(\.to)).labelsHidden() }
-                        if current.isEmail {
-                            LabeledContent("Subject") { TextField("Subject", text: field(\.subject)).labelsHidden() }
+                    Spacer()
+                    if sendControl.canEdit {
+                        if current != draft {
+                            Button("Reset") { edits = draft }.buttonStyle(.link)
                         }
-                    } else {
-                        if let to = current.to { LabeledContent("To") { Text(to) } }
-                        if let subject = current.subject { LabeledContent("Subject") { Text(subject).fontWeight(.medium) } }
+                        Button(isEditing ? "Done editing" : "Edit") { isEditing.toggle() }
+                            .buttonStyle(.appleSecondary)
+                            .controlSize(.small)
+                    } else if sendControl.closure != nil {
+                        Text(sendControl.buttonTitle)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(AppColor.raised, in: Capsule())
                     }
-                }.font(.caption).padding(12)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(brand.headerTint(for: colorScheme))
+
+                if showMetadata {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        if current.isEmail {
+                            LabeledContent("From") { Text(current.from.map { "Requested: \($0)" } ?? "Awaiting verification") }
+                        } else if editing {
+                            LabeledContent("From") { TextField("Sender / account", text: field(\.from)).labelsHidden() }
+                        } else if let from = current.from {
+                            LabeledContent("From") { Text(from).fontWeight(.medium) }
+                        } else if brand.isKnownIntegration {
+                            LabeledContent("From") {
+                                Text("\(channelTitle(current, brand: brand)) (default account)")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if let channelDetail { LabeledContent("Channel") { Text(channelDetail) } }
+                        if editing {
+                            LabeledContent("To") { TextField("To", text: field(\.to)).labelsHidden() }
+                            if current.isEmail {
+                                LabeledContent("Subject") { TextField("Subject", text: field(\.subject)).labelsHidden() }
+                            }
+                        } else {
+                            if let to = current.to { LabeledContent("To") { Text(to).fontWeight(.medium) } }
+                            if let subject = current.subject { LabeledContent("Subject") { Text(subject).fontWeight(.medium) } }
+                        }
+                    }.font(.caption).padding(12)
+                }
+                Divider()
+                if editing {
+                    TextEditor(text: $edits.body)
+                        .accessibilityLabel("Body")
+                        .font(.callout)
+                        .scrollContentBackground(.hidden)
+                        .padding(6)
+                        .frame(height: 140)
+                        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 6))
+                        .padding(12)
+                } else {
+                    Text(verbatim: current.body).font(.callout).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).padding(12)
+                }
             }
-            Divider()
-            if editing {
-                TextEditor(text: $edits.body)
-                    .accessibilityLabel("Body")
-                    .font(.callout)
-                    .scrollContentBackground(.hidden)
-                    .padding(6)
-                    .frame(height: 140)
-                    .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 6))
-                    .padding(12)
-            } else {
-                Text(verbatim: current.body).font(.callout).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).padding(12)
-            }
+            .opacity(dimmedClosed ? 0.65 : 1)
             Divider()
             HStack {
                 if let status = sendControl.status {
-                    Text(status).font(.caption).foregroundStyle(.secondary)
+                    if let closure = sendControl.closure {
+                        Label(status, systemImage: closure == .answered ? "checkmark.circle" : "clock.badge.xmark")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(status).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 CopyButton(text: current.copyText, subject: "draft", iconOnly: false)
-                Button(sendControl.buttonTitle, action: send)
-                    .buttonStyle(NeutralPrimaryButtonStyle())
-                    .disabled(!sendControl.canSend)
+                if !isInbound && sendControl.closure == nil {
+                    if sendControl.canSend && brand.isKnownIntegration {
+                        Button(sendControl.buttonTitle, action: send)
+                            .buttonStyle(BrandedSendButtonStyle(background: brand.buttonBackground))
+                            .disabled(!sendControl.canSend)
+                    } else {
+                        Button(sendControl.buttonTitle, action: send)
+                            .buttonStyle(NeutralPrimaryButtonStyle())
+                            .disabled(!sendControl.canSend)
+                    }
+                }
             }.padding(10)
-        }.frame(maxWidth: 500, alignment: .leading).background(AppColor.card, in: RoundedRectangle(cornerRadius: 11)).overlay(RoundedRectangle(cornerRadius: 11).stroke(AppColor.separator, lineWidth: 0.5))
+        }
+        .frame(maxWidth: 500, alignment: .leading)
+        .background(AppColor.card)
+        .overlay(alignment: .leading) {
+            if brand.isKnownIntegration {
+                Rectangle()
+                    .fill(brand.accentColor)
+                    .frame(width: 3.5)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(brand.borderColor(for: colorScheme), lineWidth: brand.isKnownIntegration ? 1 : 0.5)
+        )
     }
 
     private func field(_ keyPath: WritableKeyPath<DraftCard, String?>) -> Binding<String> {
@@ -733,6 +949,23 @@ struct DraftCardView: View {
                                    editedDraft: current == draft ? nil : current, shownContent: shownContent) {
             isEditing = false
         }
+    }
+}
+
+private struct BrandedSendButtonStyle: ButtonStyle {
+    let background: Color
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(background.opacity(configuration.isPressed ? 0.8 : (isEnabled ? 1 : 0.45)))
+            )
     }
 }
 

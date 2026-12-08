@@ -55,7 +55,19 @@ struct TerminalBrowserRequest: Identifiable, Hashable, Codable {
 }
 
 struct ChatTerminalPreviewButton: View {
-    @EnvironmentObject private var store: AppStore
+    let server: HerdrServer
+    let target: LiveTerminal
+    var beforeOpening: () -> Void = {}
+
+    var body: some View {
+        StoreAware { relay in
+            ChatTerminalPreviewButtonBody(store: relay.store, server: server, target: target, beforeOpening: beforeOpening)
+        }
+    }
+}
+
+private struct ChatTerminalPreviewButtonBody: View {
+    let store: AppStore
     let server: HerdrServer
     let target: LiveTerminal
     var beforeOpening: () -> Void = {}

@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import UserNotifications
 
 extension ChoiceReply {
     /// On the person's answer row: the workspace server sent the card's default for them, this many minutes after
@@ -44,12 +43,9 @@ extension ChoiceFallback {
 }
 
 extension AppStore {
-    /// Whether the workspace server of the bot a card belongs to sends the card's default when nobody answers.
-    /// An older (or not yet checked) server does not: the card then promises no countdown.
-    /// Only direct bot chats support server-sent choice defaults; group chats keep default delivery gated off.
+    /// Automatic choice defaults are disabled: SwarmHub never answers a `choices` card for the person.
     func serverAnswersChoiceDefaults(_ target: ConversationActionTarget?, updates: SoftwareUpdateModel = .shared) -> Bool {
-        guard case .bot? = target else { return false }
-        return (serverLevel(target, updates: updates) ?? 0) >= ChoiceFallback.serverLevel
+        false
     }
 
     /// The API level of the workspace server of the bot a card belongs to (direct or group author), once checked.
@@ -109,27 +105,17 @@ extension AppStore {
     /// A notification for a reply whose card blocks work, even when this bot's (or group's) notifications are off:
     /// the person's global switch still decides, and nothing is shown while the app is in front.
     func notifyBlockingCard(bot: Bot, group: GroupChat? = nil, reply: ChatMessage) {
-        guard Bundle.main.bundleIdentifier != nil, UserDefaults.standard.bool(forKey: "notifications"),
-              let app = NSApp, !app.isActive else { return }
-        let content = UNMutableNotificationContent()
-        content.title = group.map { "\(bot.name) in \($0.name) is waiting for you" } ?? "\(bot.name) is waiting for you"
-        content.body = String(Self.blockingCardLine(reply.content).prefix(180))
-        content.sound = .default
-        UNUserNotificationCenter.current().add(.init(identifier: UUID().uuidString, content: content, trigger: nil))
+        notify(
+            bot: bot,
+            group: group,
+            kind: .decision,
+            body: Self.blockingCardLine(reply.content),
+            bypassesConversationMute: true
+        )
     }
 
-    /// The question of the reply's first card with a default, and what happens without an answer.
+    /// The question of the reply's first choice card (never appends any automatic-default promise).
     static func blockingCardLine(_ content: String) -> String {
-        let blocks = ChatCardParser.parseVisibleReply(content)
-        for (index, block) in blocks.enumerated() {
-            guard case .choices(let prompt, _, let fallback?, _) = block else { continue }
-            var question = prompt
-            if question.isEmpty, index > 0, case .markdown(let prose) = blocks[index - 1] {
-                question = prose.split(separator: "\n").last.map(String.init) ?? ""
-            }
-            return [question, "Without an answer: \(fallback.option) after \(ChoiceFallback.span(fallback.minutes))."]
-                .filter { !$0.isEmpty }.joined(separator: " ")
-        }
-        return SwarmhubBlock.visibleText(content)
+        NotificationClassifier.decisionBody(from: content)
     }
 }

@@ -100,6 +100,7 @@ struct HerdrHandoff: Sendable {
             case .invalidURL, .unauthorized, .refusedHost: return nil
             case .silent: return "Its agent finished without a reply."
             case .ended: return "Its agent stopped while reading it."
+            case .agentError(let detail): return "Its agent hit an error: \(detail)"
             case .waitingAtPrompt, .notDelivered, .signInRequired: return "Its agent was waiting at a prompt in its terminal."
             case .unconfirmedDelivery, .startNotObserved: return "The server could not confirm that it arrived."
             case .noTemplate: return "This server has no AI the bot can run on."

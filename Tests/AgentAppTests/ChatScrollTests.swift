@@ -1,15 +1,16 @@
+import AppKit
 import Foundation
 import Testing
 import SwiftUI
 @testable import AgentApp
 
-// P50: chats open where they were left, with Jump to latest. The view-model only: no real scrolling, no sleeps.
+// P50: chats always open at their newest message, with explicit jumps and Jump to latest. The view-model only: no real scrolling, no sleeps.
 
 @MainActor private func store(at url: URL) -> AppStore {
     AppStore(storeURL: url, autoStart: false, backendFactory: { _ in MockBackend() }, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
 }
 
-@MainActor @Test func thePositionIsSavedPerConversationAndRestoredAfterARelaunch() throws {
+@MainActor @Test func openingAlwaysLandsAtTheNewestEvenWithSavedPositions() throws {
     let url = temporaryStore(), first = store(at: url)
     let bot = Bot(name: "Alpha", backend: .herdr), group = GroupChat(name: "Team", memberIDs: [bot.id])
     let chat = (0..<6).map { ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant, content: "line \($0)") }
@@ -18,14 +19,13 @@ import SwiftUI
     first.chatScroll.saw(bot.id, top: chat[2].id, atBottom: false)
     first.chatScroll.saw(group.id, top: group.messages[1].id, atBottom: false)
     first.chatScroll.saw(group.id, top: group.messages[1].id, atBottom: true)
-    #expect(first.chatScroll.open(bot.id, shown: chat.map(\.id)) == .message(chat[2].id))
-    #expect(first.chatScroll.open(group.id, shown: group.messages.map(\.id)) == .newest, "left at the bottom: opens at the newest")
     first.save()
 
     let second = store(at: url)
     #expect(second.chatScroll.positions == [bot.id: chat[2].id])
-    #expect(second.chatScroll.open(bot.id, shown: second.bots[0].messages.map(\.id)) == .message(chat[2].id))
-    #expect(second.chatScroll.jumpLabel(bot.id) == "Jump to latest", "reopened in the middle: the button shows")
+    #expect(second.chatScroll.open(bot.id, shown: second.bots[0].messages.map(\.id)) == .newest, "reopening always lands at the newest")
+    #expect(second.chatScroll.positions[bot.id] == nil && second.chatScroll.jumpLabel(bot.id) == nil)
+    #expect(second.chatScroll.open(group.id, shown: group.messages.map(\.id)) == .newest)
 }
 
 @MainActor @Test func anOldStoreWithoutPositionsLoads() throws {
@@ -57,15 +57,16 @@ import SwiftUI
     #expect(model.jumpLabel(chat) == "Jump to latest" && !model.follows(chat))
     #expect(!model.arrived(chat, count: 2)); #expect(!model.arrived(chat, count: 1))
     #expect(model.jumpLabel(chat) == "Jump to latest · 3 new" && model.jumpLabel(other) == nil, "per conversation")
-    // While the opening scroll settles, what the view shows is not the user's position.
-    _ = model.open(chat, shown: [row])
-    model.saw(chat, top: nil, atBottom: true)
-    #expect(model.jumpLabel(chat) == "Jump to latest · 3 new")
-    model.opened(chat, top: row, atBottom: false)
-    model.saw(chat, top: row, atBottom: true)
-    #expect(model.jumpLabel(chat) == nil, "scrolling back down clears the count")
+    // Opening resets to the newest; while the opening scroll settles, what the view shows is not the user's position.
+    #expect(model.open(chat, shown: [row]) == .newest)
+    #expect(model.jumpLabel(chat) == nil)
+    model.saw(chat, top: row, atBottom: false)
+    #expect(model.jumpLabel(chat) == nil, "ignored while opening")
+    model.opened(chat, top: nil, atBottom: true)
     model.saw(chat, top: row, atBottom: false)
     #expect(model.jumpLabel(chat) == "Jump to latest", "a new scroll-up starts at zero")
+    model.saw(chat, top: row, atBottom: true)
+    #expect(model.jumpLabel(chat) == nil, "scrolling back down clears the count")
 }
 
 @MainActor @Test func sendingAndJumpToLatestGoToTheBottom() {
@@ -76,20 +77,24 @@ import SwiftUI
     #expect(model.open(chat, shown: [row]) == .newest)
 }
 
-@MainActor @Test func longChatsLayOutTheSavedMessageAndJumpDirectlyToTheNewestPage() {
+@MainActor @Test func longChatsOpenAtTheNewestPageAndSupportExplicitJumps() {
     let model = ChatScrollModel(), viewport = ChatViewport(), chat = UUID()
     let rows = (0..<486).map { _ in UUID() }
     model.saw(chat, top: rows[242], atBottom: false)
     viewport.show(chat, order: rows, model: model)
-    #expect(viewport.range.contains(242))
+    #expect(viewport.destination == .latest && viewport.range.last == 485 && !viewport.hasLater && viewport.hasEarlier)
     #expect(viewport.range.count <= ChatViewport.pageSize)
+    viewport.jump(to: rows[242])
+    #expect(viewport.range.contains(242) && viewport.hasLater && viewport.hasEarlier)
     viewport.latest()
     #expect(viewport.range.last == 485 && !viewport.hasLater && viewport.hasEarlier)
     let first = viewport.range.lowerBound
     viewport.earlier()
-    #expect(viewport.range.last == first)
+    #expect(viewport.range.lowerBound == first - ChatViewport.loadBatch && viewport.range.contains(first) && !viewport.hasLater)
+    viewport.jump(to: rows[242])
+    let upperBeforeLater = viewport.range.upperBound
     viewport.later()
-    #expect(viewport.range.first == first)
+    #expect(viewport.range.upperBound == upperBeforeLater + ChatViewport.loadBatch && viewport.range.contains(242))
     viewport.jump(to: rows[2])
     #expect(viewport.range.contains(2) && !viewport.hasEarlier)
     model.saw(chat, top: nil, atBottom: false)
@@ -148,55 +153,38 @@ import SwiftUI
     #expect(bot.messages.count == count)
 }
 
-@MainActor @Test func theOpeningPageHoldsTheRowsThatFillTheViewByTheirText() {
-    let short = (0..<80).map { ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant, content: "line \($0)") }
+@MainActor @Test func theOpeningPageHoldsTheTailRowsThatFillTheViewByTheirText() {
+    let short = (0..<200).map { ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant, content: "line \($0)") }
     let ids = short.map(\.id)
     let store = ChatScrollModel(), chat = UUID(), viewport = ChatViewport()
     store.viewportHeight = 600
     store.restore([chat.uuidString: ids[37].uuidString])
     viewport.show(chat, order: ids, model: store, rows: short)
-    // The saved row opens at the top: its page starts with it. Short rows: a whole page.
-    #expect(viewport.range == 37..<(37 + ChatViewport.pageSize))
-    #expect(viewport.destination == .row(ids[37], .top))
-    viewport.arrived(1)
-    #expect(store.positions[chat] == ids[37] && store.away[chat] == 1)
+    // Always opens at the newest page, ignoring stale saved positions. Short rows: a whole tail page (120 rows).
+    #expect(viewport.range == (200 - ChatViewport.pageSize)..<200 && !viewport.hasLater)
+    #expect(viewport.destination == .latest)
 
-    // Long replies: only the few that fill the view are laid out.
-    let long = (0..<80).map { ChatMessage(role: .assistant, content: String(repeating: "A paragraph of a long reply.\n", count: 40) + "\($0)") }
+    // Long replies: still mounts at least `minOpeningRows` (60) and at most `pageSize` (120) so scrolling is smooth immediately.
+    let long = (0..<200).map { ChatMessage(role: .assistant, content: String(repeating: "A paragraph of a long reply.\n", count: 40) + "\($0)") }
     let newest = ChatViewport(), other = UUID()
     newest.show(other, order: long.map(\.id), model: store, rows: long)
-    #expect(newest.range.upperBound == 80 && newest.range.count <= 2, "\(newest.range)")
+    #expect(newest.range.upperBound == 200 && newest.range.count >= ChatViewport.minOpeningRows && newest.range.count <= ChatViewport.pageSize && !newest.hasLater, "\(newest.range)")
 
-    // A row near the end fills the view upwards too, and the page ends with the newest.
-    let third = UUID(), end = ChatViewport()
-    store.restore([third.uuidString: ids[78].uuidString])
-    end.show(third, order: ids, model: store, rows: short)
-    #expect(end.range == (80 - ChatViewport.pageSize)..<80 && !end.hasLater)
-
-    // Rows shorter than estimated: the page grows below the row at the top, which does not move.
-    func measure(_ viewport: ChatViewport, height: CGFloat) {
-        let frames = Dictionary(uniqueKeysWithValues: viewport.range.map { index in
-            (ids[index], CGRect(x: 0, y: CGFloat(index - 37) * height, width: 400, height: height))
-        })
-        viewport.measured(ChatVisibleRows(rows: frames, start: 0, bottom: 0, height: 600))
-    }
-    let few = (0..<80).map { ChatMessage(role: .assistant, content: String(repeating: "x\n", count: 30) + "\($0)") }
+    // Rows shorter than estimated: if the measured opening page still fails to fill the viewport, it grows upwards while pinned to the end.
+    let few = (0..<200).map { ChatMessage(role: .assistant, content: String(repeating: "x\n", count: 30) + "\($0)") }
     let grows = ChatViewport(), fourth = UUID()
-    store.restore([fourth.uuidString: few[37].id.uuidString])
     grows.show(fourth, order: few.map(\.id), model: store, rows: few)
     let opened = grows.range
-    #expect(opened.lowerBound == 37 && opened.count < ChatViewport.pageSize)
-    let frames = Dictionary(uniqueKeysWithValues: grows.range.map { (few[$0].id, CGRect(x: 0, y: CGFloat($0 - 37) * 20, width: 400, height: 20)) })
-    grows.measured(ChatVisibleRows(rows: frames, start: 0, bottom: 0, height: 600))
-    #expect(grows.range.lowerBound == 37 && grows.range.count > opened.count)
-    _ = measure
+    #expect(opened.upperBound == 200 && opened.count >= ChatViewport.minOpeningRows && opened.count < ChatViewport.pageSize)
+    let frames = Dictionary(uniqueKeysWithValues: grows.range.map { (few[$0].id, CGRect(x: 0, y: CGFloat($0 - opened.lowerBound) * 8, width: 400, height: 8)) })
+    grows.measured(ChatVisibleRows(rows: frames, start: 0, bottom: CGFloat(opened.count) * 8, height: 600))
+    #expect(grows.range.upperBound == 200 && grows.range.count > opened.count && !grows.hasLater)
 }
 
-@MainActor @Test func aChatWithUnreadRepliesOpensAtTheEarliestOfThem() throws {
+@MainActor @Test func openingABotWithUnreadRepliesOrSavedPositionAlwaysLandsAtBottom() throws {
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     var rows: [ChatMessage] = []
     for n in 0..<10_000 { rows.append(ChatMessage(role: n.isMultiple(of: 2) ? .user : .assistant, content: "row \(n)")) }
-    // A silent reply is never counted unread, nor is the user's own message.
     rows.append(ChatMessage(role: .assistant, content: "[SILENT]"))
     let bot = Bot(name: "Long", backend: .mock, messages: rows), other = Bot(name: "Other", backend: .mock)
     store.bots = [other, bot]
@@ -205,33 +193,21 @@ import SwiftUI
     bot.unreadCount = 2_500
     store.open(bot, remember: false)
     #expect(bot.unreadCount == 0)
+    #expect(store.chatScroll.positions[bot.id] == nil && store.chatScroll.jumpLabel(bot.id) == nil)
     let order = rows.filter { !$0.isSilent }.map(\.id)
     let viewport = ChatViewport()
     viewport.show(bot.id, order: order, model: store.chatScroll)
-    let anchor = 10_000 - 2 * 2_500 + 1
-    #expect(viewport.destination == .row(rows[anchor].id, .top), "unread wins over the saved position")
-    #expect(viewport.range.contains(anchor) && viewport.range.count <= ChatViewport.pageSize, "one page is mounted, not the transcript")
-    #expect(viewport.range.lowerBound == anchor, "the page starts with the row shown at the top")
+    #expect(viewport.destination == .latest && !viewport.hasLater)
+    #expect(viewport.range.last == order.count - 1 && viewport.range.count <= ChatViewport.pageSize)
 
-    // Opened once: the next time it opens where it was left.
+    // Scrolling up, switching away, and reopening lands cleanly at the bottom again.
+    store.chatScroll.saw(bot.id, top: rows[100].id, atBottom: false)
     store.open(other, remember: false)
     store.open(bot, remember: false)
     let again = ChatViewport()
     again.show(bot.id, order: order, model: store.chatScroll)
-    #expect(again.destination == .row(rows[100].id, .top))
-
-    // Nothing unread and nothing saved: the newest.
-    store.chatScroll.toBottom(bot.id)
-    store.open(other, remember: false)
-    store.open(bot, remember: false)
-    let newest = ChatViewport()
-    newest.show(bot.id, order: order, model: store.chatScroll)
-    #expect(newest.destination == .latest && !newest.hasLater)
-
-    // Selecting the chat that is already on screen leaves it where it is.
-    bot.unreadCount = 1
-    store.open(bot, remember: false)
-    #expect(store.chatScroll.takeUnreadOpening(bot.id) == nil)
+    #expect(again.destination == .latest && !again.hasLater && again.range.last == order.count - 1)
+    #expect(store.chatScroll.positions[bot.id] == nil && store.chatScroll.jumpLabel(bot.id) == nil)
 }
 
 @MainActor @Test func earliestUnreadCountsOnlyShownReplies() {
@@ -268,7 +244,7 @@ import SwiftUI
     #expect(bot.earliestUnread(2)?.id == first.id, "the streaming placeholder and the stopped reply are not unread replies")
 }
 
-@MainActor @Test func openingFromTheAttentionViewOpensTheSelectedChatAtItsUnread() {
+@MainActor @Test func openingFromTheAttentionViewOpensTheSelectedChatAtTheBottom() {
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let reply = ChatMessage(role: .assistant, content: "new")
     let bot = Bot(name: "B", backend: .mock, messages: [ChatMessage(role: .user, content: "q"), reply, ChatMessage(role: .assistant, content: "newer")])
@@ -276,24 +252,29 @@ import SwiftUI
     group.messages = [ChatMessage(role: .assistant, content: "g1"), ChatMessage(role: .assistant, content: "g2")]
     store.bots = [bot]; store.groups = [group]
     store.open(bot, remember: false)
+    store.chatScroll.saw(bot.id, top: bot.messages[0].id, atBottom: false)
     store.showOnlyAttention = true
     bot.unreadCount = 2
     store.open(bot, remember: false)
-    #expect(store.chatScroll.takeUnreadOpening(bot.id)?.id == reply.id, "the chat was off screen behind the attention view")
+    #expect(store.chatScroll.takeUnreadOpening(bot.id) == nil)
+    #expect(store.chatScroll.positions[bot.id] == nil && store.chatScroll.jumpLabel(bot.id) == nil)
     store.open(group, remember: false)
+    store.chatScroll.saw(group.id, top: group.messages[0].id, atBottom: false)
     store.showOnlyAttention = true
     group.unreadCount = 2
     store.open(group, remember: false)
-    #expect(store.chatScroll.takeUnreadOpening(group.id)?.id == group.messages[0].id)
+    #expect(store.chatScroll.takeUnreadOpening(group.id) == nil)
+    #expect(store.chatScroll.positions[group.id] == nil && store.chatScroll.jumpLabel(group.id) == nil)
 }
 
-@MainActor @Test func anUnreadReplyThatIsNotShownOpensAtTheNearestEarlierRow() {
+@MainActor @Test func staleUnreadOpeningStillOpensAtTheBottom() {
     let rows = (0..<10).map { ChatMessage(role: .assistant, content: "row \($0)", createdAt: Date(timeIntervalSince1970: Double($0) * 10)) }
     let hidden = ChatMessage(role: .assistant, content: "gone", createdAt: Date(timeIntervalSince1970: 55))
     let model = ChatScrollModel(), chat = UUID(), viewport = ChatViewport()
     model.opensUnread(chat, at: .init(hidden))
     viewport.show(chat, order: rows.map(\.id), model: model, rows: rows)
-    #expect(viewport.destination == .row(rows[5].id, .top))
+    #expect(viewport.destination == .latest && !viewport.hasLater)
+    #expect(model.takeUnreadOpening(chat) == nil)
 }
 
 // A chat at its newest stays there: only the person scrolling up takes it away from the bottom.
@@ -331,7 +312,20 @@ import SwiftUI
 // The viewport with a recording scroller: what the transcript does as its rows are measured.
 @MainActor private final class RecordingScroller: ChatScrolling {
     var toBottom = 0
-    func scrollTo<ID: Hashable>(_ id: ID, anchor: UnitPoint?) { if (id as? String) == ChatScrollAnchor.bottom { toBottom += 1 } }
+    var rowScrolls: [(UUID, UnitPoint?)] = []
+    func scrollTo<ID: Hashable>(_ id: ID, anchor: UnitPoint?) {
+        if (id as? String) == ChatScrollAnchor.bottom { toBottom += 1 }
+        else if let row = id as? UUID { rowScrolls.append((row, anchor)) }
+    }
+}
+
+@MainActor private final class RecordingScrollAdjuster: ChatScrollOffsetAdjusting {
+    var deltas: [CGFloat] = []
+    @discardableResult
+    func adjustVerticalScroll(by deltaY: CGFloat) -> CGFloat {
+        deltas.append(deltaY)
+        return deltaY
+    }
 }
 
 @MainActor private func settledAtTheNewest(_ count: Int = 40) async -> (ChatViewport, ChatScrollModel, RecordingScroller, UUID, [UUID]) {
@@ -340,7 +334,8 @@ import SwiftUI
     viewport.show(chat, order: ids, model: model)
     viewport.attach(scroller)
     await viewport.position(proxy: scroller)
-    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -1000, bottom: 600, height: 600))
+    let sampleIndex = max(0, count - 10)
+    viewport.measured(ChatVisibleRows(rows: [ids[sampleIndex]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -1000, bottom: 600, height: 600))
     return (viewport, model, scroller, chat, ids)
 }
 
@@ -419,7 +414,7 @@ import SwiftUI
 
 @MainActor @Test func aSendThatAddsNoRowStillReturnsTheChatToTheBottom() async {
     // Retry fills the row it retries; an approval or steer changes rows in place: only the layout changes.
-    let (viewport, model, _, chat, ids) = await settledAtTheNewest()
+    let (viewport, model, _, chat, ids) = await settledAtTheNewest(200)
     viewport.jump(to: ids[2])
     #expect(viewport.hasLater)
     let revision = viewport.revision
@@ -430,7 +425,7 @@ import SwiftUI
     // Taken once: the next measure is the person's again.
     viewport.personScrolled(delta: 4)
     let after = viewport.revision
-    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -700, bottom: 900, height: 600))
+    viewport.measured(ChatVisibleRows(rows: [ids[190]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -1500, bottom: 900, height: 600))
     #expect(viewport.revision == after)
 }
 
@@ -477,4 +472,555 @@ import SwiftUI
     defer { store.endTurn(turn.token) }
     #expect(store.sendAsNextMessage(bubble))
     #expect(store.chatScroll.returnsToNewest(bot.id))
+}
+
+@MainActor @Test func explicitRevealAndScrollPastEdgeForwardPagingSnapToLatest() async {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let rows = (0..<260).map { ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant, content: "row \($0)") }
+    let bot = Bot(name: "Worker", backend: .mock, messages: rows)
+    store.bots = [bot]
+    let order = rows.map(\.id)
+    let viewport = ChatViewport(), scroller = RecordingScroller(), adjuster = RecordingScrollAdjuster()
+    viewport.show(bot.id, order: order, model: store.chatScroll, rows: rows)
+    viewport.attach(scroller)
+    viewport.attachScrollAdjuster(adjuster)
+    #expect(viewport.destination == .latest && !viewport.hasLater)
+
+    // Explicit reveal navigates directly to the older message with hasLater == true.
+    let request = ChatMessageLocation(conversation: bot.id, message: rows[5].id)
+    store.scrollTarget = request
+    await viewport.reveal(request, in: store)
+    #expect(viewport.destination == .row(rows[5].id, .center) && viewport.hasLater && viewport.range == 0..<ChatViewport.pageSize)
+    #expect(store.scrollTarget == nil)
+
+    // Settle on the older page, then scroll down within prefetchMargin: grows forward by +80 in place without evicting the top.
+    viewport.measured(ChatVisibleRows(rows: [
+        order[5]: CGRect(x: 0, y: -3200, width: 400, height: 80),
+        order[110]: CGRect(x: 0, y: 100, width: 400, height: 80),
+    ], start: -3500, bottom: 1100, height: 600))
+    await viewport.position(proxy: scroller)
+    #expect(store.chatScroll.jumpLabel(bot.id) == "Jump to latest")
+    let revBefore = viewport.revision
+    #expect(viewport.scrollPastEdge(delta: -4))
+    #expect(viewport.range == 0..<(ChatViewport.pageSize + ChatViewport.loadBatch))
+    #expect(viewport.revision == revBefore, "smooth forward prefetch does not force a scrollTo jump")
+    #expect(viewport.hasLater)
+
+    // Complete layout of the newly appended batch, then scroll down again to reach order.count cleanly.
+    viewport.measured(ChatVisibleRows(rows: [order[110]: CGRect(x: 0, y: 100, width: 400, height: 80), order[199]: CGRect(x: 0, y: 3500, width: 400, height: 80)], start: -3500, bottom: 3580, height: 600))
+    viewport.measured(ChatVisibleRows(rows: [order[190]: CGRect(x: 0, y: 100, width: 400, height: 80), order[199]: CGRect(x: 0, y: 820, width: 400, height: 80)], start: -6200, bottom: 900, height: 600))
+    #expect(!viewport.hasLater && viewport.range == 0..<260, "scrolling downward in measured() also prefetches remaining rows")
+
+    // Finish layout of the tail and scroll to the actual bottom: returns to .latest and clears Jump to latest.
+    viewport.measured(ChatVisibleRows(rows: [order[190]: CGRect(x: 0, y: 100, width: 400, height: 80), order[259]: CGRect(x: 0, y: 2500, width: 400, height: 80)], start: -6200, bottom: 2580, height: 600))
+    viewport.measured(ChatVisibleRows(rows: [order[255]: CGRect(x: 0, y: 200, width: 400, height: 80), order[259]: CGRect(x: 0, y: 520, width: 400, height: 80)], start: -8000, bottom: 600, height: 600))
+    #expect(viewport.destination == .latest && !viewport.hasLater && viewport.range.upperBound == order.count)
+    #expect(store.chatScroll.jumpLabel(bot.id) == nil)
+}
+
+@MainActor @Test func postLayoutGrowthAtLatestKeepsPinnedToBottomWithoutDetaching() async {
+    let model = ChatScrollModel(), chat = UUID(), viewport = ChatViewport(), scroller = RecordingScroller()
+    let ids = (0..<40).map { _ in UUID() }
+    viewport.show(chat, order: ids, model: model)
+    viewport.attach(scroller)
+
+    // Initial placement during opening, followed by late Markdown/card expansion before settle().
+    viewport.measured(ChatVisibleRows(rows: [ids[39]: CGRect(x: 0, y: 520, width: 400, height: 80)], start: -1000, bottom: 600, height: 600))
+    let placedScrolls = scroller.toBottom
+    #expect(placedScrolls == 1)
+    viewport.measured(ChatVisibleRows(rows: [ids[39]: CGRect(x: 0, y: 600, width: 400, height: 140)], start: -1000, bottom: 740, height: 600))
+    #expect(scroller.toBottom == placedScrolls + 1, "expansion before settle re-scrolls to bottom")
+    #expect(model.positions[chat] == nil && model.jumpLabel(chat) == nil && model.follows(chat))
+
+    // Settle and verify slight floating-bar / sub-pixel inset (<= 12pt) does not detach from bottom.
+    await viewport.position(proxy: scroller)
+    viewport.measured(ChatVisibleRows(rows: [ids[39]: CGRect(x: 0, y: 530, width: 400, height: 80)], start: -1000, bottom: 610, height: 600))
+    #expect(model.positions[chat] == nil && model.jumpLabel(chat) == nil && model.follows(chat))
+
+    // Post-settle growth pushes bottom past height + 12: stays pinned to bottom without recording a mid-chat position.
+    let beforeGrowth = scroller.toBottom
+    viewport.measured(ChatVisibleRows(rows: [ids[39]: CGRect(x: 0, y: 530, width: 400, height: 220)], start: -1000, bottom: 750, height: 600))
+    #expect(scroller.toBottom == beforeGrowth + 1)
+    #expect(model.positions[chat] == nil && model.jumpLabel(chat) == nil && model.follows(chat))
+
+    // Manual scroll up translates start and bottom together: must NOT yank back down and must show Jump to latest.
+    let beforeManualUp = scroller.toBottom
+    viewport.personScrolled(delta: 4)
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -700, bottom: 1050, height: 600))
+    #expect(scroller.toBottom == beforeManualUp)
+    #expect(model.jumpLabel(chat) == "Jump to latest" && !model.follows(chat))
+}
+
+@MainActor @Test func earlyUpwardPrefetchPrependsInPlaceWithExactAnchorCompensation() async {
+    let model = ChatScrollModel(), chat = UUID(), viewport = ChatViewport()
+    let scroller = RecordingScroller(), adjuster = RecordingScrollAdjuster()
+    let rows = (0..<200).map { ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant, content: "Message \($0)") }
+    let order = rows.map(\.id)
+    model.viewportHeight = 700
+    viewport.show(chat, order: order, model: model, rows: rows)
+    viewport.attach(scroller)
+    viewport.attachScrollAdjuster(adjuster)
+    // Opens immediately with 120 rows mounted (80..<200), not 4-8.
+    #expect(viewport.range == 80..<200 && viewport.hasEarlier && !viewport.hasLater)
+
+    // Settle at the bottom.
+    await viewport.position(proxy: scroller)
+    viewport.measured(ChatVisibleRows(rows: [order[195]: CGRect(x: 0, y: 500, width: 400, height: 80)], start: -4500, bottom: 700, height: 700))
+
+    // User scrolls up: still well outside prefetchMargin (margin = max(700*1.5, 1000) = 1050), no prefetch yet.
+    viewport.personScrolled(delta: 12)
+    viewport.measured(ChatVisibleRows(rows: [order[140]: CGRect(x: 0, y: 120, width: 400, height: 80)], start: -2400, bottom: 2800, height: 700))
+    #expect(!viewport.scrollPastEdge(delta: 12))
+    #expect(viewport.range == 80..<200)
+
+    // User approaches within prefetchMargin (start = -950 > -1050), long BEFORE hitting top >= -2.
+    let anchorID = order[92]
+    viewport.measured(ChatVisibleRows(rows: [anchorID: CGRect(x: 0, y: 140, width: 400, height: 80)], start: -1100, bottom: 4100, height: 700))
+    viewport.measured(ChatVisibleRows(rows: [anchorID: CGRect(x: 0, y: 140, width: 400, height: 80)], start: -950, bottom: 4250, height: 700))
+    // Prepended +80 messages in place (0..<200) WITHOUT evicting the tail (`hasLater` stays false) and WITHOUT calling scrollTo!
+    #expect(viewport.range == 0..<200 && !viewport.hasEarlier && !viewport.hasLater)
+    #expect(viewport.isPrefetchPending)
+    #expect(scroller.rowScrolls.isEmpty)
+
+    // An intermediate pre-mount frame arrives where trackpad inertia moved the anchor naturally by +18pt before new rows laid out.
+    viewport.measured(ChatVisibleRows(rows: [anchorID: CGRect(x: 0, y: 158, width: 400, height: 80)], start: -932, bottom: 4268, height: 700))
+    #expect(viewport.isPrefetchPending, "waits until newly prepended row 0 appears in layout")
+    #expect(adjuster.deltas.isEmpty)
+
+    // Now SwiftUI lays out the 80 prepended rows (total height 3200pt): row 0 appears and anchor row shifts from 158 to 3358.
+    viewport.measured(ChatVisibleRows(rows: [
+        order[0]: CGRect(x: 0, y: -932, width: 400, height: 40),
+        anchorID: CGRect(x: 0, y: 3358, width: 400, height: 80),
+    ], start: -932, bottom: 7468, height: 700))
+    #expect(!viewport.isPrefetchPending)
+    #expect(viewport.lastCompensationDelta == 3200)
+    #expect(adjuster.deltas == [3200], "scrolls NSScrollView down by exact +3200pt so anchor row stays locked at y=158")
+    #expect(scroller.rowScrolls.isEmpty, "never fights inertia with proxy.scrollTo when NSScrollView adjuster is attached")
+}
+
+@MainActor @Test func growingBeyondMaxWindowSizeTrimsOnlyFarOffScreenRows() async {
+    let model = ChatScrollModel(), chat = UUID(), viewport = ChatViewport()
+    let scroller = RecordingScroller(), adjuster = RecordingScrollAdjuster()
+    let rows = (0..<600).map { ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant, content: "Row \($0)") }
+    let order = rows.map(\.id)
+    model.viewportHeight = 700
+    viewport.show(chat, order: order, model: model, rows: rows)
+    viewport.attach(scroller)
+    viewport.attachScrollAdjuster(adjuster)
+    await viewport.position(proxy: scroller)
+    #expect(viewport.range == 480..<600)
+
+    // Scroll up 3 batches: grows to 240..<600 (360 == maxWindowSize) with ZERO bottom eviction.
+    viewport.personScrolled(delta: 20)
+    let steps: [(anchor: Int, expectedNew: Int, expectedRange: Range<Int>)] = [
+        (490, 400, 400..<600),
+        (410, 320, 320..<600),
+        (330, 240, 240..<600),
+    ]
+    for (idx, step) in steps.enumerated() {
+        viewport.measured(ChatVisibleRows(rows: [order[step.anchor]: CGRect(x: 0, y: 120, width: 400, height: 60)], start: -900, bottom: 5000, height: 700))
+        if idx == 0 {
+            // First measure had no previous height, so wheel scroll triggers the prefetch.
+            #expect(viewport.scrollPastEdge(delta: 10))
+        }
+        #expect(viewport.range == step.expectedRange && !viewport.hasLater)
+        viewport.measured(ChatVisibleRows(rows: [
+            order[step.expectedNew]: CGRect(x: 0, y: -900, width: 400, height: 60),
+            order[step.anchor]: CGRect(x: 0, y: 3120, width: 400, height: 60),
+        ], start: -900, bottom: 8000, height: 700))
+        #expect(!viewport.isPrefetchPending)
+    }
+
+    // 4th upward batch exceeds maxWindowSize (360): trims far-off bottom rows cleanly while keeping >= 120 rows below viewport.
+    let visibleRow = 250
+    viewport.measured(ChatVisibleRows(rows: [order[visibleRow]: CGRect(x: 0, y: 120, width: 400, height: 60)], start: -800, bottom: 12000, height: 700))
+    #expect(viewport.range == 160..<520, "trimmed only far-away bottom 520..<600 to stay at maxWindowSize (360)")
+    #expect(viewport.range.count == ChatViewport.maxWindowSize)
+    #expect(viewport.range.upperBound - visibleRow >= ChatViewport.minKeepBeyondViewport)
+    #expect(viewport.hasLater)
+
+    // Complete layout of 160..<520 (row 599 evicted, row 160 mounted).
+    viewport.measured(ChatVisibleRows(rows: [
+        order[160]: CGRect(x: 0, y: -800, width: 400, height: 60),
+        order[visibleRow]: CGRect(x: 0, y: 3120, width: 400, height: 60),
+    ], start: -800, bottom: 10000, height: 700))
+    #expect(!viewport.isPrefetchPending)
+
+    // Reverse direction and scroll down near upperBound: grows downward to 240..<600, trimming far-off top 160..<240 and compensating negative deltaY!
+    let lowerVisible = 505
+    viewport.measured(ChatVisibleRows(rows: [order[lowerVisible]: CGRect(x: 0, y: 200, width: 400, height: 60)], start: -10000, bottom: 1100, height: 700))
+    #expect(viewport.range == 240..<600 && !viewport.hasLater)
+    #expect(lowerVisible - viewport.range.lowerBound >= ChatViewport.minKeepBeyondViewport)
+    // Trimming 80 rows from the top shifts lowerVisible UP by -2800pt (200 -> -2600).
+    viewport.measured(ChatVisibleRows(rows: [
+        order[lowerVisible]: CGRect(x: 0, y: -2600, width: 400, height: 60),
+        order[599]: CGRect(x: 0, y: 1200, width: 400, height: 60),
+    ], start: -7200, bottom: 1260, height: 700))
+    #expect(!viewport.isPrefetchPending)
+    #expect(viewport.lastCompensationDelta == -2800)
+    #expect(adjuster.deltas.last == -2800, "compensates upward shift when top rows are trimmed")
+}
+
+@MainActor @Test func momentumSuppressionOnlyAppliesAtHardEdgeWhileSettling() async {
+    let model = ChatScrollModel(), chat = UUID(), viewport = ChatViewport()
+    let scroller = RecordingScroller(), adjuster = RecordingScrollAdjuster()
+    let rows = (0..<300).map { ChatMessage(role: .assistant, content: "Row \($0)") }
+    let order = rows.map(\.id)
+    viewport.show(chat, order: order, model: model, rows: rows)
+    viewport.attach(scroller)
+    viewport.attachScrollAdjuster(adjuster)
+
+    // Unsettled at hard top edge: momentum is suppressed, non-momentum finger tracking is NOT.
+    viewport.measured(ChatVisibleRows(rows: [order[180]: CGRect(x: 0, y: 20, width: 400, height: 60)], start: 0, bottom: 4000, height: 700))
+    #expect(viewport.handleScrollWheel(delta: 15, isMomentum: true), "suppresses momentum at hard edge while unsettled")
+    #expect(!viewport.handleScrollWheel(delta: 15, isMomentum: false), "never suppresses direct non-momentum scroll")
+
+    // Settle: normal scrolling inside buffer (even with momentum) is NEVER swallowed.
+    await viewport.position(proxy: scroller)
+    viewport.personScrolled(delta: 10)
+    viewport.measured(ChatVisibleRows(rows: [order[190]: CGRect(x: 0, y: 120, width: 400, height: 60)], start: -2500, bottom: 2500, height: 700))
+    #expect(!viewport.handleScrollWheel(delta: 15, isMomentum: true))
+    #expect(viewport.range == 180..<300)
+
+    // Smooth early prefetch inside buffer (start = -900, well below hard top seam -2): triggers prepend WITHOUT swallowing momentum!
+    viewport.measured(ChatVisibleRows(rows: [order[190]: CGRect(x: 0, y: 120, width: 400, height: 60)], start: -900, bottom: 4100, height: 700))
+    #expect(!viewport.handleScrollWheel(delta: 15, isMomentum: true), "early prefetch lets native macOS momentum glide uninterrupted")
+    #expect(viewport.range == 100..<300 && viewport.isPrefetchPending)
+    // Subsequent momentum events while still inside buffer (-850 < -2) are still NOT swallowed.
+    viewport.measured(ChatVisibleRows(rows: [order[190]: CGRect(x: 0, y: 170, width: 400, height: 60)], start: -850, bottom: 4150, height: 700))
+    #expect(!viewport.handleScrollWheel(delta: 15, isMomentum: true))
+
+    // Violent flick slams into hard top seam (start = 0 >= -2) while prepend is still pending: momentum IS suppressed!
+    viewport.measured(ChatVisibleRows(rows: [order[190]: CGRect(x: 0, y: 20, width: 400, height: 60)], start: 0, bottom: 5000, height: 700))
+    #expect(viewport.handleScrollWheel(delta: 15, isMomentum: true), "suppresses residual momentum slammed against hard seam while prepend settles")
+    #expect(!viewport.handleScrollWheel(delta: 15, isMomentum: false), "direct user gesture is never blocked")
+
+    // Once the prepend mounts and compensates (shifting start from 0 to -3000), scrolling resumes with zero suppression.
+    viewport.measured(ChatVisibleRows(rows: [
+        order[100]: CGRect(x: 0, y: 0, width: 400, height: 60),
+        order[190]: CGRect(x: 0, y: 3020, width: 400, height: 60),
+    ], start: 0, bottom: 8000, height: 700))
+    #expect(!viewport.isPrefetchPending)
+    #expect(adjuster.deltas == [3000])
+    #expect(!viewport.handleScrollWheel(delta: 15, isMomentum: true))
+}
+
+@MainActor @Test func nsScrollViewAdjustVerticalScrollWorksForFlippedAndUnflippedClipViews() {
+    final class FlippedClipView: NSClipView {
+        override var isFlipped: Bool { true }
+    }
+    final class FlippedDocView: NSView {
+        override var isFlipped: Bool { true }
+    }
+
+    // Flipped clip view (y increases downward): positive deltaY increases origin.y.
+    let flippedScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+    flippedScroll.contentView = FlippedClipView(frame: flippedScroll.bounds)
+    flippedScroll.documentView = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 400, height: 5000))
+    flippedScroll.contentView.scroll(to: NSPoint(x: 0, y: 500))
+    let appliedFlipped = flippedScroll.adjustVerticalScroll(by: 1200)
+    #expect(appliedFlipped == 1200)
+    #expect(flippedScroll.contentView.bounds.origin.y == 1700)
+
+    // Non-flipped clip view (y increases upward): positive deltaY decreases origin.y.
+    let normalScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+    normalScroll.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 5000))
+    normalScroll.contentView.scroll(to: NSPoint(x: 0, y: 3000))
+    let appliedNormal = normalScroll.adjustVerticalScroll(by: 1200)
+    #expect(appliedNormal == 1200)
+    #expect(normalScroll.contentView.bounds.origin.y == 1800)
+}
+
+@MainActor @Test func switchingBetweenBotsRetainsExpandedScrollBufferAndIncludesNewTailMessages() async {
+    let model = ChatScrollModel()
+    model.viewportHeight = 700
+    let botA = UUID(), botB = UUID()
+    var rowsA = (0..<300).map { ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant, content: "Bot A message \($0)") }
+    let rowsB = (0..<200).map { ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant, content: "Bot B message \($0)") }
+
+    // Open Bot A: starts with tail page 180..<300 (120 rows).
+    let viewport = ChatViewport(), scroller = RecordingScroller(), adjuster = RecordingScrollAdjuster()
+    viewport.show(botA, order: rowsA.map(\.id), model: model, rows: rowsA)
+    viewport.attach(scroller)
+    viewport.attachScrollAdjuster(adjuster)
+    await viewport.position(proxy: scroller)
+    #expect(viewport.range == 180..<300)
+
+    // Scroll up in Bot A to expand buffer to 200 messages (100..<300).
+    viewport.personScrolled(delta: 20)
+    viewport.measured(ChatVisibleRows(rows: [rowsA[190].id: CGRect(x: 0, y: 120, width: 400, height: 60)], start: -900, bottom: 4200, height: 700))
+    #expect(viewport.scrollPastEdge(delta: 10))
+    #expect(viewport.range == 100..<300 && !viewport.hasLater)
+    #expect(model.cachedBuffers[botA]?.anchorFirstID == rowsA[100].id)
+    #expect(model.cachedBuffers[botA]?.count == 200)
+
+    // Switch to Bot B (and simulate AppStore calling toBottom on chat switch).
+    model.toBottom(botB)
+    viewport.show(botB, order: rowsB.map(\.id), model: model, rows: rowsB)
+    #expect(viewport.range == 80..<200)
+    #expect(model.cachedBuffers[botA]?.count == 200, "switching to another bot preserves Bot A's cached buffer")
+
+    // While away, 5 new messages arrive in Bot A.
+    let newTail = (300..<305).map { ChatMessage(role: .assistant, content: "New arrival \($0)") }
+    rowsA.append(contentsOf: newTail)
+
+    // Switch back to Bot A (even on a brand-new ChatViewport instance, as SwiftUI .id(bot.id) recreates it).
+    model.toBottom(botA)
+    let reopenedViewport = ChatViewport()
+    reopenedViewport.show(botA, order: rowsA.map(\.id), model: model, rows: rowsA)
+    #expect(reopenedViewport.destination == .latest && !reopenedViewport.hasLater)
+    #expect(reopenedViewport.range == 100..<305, "preserves all 200 previously loaded rows plus the 5 new tail arrivals without shrinking")
+    #expect(reopenedViewport.range.count == 205)
+
+    // Even if Bot A's buffer exceeded maxWindowSize when adding far-later messages, restoring clamps cleanly to maxWindowSize from the tail.
+    let manyMore = (305..<600).map { ChatMessage(role: .assistant, content: "Burst \($0)") }
+    rowsA.append(contentsOf: manyMore)
+    let clampedViewport = ChatViewport()
+    clampedViewport.show(botA, order: rowsA.map(\.id), model: model, rows: rowsA)
+    #expect(clampedViewport.destination == .latest && !clampedViewport.hasLater)
+    #expect(clampedViewport.range == (rowsA.count - ChatViewport.maxWindowSize)..<rowsA.count)
+    #expect(clampedViewport.range.count == ChatViewport.maxWindowSize)
+}
+
+@MainActor @Test func cachedScrollBuffersEnforceLRUCapAcrossManyConversations() {
+    let model = ChatScrollModel()
+    let total = ChatScrollModel.maxCachedBuffers + 8
+    let chats = (0..<total).map { _ in UUID() }
+    let anchors = (0..<total).map { _ in UUID() }
+
+    // Fill cache to capacity (32 conversations).
+    for i in 0..<ChatScrollModel.maxCachedBuffers {
+        model.rememberBuffer(chats[i], firstID: anchors[i], count: 160 + i)
+    }
+    #expect(model.cachedBuffers.count == ChatScrollModel.maxCachedBuffers)
+
+    // Touch chat[0] so it becomes most-recently-used and survives eviction.
+    #expect(model.cachedBuffer(for: chats[0])?.anchorFirstID == anchors[0])
+
+    // Insert 8 more conversations: oldest untouched ones (chats[1...8]) are evicted; chats[0] survives.
+    for i in ChatScrollModel.maxCachedBuffers..<total {
+        model.rememberBuffer(chats[i], firstID: anchors[i], count: 200)
+    }
+    #expect(model.cachedBuffers.count == ChatScrollModel.maxCachedBuffers)
+    #expect(model.cachedBuffers[chats[0]]?.anchorFirstID == anchors[0], "recently accessed conversation stays cached")
+    for evicted in 1...8 {
+        #expect(model.cachedBuffers[chats[evicted]] == nil, "LRU evicts least recently used conversation \(evicted)")
+    }
+    for recent in ChatScrollModel.maxCachedBuffers..<total {
+        #expect(model.cachedBuffers[chats[recent]]?.anchorFirstID == anchors[recent])
+    }
+}
+
+@MainActor @Test func switchingConversationsClearsArchivePageAndAdvancesRevision() {
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let botA = UUID()
+    let botB = UUID()
+    let rowsA = (0..<10).map { ChatMessage(role: .assistant, content: "A\($0)") }
+    let rowsB = (0..<10).map { ChatMessage(role: .assistant, content: "B\($0)") }
+
+    viewport.show(botA, order: rowsA.map(\.id), model: model, rows: rowsA)
+    let archived = ArchivedMessage(id: "arch-1", seq: 1, role: "assistant", author: "BotA",
+                                   text: "Imported message", timestamp: .now, hidden: false, channel: "chat", to: nil)
+    viewport.showArchive(GrokHistoryPage(messages: [archived], index: 0))
+    #expect(viewport.archivePage?.key == "arch-1")
+    let revBeforeSwitch = viewport.revision
+
+    viewport.show(botB, order: rowsB.map(\.id), model: model, rows: rowsB)
+    #expect(viewport.archivePage == nil)
+    #expect(viewport.revision > revBeforeSwitch)
+}
+
+@MainActor @Test func chatRowRegistryProvidesO1FrameAndBinarySearchRowLookup() throws {
+    _ = NSApplication.shared
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 400, height: 400),
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: true
+    )
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+
+    final class FlippedDocView: NSView {
+        override var isFlipped: Bool { true }
+    }
+
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 400))
+    let doc = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 400, height: 5000))
+    scroll.documentView = doc
+    window.contentView = scroll
+
+    let registry = ChatRowRegistry()
+    let order = (0..<50).map { _ in UUID() }
+    var rowViews: [ChatRowAnchorNSView] = []
+    for (idx, id) in order.enumerated() {
+        let row = ChatRowAnchorNSView(frame: NSRect(x: 0, y: CGFloat(idx) * 100, width: 400, height: 100))
+        row.rowID = id
+        row.registry = registry
+        doc.addSubview(row)
+        registry.register(row, for: id)
+        rowViews.append(row)
+    }
+
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: 2250))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    window.layoutIfNeeded()
+
+    let firstVisible = registry.firstVisibleRowID(in: order, range: 0..<50, clipView: scroll.contentView, viewportHeight: 400)
+    #expect(firstVisible == order[22], "row 22 (2200..<2300) is first row intersecting scrolled viewport 2250..<2650")
+
+    let frame24 = try #require(registry.frame(for: order[24], in: scroll.contentView))
+    #expect(abs(frame24.minY - 150) < 0.5 && abs(frame24.height - 100) < 0.5)
+
+    // In NSWindow bottom-left coordinates (clip is at window 0..<400 and flipped vertically):
+    // clipView y=150..250 corresponds to window y=150..250 (center at 200 inside flipped view).
+    let winPt = scroll.contentView.convert(NSPoint(x: 100, y: 2450), to: nil)
+    #expect(registry.rowID(atWindowPoint: winPt, order: order, range: 0..<50) == order[24])
+
+    // Unregistering with a stale view instance does not remove a newly registered view for the same ID.
+    let staleView = ChatRowAnchorNSView(frame: .zero)
+    registry.unregister(staleView, for: order[24])
+    #expect(registry.contains(order[24]))
+    registry.unregister(rowViews[24], for: order[24])
+    #expect(!registry.contains(order[24]))
+}
+
+@MainActor @Test func chatViewportDeferralRespectsUpgradedRangeAndTrailingRow() {
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let bot = UUID()
+    let rows = (0..<120).map { i in
+        ChatMessage(role: .assistant, content: String(repeating: "Line \(i) with markdown content.\n", count: 10))
+    }
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+    #expect(viewport.deferNonTailTextViews)
+    let lastIdx = rows.count - 1
+    #expect(!viewport.isTextViewDeferred(at: lastIdx, lastShownIndex: lastIdx))
+    let earlierMountedIdx = viewport.mountedRange.lowerBound
+    if earlierMountedIdx < lastIdx {
+        #expect(viewport.isTextViewDeferred(at: earlierMountedIdx, lastShownIndex: lastIdx))
+    }
+}
+
+@MainActor @Test func chatViewportShowSameConversationDoesNotCrashWhenScrolledUpWithEmptyUpgradedRange() {
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+    let observer = ChatScrollObserverNSView()
+    viewport.attachScrollObserver(observer, scrollView: scroll)
+
+    let bot = UUID()
+    var rows = (0..<120).map { i in
+        ChatMessage(role: .assistant, content: String(repeating: "Line \(i) with markdown content.\n", count: 10))
+    }
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+    #expect(viewport.deferNonTailTextViews)
+
+    // Jump to an earlier row so mountedRange is bounded away from the tail (0..<64),
+    // then slide earlier while deferNonTailTextViews can leave upgradedRange empty/stale.
+    viewport.jump(to: rows[20].id)
+    #expect(viewport.range == 0..<120)
+    #expect(viewport.mountedRange == 0..<64)
+
+    // Simulate a new message arriving while scrolled up, with a stale/removed tail row.
+    rows.removeLast()
+    rows.append(ChatMessage(role: .assistant, content: "Fresh streaming message"))
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+    #expect(viewport.mountedRange.lowerBound <= viewport.mountedRange.upperBound)
+    #expect(viewport.upgradedRange.lowerBound <= viewport.upgradedRange.upperBound)
+}
+
+@MainActor @Test func chatViewportPreservesMountedWindowWhenScrolledUpAndNewMessageArrives() {
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+    let observer = ChatScrollObserverNSView()
+    viewport.attachScrollObserver(observer, scrollView: scroll)
+
+    let bot = UUID()
+    var rows = (0..<120).map { ChatMessage(role: .assistant, content: "Message \($0)") }
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+
+    // Scroll up to the start of the 120-row page so range=0..<120, mountedRange=0..<64.
+    viewport.jump(to: rows[0].id)
+    viewport.personScrolled(delta: 20)
+    #expect(viewport.range == 0..<120)
+    #expect(viewport.mountedRange == 0..<64)
+    #expect(!viewport.hasEarlier)
+    #expect(!viewport.hasLater)
+    #expect(!viewport.hasMountedEarlier)
+    #expect(viewport.hasMountedLater)
+
+    // A new message arrives while the user is reading rows 0..<64.
+    rows.append(ChatMessage(role: .assistant, content: "New arrival 120"))
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+
+    // Must preserve the user's mounted window (0..<64) instead of snapping to 56..<120.
+    #expect(viewport.mountedRange == 0..<64)
+    #expect(!viewport.hasMountedEarlier)
+    #expect(viewport.hasMountedLater)
+}
+
+@MainActor @Test func chatViewportGatingPropertiesTrackBoundedMountedWindow() {
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+    let observer = ChatScrollObserverNSView()
+    viewport.attachScrollObserver(observer, scrollView: scroll)
+
+    let bot = UUID()
+    let rows = (0..<120).map { ChatMessage(role: .assistant, content: "Message \($0)") }
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+    viewport.latest()
+
+    // At tail: range=0..<120, mountedRange=56..<120.
+    // Even though hasEarlier is false (range.lowerBound == 0), hasMountedEarlier is true,
+    // so GrokHistoryView must NOT render above row 56.
+    #expect(!viewport.hasEarlier)
+    #expect(viewport.hasMountedEarlier)
+    #expect(!viewport.hasLater)
+    #expect(!viewport.hasMountedLater)
+
+    // At head of page: range=0..<120, mountedRange=0..<64.
+    // Even though hasLater is false (range.upperBound == 120), hasMountedLater is true,
+    // so ChatBottomApprovals / GroupChatView reviewTray must keep showing pending approvals.
+    viewport.jump(to: rows[0].id)
+    #expect(!viewport.hasEarlier)
+    #expect(!viewport.hasMountedEarlier)
+    #expect(!viewport.hasLater)
+    #expect(viewport.hasMountedLater)
+}
+
+@MainActor @Test func chatViewportLiveScrollSeparatesFromNonLiveFallbackTimer() async throws {
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+    let observer = ChatScrollObserverNSView()
+    viewport.attachScrollObserver(observer, scrollView: scroll)
+
+    let bot = UUID()
+    let rows = (0..<40).map { ChatMessage(role: .assistant, content: "Message \($0)") }
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+
+    viewport.liveScrollBegan()
+    #expect(viewport.inLiveScroll)
+    #expect(viewport.isActivelyScrolling)
+
+    // Simulate wheel/bounds activity during live scroll and pause longer than the 140ms non-live fallback.
+    _ = viewport.handleScrollWheel(delta: 10, isMomentum: false)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(viewport.inLiveScroll)
+    #expect(viewport.isActivelyScrolling, "finger pause during live scroll must not prematurely clear isActivelyScrolling")
+
+    viewport.liveScrollEnded()
+    #expect(!viewport.inLiveScroll)
+    #expect(!viewport.isActivelyScrolling)
+
+    // Non-live scroll (e.g. discrete wheel without willStartLiveScrollNotification) uses the 140ms settle timer.
+    _ = viewport.handleScrollWheel(delta: 10, isMomentum: false)
+    #expect(!viewport.inLiveScroll)
+    #expect(viewport.isActivelyScrolling)
+    try await Task.sleep(for: .milliseconds(220))
+    #expect(!viewport.isActivelyScrolling, "non-live scroll must settle after the 140ms fallback timer")
 }

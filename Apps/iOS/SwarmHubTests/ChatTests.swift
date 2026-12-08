@@ -56,6 +56,27 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     }
 
     func loseResponse() { client?.urlProtocol(self, didFailWithError: URLError(.timedOut)) }
+
+    func jsonBody() -> [String: Any]? {
+        let data: Data
+        if let body = request.httpBody {
+            data = body
+        } else if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var collected = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let read = stream.read(&buffer, maxLength: buffer.count)
+                if read <= 0 { break }
+                collected.append(buffer, count: read)
+            }
+            data = collected
+        } else {
+            return nil
+        }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
 }
 
 @MainActor private struct ChatFixture {
@@ -615,7 +636,8 @@ private struct TranscriptFixtureView: View {
     #expect(chat.lines.first?.delivery?.label == "Message wasn’t sent. The agent never started.")
     chat.apply(.init(items: [stale], before: nil))
     #expect(chat.hasConfirmedSendFailure)
-    #expect(chat.dismissSendFailure("h16"))
+    let dismissed = chat.dismissSendFailure("h16")
+    #expect(dismissed)
     #expect(!chat.hasConfirmedSendFailure && chat.lines.first?.delivery?.isConfirmedFailure == true)
 
     let saved = try JSONEncoder().encode(ChatJournal.Saved(chat))
@@ -683,6 +705,7 @@ private struct TranscriptFixtureView: View {
     try await f.next("/api/bots/history").finish(f.emptyFeed)
     try await f.next("/api/app/layout").finish("{}", status: 404)
     try await f.next("/api/browser-box/bot").finish("{}")
+    try await f.next("/api/fleet/todos").finish("{}")
     await list.value
     let open = Task { await f.store.loadChat(chatBot, in: f.connection) }
     try await f.next("/api/history/c/t1/1").finish(f.oldPage)
@@ -708,6 +731,7 @@ private struct TranscriptFixtureView: View {
         try await fixture.next("/api/bots/history").finish(fixture.emptyFeed)
         try await fixture.next("/api/app/layout").finish(#"{"layout":{"pinned":["a"]}}"#)
         try await fixture.next("/api/browser-box/bot").finish(#"{"bot":"a"}"#)
+        try await fixture.next("/api/fleet/todos").finish("{}")
         return (refresh, held)
     }
 
@@ -853,4 +877,351 @@ private struct TranscriptFixtureView: View {
     #expect(f.store.chats.isEmpty)
     let old = try #require(MobileStore(api: original, journalDirectory: f.directory).chats["a"])
     #expect(old.draft == "old preflight" && old.outbox.first?.delivery.isFailure == true && old.canSend(old.draft))
+}
+
+@MainActor @Test func chatApplyUpdatesExistingUserLineWithAnswerIDAndResolvesEntryIDs() throws {
+    var chat = MobileStore.Chat()
+    chat.select(chatSession)
+    chat.outbox.append(MobileStore.Chat.Outgoing(
+        id: "local-11", text: "Local question", atMs: 11, draftRevision: 1,
+        delivery: .accepted, session: chatSession, taskID: 11, baseline: 10
+    ))
+    chat.apply(HistoryPage(items: [
+        HistoryPage.Item(id: 10, kind: "task", state: "sent", text: "First question", atMs: 10)
+    ], before: 10))
+
+    #expect(chat.entryID(forJournalID: 10) == "h10")
+    #expect(chat.entryID(forJournalID: 11) == "local-11")
+    #expect(chat.lines.first(where: { $0.journalID == 10 })?.answerID == nil)
+
+    // A later poll brings answer_id for both the normal history task and the locally-sent bubble.
+    chat.apply(HistoryPage(items: [
+        HistoryPage.Item(id: 10, kind: "task", state: "sent", text: "First question", atMs: 10, answerId: 12),
+        HistoryPage.Item(id: 11, kind: "task", state: "sent", text: "Local question", atMs: 11, answerId: 13),
+        HistoryPage.Item(id: 12, kind: "reply", state: "sent", text: "First answer", atMs: 12, replyToId: 10, replyToExcerpt: "First question"),
+        HistoryPage.Item(id: 13, kind: "reply", state: "sent", text: "Second answer", atMs: 13, replyToId: 11, replyToExcerpt: "Local question")
+    ], before: 10))
+
+    let first = try #require(chat.lines.first(where: { $0.journalID == 10 }))
+    let local = try #require(chat.lines.first(where: { $0.journalID == 11 }))
+    #expect(first.answerID == 12)
+    #expect(local.displayID == "local-11" && local.answerID == 13)
+    #expect(chat.entryID(forJournalID: 10) == "h10")
+    #expect(chat.entryID(forJournalID: 11) == "local-11")
+    #expect(chat.entryID(forJournalID: 12) == "h12")
+    #expect(chat.entryID(forJournalID: 13) == "h13")
+    #expect(chat.entryID(forJournalID: 999) == nil)
+}
+
+@MainActor @Test func deadCoreReceiptTerminatesAfterFinalHistoryCheck() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    let write = try #require(f.store.submit("queued on old core", to: chatBot, in: f.connection))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    try await f.next("/api/agents/t1/1/messages").finish(#"{"task_id":21}"#, status: 202)
+    await write.value
+    #expect(f.store.outstandingReceipts["a"]?.map(\.taskID) == [21])
+
+    // Workspace core rotates to "c2", proving session (c, t1, 1) is dead.
+    let api = try #require(f.store.api)
+    let rotated = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(#"{"core":"c2","agents":[],"templates":[]}"#.utf8))
+    f.store.activate(api, workspace: rotated)
+    #expect(MobileStore.isSessionDead(chatSession, in: f.store.workspace))
+
+    let track = Task { await f.store.trackReceipts(in: f.connection) }
+    let firstCheck = try await f.next("/api/history/c/t1/1")
+    #expect(firstCheck.request.url?.query == "before=22")
+    firstCheck.finish(#"{"items":[{"id":21,"kind":"task","state":"pending","text":"queued on old core","at_ms":21}],"before":null}"#)
+
+    let finalCheck = try await f.next("/api/history/c/t1/1")
+    #expect(finalCheck.request.url?.query == "before=22")
+    finalCheck.finish(#"{"items":[{"id":21,"kind":"task","state":"pending","text":"queued on old core","at_ms":21}],"before":null}"#)
+
+    await track.value
+    #expect(f.store.outstandingReceipts.isEmpty)
+    #expect(f.store.chats["a"]?.outbox.count == 1)
+    #expect(f.store.chats["a"]?.outbox.first?.delivery.isFailure == true)
+    #expect(f.store.chats["a"]?.outbox.first?.tracksReceipt == false)
+    #expect(f.store.chats["a"]?.lines.contains(where: { $0.text == "queued on old core" && $0.delivery?.isFailure == true }) == true)
+    let reloaded = MobileStore(api: api, journalDirectory: f.directory)
+    #expect(reloaded.outstandingReceipts.isEmpty)
+    #expect(reloaded.chats["a"]?.outbox.count == 1)
+    #expect(reloaded.chats["a"]?.outbox.first?.delivery.isFailure == true)
+    #expect(reloaded.chats["a"]?.lines.contains(where: { $0.text == "queued on old core" && $0.delivery?.isFailure == true }) == true)
+}
+
+@MainActor @Test func deadSessionReceiptSettlesIfFinalHistoryCheckReturnsSent() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    let write = try #require(f.store.submit("last gasp", to: chatBot, in: f.connection))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    try await f.next("/api/agents/t1/1/messages").finish(#"{"task_id":31}"#, status: 202)
+    await write.value
+    let item = try #require(f.store.outstandingReceipts["a"]?.first)
+
+    // Same core "c", but agent t1 is finished (session no longer live).
+    let api = try #require(f.store.api)
+    let finished = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(#"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"finished","created_ms":1}],"templates":[]}"#.utf8))
+    f.store.activate(api, workspace: finished)
+    #expect(MobileStore.isSessionDead(chatSession, in: f.store.workspace))
+
+    let check = Task { await f.store.refreshReceipt(item, for: "a", in: f.connection) }
+    try await f.next("/api/history/c/t1/1").finish(#"{"items":[{"id":31,"kind":"task","state":"pending","text":"last gasp","at_ms":31}],"before":null}"#)
+    try await f.next("/api/history/c/t1/1").finish(#"{"items":[{"id":31,"kind":"task","state":"sent","text":"last gasp","at_ms":31}],"before":null}"#)
+    let keepTracking = await check.value
+
+    #expect(!keepTracking)
+    #expect(f.store.outstandingReceipts.isEmpty)
+    #expect(f.store.chats["a"]?.outbox.isEmpty == true)
+    #expect(f.store.chats["a"]?.lines.contains(where: { $0.journalID == 31 && $0.text == "last gasp" && $0.delivery == nil }) == true)
+}
+
+@Test func awaitingAnswerExcludesPreMigrationUserMessagesBeforeLatestBotReply() throws {
+    var chat = MobileStore.Chat()
+    chat.select(chatSession)
+    let page = try WorkspaceAPI.decoder.decode(HistoryPage.self, from: Data(#"""
+    {"items":[
+        {"id":1,"kind":"task","state":"sent","text":"Old pre-migration question","at_ms":1000},
+        {"id":2,"kind":"reply","state":"saved","text":"Old pre-migration reply without reply_to","at_ms":2000},
+        {"id":3,"kind":"task","state":"sent","text":"New unanswered question","at_ms":3000}
+    ],"before":null}
+    """#.utf8))
+    chat.apply(page)
+    let awaiting = chat.awaitingAnswerEntryIDs()
+    #expect(!awaiting.contains("h1"))
+    #expect(awaiting.contains("h3"))
+}
+
+@MainActor @Test func burstHoldMergesTwoMessagesIntoOneServerDispatch() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    f.store.burstQuiet = .milliseconds(80)
+
+    f.store.setDraft("first", for: chatBot, in: f.connection)
+    #expect(f.store.submit("first", to: chatBot, in: f.connection) == nil)
+    #expect(f.store.heldBursts["a"]?.lines == ["first"])
+    #expect(f.store.chats["a"]?.draft == "")
+
+    f.store.setDraft("second", for: chatBot, in: f.connection)
+    #expect(f.store.submit("second", to: chatBot, in: f.connection) == nil)
+    #expect(f.store.heldBursts["a"]?.lines == ["first", "second"])
+    #expect(f.store.heldBursts["a"]?.isComposingFollowUp == false)
+
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    let post = try await f.next("/api/agents/t1/1/messages")
+    #expect(post.jsonBody()?["text"] as? String == "first\nsecond")
+    post.finish(#"{"task_id":40,"started":true}"#)
+
+    #expect(f.store.heldBursts["a"] == nil)
+    try await ChatRequests.expectNoRequests(to: [f.host]) {
+        try await Task.sleep(for: .milliseconds(120))
+    }
+    #expect(f.store.chats["a"]?.outbox.count == 1)
+    #expect(f.store.chats["a"]?.outbox.first?.text == "first\nsecond")
+}
+
+@MainActor @Test func burstHoldTypingInComposerExtendsHoldPastBurstQuietUntilTypingQuiet() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    f.store.burstQuiet = .milliseconds(60)
+    f.store.burstTypingQuiet = .milliseconds(240)
+
+    f.store.submit("first", to: chatBot, in: f.connection)
+    f.store.noteComposerTyping(for: chatBot.id, hasDraft: true)
+    #expect(f.store.heldBursts["a"]?.isComposingFollowUp == true)
+
+    try await ChatRequests.expectNoRequests(to: [f.host]) {
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(f.store.heldBursts["a"] != nil)
+    }
+
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    let post = try await f.next("/api/agents/t1/1/messages")
+    #expect(post.jsonBody()?["text"] as? String == "first")
+    post.finish(#"{"task_id":41,"started":true}"#)
+    #expect(f.store.heldBursts["a"] == nil)
+}
+
+@MainActor @Test func flushHeldBurstSendsImmediatelyAndCancelHeldBurstSendsNothingAndReturnsText() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    f.store.burstQuiet = .seconds(30)
+
+    try await ChatRequests.expectNoRequests(to: [f.host]) {
+        f.store.submit("draft one", to: chatBot, in: f.connection)
+        f.store.submit("draft two", to: chatBot, in: f.connection)
+        let cancelled = f.store.cancelHeldBurst(for: chatBot.id)
+        #expect(cancelled == "draft one\ndraft two")
+        #expect(f.store.heldBursts["a"] == nil)
+        try await Task.sleep(for: .milliseconds(30))
+    }
+    #expect(f.store.chats["a"]?.outbox.isEmpty == true)
+
+    f.store.submit("send now", to: chatBot, in: f.connection)
+    #expect(f.store.heldBursts["a"]?.lines == ["send now"])
+    let write = try #require(f.store.flushHeldBurst(for: chatBot.id))
+    #expect(f.store.heldBursts["a"] == nil)
+
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    let post = try await f.next("/api/agents/t1/1/messages")
+    #expect(post.jsonBody()?["text"] as? String == "send now")
+    post.finish(#"{"task_id":42,"started":true}"#)
+    await write.value
+    #expect(f.store.chats["a"]?.outbox.first?.text == "send now")
+}
+
+@MainActor @Test func flushHeldBurstRestoresDraftWhenConnectionChangesBeforeFlush() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    f.store.burstQuiet = .seconds(30)
+
+    try await ChatRequests.expectNoRequests(to: [f.host]) {
+        f.store.submit("held line 1", to: chatBot, in: f.connection)
+        f.store.submit("held line 2", to: chatBot, in: f.connection)
+        f.store.setDraft("follow-up typing", for: chatBot, in: f.connection)
+        f.store.rotateConnectionIDForTesting()
+
+        let task = f.store.flushHeldBurst(for: chatBot.id)
+        #expect(task == nil)
+        #expect(f.store.heldBursts["a"] == nil)
+        #expect(f.store.chats["a"]?.draft == "held line 1\nheld line 2\nfollow-up typing")
+        #expect(f.store.chats["a"]?.outbox.isEmpty == true)
+    }
+}
+
+@MainActor @Test func stopInterruptsWorkingBotAndRefreshesWorkspace() async throws {
+    let f = ChatFixture()
+    let workingWorkspace = #"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1,"status":{"state":"working"}}],"templates":[]}"#
+    let idleWorkspace = #"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1,"status":{"state":"idle"}}],"templates":[]}"#
+
+    let open = Task { await f.store.loadChat(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(workingWorkspace)
+    try await f.next("/api/history/c/t1/1").finish(f.emptyFeed)
+    await open.value
+
+    let stopTask = Task { await f.store.stop(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(workingWorkspace)
+    let interrupt = try await f.next("/api/agents/t1/1/interrupt")
+    #expect(f.store.isBotWorking(chatBot, in: f.connection) == true)
+    #expect(f.store.isStopping(chatBot) == true)
+    interrupt.finish(#"{"outcome":"stopped"}"#)
+
+    try await f.next("/api/workspace").finish(idleWorkspace)
+    await stopTask.value
+
+    #expect(f.store.isStopping(chatBot) == false)
+    #expect(f.store.isBotWorking(chatBot, in: f.connection) == false)
+    #expect(f.store.chats[chatBot.id]?.problem == nil)
+}
+
+@MainActor @Test func stopStillWorkingSurfacesProblemText() async throws {
+    let f = ChatFixture()
+    let workingWorkspace = #"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1,"status":{"state":"working"}}],"templates":[]}"#
+
+    let open = Task { await f.store.loadChat(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(workingWorkspace)
+    try await f.next("/api/history/c/t1/1").finish(f.emptyFeed)
+    await open.value
+
+    let stopTask = Task { await f.store.stop(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(workingWorkspace)
+    try await f.next("/api/agents/t1/1/interrupt").finish(#"{"outcome":"still_working"}"#)
+    try await f.next("/api/workspace").finish(workingWorkspace)
+    await stopTask.value
+
+    #expect(f.store.isStopping(chatBot) == false)
+    #expect(f.store.isBotWorking(chatBot, in: f.connection) == true)
+    #expect(f.store.chats[chatBot.id]?.problem == "Alpha is still working.")
+
+    // Routine transcript polls must preserve the stop failure notice while the bot is still working.
+    let poll = Task { await f.store.loadChat(chatBot, in: f.connection) }
+    try await f.next("/api/history/c/t1/1").finish(f.emptyFeed)
+    await poll.value
+    #expect(f.store.chats[chatBot.id]?.problem == "Alpha is still working.")
+
+    // Once the bot is no longer working, a routine poll clears the notice.
+    let idleWorkspace = #"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1,"status":{"state":"idle"}}],"templates":[]}"#
+    let secondStop = Task { await f.store.stop(chatBot, in: f.connection) }
+    try await f.next("/api/agents/t1/1/interrupt").finish(#"{"outcome":"still_working"}"#)
+    try await f.next("/api/workspace").finish(idleWorkspace)
+    await secondStop.value
+    let idlePoll = Task { await f.store.loadChat(chatBot, in: f.connection) }
+    try await f.next("/api/history/c/t1/1").finish(f.emptyFeed)
+    await idlePoll.value
+    #expect(f.store.chats[chatBot.id]?.problem == nil)
+}
+
+@MainActor @Test func stopCancelsQueuedOutboxAndRestoresDraftWithoutPosting() async throws {
+    let f = ChatFixture()
+    let workingWorkspace = #"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1,"status":{"state":"working"}}],"templates":[]}"#
+    let idleWorkspace = #"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1,"status":{"state":"idle"}}],"templates":[]}"#
+
+    let open = Task { await f.store.loadChat(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(workingWorkspace)
+    try await f.next("/api/history/c/t1/1").finish(f.emptyFeed)
+    await open.value
+
+    let write = try #require(f.store.submit("queued follow-up", to: chatBot, in: f.connection))
+    try await f.next("/api/workspace").finish(workingWorkspace)
+    #expect(f.store.chats[chatBot.id]?.outbox.count == 1)
+
+    let stopTask = Task { await f.store.stop(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(workingWorkspace)
+    let interrupt = try await f.next("/api/agents/t1/1/interrupt")
+    #expect(f.store.chats[chatBot.id]?.outbox.isEmpty == true)
+    #expect(f.store.chats[chatBot.id]?.draft == "queued follow-up")
+    interrupt.finish(#"{"outcome":"stopped"}"#)
+
+    let refresh = try await f.next("/api/workspace")
+    #expect(refresh.request.url?.query?.contains("codejobs=true") == true)
+    refresh.finish(idleWorkspace)
+
+    await stopTask.value
+    await write.value
+
+    try await ChatRequests.expectNoRequests(to: [f.host]) {
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(f.store.chats[chatBot.id]?.outbox.isEmpty == true)
+    #expect(f.store.chats[chatBot.id]?.draft == "queued follow-up")
+    #expect(f.store.isBotWorking(chatBot, in: f.connection) == false)
+}
+
+@MainActor @Test func stopIgnoresStaleInFlightBackgroundRefresh() async throws {
+    let f = ChatFixture()
+    let workingWorkspace = #"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1,"status":{"state":"working"}}],"templates":[]}"#
+    let idleWorkspace = #"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1,"status":{"state":"idle"}}],"templates":[]}"#
+
+    let open = Task { await f.store.loadChat(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(workingWorkspace)
+    try await f.next("/api/history/c/t1/1").finish(f.emptyFeed)
+    await open.value
+
+    // Start an older background refresh while the bot is working, holding /api/app/layout so it commits after stop.
+    let bgRefresh = Task { await f.store.refresh(in: f.connection) }
+    try await f.next("/api/bots").finish(#"{"main":"alpha","bots":[{"id":"a","name":"Alpha","agent_name":"alpha","main":true,"template":"","model":"","instructions":"","projects":[],"unread":0,"read_through":0}]}"#)
+    try await f.next("/api/approvals").finish(#"{"pending":[]}"#)
+    try await f.next("/api/bots/history").finish(f.emptyFeed)
+    let bgWorkspace = try await f.next("/api/workspace")
+    let bgLayout = try await f.next("/api/app/layout")
+    try await f.next("/api/browser-box/bot").finish(#"{"bot":null}"#)
+    try await f.next("/api/fleet/todos").finish("{}")
+    bgWorkspace.finish(workingWorkspace)
+
+    let stopTask = Task { await f.store.stop(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(workingWorkspace)
+    try await f.next("/api/agents/t1/1/interrupt").finish(#"{"outcome":"stopped"}"#)
+    try await f.next("/api/workspace").finish(idleWorkspace)
+    await stopTask.value
+    #expect(f.store.isBotWorking(chatBot, in: f.connection) == false)
+
+    bgLayout.finish(#"{}"#)
+    try await f.next("/api/agents/t1/1/helpers").finish(#"{"helpers":[]}"#)
+    await bgRefresh.value
+    #expect(f.store.isBotWorking(chatBot, in: f.connection) == false)
 }

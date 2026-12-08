@@ -55,11 +55,14 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
         if let savedCache { return savedCache }
         let fresh = Saved(self); savedCache = fresh; return fresh
     }
+    /// Monotonically incremented whenever content, metadata, attachments, turnState, or continuedAt changes in place.
+    private(set) var contentRevision: Int = 0
     let id: UUID; let role: MessageRole; @Published var content: String {
         didSet {
             savedCache = nil
             renderedReply = nil
             cachedUserText = nil
+            contentRevision &+= 1
             mediaDidChange.send()
             if role != .user, attachments.isEmpty,
                SilentReply.isSilent(oldValue) != isSilent || metadata[TurnWaitCopy.key] == "line" {
@@ -75,7 +78,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     var cachedUserText: TranscriptText?
     let createdAt: Date
     /// First output after a delivered steer when this row reused an empty placeholder.
-    var continuedAt: Date? { didSet { savedCache = nil } }
+    var continuedAt: Date? { didSet { savedCache = nil; contentRevision &+= 1 } }
     private(set) var historyPlacement: Date?
     var transcriptDate: Date { continuedAt ?? historyPlacement ?? createdAt }
     /// The end of streaming renders the reply in full once more (its choices are inferred then).
@@ -84,6 +87,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     @Published var metadata: [String: String] {
         didSet {
             savedCache = nil
+            contentRevision &+= 1
             historyPlacement = TranscriptHistory.placement(in: metadata)
             if oldValue[TurnWaitCopy.key] != metadata[TurnWaitCopy.key] { structureDidChange.send() }
         }
@@ -93,14 +97,15 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     var attachments: [ChatAttachment] {
         didSet {
             savedCache = nil
+            contentRevision &+= 1
             mediaDidChange.send()
             if oldValue.isEmpty != attachments.isEmpty { structureDidChange.send() }
         }
     }
     /// Group chats: the bot that wrote an assistant message (nil = the user, or a one-bot chat).
-    var authorID: UUID? { didSet { savedCache = nil } }
+    var authorID: UUID? { didSet { savedCache = nil; contentRevision &+= 1 } }
     /// P16: the state of the turn whose reply this row holds (nil = written before P16); encoded only when set.
-    @Published var turnState: TurnState? { didSet { savedCache = nil } }
+    @Published var turnState: TurnState? { didSet { savedCache = nil; contentRevision &+= 1 } }
     @Published var runSummary: RunSummary? { didSet { savedCache = nil } }
     @Published var checkingSavedReply = false
     var commandReview: HerdrClient.Approval.Reviewer? { didSet { savedCache = nil } }
@@ -195,6 +200,17 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
     static let defaultPersona = "You are a thoughtful, capable assistant."
     /// What older versions put under a new bot's name; it says nothing, so it is not shown.
     static let placeholderTitle = "Personal agent"
+    /// Legacy subtitle stamped by older Grok Bot imports; scrubbed on load and never shown.
+    private static let legacyImportedGrokTitle = "Imported from Grok Bot"
+    /// Returns `""` for empty or legacy placeholder titles ("Personal agent", "Imported from Grok Bot"); otherwise returns the trimmed title.
+    static func cleanedTitle(_ title: String) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lowered = trimmed.lowercased()
+        if lowered == placeholderTitle.lowercased() || lowered == legacyImportedGrokTitle.lowercased() { return "" }
+        return trimmed
+    }
+    static func isHiddenTitle(_ title: String) -> Bool { cleanedTitle(title).isEmpty }
     /// The persona as it leaves for the agent. An imported bot's persona came from Grok Bot data and may predate the
     /// current filter, so it goes through `SecretFilter` once more; a persona typed here is sent as written (a
     /// deliberate `token: …` line in it stays).
@@ -211,7 +227,7 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
         let decodedName = try c.decodeIfPresent(String.self, forKey: .name) ?? fallbackName ?? "Bot"
         herdrAgentName = try c.decodeIfPresent(String.self, forKey: .herdrAgentName) ?? HerdrBackend.agentName(botName: decodedName, botID: botID)
         name = decodedName
-        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Personal agent"; botDescription = try c.decodeIfPresent(String.self, forKey: .botDescription) ?? ""
+        title = Bot.cleanedTitle(try c.decodeIfPresent(String.self, forKey: .title) ?? ""); botDescription = try c.decodeIfPresent(String.self, forKey: .botDescription) ?? ""
         persona = try c.decodeIfPresent(String.self, forKey: .persona) ?? Bot.defaultPersona
         if savedBackend == "Hermes Agent" || savedBackend == "OpenClaw" {
             needsRetiredBackendMigration = true
@@ -263,4 +279,4 @@ enum StopTarget: Sendable, Equatable { case serverRun(String), noRunControl, noA
 enum StopOutcome: Sendable, Equatable { case requested, stillWorking, unconfirmed, noRunControl, noActiveRun }
 /// What a backend's stream says about a turn. `replace`: the whole reply text so far, when a snapshot no longer
 /// extends what was streamed. `tool`: a tool started, progressed or finished; the reply keeps these as its activity steps.
-enum AgentEvent: Sendable { case accepted(HerdrDeliveryReceipt), token(String), replace(String), status(String), tool(ToolEvent), sessionModel(String, RunSummary.ModelSource), journal(String, [Int]), published(String, HerdrPublishedResult), runActivity(seconds: Int, tools: Int), completed, failed(String) }
+enum AgentEvent: Sendable { case accepted(HerdrDeliveryReceipt), token(String), replace(String), status(String), tool(ToolEvent), steps([HerdrTodoStep]), sessionModel(String, RunSummary.ModelSource), journal(String, [Int]), published(String, HerdrPublishedResult), runActivity(seconds: Int, tools: Int), completed, failed(String) }

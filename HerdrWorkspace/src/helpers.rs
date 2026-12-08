@@ -86,7 +86,7 @@ pub(crate) const UNREGISTERED: &str =
     "This terminal is not a SwarmHub agent session, so it has no helpers. Do the task yourself.";
 const NESTED: &str = "Helpers cannot start helpers. Do the task yourself, or say in your answer that it should be split.";
 const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
-const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. Answer only when the whole task is done and nothing is left running in the background: you are stopped soon after you answer.";
+const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. Never end a turn with an interim status or \"waiting\" message while background commands or async tasks are still running; wait for them to finish first, and answer only when the whole task is done and nothing is left running in the background (you are stopped soon after you answer).\nNever poll `manage_task` in a loop on running commands.\nInstead, set `NotificationTimeoutSeconds` / `WaitMsBeforeAsync` (or run synchronously in one command) and wait for completion.";
 
 /// One line from `swarmhub-herdr helper …` to the workspace. The launch key says which agent is asking.
 #[derive(Serialize, Deserialize)]
@@ -103,8 +103,8 @@ pub(crate) enum Action {
         difficulty: String,
         name: Option<String>,
         task: String,
-        /// With `--here` or `--worktree`, the folder the command ran in. Without it the helper starts where the
-        /// workspace starts every agent.
+        /// With `--here`, `--dir`, or `--worktree`, the folder the command runs in (or the target folder).
+        /// Without it the helper starts where the workspace starts every agent.
         cwd: Option<String>,
         /// `helper start --review`: the workspace starts it on another provider than its author's.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -119,6 +119,9 @@ pub(crate) enum Action {
         /// With `--worktree`: the helper starts in a new git worktree of the repository `cwd` is in.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<worktree::Wanted>,
+        /// With `--after`: next step registered atomically on helper admission.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
     After { name: String, step: String },
     List,
@@ -216,6 +219,10 @@ impl Deferred {
 
     /// The asking command never read its answer, so the agent does not know of this helper: it is not started.
     pub(super) fn cancel(self, w: &Workspace) {
+        if let Ok(db) = w.history.db() {
+            let _ = crate::bots::helper_followups::cancel_for_launch(&db, self.record);
+            let _ = crate::bots::todos::on_helper_cancelled(&db, self.record);
+        }
         let _ = w.history.finish(
             self.record,
             DeliveryState::NotSent,
@@ -340,6 +347,14 @@ pub(crate) async fn stop_answered(w: &Workspace) {
             eprintln!("Could not check ended helpers for unsaved output: {error:?}");
         }
     }
+    if let Ok(db) = w.history.db() {
+        let _ = crate::bots::todos::reconcile_gone_helpers(
+            &db,
+            &hello.core.id,
+            &agents,
+            crate::history::now(),
+        );
+    }
     if let Err(error) = crate::bots::helper_followups::check(&w.history, &hello.core.id, &agents, followups) {
         eprintln!("Could not queue a helper follow-up: {error:?}");
     }
@@ -350,16 +365,22 @@ pub(crate) async fn stop_answered(w: &Workspace) {
         &w.history,
         &hello.core.id,
         &agents,
+        &w.drafts,
         before(answered),
         (before(unanswered), before(unanswered_hard)),
     ) else {
         return;
     };
-    for (helper, unanswered_task) in due {
-        if let Some((task, hard)) = unanswered_task {
-            save_last_output(w, helper, task, if hard { unanswered_hard } else { unanswered }).await;
+    for item in due {
+        if let Some((task, hard)) = item.unanswered_task {
+            save_last_output(w, item.terminal, task, if hard { unanswered_hard } else { unanswered }).await;
+        } else if item.antigravity && !item.past_unanswered_limit {
+            match w.core.output(item.terminal).await {
+                Ok(screen) if !crate::antigravity_agent::has_running_tasks_footer(&screen.text) => {}
+                Ok(_) | Err(_) => continue,
+            }
         }
-        let _ = w.core.end(helper).await;
+        let _ = w.core.end(item.terminal).await;
     }
 }
 
@@ -398,8 +419,22 @@ async fn save_last_output(w: &Workspace, helper: &Terminal, task: i64, seconds: 
     let (draft, screen, saved, edited) = collect_salvage(w, helper, key, task).await;
     // A helper's screen and draft may show a token it used; the saved answer never keeps it.
     let text = crate::secret_mask::mask(&salvage::text(seconds, draft.as_deref(), screen.as_deref(), &saved, &edited));
-    if let Err(error) = salvage::save(&w.history, key, task, &text) {
-        eprintln!("Could not save a stopped helper's last output: {error:?}");
+    match salvage::save(&w.history, key, task, &text) {
+        Ok(true) => {
+            if let Ok(db) = w.history.db() {
+                let detail = crate::bots::todos::timeout_failure_detail(seconds);
+                let _ = crate::bots::todos::on_helper_failed_by_key(
+                    &db,
+                    key,
+                    &detail,
+                    crate::history::now(),
+                );
+            }
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("Could not save a stopped helper's last output: {error:?}");
+        }
     }
 }
 
@@ -417,8 +452,25 @@ async fn save_closed_output(w: &Workspace, helper: &Terminal, task: i64) {
         &saved,
         &edited,
     ));
-    if let Err(error) = salvage::save_with_source(&w.history, key, task, &text, salvage::SOURCE_CLOSED) {
-        eprintln!("Could not save a closed helper's last output: {error:?}");
+    match salvage::save_with_source(&w.history, key, task, &text, salvage::SOURCE_CLOSED) {
+        Ok(true) => {
+            if let Ok(db) = w.history.db() {
+                let detail = crate::bots::todos::closed_failure_detail(
+                    helper.reason.as_deref(),
+                    helper.exit_code,
+                );
+                let _ = crate::bots::todos::on_helper_failed_by_key(
+                    &db,
+                    key,
+                    &detail,
+                    crate::history::now(),
+                );
+            }
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("Could not save a closed helper's last output: {error:?}");
+        }
     }
 }
 
@@ -499,13 +551,14 @@ async fn perform(
             diff,
             fingerprint,
             worktree,
+            after,
         } => {
             let diff = match (review, diff, fingerprint) {
                 (true, Some(diff), Some(fingerprint)) if valid_fingerprint(&fingerprint) => Some((diff, fingerprint)),
                 (true, ..) => return Err(NO_DIFF.into()),
                 (false, ..) => None,
             };
-            let wanted = (difficulty.as_str(), name, task, cwd, worktree);
+            let wanted = (difficulty.as_str(), name, task, cwd, worktree, after);
             return start(w, request.launch, wanted, diff, defer).await;
         }
         Action::Approvals => {
@@ -755,6 +808,13 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
             crate::deliver_task(w.clone(), terminal, record, text)
                 .await
                 .map_err(explain)?;
+            if let Ok(db) = w.history.db() {
+                let _ = crate::bots::todos::on_helper_reopened(
+                    &db,
+                    helper.launch_key(),
+                    crate::history::now(),
+                );
+            }
             let next = next_step(&name);
             Ok(Reply {
                 text: format!(
@@ -773,6 +833,16 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
             }
             let terminal = terminal_of(agents, &helper)?;
             w.core.end(&terminal).await.map_err(explain)?;
+            if !helper.answered
+                && let Ok(db) = w.history.db()
+            {
+                let _ = crate::bots::todos::on_helper_failed_by_key(
+                    &db,
+                    helper.launch_key(),
+                    "Stopped before answering",
+                    crate::history::now(),
+                );
+            }
             Ok(Reply {
                 text: format!("Stopped {name}. Its answer stays readable."),
                 ..Reply::default()
@@ -797,19 +867,143 @@ fn next_step(name: &str) -> String {
     format!("If you have a next step when this helper finishes, register it before replying via MCP `helper_after` or `{command} helper after {name} \"NEXT STEP\"`. Then finish your turn and leave the chat available. For foreground work, use: {command} helper wait {name}")
 }
 
+/// Default Antigravity helper models by difficulty tier (Hydrogen for easy/medium when available, Neon fallback).
+const AG_HYDROGEN_LOW: &str = "gemini-4-hydrogen-low";
+const AG_HYDROGEN_MEDIUM: &str = "gemini-4-hydrogen-medium";
+const AG_NEON_LOW: &str = "gemini-4-neon-low";
+const AG_NEON_MEDIUM: &str = "gemini-4-neon-medium";
+const AG_NEON_HIGH: &str = "gemini-4-neon-high";
+
+fn is_antigravity_template(
+    template_name: &str,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+) -> bool {
+    templates
+        .iter()
+        .find(|t| t.name == template_name)
+        .and_then(|t| catalog.model_target(t))
+        .is_some_and(|target| {
+            matches!(
+                target,
+                crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity)
+            )
+        })
+}
+
+fn model_available(
+    template_name: &str,
+    model: &str,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    discovered: Option<&[String]>,
+) -> bool {
+    if crate::runtimes::is_banned_model(model) {
+        return false;
+    }
+    if let Some(ids) = discovered {
+        return ids.iter().any(|id| id == model);
+    }
+    if let Some(template) = templates.iter().find(|t| t.name == template_name)
+        && let Some((_, models)) = catalog.models(template)
+        && !models.is_empty()
+    {
+        return models.iter().any(|choice| choice.id == model);
+    }
+    false
+}
+
+/// Default Antigravity helper model for `difficulty`:
+/// - `easy`   -> `gemini-4-hydrogen-low` (if available in discovered/catalog models, fallback `gemini-4-neon-low`)
+/// - `medium` -> `gemini-4-hydrogen-medium` (if available in discovered/catalog models, fallback `gemini-4-neon-medium`)
+/// - `hard`   -> `gemini-4-neon-high`
+fn antigravity_default_model(
+    difficulty: Difficulty,
+    template_name: &str,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    discovered: Option<&[String]>,
+) -> &'static str {
+    match difficulty {
+        Difficulty::Easy => {
+            if model_available(template_name, AG_HYDROGEN_LOW, templates, catalog, discovered) {
+                AG_HYDROGEN_LOW
+            } else {
+                AG_NEON_LOW
+            }
+        }
+        Difficulty::Medium => {
+            if model_available(template_name, AG_HYDROGEN_MEDIUM, templates, catalog, discovered) {
+                AG_HYDROGEN_MEDIUM
+            } else {
+                AG_NEON_MEDIUM
+            }
+        }
+        Difficulty::Hard => AG_NEON_HIGH,
+    }
+}
+
+/// Applies Hydrogen default routing for Antigravity `easy`/`medium` policy tiers when no explicit per-bot
+/// override is in effect, while preserving explicit overrides and rejecting banned Carbon models via `fit()`.
+fn apply_antigravity_difficulty_default(
+    tier: &Tier,
+    difficulty: Difficulty,
+    explicit_override: bool,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    discovered: Option<&[String]>,
+) -> Tier {
+    if explicit_override
+        || crate::runtimes::is_banned_model(&tier.model)
+        || !is_antigravity_template(&tier.template, templates, catalog)
+    {
+        return tier.clone();
+    }
+    let upgrade = match difficulty {
+        Difficulty::Easy => matches!(
+            tier.model.trim().to_ascii_lowercase().as_str(),
+            AG_NEON_LOW | "default" | "@provider-default"
+        ),
+        Difficulty::Medium => matches!(
+            tier.model.trim().to_ascii_lowercase().as_str(),
+            AG_NEON_MEDIUM | "default" | "@provider-default"
+        ),
+        Difficulty::Hard => false,
+    };
+    if upgrade {
+        Tier {
+            template: tier.template.clone(),
+            model: antigravity_default_model(difficulty, &tier.template, templates, catalog, discovered).into(),
+        }
+    } else {
+        tier.clone()
+    }
+}
+
 /// Picks a fallback helper template + model when no `helper-policy.json` exists yet:
-/// prefers the bot's saved helper choice, then the bot's own template/model, then the first
-/// usable installed template and its default model.
+/// prefers the bot's saved helper choice, then the bot's own template/model (using difficulty-aware
+/// Hydrogen/Neon defaults for Antigravity), then the first usable installed template and its default model.
 fn resolve_on_demand_tier(
     db: &rusqlite::Connection,
     key: &str,
     preferred: Option<&Tier>,
+    difficulty: Difficulty,
     templates: &[core::Template],
     catalog: &crate::runtimes::Catalog,
+    discovered: Option<&[String]>,
 ) -> Option<Tier> {
     let settings = crate::bots::Settings::load(db).unwrap_or_default();
     let out = crate::bots::quota_fallback::out_of_quota(db, crate::history::now()).unwrap_or_default();
-    let candidates = on_demand_candidates(db, key, preferred, templates, catalog, &settings.default_models);
+    let candidates = on_demand_candidates(
+        db,
+        key,
+        preferred,
+        difficulty,
+        templates,
+        catalog,
+        &settings.default_models,
+        discovered,
+    );
     // A provider out of quota is skipped for the next candidate, then the fleet's fallback list.
     candidates
         .iter()
@@ -853,13 +1047,16 @@ fn with_quota<'a>(
 }
 
 /// The tiers an on-demand helper may start on, best first, each one Herdr can start.
+#[allow(clippy::too_many_arguments)]
 fn on_demand_candidates(
     db: &rusqlite::Connection,
     key: &str,
     preferred: Option<&Tier>,
+    difficulty: Difficulty,
     templates: &[core::Template],
     catalog: &crate::runtimes::Catalog,
     defaults: &std::collections::BTreeMap<String, String>,
+    discovered: Option<&[String]>,
 ) -> Vec<Tier> {
     let mut candidates = Vec::new();
     if let Some(choice) = preferred
@@ -868,16 +1065,24 @@ fn on_demand_candidates(
         candidates.push(choice.clone());
     }
     let pick_for_template = |template: &core::Template, wanted_model: Option<&str>| -> Option<Tier> {
-        let model = wanted_model
-            .filter(|m| !m.is_empty() && *m != "@provider-default")
-            .map(str::to_owned)
-            .or_else(|| crate::bots::desk::fleet_default(template, catalog, defaults))
-            .or_else(|| {
-                catalog
-                    .models(template)
-                    .and_then(|(_, models)| models.first().map(|m| m.id.clone()))
-            })
-            .unwrap_or_else(|| "default".to_owned());
+        let is_agy = matches!(
+            catalog.model_target(template),
+            Some(crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity))
+        );
+        let model = if is_agy {
+            antigravity_default_model(difficulty, &template.name, templates, catalog, discovered).to_owned()
+        } else {
+            wanted_model
+                .filter(|m| !m.is_empty() && *m != "@provider-default" && !crate::runtimes::is_banned_model(m))
+                .map(str::to_owned)
+                .or_else(|| crate::bots::desk::fleet_default(template, catalog, defaults))
+                .or_else(|| {
+                    catalog
+                        .models(template)
+                        .and_then(|(_, models)| models.first().map(|m| m.id.clone()))
+                })
+                .unwrap_or_else(|| "default".to_owned())
+        };
         let candidate = Tier {
             template: template.name.clone(),
             model,
@@ -1030,39 +1235,184 @@ fn effective_provider(
     crate::bots::quota_fallback::provider(template_name).and_then(normalize_provider)
 }
 
-/// Routes Antigravity Claude Opus tiers (e.g. `claude-opus-5-5-high`) to the leaner
-/// `claude-sonnet-5-5-medium` model for `--review` passes while keeping Anthropic vendor separation.
-fn antigravity_review_tier(
+/// Whether `model` names any Claude Opus variant (never permitted for `--review` helpers).
+fn is_opus_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(&lower);
+    bare == "opus" || bare.starts_with("opus-") || bare.contains("claude-opus") || bare.contains("-opus")
+}
+
+/// Whether `tier` spends Antigravity's Claude quota bucket.
+fn is_antigravity_claude(
     tier: &Tier,
     templates: &[core::Template],
     catalog: &crate::runtimes::Catalog,
-) -> Tier {
-    let is_antigravity = templates
-        .iter()
-        .find(|t| t.name == tier.template)
-        .and_then(|t| catalog.model_target(t))
-        .is_some_and(|target| {
-            matches!(
-                target,
-                crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity)
-            )
-        });
-    if is_antigravity && tier.model.trim().to_ascii_lowercase().contains("claude-opus") {
-        let sonnet = Tier {
-            template: tier.template.clone(),
-            model: ANTIGRAVITY_REVIEW_ANTHROPIC_MODEL.into(),
-        };
-        if fit(templates, catalog, &sonnet).is_ok() {
-            return sonnet;
-        }
+) -> bool {
+    is_antigravity_template(&tier.template, templates, catalog)
+        && antigravity_model_provider(&tier.model).as_deref() == Some("anthropic")
+}
+
+/// Resolves a candidate `--review` tier to a safe non-Opus tier (downgrading Antigravity Opus to
+/// `claude-sonnet-5-5-medium` and Claude Code Opus to `sonnet`, refusing any other Opus model).
+fn safe_review_candidate(
+    tier: &Tier,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    out: &[(String, i64)],
+    tool_review: bool,
+) -> Option<Tier> {
+    if crate::runtimes::is_banned_model(&tier.model)
+        || crate::bots::quota_fallback::is_out(out, &tier.template)
+    {
+        return None;
     }
-    tier.clone()
+    if tool_review
+        && !templates
+            .iter()
+            .any(|t| t.name == tier.template && crate::runtimes::supports_tool_review(&t.command))
+    {
+        return None;
+    }
+    let resolved = if is_opus_model(&tier.model) {
+        let target = templates
+            .iter()
+            .find(|t| t.name == tier.template)
+            .and_then(|t| catalog.model_target(t));
+        match target {
+            Some(crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity)) => Tier {
+                template: tier.template.clone(),
+                model: ANTIGRAVITY_REVIEW_ANTHROPIC_MODEL.into(),
+            },
+            Some(crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Claude)) => Tier {
+                template: tier.template.clone(),
+                model: "sonnet".into(),
+            },
+            _ => return None,
+        }
+    } else {
+        tier.clone()
+    };
+    if is_opus_model(&resolved.model) || fit(templates, catalog, &resolved).is_err() {
+        return None;
+    }
+    Some(resolved)
 }
 
 /// The tier for a review helper: the first of `allowed` (the policy's tiers, easy first, then the fleet's
 /// fallback models: what the person let helpers use) on another actual AI provider than the author's (`author`, when
-/// known) that has quota and that Herdr can start. A provider that is only installed is never used: the code
-/// would go to a vendor nobody chose.
+/// known) that has quota and that Herdr can start. Never selects any Opus model. When `ag_claude_tight` is true
+/// (AG Claude weekly >= 80% or 5h >= 90%), Antigravity Claude tiers are skipped; if another provider (e.g. Codex)
+/// is allowed it is selected, otherwise it falls back to Antigravity `gemini-4-hydrogen-medium` / `gemini-4-neon-medium`
+/// instead of burning the last of the AG Claude weekly quota.
+#[allow(clippy::too_many_arguments)]
+fn review_tier_with_guard(
+    author: Option<&str>,
+    allowed: &[Tier],
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    out: &[(String, i64)],
+    tool_review: bool,
+    ag_claude_tight: bool,
+    ag_discovered: Option<&[String]>,
+) -> Option<Tier> {
+    let author_provider = author.and_then(normalize_provider)?;
+    let mut skipped_ag_claude = false;
+    for tier in allowed {
+        let provider = effective_provider(&tier.template, Some(&tier.model), templates, catalog);
+        if !provider.as_deref().is_some_and(|p| p != author_provider) {
+            continue;
+        }
+        if ag_claude_tight && is_antigravity_claude(tier, templates, catalog) {
+            skipped_ag_claude = true;
+            continue;
+        }
+        if let Some(resolved) = safe_review_candidate(tier, templates, catalog, out, tool_review) {
+            return Some(resolved);
+        }
+    }
+    // AG Claude quota guard fallback: avoid burning the last of the weekly Claude quota when no
+    // other cross-provider tier (such as Codex) was available.
+    if ag_claude_tight && skipped_ag_claude && !tool_review {
+        let ag_template = allowed
+            .iter()
+            .map(|t| t.template.as_str())
+            .find(|name| is_antigravity_template(name, templates, catalog) && !crate::bots::quota_fallback::is_out(out, name))
+            .or_else(|| {
+                templates
+                    .iter()
+                    .find(|t| {
+                        t.error.is_none()
+                            && is_antigravity_template(&t.name, templates, catalog)
+                            && !crate::bots::quota_fallback::is_out(out, &t.name)
+                    })
+                    .map(|t| t.name.as_str())
+            });
+        if let Some(template_name) = ag_template {
+            let model = antigravity_default_model(
+                Difficulty::Medium,
+                template_name,
+                templates,
+                catalog,
+                ag_discovered,
+            );
+            let fallback = Tier {
+                template: template_name.to_owned(),
+                model: model.to_owned(),
+            };
+            if effective_provider(&fallback.template, Some(&fallback.model), templates, catalog)
+                .as_deref()
+                .is_some_and(|p| p != author_provider)
+                && fit(templates, catalog, &fallback).is_ok()
+            {
+                return Some(fallback);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves `--review` using an explicitly pinned `policy.review` tier first (allowing same-provider
+/// review while still enforcing banned-model, Opus, quota, tool-review, AG-Claude-tight, and fit checks),
+/// falling back to cross-provider `review_tier_with_guard` if `pinned` is unset or unsafe/unavailable.
+#[allow(clippy::too_many_arguments)]
+fn review_tier_with_policy(
+    pinned: Option<&Tier>,
+    author: Option<&str>,
+    allowed: &[Tier],
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    out: &[(String, i64)],
+    tool_review: bool,
+    ag_claude_tight: bool,
+    ag_discovered: Option<&[String]>,
+) -> Option<Tier> {
+    if let Some(pinned) = pinned
+        && let Some(resolved) = safe_review_candidate(pinned, templates, catalog, out, tool_review)
+        && !(ag_claude_tight && is_antigravity_claude(&resolved, templates, catalog))
+    {
+        return Some(resolved);
+    }
+    review_tier_with_guard(
+        author,
+        allowed,
+        templates,
+        catalog,
+        out,
+        tool_review,
+        ag_claude_tight,
+        ag_discovered,
+    )
+}
+
+/// True when `out` (from `quota_fallback::out_of_quota`) contains an Antigravity Claude quota-pool entry.
+fn is_antigravity_claude_out(out: &[(String, i64)]) -> bool {
+    out.iter().any(|(provider, _)| {
+        let lower = provider.to_ascii_lowercase();
+        lower.starts_with("antigravity ") && lower.contains("claude")
+    })
+}
+
+#[cfg(test)]
 fn review_tier(
     author: Option<&str>,
     allowed: &[Tier],
@@ -1071,17 +1421,7 @@ fn review_tier(
     out: &[(String, i64)],
     tool_review: bool,
 ) -> Option<Tier> {
-    let author_provider = author.and_then(normalize_provider)?;
-    let chosen = allowed.iter().find(|tier| {
-        let provider = effective_provider(&tier.template, Some(&tier.model), templates, catalog);
-        provider.as_deref().is_some_and(|p| p != author_provider)
-            && !crate::bots::quota_fallback::is_out(out, &tier.template)
-            && fit(templates, catalog, tier).is_ok()
-            // A bot that reviews every tool call can only have a helper whose runtime supports that.
-            && (!tool_review
-                || templates.iter().any(|t| t.name == tier.template && crate::runtimes::supports_tool_review(&t.command)))
-    })?;
-    Some(antigravity_review_tier(chosen, templates, catalog))
+    review_tier_with_guard(author, allowed, templates, catalog, out, tool_review, false, None)
 }
 
 fn check_key(helper_key: &str) -> String {
@@ -1125,6 +1465,14 @@ fn saved_check_strict(db: &rusqlite::Connection, helper_key: &str) -> rusqlite::
     Ok(Some((check, dir)))
 }
 
+/// The fingerprint and the folder kept for a review helper, if this launch is a review helper.
+pub(crate) fn review_check(
+    db: &rusqlite::Connection,
+    helper_key: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    saved_check_strict(db, helper_key)
+}
+
 /// The fingerprint and the folder kept for a review helper.
 #[cfg(test)]
 fn saved_check(db: &rusqlite::Connection, helper_key: &str) -> Option<(String, String)> {
@@ -1136,7 +1484,13 @@ fn saved_check(db: &rusqlite::Connection, helper_key: &str) -> Option<(String, S
 pub(crate) fn is_review(db: &rusqlite::Connection, helper_key: &str) -> bool {
     match saved_check_strict(db, helper_key) {
         Ok(Some(_)) | Err(_) => true,
-        Ok(None) => false,
+        Ok(None) => db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1 AND h.is_review=1)",
+                [helper_key],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false),
     }
 }
 
@@ -1222,12 +1576,13 @@ fn author_provider(
 async fn start(
     w: &Workspace,
     key: String,
-    (difficulty, name, task, cwd, worktree): (
+    (difficulty, name, task, cwd, worktree, after): (
         &str,
         Option<String>,
         String,
         Option<String>,
         Option<worktree::Wanted>,
+        Option<String>,
     ),
     review: Option<(String, String)>,
     defer: bool,
@@ -1263,16 +1618,34 @@ async fn start(
         Err(Unusable::Missing) => None,
         Err(Unusable::Invalid) => return Err(Unusable::Invalid.for_agent().to_owned()),
     };
+    let discover_ag = || async {
+        match templates.iter().find(|t| {
+            t.error.is_none()
+                && matches!(
+                    catalog.model_target(t),
+                    Some(crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity))
+                )
+        }) {
+            Some(ag_template) => crate::runtimes::model_discovery::discovered_model_ids(w, &catalog, ag_template).await,
+            None => None,
+        }
+    };
     let reviewer;
     let policy;
     let tier_owned;
     let tier: &Tier = if review.is_some() {
         // Reviews never auto-select merely installed providers via on-demand fallback, and resolve
         // allowed review tiers before the normal easy-tier gate.
-        let db = stored(w.history.db())?;
-        let out = crate::bots::quota_fallback::out_of_quota(&db, crate::history::now()).unwrap_or_default();
-        let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
-        let author = author_provider(&db, &key, &templates, &catalog)?;
+        let (out, ag_claude_tight, bot_settings, author) = {
+            let db = stored(w.history.db())?;
+            let now_ms = crate::history::now();
+            let out = crate::bots::quota_fallback::out_of_quota(&db, now_ms).unwrap_or_default();
+            let ag_claude_tight = crate::ai_quota::antigravity_claude_tight(&db, now_ms).unwrap_or(false)
+                || is_antigravity_claude_out(&out);
+            let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
+            let author = author_provider(&db, &key, &templates, &catalog)?;
+            (out, ag_claude_tight, bot_settings, author)
+        };
         let mut allowed: Vec<Tier> = Vec::new();
         if let Some(ref p) = loaded_policy {
             if let Ok(easy) = p.tier(Difficulty::Easy) {
@@ -1284,11 +1657,79 @@ async fn start(
             template: m.template.clone(),
             model: m.model.clone(),
         }));
-        reviewer = review_tier(author.as_deref(), &allowed, &templates, &catalog, &out, review_every_tool)
-            .ok_or_else(|| no_reviewer(author.as_deref(), review_every_tool))?;
+        let pinned_review = loaded_policy.as_ref().and_then(|p| p.review.as_ref());
+        let needs_ag_discovery = ag_claude_tight
+            && !review_every_tool
+            && (allowed.iter().any(|t| is_antigravity_claude(t, &templates, &catalog))
+                || pinned_review.is_some_and(|t| is_antigravity_claude(t, &templates, &catalog)));
+        let ag_discovered = if needs_ag_discovery { discover_ag().await } else { None };
+        reviewer = review_tier_with_policy(
+            pinned_review,
+            author.as_deref(),
+            &allowed,
+            &templates,
+            &catalog,
+            &out,
+            review_every_tool,
+            ag_claude_tight,
+            ag_discovered.as_deref(),
+        )
+        .ok_or_else(|| no_reviewer(author.as_deref(), review_every_tool))?;
         policy = loaded_policy.unwrap_or_else(|| Policy::on_demand_default(reviewer.clone()));
         &reviewer
     } else {
+        let ag_discovered = match &loaded_policy {
+            Some(p) => {
+                let default = p.tier(difficulty)?;
+                let candidate = settings.choice.as_ref().unwrap_or(default);
+                if settings.choice.is_none()
+                    && !crate::runtimes::is_banned_model(&candidate.model)
+                    && is_antigravity_template(&candidate.template, &templates, &catalog)
+                {
+                    discover_ag().await
+                } else {
+                    None
+                }
+            }
+            None => {
+                let needs_ag_discovery = {
+                    let db = stored(w.history.db())?;
+                    let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
+                    let out = crate::bots::quota_fallback::out_of_quota(&db, crate::history::now()).unwrap_or_default();
+                    let choice_ok = settings.choice.as_ref().is_some_and(|choice| {
+                        !crate::bots::quota_fallback::is_out(&out, &choice.template)
+                            && fit(&templates, &catalog, choice).is_ok()
+                    });
+                    if choice_ok {
+                        false
+                    } else {
+                        let bot_is_ag = crate::bots::of_launch(&db, &key)
+                            .ok()
+                            .and_then(|who| match who {
+                                crate::bots::Who::Bot(bot) => crate::bots::desk::launch_template_model(
+                                    &db,
+                                    &bot,
+                                    &templates,
+                                    &catalog,
+                                    &bot_settings.default_models,
+                                )
+                                .ok()
+                                .map(|(template, _)| is_antigravity_template(&template.name, &templates, &catalog)),
+                                _ => None,
+                            })
+                            .unwrap_or(false);
+                        let default_is_ag = crate::bots::desk::configured_template("", &templates, &catalog)
+                            .is_some_and(|t| is_antigravity_template(&t.name, &templates, &catalog));
+                        let fallback_is_ag = bot_settings
+                            .fallback_models
+                            .iter()
+                            .any(|m| is_antigravity_template(&m.template, &templates, &catalog));
+                        bot_is_ag || default_is_ag || fallback_is_ag
+                    }
+                };
+                if needs_ag_discovery { discover_ag().await } else { None }
+            }
+        };
         policy = match loaded_policy {
             Some(p) => p,
             None => {
@@ -1296,17 +1737,27 @@ async fn start(
                     &*stored(w.history.db())?,
                     &key,
                     settings.choice.as_ref(),
+                    difficulty,
                     &templates,
                     &catalog,
+                    ag_discovered.as_deref(),
                 )
                 .ok_or_else(|| Unusable::Missing.for_agent().to_owned())?;
                 Policy::on_demand_default(resolved)
             }
         };
         let default = policy.tier(difficulty)?;
+        let selected = apply_antigravity_difficulty_default(
+            settings.choice.as_ref().unwrap_or(default),
+            difficulty,
+            settings.choice.is_some(),
+            &templates,
+            &catalog,
+            ag_discovered.as_deref(),
+        );
         tier_owned = with_quota(
             &*stored(w.history.db())?,
-            settings.choice.as_ref().unwrap_or(default),
+            &selected,
             &policy,
             &templates,
             &catalog,
@@ -1350,6 +1801,15 @@ async fn start(
                 .into(),
         );
     }
+    let followup = match after.map(|step| step.trim().to_owned()) {
+        Some(step) => {
+            crate::bots::helper_followups::validate_step(&step)?;
+            let bot_id = crate::bots::helper_followups::check_eligible(&*stored(w.history.db())?, &key)
+                .map_err(|_| STORAGE.to_owned())??;
+            Some((bot_id, step))
+        }
+        None => None,
+    };
     // `--worktree`: the repository and branch are checked before the helper takes a place. No git runs here.
     let worktree = match (worktree, cwd.as_deref()) {
         (None, _) => None,
@@ -1442,7 +1902,7 @@ async fn start(
     } = admitted;
     let described = format!(
         "{name} ({}: {}, model {})",
-        difficulty.name(),
+        if review_check.is_some() { "review" } else { difficulty.name() },
         template.name,
         tier.model
     );
@@ -1455,6 +1915,9 @@ async fn start(
             let remembered = stored(w.history.db())
                 .and_then(|db| worktree::remember(&db, record, &plan).map_err(|_| STORAGE.to_owned()));
             if let Err(why) = remembered.and_then(|()| core::validate_task(&message).map_err(explain)) {
+                if let Ok(db) = w.history.db() {
+                    let _ = crate::bots::todos::on_helper_cancelled(&db, record);
+                }
                 let _ = w.history.finish(record, DeliveryState::NotSent, Some(&why), None);
                 return Err(why);
             }
@@ -1466,6 +1929,23 @@ async fn start(
             );
             (Some(top.clone()), format!(" in {top}"), message, text)
         }
+    };
+    let followup_recorded = match &followup {
+        Some((bot_id, step)) => {
+            let saved = stored(w.history.db()).and_then(|db| {
+                crate::bots::helper_followups::insert_for_launch(&db, record, record, bot_id, step)
+                    .map_err(|_| STORAGE.to_owned())
+            });
+            if let Err(why) = saved {
+                if let Ok(db) = w.history.db() {
+                    let _ = crate::bots::todos::on_helper_cancelled(&db, record);
+                }
+                let _ = w.history.finish(record, DeliveryState::NotSent, Some(&why), None);
+                return Err(why);
+            }
+            true
+        }
+        None => false,
     };
     let template_name = template.name.clone();
     crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
@@ -1479,6 +1959,9 @@ async fn start(
             && let Err(reason) = file.write()
         {
             file.remove();
+            if let Ok(db) = w.history.db() {
+                let _ = crate::bots::helper_followups::cancel_for_launch(&db, record);
+            }
             let _ = w.history.finish(record, DeliveryState::NotSent, Some(&reason), None);
             return Err(reason);
         }
@@ -1535,14 +2018,25 @@ async fn start(
                     file.remove();
                 }
                 let _ = crate::record_failure(&w.history, record, &error);
-                Err(format!(
-                    "The helper could not be started: {}",
-                    explain(error)
-                ))
+                let why = explain(error);
+                if let Ok(db) = w.history.db() {
+                    let _ = crate::bots::helper_followups::cancel_for_launch(&db, record);
+                    let _ = crate::bots::todos::on_helper_failed(
+                        &db,
+                        record,
+                        &format!("Could not start: {why}"),
+                        crate::history::now(),
+                    );
+                }
+                Err(format!("The helper could not be started: {why}"))
             }
         }
     };
-    let next = next_step(&name);
+    let next = if followup_recorded {
+        crate::bots::helper_followups::recorded_receipt(&name)
+    } else {
+        next_step(&name)
+    };
     if defer {
         let text = format!(
             "Starting helper {described}{folder}. It starts as soon as this command has returned.{worktree_text}\n{next}\n{stays}"
@@ -1713,7 +2207,7 @@ mod tests {
         let db = history.db().unwrap();
         let templates = [template];
         let tier = |db: &rusqlite::Connection| {
-            resolve_on_demand_tier(db, "no-such-launch", None, &templates, &catalog).unwrap()
+            resolve_on_demand_tier(db, "no-such-launch", None, Difficulty::Medium, &templates, &catalog, None).unwrap()
         };
         assert_eq!(tier(&db).model, "gpt-6.1-sol");
         let mut set = crate::bots::Settings::load(&db).unwrap();
@@ -1734,7 +2228,7 @@ mod tests {
         let templates = [codex, claude];
         let codex_tier = Tier { template: "swarmhub-codex".into(), model: "gpt-6.1-sol".into() };
         let tier = |db: &rusqlite::Connection| {
-            resolve_on_demand_tier(db, "no-such-launch", Some(&codex_tier), &templates, &catalog).unwrap()
+            resolve_on_demand_tier(db, "no-such-launch", Some(&codex_tier), Difficulty::Medium, &templates, &catalog, None).unwrap()
         };
         assert_eq!(tier(&db), codex_tier);
         db.execute(
@@ -2004,6 +2498,356 @@ mod tests {
     }
 
     #[test]
+    fn admit_auto_creates_bot_todo_for_non_review_helper_and_skips_review_helper() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let parent_key = crate::bots::testing::session(&history, "Main", "t7");
+        let bot = crate::bots::testing::bot(&history, "Main");
+        let policy: Policy = serde_json::from_str(
+            r#"{"max_running":4,"difficulties":{"medium":{"template":"fixture","model":"small"}}}"#,
+        )
+        .unwrap();
+        let live = HashSet::new();
+
+        // 1. Non-review helper automatically gets an in_progress bot_todos row with helper_launch + helper_name.
+        let regular = {
+            let mut db = history.db().unwrap();
+            admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("smooth-scroll"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "### Fix scroll jitter in chat view\nDetailed instructions follow.",
+                    review_check: None,
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        // 2. Review helper (--review) must NOT insert into bot_todos.
+        let review = {
+            let mut db = history.db().unwrap();
+            admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("diff-reviewer"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "Review diff for branch",
+                    review_check: Some(("head=abc tree=def", "/work/repo")),
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        let open = crate::bots::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].helper_launch, Some(regular.record));
+        assert_eq!(open[0].helper_name.as_deref(), Some("smooth-scroll"));
+        assert_eq!(open[0].title, "Fix scroll jitter in chat view");
+        assert_eq!(open[0].status, "in_progress");
+        assert_eq!(open[0].source, "helper");
+        assert!(open.iter().all(|t| t.helper_launch != Some(review.record)));
+
+        // 3. Clean reply transitions regular helper todo to done.
+        assert!(crate::history::publish_reply(history.file(), &regular.key, "Codex", "All fixed.", None).unwrap());
+        let after_reply = crate::bots::todos::one(&history.db().unwrap(), &bot.id, open[0].id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_reply.status, "done");
+        assert!(after_reply.completed_ms.is_some());
+
+        // 4. Another non-review helper that disappears without answering reconciles to sticky failed.
+        let crashed = {
+            let mut db = history.db().unwrap();
+            let admitted = admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("flaky-job"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "Run integration suite on mini-m4",
+                    review_check: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            db.execute(
+                "UPDATE journal SET address='t9', created_ms=999, state='sent' WHERE id=?1",
+                [admitted.record],
+            )
+            .unwrap();
+            admitted
+        };
+        let reconciled = crate::bots::todos::reconcile_gone_helpers(
+            &history.db().unwrap(),
+            "core",
+            &[],
+            crate::history::now(),
+        )
+        .unwrap();
+        assert_eq!(reconciled, 1);
+        let failed_items = crate::bots::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(failed_items.len(), 1);
+        assert_eq!(failed_items[0].helper_launch, Some(crashed.record));
+        assert_eq!(failed_items[0].status, "failed");
+        assert_eq!(failed_items[0].detail.as_deref(), Some("Stopped before answering"));
+    }
+
+    #[test]
+    fn admit_worktree_helper_awaits_review_and_closes_on_linked_review_pass() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let parent_key = crate::bots::testing::session(&history, "Main", "t7");
+        let bot = crate::bots::testing::bot(&history, "Main");
+        let policy: Policy = serde_json::from_str(
+            r#"{"max_running":4,"difficulties":{"medium":{"template":"fixture","model":"small"}}}"#,
+        )
+        .unwrap();
+        let live = HashSet::new();
+
+        // 1. Start a worktree helper and remember its worktree plan.
+        let worker = {
+            let mut db = history.db().unwrap();
+            let admitted = admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("wt-feature"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "Implement independent review sign-off",
+                    review_check: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let plan = worktree::plan(
+                std::path::PathBuf::from("/work/swarmhub"),
+                &admitted.name,
+                &admitted.key,
+                Some("feat/review-signoff".into()),
+            );
+            worktree::remember(&db, admitted.record, &plan).unwrap();
+            (admitted, plan)
+        };
+        let (worker_admitted, plan) = worker;
+        let open = crate::bots::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(open.len(), 1);
+        let todo_id = open[0].id;
+        assert_eq!(open[0].status, "in_progress");
+
+        // 2. Worker answers cleanly -> transitions to `in_review`, NOT `done`.
+        assert!(crate::history::publish_reply(
+            history.file(),
+            &worker_admitted.key,
+            "Codex",
+            "Implemented and tested on branch feat/review-signoff.",
+            None,
+        )
+        .unwrap());
+        let awaiting = crate::bots::todos::one(&history.db().unwrap(), &bot.id, todo_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(awaiting.status, "in_review");
+        assert_eq!(awaiting.detail.as_deref(), Some("Awaiting review"));
+        assert_eq!(awaiting.completed_ms, None);
+
+        // 3. Admit a linked --review helper on that worktree folder + branch fingerprint.
+        let wt_folder = plan.path().to_string_lossy().into_owned();
+        let fp = format!("v2 head=123456 ref=refs/heads/{} tree=abcdef", plan.branch);
+        let reviewer = {
+            let mut db = history.db().unwrap();
+            admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("pr-reviewer"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "Review sanitized diff",
+                    review_check: Some((&fp, &wt_folder)),
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+        // Review helper never adds its own todo row.
+        assert_eq!(crate::bots::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap().len(), 1);
+
+        // 4. Reviewer answers PASS -> linked worktree todo auto-closes to `done`!
+        assert!(crate::history::publish_reply(
+            history.file(),
+            &reviewer.key,
+            "Claude",
+            "PASS\nVerified cleanly.",
+            None,
+        )
+        .unwrap());
+        let closed = crate::bots::todos::one(&history.db().unwrap(), &bot.id, todo_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.status, "done");
+        assert_eq!(closed.detail.as_deref(), Some("Verified by review (PASS)"));
+        assert!(closed.completed_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn save_last_output_and_save_closed_output_mark_helper_todos_sticky_failed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_journal, history) = crate::bots::testing::journal(&["Main"]);
+        let parent_key = crate::bots::testing::session(&history, "Main", "t7");
+        let bot = crate::bots::testing::bot(&history, "Main");
+        let policy: Policy = serde_json::from_str(
+            r#"{"max_running":4,"difficulties":{"medium":{"template":"fixture","model":"small"}}}"#,
+        )
+        .unwrap();
+        let live = HashSet::new();
+
+        let (timed_out, closed_helper) = {
+            let mut db = history.db().unwrap();
+            let a = admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("slow-build"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "Compile release archive",
+                    review_check: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let b = admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("oom-runner"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "Run stress suite",
+                    review_check: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            db.execute(
+                "UPDATE journal SET address='t10', created_ms=100, state='sent' WHERE id=?1",
+                [a.record],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE journal SET address='t11', created_ms=200, state='sent' WHERE id=?1",
+                [b.record],
+            )
+            .unwrap();
+            (a, b)
+        };
+
+        let w = crate::Workspace {
+            core: crate::Core(scratch.path().join("missing-core.sock")),
+            history,
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            browser_boxes: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            port: 0,
+            token: String::new(),
+        };
+
+        let t_timeout: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live",
+            "address": "t10",
+            "created_ms": 100,
+            "labels": { "swarmhub.launch": timed_out.key }
+        }))
+        .unwrap();
+        let t_closed: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "finished",
+            "address": "t11",
+            "created_ms": 200,
+            "reason": "exited",
+            "exit_code": 137,
+            "labels": { "swarmhub.launch": closed_helper.key }
+        }))
+        .unwrap();
+
+        save_last_output(&w, &t_timeout, timed_out.record, 1800).await;
+        save_closed_output(&w, &t_closed, closed_helper.record).await;
+
+        let open = crate::bots::todos::open_for_bot(&w.history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(open.len(), 2);
+        let slow = open.iter().find(|t| t.helper_launch == Some(timed_out.record)).unwrap();
+        assert_eq!(slow.status, "failed");
+        assert_eq!(slow.detail.as_deref(), Some("Timed out after 30m without answering"));
+        let oom = open.iter().find(|t| t.helper_launch == Some(closed_helper.record)).unwrap();
+        assert_eq!(oom.status, "failed");
+        assert_eq!(oom.detail.as_deref(), Some("Closed before answering (exited, exit 137)"));
+    }
+
+    #[test]
     fn author_provider_reads_real_journal_schema_including_opencode_runtime() {
         let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
         let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
@@ -2076,7 +2920,7 @@ mod tests {
             crate::bots::quota_fallback::on_quota(ctx, &bot, Some(&key), &event, "RESOURCE_EXHAUSTED")
         });
         let db = history.db().unwrap();
-        let tier = resolve_on_demand_tier(&db, &key, None, &[codex], &catalog).unwrap();
+        let tier = resolve_on_demand_tier(&db, &key, None, Difficulty::Medium, &[codex], &catalog, None).unwrap();
         assert_eq!(tier, Tier { template: "swarmhub-codex".into(), model: "gpt-6.2-sol".into() });
     }
 
@@ -2105,12 +2949,16 @@ mod tests {
         .unwrap();
         assert!(matches!(request.action, Action::Start { worktree: None, .. }));
         let request: Request = serde_json::from_str(
-            r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":"/w","worktree":{"branch":"fix/a"}}}"#,
+            r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":"/w","worktree":{"branch":"fix/a"},"after":"verify and merge"}}"#,
         )
         .unwrap();
         assert!(matches!(
             request.action,
-            Action::Start { worktree: Some(worktree::Wanted { branch: Some(ref branch) }), .. } if branch == "fix/a"
+            Action::Start {
+                worktree: Some(worktree::Wanted { branch: Some(ref branch) }),
+                after: Some(ref step),
+                ..
+            } if branch == "fix/a" && step == "verify and merge"
         ));
         // The request has no place for a template or a model.
         for refused in [
@@ -2125,5 +2973,485 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn helper_brief_includes_anti_polling_directive() {
+        assert!(core::validate_task(BRIEF).is_ok());
+        assert!(BRIEF.contains("manage_task"));
+        assert!(BRIEF.contains("NotificationTimeoutSeconds"));
+        assert!(BRIEF.contains("WaitMsBeforeAsync"));
+    }
+
+    #[test]
+    fn antigravity_defaults_easy_medium_to_hydrogen_and_blocks_carbon() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let key = crate::bots::testing::session(&history, "Main", "t1");
+        let agy: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-antigravity",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-antigravity"
+        }))
+        .unwrap();
+        let templates = [agy];
+        let catalog = crate::runtimes::Catalog::default();
+        let db = history.db().unwrap();
+        db.execute(
+            "UPDATE bots SET template='swarmhub-antigravity', model='gemini-4-neon-high' WHERE id='main-id'",
+            [],
+        )
+        .unwrap();
+
+        let with_hydrogen = vec![
+            "gemini-4-hydrogen-low".to_owned(),
+            "gemini-4-hydrogen-medium".to_owned(),
+            "gemini-4-neon-low".to_owned(),
+            "gemini-4-neon-medium".to_owned(),
+            "gemini-4-neon-high".to_owned(),
+        ];
+        let neon_only = vec![
+            "gemini-4-neon-low".to_owned(),
+            "gemini-4-neon-medium".to_owned(),
+            "gemini-4-neon-high".to_owned(),
+        ];
+
+        // On-demand difficulty routing with Hydrogen discovered.
+        assert_eq!(
+            resolve_on_demand_tier(&db, &key, None, Difficulty::Easy, &templates, &catalog, Some(&with_hydrogen))
+                .unwrap()
+                .model,
+            "gemini-4-hydrogen-low"
+        );
+        assert_eq!(
+            resolve_on_demand_tier(&db, &key, None, Difficulty::Medium, &templates, &catalog, Some(&with_hydrogen))
+                .unwrap()
+                .model,
+            "gemini-4-hydrogen-medium"
+        );
+        assert_eq!(
+            resolve_on_demand_tier(&db, &key, None, Difficulty::Hard, &templates, &catalog, Some(&with_hydrogen))
+                .unwrap()
+                .model,
+            "gemini-4-neon-high"
+        );
+
+        // Fallback to Neon when Hydrogen is not in discovered models.
+        assert_eq!(
+            resolve_on_demand_tier(&db, &key, None, Difficulty::Easy, &templates, &catalog, Some(&neon_only))
+                .unwrap()
+                .model,
+            "gemini-4-neon-low"
+        );
+        assert_eq!(
+            resolve_on_demand_tier(&db, &key, None, Difficulty::Medium, &templates, &catalog, Some(&neon_only))
+                .unwrap()
+                .model,
+            "gemini-4-neon-medium"
+        );
+
+        // Explicit valid per-bot override is preserved.
+        let override_tier = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "gemini-4-neon-high".into(),
+        };
+        assert_eq!(
+            resolve_on_demand_tier(&db, &key, Some(&override_tier), Difficulty::Easy, &templates, &catalog, Some(&with_hydrogen))
+                .unwrap(),
+            override_tier
+        );
+        assert_eq!(
+            apply_antigravity_difficulty_default(
+                &Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-low".into() },
+                Difficulty::Easy,
+                true,
+                &templates,
+                &catalog,
+                Some(&with_hydrogen),
+            )
+            .model,
+            "gemini-4-neon-low"
+        );
+        // Without explicit override, policy Neon easy/medium upgrades to Hydrogen when available.
+        assert_eq!(
+            apply_antigravity_difficulty_default(
+                &Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-low".into() },
+                Difficulty::Easy,
+                false,
+                &templates,
+                &catalog,
+                Some(&with_hydrogen),
+            )
+            .model,
+            "gemini-4-hydrogen-low"
+        );
+        assert_eq!(
+            apply_antigravity_difficulty_default(
+                &Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-medium".into() },
+                Difficulty::Medium,
+                false,
+                &templates,
+                &catalog,
+                Some(&with_hydrogen),
+            )
+            .model,
+            "gemini-4-hydrogen-medium"
+        );
+
+        // Banned Carbon models are refused by fit() and skipped in on-demand selection.
+        let carbon = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "gemini-4-carbon-low".into(),
+        };
+        assert!(matches!(fit(&templates, &catalog, &carbon), Err(Unfit::Model)));
+        assert_eq!(
+            resolve_on_demand_tier(&db, &key, Some(&carbon), Difficulty::Easy, &templates, &catalog, Some(&with_hydrogen))
+                .unwrap()
+                .model,
+            "gemini-4-hydrogen-low"
+        );
+    }
+
+    #[test]
+    fn review_never_picks_opus_guards_ag_claude_quota_and_tags_helpers() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let agy: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-antigravity",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-antigravity"
+        }))
+        .unwrap();
+        let claude: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-claude",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-claude"
+        }))
+        .unwrap();
+        let opencode: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-opencode",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-opencode mini"
+        }))
+        .unwrap();
+        let templates = [agy, codex, claude, opencode];
+
+        let agy_neon = Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-high".into() };
+        let agy_sonnet = Tier { template: "swarmhub-antigravity".into(), model: "claude-sonnet-5-5-medium".into() };
+        let agy_opus = Tier { template: "swarmhub-antigravity".into(), model: "claude-opus-5-5-high".into() };
+        let claude_opus = Tier { template: "swarmhub-claude".into(), model: "opus".into() };
+        let opencode_opus = Tier { template: "swarmhub-opencode".into(), model: "anthropic/claude-opus-5-5".into() };
+        let codex_gpt5 = Tier { template: "swarmhub-codex".into(), model: "gpt-5.4".into() };
+        let hydrogen = vec![
+            "gemini-4-hydrogen-medium".to_owned(),
+            "gemini-4-neon-medium".to_owned(),
+        ];
+
+        // Claude Code Opus downgrades to sonnet; OpenCode Opus is refused; Antigravity Opus downgrades to sonnet.
+        assert_eq!(
+            review_tier_with_guard(Some("google"), &[claude_opus], &templates, &catalog, &[], false, false, None),
+            Some(Tier { template: "swarmhub-claude".into(), model: "sonnet".into() })
+        );
+        assert_eq!(
+            review_tier_with_guard(Some("google"), &[opencode_opus], &templates, &catalog, &[], false, false, None),
+            None
+        );
+        assert_eq!(
+            review_tier_with_guard(Some("google"), &[agy_opus.clone()], &templates, &catalog, &[], false, false, None),
+            Some(agy_sonnet.clone())
+        );
+
+        // When AG Claude weekly >= 80% (ag_claude_tight = true):
+        // 1. Prefer Codex when available.
+        assert_eq!(
+            review_tier_with_guard(
+                Some("google"),
+                &[agy_neon.clone(), agy_sonnet.clone(), codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                true,
+                Some(&hydrogen),
+            ),
+            Some(codex_gpt5.clone())
+        );
+        // 2. When no other cross-provider tier qualifies (e.g. OpenAI author with AG Claude skipped and Codex same-vendor),
+        //    fall back to Hydrogen Medium (or Neon Medium if Hydrogen unavailable).
+        assert_eq!(
+            review_tier_with_guard(
+                Some("openai"),
+                &[agy_sonnet.clone(), codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                true,
+                Some(&hydrogen),
+            ),
+            Some(Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-hydrogen-medium".into() })
+        );
+        assert_eq!(
+            review_tier_with_guard(
+                Some("openai"),
+                &[agy_sonnet.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                true,
+                None,
+            ),
+            Some(Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-medium".into() })
+        );
+        // 3. Cross-vendor enforcement: when the author is Google, never fall back to Gemini.
+        assert_eq!(
+            review_tier_with_guard(
+                Some("google"),
+                &[agy_neon.clone(), agy_sonnet.clone(), codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[("Codex".into(), 999)],
+                false,
+                true,
+                Some(&hydrogen),
+            ),
+            None
+        );
+        assert_eq!(
+            review_tier_with_guard(
+                Some("google"),
+                &[agy_neon.clone(), agy_sonnet.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                true,
+                None,
+            ),
+            None
+        );
+
+        // 4. Belt-and-suspenders: an out_of_quota entry for "Antigravity Claude and GPT" sets
+        //    ag_claude_tight and triggers Codex fallback even without a high ai_quota reading.
+        let out_ag_claude = vec![("Antigravity Claude and GPT".to_string(), 999)];
+        assert!(is_antigravity_claude_out(&out_ag_claude));
+        assert!(!is_antigravity_claude_out(&[("Antigravity Gemini".to_string(), 999)]));
+        assert!(!is_antigravity_claude_out(&[("Codex".to_string(), 999)]));
+        assert_eq!(
+            review_tier_with_guard(
+                Some("google"),
+                &[agy_neon, agy_sonnet, codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &out_ag_claude,
+                false,
+                is_antigravity_claude_out(&out_ag_claude),
+                Some(&hydrogen),
+            ),
+            Some(codex_gpt5)
+        );
+
+        // Review helpers are tagged distinctly in the `helpers` table (`is_review = 1`, `review-N` name).
+        let parent_key = crate::bots::testing::session(&history, "Main", "t1");
+        let mut db = history.db().unwrap();
+        let policy = Policy::on_demand_default(Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-hydrogen-medium".into() });
+        let admitted = admit(
+            &mut db,
+            &policy,
+            &HashSet::new(),
+            &Wanted {
+                review_every_tool: false,
+                core: "core",
+                parent_key: &parent_key,
+                parent_address: "t1",
+                name: None,
+                difficulty: Difficulty::Easy,
+                template: "swarmhub-antigravity",
+                model: "gemini-4-hydrogen-medium",
+                runtime: "{}",
+                task: "Review diff",
+                review_check: Some(("v2 head=abc ref=main tree=def", "/work/repo")),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(admitted.name, "review-1");
+        let (is_review_col, diff_col): (i64, String) = db
+            .query_row(
+                "SELECT is_review, difficulty FROM helpers WHERE launch=?1",
+                [admitted.record],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((is_review_col, diff_col.as_str()), (1, "easy"));
+        assert!(is_review(&db, &admitted.key));
+        drop(db);
+        let listed = views(&history, "core", &parent_key, &[], 1000, 10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].is_review);
+        let text = list_text(&listed, Some(6), 60);
+        assert!(text.contains("review-1 · review · gemini-4-hydrogen-medium"), "{text}");
+    }
+
+    #[test]
+    fn policy_review_pins_same_provider_and_enforces_safety_guards() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let agy: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-antigravity",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-antigravity"
+        }))
+        .unwrap();
+        let claude: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-claude",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-claude"
+        }))
+        .unwrap();
+        let opencode: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-opencode",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-opencode mini"
+        }))
+        .unwrap();
+        let templates = [agy, codex, claude, opencode];
+
+        let pinned_neon = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "gemini-4-neon-medium".into(),
+        };
+        let codex_gpt5 = Tier {
+            template: "swarmhub-codex".into(),
+            model: "gpt-5.4".into(),
+        };
+        let agy_opus = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "claude-opus-5-5-high".into(),
+        };
+        let agy_sonnet = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "claude-sonnet-5-5-medium".into(),
+        };
+        let opencode_opus = Tier {
+            template: "swarmhub-opencode".into(),
+            model: "anthropic/claude-opus-5-5".into(),
+        };
+        let banned = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "gemini-4-carbon-low".into(),
+        };
+
+        // (a) Explicit policy.review pins --review to swarmhub-antigravity / gemini-4-neon-medium
+        //     even when the author is Google/Gemini (same provider).
+        assert_eq!(
+            review_tier_with_policy(
+                Some(&pinned_neon),
+                Some("google"),
+                &[codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Some(pinned_neon.clone())
+        );
+
+        // (b) Opus or banned review tier in policy.review is downgraded or rejected/fallen back safely.
+        assert_eq!(
+            review_tier_with_policy(
+                Some(&agy_opus),
+                Some("google"),
+                &[codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Some(agy_sonnet)
+        );
+        assert_eq!(
+            review_tier_with_policy(
+                Some(&opencode_opus),
+                Some("google"),
+                &[codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Some(codex_gpt5.clone())
+        );
+        assert_eq!(
+            review_tier_with_policy(
+                Some(&opencode_opus),
+                Some("google"),
+                &[],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            review_tier_with_policy(
+                Some(&banned),
+                Some("google"),
+                &[codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Some(codex_gpt5.clone())
+        );
+        assert_eq!(
+            review_tier_with_policy(
+                Some(&banned),
+                Some("google"),
+                &[],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            None
+        );
+
+        // (c) Unset policy.review (None) preserves existing cross-provider selection.
+        assert_eq!(
+            review_tier_with_policy(
+                None,
+                Some("google"),
+                &[pinned_neon, codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Some(codex_gpt5)
+        );
     }
 }

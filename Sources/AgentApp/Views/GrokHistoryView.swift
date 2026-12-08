@@ -6,10 +6,32 @@ import SwiftUI
 /// A bot's archive is also handed to its agent (`AppStore+GrokHandoff.swift`): a line under the header says how far
 /// that is, with the bot's switch for it. A group's archive is not handed over and has no such line.
 struct GrokHistoryView: View {
-    @EnvironmentObject private var store: AppStore
-    @Environment(\.transcriptSelection) private var selection
     let archiveID: UUID; let count: Int; let ownerName: String
     /// The bot whose agent gets this archive; nil for a group.
+    let handoffBotID: UUID?
+    let page: GrokHistoryPage?
+    let showPage: ((GrokHistoryPage) -> Void)?
+    private let initialExpanded: Bool
+
+    init(bot: Bot, expanded: Bool = false, page: GrokHistoryPage? = nil, showPage: ((GrokHistoryPage) -> Void)? = nil) { self.init(archiveID: bot.id, count: bot.grokHistoryCount, ownerName: bot.name, expanded: expanded, handoffBotID: bot.id, page: page, showPage: showPage) }
+    init(archiveID: UUID, count: Int, ownerName: String, expanded: Bool = false, handoffBotID: UUID? = nil, page: GrokHistoryPage? = nil, showPage: ((GrokHistoryPage) -> Void)? = nil) {
+        self.archiveID = archiveID; self.count = count; self.ownerName = ownerName; self.handoffBotID = handoffBotID
+        self.page = page; self.showPage = showPage
+        self.initialExpanded = expanded || page != nil
+    }
+
+    var body: some View {
+        StoreAware { relay in
+            GrokHistoryViewBody(store: relay.store, archiveID: archiveID, count: count, ownerName: ownerName,
+                                handoffBotID: handoffBotID, page: page, showPage: showPage, initialExpanded: initialExpanded)
+        }
+    }
+}
+
+private struct GrokHistoryViewBody: View {
+    let store: AppStore
+    @Environment(\.transcriptSelection) private var selection
+    let archiveID: UUID; let count: Int; let ownerName: String
     let handoffBotID: UUID?
     let page: GrokHistoryPage?
     let showPage: ((GrokHistoryPage) -> Void)?
@@ -20,11 +42,11 @@ struct GrokHistoryView: View {
     @State private var finishedLoad: UUID?
     @State private var query = ""
 
-    init(bot: Bot, expanded: Bool = false, page: GrokHistoryPage? = nil, showPage: ((GrokHistoryPage) -> Void)? = nil) { self.init(archiveID: bot.id, count: bot.grokHistoryCount, ownerName: bot.name, expanded: expanded, handoffBotID: bot.id, page: page, showPage: showPage) }
-    init(archiveID: UUID, count: Int, ownerName: String, expanded: Bool = false, handoffBotID: UUID? = nil, page: GrokHistoryPage? = nil, showPage: ((GrokHistoryPage) -> Void)? = nil) {
+    init(store: AppStore, archiveID: UUID, count: Int, ownerName: String, handoffBotID: UUID?, page: GrokHistoryPage?, showPage: ((GrokHistoryPage) -> Void)?, initialExpanded: Bool) {
+        self.store = store
         self.archiveID = archiveID; self.count = count; self.ownerName = ownerName; self.handoffBotID = handoffBotID
         self.page = page; self.showPage = showPage
-        _expanded = State(initialValue: expanded || page != nil)
+        _expanded = State(initialValue: initialExpanded)
     }
 
     var body: some View {
@@ -40,7 +62,6 @@ struct GrokHistoryView: View {
                     Text("Grok history").font(.system(size: 12, weight: .semibold))
                     Text("\(count) messages").font(.system(size: 12)).foregroundStyle(.secondary)
                     Spacer()
-                    Text("Imported from Grok Bot").font(.system(size: 11)).foregroundStyle(.tertiary)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
             if let bot = store.bots.first(where: { $0.id == handoffBotID }), store.grokHandoffApplies(to: bot) { GrokHandoffLine(bot: bot) }
@@ -98,8 +119,18 @@ struct GrokHistoryView: View {
 /// How far the bot's agent has this history, a way to ask for it again after it failed, and the switch that keeps
 /// it from the agent.
 private struct GrokHandoffLine: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            GrokHandoffLineBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct GrokHandoffLineBody: View {
+    let store: AppStore
+    let bot: Bot
 
     var body: some View {
         HStack(spacing: 8) {

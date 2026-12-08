@@ -76,15 +76,15 @@ extension AppStore {
     /// Ends a pending wait now, so a later send goes out after the burst it follows.
     func finishPendingFlush(for bot: Bot) { turns.pendingFlushes[bot.id]?.complete(nil) }
 
-    /// Sends a flushed burst, with the acknowledgement asked for around it. A message that starts at once (or goes
-    /// into the running turn) waits up to `forwardWait` for its sentence so the bot hears it too; a queued one goes
-    /// at once and picks the sentence up while it waits.
+    /// Sends a flushed burst, with the acknowledgement asked for around it. A message that starts a new turn waits up to
+    /// `forwardWait` for its sentence so the bot hears it too; a steered or queued one goes at once and picks the
+    /// sentence up asynchronously if it arrives before the turn settles.
     func sendBurst(_ rows: [ChatMessage], bot: Bot) {
         let status = quickAckStatus(for: bot)
         guard let ask = requestAcknowledgement(for: mergedPreview(of: rows), bot: bot, status: status) else {
             sendHeldRows(rows, bot: bot); return
         }
-        guard status != .queued else {
+        guard status == .starting else {
             let first = sendHeldRows(rows, bot: bot, ack: .late)
             let revision = (turns.quickAckRevisions[first.id] ?? 0) + 1
             turns.quickAckRevisions[first.id] = revision
@@ -126,8 +126,12 @@ extension AppStore {
     }
 
     /// A late sentence only goes to the bot if the original turn is still waiting.
+    /// For a live steer that dispatched immediately, attach the sentence while the steer is still active in the running turn.
     func storeAcknowledgement(_ sentence: String, on row: ChatMessage, bot: Bot) {
-        guard !row.isSteer, row.metadata[SteerKey.explicitNext] == nil,
+        if let steer = row.metadata[SteerKey.steer] {
+            guard (steer == "sent" || steer == "delivered"), turn(in: bot) != nil else { return }
+        }
+        guard row.metadata[SteerKey.explicitNext] == nil,
               bot.messages.contains(where: { $0 === row }) else { return }
         let waiting = row.metadata[TurnWaitCopy.key] == "waiting" && !turns.inFlightSteers.contains(row.id)
         // What the bot was already sent stays as it was told.

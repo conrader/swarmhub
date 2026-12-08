@@ -99,6 +99,7 @@ extension AppStore {
 
     func setHerdrToken(_ token: String, for server: HerdrServer) {
         keyStore.setKey(token.trimmingCharacters(in: .whitespacesAndNewlines), for: server.keyAccount)
+        teamSynced[server.id] = nil
     }
 
     /// A client for one server. `token` is one typed but not saved yet (the setup window's Test). A server reached
@@ -116,6 +117,7 @@ extension AppStore {
             client = HerdrClient(baseURL: forwardedURL, token: token)
             client.forwardedHost = "127.0.0.1:\(server.port)"
             client.prepare = { try await tunnels.ensure(server, avoiding: reserved) }
+            client.recover = { try await tunnels.recover(server, avoiding: reserved) }
         } else {
             client = HerdrClient(baseURL: baseURL, token: token)
         }

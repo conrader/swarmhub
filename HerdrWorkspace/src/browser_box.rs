@@ -3,6 +3,7 @@
 
 mod cleanup;
 pub(crate) mod chrome;
+pub(crate) mod keys;
 pub(crate) mod relay;
 mod routes;
 pub(crate) mod runtime;
@@ -127,8 +128,8 @@ pub(crate) fn routes() -> axum::Router<Workspace> {
     routes::routes().merge(chrome::routes::routes())
 }
 
-/// The one bot on this server that has the browser: the bot the person chose in the app, while it
-/// is registered, else the main bot. Every other bot hands browser work to it.
+/// The one bot on this server that has the browser: the bot chosen by the person or the main bot on the person's
+/// demand, while it is registered, else the main bot. Every other bot hands browser work to it.
 pub(crate) fn holder(db: &rusqlite::Connection, data: &Path) -> rusqlite::Result<Option<crate::bots::Bot>> {
     if let Some(id) = settings(data).bot
         && let Some(bot) = crate::bots::one(db, &id)?
@@ -171,18 +172,53 @@ pub(crate) fn not_holder(holder: Option<&crate::bots::Bot>) -> String {
     }
 }
 
-/// Whether a launch gets the browser tool: the launch has MCP tools and is the agent of the bot that has the
-/// browser (helpers and agents of no bot never get one; `relay` refuses them too). The server's switch does
-/// not matter here: with the box off, every call is answered with how to turn it on (`relay::TOOL_OFF`).
+/// Resolves the bot whose Browser Box `launch_key` may use:
+/// - A direct bot launch (`Who::Bot(bot)`) is allowed iff `bot` is the current holder.
+/// - A non-review helper (`Who::Helper`) is allowed iff its owning parent bot is the current holder,
+///   routing the helper to its parent bot's Browser Box.
+/// - `--review` helpers, helpers of non-holder bots, and unknown launches are refused.
+pub(crate) fn browser_bot_for_launch(
+    db: &rusqlite::Connection,
+    data: &Path,
+    launch_key: &str,
+) -> Result<String, String> {
+    let current_holder = holder(db, data).map_err(|_| UNREADABLE.to_string())?;
+    match crate::bots::of_launch(db, launch_key) {
+        Ok(crate::bots::Who::Bot(bot)) => {
+            if current_holder.as_ref().is_some_and(|h| h.id == bot.id) {
+                Ok(bot.id)
+            } else {
+                Err(not_holder(current_holder.as_ref()))
+            }
+        }
+        Ok(crate::bots::Who::Helper) => {
+            if crate::helpers::is_review(db, launch_key) {
+                return Err(relay::REVIEW_HELPER.to_string());
+            }
+            let parent = crate::bots::helper_parent_bot(db, launch_key)
+                .map_err(|_| UNREADABLE.to_string())?;
+            match (parent, &current_holder) {
+                (Some(parent), Some(holder)) if parent.id == holder.id => Ok(parent.id),
+                (Some(_), _) => Err(not_holder(current_holder.as_ref())),
+                (None, _) => Err(relay::HELPERS.to_string()),
+            }
+        }
+        Ok(crate::bots::Who::Nobody) => Err(relay::NOT_A_BOT.to_string()),
+        Err(_) => Err(UNREADABLE.to_string()),
+    }
+}
+
+/// Whether a launch gets the browser tool: the launch has MCP tools and is either the agent of the bot
+/// that holds the browser or a non-review helper spawned by that holder bot (`relay` enforces the same
+/// check live on every connection and call). The server's switch does not matter here: with the box off,
+/// every call is answered with how to turn it on (`relay::TOOL_OFF`).
 pub(crate) fn browser_for(journal: &Path, launch_key: &str) -> bool {
     if std::env::var("SWARMHUB_DISABLE_MCP").as_deref() == Ok("1") {
         return false;
     }
     let data = journal.parent().unwrap_or(Path::new("."));
-    crate::history::connection(journal).is_ok_and(|db| {
-        matches!(crate::bots::of_launch(&db, launch_key), Ok(crate::bots::Who::Bot(bot))
-            if holder(&db, data).is_ok_and(|holder| holder.is_some_and(|h| h.id == bot.id)))
-    })
+    crate::history::connection(journal)
+        .is_ok_and(|db| browser_bot_for_launch(&db, data, launch_key).is_ok())
 }
 
 // MARK: Lifecycle
@@ -306,6 +342,13 @@ pub(crate) struct Boxes {
     pub(crate) workspace_of: std::sync::OnceLock<WorkspaceOf>,
     /// Which start each bot's current Chrome-mode tool is (`ChromeTool`); changed under the bot's start lock.
     chrome_tools: Mutex<HashMap<String, u64>>,
+    /// Launch keys whose `mcp-browser` relay session has answered `tools/list`.
+    mcp_tools_listed: Mutex<std::collections::HashSet<String>>,
+    /// Live CDP WebAuthn authenticator supervisors per running Browser Box (`bot` -> handle).
+    webauthn: Mutex<HashMap<String, keys::AuthenticatorHandle>>,
+    /// Optional CDP connector override for tests (`keys::CdpConnect`).
+    #[cfg(test)]
+    pub(crate) webauthn_connect: std::sync::OnceLock<keys::CdpConnect>,
 }
 
 impl Default for Boxes {
@@ -328,6 +371,10 @@ impl Default for Boxes {
             #[cfg(test)]
             workspace_of: std::sync::OnceLock::new(),
             chrome_tools: Mutex::default(),
+            mcp_tools_listed: Mutex::default(),
+            webauthn: Mutex::default(),
+            #[cfg(test)]
+            webauthn_connect: std::sync::OnceLock::new(),
         }
     }
 }
@@ -517,6 +564,21 @@ impl Boxes {
         let _ = self.zone.set(zone);
     }
 
+    pub(crate) fn mark_mcp_tools_listed(&self, launch_key: &str) {
+        let mut listed = self.mcp_tools_listed.lock().unwrap_or_else(|e| e.into_inner());
+        if listed.len() >= 256 {
+            listed.clear();
+        }
+        listed.insert(launch_key.to_owned());
+    }
+
+    pub(crate) fn mcp_tools_listed(&self, launch_key: &str) -> bool {
+        self.mcp_tools_listed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(launch_key)
+    }
+
     /// The box's zone and languages: the server's (unset or unreadable: UTC).
     fn locale(&self) -> runtime::Locale {
         let zone = self.zone.get().and_then(|zone| zone());
@@ -678,7 +740,49 @@ impl Boxes {
                 generation,
             },
         );
+        self.start_webauthn(data, bot, &runtime, &owner);
         Ok((port, secrets))
+    }
+
+    fn start_webauthn(&self, data: &Path, bot: &str, runtime: &Runtime, owner: &runtime::Owner) {
+        #[cfg(test)]
+        let handle = self
+            .webauthn_connect
+            .get()
+            .map(|connect| keys::spawn_authenticator(data.to_path_buf(), bot.to_string(), connect.clone()));
+        #[cfg(not(test))]
+        let handle = Some(keys::spawn_docker_authenticator(
+            data.to_path_buf(),
+            bot.to_string(),
+            runtime.clone(),
+            owner,
+        ));
+        #[cfg(test)]
+        let _ = (runtime, owner);
+        if let Some(handle) = handle {
+            self.webauthn.lock().unwrap().insert(bot.to_string(), handle);
+        }
+    }
+
+    pub(crate) fn stop_webauthn(&self, bot: &str) {
+        self.webauthn.lock().unwrap().remove(bot);
+    }
+
+    pub(crate) fn remove_live_passkey(&self, bot: &str, cred_id: &str) {
+        if let Some(handle) = self.webauthn.lock().unwrap().get(bot) {
+            handle.remove_passkey(cred_id.to_string());
+        }
+    }
+
+    pub(crate) async fn type_totp(&self, bot: &str, code: String) -> Result<(), String> {
+        let rx = {
+            let guard = self.webauthn.lock().unwrap();
+            let Some(handle) = guard.get(bot) else {
+                return Err("Browser Box is not running or its Chrome CDP session is not connected.".into());
+            };
+            handle.request_type_totp(code)?
+        };
+        keys::await_type_totp(rx).await
     }
 
     async fn image_ready(&self, runtime: &Runtime) -> Result<(), String> {
@@ -1184,6 +1288,7 @@ impl Boxes {
 
     /// The caller holds the bot lock. Verify against the original daemon before releasing state.
     async fn reconcile(&self, data: &Path, bot: &str, runtime: &Runtime, force: bool) -> Result<(), String> {
+        self.stop_webauthn(bot);
         if cleanup::reconcile(data, bot, runtime, force).await?.is_some() {
             self.running.lock().unwrap().remove(bot);
         }
@@ -1528,8 +1633,54 @@ pub(crate) struct ToolHeld(#[allow(dead_code)] Held);
 
 // MARK: For the bridge
 
-fn data(w: &Workspace) -> &Path {
+pub(crate) fn data(w: &Workspace) -> &Path {
     w.history.file().parent().unwrap_or(Path::new("."))
+}
+
+/// Queues a wake notice in `bot_outbox` for the current Browser Box holder bot (if it exists, matches
+/// `expected_bot` when given, is not sleeping, and has no identical pending notice yet), then wakes `desk`.
+pub(crate) fn notify_holder(
+    history: &crate::history::History,
+    data: &Path,
+    expected_bot: Option<&str>,
+    text: &str,
+) -> bool {
+    let queued = crate::bots::write(history, |ctx| {
+        let Some(holder) = holder(ctx.db, data)? else {
+            return Ok(false);
+        };
+        if expected_bot.is_some_and(|expected| holder.id != expected) || holder.sleeping {
+            return Ok(false);
+        }
+        let duplicate: bool = ctx.db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM bot_outbox
+                WHERE bot=?1 AND cause='note' AND state='pending' AND text=?2
+            )",
+            rusqlite::params![holder.id, text],
+            |row| row.get(0),
+        )?;
+        if duplicate {
+            return Ok(false);
+        }
+        crate::bots::rules::post(
+            ctx,
+            crate::bots::rules::Post {
+                bot: &holder.id,
+                text,
+                cause: "note",
+                ..crate::bots::rules::Post::default()
+            },
+        )?;
+        Ok(true)
+    });
+    match queued {
+        Ok(true) => {
+            crate::bots::desk::kick();
+            true
+        }
+        _ => false,
+    }
 }
 
 pub(crate) async fn ensure(w: &Workspace, bot: &str) -> Result<(u16, Secrets), String> {
@@ -1577,6 +1728,8 @@ pub(crate) fn finish_bot_removal(w: Workspace, bot: String) {
         let _guard = lock.lock().await;
         let data = data(&w);
         secrets::forget(data, &bot);
+        keys::forget(data, &bot);
+        boxes.stop_webauthn(&bot);
         // A re-registered bot may already have drained this exact obligation and started afresh.
         if matches!(cleanup::record(data, &bot), Ok(Some(r)) if r.pending && r.deleted)
             && let Err(why) = boxes.stop_locked(data, &bot, true).await
@@ -2265,8 +2418,9 @@ exec python3 -S '{fixture}' "$@"
         f.boxes.ensure(&f.data(), "ana").await.unwrap();
         f.boxes.stop(&f.data(), "ana", false).await.unwrap();
         f.boxes.ensure(&f.data(), "ana").await.unwrap();
-        assert_eq!(f.log().iter().filter(|l| l.starts_with("volume create ")).count(), 1);
+        assert_eq!(f.log().iter().filter(|l| l.starts_with("volume create ")).count(), 2);
         assert!(f.present("volume", &f.owner("ana").volume_name()));
+        assert!(f.present("volume", &f.owner("ana").files_volume_name()));
     }
 
     #[tokio::test]

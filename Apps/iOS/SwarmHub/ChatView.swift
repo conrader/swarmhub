@@ -1,20 +1,168 @@
+import PhotosUI
 import SwiftUI
+import UIKit
 
 /// A bot's conversation: its newest session on the server, what the person wrote and what the bot answered, with
 /// the workspace's own lines between. Question cards answer with a tap.
 struct ChatView: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
+    @Environment(\.scenePhase) private var phase
     let bot: Bot
     let connection: UUID
     @State private var showsMission = false
+    @State private var draft = ""
+    @State private var lastSyncedDraft = ""
+    @State private var draftSyncTask: Task<Void, Never>?
+    @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var pendingPhotos: [PendingPhoto] = []
+    @State private var lastSyncedAttachments: [TaskAttachment] = []
+    @State private var photoLoadTask: Task<Void, Never>?
+    @State private var photoProblem: String?
     @FocusState private var typing: Bool
 
+    struct PendingPhoto: Identifiable, Equatable {
+        enum State: Equatable {
+            case encoding
+            case ready(TaskAttachment)
+            case failed(String)
+        }
+        let id: UUID
+        var state: State
+
+        var attachment: TaskAttachment? {
+            if case .ready(let item) = state { return item }
+            return nil
+        }
+
+        var failureMessage: String? {
+            if case .failed(let reason) = state { return reason }
+            return nil
+        }
+    }
+
+    private var readyAttachments: [TaskAttachment] {
+        pendingPhotos.compactMap(\.attachment)
+    }
+
+    private var isEncodingPhotos: Bool {
+        pendingPhotos.contains {
+            if case .encoding = $0.state { return true }
+            return false
+        }
+    }
+
+    private var hasInvalidAttachmentBatch: Bool {
+        (try? TaskAttachment.validate(readyAttachments)) == nil
+    }
+
+    private func refreshPhotoProblem() {
+        do {
+            try TaskAttachment.validate(readyAttachments)
+        } catch {
+            photoProblem = error.localizedDescription
+            return
+        }
+        if pendingPhotos.count > TaskAttachment.maxCount {
+            photoProblem = ImageAttachmentError.tooMany(TaskAttachment.maxCount).localizedDescription
+            return
+        }
+        photoProblem = pendingPhotos.compactMap(\.failureMessage).first
+    }
+
     private var chat: MobileStore.Chat { connection == store.connectionID ? store.chats[bot.id] ?? .init() : .init() }
+    private var heldBurst: MobileStore.HeldBurst? { connection == store.connectionID ? store.heldBursts[bot.id] : nil }
+    private var shouldPollLiveSteps: Bool {
+        guard connection == store.connectionID else { return false }
+        if chat.sending { return true }
+        if store.activity(of: bot) != .idle { return true }
+        if let steps = store.liveSteps[bot.id], !steps.isEmpty { return true }
+        return false
+    }
+
+    private struct LiveStepsPollKey: Equatable {
+        let session: SessionRef?
+        let active: Bool
+    }
+
+    private func syncDraftToStore(immediately: Bool) {
+        draftSyncTask?.cancel()
+        draftSyncTask = nil
+        let attachments = readyAttachments
+        guard connection == store.connectionID, (draft != lastSyncedDraft || attachments != lastSyncedAttachments) else { return }
+        lastSyncedDraft = draft
+        lastSyncedAttachments = attachments
+        store.setDraft(draft, attachments: attachments, for: bot, in: connection, immediately: immediately)
+    }
+
+    private func syncAttachmentsToStore(immediately: Bool = false) {
+        let attachments = readyAttachments
+        guard connection == store.connectionID, attachments != lastSyncedAttachments else { return }
+        lastSyncedAttachments = attachments
+        store.setDraftAttachments(attachments, for: bot, in: connection, immediately: immediately)
+    }
+
+    private func loadPickedPhotos(_ items: [PhotosPickerItem]) {
+        guard !items.isEmpty else { return }
+        let slotsLeft = max(0, TaskAttachment.maxCount - pendingPhotos.count)
+        let batch = Array(items.prefix(slotsLeft))
+        if items.count > slotsLeft {
+            photoProblem = ImageAttachmentError.tooMany(TaskAttachment.maxCount).localizedDescription
+        } else {
+            photoProblem = nil
+        }
+        guard !batch.isEmpty else { return }
+
+        let placeholders = batch.map { item in
+            (id: UUID(), item: item)
+        }
+        pendingPhotos.append(contentsOf: placeholders.map { PendingPhoto(id: $0.id, state: .encoding) })
+
+        let previousTask = photoLoadTask
+        photoLoadTask = Task {
+            await previousTask?.value
+            for (index, entry) in placeholders.enumerated() {
+                if Task.isCancelled { break }
+                let fallbackName = "photo-\(index + 1).jpg"
+                do {
+                    guard let data = try await entry.item.loadTransferable(type: Data.self) else {
+                        throw ImageAttachmentError.unreadable(fallbackName)
+                    }
+                    let encoded = try await Task.detached(priority: .userInitiated) {
+                        try ImageAttachmentEncoder.encode(data, name: fallbackName)
+                    }.value
+                    if Task.isCancelled { break }
+                    if let pos = pendingPhotos.firstIndex(where: { $0.id == entry.id }) {
+                        let candidate = readyAttachments + [encoded]
+                        do {
+                            try TaskAttachment.validate(candidate)
+                            pendingPhotos[pos].state = .ready(encoded)
+                            syncAttachmentsToStore()
+                        } catch {
+                            pendingPhotos[pos].state = .failed(error.localizedDescription)
+                            photoProblem = error.localizedDescription
+                        }
+                    }
+                } catch {
+                    if let pos = pendingPhotos.firstIndex(where: { $0.id == entry.id }) {
+                        let message = error.localizedDescription
+                        pendingPhotos[pos].state = .failed(message)
+                        photoProblem = message
+                    }
+                }
+            }
+        }
+    }
+
+    private func removePendingPhoto(_ id: UUID) {
+        pendingPhotos.removeAll { $0.id == id }
+        refreshPhotoProblem()
+        syncAttachmentsToStore()
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             Group {
-                if chat.lines.isEmpty && chat.before == nil {
+                if chat.lines.isEmpty && chat.before == nil && heldBurst == nil {
                     if let problem = chat.problem {
                         ContentUnavailableView {
                             Label("Couldn’t load messages", systemImage: "exclamationmark.triangle")
@@ -27,16 +175,100 @@ struct ChatView: View {
                         ProgressView("Loading messages")
                     }
                 } else {
-                    ChatTranscriptView(chat: chat, loadOlder: { Task { await store.loadOlder(bot, in: connection) } },
+                    ChatTranscriptView(chat: chat,
+                                       draftIsEmpty: draft.isEmpty && pendingPhotos.isEmpty,
+                                       heldBurst: heldBurst,
+                                       loadOlder: { Task { await store.loadOlder(bot, in: connection) } },
                                        answer: { option, choices in Task { await store.answer(option, to: choices, from: bot, in: connection) } },
-                                       restore: { store.setDraft($0, for: bot, in: connection) },
+                                       restore: { restoredText, restoredAttachments in
+                                           draftSyncTask?.cancel()
+                                           draftSyncTask = nil
+                                           photoLoadTask?.cancel()
+                                           photoLoadTask = nil
+                                           draft = restoredText
+                                           lastSyncedDraft = restoredText
+                                           pendingPhotos = restoredAttachments.map { PendingPhoto(id: $0.id, state: .ready($0)) }
+                                           lastSyncedAttachments = restoredAttachments
+                                           photoProblem = nil
+                                           store.setDraft(restoredText, attachments: restoredAttachments, for: bot, in: connection, immediately: false)
+                                       },
                                        allowAnotherSend: { store.allowAnotherSend($0, for: bot, in: connection) },
-                                       dismissSendFailure: { store.dismissSendFailure($0, for: bot, in: connection) })
+                                       dismissSendFailure: { store.dismissSendFailure($0, for: bot, in: connection) },
+                                       sendHeldNow: { store.flushHeldBurst(for: bot.id) },
+                                       cancelHeld: {
+                                           guard let cancelled = store.cancelHeldBurstWithAttachments(for: bot.id) else { return }
+                                           draftSyncTask?.cancel()
+                                           draftSyncTask = nil
+                                           let combined = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                               ? cancelled.text
+                                               : (cancelled.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? draft : cancelled.text + "\n" + draft)
+                                           let restoredPhotos = cancelled.attachments.map { PendingPhoto(id: $0.id, state: .ready($0)) }
+                                           pendingPhotos = restoredPhotos + pendingPhotos
+                                           let combinedAttachments = readyAttachments
+                                           draft = combined
+                                           lastSyncedDraft = combined
+                                           lastSyncedAttachments = combinedAttachments
+                                           refreshPhotoProblem()
+                                           store.setDraft(combined, attachments: combinedAttachments, for: bot, in: connection, immediately: false)
+                                       })
                         .id(chat.session)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if connection == store.connectionID, let steps = store.liveSteps[bot.id], !steps.isEmpty {
+                LiveChecklistView(steps: steps)
+            }
             composer
+        }
+        .onAppear {
+            draft = chat.draft
+            lastSyncedDraft = chat.draft
+            pendingPhotos = chat.draftAttachments.map { PendingPhoto(id: $0.id, state: .ready($0)) }
+            lastSyncedAttachments = chat.draftAttachments
+            refreshPhotoProblem()
+        }
+        .onDisappear {
+            photoLoadTask?.cancel()
+            syncDraftToStore(immediately: false)
+            store.flushHeldBurst(for: bot.id)
+        }
+        .onChange(of: pickedPhotos) { _, next in
+            guard !next.isEmpty else { return }
+            pickedPhotos = []
+            loadPickedPhotos(next)
+        }
+        .onChange(of: phase) { _, next in
+            if next != .active {
+                syncDraftToStore(immediately: true)
+                store.flushHeldBurst(for: bot.id)
+            }
+        }
+        .onChange(of: draft) { _, next in
+            if connection == store.connectionID {
+                let hasDraft = !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingPhotos.isEmpty
+                store.noteComposerTyping(for: bot.id, hasDraft: hasDraft)
+            }
+            guard next != lastSyncedDraft else { return }
+            draftSyncTask?.cancel()
+            draftSyncTask = Task {
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { return }
+                if draft == next {
+                    syncDraftToStore(immediately: false)
+                }
+            }
+        }
+        .onChange(of: chat.draftRevision) { _, _ in
+            if draft == lastSyncedDraft && chat.draft != draft {
+                draft = chat.draft
+                lastSyncedDraft = chat.draft
+            }
+            if readyAttachments == lastSyncedAttachments && chat.draftAttachments != readyAttachments {
+                let inFlight = pendingPhotos.filter { $0.attachment == nil }
+                pendingPhotos = chat.draftAttachments.map { PendingPhoto(id: $0.id, state: .ready($0)) } + inFlight
+                lastSyncedAttachments = chat.draftAttachments
+                refreshPhotoProblem()
+            }
         }
         .safeAreaInset(edge: .top) {
             if connection == store.connectionID, let mission = store.missions[bot.id], mission.state != "stopped" {
@@ -76,6 +308,13 @@ struct ChatView: View {
                 try? await Task.sleep(for: .seconds(chat.sending ? 2 : 4))
             }
         }
+        .task(id: LiveStepsPollKey(session: chat.session, active: shouldPollLiveSteps)) {
+            guard shouldPollLiveSteps else { return }
+            while !Task.isCancelled {
+                await store.refreshLiveSteps(for: bot, in: connection)
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
     }
 
     private var composer: some View {
@@ -88,28 +327,207 @@ struct ChatView: View {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if let photoProblem {
+                Label(photoProblem, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !pendingPhotos.isEmpty {
+                attachmentPreviewStrip
+            }
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Message \(bot.name)", text: Binding(get: { chat.draft }, set: { store.setDraft($0, for: bot, in: connection) }), axis: .vertical)
+                let working = store.isBotWorking(bot, in: connection)
+                let hasDraft = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !readyAttachments.isEmpty
+                let stopping = store.isStopping(bot)
+                let slotsLeft = max(0, TaskAttachment.maxCount - pendingPhotos.count)
+                PhotosPicker(
+                    selection: $pickedPhotos,
+                    maxSelectionCount: max(1, slotsLeft),
+                    matching: .images,
+                    photoLibrary: .shared()
+                ) {
+                    Image(systemName: "photo.badge.plus")
+                        .font(.system(size: 22))
+                        .foregroundStyle(slotsLeft == 0 ? .tertiary : .secondary)
+                        .frame(width: 32, height: 34)
+                }
+                .disabled(slotsLeft == 0)
+                .accessibilityLabel("Attach photos")
+                .accessibilityIdentifier("chat.attachPhotos")
+                TextField("Message \(bot.name)", text: $draft, axis: .vertical)
                     .lineLimit(1...6).focused($typing)
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
                     .accessibilityIdentifier("chat.input")
-                Button {
-                    store.submit(chat.draft, to: bot, in: connection)
-                } label: {
-                    Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
+                if working && !hasDraft {
+                    Button {
+                        Task { await store.stop(bot, in: connection) }
+                    } label: {
+                        Image(systemName: "stop.circle.fill").font(.system(size: 30))
+                    }
+                    .disabled(stopping)
+                    .accessibilityLabel("Stop").accessibilityIdentifier("chat.stop")
+                } else {
+                    if working {
+                        Button {
+                            Task { await store.stop(bot, in: connection) }
+                        } label: {
+                            Image(systemName: "stop.circle.fill").font(.system(size: 30))
+                        }
+                        .disabled(stopping)
+                        .accessibilityLabel("Stop").accessibilityIdentifier("chat.stop")
+                    }
+                    Button {
+                        let text = draft
+                        let attachments = readyAttachments
+                        syncDraftToStore(immediately: false)
+                        store.submit(text, attachments: attachments, to: bot, in: connection)
+                        let clearedText = connection == store.connectionID && store.chats[bot.id]?.draft.isEmpty == true
+                        let clearedFiles = connection == store.connectionID && store.chats[bot.id]?.draftAttachments.isEmpty == true
+                        if clearedText && !draft.isEmpty {
+                            draft = ""
+                            lastSyncedDraft = ""
+                        }
+                        if clearedFiles && !pendingPhotos.isEmpty {
+                            pendingPhotos = []
+                            lastSyncedAttachments = []
+                            photoProblem = nil
+                        }
+                    } label: {
+                        Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
+                    }
+                    .disabled(isEncodingPhotos || hasInvalidAttachmentBatch || !chat.canSend(draft, attachments: readyAttachments))
+                    .accessibilityLabel("Send").accessibilityIdentifier("chat.send")
                 }
-                .disabled(!chat.canSend(chat.draft))
-                .accessibilityLabel("Send").accessibilityIdentifier("chat.send")
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(.bar)
     }
+
+    private var attachmentPreviewStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(pendingPhotos) { item in
+                    ZStack(alignment: .topTrailing) {
+                        Group {
+                            switch item.state {
+                            case .encoding:
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(.quaternary)
+                                    .overlay { ProgressView().controlSize(.small) }
+                            case .ready(let attachment):
+                                if let image = UIImage(data: attachment.data) {
+                                    Image(uiImage: image)
+                                        .resizable()
+                                        .scaledToFill()
+                                } else {
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .fill(.quaternary)
+                                        .overlay { Image(systemName: "photo").foregroundStyle(.secondary) }
+                                }
+                            case .failed:
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(Color.red.opacity(0.15))
+                                    .overlay { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red) }
+                            }
+                        }
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(.separator.opacity(0.5), lineWidth: 0.5)
+                        )
+
+                        Button {
+                            removePendingPhoto(item.id)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 18))
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.white, .black.opacity(0.7))
+                        }
+                        .offset(x: 5, y: -5)
+                        .accessibilityLabel("Remove photo")
+                    }
+                    .padding(.top, 5)
+                    .padding(.trailing, 5)
+                }
+            }
+        }
+        .accessibilityIdentifier("chat.attachmentStrip")
+    }
+}
+
+/// Subtle held-burst bubble(s) shown at the bottom of the transcript during the post-send grace window.
+struct HeldBurstView: View, Equatable {
+    let burst: MobileStore.HeldBurst
+    let canSendNow: Bool
+    let sendNow: (() -> Void)?
+    let canCancel: Bool
+    let cancel: (() -> Void)?
+
+    init(burst: MobileStore.HeldBurst, sendNow: (() -> Void)? = nil, cancel: (() -> Void)? = nil) {
+        self.burst = burst
+        self.canSendNow = sendNow != nil
+        self.sendNow = sendNow
+        self.canCancel = cancel != nil
+        self.cancel = cancel
+    }
+
+    nonisolated static func == (lhs: HeldBurstView, rhs: HeldBurstView) -> Bool {
+        lhs.burst == rhs.burst
+            && lhs.canSendNow == rhs.canSendNow
+            && lhs.canCancel == rhs.canCancel
+    }
+
+    private var statusText: String {
+        burst.isComposingFollowUp ? "Waiting while you type…" : "Sending in a moment…"
+    }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            if !burst.attachments.isEmpty {
+                AttachmentThumbnailGrid(attachments: burst.attachments, opacity: 0.65)
+            }
+            ForEach(Array(burst.lines.enumerated()), id: \.offset) { _, text in
+                Text(text)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.accentColor.opacity(0.45), in: RoundedRectangle(cornerRadius: 16))
+                    .foregroundStyle(.white)
+            }
+            HStack(spacing: 10) {
+                Text(statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("chat.heldStatus")
+                if let sendNow {
+                    Button("Send now", action: sendNow)
+                        .font(.caption.weight(.medium))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityIdentifier("chat.heldSendNow")
+                }
+                if let cancel {
+                    Button("Cancel", action: cancel)
+                        .font(.caption)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("chat.heldCancel")
+                }
+            }
+            .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.leading, 40)
+    }
 }
 
 /// "Today", "Yesterday" or the date, where a chat's lines move to another day.
-struct DayLine: View {
+struct DayLine: View, Equatable {
     let title: String
     var body: some View {
         Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
@@ -120,97 +538,239 @@ struct DayLine: View {
     }
 }
 
-struct LineView: View {
+struct AttachmentThumbnailGrid: View, Equatable {
+    let attachments: [TaskAttachment]
+    var opacity: Double = 1.0
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(attachments) { attachment in
+                if let image = UIImage(data: attachment.data) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 72, height: 72)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .opacity(opacity)
+                } else {
+                    Label(attachment.name, systemImage: "photo")
+                        .font(.caption)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.accentColor.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(.white)
+                }
+            }
+        }
+    }
+}
+
+struct LineView: View, Equatable {
     let line: ChatLine
     /// The line's time ("14:05"), shown small under it.
-    var time: String = ""
-    var restore: ((String) -> Void)? = nil
-    var reviewed = false
-    var review: (() -> Void)? = nil
-    var dismissFailure: ((String) -> Void)? = nil
+    let time: String
+    let restoreText: String?
+    let restoreAttachments: [TaskAttachment]
+    let canRestore: Bool
+    let restore: ((String, [TaskAttachment]) -> Void)?
+    let reviewed: Bool
+    let canReview: Bool
+    let review: (() -> Void)?
+    let canDismissFailure: Bool
+    let dismissFailure: ((String) -> Void)?
+    let isHighlighted: Bool
+    let isAwaitingAnswer: Bool
+    let canJump: Bool
+    let onJump: ((Int) -> Void)?
     @State private var showsReview = false
     let choose: (String, ChatLine.Choices) -> Void
+
+    init(line: ChatLine, time: String = "", restoreText: String? = nil, restoreAttachments: [TaskAttachment] = [],
+         restore: ((String, [TaskAttachment]) -> Void)? = nil,
+         reviewed: Bool = false, review: (() -> Void)? = nil, dismissFailure: ((String) -> Void)? = nil,
+         isHighlighted: Bool = false, isAwaitingAnswer: Bool = false, onJump: ((Int) -> Void)? = nil,
+         choose: @escaping (String, ChatLine.Choices) -> Void) {
+        self.line = line
+        self.time = time
+        self.restoreText = restoreText
+        self.restoreAttachments = restoreAttachments
+        self.canRestore = restore != nil
+        self.restore = restore
+        self.reviewed = reviewed
+        self.canReview = review != nil
+        self.review = review
+        self.canDismissFailure = dismissFailure != nil
+        self.dismissFailure = dismissFailure
+        self.isHighlighted = isHighlighted
+        self.isAwaitingAnswer = isAwaitingAnswer
+        self.canJump = onJump != nil
+        self.onJump = onJump
+        self.choose = choose
+    }
+
+    nonisolated static func == (lhs: LineView, rhs: LineView) -> Bool {
+        lhs.line == rhs.line
+            && lhs.time == rhs.time
+            && lhs.restoreText == rhs.restoreText
+            && lhs.restoreAttachments == rhs.restoreAttachments
+            && lhs.canRestore == rhs.canRestore
+            && lhs.reviewed == rhs.reviewed
+            && lhs.canReview == rhs.canReview
+            && lhs.canDismissFailure == rhs.canDismissFailure
+            && lhs.isHighlighted == rhs.isHighlighted
+            && lhs.isAwaitingAnswer == rhs.isAwaitingAnswer
+            && lhs.canJump == rhs.canJump
+    }
 
     private var stamp: some View {
         Text(time).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
     }
 
-    var body: some View {
-        switch line.role {
-        case .system:
-            Text(time.isEmpty ? line.text : "\(line.text) · \(time)").font(.caption).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 2)
-        case .person:
-            VStack(alignment: .trailing, spacing: 3) {
-                if let answering = line.answering {
-                    Text("In reply to “\(answering)”").font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-                }
-                Text(line.text).textSelection(.enabled)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(Color.accentColor.opacity(line.pending ? 0.45 : 0.9), in: RoundedRectangle(cornerRadius: 16))
-                    .foregroundStyle(.white)
-                if let delivery = line.delivery {
-                    if delivery.isConfirmedFailure {
-                        Label(delivery.label, systemImage: "exclamationmark.circle.fill")
-                            .font(.caption).foregroundStyle(.red)
-                    } else {
-                        Text(delivery.label).font(.caption).foregroundStyle(.secondary)
-                    }
-                    if let review {
-                        Button("Review delivery") { showsReview = true }
-                            .font(.footnote)
-                            .confirmationDialog("This message may already have arrived. Allow sending it again?", isPresented: $showsReview) {
-                                Button("Allow another send", action: review)
-                                Button("Cancel", role: .cancel) {}
-                            }
-                    }
-                    if let restore, reviewed || delivery.isFailure {
-                        Button("Edit message") { restore(line.text) }.font(.footnote)
-                    }
-                    if let dismissFailure {
-                        Button("Dismiss failure badge") { dismissFailure(line.displayID) }.font(.footnote)
-                    }
-                }
-                if !time.isEmpty { stamp }
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 40)
-        case .bot:
-            VStack(alignment: .leading, spacing: 8) {
-                if !line.text.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(Transcript.blocks(line.text).enumerated()), id: \.offset) { _, block in
-                            switch block {
-                            case .heading(let text): Text(markdown(text)).font(.headline)
-                            case .item(let text): HStack(alignment: .firstTextBaseline, spacing: 6) { Text("•"); Text(markdown(text)) }
-                            case .text(let text): Text(markdown(text))
-                            case .code(let text):
-                                Text(text).font(.system(.footnote, design: .monospaced))
-                                    .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
-                            }
-                        }
-                    }
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 16))
-                }
-                if let choices = line.choices {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if !choices.prompt.isEmpty { Text(choices.prompt).font(.subheadline.weight(.semibold)) }
-                        ForEach(choices.options, id: \.self) { option in
-                            Button(option) { choose(option, choices) }
-                                .buttonStyle(.bordered).frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    .padding(12).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
-                }
-                if !time.isEmpty { stamp.padding(.leading, 4) }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 30)
+    private func replyToHeader(quote: String) -> some View {
+        HStack(spacing: 6) {
+            Rectangle()
+                .fill(Color.accentColor)
+                .frame(width: 2, height: 24)
+            Text(quote)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
         }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
     }
 
-    private func markdown(_ text: String) -> AttributedString {
-        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+    var body: some View {
+        Group {
+            switch line.role {
+            case .system:
+                Text(time.isEmpty ? line.text : "\(line.text) · \(time)").font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 2)
+            case .person:
+                VStack(alignment: .trailing, spacing: 3) {
+                    if let answering = line.answering {
+                        Text("In reply to “\(answering)”").font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    if !line.attachments.isEmpty {
+                        AttachmentThumbnailGrid(attachments: line.attachments, opacity: line.pending ? 0.65 : 1.0)
+                    } else if !line.attachmentNames.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(Array(line.attachmentNames.enumerated()), id: \.offset) { _, name in
+                                Label(name, systemImage: "photo")
+                                    .font(.caption)
+                                    .padding(.horizontal, 10).padding(.vertical, 6)
+                                    .background(Color.accentColor.opacity(line.pending ? 0.45 : 0.75), in: RoundedRectangle(cornerRadius: 12))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                    }
+                    if !line.text.isEmpty {
+                        Text(line.text).textSelection(.enabled)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(Color.accentColor.opacity(line.pending ? 0.45 : 0.9), in: RoundedRectangle(cornerRadius: 16))
+                            .foregroundStyle(.white)
+                    }
+                    if let delivery = line.delivery {
+                        if delivery.isConfirmedFailure {
+                            Label(delivery.label, systemImage: "exclamationmark.circle.fill")
+                                .font(.caption).foregroundStyle(.red)
+                        } else {
+                            Text(delivery.label).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let review {
+                            Button("Review delivery") { showsReview = true }
+                                .font(.footnote)
+                                .confirmationDialog("This message may already have arrived. Allow sending it again?", isPresented: $showsReview) {
+                                    Button("Allow another send", action: review)
+                                    Button("Cancel", role: .cancel) {}
+                                }
+                        }
+                        if let restore, reviewed || delivery.isFailure {
+                            Button("Edit message") { restore(restoreText ?? line.text, restoreAttachments) }.font(.footnote)
+                        }
+                        if let dismissFailure {
+                            Button("Dismiss failure badge") { dismissFailure(line.displayID) }.font(.footnote)
+                        }
+                    }
+                    if let answerID = line.answerID {
+                        if let onJump {
+                            Button { onJump(answerID) } label: {
+                                Text("Jump to answer ↓")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("line.jumpToAnswer")
+                        }
+                    } else if isAwaitingAnswer && !line.pending && line.delivery == nil {
+                        Text("Waiting for answer")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .accessibilityIdentifier("line.waitingForAnswer")
+                    }
+                    if !time.isEmpty { stamp }
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 40)
+            case .bot:
+                VStack(alignment: .leading, spacing: 8) {
+                    if let replyToID = line.replyToID {
+                        let excerpt = line.replyToExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let quoteText = (excerpt?.isEmpty == false ? excerpt : nil) ?? "Earlier message"
+                        if let onJump {
+                            Button { onJump(replyToID) } label: { replyToHeader(quote: quoteText) }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Jump to quoted message: \(quoteText)")
+                                .accessibilityIdentifier("line.replyToHeader")
+                        } else {
+                            replyToHeader(quote: quoteText)
+                        }
+                    }
+                    if !line.text.isEmpty {
+                        let blocks = TranscriptRenderCache.shared.renderedBlocks(lineID: line.id, text: line.text)
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                                switch block {
+                                case .heading(let text): Text(text).font(.headline)
+                                case .item(let text): HStack(alignment: .firstTextBaseline, spacing: 6) { Text("•"); Text(text) }
+                                case .text(let text): Text(text)
+                                case .code(let text):
+                                    Text(text).font(.system(.footnote, design: .monospaced))
+                                        .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+                                case .draft(let draft):
+                                    ChannelDraftCardView(draft: draft)
+                                }
+                            }
+                        }
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 16))
+                    }
+                    if let choices = line.choices {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if !choices.prompt.isEmpty { Text(choices.prompt).font(.subheadline.weight(.semibold)) }
+                            ForEach(choices.options, id: \.self) { option in
+                                Button(option) { choose(option, choices) }
+                                    .buttonStyle(.bordered).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(12).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    if !time.isEmpty { stamp.padding(.leading, 4) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 30)
+            }
+        }
+        .background {
+            if isHighlighted {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.accentColor.opacity(0.14))
+                    .padding(.horizontal, -6)
+                    .padding(.vertical, -4)
+                    .transition(.opacity)
+            }
+        }
     }
 }

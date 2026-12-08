@@ -1,8 +1,20 @@
 import SwiftUI
 
 struct SampleInspector: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+    let profile: SampleBotProfile
+    let tab: AgentInfoTab
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            SampleInspectorBody(store: relay.store, bot: bot, profile: profile, tab: tab)
+        }
+    }
+}
+
+private struct SampleInspectorBody: View {
+    let store: AppStore
+    let bot: Bot
     let profile: SampleBotProfile
     let tab: AgentInfoTab
 
@@ -40,7 +52,7 @@ struct SampleInspector: View {
                 Divider()
                 SampleReviewCard(bot: bot, review: review)
             }
-        case .routines:
+        case .todos:
             VStack(alignment: .leading, spacing: 6) {
                 heading("Routines & triggers")
                 Text(verbatim: profile.routine)
@@ -75,8 +87,20 @@ struct SampleInspector: View {
 }
 
 struct SampleModelPicker: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+    let profile: SampleBotProfile
+    let selection: String
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            SampleModelPickerBody(store: relay.store, bot: bot, profile: profile, selection: selection)
+        }
+    }
+}
+
+private struct SampleModelPickerBody: View {
+    let store: AppStore
+    let bot: Bot
     let profile: SampleBotProfile
     let selection: String
 
@@ -102,8 +126,20 @@ struct SampleModelPicker: View {
 }
 
 struct SampleReviewCard: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+    let review: SampleReview
+    var openChat: (() -> Void)? = nil
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            SampleReviewCardBody(store: relay.store, bot: bot, review: review, openChat: openChat)
+        }
+    }
+}
+
+private struct SampleReviewCardBody: View {
+    let store: AppStore
+    let bot: Bot
     let review: SampleReview
     var openChat: (() -> Void)?
 
@@ -148,8 +184,19 @@ struct SampleReviewCard: View {
 }
 
 struct SampleChatDecisionCard: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+    let review: SampleReview
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            SampleChatDecisionCardBody(store: relay.store, bot: bot, review: review)
+        }
+    }
+}
+
+private struct SampleChatDecisionCardBody: View {
+    let store: AppStore
+    let bot: Bot
     let review: SampleReview
 
     var body: some View {

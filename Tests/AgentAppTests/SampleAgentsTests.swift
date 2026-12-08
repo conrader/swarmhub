@@ -47,7 +47,7 @@ import Testing
     store.loadSamples()
     let patch = try #require(store.bots.first { $0.sampleRole == .patch })
     let scout = try #require(store.bots.first { $0.sampleRole == .scout })
-    #expect(store.infoTabs(for: patch) == [.overview, .approvals, .routines, .model, .media])
+    #expect(store.infoTabs(for: patch) == [.overview, .todos, .approvals, .model, .media])
     store.openInfoTab(.model)
     #expect(store.visibleInfoTab(for: patch) == .model && store.visibleInfoTab(for: scout) == .model)
     #expect(patch.sampleModelLabel == "Codex · Sol")

@@ -19,8 +19,10 @@ pub(crate) mod claude_preview;
 pub(crate) mod claude_children;
 pub(crate) mod claude_control;
 pub(crate) mod child_output;
+pub(crate) mod process_guard;
 
 pub(crate) const TOOL_REVIEW_ENV: &str = "SWARMHUB_REVIEW_EVERY_TOOL";
+pub(crate) const CLAUDE_ROOT_PID_ENV: &str = "SWARMHUB_CLAUDE_ROOT_PID";
 
 const MAX_TEXT: usize = 128 * 1024;
 /// How long an agent waits for its Stop hook to save the reply before giving up on it.
@@ -114,6 +116,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         Some("group-handoff") => crate::group_handoffs::publish(),
         Some("helper") => crate::helpers::cli::run(),
         Some("project") => crate::projects::cli::run(),
+        Some("notes") => crate::project_notes::cli(),
         Some(family @ ("bot" | "checkin" | "promise")) => crate::bots::cli::run(family),
         Some("mcp") => crate::bots::mcp::run(),
         Some("--help" | "-h") => {
@@ -144,6 +147,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", crate::vault::USAGE);
             println!("{}", crate::helpers::cli::USAGE);
             println!("{}", crate::projects::cli::USAGE);
+            println!("{}", crate::project_notes::CLI_USAGE);
             println!("{}", crate::bots::cli::USAGE);
             println!("MCP server (stdio JSON-RPC 2.0): mcp");
             Ok(())
@@ -425,13 +429,25 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     }) {
         return Err("run-claude reserves --settings for its reply hook. Use Claude's normal config files for other settings.".into());
     }
+    let plain = args.is_empty();
+    let is_helper = history::connection(&journal).is_ok_and(|db| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1)",
+            [&launch_key],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    });
+    let review_helper =
+        !every_tool && is_helper && plain && crate::codex_agent::is_review_launch(&journal, &launch_key);
     // Custom templates can supply their own launch and permission arguments.
     let auto_mode = configure_claude_auto(
         &mut settings,
-        !every_tool && crate::bot_agent_settings::project_auto(),
-        args.is_empty(),
+        !every_tool && !review_helper && crate::bot_agent_settings::project_auto(),
+        plain,
         &crate::bot_agent_settings::auto_writable_dirs(),
     );
+    configure_claude_review(&mut settings, review_helper);
     // Both deny settings interpret glob characters. Skip paths that can't be used literally in both.
     if let Some(files) = crate::service::core_files_directory()
         && let Some(path) = files.to_str()
@@ -444,7 +460,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         settings["permissions"]["deny"] = json!([format!("Edit(/{path}/**)")]);
         settings["sandbox"]["filesystem"]["denyWrite"] = json!([path]);
     }
-    if approvals && !auto_mode && !every_tool {
+    if approvals && !auto_mode && !every_tool && !review_helper {
         let command = format!("{} review-claude-permission", shell_quote(executable));
         settings["hooks"]["PermissionRequest"] =
             json!([{"hooks":[{"type":"command","command":command,"timeout":55}]}]);
@@ -472,12 +488,8 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     prompt_hooks.as_array_mut().unwrap().push(json!({"hooks":[{
         "type":"command","command":format!("{} scope-claude-stop", shell_quote(executable)), "timeout":TOOL_HOOK_SECONDS
     }]}));
-    if every_tool {
-        command.args(["--permission-mode", "default"]);
-    } else if auto_mode {
-        command.args(["--permission-mode", "auto"]);
-    }
-    if env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
+    command.args(claude_permission_args(every_tool, review_helper, auto_mode));
+    if !review_helper && env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
         let browser = crate::browser_box::browser_for(&journal, &launch_key);
         allow_claude_mcp(&mut settings, every_tool, browser);
         command.args(["--mcp-config", &claude_mcp_config(executable, browser)]);
@@ -486,6 +498,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     Err(command
         .env("SWARMHUB_CLAUDE_CHILD_HOOKS", "1")
         .env(claude_control::ENABLED, "1")
+        .env(CLAUDE_ROOT_PID_ENV, std::process::id().to_string())
         .env_remove(crate::runtimes::MODEL_ENV).env_remove(crate::TOKEN_ENV)
         .args(["--settings", &settings.to_string()])
         .args(args)
@@ -627,7 +640,61 @@ fn configure_claude_auto(
     true
 }
 
+fn configure_claude_review(settings: &mut serde_json::Value, review_helper: bool) {
+    if !review_helper {
+        return;
+    }
+    let permissions = settings
+        .as_object_mut()
+        .expect("settings object")
+        .entry("permissions")
+        .or_insert_with(|| json!({}));
+    let allow = permissions
+        .as_object_mut()
+        .expect("permissions object")
+        .entry("allow")
+        .or_insert_with(|| json!([]));
+    if let Some(list) = allow.as_array_mut() {
+        for rule in ["Read", "Glob", "Grep"] {
+            let value = json!(rule);
+            if !list.contains(&value) {
+                list.push(value);
+            }
+        }
+    }
+}
+
+fn claude_permission_args(
+    every_tool: bool,
+    review_helper: bool,
+    auto_mode: bool,
+) -> Vec<&'static str> {
+    if every_tool {
+        vec!["--permission-mode", "default"]
+    } else if review_helper {
+        vec![
+            "--tools",
+            "Read,Glob,Grep",
+            "--permission-mode",
+            "dontAsk",
+            "--strict-mcp-config",
+        ]
+    } else if auto_mode {
+        vec!["--permission-mode", "auto"]
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn claude_hook_process_allowed() -> bool {
+    let matcher = process_guard::AgentMatcher::claude(env::var_os("SWARMHUB_CLAUDE_BIN"));
+    process_guard::verify_current_process(CLAUDE_ROOT_PID_ENV, None, &matcher)
+}
+
 fn capture_claude() -> Result<(), Box<dyn std::error::Error>> {
+    if !claude_hook_process_allowed() {
+        return Ok(());
+    }
     let payload: ClaudeEvent = serde_json::from_str(&read_input(MAX_HOOK)?)?;
     if payload.hook_event_name == "Stop" {
         if let Some(prompt) = payload.prompt_id.as_deref()
@@ -765,10 +832,10 @@ mod auto_tests {
         // A bot given the browser and then removed: the main bot has it.
         crate::browser_box::set_holder(data, Some("no-such-bot"), "test").unwrap();
         assert!(crate::browser_box::browser_for(&journal, &jarvis));
-        let key = jarvis;
-        // Not a bot's launch: a key nobody launched, and a helper.
+        // Unknown launch key is refused.
         assert!(!crate::browser_box::browser_for(&journal, "no-such-key"));
         let db = history.db().unwrap();
+        // A non-review helper of the current holder (Jarvis) gets browser access.
         db.execute(
             "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms) VALUES ('helperkey','core','easy-1-t7','task','sent','Count',1)",
             [],
@@ -776,9 +843,38 @@ mod auto_tests {
         db.execute(
             "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
              SELECT id,?1,'easy-1','easy','fixture','small' FROM journal WHERE launch_key='helperkey'",
-            [&key],
+            [&jarvis],
         ).unwrap();
+        assert!(crate::browser_box::browser_for(&journal, "helperkey"));
+        // A non-review helper of a non-holder (Shop) is refused.
+        db.execute(
+            "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms) VALUES ('shophelperkey','core','easy-1-t8','task','sent','Count',1)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+             SELECT id,?1,'easy-1','easy','fixture','small' FROM journal WHERE launch_key='shophelperkey'",
+            [&shop],
+        ).unwrap();
+        assert!(!crate::browser_box::browser_for(&journal, "shophelperkey"));
+        // A --review helper of the holder is refused.
+        db.execute(
+            "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms) VALUES ('reviewhelperkey','core','easy-2-t7','task','sent','Review',1)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+             SELECT id,?1,'easy-2','easy','fixture','small' FROM journal WHERE launch_key='reviewhelperkey'",
+            [&jarvis],
+        ).unwrap();
+        db.execute("INSERT INTO bot_state (key,value) VALUES ('review_helper:reviewhelperkey','1')", []).unwrap();
+        db.execute("INSERT INTO bot_state (key,value) VALUES ('review_check:reviewhelperkey','fp')", []).unwrap();
+        db.execute("INSERT INTO bot_state (key,value) VALUES ('review_dir:reviewhelperkey','/tmp')", []).unwrap();
+        assert!(!crate::browser_box::browser_for(&journal, "reviewhelperkey"));
+        // Switching holder to Shop immediately revokes Jarvis's helper and grants Shop's helper.
+        crate::browser_box::set_holder(data, Some(&testing::id_of("Shop")), "test").unwrap();
         assert!(!crate::browser_box::browser_for(&journal, "helperkey"));
+        assert!(crate::browser_box::browser_for(&journal, "shophelperkey"));
 
         let cfg: serde_json::Value =
             serde_json::from_str(&super::claude_mcp_config("/opt/bin/swarmhub-herdr", true)).unwrap();
@@ -801,6 +897,38 @@ mod auto_tests {
         super::allow_claude_mcp(&mut settings, false, true);
         super::allow_claude_mcp(&mut settings, false, true);
         assert_eq!(settings["permissions"]["allow"], json!(["mcp__swarmhub__*", "mcp__swarmhub_browser__*"]));
+    }
+
+    #[test]
+    fn claude_review_helper_uses_read_only_tools_and_dont_ask_mode() {
+        let mut off = json!({});
+        super::configure_claude_review(&mut off, false);
+        assert_eq!(off, json!({}));
+
+        let mut settings = json!({});
+        super::configure_claude_review(&mut settings, true);
+        assert_eq!(
+            settings["permissions"]["allow"],
+            json!(["Read", "Glob", "Grep"])
+        );
+
+        assert_eq!(
+            super::claude_permission_args(false, true, false),
+            vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk", "--strict-mcp-config"]
+        );
+        assert_eq!(
+            super::claude_permission_args(false, true, true),
+            vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk", "--strict-mcp-config"]
+        );
+        assert_eq!(
+            super::claude_permission_args(true, true, true),
+            vec!["--permission-mode", "default"]
+        );
+        assert_eq!(
+            super::claude_permission_args(false, false, true),
+            vec!["--permission-mode", "auto"]
+        );
+        assert!(super::claude_permission_args(false, false, false).is_empty());
     }
 }
 

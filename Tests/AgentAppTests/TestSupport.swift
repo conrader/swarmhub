@@ -241,6 +241,8 @@ final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
     /// An answer held back, off the loading thread, until every path in `until` has been requested from this host
     /// (a barrier: only requests in flight together get through); after 5 s without them it answers 500.
     struct Later: @unchecked Sendable { let until: Set<String>; let status: Int; let body: Any }
+    /// An answer delayed off the loading thread so concurrent requests on the same URLSession are not blocked.
+    struct Delayed: @unchecked Sendable { let after: Duration; let status: Int; let body: Any }
     typealias Handler = @Sendable (URLRequest) -> (Int, Any)
     private static let lock = NSLock()
     nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
@@ -275,6 +277,14 @@ final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
                     Thread.sleep(forTimeInterval: 0.01)
                 }
                 me.answer(status: later.status, body: answer)
+            }
+            return
+        }
+        if let delayed = body as? Delayed {
+            nonisolated(unsafe) let me = self, answer = delayed.body
+            let seconds = Double(delayed.after.components.seconds) + Double(delayed.after.components.attoseconds) / 1e18
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
+                me.answer(status: delayed.status, body: answer)
             }
             return
         }

@@ -154,7 +154,7 @@ impl Update {
 }
 
 pub(super) fn hook() {
-    if env::var(ENABLED).as_deref() != Ok("1") {
+    if env::var(ENABLED).as_deref() != Ok("1") || !super::claude_hook_process_allowed() {
         return;
     }
     let Ok(input) = read_input(HOOK_LIMIT) else {

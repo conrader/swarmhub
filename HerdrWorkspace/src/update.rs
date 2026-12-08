@@ -62,9 +62,9 @@ pub(crate) const VERSION: &str = match option_env!("SWARMHUB_BRIDGE_VERSION") {
 /// was added or changed. Level 1 is the first published server: it says what it is, can update itself, and holds
 /// the bots an app registers (`bots`). Level 2 adds the whole skillshare library: its five kinds, previews, installing
 /// after an audit, updating and removing, its Git repository, and project libraries (`skillshare`).
-/// Level 3 adds scoped Codex steering, detached activity and routine transfers. Level 4: a `choices` card's
-/// default is sent for the person when nobody answers by its deadline (`bots::card_defaults`). Level 5: bots name a
-/// `recommended:` option on every card, a mark only that is never sent as a default.
+/// Level 3 adds scoped Codex steering, detached activity and routine transfers. Level 4 originally added
+/// `bots::card_defaults` (now disabled: SwarmHub never auto-answers `choices` cards). Level 5: bots name a
+/// `recommended:` option on every card, a mark only that is never sent for the person.
 pub(crate) const API: u32 = 5;
 /// The oldest app level this server still serves. It goes up only when something an older app relies on is removed.
 pub(crate) const API_MIN: u32 = 1;

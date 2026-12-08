@@ -1,28 +1,49 @@
 import SwiftUI
 
 struct InfoPanel: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
-    @Environment(\.workspaceApprovals) private var inboxes
+    let bot: Bot
     var modelPreset: HerdrAgentControls.Preset? = nil
     var skillsPreset: HerdrSkillsModel? = nil
 
     var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            PooledInfoPanel(relay: relay, bot: bot, modelPreset: modelPreset, skillsPreset: skillsPreset)
+        }
+    }
+}
+
+struct PooledInfoPanel: View {
+    @ObservedObject var relay: StoreRelay
+    let bot: Bot
+    @Environment(\.workspaceApprovals) private var inboxes
+    var modelPreset: HerdrAgentControls.Preset? = nil
+    var skillsPreset: HerdrSkillsModel? = nil
+    var activeBox: PooledHostActiveBox? = nil
+
+    private var store: AppStore { relay.store }
+    private var selectedTab: AgentInfoTab {
+        if let activeBox {
+            return store.visibleInfoTab(for: bot, requested: activeBox.infoTab)
+        }
+        return store.visibleInfoTab(for: bot)
+    }
+
+    var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                InfoTabBar(tabs: store.infoTabs(for: bot), selection: store.visibleInfoTab(for: bot)) { store.infoTab = $0 }
+                InfoTabBar(tabs: store.infoTabs(for: bot), selection: selectedTab) { store.infoTab = $0 }
                 CloseDetailsItem()
             }
             .padding(.trailing, 10)
             .frame(height: 54)
             .windowDragStrip(probe: "details_header")
             Divider()
-            if store.visibleInfoTab(for: bot) == .overview { identity }
+            if selectedTab == .overview { identity }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if let profile = bot.sampleProfile, store.visibleInfoTab(for: bot) != .media {
-                        SampleInspector(bot: bot, profile: profile, tab: store.visibleInfoTab(for: bot))
-                        if store.visibleInfoTab(for: bot) == .overview { groups }
+                    if let profile = bot.sampleProfile, selectedTab != .media {
+                        SampleInspector(bot: bot, profile: profile, tab: selectedTab)
+                        if selectedTab == .overview { groups }
                     } else {
                         panelContent
                     }
@@ -65,8 +86,16 @@ struct InfoPanel: View {
     }
 
     @ViewBuilder private var panelContent: some View {
-        switch store.visibleInfoTab(for: bot) {
+        switch selectedTab {
         case .overview: overview.id(bot.id)
+        case .todos:
+            let server = store.herdrServer(for: bot)
+            VStack(alignment: .leading, spacing: 14) {
+                BotTodosPanel(bot: bot).id(bot.id)
+                Divider()
+                ScheduleSections(bot: bot, server: server).id(server.id + bot.id.uuidString)
+            }
+            .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
         case .approvals:
             let server = store.herdrServer(for: bot)
             VStack(alignment: .leading, spacing: 12) {
@@ -104,15 +133,14 @@ struct InfoPanel: View {
                     .buttonStyle(.appleSecondary).controlSize(.small)
                     .help("Edit this bot’s helper instructions in Advanced settings")
             }.id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
-        case .routines:
+        case .skills:
             let server = store.herdrServer(for: bot)
-            VStack(alignment: .leading, spacing: 12) {
-                ScheduleSections(bot: bot, server: server).id(server.id + bot.id.uuidString)
+            VStack(alignment: .leading, spacing: 14) {
+                HerdrSkillsPanel(bot: bot, preset: skillsPreset)
                 Divider()
-                InspectorSharedSkills(server: server)
+                InspectorSharedSkills(server: server, showsManageLink: false)
             }
-                .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
-        case .skills: HerdrSkillsPanel(bot: bot, preset: skillsPreset)
+            .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
         case .media: MediaTabView(bot: bot)
         case .desktop: BrowserBoxPanel(bot: bot)
         }
@@ -124,13 +152,10 @@ struct InfoPanel: View {
                       isBrowserBot: store.isBrowserBot(bot), mainBotLabel: store.herdrMainBotLabel(bot))
             VStack(alignment: .leading, spacing: 2) {
                 Text(bot.name).font(.headline)
-                if !bot.title.isEmpty, bot.title != Bot.placeholderTitle {
+                if !Bot.isHiddenTitle(bot.title) {
                     Text(bot.title).font(.callout).foregroundStyle(.secondary)
                 }
-                if bot.grokSourceID != nil, PreparedGrokBundle.meaningful(bot.botDescription).isEmpty {
-                    Text("No specific description in Grok").font(.caption).foregroundStyle(.secondary)
-                    Button("Edit description") { store.editingBot = bot }.buttonStyle(.link)
-                } else if !bot.botDescription.isEmpty {
+                if !bot.botDescription.isEmpty {
                     Text(verbatim: bot.botDescription).font(.caption).foregroundStyle(.secondary).lineLimit(3).help(bot.botDescription)
                 }
             }

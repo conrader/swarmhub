@@ -25,6 +25,7 @@ use tokio::{
 
 const TEXT_LIMIT: usize = 32 * 1024;
 const FRAME_LIMIT: usize = TEXT_LIMIT * 6 + 1024;
+const STEPS_SESSIONS: usize = 256;
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Draft {
@@ -32,12 +33,31 @@ pub(crate) struct Draft {
     pub text: String,
 }
 
-/// What a launch is doing right now: the reply so far and its newest tool calls.
+/// What a launch is doing right now: the reply so far, its newest tool calls, and its live checklist.
 #[derive(Default, Serialize)]
 pub(crate) struct Preview {
     pub draft: Option<Draft>,
     /// The launch's newest tool calls, oldest first (`tool_activity`).
     pub tools: Vec<crate::tool_activity::Call>,
+    /// The launch's latest checklist steps (`todo_steps`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<crate::todo_steps::TodoStep>,
+}
+
+/// Standalone live checklist update sent on the live socket (e.g. Codex `turn/plan/updated`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StepsUpdate {
+    pub key: String,
+    pub steps: Vec<crate::todo_steps::TodoStep>,
+}
+
+impl StepsUpdate {
+    pub(crate) fn valid(&self) -> bool {
+        self.key.len() == 32
+            && self.key.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && crate::todo_steps::valid_steps(&self.steps)
+    }
 }
 
 #[derive(Deserialize)]
@@ -55,6 +75,7 @@ struct DraftState {
     claude: claude_preview::Previews,
     group: group_preview::Previews,
     tools: crate::tool_activity::Activity,
+    steps: HashMap<String, Vec<crate::todo_steps::TodoStep>>,
 }
 
 impl DraftState {
@@ -71,7 +92,24 @@ impl DraftState {
                         text: text.to_owned(),
                     })
                 }),
+            steps: self.steps.get(key).cloned().unwrap_or_default(),
         }
+    }
+
+    fn apply_steps(&mut self, key: &str, steps: Vec<crate::todo_steps::TodoStep>) -> bool {
+        if steps.is_empty() {
+            return self.steps.remove(key).is_some();
+        }
+        if self.steps.get(key).is_some_and(|existing| existing == &steps) {
+            return false;
+        }
+        if !self.steps.contains_key(key) && self.steps.len() >= STEPS_SESSIONS {
+            if let Some(evict) = self.steps.keys().next().cloned() {
+                self.steps.remove(&evict);
+            }
+        }
+        self.steps.insert(key.to_owned(), steps);
+        true
     }
 }
 
@@ -124,8 +162,49 @@ impl Drafts {
     }
 
     /// The tool calls of a launch that ended (`tool_activity::Activity::take_count`).
+    /// Also clears any live checklist steps held for the ended launch.
     pub(crate) fn ended_tool_calls(&self, key: &str) -> Result<Option<u64>, StoreError> {
-        Ok(self.lock().map_err(|_| StoreError)?.tools.take_count(key))
+        let mut state = self.lock().map_err(|_| StoreError)?;
+        let cleared = state.steps.remove(key).is_some();
+        let count = state.tools.take_count(key);
+        drop(state);
+        if cleared {
+            self.announce();
+        }
+        Ok(count)
+    }
+
+    /// Replaces the live checklist steps for `key`. An empty slice clears the entry.
+    pub(crate) fn apply_steps(&self, key: &str, steps: Vec<crate::todo_steps::TodoStep>) {
+        if let Ok(mut state) = self.lock()
+            && state.apply_steps(key, steps)
+        {
+            drop(state);
+            self.announce();
+        }
+    }
+
+    /// Removes any live checklist steps for `key`.
+    pub(crate) fn clear_steps(&self, key: &str) {
+        if let Ok(mut state) = self.lock()
+            && state.steps.remove(key).is_some()
+        {
+            drop(state);
+            self.announce();
+        }
+    }
+
+    /// Returns all launches with non-empty live checklist steps.
+    pub(crate) fn all_steps(&self) -> Vec<(String, Vec<crate::todo_steps::TodoStep>)> {
+        let Ok(state) = self.lock() else {
+            return Vec::new();
+        };
+        state
+            .steps
+            .iter()
+            .filter(|(_, steps)| !steps.is_empty())
+            .map(|(key, steps)| (key.clone(), steps.clone()))
+            .collect()
     }
 
     /// As if a hook had reported this tool call on the live socket.
@@ -138,6 +217,37 @@ impl Drafts {
     pub(crate) fn preview(&self, key: &str) -> Result<Preview, StoreError> {
         Ok(self.lock().map_err(|_| StoreError)?.preview(key))
     }
+}
+
+/// Local-only wake signal sent over `replies.sock` (0600); knowing a valid launch key only
+/// triggers an idempotent `bots::desk::kick()` early wake without mutating state.
+#[derive(Deserialize, Serialize)]
+struct ReplyWake {
+    key: String,
+    reply_wake: bool,
+}
+
+/// Best-effort wake sent over `replies.sock` right after a reply/Stop hook commits to the journal,
+/// so the running workspace wakes `bots::desk::kick()` immediately instead of waiting on polling.
+pub(crate) fn notify_reply(journal: &std::path::Path, key: &str) {
+    use std::io::Write as _;
+    if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let Ok(mut bytes) = serde_json::to_vec(&ReplyWake {
+        key: key.to_owned(),
+        reply_wake: true,
+    }) else {
+        return;
+    };
+    bytes.push(b'\n');
+    let Ok(mut stream) =
+        std::os::unix::net::UnixStream::connect(journal.with_file_name("replies.sock"))
+    else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+    let _ = stream.write_all(&bytes);
 }
 
 fn launch_exists(w: &Workspace, key: &str) -> bool {
@@ -191,18 +301,48 @@ async fn read_updates(w: Workspace, socket: UnixStream, source: u64) {
         if !matches!(got_frame, Ok(count) if count > 0) || frame.last() != Some(&b'\n') {
             break;
         }
-        if let Ok(update) = serde_json::from_slice::<crate::tool_activity::Frame>(&frame) {
+        if let Ok(wake) = serde_json::from_slice::<ReplyWake>(&frame) {
+            if wake.reply_wake
+                && launch.is_none()
+                && grouped.is_none()
+                && launch_exists(&w, &wake.key)
+            {
+                crate::bots::desk::kick();
+            }
+            continue;
+        }
+        if let Ok(mut update) = serde_json::from_slice::<crate::tool_activity::Frame>(&frame) {
             if launch.is_none()
                 && grouped.is_none()
                 && update.valid()
                 && launch_exists(&w, &update.key)
                 && let Ok(mut drafts) = w.drafts.lock()
             {
+                let key = update.key.clone();
+                let steps = update.steps.take();
                 drafts
                     .tools
                     .apply(update, crate::history::now().max(0) as u64);
+                if let Some(steps) = steps {
+                    drafts.apply_steps(&key, steps);
+                }
                 drop(drafts);
                 w.drafts.announce();
+            }
+            break;
+        }
+        if let Ok(update) = serde_json::from_slice::<StepsUpdate>(&frame) {
+            if launch.is_none()
+                && grouped.is_none()
+                && update.valid()
+                && launch_exists(&w, &update.key)
+                && let Ok(mut drafts) = w.drafts.lock()
+            {
+                let changed = drafts.apply_steps(&update.key, update.steps);
+                drop(drafts);
+                if changed {
+                    w.drafts.announce();
+                }
             }
             break;
         }
@@ -321,7 +461,10 @@ async fn current(
 ) -> Result<Json<Preview>, StoreError> {
     let empty = {
         let drafts = w.drafts.lock().map_err(|_| StoreError)?;
-        drafts.streamed.is_empty() && !drafts.claude.visible() && drafts.tools.is_empty()
+        drafts.streamed.is_empty()
+            && !drafts.claude.visible()
+            && drafts.tools.is_empty()
+            && drafts.steps.is_empty()
     };
     if empty {
         return Ok(Json(Preview::default()));
@@ -344,4 +487,79 @@ pub(crate) fn launch_key(
         params![core, address, created],
         |row| row.get(0),
     ).optional()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::todo_steps::TodoStep;
+
+    const KEY: &str = "00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn apply_steps_surfaces_in_preview_and_all_steps_and_clears_on_end() {
+        let drafts = Drafts::default();
+        let initial = drafts.preview(KEY).unwrap();
+        assert!(initial.steps.is_empty());
+        let serialized = serde_json::to_value(&initial).unwrap();
+        assert!(serialized.get("steps").is_none());
+
+        let steps = vec![
+            TodoStep {
+                title: "Audit schema".into(),
+                status: "done".into(),
+            },
+            TodoStep {
+                title: "Implement endpoint".into(),
+                status: "in_progress".into(),
+            },
+        ];
+        drafts.apply_steps(KEY, steps.clone());
+
+        let preview = drafts.preview(KEY).unwrap();
+        assert_eq!(preview.steps, steps);
+        let serialized = serde_json::to_value(&preview).unwrap();
+        assert_eq!(serialized["steps"].as_array().unwrap().len(), 2);
+
+        let all = drafts.all_steps();
+        assert_eq!(all, vec![(KEY.to_owned(), steps.clone())]);
+
+        // Clearing via empty vec removes the entry.
+        drafts.apply_steps(KEY, Vec::new());
+        assert!(drafts.preview(KEY).unwrap().steps.is_empty());
+        assert!(drafts.all_steps().is_empty());
+
+        // Re-apply and verify ended_tool_calls clears steps too.
+        drafts.apply_steps(KEY, steps);
+        assert_eq!(drafts.all_steps().len(), 1);
+        let _ = drafts.ended_tool_calls(KEY).unwrap();
+        assert!(drafts.all_steps().is_empty());
+    }
+
+    #[test]
+    fn steps_update_validates_key_and_steps() {
+        let valid = StepsUpdate {
+            key: KEY.into(),
+            steps: vec![TodoStep {
+                title: "Ship".into(),
+                status: "pending".into(),
+            }],
+        };
+        assert!(valid.valid());
+
+        let bad_key = StepsUpdate {
+            key: "short".into(),
+            steps: valid.steps.clone(),
+        };
+        assert!(!bad_key.valid());
+
+        let bad_status = StepsUpdate {
+            key: KEY.into(),
+            steps: vec![TodoStep {
+                title: "Ship".into(),
+                status: "unknown".into(),
+            }],
+        };
+        assert!(!bad_status.valid());
+    }
 }

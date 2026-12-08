@@ -107,8 +107,16 @@ struct HideSidebarButton: View {
 
 /// While the sidebar is hidden, "Show sidebar" leads the chat and group headers, clear of the traffic lights.
 struct ShowSidebarItem: View {
+    var body: some View {
+        StoreAware { relay in
+            ShowSidebarItemBody(store: relay.store)
+        }
+    }
+}
+
+private struct ShowSidebarItemBody: View {
     @Environment(\.compactWorkspace) private var compact
-    @EnvironmentObject private var store: AppStore
+    let store: AppStore
     var body: some View {
         if compact ? store.compactPane != .sidebar : store.sidebarHidden {
             HStack(spacing: 0) {
@@ -122,8 +130,16 @@ struct ShowSidebarItem: View {
 }
 
 struct CloseDetailsItem: View {
+    var body: some View {
+        StoreAware { relay in
+            CloseDetailsItemBody(store: relay.store)
+        }
+    }
+}
+
+private struct CloseDetailsItemBody: View {
     @Environment(\.compactWorkspace) private var compact
-    @EnvironmentObject private var store: AppStore
+    let store: AppStore
     var body: some View {
         Button(InspectorCopy.close, systemImage: "xmark") { if compact { store.compactPane = nil } else { store.showInfo = false } }
             .labelStyle(.iconOnly).buttonStyle(.bordered).controlSize(.small)
@@ -147,9 +163,17 @@ extension EnvironmentValues {
 }
 
 struct ShowDetailsItem: View {
+    var body: some View {
+        StoreAware { relay in
+            ShowDetailsItemBody(store: relay.store)
+        }
+    }
+}
+
+private struct ShowDetailsItemBody: View {
     @Environment(\.compactWorkspace) private var compact
     @Environment(\.visibleWorkspaceDetails) private var windowVisibility
-    @EnvironmentObject private var store: AppStore
+    let store: AppStore
     var body: some View {
         let visible = windowVisibility ?? store.showInfo
         Button("Details", systemImage: "sidebar.right") { if compact { store.compactPane = visible ? nil : .details } else { store.showInfo = !visible } }

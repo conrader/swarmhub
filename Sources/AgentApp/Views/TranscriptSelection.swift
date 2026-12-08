@@ -7,10 +7,12 @@ import SwiftUI
     weak var reader: NSView?
     private let views = NSHashTable<TranscriptTextView>.weakObjects()
     private var conversation: UUID?
+    private var historyRevision: Int?
     private var messages: [UUID] = []
     private var history: [ArchivedMessage] = []
     private var rows: [TranscriptRowID] = []
     private var order: [TranscriptRowID: Int] = [:]
+    private var indexDirty = false
     private var messageBody: (Int) -> String = { _ in "" }
     private(set) var range: TranscriptRange?
     private var endpointText: [TranscriptRowID: String] = [:]
@@ -28,17 +30,25 @@ import SwiftUI
         views.allObjects.contains { $0.selectedRange().length > 0 } || hasOtherNativeSelection()
     }
 
-    func show(_ conversation: UUID, rows: [UUID], body: @escaping (Int) -> String) {
-        if self.conversation != conversation {
+    func show(_ conversation: UUID, rows: [UUID], revision: Int? = nil, body: @escaping (Int) -> String) {
+        let switched = self.conversation != conversation
+        if switched {
             clear()
             messages = []
             history = []
             self.conversation = conversation
-            indexRows()
+            historyRevision = nil
         }
         messageBody = body
-        guard messages != rows else { return }
+        if !switched, let revision, revision == historyRevision, messages.count == rows.count {
+            return
+        }
+        guard switched || messages != rows else {
+            if let revision { historyRevision = revision }
+            return
+        }
         messages = rows
+        historyRevision = revision
         indexRows()
     }
 
@@ -53,9 +63,19 @@ import SwiftUI
         index < history.count ? history[index].text : messageBody(index - history.count)
     }
 
-    private func indexRows() {
+    private func ensureIndexed() {
+        guard indexDirty else { return }
+        indexDirty = false
         rows = history.map { .history($0.dedupeKey) } + messages.map { .message($0) }
         order = Dictionary(rows.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private func indexRows() {
+        indexDirty = true
+        rows = []
+        order = [:]
+        guard range != nil else { return }
+        ensureIndexed()
         if let range, order[range.anchor.row] == nil || order[range.head.row] == nil { clear() }
         else if range != nil { repaint() }
     }
@@ -64,8 +84,13 @@ import SwiftUI
     func detach(_ view: TranscriptTextView) { views.remove(view) }
 
     func paint(_ view: TranscriptTextView) {
+        guard let range else {
+            view.highlight(nil)
+            return
+        }
+        ensureIndexed()
         let extent = NSRange(location: view.offset, length: (view.string as NSString).length)
-        let slice = view.row.flatMap { range?.slice(row: $0, extent: extent, order: order) }
+        let slice = view.row.flatMap { range.slice(row: $0, extent: extent, order: order) }
         let local = slice.map { NSRange(location: $0.location - view.offset, length: $0.length) }
         view.highlight(local)
     }
@@ -84,6 +109,7 @@ import SwiftUI
 
     private func rememberEndpoints() {
         guard let range else { endpointText = [:]; return }
+        ensureIndexed()
         endpointText = endpointText.filter { $0.key == range.anchor.row || $0.key == range.head.row }
         for row in [range.anchor.row, range.head.row] where endpointText[row] == nil {
             if let index = order[row] { endpointText[row] = body(index) }
@@ -121,6 +147,7 @@ import SwiftUI
     func selectAll() {
         stopTracking()
         clearOtherNativeSelections()
+        ensureIndexed()
         guard let first = rows.indices.first(where: { !body($0).isEmpty }),
               let last = rows.indices.last(where: { !body($0).isEmpty }) else { clear(); return }
         range = TranscriptRange(anchor: .init(row: rows[first], offset: 0), head: .init(row: rows[last], offset: body(last).utf16.count))
@@ -130,6 +157,7 @@ import SwiftUI
     }
 
     var copiedText: String {
+        ensureIndexed()
         for row in Array(endpointText.keys) {
             if let index = order[row] { rendered(row, text: body(index)) }
         }
@@ -143,11 +171,13 @@ import SwiftUI
     }
 
     private func isBefore(_ lhs: TranscriptRange.Point, _ rhs: TranscriptRange.Point) -> Bool {
+        ensureIndexed()
         guard let a = order[lhs.row], let b = order[rhs.row] else { return false }
         return (a, lhs.offset) < (b, rhs.offset)
     }
 
     private func point(in view: TranscriptTextView, at location: CGPoint) -> TranscriptRange.Point? {
+        ensureIndexed()
         guard let id = view.row, order[id] != nil else { return nil }
         let local = view.convert(location, from: nil)
         let length = (view.string as NSString).length
@@ -159,6 +189,7 @@ import SwiftUI
     }
 
     private func span(in view: TranscriptTextView, at location: CGPoint, granularity: NSSelectionGranularity) -> (start: TranscriptRange.Point, end: TranscriptRange.Point)? {
+        ensureIndexed()
         guard let id = view.row, order[id] != nil else { return nil }
         let local = view.convert(location, from: nil)
         let length = (view.string as NSString).length

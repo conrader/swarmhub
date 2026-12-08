@@ -1,5 +1,5 @@
-//! A tell without `alert` does not wake its receiver: it waits as a `deferred` outbox row and rides with the
-//! receiver's next task, or is delivered on its own once it is six hours old.
+//! A tell without `alert`/`wake`/`urgent` does not wake its receiver: it waits as a `deferred` outbox row
+//! and rides with the receiver's next natural turn (zero standalone cold wakes).
 use super::job_delivery::{FakeCore, session, terminal, workspace};
 use crate::{
     Workspace,
@@ -148,7 +148,7 @@ async fn a_failed_typing_keeps_deferred_tells() {
 }
 
 #[tokio::test]
-async fn deferred_tells_older_than_six_hours_are_delivered_alone() {
+async fn deferred_tells_older_than_six_hours_do_not_cold_wake_and_still_ride() {
     let f = Fixture::new();
     let old = f.tell("The build server moved to build-2.");
     let fresh = f.tell("Use gpt-6.2-sol from now on.");
@@ -158,15 +158,21 @@ async fn deferred_tells_older_than_six_hours_are_delivered_alone() {
         params![old, six_hours],
     ).unwrap();
     f.drain().await;
+    assert!(f.typed().is_empty(), "ride-only tells never cold-wake even after 6h: {:?}", f.typed());
+    assert_eq!(f.outbox(old).0, "deferred");
+    assert_eq!(f.outbox(fresh).0, "deferred");
+    // Both tells ride in order when a real task arrives.
+    let ask = f.send(Kind::Ask, "Ready to deploy?", &TellOptions::default());
+    f.drain().await;
     let typed = f.typed();
     assert_eq!(typed.len(), 1);
-    assert!(typed[0].contains("build-2"));
-    assert_eq!(f.outbox(old).0, "typed");
-    // Its turn is a task like any other: the younger tell rides in front of it.
     let lead = typed[0].find("Messages from other bots (no reply needed):").unwrap();
-    assert!(lead < typed[0].find("gpt-6.2-sol").unwrap());
-    assert!(typed[0].find("gpt-6.2-sol").unwrap() < typed[0].find("build-2").unwrap());
-    assert_eq!(f.outbox(fresh), ("typed".into(), f.outbox(old).1));
+    assert!(lead < typed[0].find("build-2").unwrap());
+    assert!(typed[0].find("build-2").unwrap() < typed[0].find("gpt-6.2-sol").unwrap());
+    assert!(typed[0].find("gpt-6.2-sol").unwrap() < typed[0].find("Ready to deploy?").unwrap());
+    let carrier = f.outbox(ask).1;
+    assert_eq!(f.outbox(old), ("typed".into(), carrier));
+    assert_eq!(f.outbox(fresh), ("typed".into(), carrier));
 }
 
 /// The task as Core checks it: the typed text without the person-profile block that every prompt gets after
@@ -209,7 +215,12 @@ async fn deferred_tells_that_do_not_fit_wait_for_a_later_task() {
     let (typed, states) = fill_to_the_cap(0).await;
     let task = task_part(&typed);
     assert_eq!(task.len(), crate::core::MAX_TASK_BYTES, "the composition fills the cap exactly");
-    assert!(task.ends_with("Unanswered, it lapses 10 minutes from now.)") && task.contains("Does the deploy pass?"));
+    assert!(
+        task.contains("Unanswered, it lapses 10 minutes from now.")
+            && task.contains("Does the deploy pass?")
+            && task.lines().last().is_some_and(|line| line.contains("bot reply") && line.contains("bot decline")),
+        "expected closing command at end of ask task: {task}"
+    );
     assert_eq!(states, ["typed", "typed", "deferred"]);
     assert!(typed.contains("Tell 1:") && !typed.contains("Tell 2:"));
     // One byte over: the second tell waits too, and so does the third behind it (oldest first).
@@ -328,13 +339,14 @@ async fn a_persons_message_carries_waiting_tells() {
     let typed = f.typed();
     assert_eq!(typed.len(), 1);
     let text = &typed[0];
+    let person = text.find("Please deploy the site.").expect("person message first");
+    let sep = text.find("\n\n---\n\n").expect("separator before background notices");
     let tells = text.find("Messages from other bots (no reply needed):\n\n").expect("tells group");
     let notices = text.find("SwarmHub notices (no reply needed):\n\n").expect("notices group");
-    let task = text.find("\n\n---\n\nYour task:\n\nPlease deploy the site.").expect("separator, then the message");
-    assert!(tells < text.find("build-2").unwrap() && text.find("build-2").unwrap() < notices && notices < task, "{text}");
-    assert!(text.starts_with("Messages from other bots"), "{text}");
-    // Both rows rode with the person's task, once it was sent.
     let sent = f.newest_task();
+    assert!(text.starts_with(&format!("[SwarmHub message #{sent}]\nPlease deploy the site.")), "{text}");
+    assert!(person < sep && sep < tells && tells < text.find("build-2").unwrap() && text.find("build-2").unwrap() < notices, "{text}");
+    // Both rows rode with the person's task, once it was sent.
     assert_eq!(f.outbox(first), ("typed".into(), Some(sent)));
     let db = f.w.history.db().unwrap();
     let rest: i64 = db.query_row("SELECT count(*) FROM bot_outbox WHERE bot=?1 AND state='deferred'", [INFRA], |r| r.get(0)).unwrap();
@@ -375,8 +387,7 @@ async fn a_plain_agent_message_is_unchanged() {
     let quiet = Fixture::new();
     quiet.core.agents(vec![terminal("plain", "plain-launch", "t8", 43, "idle")]);
     assert!(quiet.person("t8", 43, "Please deploy the site.").await);
-    let alone = quiet.typed()[0].clone();
-    assert!(alone.contains("Please deploy the site.") && !alone.contains("Your task:"), "{alone}");
+    assert_eq!(quiet.typed(), ["Please deploy the site."]);
 
     // An agent of no bot, while a bot has a tell waiting: typed byte for byte as before, and the tell waits.
     let f = Fixture::new();
@@ -386,11 +397,20 @@ async fn a_plain_agent_message_is_unchanged() {
         terminal("plain", "plain-launch", "t8", 43, "idle"),
     ]);
     assert!(f.person("t8", 43, "Please deploy the site.").await);
-    assert_eq!(f.typed(), [alone.clone()]);
+    assert_eq!(f.typed(), ["Please deploy the site."]);
     assert_eq!(f.outbox(tell), ("deferred".into(), None));
+}
 
-    // A bot with nothing waiting: its message is typed as it always was.
+#[tokio::test]
+async fn a_bot_message_gets_swarmhub_message_id_prefix() {
     let g = Fixture::new();
     assert!(g.person("t7", 42, "Please deploy the site.").await);
-    assert!(!g.typed()[0].contains("Your task:") && g.typed()[0].contains("Please deploy the site."));
+    let sent = g.newest_task();
+    let typed = g.typed();
+    assert_eq!(typed.len(), 1);
+    assert!(
+        typed[0].starts_with(&format!("[SwarmHub message #{sent}]\nPlease deploy the site.")),
+        "{}",
+        typed[0]
+    );
 }

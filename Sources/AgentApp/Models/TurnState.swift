@@ -52,9 +52,13 @@ struct TurnOutcome: Equatable {
             return .init(state: .notSent, why: "sign-in required", reason: reason)
         }
         let streamBreak = error as? StreamBreak
-        if let failure = (streamBreak?.underlying ?? error) as? HerdrClient.Failure,
-           failure == .unconfirmedDelivery || failure == .startNotObserved {
-            return .init(state: .notSent, why: "error", ambiguous: true, reason: reason)
+        if let failure = (streamBreak?.underlying ?? error) as? HerdrClient.Failure {
+            if failure == .unconfirmedDelivery || failure == .startNotObserved {
+                return .init(state: .notSent, why: "error", ambiguous: true, reason: reason)
+            }
+            if case .agentError(let detail) = failure {
+                return .init(state: .incomplete, why: "error", reason: detail)
+            }
         }
         if let streamBreak {
             if streamBreak.delivered {
@@ -94,7 +98,12 @@ struct TurnOutcome: Equatable {
         case .notSent?:
             let reason = why.map { " (\($0))" } ?? ""
             return ambiguous ? "Not confirmed\(reason) — the bot may have it" : TurnKey.notSentLabel + reason
-        case .incomplete?: return "Incomplete"
+        case .incomplete?:
+            if empty {
+                let reason = why.map { " (\($0))" } ?? ""
+                return "No reply received\(reason)"
+            }
+            return "Incomplete"
         case .stopped?:
             if why == TurnKey.stopPending { return "Waiting for stop confirmation…" }
             if why == TurnKey.stopUnconfirmed { return "Stop unconfirmed. The bot may still be running." }
@@ -129,6 +138,7 @@ enum TurnKey {
     static let stopPending = "stop-pending"
     static let stopUnconfirmed = "stop-unconfirmed"
     static let forUser = "for", why = "why", ambiguous = "ambiguous", tone = "tone"
+    static let deliveryWarningFor = "deliveryWarningFor"
     /// A second tap is needed before a reply the agent may already have is sent again.
     static let end = "end", retry = "retry"
     /// A reply split by a delivered steer: "1" on the part before it, "2", "3"… on the parts after.

@@ -44,11 +44,13 @@ struct SidebarView: View {
     }
 
     var body: some View {
+        let _ = (ChatScrollProfiler.sidebarViewBodyCount &+= 1)
         let archives = store.bots.filter { $0.grokHistoryCount > 0 }.map(\.id) + store.groups.filter { $0.grokHistoryCount > 0 }.map(\.id)
         VStack(spacing: 0) {
             if !belowWorkflowBar {
                 HStack(spacing: 8) {
                     Spacer(minLength: ChromeMetrics.lightsClearance)
+                    MeetingRecorderToolbarButton()
                     HideSidebarButton()
                     newMenu
                 }.padding(.trailing, SidebarMetrics.listInset)
@@ -74,11 +76,13 @@ struct SidebarView: View {
             }.padding(.horizontal, SidebarMetrics.listInset).padding(.vertical, 4)
             ReviewUpdatesButton()
             let layout = store.sidebarLayout
-            let roots = Dictionary(grouping: store.herdrHelpers.keys.filter { $0.source == nil && store.herdrHelpers[$0]?.hasSidebarSessions == true }, by: \.botID)
+            let roots: [UUID: [HerdrHelperParent]] = store.herdrHelpers.isEmpty
+                ? [:]
+                : Dictionary(grouping: store.herdrHelpers.keys.filter { $0.source == nil && store.herdrHelpers[$0]?.hasSidebarSessions == true }, by: \.botID)
             SidebarSessionScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if !layout.pinned.isEmpty {
-                        let sessions = Dictionary(uniqueKeysWithValues: layout.pinned.compactMap { chat -> (UUID, [SidebarSessionGroup])? in
+                        let sessions: [UUID: [SidebarSessionGroup]] = roots.isEmpty ? [:] : Dictionary(uniqueKeysWithValues: layout.pinned.compactMap { chat -> (UUID, [SidebarSessionGroup])? in
                             guard case .bot(let bot) = chat, let parents = roots[bot.id] else { return nil }
                             let groups = store.sidebarSessionGroups(for: bot, roots: parents)
                             return groups.isEmpty ? nil : (bot.id, groups)
@@ -104,7 +108,7 @@ struct SidebarView: View {
                             if bucket.showsHeader && bucket.chats.isEmpty { SidebarEmptySectionLine() }
                             ForEach(bucket.chats) { chat in
                                 switch chat {
-                                case .bot(let bot): row(bot, groups: store.sidebarSessionGroups(for: bot, roots: roots[bot.id] ?? []))
+                                case .bot(let bot): row(bot, groups: roots[bot.id].map { store.sidebarSessionGroups(for: bot, roots: $0) } ?? [])
                                 case .group(let group): GroupRow(group: group, drafts: store.drafts, botToDelete: $groupToDelete, askNewSection: { sectionPrompt = .new($0) })
                                 }
                             }
@@ -120,41 +124,41 @@ struct SidebarView: View {
                         }.buttonStyle(.plain).padding(.top, 6)
                     }
                     if store.showingHiddenBots {
-                        ForEach(store.hiddenChatBots) { bot in row(bot, groups: store.sidebarSessionGroups(for: bot, roots: roots[bot.id] ?? [])) }
+                        ForEach(store.hiddenChatBots) { bot in row(bot, groups: roots[bot.id].map { store.sidebarSessionGroups(for: bot, roots: $0) } ?? []) }
                         ForEach(store.groups.filter(\.isHidden)) { group in GroupRow(group: group, drafts: store.drafts, botToDelete: $groupToDelete, askNewSection: { sectionPrompt = .new($0) }) }
                     }
                 }.padding(.horizontal, SidebarMetrics.listInset).padding(.top, 4)
             }.chromeProbe("sidebar_list")
-            // The bottom bar floats over the list where the Mac has Liquid Glass: the rows pass beneath it.
-            .floatingBar(edge: .bottom, backing: AppColor.sidebar) {
-                VStack(spacing: 0) {
-                    let quotas = store.herdrServers.flatMap { store.herdrAIQuotas[$0.id] ?? [] }
-                    if !quotas.isEmpty {
-                        HStack(spacing: 0) {
-                            AIQuotaFooter(quotas: quotas)
-                            if isVisible {
-                                let server = store.theHerdrServer
-                                QuotaServerLoad(server: server).id(server)
-                            }
-                        }.font(.caption).foregroundStyle(.secondary)
-                            .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
-                    }
-                    HStack {
-                        let endpoints = Set(store.herdrServers.filter { $0.kind == .ssh }.compactMap(\.sshEndpoint)
-                            .map { "\($0.host.lowercased()):\($0.port ?? 22)" })
-                        let sampleHosts = endpoints.isEmpty && store.showsSampleTeam
-                        let count = sampleHosts ? SampleWorkspace.hosts.count : endpoints.count
-                        Text(count == 1 ? "1 SSH host" : "\(count) SSH hosts")
-                            .help(sampleHosts ? "Sample SSH hosts: " + SampleWorkspace.hosts.joined(separator: ", ") : "Configured SSH hosts")
-                            .accessibilityLabel(sampleHosts ? "\(count) sample SSH hosts" : "\(count) SSH hosts")
-                        Spacer()
-                        Text(AppStore.botCount(store.bots.filter { !$0.isReadOnlyArchive }.count))
-                            .help("Bots in this workspace, including hidden bots")
+            Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
+            VStack(spacing: 0) {
+                let quotas = store.herdrServers.flatMap { store.herdrAIQuotas[$0.id] ?? [] }
+                if !quotas.isEmpty {
+                    HStack(spacing: 0) {
+                        AIQuotaFooter(quotas: quotas)
+                        if isVisible {
+                            let server = store.theHerdrServer
+                            QuotaServerLoad(server: server).id(server)
+                        }
                     }.font(.caption).foregroundStyle(.secondary)
                         .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
-                    bottomBar
                 }
+                HStack {
+                    let endpoints = Set(store.herdrServers.filter { $0.kind == .ssh }.compactMap(\.sshEndpoint)
+                        .map { "\($0.host.lowercased()):\($0.port ?? 22)" })
+                    let sampleHosts = endpoints.isEmpty && store.showsSampleTeam
+                    let count = sampleHosts ? SampleWorkspace.hosts.count : endpoints.count
+                    Text(count == 1 ? "1 SSH host" : "\(count) SSH hosts")
+                        .help(sampleHosts ? "Sample SSH hosts: " + SampleWorkspace.hosts.joined(separator: ", ") : "Configured SSH hosts")
+                        .accessibilityLabel(sampleHosts ? "\(count) sample SSH hosts" : "\(count) SSH hosts")
+                    Spacer()
+                    Text(AppStore.botCount(store.bots.filter { !$0.isReadOnlyArchive }.count))
+                        .help("Bots in this workspace, including hidden bots")
+                }.font(.caption).foregroundStyle(.secondary)
+                    .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
+                bottomBar
             }
+            .background(AppColor.sidebar)
+            .layoutPriority(1)
         }.background(AppColor.sidebar)
         .modifier(SidebarSectionPrompts(prompt: $sectionPrompt, sectionToDelete: $sectionToDelete))
         .alert(BotRemovalCopy.title(botToDelete?.name ?? "bot"), isPresented: Binding(get: { botToDelete != nil }, set: { if !$0 { botToDelete = nil } })) {
@@ -197,6 +201,31 @@ struct SidebarView: View {
                 }
             } label: { Image(systemName: "terminal").frame(width: 24, height: SidebarMetrics.roundButton) }
                 .buttonStyle(.plain).accessibilityLabel("Live terminals").help("Preview agent and helper terminals")
+            Button { store.showOnlyAttention = false; store.showingTodos = true } label: {
+                let todoCount = store.fleetTodoOpenCount
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) {
+                        Label("Todos", systemImage: "checklist").fixedSize()
+                        if todoCount > 0 {
+                            Text(todoCount > 99 ? "99+" : "\(todoCount)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        }
+                    }.fixedSize()
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "checklist").frame(width: 24, height: SidebarMetrics.roundButton)
+                        if todoCount > 0 {
+                            Circle().fill(Color.accentColor).frame(width: 6, height: 6).offset(x: -2, y: 4)
+                        }
+                    }
+                }.font(.system(size: 13, weight: .medium))
+                    .frame(height: SidebarMetrics.roundButton)
+            }.buttonStyle(.plain).accessibilityLabel("Todos")
+                .accessibilityValue(store.fleetTodoOpenCount == 0 ? "None" : "\(store.fleetTodoOpenCount) open")
+                .help("Fleet todos across all bots")
+                .accessibilityIdentifier("sidebar.todos")
             Button { store.showOnlyAttention = false; store.showingActivity = true } label: {
                 ViewThatFits(in: .horizontal) {
                     Label("Activity", systemImage: AppCommand.activity.icon).fixedSize()
@@ -211,7 +240,7 @@ struct SidebarView: View {
     /// helper's row is the selected one.
     @ViewBuilder private func row(_ bot: Bot, groups: [SidebarSessionGroup]) -> some View {
         SidebarBotSessions(bot: bot, groups: groups) { headerInset in
-            BotRow(bot: bot, drafts: store.drafts, selected: !store.showOnlyAttention && selection == bot && store.selectedGroup == nil && store.openHerdrHelper?.botID != bot.id, botToDelete: $botToDelete, askNewSection: { sectionPrompt = .new($0) }, headerInset: headerInset)
+            BotRow(bot: bot, drafts: store.drafts, botToDelete: $botToDelete, askNewSection: { sectionPrompt = .new($0) }, headerInset: headerInset)
         }
     }
 }
@@ -222,17 +251,20 @@ private struct SidebarSessionScrollView<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView { content() }
-                .onChange(of: store.sidebarReveal?.request) {
-                    guard let reveal = store.sidebarReveal else { return }
-                    // LazyVStack may not have built the nested row yet. Materialize its bot first.
-                    proxy.scrollTo(reveal.target.parent.botID)
-                    DispatchQueue.main.async {
-                        guard store.openHerdrHelper != nil, store.sidebarReveal?.request == reveal.request else { return }
-                        proxy.scrollTo(reveal.target)
+        // Isolate ScrollView from VStack's sizeThatFits probes so StackLayout gives it the exact remaining frame.
+        Color.clear.overlay {
+            ScrollViewReader { proxy in
+                ScrollView { content() }
+                    .onChange(of: store.sidebarReveal?.request) {
+                        guard let reveal = store.sidebarReveal else { return }
+                        // LazyVStack may not have built the nested row yet. Materialize its bot first.
+                        proxy.scrollTo(reveal.target.parent.botID)
+                        DispatchQueue.main.async {
+                            guard store.openHerdrHelper != nil, store.sidebarReveal?.request == reveal.request else { return }
+                            proxy.scrollTo(reveal.target)
+                        }
                     }
-                }
+            }
         }
     }
 }

@@ -80,6 +80,16 @@ extension AppStore {
     func isCurrent(_ token: UUID) -> Bool { turn(token: token) != nil }
     /// The chat's turn streams and was not stopped (its composer shows Stop). A stopped turn holds the slot until its task ends.
     func isStreaming(in conversation: any Conversation) -> Bool { turn(in: conversation).map { !$0.stopping } ?? false }
+    /// Whether the Stop action (composer Stop button and ⌘.) is currently available for `conversation`.
+    func canStop(in conversation: any Conversation) -> Bool {
+        if isStreaming(in: conversation) { return true }
+        if let turn = turn(in: conversation), turn.stopping { return false }
+        guard let bot = conversation as? Bot,
+              bot.backend == .herdr, !bot.isReadOnlyArchive else { return false }
+        return herdrPresence(for: bot)?.isActive == true && !herdrStoppingBots.contains(bot.id)
+    }
+    /// Whether an interrupt RPC is currently in flight for a server-active Herdr bot.
+    func isStopping(_ bot: Bot) -> Bool { herdrStoppingBots.contains(bot.id) }
     /// No turn holds the chat's slot: a new one may start there.
     func isIdle(_ conversation: any Conversation) -> Bool { turn(in: conversation) == nil }
     /// App-wide only: something answers somewhere (Stop menu fallback, headless waits).
@@ -164,7 +174,61 @@ extension AppStore {
     func stop(_ conversation: any Conversation) {
         // Lines still held (or waiting for their sentence) are not sent after Stop: they stay as unsent, with Retry.
         if let bot = conversation as? Bot { cancelHeldLines(for: bot) }
-        for turn in runningTurns.values.filter({ $0.conversation === conversation && !$0.stopping }) { stop(turn) }
+        let matchingTurns = runningTurns.values.filter { $0.conversation === conversation }
+        for turn in matchingTurns where !turn.stopping { stop(turn) }
+        guard matchingTurns.isEmpty,
+              let bot = conversation as? Bot,
+              bot.backend == .herdr, !bot.isReadOnlyArchive,
+              herdrPresence(for: bot)?.isActive == true,
+              !herdrStoppingBots.contains(bot.id) else { return }
+        stopActiveHerdrBot(bot)
+    }
+
+    private func stopActiveHerdrBot(_ bot: Bot) {
+        herdrStoppingBots.insert(bot.id)
+        objectWillChange.send()
+        let server = bot.backend.shortName
+        guard let herdrBackend = try? backend(for: bot) else {
+            herdrStoppingBots.remove(bot.id)
+            let feedback = IntentLine.stopFailed.render(server, "No backend is available for this bot.")
+            insertStopLine(feedback, in: bot, after: nil)
+            if showsDirectChat(bot) { presentError(feedback, reason: .stop, bot: bot) }
+            objectWillChange.send()
+            return
+        }
+        guard let activeSession = herdrPresence(for: bot)?.session else {
+            herdrStoppingBots.remove(bot.id)
+            let feedback = IntentLine.stopFailed.render(server, "No active session to stop.")
+            insertStopLine(feedback, in: bot, after: nil)
+            if showsDirectChat(bot) { presentError(feedback, reason: .stop, bot: bot) }
+            objectWillChange.send()
+            return
+        }
+        let sessionID = turnSessionID(in: bot, bot: bot)
+        let serverID = herdrServer(for: bot).id
+        Task {
+            defer {
+                herdrStoppingBots.remove(bot.id)
+                objectWillChange.send()
+            }
+            let feedback: String
+            do {
+                let outcome: StopOutcome
+                if let herdr = herdrBackend as? HerdrBackend {
+                    outcome = try await herdr.interrupt(agentRef: activeSession)
+                } else {
+                    let target = try await herdrBackend.stopTarget(sessionID: sessionID)
+                    outcome = try await herdrBackend.requestStop(target)
+                }
+                feedback = stopFeedback(for: outcome, server: server).feedback
+            } catch {
+                feedback = IntentLine.stopFailed.render(server, error.localizedDescription)
+                if showsDirectChat(bot) { presentError(feedback, reason: .stop, bot: bot) }
+            }
+            insertStopLine(feedback, in: bot, after: nil)
+            await refreshHerdrHelpers(on: serverID)
+            save()
+        }
     }
 
     private func stop(_ turn: ConversationTurn) {
@@ -221,14 +285,9 @@ extension AppStore {
                 taskToCancel?.cancel()
                 didCancelLocalStream?()
                 let outcome = try await activeBackend.requestStop(target)
-                unconfirmed = outcome == .stillWorking || outcome == .unconfirmed
-                switch outcome {
-                case .requested: feedback = IntentLine.stopRequested.render(server)
-                case .stillWorking: feedback = IntentLine.stillWorking.render(server)
-                case .unconfirmed: feedback = IntentLine.stopUnknown.render(server)
-                case .noRunControl: feedback = IntentLine.stoppedNoRunControl.render()
-                case .noActiveRun: feedback = IntentLine.stoppedBeforeRunID.render(server)
-                }
+                let result = stopFeedback(for: outcome, server: server)
+                feedback = result.feedback
+                unconfirmed = result.unconfirmed
             } catch {
                 taskToCancel?.cancel()
                 unconfirmed = true
@@ -261,6 +320,19 @@ extension AppStore {
             } else { sendQueuedNextMessage() }
             save()
         }
+    }
+
+    private func stopFeedback(for outcome: StopOutcome, server: String) -> (feedback: String, unconfirmed: Bool) {
+        let unconfirmed = outcome == .stillWorking || outcome == .unconfirmed
+        let feedback: String
+        switch outcome {
+        case .requested: feedback = IntentLine.stopRequested.render(server)
+        case .stillWorking: feedback = IntentLine.stillWorking.render(server)
+        case .unconfirmed: feedback = IntentLine.stopUnknown.render(server)
+        case .noRunControl: feedback = IntentLine.stoppedNoRunControl.render()
+        case .noActiveRun: feedback = IntentLine.stoppedBeforeRunID.render(server)
+        }
+        return (feedback, unconfirmed)
     }
 
     private func insertStopLine(_ text: String, in conversation: any Conversation, after rowID: UUID?) {

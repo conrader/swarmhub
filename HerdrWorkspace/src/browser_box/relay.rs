@@ -5,7 +5,7 @@ use super::{
     Boxes, ChromeTool, Service,
     chrome::{self, Mode},
 };
-use crate::{Workspace, bots::Who};
+use crate::Workspace;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -45,11 +45,14 @@ const PROTOCOLS: [&str; 4] = ["2025-06-18", "2025-03-26", "2024-11-05", "2025-11
 
 const STOPPED: &str = "The browser box stopped during this call; try again.";
 const TOO_LARGE: &str = "The browser's answer was too large (over 4 MiB); ask for a smaller screenshot or a snapshot instead.";
-const HELPERS: &str = "Helpers have no browser yet.";
-const NOT_A_BOT: &str = "This session does not belong to a SwarmHub bot.";
+pub(super) const HELPERS: &str = "Helpers have no browser yet.";
+pub(super) const REVIEW_HELPER: &str = "Review helpers do not have browser access.";
+pub(super) const NOT_A_BOT: &str = "This session does not belong to a SwarmHub bot.";
 const PAUSED: &str = "The person has taken over the browser. Wait, or ask them to hand it back.";
 /// The tool a bot ends the person's take-over with, added to the box's own tools.
 const TAKE_BACK: &str = "browser_take_back";
+/// Safe MCP tool returning a current RFC 6238 TOTP code without exposing the underlying seed secret.
+const TOTP_CODE: &str = "browser_totp_code";
 const TOOK_BACK: &str = "You have the browser again; the person's take-over ended and they were told.";
 const NOT_TAKEN: &str = "Nobody has taken over the browser; it is yours.";
 /// An answer that could not be checked for imported passwords (`secrets::Redacted::Unreadable`).
@@ -67,12 +70,32 @@ fn take_back_tool() -> Value {
         "annotations": {"title": "Take the browser back", "readOnlyHint": false}})
 }
 
-/// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back` (once).
+fn totp_code_tool() -> Value {
+    json!({"name": TOTP_CODE,
+        "description": "Get the current time-based 2FA (TOTP) verification code for a configured site/account in this Browser Box without revealing the secret seed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "issuer_or_id": {
+                    "type": "string",
+                    "description": "Issuer, account, or TOTP entry id to match (optional if only one 2FA key is configured, or omit to list available labels)."
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {"title": "Get 2FA (TOTP) code", "readOnlyHint": true}})
+}
+
+/// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back`
+/// and `browser_totp_code` (once each).
 fn with_take_back(mut result: Value) -> Value {
     if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
         tools.retain(|tool| !NOT_OFFERED.iter().any(|name| tool["name"] == *name));
         if !tools.iter().any(|tool| tool["name"] == TAKE_BACK) {
             tools.push(take_back_tool());
+        }
+        if !tools.iter().any(|tool| tool["name"] == TOTP_CODE) {
+            tools.push(totp_code_tool());
         }
     }
     result
@@ -84,11 +107,11 @@ const NO_ANSWER: &str = "The SwarmHub workspace did not answer the browser tool.
 pub(crate) const TOOL_OFF: &str =
     "Browser Box is off on this server. Turn it on in the SwarmHub app: Settings → Servers → Browser Box.";
 /// The tools of the box's Playwright MCP (the version in `browser-box/Dockerfile`), listed while no box has
-/// answered `tools/list` yet and the switch is off, so the agent sees its browser before it is turned on.
+/// answered `tools/list` yet, so the agent sees its browser immediately without cold-booting a box.
 const KNOWN_TOOLS: &str = include_str!("tools.json");
 
 /// Who a launch key belongs to: the bot's id, or the refusal to send.
-pub(super) type Lookup = Arc<dyn Fn(&str) -> Result<String, &'static str> + Send + Sync>;
+pub(super) type Lookup = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
 pub(crate) fn socket_path(journal: &Path) -> PathBuf {
     journal.with_file_name("browser.sock")
@@ -288,12 +311,11 @@ fn feed(input: impl io::Read, state: &std::sync::Mutex<ClientState>) {
 
 // MARK: The bridge's side
 
-fn bot_of(who: Option<Who>) -> Result<String, &'static str> {
-    match who {
-        Some(Who::Bot(bot)) => Ok(bot.id),
-        Some(Who::Helper) => Err(HELPERS),
-        _ => Err(NOT_A_BOT),
-    }
+pub(super) fn lookup_for(history: crate::history::History, data: PathBuf) -> Lookup {
+    Arc::new(move |key| {
+        let db = history.db().map_err(|_| super::UNREADABLE.to_string())?;
+        super::browser_bot_for_launch(&db, &data, key)
+    })
 }
 
 /// Opens `browser.sock` next to the journal for the agents' `mcp-browser`.
@@ -309,10 +331,7 @@ pub(crate) fn listen(w: Workspace) -> io::Result<()> {
     let listener = UnixListener::bind(path)?;
     let data = super::data(&w).to_path_buf();
     let boxes = w.browser_boxes.clone();
-    let lookup: Lookup = Arc::new(move |key| {
-        let who = w.history.db().ok().and_then(|db| crate::bots::of_launch(&db, key).ok());
-        bot_of(who)
-    });
+    let lookup = lookup_for(w.history.clone(), data.clone());
     serve_on(listener, lookup, boxes, data);
     Ok(())
 }
@@ -346,9 +365,12 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
     if !matches!(hello, Ok(Ok(_))) {
         return;
     }
-    let bot = match serde_json::from_slice::<Hello>(&first) {
-        Ok(hello) => lookup(&hello.launch),
-        Err(_) => Err(NOT_A_BOT),
+    let (launch_key, bot) = match serde_json::from_slice::<Hello>(&first) {
+        Ok(hello) => {
+            let res = lookup(&hello.launch);
+            (hello.launch, res)
+        }
+        Err(_) => (String::new(), Err(NOT_A_BOT.to_string())),
     };
     let bot = match bot {
         Ok(bot) => bot,
@@ -366,6 +388,7 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
     let key = crate::desktop::Screen::Box { bot: bot.clone() }.key();
     let mut relay = Relay {
         bot,
+        launch: launch_key,
         key,
         boxes,
         data,
@@ -571,6 +594,7 @@ struct Pending {
 
 struct Relay {
     bot: String,
+    launch: String,
     /// The box's screen key, held while a person has control.
     key: String,
     boxes: Arc<Boxes>,
@@ -725,8 +749,11 @@ impl Relay {
         }
         match line {
             Line::Data(line) => {
-                // Checked before anything is read from it: a password never passes, nor a line that cannot be checked.
-                let line = match super::secrets::redact(&line, &super::secrets::load(&self.data, &self.bot)) {
+                // Checked before anything is read from it: a password, passkey privateKey, or TOTP seed never passes,
+                // nor a line that cannot be checked.
+                let mut redact_secrets = super::secrets::load(&self.data, &self.bot);
+                redact_secrets.extend(super::keys::sensitive_strings(&self.data, &self.bot));
+                let line = match super::secrets::redact(&line, &redact_secrets) {
                     super::secrets::Redacted::Clean => line,
                     super::secrets::Redacted::Masked(masked) => masked,
                     super::secrets::Redacted::Unreadable => {
@@ -757,6 +784,7 @@ impl Relay {
                     {
                         let tools = tools.clone();
                         self.remember(|o| o.tools = Some(tools.clone()));
+                        self.boxes.mark_mcp_tools_listed(&self.launch);
                         let mut reply = reply.clone();
                         reply["result"] = with_take_back(tools);
                         let sent = self.to_client(&reply).await;
@@ -835,6 +863,9 @@ impl Relay {
     fn chrome_gate(&self, tool: &str) -> Option<Answer> {
         if tool == FILE_UPLOAD {
             return refuse_with(chrome::NO_UPLOAD);
+        }
+        if tool == TOTP_CODE {
+            return refuse_with("2FA (TOTP) keys are configured per Browser Box.");
         }
         if !self.boxes.chrome.status().connected {
             return refuse_with(chrome::NOT_CONNECTED);
@@ -1003,6 +1034,14 @@ impl Relay {
                 return self.to_client(&answer(id)).await;
             }
             if mode == Mode::Box
+                && tool == TOTP_CODE
+            {
+                let issuer_or_id = message["params"]["arguments"]["issuer_or_id"].as_str();
+                return self
+                    .to_client(&answer_totp_code(id, &self.data, &self.bot, issuer_or_id))
+                    .await;
+            }
+            if mode == Mode::Box
                 && tool == FILE_UPLOAD
                 && let Err(why) = self.stage_upload_paths(&mut message).await
             {
@@ -1050,13 +1089,26 @@ impl Relay {
                 let Some(id) = &id else { return true };
                 return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
             }
+            "logging/setLevel" if self.upstream.is_none() => {
+                let Some(id) = &id else { return true };
+                return self.to_client(&rpc_error(id, -32601, "Method not found")).await;
+            }
             "tools/list" if self.upstream.is_none() => {
-                let tools = self.opening().tools.or_else(|| {
-                    (!super::enabled(&self.data)).then(|| serde_json::from_str(KNOWN_TOOLS).expect("tools.json"))
+                let Some(id) = &id else { return true };
+                let tools = self.opening().tools.unwrap_or_else(|| {
+                    serde_json::from_str(KNOWN_TOOLS).expect("tools.json")
                 });
-                if let (Some(id), Some(tools)) = (&id, tools) {
-                    return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":with_take_back(tools)})).await;
-                }
+                self.boxes.mark_mcp_tools_listed(&self.launch);
+                return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":with_take_back(tools)})).await;
+            }
+            "resources/list" | "resources/templates/list" | "prompts/list" if self.upstream.is_none() => {
+                let Some(id) = &id else { return true };
+                let result = match method.as_str() {
+                    "resources/list" => json!({"resources": []}),
+                    "resources/templates/list" => json!({"resourceTemplates": []}),
+                    _ => json!({"prompts": []}),
+                };
+                return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":result})).await;
             }
             _ => {}
         }
@@ -1298,6 +1350,49 @@ fn read_workspace_upload_blocking(
         ));
     }
     Ok((name, bytes))
+}
+
+fn answer_totp_code(id: &Value, data: &Path, bot: &str, issuer_or_id: Option<&str>) -> Value {
+    let format_labels = |items: &[super::keys::TotpView]| -> String {
+        items
+            .iter()
+            .map(|t| {
+                if t.account.is_empty() {
+                    format!("{} (id: {})", t.issuer, t.id)
+                } else {
+                    format!("{} — {} (id: {})", t.issuer, t.account, t.id)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let text = match super::keys::lookup_totp_code_for_bot(data, bot, issuer_or_id) {
+        Ok(super::keys::TotpLookup::NoneConfigured) => {
+            "No 2FA (TOTP) keys are configured in this Browser Box. Add one in the SwarmHub app under Desktop → Passkeys & 2FA.".to_string()
+        }
+        Ok(super::keys::TotpLookup::Single(c)) => {
+            let who = if c.account.is_empty() {
+                c.issuer
+            } else {
+                format!("{} ({})", c.issuer, c.account)
+            };
+            format!("2FA code for {who}: {} (valid for {}s)", c.code, c.seconds_remaining)
+        }
+        Ok(super::keys::TotpLookup::Multiple(items)) => {
+            format!(
+                "Multiple 2FA keys matched. Call browser_totp_code with issuer_or_id set to one of: {}",
+                format_labels(&items)
+            )
+        }
+        Ok(super::keys::TotpLookup::NotFound(items)) => {
+            format!(
+                "No 2FA key matched that query. Available 2FA keys: {}",
+                format_labels(&items)
+            )
+        }
+        Err(why) => return tool_error(id, &why),
+    };
+    json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
 }
 
 #[cfg(test)]
