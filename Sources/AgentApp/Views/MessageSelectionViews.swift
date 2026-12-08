@@ -22,10 +22,15 @@ import SwiftUI
     private var rows: [ChatMessage] = []
     private var describe: (ChatMessage) -> CopiedMessage = { CopiedMessage(author: "", date: $0.transcriptDate, text: MessageCopy.body($0.content)) }
     private var frames: [UUID: CGRect] = [:], inTranscript = false
+    let fallbackRowRegistry = ChatRowRegistry()
+    private var cachedWheelTranscriptHit: (location: NSPoint, result: Bool)?
     private var monitor: Any?, holders = 0
     private var firstResponderObservation: NSKeyValueObservation?
     weak var viewport: ChatViewport? {
-        didSet { syncScrollView() }
+        didSet {
+            cachedWheelTranscriptHit = nil
+            syncScrollView()
+        }
     }
     private let copyText: (String) -> Void
 
@@ -108,6 +113,7 @@ import SwiftUI
         monitor = nil
         firstResponderObservation?.invalidate()
         firstResponderObservation = nil
+        cachedWheelTranscriptHit = nil
         inTranscript = false
         clear()
     }
@@ -116,7 +122,7 @@ import SwiftUI
         firstResponderObservation?.invalidate()
         firstResponderObservation = window?.observe(\.firstResponder, options: [.new]) { [weak self] window, _ in
             MainActor.assumeIsolated {
-                guard let self, self.reader?.window === window else { return }
+                guard let self, let reader = self.reader, reader.window === window, !reader.isHiddenOrHasHiddenAncestor else { return }
                 let responder = window.firstResponder
                 let inOtherText = (responder is NSText || responder is NSTextInputClient || responder is NSTextField)
                     && !(responder is TranscriptTextView)
@@ -142,27 +148,90 @@ import SwiftUI
     private func row(at event: NSEvent) -> UUID? {
         guard let reader else { return nil }
         let point = reader.convert(event.locationInWindow, from: nil)
-        return rows.first { frames[$0.id]?.contains(point) ?? false }?.id
+        if let explicit = rows.first(where: { frames[$0.id]?.contains(point) ?? false })?.id {
+            return explicit
+        }
+        if let hit = viewport?.rowID(atWindowPoint: event.locationInWindow) {
+            return hit
+        }
+        return fallbackRowRegistry.rowID(atWindowPoint: event.locationInWindow, among: rows)
+    }
+
+    /// O(1) bounds check for `.scrollWheel` that avoids calling `NSHostingView.hitTest` at 120 Hz.
+    private func isScrollWheelInTranscript(_ event: NSEvent, clip: NSScrollView, in window: NSWindow) -> Bool {
+        guard window.attachedSheet == nil,
+              !clip.isHiddenOrHasHiddenAncestor,
+              !clip.visibleRect.isEmpty else { return false }
+        let isContinuation = (!event.phase.isEmpty && event.phase != .began && event.phase != .mayBegin)
+            || !event.momentumPhase.isEmpty
+        let loc = event.locationInWindow
+        if isContinuation, let cached = cachedWheelTranscriptHit,
+           abs(loc.x - cached.location.x) <= 1, abs(loc.y - cached.location.y) <= 1 {
+            return cached.result
+        }
+        let pointInClip = clip.convert(loc, from: nil)
+        guard clip.bounds.contains(pointInClip) else {
+            cachedWheelTranscriptHit = (loc, false)
+            return false
+        }
+        // Only check later siblings along `clip`'s ancestor chain whose frame actually overlaps the pointer.
+        var child: NSView = clip
+        while let parent = child.superview {
+            if let index = parent.subviews.firstIndex(where: { $0 === child }) {
+                let siblings = parent.subviews[(index + 1)...]
+                if !siblings.isEmpty {
+                    let ptInParent = parent.convert(loc, from: nil)
+                    for sibling in siblings {
+                        guard !sibling.isHidden, sibling.alphaValue > 0.01, sibling.frame.contains(ptInParent) else { continue }
+                        if sibling.hitTest(ptInParent) != nil {
+                            cachedWheelTranscriptHit = (loc, false)
+                            return false
+                        }
+                    }
+                }
+            }
+            if parent === window.contentView { break }
+            child = parent
+        }
+        // Exclude nested scroll views inside the transcript (e.g. horizontal code blocks / Markdown tables)
+        // using frame-pruned traversal so we never call `NSHostingView.hitTest` at 120 Hz.
+        let hit = !hasNestedScrollView(in: clip.contentView, windowPoint: loc, excluding: clip)
+        cachedWheelTranscriptHit = (loc, hit)
+        return hit
+    }
+
+    private func hasNestedScrollView(in parent: NSView, windowPoint: NSPoint, excluding transcriptScroll: NSScrollView) -> Bool {
+        let ptInParent = parent.convert(windowPoint, from: nil)
+        for subview in parent.subviews.reversed() {
+            guard !subview.isHidden, subview.alphaValue > 0.01, subview.frame.contains(ptInParent) else { continue }
+            if let nested = subview as? NSScrollView, nested !== transcriptScroll {
+                return true
+            }
+            if !subview.subviews.isEmpty,
+               hasNestedScrollView(in: subview, windowPoint: windowPoint, excluding: transcriptScroll) {
+                return true
+            }
+        }
+        return false
     }
 
     /// `eventWindow` is the window the event belongs to (the monitor passes `event.window`); passed in rather than read
     /// from the event, so the routing doesn't depend on AppKit resolving a window number.
     func handle(_ event: NSEvent, in eventWindow: NSWindow?) -> NSEvent? {
-        guard let window = reader?.window, eventWindow === window else { return event }
+        guard let reader, let window = reader.window, eventWindow === window, !reader.isHiddenOrHasHiddenAncestor else { return event }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
         switch event.type {
         case .scrollWheel:
-            guard let reader, let clip = reader.enclosingScrollView,
-                  let content = window.contentView,
-                  let hit = content.hitTest(content.convert(event.locationInWindow, from: nil)),
-                  (hit === clip || hit.enclosingScrollView === clip) else { return event }
+            guard abs(event.scrollingDeltaY) > 0.001,
+                  let clip = reader.enclosingScrollView,
+                  isScrollWheelInTranscript(event, clip: clip, in: window) else { return event }
             viewport?.attachScrollAdjuster(clip)
             viewport?.personScrolled(delta: event.scrollingDeltaY)
             guard viewport?.handleScrollWheel(delta: event.scrollingDeltaY, isMomentum: !event.momentumPhase.isEmpty) == true else { return event }
             return nil
         case .leftMouseDragged where characters.tracking:
             // A selection dragged above the transcript scrolls it up towards older messages.
-            if let clip = reader?.enclosingScrollView?.contentView {
+            if let clip = reader.enclosingScrollView?.contentView {
                 let point = clip.convert(event.locationInWindow, from: nil)
                 if clip.isFlipped ? point.y < clip.bounds.minY : point.y > clip.bounds.maxY { viewport?.personScrolled(delta: 1) }
             }
@@ -173,7 +242,7 @@ import SwiftUI
             return nil
         case .keyDown:
             // Page Up, Home and the up arrow that reach the transcript scroll it towards older messages.
-            if [116, 115, 126].contains(event.keyCode), let reader, let responder = window.firstResponder as? NSView,
+            if [116, 115, 126].contains(event.keyCode), let responder = window.firstResponder as? NSView,
                responder === reader || (responder.enclosingScrollView != nil && responder.enclosingScrollView === reader.enclosingScrollView) {
                 viewport?.personScrolled(delta: 1)
             }
@@ -191,7 +260,7 @@ import SwiftUI
         case .rightMouseDown: return menu(event, in: window)
         case .leftMouseDown:
             let hit = window.contentView.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
-            if let reader, let clip = reader.enclosingScrollView?.contentView,
+            if let clip = reader.enclosingScrollView?.contentView,
                let scroller = hit as? NSScroller,
                scroller.enclosingScrollView === reader.enclosingScrollView, let viewport {
                 // The scroller tracks the drag in the event-tracking run loop mode; the default mode runs once it is
@@ -212,7 +281,7 @@ import SwiftUI
                 }
                 // Whitespace in the transcript is a keyboard focus target too.
                 // Text fields and button editors retain their normal click handling.
-                if let hit, let scroll = reader?.enclosingScrollView,
+                if let hit, let scroll = reader.enclosingScrollView,
                    hit.enclosingScrollView === scroll,
                    !(hit is NSControl || hit is NSTextInputClient || hit is NSScroller) {
                     window.makeFirstResponder(reader)
@@ -299,10 +368,12 @@ final class MessageSelectionReader: NSView, NSUserInterfaceValidations {
     }
 }
 
-/// A picked row: tinted with the accent, outlined. Every row reports its frame.
+/// A picked row: tinted with the accent, outlined.
 private struct SelectableMessageRow: ViewModifier {
+    @Environment(\.chatRowRegistry) private var chatRowRegistry
     let id: UUID; @ObservedObject var selection: MessageSelection
     func body(content: Content) -> some View {
+        let _ = (ChatScrollProfiler.selectableRowBodyCount &+= 1)
         let picked = selection.isSelected(id)
         content
             .background {
@@ -313,10 +384,9 @@ private struct SelectableMessageRow: ViewModifier {
                 }
             }
             .background {
-                GeometryReader { proxy in
-                    let frame = proxy.frame(in: .named(MessageSelection.space))
-                    Color.clear.onAppear { selection.place(id, frame) }.onChange(of: frame) { _, frame in selection.place(id, frame) }
-                        .onDisappear { selection.place(id, nil) }
+                // Only mount a standalone row anchor when outside ChatView/GroupChatView (where `.chatRow(id)` already provides one).
+                if chatRowRegistry == nil {
+                    ChatRowAnchorView(id: id, registry: selection.fallbackRowRegistry)
                 }
             }
             .accessibilityAddTraits(picked ? .isSelected : [])

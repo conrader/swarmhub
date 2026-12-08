@@ -1,0 +1,571 @@
+use super::*;
+use serde_json::json;
+use std::os::unix::fs::PermissionsExt;
+use tokio::net::TcpListener;
+
+fn base32_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::new();
+    let mut buffer: u32 = 0;
+    let mut bits_left: u8 = 0;
+    for &b in bytes {
+        buffer = (buffer << 8) | u32::from(b);
+        bits_left += 8;
+        while bits_left >= 5 {
+            bits_left -= 5;
+            let idx = ((buffer >> bits_left) & 0x1f) as usize;
+            out.push(ALPHABET[idx] as char);
+        }
+    }
+    if bits_left > 0 {
+        let idx = ((buffer << (5 - bits_left)) & 0x1f) as usize;
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
+
+#[test]
+fn rfc6238_official_test_vectors() {
+    // Official RFC 6238 Appendix B seeds:
+    let seed_sha1 = base32_encode(b"12345678901234567890");
+    let seed_sha256 = base32_encode(b"12345678901234567890123456789012");
+    let seed_sha512 =
+        base32_encode(b"1234567890123456789012345678901234567890123456789012345678901234");
+
+    let cases = [
+        (59u64, "94287082", "46119246", "90693936", 1u64),
+        (1111111109, "07081804", "68084774", "25091201", 1),
+        (1111111111, "14050471", "67062674", "99943326", 29),
+        (1234567890, "89005924", "91819424", "93441116", 30),
+        (2000000000, "69279037", "90698825", "38618901", 10),
+        (20000000000, "65353130", "77737706", "47863826", 10),
+    ];
+
+    for (ts, exp1, exp256, exp512, rem) in cases {
+        let c1 = totp_code_at(&seed_sha1, 8, 30, TotpAlgorithm::Sha1, ts).unwrap();
+        assert_eq!(c1.code, exp1, "SHA1 at {ts}");
+        assert_eq!(c1.seconds_remaining, rem);
+        let c256 = totp_code_at(&seed_sha256, 8, 30, TotpAlgorithm::Sha256, ts).unwrap();
+        assert_eq!(c256.code, exp256, "SHA256 at {ts}");
+        let c512 = totp_code_at(&seed_sha512, 8, 30, TotpAlgorithm::Sha512, ts).unwrap();
+        assert_eq!(c512.code, exp512, "SHA512 at {ts}");
+    }
+
+    // Standard 6-digit truncation matches last 6 digits of 8-digit code.
+    let six = totp_code_at(&seed_sha1, 6, 30, TotpAlgorithm::Sha1, 59).unwrap();
+    assert_eq!(six.code, "287082");
+    assert_eq!(six.digits, 6);
+    assert_eq!(six.period, 30);
+    assert_eq!(six.seconds_remaining, 1);
+}
+
+#[test]
+fn base32_rejects_invalid_and_normalizes_valid() {
+    assert_eq!(
+        normalize_base32("jbsw-y3dp ehpk 3pxp====").unwrap(),
+        "JBSWY3DPEHPK3PXP"
+    );
+    assert_eq!(base32_decode("JBSWY3DPEHPK3PXP").unwrap(), b"Hello!\xde\xad\xbe\xef");
+
+    for bad in ["", "   ", "12345678", "ABC=DEF=", "A", "ABC", "ABCDEF", "JBSW!3DP"] {
+        assert!(base32_decode(bad).is_err(), "expected error for {bad:?}");
+    }
+}
+
+#[test]
+fn otpauth_uri_parsing_handles_variants_and_never_leaks_secret_in_errors() {
+    let parsed = parse_otpauth_totp(
+        "otpauth://totp/GitHub:alice%40example.com?secret=jbswy3dp-ehpk3pxp&issuer=GitHub&algorithm=SHA256&digits=8&period=60",
+    )
+    .unwrap();
+    assert_eq!(parsed.issuer, "GitHub");
+    assert_eq!(parsed.account, "alice@example.com");
+    assert_eq!(parsed.secret, "JBSWY3DPEHPK3PXP");
+    assert_eq!(parsed.algorithm, TotpAlgorithm::Sha256);
+    assert_eq!(parsed.digits, 8);
+    assert_eq!(parsed.period, 60);
+
+    // Label prefix acts as issuer when query issuer is omitted.
+    let from_label = parse_otpauth_totp("otpauth://totp/Stripe:ops@acme.io?secret=JBSWY3DPEHPK3PXP").unwrap();
+    assert_eq!(from_label.issuer, "Stripe");
+    assert_eq!(from_label.account, "ops@acme.io");
+    assert_eq!(from_label.algorithm, TotpAlgorithm::Sha1);
+    assert_eq!(from_label.digits, 6);
+    assert_eq!(from_label.period, 30);
+
+    // HOTP is refused.
+    assert!(parse_otpauth_totp("otpauth://hotp/Test:u?secret=JBSWY3DPEHPK3PXP&counter=1").is_err());
+
+    // Invalid parameters never echo the secret back.
+    let secret = "SUPERSECRETBASE32";
+    let err = parse_otpauth_totp(&format!(
+        "otpauth://totp/Bad?secret={secret}&digits=7"
+    ))
+    .unwrap_err();
+    assert!(!err.contains(secret), "{err}");
+
+    let err2 = parse_otpauth_totp(&format!(
+        "otpauth://totp/Bad?secret={secret}111"
+    ))
+    .unwrap_err();
+    assert!(!err2.contains(secret), "{err2}");
+}
+
+#[test]
+fn store_crud_permissions_redaction_and_bot_removal_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+
+    let pk = StoredPasskey {
+        id: "AbCd+Ef/Gg==".into(),
+        rp_id: "github.com".into(),
+        user_handle: Some("dXNlcg==".into()),
+        user_name: Some("konrad".into()),
+        private_key: "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSECRETKEYDATA".into(),
+        is_resident_key: true,
+        sign_count: 1,
+        created_at_ms: 1_700_000_000_000,
+        last_used_at_ms: None,
+    };
+    assert!(upsert_passkey(data, "ana", pk.clone()).unwrap());
+    // Duplicate upsert does not duplicate entry.
+    assert!(!upsert_passkey(data, "ana", pk.clone()).unwrap());
+
+    assert!(record_passkey_assertion(data, "ana", "AbCd+Ef/Gg==", Some(5)).unwrap());
+
+    let totp = add_totp(
+        data,
+        "ana",
+        TotpDraft {
+            issuer: "GitHub".into(),
+            account: "konrad".into(),
+            secret: "JBSWY3DPEHPK3PXP".into(),
+            digits: 6,
+            period: 30,
+            algorithm: TotpAlgorithm::Sha1,
+        },
+    )
+    .unwrap();
+
+    // Permissions on directory (0700) and file (0600).
+    let dir_mode = fs::metadata(data.join(DIR)).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    let file_mode = fs::metadata(file_path(data, "ana").unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(file_mode, 0o600);
+
+    // Public views NEVER contain privateKey or TOTP secret.
+    let views = list_views(data, "ana").unwrap();
+    assert_eq!(views.passkeys.len(), 1);
+    assert_eq!(views.passkeys[0].sign_count, 5);
+    assert!(views.passkeys[0].last_used_at_ms.is_some());
+    assert_eq!(views.totp.len(), 1);
+    let views_json = serde_json::to_string(&views).unwrap();
+    assert!(!views_json.contains("SECRETKEYDATA"), "{views_json}");
+    assert!(!views_json.contains("JBSWY3DPEHPK3PXP"), "{views_json}");
+    assert!(!views_json.contains("privateKey"), "{views_json}");
+    assert!(!views_json.contains("secret"), "{views_json}");
+
+    // Code view NEVER contains secret.
+    let code = get_totp_code(data, "ana", &totp.id).unwrap().unwrap();
+    assert_eq!(code.code.len(), 6);
+    assert!((1..=30).contains(&code.seconds_remaining));
+    let code_json = serde_json::to_string(&code).unwrap();
+    assert!(!code_json.contains("JBSWY3DPEHPK3PXP"), "{code_json}");
+
+    // Debug impls redact secrets.
+    assert!(!format!("{pk:?}").contains("SECRETKEYDATA"));
+    let loaded = load(data, "ana");
+    assert!(!format!("{:?}", loaded.totp[0]).contains("JBSWY3DPEHPK3PXP"));
+
+    // Sensitive strings integrate with secrets::redact.
+    let sens = sensitive_strings(data, "ana");
+    assert!(sens.contains(&pk.private_key));
+    assert!(sens.contains(&"JBSWY3DPEHPK3PXP".to_string()));
+    let leaked_line = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"content": [{"type": "text", "text": format!("pk={} totp={}", pk.private_key, "JBSWY3DPEHPK3PXP")}]}
+    }))
+    .unwrap();
+    let crate::browser_box::secrets::Redacted::Masked(masked) =
+        crate::browser_box::secrets::redact(&leaked_line, &sens)
+    else {
+        panic!("expected redaction");
+    };
+    let masked_str = String::from_utf8(masked).unwrap();
+    assert!(!masked_str.contains("SECRETKEYDATA"), "{masked_str}");
+    assert!(!masked_str.contains("JBSWY3DPEHPK3PXP"), "{masked_str}");
+
+    // Delete passkey using URL-safe base64 variant works too!
+    let url_safe_id = "AbCd-Ef_Gg";
+    assert_eq!(
+        delete_passkey(data, "ana", url_safe_id).unwrap().as_deref(),
+        Some("AbCd+Ef/Gg==")
+    );
+    assert!(list_views(data, "ana").unwrap().passkeys.is_empty());
+
+    // Delete TOTP.
+    assert!(delete_totp(data, "ana", &totp.id).unwrap());
+    assert!(list_views(data, "ana").unwrap().totp.is_empty());
+
+    // Add again and verify bot-removal cleanup removes the file.
+    assert!(upsert_passkey(data, "ana", pk).unwrap());
+    assert!(file_path(data, "ana").unwrap().exists());
+    forget(data, "ana");
+    assert!(!file_path(data, "ana").unwrap().exists());
+}
+
+#[test]
+fn cdp_coordinator_lifecycle_replay_cross_tab_sync_and_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+
+    // Seed an existing persisted passkey before Chrome connects.
+    let existing = StoredPasskey {
+        id: "cred-existing".into(),
+        rp_id: "stripe.com".into(),
+        user_handle: Some("dXNlcg==".into()),
+        user_name: Some("ops@acme.io".into()),
+        private_key: "EXISTING_PKCS8_KEY".into(),
+        is_resident_key: true,
+        sign_count: 3,
+        created_at_ms: 1_000,
+        last_used_at_ms: None,
+    };
+    upsert_passkey(data, "ana", existing).unwrap();
+
+    let mut coord = WebAuthnCoordinator::new(data.to_path_buf(), "ana".into());
+    let init = coord.on_connected();
+    assert_eq!(init.len(), 1);
+    assert_eq!(init[0]["method"], "Target.setAutoAttach");
+    assert_eq!(init[0]["params"]["flatten"], true);
+
+    // Non-page targets (like service_worker or devtools://) are ignored.
+    assert!(coord
+        .on_cdp_message(&json!({
+            "method": "Target.attachedToTarget",
+            "params": {"sessionId": "sw1", "targetInfo": {"targetId": "T0", "type": "service_worker", "url": "https://stripe.com/sw.js"}}
+        }))
+        .is_empty());
+    assert!(coord
+        .on_cdp_message(&json!({
+            "method": "Target.attachedToTarget",
+            "params": {"sessionId": "dt1", "targetInfo": {"targetId": "T0b", "type": "page", "url": "devtools://devtools/bundled/inspector.html"}}
+        }))
+        .is_empty());
+
+    // Page tab 1 attaches -> WebAuthn.enable + WebAuthn.addVirtualAuthenticator.
+    let msgs = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://stripe.com/login"}}
+    }));
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["method"], "WebAuthn.enable");
+    assert_eq!(msgs[0]["params"]["enableUI"], false);
+    assert_eq!(msgs[0]["sessionId"], "S1");
+    assert_eq!(msgs[1]["method"], "WebAuthn.addVirtualAuthenticator");
+    assert_eq!(msgs[1]["params"]["options"]["protocol"], "ctap2");
+    assert_eq!(msgs[1]["params"]["options"]["transport"], "internal");
+    assert_eq!(msgs[1]["params"]["options"]["hasResidentKey"], true);
+    assert_eq!(msgs[1]["params"]["options"]["hasUserVerification"], true);
+    assert_eq!(msgs[1]["params"]["options"]["isUserVerified"], true);
+    assert_eq!(msgs[1]["params"]["options"]["automaticPresenceSimulation"], true);
+    let add_auth_id = msgs[1]["id"].as_u64().unwrap();
+
+    // Virtual authenticator created -> replays existing persisted credential.
+    let replay = coord.on_cdp_message(&json!({
+        "id": add_auth_id,
+        "result": {"authenticatorId": "auth-1"}
+    }));
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0]["method"], "WebAuthn.addCredential");
+    assert_eq!(replay[0]["sessionId"], "S1");
+    assert_eq!(replay[0]["params"]["authenticatorId"], "auth-1");
+    assert_eq!(replay[0]["params"]["credential"]["credentialId"], "cred-existing");
+    assert_eq!(replay[0]["params"]["credential"]["privateKey"], "EXISTING_PKCS8_KEY");
+    assert_eq!(replay[0]["params"]["credential"]["signCount"], 3);
+
+    // Tab 2 attaches too, testing fallback when ctap2Version is rejected.
+    let msgs2 = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S2", "targetInfo": {"targetId": "T2", "type": "page", "url": "https://github.com/login"}}
+    }));
+    let add_auth_2_id = msgs2[1]["id"].as_u64().unwrap();
+    let retry = coord.on_cdp_message(&json!({
+        "id": add_auth_2_id,
+        "error": {"code": -32602, "message": "Invalid ctap2Version"}
+    }));
+    assert_eq!(retry.len(), 1);
+    assert!(retry[0]["params"]["options"].get("ctap2Version").is_none());
+    let retry_id = retry[0]["id"].as_u64().unwrap();
+    let replay2 = coord.on_cdp_message(&json!({
+        "id": retry_id,
+        "result": {"authenticatorId": "auth-2"}
+    }));
+    assert_eq!(replay2.len(), 1);
+
+    // Site creates a brand new passkey in Tab 1 -> persisted & synced to Tab 2!
+    let sync = coord.on_cdp_message(&json!({
+        "method": "WebAuthn.credentialAdded",
+        "sessionId": "S1",
+        "params": {
+            "authenticatorId": "auth-1",
+            "credential": {
+                "credentialId": "cred-new-gh",
+                "isResidentCredential": true,
+                "rpId": "github.com",
+                "privateKey": "NEW_GITHUB_PKCS8_KEY",
+                "userHandle": "Z2g=",
+                "userName": "alice",
+                "signCount": 1
+            }
+        }
+    }));
+    assert_eq!(sync.len(), 1);
+    assert_eq!(sync[0]["method"], "WebAuthn.addCredential");
+    assert_eq!(sync[0]["sessionId"], "S2");
+    assert_eq!(sync[0]["params"]["authenticatorId"], "auth-2");
+    assert_eq!(sync[0]["params"]["credential"]["credentialId"], "cred-new-gh");
+
+    // Verify persisted to disk with 0600 permissions.
+    let stored = load(data, "ana");
+    assert_eq!(stored.passkeys.len(), 2);
+    assert_eq!(stored.passkeys[1].rp_id, "github.com");
+
+    // Credential asserted -> signCount & lastUsedAtMs updated.
+    coord.on_cdp_message(&json!({
+        "method": "WebAuthn.credentialAsserted",
+        "sessionId": "S2",
+        "params": {
+            "authenticatorId": "auth-2",
+            "credential": {"credentialId": "cred-new-gh", "signCount": 9}
+        }
+    }));
+    let updated = load(data, "ana");
+    assert_eq!(updated.passkeys[1].sign_count, 9);
+    assert!(updated.passkeys[1].last_used_at_ms.is_some());
+
+    // Live removal sends WebAuthn.removeCredential to both S1 and S2.
+    let rem = coord.on_command(CoordinatorCmd::RemovePasskey {
+        credential_id: "cred-new-gh".into(),
+    });
+    assert_eq!(rem.len(), 2);
+    assert!(rem.iter().all(|m| m["method"] == "WebAuthn.removeCredential"));
+}
+
+#[tokio::test]
+async fn live_websocket_cdp_attaches_and_persists_new_passkeys() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().to_path_buf();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let persisted = Arc::new(tokio::sync::Notify::new());
+    let persisted_rx = persisted.clone();
+
+    // Minimal HTTP + WebSocket mock Chrome CDP server.
+    tokio::spawn(async move {
+        // 1) GET /json/version
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+        let body = json!({"webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/test")}).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes()).await;
+        drop(stream);
+
+        // 2) WebSocket /devtools/browser/test
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(WsMessage::Text(text))) = ws.next().await {
+            let msg: Value = serde_json::from_str(text.as_ref()).unwrap();
+            let id = msg["id"].clone();
+            match msg["method"].as_str() {
+                Some("Target.setAutoAttach") => {
+                    let _ = ws.send(WsMessage::Text(json!({"id": id, "result": {}}).to_string().into())).await;
+                    let _ = ws.send(WsMessage::Text(json!({
+                        "method": "Target.attachedToTarget",
+                        "params": {
+                            "sessionId": "P1",
+                            "targetInfo": {"targetId": "T1", "type": "page", "url": "https://example.com"}
+                        }
+                    }).to_string().into())).await;
+                }
+                Some("WebAuthn.enable") => {
+                    let _ = ws.send(WsMessage::Text(json!({"id": id, "sessionId": "P1", "result": {}}).to_string().into())).await;
+                }
+                Some("WebAuthn.addVirtualAuthenticator") => {
+                    let _ = ws.send(WsMessage::Text(json!({"id": id, "sessionId": "P1", "result": {"authenticatorId": "VA-1"}}).to_string().into())).await;
+                    let _ = ws.send(WsMessage::Text(json!({
+                        "method": "WebAuthn.credentialAdded",
+                        "sessionId": "P1",
+                        "params": {
+                            "authenticatorId": "VA-1",
+                            "credential": {
+                                "credentialId": "dGVzdC1jcmVk",
+                                "isResidentCredential": true,
+                                "rpId": "example.com",
+                                "privateKey": "LIVE_WS_PRIVATE_KEY",
+                                "signCount": 1
+                            }
+                        }
+                    }).to_string().into())).await;
+                    persisted.notify_one();
+                }
+                Some("Input.insertText") => {
+                    let _ = ws.send(WsMessage::Text(json!({"id": id, "sessionId": "P1", "result": {}}).to_string().into())).await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let base = format!("http://127.0.0.1:{port}");
+    let connector: CdpConnect = Arc::new(move || {
+        let base = base.clone();
+        Box::pin(async move { connect_via_websocket(&base).await })
+    });
+    let handle = spawn_authenticator(data.clone(), "ana".into(), connector);
+    tokio::time::timeout(Duration::from_secs(5), persisted_rx.notified())
+        .await
+        .unwrap();
+
+    // Poll briefly until coordinator writes browser-keys/ana.json.
+    for _ in 0..50 {
+        if !load(&data, "ana").passkeys.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let store = load(&data, "ana");
+    assert_eq!(store.passkeys.len(), 1);
+    assert_eq!(store.passkeys[0].rp_id, "example.com");
+    assert_eq!(store.passkeys[0].id, "dGVzdC1jcmVk");
+
+    // Also test typing a TOTP code over the live WebSocket!
+    handle.type_totp("123456".into()).await.unwrap();
+    drop(handle);
+}
+
+#[test]
+fn tab_detach_mid_focus_probe_finalizes_batch_without_leaking() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coord = WebAuthnCoordinator::new(dir.path().to_path_buf(), "ana".into());
+
+    coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://one.example"}}
+    }));
+    coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S2", "targetInfo": {"targetId": "T2", "type": "page", "url": "https://two.example"}}
+    }));
+
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let probes = coord.on_command(CoordinatorCmd::TypeTotp {
+        code: "654321".into(),
+        reply: tx,
+    });
+    assert_eq!(probes.len(), 2);
+    let s1_probe_id = probes[0]["id"].as_u64().unwrap();
+
+    // S1 responds first (not visible/focused), batch still waits on S2.
+    let mid = coord.on_cdp_message(&json!({
+        "id": s1_probe_id,
+        "result": {"result": {"value": {"visible": false, "focused": false}}}
+    }));
+    assert!(mid.is_empty());
+    assert_eq!(coord.probes.len(), 1);
+
+    // S2 detaches before responding to its probe -> batch finalizes immediately onto S1.
+    let after_detach = coord.on_cdp_message(&json!({
+        "method": "Target.detachedFromTarget",
+        "params": {"sessionId": "S2"}
+    }));
+    assert_eq!(after_detach.len(), 1);
+    assert_eq!(after_detach[0]["method"], "Input.insertText");
+    assert_eq!(after_detach[0]["sessionId"], "S1");
+    assert_eq!(after_detach[0]["params"]["text"], "654321");
+    assert!(coord.probes.is_empty());
+    assert!(!coord
+        .pending
+        .values()
+        .any(|req| matches!(req, PendingRequest::ProbeFocus { .. })));
+
+    let insert_id = after_detach[0]["id"].as_u64().unwrap();
+    coord.on_cdp_message(&json!({"id": insert_id, "result": {}}));
+    assert!(matches!(rx.try_recv(), Ok(Ok(()))));
+
+    // If all tabs detach mid-probe, the batch resolves immediately with an error.
+    coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S3", "targetInfo": {"targetId": "T3", "type": "page", "url": "https://three.example"}}
+    }));
+    let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+    let probes2 = coord.on_command(CoordinatorCmd::TypeTotp {
+        code: "111222".into(),
+        reply: tx2,
+    });
+    assert_eq!(probes2.len(), 2);
+    coord.on_cdp_message(&json!({
+        "method": "Target.detachedFromTarget",
+        "params": {"sessionId": "S1"}
+    }));
+    coord.on_cdp_message(&json!({
+        "method": "Target.detachedFromTarget",
+        "params": {"sessionId": "S3"}
+    }));
+    assert!(coord.probes.is_empty());
+    assert!(coord.pending.values().all(|req| !matches!(req, PendingRequest::ProbeFocus { .. })));
+    assert!(matches!(rx2.try_recv(), Ok(Err(_))));
+}
+
+#[test]
+fn add_virtual_auth_response_for_detached_session_does_not_replay_or_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    upsert_passkey(
+        data,
+        "ana",
+        StoredPasskey {
+            id: "cred-existing".into(),
+            rp_id: "stripe.com".into(),
+            user_handle: Some("dXNlcjE=".into()),
+            user_name: Some("ana@example.com".into()),
+            private_key: "EXISTING_PKCS8_KEY".into(),
+            is_resident_key: true,
+            sign_count: 1,
+            created_at_ms: 1000,
+            last_used_at_ms: None,
+        },
+    )
+    .unwrap();
+
+    let mut coord = WebAuthnCoordinator::new(data.to_path_buf(), "ana".into());
+    let msgs = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://stripe.com/login"}}
+    }));
+    let add_auth_id = msgs[1]["id"].as_u64().unwrap();
+
+    // Tab detaches before WebAuthn.addVirtualAuthenticator response arrives.
+    coord.on_cdp_message(&json!({
+        "method": "Target.detachedFromTarget",
+        "params": {"sessionId": "S1"}
+    }));
+
+    let replay = coord.on_cdp_message(&json!({
+        "id": add_auth_id,
+        "result": {"authenticatorId": "auth-detached"}
+    }));
+    assert!(replay.is_empty());
+    assert!(coord.known_replayed.is_empty());
+}

@@ -41,6 +41,10 @@ const START_WAIT_SECONDS: u64 = 300;
 const START_WAIT_BOUNDS: std::ops::RangeInclusive<u64> = 30..=1800;
 /// A caller that is held meanwhile (a group task, a routine) waits no longer than this after the agent's start.
 const HELD_WAIT: Duration = Duration::from_secs(75);
+/// Bounded wait for an Antigravity bot's Browser Box MCP tool registration after `agy` reports idle.
+const MCP_READY_WAIT: Duration = Duration::from_secs(15);
+/// Settle window after `tools/list` completes on the relay if `agy` reuses cached schemas without rewriting mtimes.
+const MCP_LISTED_SETTLE: Duration = Duration::from_millis(400);
 
 /// Who waits for a warm agent to be ready.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -380,9 +384,23 @@ fn reported(history: &History, agent: &Terminal) -> bool {
 }
 
 async fn ready(w: &Workspace, agent: &Terminal, wait: Wait) -> Result<Terminal, Failure> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    ready_with_mcp_timeout(w, agent, wait, MCP_READY_WAIT, home.as_deref()).await
+}
+
+async fn ready_with_mcp_timeout(
+    w: &Workspace,
+    agent: &Terminal,
+    wait: Wait,
+    mcp_timeout: Duration,
+    home: Option<&std::path::Path>,
+) -> Result<Terminal, Failure> {
     let wait = start_wait(std::env::var(START_WAIT).ok().as_deref(), wait);
     let age = Duration::from_millis((now().max(0) as u64).saturating_sub(agent.created_ms));
     let until = Instant::now() + wait.saturating_sub(age);
+    let mut mcp_deadline: Option<Instant> = None;
+    let mut listed_at: Option<Instant> = None;
+    let mut prev_fresh_count: usize = 0;
     loop {
         let current = w.core.agent(&agent.address, agent.created_ms).await?;
         if current.launch_key() != agent.launch_key() {
@@ -390,9 +408,41 @@ async fn ready(w: &Workspace, agent: &Terminal, wait: Wait) -> Result<Terminal, 
         }
         current.require_live()?;
         if reported(&w.history, &current) {
-            return Ok(current);
-        }
-        if Instant::now() >= until {
+            if !crate::antigravity_agent::browser_mcp_expected(&w.history, &current) {
+                return Ok(current);
+            }
+            let listed = current
+                .launch_key()
+                .is_some_and(|key| w.browser_boxes.mcp_tools_listed(key));
+            let fresh = home.map_or(0, |h| {
+                crate::antigravity_agent::mcp_cache_fresh_count(
+                    h,
+                    crate::browser_box::SERVER,
+                    current.created_ms,
+                )
+            });
+            if listed {
+                let first_listed = *listed_at.get_or_insert_with(Instant::now);
+                if (fresh > 0 && fresh == prev_fresh_count)
+                    || first_listed.elapsed() >= MCP_LISTED_SETTLE
+                {
+                    return Ok(current);
+                }
+            }
+            prev_fresh_count = fresh;
+            let deadline = *mcp_deadline
+                .get_or_insert_with(|| (Instant::now() + mcp_timeout).min(until));
+            if Instant::now() >= deadline {
+                if !listed && fresh == 0 {
+                    eprintln!(
+                        "Warm start: {} MCP tool registration timed out after {:?}; delivering Turn 1 anyway.",
+                        crate::browser_box::SERVER,
+                        mcp_timeout,
+                    );
+                }
+                return Ok(current);
+            }
+        } else if Instant::now() >= until {
             return Err(not_ready());
         }
         sleep(LOOK).await;
@@ -1010,5 +1060,267 @@ mod tests {
         assert!(cur_ended.is_none());
         drop(db);
         assert_eq!(idle(&history, i64::MAX).unwrap().len(), 1);
+    }
+
+    async fn mock_core_workspace(
+        history: &History,
+        socket: std::path::PathBuf,
+        agent: serde_json::Value,
+    ) -> Workspace {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let agent = agent.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let result = match req["method"].as_str().unwrap_or("") {
+                            "hello" => serde_json::json!({
+                                "generation": 1,
+                                "version": "test",
+                                "core": {"id": "core"},
+                                "methods": ["terminal.get"]
+                            }),
+                            "terminal.get" => agent.clone(),
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                        let _ = write.write_all(resp.as_bytes()).await;
+                        let _ = write.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+        Workspace {
+            core: crate::core::Core(socket),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: crate::live_reply::Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        }
+    }
+
+    fn antigravity_terminal(address: &str, key: &str, created_ms: u64) -> Terminal {
+        serde_json::from_value(serde_json::json!({
+            "address": address,
+            "name": "Jarvis",
+            "state": "live",
+            "status": {"state": "idle", "app": "antigravity", "msg": ""},
+            "template": crate::runtimes::ANTIGRAVITY_TEMPLATE,
+            "created_ms": created_ms,
+            "exit_code": null,
+            "reason": null,
+            "first_message": null,
+            "reported": true,
+            "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn mcp_readiness_gate_waits_for_browser_mcp_before_turn_one() {
+        let (scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let home = scratch.path().join("home");
+        let mcp_dir = home.join(".gemini/antigravity-cli/mcp/swarmhub_browser");
+        std::fs::create_dir_all(&mcp_dir).unwrap();
+
+        let bots = crate::bots::all(&history.db().unwrap()).unwrap();
+        let jarvis_agent = &bots.iter().find(|b| b.name == "Jarvis").unwrap().agent_name;
+
+        let (_launch, key) = start(
+            &history,
+            "core",
+            jarvis_agent,
+            None,
+            r#"{"harness":"Antigravity CLI"}"#,
+            INSTRUCTIONS,
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let created_ms = now().max(1) as u64;
+        let agent = antigravity_terminal("t7", &key, created_ms);
+        let agent_json = serde_json::json!({
+            "address": "t7",
+            "name": "Jarvis",
+            "state": "live",
+            "status": {"state": "idle", "app": "antigravity", "msg": ""},
+            "template": crate::runtimes::ANTIGRAVITY_TEMPLATE,
+            "created_ms": created_ms,
+            "exit_code": null,
+            "reason": null,
+            "first_message": null,
+            "reported": true,
+            "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let w = mock_core_workspace(&history, scratch.path().join("core.sock"), agent_json).await;
+
+        let mcp_dir_writer = mcp_dir.clone();
+        let boxes = w.browser_boxes.clone();
+        let listed_key = key.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(150)).await;
+            boxes.mark_mcp_tools_listed(&listed_key);
+            std::fs::write(mcp_dir_writer.join("browser_click.json"), "{}").unwrap();
+        });
+
+        let started_at = Instant::now();
+        let ready = ready_with_mcp_timeout(
+            &w,
+            &agent,
+            Wait::Held,
+            Duration::from_secs(5),
+            Some(&home),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ready.address, "t7");
+        let elapsed = started_at.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(2),
+            "expected gate to wait for MCP registration (~350ms) and return promptly, got {elapsed:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_readiness_gate_bounds_timeout_when_mcp_fails_and_skips_non_browser_bots() {
+        let (scratch, history) = crate::bots::testing::journal(&["Jarvis", "Coder"]);
+        let home = scratch.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let bots = crate::bots::all(&history.db().unwrap()).unwrap();
+        let coder_agent = &bots.iter().find(|b| b.name == "Coder").unwrap().agent_name;
+        let jarvis_agent = &bots.iter().find(|b| b.name == "Jarvis").unwrap().agent_name;
+
+        // 1. Non-browser Antigravity bot ("Coder", since Jarvis holds Browser Box) skips the gate immediately.
+        let (_coder_launch, coder_key) = start(
+            &history,
+            "core",
+            coder_agent,
+            None,
+            r#"{"harness":"Antigravity CLI"}"#,
+            INSTRUCTIONS,
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let created_ms = now().max(1) as u64;
+        let coder = antigravity_terminal("t8", &coder_key, created_ms);
+        let coder_json = serde_json::json!({
+            "address": "t8",
+            "name": "Coder",
+            "state": "live",
+            "status": {"state": "idle", "app": "antigravity", "msg": ""},
+            "template": crate::runtimes::ANTIGRAVITY_TEMPLATE,
+            "created_ms": created_ms,
+            "exit_code": null,
+            "reason": null,
+            "first_message": null,
+            "reported": true,
+            "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": coder_key}
+        });
+        let w_coder =
+            mock_core_workspace(&history, scratch.path().join("coder.sock"), coder_json).await;
+        let started_coder = Instant::now();
+        ready_with_mcp_timeout(
+            &w_coder,
+            &coder,
+            Wait::Held,
+            Duration::from_secs(5),
+            Some(&home),
+        )
+        .await
+        .unwrap();
+        assert!(
+            started_coder.elapsed() < Duration::from_millis(200),
+            "non-browser bot should not stall on MCP gate",
+        );
+
+        // 2. Browser-holder Antigravity bot whose MCP server never registers bounds timeout cleanly.
+        let (_jarvis_launch, jarvis_key) = start(
+            &history,
+            "core",
+            jarvis_agent,
+            None,
+            r#"{"harness":"Antigravity CLI"}"#,
+            INSTRUCTIONS,
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let jarvis = antigravity_terminal("t7", &jarvis_key, created_ms);
+        let jarvis_json = serde_json::json!({
+            "address": "t7",
+            "name": "Jarvis",
+            "state": "live",
+            "status": {"state": "idle", "app": "antigravity", "msg": ""},
+            "template": crate::runtimes::ANTIGRAVITY_TEMPLATE,
+            "created_ms": created_ms,
+            "exit_code": null,
+            "reason": null,
+            "first_message": null,
+            "reported": true,
+            "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": jarvis_key}
+        });
+        let w_jarvis =
+            mock_core_workspace(&history, scratch.path().join("jarvis.sock"), jarvis_json).await;
+        let started_jarvis = Instant::now();
+        ready_with_mcp_timeout(
+            &w_jarvis,
+            &jarvis,
+            Wait::Held,
+            Duration::from_millis(300),
+            Some(&home),
+        )
+        .await
+        .unwrap();
+        let elapsed = started_jarvis.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(2),
+            "expected bounded MCP timeout (~300ms), got {elapsed:?}",
+        );
+
+        // 3. Successful relay tools/list with unchanged cache mtimes (fresh == 0) still releases promptly.
+        let boxes_unchanged = w_jarvis.browser_boxes.clone();
+        let key_unchanged = jarvis_key.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(100)).await;
+            boxes_unchanged.mark_mcp_tools_listed(&key_unchanged);
+        });
+        let started_unchanged = Instant::now();
+        ready_with_mcp_timeout(
+            &w_jarvis,
+            &jarvis,
+            Wait::Held,
+            Duration::from_secs(5),
+            Some(&home),
+        )
+        .await
+        .unwrap();
+        let elapsed_unchanged = started_unchanged.elapsed();
+        assert!(
+            elapsed_unchanged >= Duration::from_millis(400)
+                && elapsed_unchanged < Duration::from_secs(2),
+            "expected prompt release after tools/list with unchanged cache, got {elapsed_unchanged:?}",
+        );
     }
 }

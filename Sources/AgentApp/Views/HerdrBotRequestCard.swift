@@ -14,10 +14,24 @@ struct HerdrMainBotStar: View {
 /// Keep, so nothing it adds goes unseen. Then each bot its replies ask the person about, with Create and Dismiss:
 /// nothing of those is created until Create is pressed, and a name already on the server can only be dismissed.
 struct HerdrBotRequestCard: View {
-    @EnvironmentObject private var store: AppStore; @ObservedObject var manager: Bot
+    let manager: Bot
     var showsCreatedBots = true
     var inInbox = false
     var proposals: [HerdrCreationProposal]? = nil
+
+    var body: some View {
+        BotStoreAware(bot: manager) { relay in
+            HerdrBotRequestCardBody(store: relay.store, manager: manager, showsCreatedBots: showsCreatedBots, inInbox: inInbox, proposals: proposals)
+        }
+    }
+}
+
+private struct HerdrBotRequestCardBody: View {
+    let store: AppStore
+    let manager: Bot
+    let showsCreatedBots: Bool
+    let inInbox: Bool
+    let proposals: [HerdrCreationProposal]?
     @State private var creating: Set<String> = []
     private enum ReviewAvailability {
         case checking

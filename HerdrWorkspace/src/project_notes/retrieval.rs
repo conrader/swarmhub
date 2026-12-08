@@ -1180,6 +1180,280 @@ pub(crate) fn is_exact_title_match(query: &str, title: &str) -> bool {
     !q.is_empty() && q == t
 }
 
+fn is_single_non_stopword_token(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = fold_text(trimmed);
+    let no_md = lower.strip_suffix(".md").unwrap_or(&lower);
+    if no_md.chars().count() < 2 || is_stopword(no_md) {
+        return None;
+    }
+    Some(no_md.to_owned())
+}
+
+fn is_canonical_hub(source_id: Option<&str>) -> bool {
+    let Some(src) = source_id else {
+        return false;
+    };
+    let lower = src.trim().trim_start_matches("./").to_lowercase();
+    lower.starts_with("wiki/cases/")
+        || lower.starts_with("wiki/projects/")
+        || lower.starts_with("wiki/synthesis/")
+        || lower.starts_with("cases/")
+        || lower.starts_with("projects/")
+        || lower.starts_with("synthesis/")
+}
+
+fn is_exact_source_id_match(query: &str, source_id: Option<&str>) -> bool {
+    let Some(src) = source_id else {
+        return false;
+    };
+    let q = query.trim().trim_start_matches("./").to_lowercase();
+    if q.is_empty() || q.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let q_no_md = q.strip_suffix(".md").unwrap_or(&q);
+    let norm_src = src.trim().trim_start_matches("./").to_lowercase();
+    let src_no_md = norm_src.strip_suffix(".md").unwrap_or(&norm_src);
+    let src_no_wiki = src_no_md.strip_prefix("wiki/").unwrap_or(src_no_md);
+    let filename = norm_src.rsplit('/').next().unwrap_or(&norm_src);
+    let stem = src_no_md.rsplit('/').next().unwrap_or(src_no_md);
+
+    q == norm_src
+        || q_no_md == src_no_md
+        || q_no_md == src_no_wiki
+        || q == filename
+        || q_no_md == stem
+}
+
+fn is_slug_prefix_match(query: &str, source_id: Option<&str>) -> bool {
+    let Some(q_no_md) = is_single_non_stopword_token(query) else {
+        return false;
+    };
+    let Some(src) = source_id else {
+        return false;
+    };
+    let norm_src = src.trim().trim_start_matches("./").to_lowercase();
+    let src_no_md = norm_src.strip_suffix(".md").unwrap_or(&norm_src);
+    let stem = src_no_md.rsplit('/').next().unwrap_or(src_no_md);
+    if stem == q_no_md {
+        return true;
+    }
+    stem.strip_prefix(&q_no_md)
+        .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_'))
+}
+
+fn is_title_prefix_match(query: &str, title: &str) -> bool {
+    let Some(q_no_md) = is_single_non_stopword_token(query) else {
+        return false;
+    };
+    let folded_title = fold_text(title.trim());
+    let Some(rest) = folded_title.strip_prefix(&q_no_md) else {
+        return false;
+    };
+    rest.chars()
+        .next()
+        .is_none_or(|c| !c.is_alphanumeric())
+}
+
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Direct SQLite probe for exact/prefix `title` or `source_id` stem/slug matches so large
+/// documents (75KB+) are never dropped by FTS5 BM25 length normalization `LIMIT 40`.
+/// Exact matches are queried separately from prefix matches so newer prefix-only hits
+/// cannot evict an older exact match.
+fn structural_note_probe(db: &Connection, project: i64, query: &str) -> rusqlite::Result<Vec<i64>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(q_no_md) = is_single_non_stopword_token(trimmed) {
+        let escaped = escape_like(&q_no_md);
+        let title_prefix_pat = format!("{escaped}%");
+        let with_md = format!("{q_no_md}.md");
+        let slash_exact_md = format!("%/{escaped}.md");
+        let slash_exact = format!("%/{escaped}");
+        let slash_prefix = format!("%/{escaped}-%");
+        let root_prefix = format!("{escaped}-%");
+
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        // 1. Exact stem/filename/title matches (reserved window, never evicted by prefix hits).
+        let mut exact_stmt = db.prepare_cached(
+            "SELECT proposal, title, json_extract(provenance, '$.record_id')
+             FROM current_project_notes
+             WHERE project = ?1
+               AND (
+                 lower(title) = ?2
+                 OR (
+                   provenance IS NOT NULL AND (
+                     lower(json_extract(provenance, '$.record_id')) IN (?2, ?3)
+                     OR lower(json_extract(provenance, '$.record_id')) LIKE ?4 ESCAPE '\\'
+                     OR lower(json_extract(provenance, '$.record_id')) LIKE ?5 ESCAPE '\\'
+                   )
+                 )
+               )
+             ORDER BY proposal DESC
+             LIMIT 20",
+        )?;
+        for row in exact_stmt.query_map(
+            params![project, q_no_md, with_md, slash_exact_md, slash_exact],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )? {
+            let (proposal, title, source_id) = row?;
+            if (is_exact_source_id_match(trimmed, source_id.as_deref())
+                || is_exact_title_match(trimmed, &title))
+                && seen.insert(proposal)
+            {
+                out.push(proposal);
+            }
+        }
+
+        // 2. Title/slug prefix matches (e.g. D-EUGA -> D-EUGA — Ubezpieczenie / d-euga-ubezpieczenie.md).
+        let mut prefix_stmt = db.prepare_cached(
+            "SELECT proposal, title, json_extract(provenance, '$.record_id')
+             FROM current_project_notes
+             WHERE project = ?1
+               AND (
+                 lower(title) LIKE ?2 ESCAPE '\\'
+                 OR (
+                   provenance IS NOT NULL AND (
+                     lower(json_extract(provenance, '$.record_id')) LIKE ?3 ESCAPE '\\'
+                     OR lower(json_extract(provenance, '$.record_id')) LIKE ?4 ESCAPE '\\'
+                   )
+                 )
+               )
+             ORDER BY proposal DESC
+             LIMIT 40",
+        )?;
+        for row in prefix_stmt.query_map(
+            params![project, title_prefix_pat, slash_prefix, root_prefix],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )? {
+            let (proposal, title, source_id) = row?;
+            if (is_slug_prefix_match(trimmed, source_id.as_deref())
+                || is_title_prefix_match(trimmed, &title))
+                && seen.insert(proposal)
+            {
+                out.push(proposal);
+            }
+        }
+        return Ok(out);
+    }
+
+    // Multi-word exact title fallback (case-insensitive) for long docs.
+    let lower_q = trimmed.to_lowercase();
+    let mut stmt = db.prepare_cached(
+        "SELECT proposal FROM current_project_notes
+         WHERE project = ?1 AND lower(trim(title)) = ?2
+         ORDER BY proposal DESC LIMIT 10",
+    )?;
+    let rows = stmt
+        .query_map(params![project, lower_q], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Fast pre-filter: true iff `query` could be a pure exact-ID / slug lookup (single token or `note:<id>` / `#<id>`).
+pub(crate) fn is_potential_exact_id_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    !trimmed.is_empty() && !trimmed.chars().any(char::is_whitespace)
+}
+
+/// Checks whether `query` is a pure exact-ID lookup with an authoritative exact match in `project`
+/// (numeric note ID, slug probe, or exact `source_id` stem/filename or exact single-token title).
+pub(crate) fn has_authoritative_exact_id_match(
+    db: &Connection,
+    project: i64,
+    query: &str,
+) -> rusqlite::Result<bool> {
+    let term = query.trim();
+    if !is_potential_exact_id_query(term) {
+        return Ok(false);
+    }
+    let explicit_id = term
+        .strip_prefix("note:")
+        .or_else(|| term.strip_prefix('#'));
+    let raw_id = explicit_id.unwrap_or(term);
+    if let Ok(note_id) = raw_id.parse::<i64>() {
+        return Ok(fetch_current_proposal_by_note(db, project, note_id)?.is_some());
+    }
+    if explicit_id.is_some() {
+        return Ok(false);
+    }
+    if slug_probe(db, project, term)?.is_some() {
+        return Ok(true);
+    }
+    let candidates = structural_note_probe(db, project, term)?;
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT title, json_extract(provenance, '$.record_id')
+         FROM current_project_notes WHERE project = ?1 AND proposal = ?2",
+    )?;
+    for proposal in candidates {
+        if let Some((title, source_id)) = stmt
+            .query_row(params![project, proposal], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .optional()?
+        {
+            if is_exact_source_id_match(term, source_id.as_deref())
+                || is_exact_title_match(term, &title)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn slice_body_span(body: &str, byte_start: usize, byte_end: usize) -> Option<&str> {
+    if byte_start >= byte_end || byte_end > body.len() {
+        return None;
+    }
+    if body.is_char_boundary(byte_start) && body.is_char_boundary(byte_end) {
+        return body.get(byte_start..byte_end);
+    }
+    let mut start = byte_start;
+    while start > 0 && !body.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = byte_end;
+    while end < body.len() && !body.is_char_boundary(end) {
+        end += 1;
+    }
+    (start < end).then(|| &body[start..end])
+}
+
 /// Token-boundary title phrase match (`#3621` item 2):
 /// Returns `true` iff `query` and `title` have exact full-title token equality, OR `title` contains
 /// a contiguous run of tokens from `query` that includes `>= 2` non-stopword tokens
@@ -1735,8 +2009,9 @@ pub(crate) fn search_with_vector(
         });
     }
 
-    // 3. Structural probes (#3621 item 2): slug probe + structured identifier probe.
+    // 3. Structural probes (#3621 item 2): slug probe + structured identifier probe + direct stem/title probe.
     let slug_match = slug_probe(db, project, term)?;
+    let structural_matches = structural_note_probe(db, project, term)?;
     let parsed_ident = parse_identifier(term);
     let ident_matches: Vec<i64> = if let Some(ref ident) = parsed_ident {
         identifier_probe(db, project, ident)?
@@ -1768,10 +2043,14 @@ pub(crate) fn search_with_vector(
         semantic_rank: Option<usize>, // 0-based
         cosine: Option<f32>,
         best_chunk_idx: Option<usize>,
+        exact_id: bool,
         exact_lookup: bool,
         ident_verified: bool,
         exact_title: bool,
+        title_or_slug_prefix: bool,
         title_phrase: bool,
+        canonical_hub: bool,
+        in_degree: usize,
         rrf: f64,
     }
 
@@ -1779,7 +2058,11 @@ pub(crate) fn search_with_vector(
 
     if let Some(p) = slug_match {
         let c = cands.entry(p).or_default();
+        c.exact_id = true;
         c.exact_lookup = true;
+    }
+    for &p in &structural_matches {
+        cands.entry(p).or_default();
     }
     for &p in &ident_matches {
         let c = cands.entry(p).or_default();
@@ -1809,28 +2092,52 @@ pub(crate) fn search_with_vector(
     }
     cands.retain(|p, _| records.contains_key(p));
 
-    // Exact normalized title check + token-boundary title-phrase check against fetched hits.
+    // Exact source_id/stem, exact normalized title, prefix match, and hub/degree metadata.
     let mut any_exact_title_or_phrase = false;
+    let mut any_structural_prefix = false;
+    let is_single_token_query = is_single_non_stopword_token(term).is_some();
     for (&proposal, cand) in cands.iter_mut() {
         if let Some(rec) = records.get(&proposal) {
+            cand.canonical_hub = is_canonical_hub(rec.source_id.as_deref());
+            cand.in_degree = graph.in_degree(rec.note);
+
+            if is_exact_source_id_match(term, rec.source_id.as_deref()) {
+                cand.exact_id = true;
+                cand.exact_lookup = true;
+            }
             if is_exact_title_match(term, &rec.title) {
                 cand.exact_title = true;
                 cand.title_phrase = true;
                 any_exact_title_or_phrase = true;
+                if parsed_ident.as_ref().is_some_and(|id| id.is_whole_query)
+                    || is_single_token_query
+                {
+                    cand.exact_id = true;
+                    cand.exact_lookup = true;
+                }
             } else if is_title_phrase_match(term, &rec.title) {
                 cand.title_phrase = true;
                 any_exact_title_or_phrase = true;
+            }
+            if is_title_prefix_match(term, &rec.title)
+                || is_slug_prefix_match(term, rec.source_id.as_deref())
+            {
+                cand.title_or_slug_prefix = true;
+                cand.title_phrase = true;
+                any_structural_prefix = true;
             }
         }
     }
 
     // Track `strict_lexical_voted` (#3621 item 4):
-    // True iff strict AND FTS5, exact-lookup, verified identifier, or exact-title/title-phrase arm returned hits.
+    // True iff strict AND FTS5, exact-lookup, verified identifier, structural prefix, or exact-title/title-phrase arm returned hits.
     // OR-fallback does NOT count!
     let strict_lexical_voted = lex.strict_and_count > 0
         || slug_match.is_some()
+        || !structural_matches.is_empty()
         || !ident_match_set.is_empty()
-        || any_exact_title_or_phrase;
+        || any_exact_title_or_phrase
+        || any_structural_prefix;
 
     // Compute RRF scores.
     for cand in cands.values_mut() {
@@ -1841,14 +2148,23 @@ pub(crate) fn search_with_vector(
         if let Some(b_rank) = cand.lexical_rank {
             rrf += BM25_WEIGHT / (RRF_K + b_rank as f64);
         }
-        // Only apply lexical/title-phrase/identifier boosts when `strict_lexical_voted` is true.
+        // Only apply lexical/title-phrase/identifier/hub boosts when `strict_lexical_voted` is true.
         // When false (paraphrase / cross-lingual vector-only queries), preserve pure bge-m3 order!
         if strict_lexical_voted {
             if cand.title_phrase {
                 rrf += 0.35 / RRF_K;
             }
+            if cand.title_or_slug_prefix {
+                rrf += 0.55 / RRF_K;
+            }
             if cand.ident_verified {
                 rrf += 0.75 / RRF_K;
+            }
+            if cand.canonical_hub {
+                rrf += 0.25 / RRF_K;
+            }
+            if cand.in_degree > 0 {
+                rrf += ((cand.in_degree as f64).ln_1p() / 4.0) * (0.30 / RRF_K);
             }
         }
         if cand.exact_lookup {
@@ -1861,10 +2177,13 @@ pub(crate) fn search_with_vector(
 
     let mut ordered: Vec<(i64, Cand)> = cands.into_iter().collect();
     ordered.sort_by(|(pa, a), (pb, b)| {
-        // Structural promotion tiers: exact_lookup > exact_title > RRF score > raw cosine > proposal ASC.
-        b.exact_lookup
-            .cmp(&a.exact_lookup)
+        // Structural promotion tiers:
+        // exact_id > exact_lookup > exact_title > title_or_slug_prefix > ident_verified > RRF > lexical_rank ASC > raw cosine > approved_ms DESC > proposal ASC.
+        b.exact_id
+            .cmp(&a.exact_id)
+            .then_with(|| b.exact_lookup.cmp(&a.exact_lookup))
             .then_with(|| b.exact_title.cmp(&a.exact_title))
+            .then_with(|| b.title_or_slug_prefix.cmp(&a.title_or_slug_prefix))
             .then_with(|| {
                 if strict_lexical_voted {
                     b.ident_verified.cmp(&a.ident_verified)
@@ -1874,9 +2193,19 @@ pub(crate) fn search_with_vector(
             })
             .then_with(|| b.rrf.total_cmp(&a.rrf))
             .then_with(|| {
+                a.lexical_rank
+                    .unwrap_or(usize::MAX)
+                    .cmp(&b.lexical_rank.unwrap_or(usize::MAX))
+            })
+            .then_with(|| {
                 b.cosine
                     .unwrap_or(-1.0)
                     .total_cmp(&a.cosine.unwrap_or(-1.0))
+            })
+            .then_with(|| {
+                let ma = records.get(pa).map_or(0, |r| r.approved_ms);
+                let mb = records.get(pb).map_or(0, |r| r.approved_ms);
+                mb.cmp(&ma)
             })
             .then_with(|| pa.cmp(pb))
     });
@@ -1892,7 +2221,7 @@ pub(crate) fn search_with_vector(
             .is_some_and(|c| c >= HIGH_VECTOR_COSINE_THRESHOLD)
         {
             Evidence::HighVectorMatch
-        } else if cand.strict_and || cand.ident_verified {
+        } else if cand.strict_and || cand.ident_verified || cand.title_or_slug_prefix {
             Evidence::KeywordExact
         } else {
             Evidence::WeakSemantic
@@ -1901,9 +2230,12 @@ pub(crate) fn search_with_vector(
 
         let (snippet, best_chunk_span) =
             if let (Some(cidx), Some(matrix)) = (cand.best_chunk_idx, matrix_ref) {
-                if let Some(chunk) = matrix.chunks.get(cidx) {
+                if let Some(chunk) = matrix.chunks.get(cidx)
+                    && let Some(chunk_slice) =
+                        slice_body_span(&rec.body, chunk.byte_start, chunk.byte_end)
+                {
                     (
-                        chunk_snippet(&chunk.heading, &chunk.text, &snippet_terms),
+                        chunk_snippet(&chunk.heading, chunk_slice, &snippet_terms),
                         Some((chunk.byte_start, chunk.byte_end)),
                     )
                 } else {
@@ -1926,7 +2258,7 @@ pub(crate) fn search_with_vector(
             source_revision: rec.source_revision.clone(),
             approved_ms: rec.approved_ms,
             ranking: Ranking {
-                exact_id: false,
+                exact_id: cand.exact_id,
                 lexical_rank: cand.lexical_rank.map(|r| r + 1),
                 semantic_rank: cand.semantic_rank.map(|r| r + 1),
                 reciprocal_rank_score: cand.rrf,
@@ -2049,10 +2381,14 @@ pub(crate) fn search_with_vector(
                 semantic_rank: vec_best.get(&nb_proposal).map(|&(_, _, r)| r),
                 cosine: nb_cos,
                 best_chunk_idx: nb_chunk,
+                exact_id: false,
                 exact_lookup: false,
                 ident_verified: false,
                 exact_title: false,
+                title_or_slug_prefix: false,
                 title_phrase: false,
+                canonical_hub: false,
+                in_degree: 0,
                 rrf: last_rrf * 0.9,
             };
             if let Some(rec) = records.get(&nb_proposal) {

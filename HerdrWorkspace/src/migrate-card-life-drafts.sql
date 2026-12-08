@@ -1,6 +1,6 @@
 BEGIN IMMEDIATE;
 -- Track outbound non-email `draft` cards alongside `choices` cards in `bot_cards` (`bots/card_life.rs`).
--- Version 126, after 125 (`helpers.is_review`).
+-- Version 127, after 126 (`migrate-note-chunk-trim`).
 CREATE TABLE bot_cards_new (
   id INTEGER PRIMARY KEY,
   bot TEXT NOT NULL,
@@ -24,5 +24,5 @@ DROP TABLE bot_cards;
 ALTER TABLE bot_cards_new RENAME TO bot_cards;
 CREATE INDEX IF NOT EXISTS bot_cards_open ON bot_cards (state, bot);
 CREATE INDEX IF NOT EXISTS bot_cards_posted ON bot_cards (posted_ms);
-PRAGMA user_version = 126;
+PRAGMA user_version = 127;
 COMMIT;

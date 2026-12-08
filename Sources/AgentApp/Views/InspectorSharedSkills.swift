@@ -14,7 +14,18 @@ struct InspectorTag: View {
 }
 
 struct InspectorSharedSkills: View {
-    @EnvironmentObject private var store: AppStore
+    let server: HerdrServer
+    var showsManageLink = true
+
+    var body: some View {
+        StoreAware { relay in
+            InspectorSharedSkillsBody(store: relay.store, server: server, showsManageLink: showsManageLink)
+        }
+    }
+}
+
+private struct InspectorSharedSkillsBody: View {
+    let store: AppStore
     let server: HerdrServer
     var showsManageLink = true
     @State private var library: HerdrSkillLibrary?

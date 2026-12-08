@@ -1,7 +1,18 @@
 import SwiftUI
 
 struct GoalStatusView: View {
-    @EnvironmentObject private var store: AppStore
+    let bot: Bot
+    let goal: ChatGoal
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            GoalStatusViewBody(store: relay.store, bot: bot, goal: goal)
+        }
+    }
+}
+
+private struct GoalStatusViewBody: View {
+    let store: AppStore
     let bot: Bot
     let goal: ChatGoal
 
@@ -92,7 +103,18 @@ struct GoalStatusView: View {
 }
 
 private struct GoalActions: View {
-    @EnvironmentObject private var store: AppStore
+    let bot: Bot
+    let goal: ChatGoal
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            GoalActionsBody(store: relay.store, bot: bot, goal: goal)
+        }
+    }
+}
+
+private struct GoalActionsBody: View {
+    let store: AppStore
     let bot: Bot
     let goal: ChatGoal
 

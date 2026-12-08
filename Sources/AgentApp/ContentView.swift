@@ -13,6 +13,7 @@ struct ContentView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
     @Environment(\.controlActiveState) private var windowActivity
+    @StateObject private var warmPool = WarmBotPoolController()
     @State private var readingWindow = UUID()
     @State private var pendingCommand: AppCommand?
     private struct DecisionTerminal: Identifiable {
@@ -48,14 +49,14 @@ struct ContentView: View {
     }
 
     @ViewBuilder private func inspector<Panel: View>(@ViewBuilder details: () -> Panel) -> some View {
-        let showingTerminal = store.inspectorTerminal != nil
+        let showingTerminal = store.workspaceSelection.hasShowingTerminal
         ZStack {
             details()
                 .environment(\.inspectorVisible, !showingTerminal)
                 .opacity(showingTerminal ? 0 : 1)
                 .allowsHitTesting(!showingTerminal)
                 .accessibilityHidden(showingTerminal)
-            if let request = store.inspectorTerminal {
+            if showingTerminal, let request = store.inspectorTerminal {
                 WorkspaceTerminals(request: request, docked: true)
                     .id(request.id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -65,60 +66,58 @@ struct ContentView: View {
     }
 
     private func workspace(detailsVisible: Bool, compact: Bool) -> some View {
+        let selection = store.workspaceSelection
         let sidebarHidden = compact ? store.compactPane != .sidebar : store.sidebarHidden
+        let hasDetail = selection.hasDetail
+        let inspectorPresented = selection.hasInspector && detailsVisible
+        let botInspectorVisible = inspectorPresented && selection.isBotInspectorActive
         // App commands and pane buttons own the preference. A split view can report
         // a temporary collapse while resizing, even after the window has widened.
         return NavigationSplitView(columnVisibility: .constant(sidebarHidden ? .detailOnly : .all)) {
-            SidebarView(selection: $store.selectedBot, belowWorkflowBar: sampleBot != nil, isVisible: !sidebarHidden)
+            SidebarView(selection: .constant(nil), belowWorkflowBar: selection.hasSampleBot, isVisible: !sidebarHidden)
                 .navigationSplitViewColumnWidth(min: SidebarMetrics.width.min, ideal: SidebarMetrics.width.ideal, max: SidebarMetrics.width.max)
                 .background(SidebarWidthClamp())
                 .disabled(store.storeRestoreOffer != nil)
                 .toolbar(removing: .sidebarToggle).ignoresSafeArea(.container, edges: .top)
         } detail: {
-            Group {
-                if store.showOnlyAttention {
-                    let hasInspector = store.selectedGroup != nil || store.selectedBot != nil || store.inspectorTerminal != nil
-                    WorkspaceActivityView(attentionOnly: true)
-                        .frame(minWidth: ChromeMetrics.chatWidthWithInspector)
-                        .rightColumn(isPresented: hasInspector && detailsVisible, expandable: store.inspectorTerminal != nil) {
-                            inspector {
-                                if let group = store.selectedGroup { GroupInfoPanel(group: group) }
-                                else if let bot = store.selectedBot { InfoPanel(bot: bot) }
-                            }
-                        }
-                } else if let group = store.selectedGroup {
-                    GroupChatView(group: group, initialDraft: store.drafts.text(for: group.id)).id(group.id).frame(minWidth: ChromeMetrics.chatWidthWithInspector).rightColumn(isPresented: detailsVisible, expandable: store.inspectorTerminal != nil) { inspector { GroupInfoPanel(group: group) } }
-                } else if let bot = store.selectedBot, let helper = store.openHerdrHelper, helper.botID == bot.id {
-                    // One of the bot's helper agents, read-only, in place of its chat.
-                    Group {
-                        if let native = helper.native {
-                            NativeSessionView(bot: bot, selection: helper, native: native)
-                        } else {
-                            HerdrHelperView(bot: bot, selection: helper)
-                        }
-                    }.id(helper).frame(minWidth: ChromeMetrics.chatWidthWithInspector)
-                        .rightColumn(isPresented: detailsVisible, expandable: store.inspectorTerminal != nil) { inspector { InfoPanel(bot: bot) } }
-                } else if let bot = store.selectedBot {
-                    ChatView(bot: bot, initialDraft: store.drafts.text(for: bot.id)).frame(minWidth: ChromeMetrics.chatWidthWithInspector).rightColumn(isPresented: detailsVisible, expandable: store.inspectorTerminal != nil) { inspector { InfoPanel(bot: bot) } }
-                } else {
-                    SetupEmptyState()
-                        .overlay(alignment: .topLeading) {
-                            if sidebarHidden {
-                                HStack {
-                                    ShowSidebarItem()
-                                    Spacer()
+            VStack(spacing: 0) {
+                Group {
+                    if hasDetail {
+                        WorkspaceDetailContent(warmPool: warmPool)
+                            .frame(minWidth: ChromeMetrics.chatWidthWithInspector)
+                            .rightColumn(isPresented: inspectorPresented, expandable: selection.hasShowingTerminal) {
+                                inspector {
+                                    WorkspaceInspectorContent(warmPool: warmPool, detailsVisible: detailsVisible)
                                 }
-                                .padding(.horizontal, ChromeMetrics.headerPadding)
-                                .frame(height: ChromeMetrics.titleRow)
-                                .windowDragStrip(probe: "empty_strip")
                             }
-                        }
+                    } else {
+                        SetupEmptyState()
+                            .overlay(alignment: .topLeading) {
+                                if sidebarHidden {
+                                    HStack {
+                                        ShowSidebarItem()
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, ChromeMetrics.headerPadding)
+                                    .frame(height: ChromeMetrics.titleRow)
+                                    .windowDragStrip(probe: "empty_strip")
+                                }
+                            }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if !store.chatSSHLoginRequests.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(store.chatSSHLoginRequests) { server in ChatSSHLoginBar(server: server) }
+                    }
+                    .layoutPriority(1)
                 }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 0) {
-                    ForEach(store.chatSSHLoginRequests) { server in ChatSSHLoginBar(server: server) }
-                }
+            .onChange(of: botInspectorVisible) { _, visible in
+                if !visible { warmPool.setInspectorVisible(false) }
+            }
+            .onChange(of: hasDetail) { _, active in
+                if !active { warmPool.deactivateAll() }
             }
             .disabled(store.storeRestoreOffer != nil).ignoresSafeArea(.container, edges: .top)
             .overlay(alignment: .top) { StoreRestorePrompt() }
@@ -127,7 +126,7 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let bot = sampleBot {
+            if store.workspaceSelection.hasSampleBot, let bot = sampleBot {
                 SampleWorkflowTabs(bot: bot, previewColorScheme: $previewColorScheme)
                     .padding(.leading, ChromeMetrics.lightsClearance)
                     .padding(.trailing, 12).padding(.vertical, 6)
@@ -151,19 +150,22 @@ struct ContentView: View {
                         if windowActivity == .key { AppCommand.toggleInfo.performWorkspaceAction(in: store, windowWidth: geometry.size.width) }
                     }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Transient network trouble is this line, never the alert below.
+            if let notice = store.connectionNotice { ConnectionNoticeBar(text: notice) { store.dismissError() }.layoutPriority(1) }
         }
         .ignoresSafeArea(.container, edges: .top)
-        .preferredColorScheme(sampleBot == nil ? workspaceColorScheme : previewColorScheme ?? workspaceColorScheme)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            // Transient network trouble is this line, never the alert below.
-            if let notice = store.connectionNotice { ConnectionNoticeBar(text: notice) { store.dismissError() } }
-        }
-        .environment(\.timeZone, store.personDisplayZone)
+        .preferredColorScheme(store.workspaceSelection.hasSampleBot ? (previewColorScheme ?? workspaceColorScheme) : workspaceColorScheme)
+        .environment(\.timeZone, store.workspaceSelection.displayZone)
         .environment(\.appStoreRef, store.storeRef)
+        .environment(\.storeRelay, store.sharedRelay)
         .onChange(of: windowActivity, initial: true) { _, activity in
             store.workspaceFocusChanged(readingWindow, focused: activity == .key)
         }
-        .onDisappear { store.workspaceFocusChanged(readingWindow, focused: false) }
+        .onDisappear {
+            warmPool.tearDownAll()
+            store.workspaceFocusChanged(readingWindow, focused: false)
+        }
         .task { if store.storeRestoreOffer == nil { continueLaunch() } }
         .onChange(of: store.storeRestoreOffer) { _, offer in
             if offer == nil { continueLaunch() }
@@ -203,5 +205,56 @@ struct ContentView: View {
                 Button("OK") { store.dismissError() }
             }
         } message: { Text(store.modalErrorMessage ?? "") }
+    }
+}
+
+private struct WorkspaceDetailContent: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var warmPool: WarmBotPoolController
+
+    var body: some View {
+        let selection = store.workspaceSelection
+        let directActive = selection.hasDirectBot
+        ZStack {
+            if directActive || warmPool.hasChatHosts {
+                SelectionWarmChatPoolRepresentable(controller: warmPool, store: store)
+                    .opacity(directActive ? 1 : 0)
+                    .allowsHitTesting(directActive)
+                    .accessibilityHidden(!directActive)
+            }
+            if selection.showOnlyAttention {
+                WorkspaceActivityView(attentionOnly: true)
+            } else if selection.hasGroup, let group = selection.selectedGroup {
+                GroupChatView(group: group, initialDraft: store.drafts.text(for: group.id)).id(group.id)
+            } else if selection.hasActiveHelper, let bot = selection.selectedBot, let helper = selection.openHerdrHelper {
+                // One of the bot's helper agents, read-only, in place of its chat.
+                Group {
+                    if let native = helper.native {
+                        NativeSessionView(bot: bot, selection: helper, native: native)
+                    } else {
+                        HerdrHelperView(bot: bot, selection: helper)
+                    }
+                }.id(helper)
+            }
+        }
+    }
+}
+
+private struct WorkspaceInspectorContent: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var warmPool: WarmBotPoolController
+    let detailsVisible: Bool
+
+    var body: some View {
+        let selection = store.workspaceSelection
+        if selection.hasGroup, let group = selection.selectedGroup {
+            GroupInfoPanel(group: group)
+        } else if selection.hasSelectedBot {
+            SelectionWarmInspectorPoolRepresentable(
+                controller: warmPool,
+                store: store,
+                detailsVisible: detailsVisible
+            )
+        }
     }
 }

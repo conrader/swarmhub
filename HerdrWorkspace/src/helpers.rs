@@ -1291,6 +1291,39 @@ fn review_tier_with_guard(
     None
 }
 
+/// Resolves `--review` using an explicitly pinned `policy.review` tier first (allowing same-provider
+/// review while still enforcing banned-model, Opus, quota, tool-review, AG-Claude-tight, and fit checks),
+/// falling back to cross-provider `review_tier_with_guard` if `pinned` is unset or unsafe/unavailable.
+#[allow(clippy::too_many_arguments)]
+fn review_tier_with_policy(
+    pinned: Option<&Tier>,
+    author: Option<&str>,
+    allowed: &[Tier],
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    out: &[(String, i64)],
+    tool_review: bool,
+    ag_claude_tight: bool,
+    ag_discovered: Option<&[String]>,
+) -> Option<Tier> {
+    if let Some(pinned) = pinned
+        && let Some(resolved) = safe_review_candidate(pinned, templates, catalog, out, tool_review)
+        && !(ag_claude_tight && is_antigravity_claude(&resolved, templates, catalog))
+    {
+        return Some(resolved);
+    }
+    review_tier_with_guard(
+        author,
+        allowed,
+        templates,
+        catalog,
+        out,
+        tool_review,
+        ag_claude_tight,
+        ag_discovered,
+    )
+}
+
 /// True when `out` (from `quota_fallback::out_of_quota`) contains an Antigravity Claude quota-pool entry.
 fn is_antigravity_claude_out(out: &[(String, i64)]) -> bool {
     out.iter().any(|(provider, _)| {
@@ -1544,11 +1577,14 @@ async fn start(
             template: m.template.clone(),
             model: m.model.clone(),
         }));
+        let pinned_review = loaded_policy.as_ref().and_then(|p| p.review.as_ref());
         let needs_ag_discovery = ag_claude_tight
             && !review_every_tool
-            && allowed.iter().any(|t| is_antigravity_claude(t, &templates, &catalog));
+            && (allowed.iter().any(|t| is_antigravity_claude(t, &templates, &catalog))
+                || pinned_review.is_some_and(|t| is_antigravity_claude(t, &templates, &catalog)));
         let ag_discovered = if needs_ag_discovery { discover_ag().await } else { None };
-        reviewer = review_tier_with_guard(
+        reviewer = review_tier_with_policy(
+            pinned_review,
             author.as_deref(),
             &allowed,
             &templates,
@@ -3179,5 +3215,163 @@ mod tests {
         assert!(listed[0].is_review);
         let text = list_text(&listed, Some(6), 60);
         assert!(text.contains("review-1 · review · gemini-4-hydrogen-medium"), "{text}");
+    }
+
+    #[test]
+    fn policy_review_pins_same_provider_and_enforces_safety_guards() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let agy: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-antigravity",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-antigravity"
+        }))
+        .unwrap();
+        let claude: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-claude",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-claude"
+        }))
+        .unwrap();
+        let opencode: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-opencode",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-opencode mini"
+        }))
+        .unwrap();
+        let templates = [agy, codex, claude, opencode];
+
+        let pinned_neon = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "gemini-4-neon-medium".into(),
+        };
+        let codex_gpt5 = Tier {
+            template: "swarmhub-codex".into(),
+            model: "gpt-5.4".into(),
+        };
+        let agy_opus = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "claude-opus-5-5-high".into(),
+        };
+        let agy_sonnet = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "claude-sonnet-5-5-medium".into(),
+        };
+        let opencode_opus = Tier {
+            template: "swarmhub-opencode".into(),
+            model: "anthropic/claude-opus-5-5".into(),
+        };
+        let banned = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "gemini-4-carbon-low".into(),
+        };
+
+        // (a) Explicit policy.review pins --review to swarmhub-antigravity / gemini-4-neon-medium
+        //     even when the author is Google/Gemini (same provider).
+        assert_eq!(
+            review_tier_with_policy(
+                Some(&pinned_neon),
+                Some("google"),
+                &[codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Some(pinned_neon.clone())
+        );
+
+        // (b) Opus or banned review tier in policy.review is downgraded or rejected/fallen back safely.
+        assert_eq!(
+            review_tier_with_policy(
+                Some(&agy_opus),
+                Some("google"),
+                &[codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Some(agy_sonnet)
+        );
+        assert_eq!(
+            review_tier_with_policy(
+                Some(&opencode_opus),
+                Some("google"),
+                &[codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Some(codex_gpt5.clone())
+        );
+        assert_eq!(
+            review_tier_with_policy(
+                Some(&opencode_opus),
+                Some("google"),
+                &[],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            review_tier_with_policy(
+                Some(&banned),
+                Some("google"),
+                &[codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Some(codex_gpt5.clone())
+        );
+        assert_eq!(
+            review_tier_with_policy(
+                Some(&banned),
+                Some("google"),
+                &[],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            None
+        );
+
+        // (c) Unset policy.review (None) preserves existing cross-provider selection.
+        assert_eq!(
+            review_tier_with_policy(
+                None,
+                Some("google"),
+                &[pinned_neon, codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                None,
+            ),
+            Some(codex_gpt5)
+        );
     }
 }

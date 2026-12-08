@@ -6,7 +6,19 @@ import SwiftUI
 /// there. The card goes when the agent moves again. A sign-in runs on the server where it can (`AISignInSheet`), and
 /// the message that waited is sent once it is done; an older server shows the agent's own terminal instead.
 struct HerdrPromptCard: View {
-    @EnvironmentObject private var store: AppStore; @ObservedObject var bot: Bot
+    let bot: Bot
+    var group: GroupChat? = nil
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrPromptCardBody(store: relay.store, bot: bot, group: group)
+        }
+    }
+}
+
+private struct HerdrPromptCardBody: View {
+    let store: AppStore
+    let bot: Bot
     var group: GroupChat? = nil
     @State private var terminal = false
     @State private var signIn: HerdrClient.SignInStart?

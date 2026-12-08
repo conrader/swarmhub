@@ -4,10 +4,21 @@ import SwiftUI
 /// for it, with Undo, "Start fresh agents" and Done; and each change its newest reply asks the person about, with
 /// Apply and Dismiss. Nothing of those is changed until Apply is pressed (`AppStore+HerdrModels.swift`).
 struct HerdrModelChangeCard: View {
-    @EnvironmentObject private var store: AppStore; @ObservedObject var manager: Bot
+    let manager: Bot
+    var proposals: [AppStore.PendingHerdrModel]? = nil
+
+    var body: some View {
+        BotStoreAware(bot: manager) { relay in
+            HerdrModelChangeCardBody(store: relay.store, manager: manager, proposals: proposals)
+        }
+    }
+}
+
+private struct HerdrModelChangeCardBody: View {
+    let store: AppStore
+    let manager: Bot
     var proposals: [AppStore.PendingHerdrModel]?
     @State private var applying: Set<String> = []
-    /// Why Apply did not apply, by request.
     @State private var refused: [String: String] = [:]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -60,9 +71,7 @@ struct HerdrModelChangeCard: View {
 
 /// A change that was applied, in the main bot's chat and in Settings, with its session status, Undo and Done.
 struct HerdrModelRecordRow: View {
-    @EnvironmentObject private var store: AppStore
     let record: AppStore.HerdrModelRecord; let title: String
-    @State private var starting = false
 
     static let caption = "Each bot uses this choice for its next direct reply and keeps its chat history."
     static let undoCaption = "These bots use their previous model choices for their next direct replies."
@@ -75,11 +84,23 @@ struct HerdrModelRecordRow: View {
     }
 
     var body: some View {
+        StoreAware { relay in
+            HerdrModelRecordRowBody(store: relay.store, record: record, title: title)
+        }
+    }
+}
+
+private struct HerdrModelRecordRowBody: View {
+    let store: AppStore
+    let record: AppStore.HerdrModelRecord; let title: String
+    @State private var starting = false
+
+    var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "checkmark.circle.fill").font(.title2).foregroundStyle(.secondary).frame(width: 30, height: 30)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                Text(record.rolloverSummary ?? (record.undo ? Self.undoCaption : Self.caption))
+                Text(record.rolloverSummary ?? (record.undo ? HerdrModelRecordRow.undoCaption : HerdrModelRecordRow.caption))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer()

@@ -61,17 +61,49 @@ struct AvatarStillMark: View, Equatable {
 struct AvatarLiveMark: View, Equatable {
     /// How many live views are on screen (the Mac's `--ui-smoke` reads it).
     @MainActor static var liveViews = 0
+    @Environment(\.botAvatarPauseSignal) private var pauseSignal
+    let type: BotAvatarType; let colourHex: String; let size: CGFloat; let seed: Double
+    let facing: AvatarFacing; let playback: AvatarPlayback
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.type == rhs.type && lhs.colourHex == rhs.colourHex && lhs.size == rhs.size
+            && lhs.seed == rhs.seed && lhs.facing == rhs.facing && lhs.playback == rhs.playback
+    }
+
+    var body: some View {
+        Group {
+            if let pauseSignal {
+                PausedAvatarLiveMark(pauseSignal: pauseSignal, type: type, colourHex: colourHex, size: size, seed: seed, facing: facing, playback: playback)
+            } else {
+                RenderAvatarLiveMark(paused: false, type: type, colourHex: colourHex, size: size, seed: seed, facing: facing, playback: playback)
+            }
+        }
+        .onAppear { Self.liveViews += 1 }
+        .onDisappear { Self.liveViews -= 1 }
+    }
+}
+
+private struct PausedAvatarLiveMark: View {
+    @ObservedObject var pauseSignal: AvatarPauseSignal
+    let type: BotAvatarType; let colourHex: String; let size: CGFloat; let seed: Double
+    let facing: AvatarFacing; let playback: AvatarPlayback
+
+    var body: some View {
+        RenderAvatarLiveMark(paused: pauseSignal.isPaused, type: type, colourHex: colourHex, size: size, seed: seed, facing: facing, playback: playback)
+    }
+}
+
+private struct RenderAvatarLiveMark: View {
+    let paused: Bool
     let type: BotAvatarType; let colourHex: String; let size: CGFloat; let seed: Double
     let facing: AvatarFacing; let playback: AvatarPlayback
 
     var body: some View {
         BotAvatarsKit.BotAvatar(type: type, state: playback.state, size: Double(size), color: BotColor(colourHex),
-                                brightness: 1, saturation: 1, speed: playback.speed, paused: false, seed: seed, shading: .flat, rim: 0,
+                                brightness: 1, saturation: 1, speed: playback.speed, paused: paused, seed: seed, shading: .flat, rim: 0,
                                 interactive: false, jump: playback.jump, gaze: facing.kitGaze, reaction: playback.reaction)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
-            .onAppear { Self.liveViews += 1 }
-            .onDisappear { Self.liveViews -= 1 }
     }
 }
 

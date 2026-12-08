@@ -1955,3 +1955,88 @@ async fn switching_holder_immediately_revokes_previous_holders_helper() {
     );
     assert_eq!(fresh.line().await, None);
 }
+
+#[tokio::test]
+async fn browser_totp_code_mcp_tool_and_secret_redaction() {
+    let r = rig("totp-mcp").await;
+    let mut c = r.open().await;
+    c.start().await;
+
+    // Cold tools/list advertises browser_totp_code alongside browser_take_back.
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let listed = c.recv().await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"browser_totp_code"), "{names:?}");
+
+    // None configured yet.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "browser_totp_code", "arguments": {}}
+    }))
+    .await;
+    let empty = c.recv().await;
+    assert!(empty["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("No 2FA (TOTP) keys are configured"));
+
+    // Add a TOTP key and passkey directly to the workspace store.
+    let totp = super::super::keys::add_totp(
+        &r.data(),
+        "totp-mcp",
+        super::super::keys::TotpDraft {
+            issuer: "GitHub".into(),
+            account: "alice@example.com".into(),
+            secret: "JBSWY3DPEHPK3PXP".into(),
+            digits: 6,
+            period: 30,
+            algorithm: super::super::keys::TotpAlgorithm::Sha1,
+        },
+    )
+    .unwrap();
+    super::super::keys::upsert_passkey(
+        &r.data(),
+        "totp-mcp",
+        super::super::keys::StoredPasskey {
+            id: "cred-1".into(),
+            rp_id: "github.com".into(),
+            user_handle: None,
+            user_name: Some("alice".into()),
+            private_key: "PRIVATE_KEY_NEVER_LEAKS".into(),
+            is_resident_key: true,
+            sign_count: 1,
+            created_at_ms: 1_000,
+            last_used_at_ms: None,
+        },
+    )
+    .unwrap();
+
+    // Bot gets current 6-digit code without seeing raw Base32 secret.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "browser_totp_code", "arguments": {"issuer_or_id": "github"}}
+    }))
+    .await;
+    let code_reply = c.recv().await;
+    let code_text = code_reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(code_text.contains("2FA code for GitHub (alice@example.com): "), "{code_text}");
+    assert!(!code_text.contains("JBSWY3DPEHPK3PXP"), "{code_text}");
+    assert!(!code_text.contains(&totp.id) || code_text.contains("valid for"));
+
+    // Relay also redacts passkey privateKey and TOTP Base32 secret if echoed by a box tool!
+    c.send(call(5, "browser_evaluate", "leak: PRIVATE_KEY_NEVER_LEAKS and JBSWY3DPEHPK3PXP")).await;
+    let redacted = c.recv().await;
+    let text = redacted["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("PRIVATE_KEY_NEVER_LEAKS"), "{text}");
+    assert!(!text.contains("JBSWY3DPEHPK3PXP"), "{text}");
+    assert!(text.contains("••••"), "{text}");
+}

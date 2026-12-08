@@ -2,9 +2,27 @@ import AppKit
 import SwiftUI
 
 struct HerdrRoutinesPanel: View {
-    @EnvironmentObject private var store: AppStore
+    let bot: Bot
+    let server: HerdrServer
+    var inInspector = false
+    var sharedListError: String? = nil
+    var sharedCheckinError: String? = nil
+    var refreshAll = 0
+    var reportConnection: (ScheduleSource, String?) -> Void = { _, _ in }
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrRoutinesPanelBody(store: relay.store, bot: bot, server: server, inInspector: inInspector,
+                                   sharedListError: sharedListError, sharedCheckinError: sharedCheckinError,
+                                   refreshAll: refreshAll, reportConnection: reportConnection)
+        }
+    }
+}
+
+private struct HerdrRoutinesPanelBody: View {
+    let store: AppStore
     @Environment(\.timeZone) private var timeZone
-    @ObservedObject var bot: Bot
+    let bot: Bot
     let server: HerdrServer
     var inInspector = false
     var sharedListError: String?

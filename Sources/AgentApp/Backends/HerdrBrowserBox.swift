@@ -46,7 +46,7 @@ enum BrowserBoxState: Equatable, Sendable {
 
 enum BrowserBox {
     enum Failure: LocalizedError, Equatable {
-        case notOnServer, unknownBot, invalidTicket, importUnsupported, filesUnsupported
+        case notOnServer, unknownBot, invalidTicket, importUnsupported, filesUnsupported, keysUnsupported
         var errorDescription: String? {
             switch self {
             case .notOnServer: BrowserBoxState.unavailable.label
@@ -54,6 +54,7 @@ enum BrowserBox {
             case .invalidTicket: "The server sent an invalid screen link."
             case .importUnsupported: "This server’s SwarmHub is too old to import passwords."
             case .filesUnsupported: "This server’s SwarmHub is too old for Browser Box files."
+            case .keysUnsupported: "This server’s SwarmHub is too old for Browser Box passkeys and 2FA."
             }
         }
     }
@@ -341,6 +342,123 @@ extension HerdrClient {
         }
         guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
         _ = try? JSONDecoder().decode(Deleted.self, from: data)
+    }
+
+    // MARK: Passkeys & 2FA (TOTP)
+
+    enum BrowserBoxTotpAlgorithm: String, CaseIterable, Codable, Sendable {
+        case sha1 = "SHA1"
+        case sha256 = "SHA256"
+        case sha512 = "SHA512"
+
+        var label: String { rawValue }
+    }
+
+    struct BrowserBoxPasskey: Identifiable, Decodable, Equatable, Sendable {
+        let id: String
+        let rpId: String
+        let userName: String?
+        let signCount: Int
+        let createdAtMs: Int64
+        let lastUsedAtMs: Int64?
+
+        var createdAt: Date { Date(timeIntervalSince1970: Double(createdAtMs) / 1000) }
+        var lastUsedAt: Date? { lastUsedAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
+    }
+
+    struct BrowserBoxTotp: Identifiable, Decodable, Equatable, Sendable {
+        let id: String
+        let issuer: String
+        let account: String
+        let digits: Int
+        let period: Int
+        let createdAtMs: Int64
+
+        var createdAt: Date { Date(timeIntervalSince1970: Double(createdAtMs) / 1000) }
+    }
+
+    struct BrowserBoxKeys: Decodable, Equatable, Sendable {
+        let passkeys: [BrowserBoxPasskey]
+        let totp: [BrowserBoxTotp]
+    }
+
+    struct BrowserBoxTotpCode: Decodable, Equatable, Sendable {
+        let id: String
+        let issuer: String
+        let account: String
+        let code: String
+        let secondsRemaining: Int
+        let period: Int
+        let digits: Int
+    }
+
+    private func botKeysPath(_ bot: UUID, _ tail: String = "") -> String {
+        "/api/bots/\(bot.uuidString.lowercased())/browser-box\(tail)"
+    }
+
+    private func keysCall<T: Decodable>(_ request: URLRequest) async throws -> T {
+        let (data, status) = try await raw(request)
+        if status == 404 {
+            if let problem = try? JSONDecoder().decode(BoxProblem.self, from: data) {
+                throw Failure.http(404, problem.error)
+            }
+            throw BrowserBox.Failure.keysUnsupported
+        }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return try JSONDecoder().decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
+    }
+
+    func browserBoxKeys(bot: UUID) async throws -> BrowserBoxKeys {
+        try await keysCall(request(botKeysPath(bot, "/keys"), method: "GET", body: nil))
+    }
+
+    func deleteBrowserBoxPasskey(bot: UUID, credentialId: String) async throws {
+        struct Deleted: Decodable { let deleted: Bool? }
+        let encoded = Self.encodedBoxFileName(credentialId)
+        let _: Deleted = try await keysCall(request(botKeysPath(bot, "/passkeys/\(encoded)"), method: "DELETE", body: nil))
+    }
+
+    func addBrowserBoxTotpUri(bot: UUID, uri: String) async throws -> BrowserBoxTotp {
+        let body = try JSONSerialization.data(withJSONObject: ["uri": uri])
+        return try await keysCall(request(botKeysPath(bot, "/totp"), method: "POST", body: body))
+    }
+
+    func addBrowserBoxTotp(
+        bot: UUID,
+        issuer: String,
+        account: String,
+        secret: String,
+        digits: Int = 6,
+        period: Int = 30,
+        algorithm: BrowserBoxTotpAlgorithm = .sha1
+    ) async throws -> BrowserBoxTotp {
+        let payload: [String: Any] = [
+            "issuer": issuer,
+            "account": account,
+            "secret": secret,
+            "digits": digits,
+            "period": period,
+            "algorithm": algorithm.rawValue
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await keysCall(request(botKeysPath(bot, "/totp"), method: "POST", body: body))
+    }
+
+    func deleteBrowserBoxTotp(bot: UUID, totpId: String) async throws {
+        struct Deleted: Decodable { let deleted: Bool? }
+        let encoded = Self.encodedBoxFileName(totpId)
+        let _: Deleted = try await keysCall(request(botKeysPath(bot, "/totp/\(encoded)"), method: "DELETE", body: nil))
+    }
+
+    func browserBoxTotpCode(bot: UUID, totpId: String) async throws -> BrowserBoxTotpCode {
+        let encoded = Self.encodedBoxFileName(totpId)
+        return try await keysCall(request(botKeysPath(bot, "/totp/\(encoded)/code"), method: "GET", body: nil))
+    }
+
+    func typeBrowserBoxTotpCode(bot: UUID, totpId: String) async throws {
+        struct Typed: Decodable { let typed: Bool? }
+        let encoded = Self.encodedBoxFileName(totpId)
+        let _: Typed = try await keysCall(request(botKeysPath(bot, "/totp/\(encoded)/type"), method: "POST", body: Data("{}".utf8)))
     }
 }
 

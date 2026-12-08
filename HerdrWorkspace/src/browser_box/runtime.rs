@@ -691,18 +691,23 @@ impl Runtime {
     /// on the same Docker endpoint as `exec`. Dropping the child kills the CLI; a `run -i` container outlives
     /// that, so the caller removes it too.
     pub(crate) fn spawn(&self, args: Vec<OsString>) -> std::io::Result<tokio::process::Child> {
+        self.exec_interactive_command(&args).spawn()
+    }
+
+    /// Builds an interactive stdio command targeting this runtime's Docker endpoint.
+    pub(crate) fn exec_interactive_command(&self, args: &[OsString]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.program);
         command.env_remove(crate::TOKEN_ENV);
         if let Some(target) = &self.target {
             target.select(&mut command);
         }
         command
-            .args(&args)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        command
     }
 
     async fn exec_full(

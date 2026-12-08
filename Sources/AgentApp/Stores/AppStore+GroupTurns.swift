@@ -53,10 +53,10 @@ extension AppStore {
         let activeBackend: any AgentBackend
         do { activeBackend = try backend(for: bot) } catch { group.messages.append(ChatMessage(role: .system, content: "\(bot.name) was skipped: \(error.localizedDescription)")); return nil }
         let assistant: ChatMessage
-        let priorMetadata = row?.metadata
-        if let row {
-            assistant = row; row.isStreaming = true; row.turnState = .incomplete
-            [TurnKey.why, TurnKey.ambiguous, TurnKey.retry, TurnKey.end].forEach { row.metadata[$0] = nil }
+        let priorReply = row.map(ReplySnapshot.init)
+        if let row, let priorReply {
+            assistant = row
+            priorReply.prepareForRetry(row)
         } else {
             assistant = ChatMessage(role: .assistant, content: "", isStreaming: true, metadata: [TurnKey.forUser: trigger.id.uuidString], authorID: bot.id, turnState: .incomplete)
             group.messages.append(assistant)
@@ -67,8 +67,13 @@ extension AppStore {
             turn.awaitingSteerCapability = (activeBackend as? HerdrBackend)?.steers == true
         }
         objectWillChange.send()
-        saveNow()
+        let saveFailure = saveNow()
         if turns.saveFailing {
+            if let row, let priorReply {
+                let error = BackendError.unavailable("Could not save this message in chat history. \(saveFailure ?? "Could not save chat.")")
+                restoreRefusedGroupRetry(row, snapshot: priorReply, failure: error, bot: bot, in: group, token: token)
+                return nil
+            }
             assistant.isStreaming = false
             assistant.turnState = .notSent
             assistant.metadata[TurnKey.why] = "could not save chat"
@@ -116,8 +121,8 @@ extension AppStore {
                     messages: messages, current: trigger.id, userName: userName)
             }
             if let failure = saveBeforeSending() {
-                if let row, let priorMetadata {
-                    restoreRefusedRetry(row, metadata: priorMetadata, failure: failure, bot: bot, in: group)
+                if let row, let priorReply {
+                    restoreRefusedGroupRetry(row, snapshot: priorReply, failure: failure, bot: bot, in: group, token: token)
                     return nil
                 }
                 throw failure
@@ -142,6 +147,14 @@ extension AppStore {
         groupReplyArrived(reply, state: outcome.state, from: bot, in: group)
         objectWillChange.send(); save()
         return outcome
+    }
+
+    private func restoreRefusedGroupRetry(_ row: ChatMessage, snapshot: ReplySnapshot, failure: BackendError, bot: Bot, in group: GroupChat, token: UUID) {
+        restoreRefusedRetry(row, snapshot: snapshot, failure: failure, bot: bot, in: group)
+        if runningTurns[group.id]?.token == token { group.activeMemberID = nil }
+        if let turn = turn(token: token) { turn.botID = nil; turn.backend = nil }
+        setSteerAvailable(false, token: token)
+        objectWillChange.send()
     }
 
     func groupReplyArrived(_ reply: ChatMessage, state: TurnState, from bot: Bot, in group: GroupChat) {
