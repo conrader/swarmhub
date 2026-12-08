@@ -252,7 +252,12 @@ struct BrowserBoxKeysSheet: View {
         .task {
             await keys.refresh()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled else { break }
                 let tickNow = Date()
                 now = tickNow
                 await keys.tick(now: tickNow)

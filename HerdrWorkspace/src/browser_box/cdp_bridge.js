@@ -149,6 +149,8 @@ class WsParser {
 function connectWs(port, urlPath) {
   return new Promise((resolve, reject) => {
     const key = crypto.randomBytes(16).toString("base64");
+    let settled = false;
+    let timer = null;
     const socket = net.connect({ host: "127.0.0.1", port }, () => {
       socket.write(
         [
@@ -163,21 +165,47 @@ function connectWs(port, urlPath) {
         ].join("\r\n"),
       );
     });
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      socket.off("data", onData);
+      socket.off("error", onError);
+      socket.off("close", onClose);
+      socket.off("end", onEnd);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      socket.destroy();
+      reject(err);
+    };
+    const onError = (err) => fail(err);
+    const onClose = () => fail(new Error("WebSocket upgrade closed before handshake completed"));
+    const onEnd = () => fail(new Error("WebSocket upgrade ended before handshake completed"));
+    timer = setTimeout(() => {
+      fail(new Error("WebSocket upgrade handshake timed out"));
+    }, 5000);
     let headBuf = Buffer.alloc(0);
     const onData = (chunk) => {
       headBuf = Buffer.concat([headBuf, chunk]);
       const idx = headBuf.indexOf("\r\n\r\n");
       if (idx < 0) return;
-      socket.off("data", onData);
       const firstLine = headBuf.subarray(0, idx).toString("utf8").split("\r\n")[0] || "";
       if (!firstLine.includes(" 101 ")) {
-        socket.destroy();
-        return reject(new Error(`WebSocket upgrade failed: ${firstLine}`));
+        return fail(new Error(`WebSocket upgrade failed: ${firstLine}`));
       }
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve({ socket, leftover: headBuf.subarray(idx + 4) });
     };
     socket.on("data", onData);
-    socket.on("error", reject);
+    socket.on("error", onError);
+    socket.on("close", onClose);
+    socket.on("end", onEnd);
   });
 }
 

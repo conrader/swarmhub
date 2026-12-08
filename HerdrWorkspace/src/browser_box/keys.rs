@@ -472,8 +472,10 @@ pub(crate) fn load(data: &Path, bot: &str) -> BotKeysStore {
 fn write_atomic(data: &Path, bot: &str, store: &BotKeysStore) -> io::Result<()> {
     let path = file_path(data, bot).map_err(io::Error::other)?;
     let dir = data.join(DIR);
-    if !dir.exists() {
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    match fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
     }
     let bytes = serde_json::to_vec_pretty(store).map_err(io::Error::other)?;
     // NamedTempFile is created with mode 0600; persisting keeps 0600 atomically.
@@ -949,10 +951,9 @@ impl WebAuthnCoordinator {
                         .pointer("/result/authenticatorId")
                         .and_then(Value::as_str)
                         .map(str::to_owned)
+                        && let Some(s) = self.sessions.get_mut(&session_id)
                     {
-                        if let Some(s) = self.sessions.get_mut(&session_id) {
-                            s.authenticator_id = Some(auth_id.clone());
-                        }
+                        s.authenticator_id = Some(auth_id.clone());
                         let persisted = load(&self.data, &self.bot).passkeys;
                         for cred in &persisted {
                             out.push(self.add_credential_msg(&session_id, &auth_id, cred));
@@ -987,20 +988,7 @@ impl WebAuthnCoordinator {
                         batch.candidates.push((session_id, visible, focused));
                         batch.remaining = batch.remaining.saturating_sub(1);
                         if batch.remaining == 0 {
-                            let chosen = batch
-                                .candidates
-                                .iter()
-                                .find(|(_, vis, foc)| *vis && *foc)
-                                .or_else(|| batch.candidates.iter().find(|(_, vis, _)| *vis))
-                                .map(|(sid, _, _)| sid.clone())
-                                .unwrap_or(batch.fallback);
-                            let (tid, tmsg) = self.send_cmd(
-                                Some(&chosen),
-                                "Input.insertText",
-                                json!({ "text": batch.code }),
-                            );
-                            self.pending.insert(tid, PendingRequest::TypeTotp(batch.reply));
-                            out.push(tmsg);
+                            self.finalize_focus_probe_batch(batch, &mut out);
                         } else {
                             self.probes.insert(batch_id, batch);
                         }
@@ -1062,6 +1050,29 @@ impl WebAuthnCoordinator {
                     self.sessions.remove(sid);
                     self.session_order.retain(|s| s != sid);
                     self.known_replayed.remove(sid);
+                    let mut affected_batches = Vec::new();
+                    self.pending.retain(|_, req| {
+                        if let PendingRequest::ProbeFocus {
+                            batch_id,
+                            session_id,
+                        } = req
+                            && session_id == sid
+                        {
+                            affected_batches.push(*batch_id);
+                            return false;
+                        }
+                        true
+                    });
+                    for batch_id in affected_batches {
+                        if let Some(mut batch) = self.probes.remove(&batch_id) {
+                            batch.remaining = batch.remaining.saturating_sub(1);
+                            if batch.remaining == 0 {
+                                self.finalize_focus_probe_batch(batch, &mut out);
+                            } else {
+                                self.probes.insert(batch_id, batch);
+                            }
+                        }
+                    }
                 }
             }
             "WebAuthn.credentialAdded" => {
@@ -1231,6 +1242,54 @@ impl WebAuthnCoordinator {
             }
         }
         out
+    }
+
+    fn finalize_focus_probe_batch(&mut self, batch: FocusProbeBatch, out: &mut Vec<Value>) {
+        let chosen = batch
+            .candidates
+            .iter()
+            .find(|(sid, vis, foc)| *vis && *foc && self.sessions.contains_key(sid))
+            .or_else(|| {
+                batch
+                    .candidates
+                    .iter()
+                    .find(|(sid, vis, _)| *vis && self.sessions.contains_key(sid))
+            })
+            .map(|(sid, _, _)| sid.clone())
+            .or_else(|| {
+                self.sessions
+                    .contains_key(&batch.fallback)
+                    .then_some(batch.fallback)
+            })
+            .or_else(|| {
+                batch
+                    .candidates
+                    .iter()
+                    .map(|(sid, _, _)| sid)
+                    .find(|sid| self.sessions.contains_key(*sid))
+                    .cloned()
+            })
+            .or_else(|| {
+                self.session_order
+                    .iter()
+                    .rev()
+                    .find(|sid| self.sessions.contains_key(*sid))
+                    .cloned()
+            });
+        let Some(chosen) = chosen else {
+            let _ = batch
+                .reply
+                .send(Err("No browser tab is currently open in the Browser Box.".into()));
+            return;
+        };
+        let (tid, tmsg) = self.send_cmd(
+            Some(&chosen),
+            "Input.insertText",
+            json!({ "text": batch.code }),
+        );
+        self.pending
+            .insert(tid, PendingRequest::TypeTotp(batch.reply));
+        out.push(tmsg);
     }
 
     fn fail_pending(&mut self, reason: &str) {

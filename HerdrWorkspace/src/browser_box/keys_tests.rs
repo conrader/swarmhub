@@ -454,3 +454,118 @@ async fn live_websocket_cdp_attaches_and_persists_new_passkeys() {
     handle.type_totp("123456".into()).await.unwrap();
     drop(handle);
 }
+
+#[test]
+fn tab_detach_mid_focus_probe_finalizes_batch_without_leaking() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coord = WebAuthnCoordinator::new(dir.path().to_path_buf(), "ana".into());
+
+    coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://one.example"}}
+    }));
+    coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S2", "targetInfo": {"targetId": "T2", "type": "page", "url": "https://two.example"}}
+    }));
+
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let probes = coord.on_command(CoordinatorCmd::TypeTotp {
+        code: "654321".into(),
+        reply: tx,
+    });
+    assert_eq!(probes.len(), 2);
+    let s1_probe_id = probes[0]["id"].as_u64().unwrap();
+
+    // S1 responds first (not visible/focused), batch still waits on S2.
+    let mid = coord.on_cdp_message(&json!({
+        "id": s1_probe_id,
+        "result": {"result": {"value": {"visible": false, "focused": false}}}
+    }));
+    assert!(mid.is_empty());
+    assert_eq!(coord.probes.len(), 1);
+
+    // S2 detaches before responding to its probe -> batch finalizes immediately onto S1.
+    let after_detach = coord.on_cdp_message(&json!({
+        "method": "Target.detachedFromTarget",
+        "params": {"sessionId": "S2"}
+    }));
+    assert_eq!(after_detach.len(), 1);
+    assert_eq!(after_detach[0]["method"], "Input.insertText");
+    assert_eq!(after_detach[0]["sessionId"], "S1");
+    assert_eq!(after_detach[0]["params"]["text"], "654321");
+    assert!(coord.probes.is_empty());
+    assert!(!coord
+        .pending
+        .values()
+        .any(|req| matches!(req, PendingRequest::ProbeFocus { .. })));
+
+    let insert_id = after_detach[0]["id"].as_u64().unwrap();
+    coord.on_cdp_message(&json!({"id": insert_id, "result": {}}));
+    assert!(matches!(rx.try_recv(), Ok(Ok(()))));
+
+    // If all tabs detach mid-probe, the batch resolves immediately with an error.
+    coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S3", "targetInfo": {"targetId": "T3", "type": "page", "url": "https://three.example"}}
+    }));
+    let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+    let probes2 = coord.on_command(CoordinatorCmd::TypeTotp {
+        code: "111222".into(),
+        reply: tx2,
+    });
+    assert_eq!(probes2.len(), 2);
+    coord.on_cdp_message(&json!({
+        "method": "Target.detachedFromTarget",
+        "params": {"sessionId": "S1"}
+    }));
+    coord.on_cdp_message(&json!({
+        "method": "Target.detachedFromTarget",
+        "params": {"sessionId": "S3"}
+    }));
+    assert!(coord.probes.is_empty());
+    assert!(coord.pending.values().all(|req| !matches!(req, PendingRequest::ProbeFocus { .. })));
+    assert!(matches!(rx2.try_recv(), Ok(Err(_))));
+}
+
+#[test]
+fn add_virtual_auth_response_for_detached_session_does_not_replay_or_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    upsert_passkey(
+        data,
+        "ana",
+        StoredPasskey {
+            id: "cred-existing".into(),
+            rp_id: "stripe.com".into(),
+            user_handle: Some("dXNlcjE=".into()),
+            user_name: Some("ana@example.com".into()),
+            private_key: "EXISTING_PKCS8_KEY".into(),
+            is_resident_key: true,
+            sign_count: 1,
+            created_at_ms: 1000,
+            last_used_at_ms: None,
+        },
+    )
+    .unwrap();
+
+    let mut coord = WebAuthnCoordinator::new(data.to_path_buf(), "ana".into());
+    let msgs = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://stripe.com/login"}}
+    }));
+    let add_auth_id = msgs[1]["id"].as_u64().unwrap();
+
+    // Tab detaches before WebAuthn.addVirtualAuthenticator response arrives.
+    coord.on_cdp_message(&json!({
+        "method": "Target.detachedFromTarget",
+        "params": {"sessionId": "S1"}
+    }));
+
+    let replay = coord.on_cdp_message(&json!({
+        "id": add_auth_id,
+        "result": {"authenticatorId": "auth-detached"}
+    }));
+    assert!(replay.is_empty());
+    assert!(coord.known_replayed.is_empty());
+}
