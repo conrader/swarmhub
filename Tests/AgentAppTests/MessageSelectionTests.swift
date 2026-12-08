@@ -418,6 +418,19 @@ struct MessageSelectionTests {
         #expect(selection.handle(overOverlay, in: window) === overOverlay)
         #expect(content.hitTestCount == 0)
         #expect(!scrollModel2.scrolledUp(conversationID))
+        overlay.removeFromSuperview()
+
+        // 4. Nested horizontal NSScrollView inside transcript -> excluded from fast-path while avoiding contentView.hitTest.
+        let nestedScroll = NSScrollView(frame: NSRect(x: 20, y: 100, width: 200, height: 100))
+        doc.addSubview(nestedScroll)
+        let scrollModel3 = ChatScrollModel()
+        let viewport3 = ChatViewport()
+        viewport3.show(conversationID, order: [], model: scrollModel3, rows: [])
+        selection.viewport = viewport3
+        let overNested = try scrollEvent(at: NSPoint(x: 220, y: 150))
+        #expect(selection.handle(overNested, in: window) === overNested)
+        #expect(content.hitTestCount == 0)
+        #expect(!scrollModel3.scrolledUp(conversationID))
     }
 
     @MainActor private func copyWindow(_ selection: MessageSelection) -> (NSWindow, MessageSelectionReader) {

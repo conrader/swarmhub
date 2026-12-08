@@ -168,7 +168,24 @@ import SwiftUI
             if parent === window.contentView { break }
             child = parent
         }
-        return true
+        // Exclude nested scroll views inside the transcript (e.g. horizontal code blocks / Markdown tables)
+        // using frame-pruned traversal so we never call `NSHostingView.hitTest` at 120 Hz.
+        return !hasNestedScrollView(in: clip.contentView, windowPoint: event.locationInWindow, excluding: clip)
+    }
+
+    private func hasNestedScrollView(in parent: NSView, windowPoint: NSPoint, excluding transcriptScroll: NSScrollView) -> Bool {
+        let ptInParent = parent.convert(windowPoint, from: nil)
+        for subview in parent.subviews.reversed() {
+            guard !subview.isHidden, subview.alphaValue > 0.01, subview.frame.contains(ptInParent) else { continue }
+            if let nested = subview as? NSScrollView, nested !== transcriptScroll {
+                return true
+            }
+            if !subview.subviews.isEmpty,
+               hasNestedScrollView(in: subview, windowPoint: windowPoint, excluding: transcriptScroll) {
+                return true
+            }
+        }
+        return false
     }
 
     /// `eventWindow` is the window the event belongs to (the monitor passes `event.window`); passed in rather than read

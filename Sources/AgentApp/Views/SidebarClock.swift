@@ -37,7 +37,25 @@ enum LiveTick {
     static let shared = LiveDurationTicker()
     private var listeners: [ObjectIdentifier: (Date) -> Void] = [:]
     private var timer: Timer?
-    private var timerInterval: TimeInterval = 0
+    private(set) var timerInterval: TimeInterval = 0
+    private var visibilityWatch: AnyCancellable?
+    private var inFront: Bool
+
+    init(visible: AnyPublisher<Bool, Never> = AppVisibility.shared.$anyWindowShown.eraseToAnyPublisher(),
+         initialInFront: Bool = AppVisibility.shared.anyWindowShown) {
+        self.inFront = initialInFront
+        visibilityWatch = visible.removeDuplicates().sink { [weak self] shown in
+            MainActor.assumeIsolated {
+                guard let self, self.inFront != shown else { return }
+                self.inFront = shown
+                self.syncTimer()
+                if shown, !self.listeners.isEmpty {
+                    let now = Date()
+                    for listener in self.listeners.values { listener(now) }
+                }
+            }
+        }
+    }
 
     func add(_ id: ObjectIdentifier, listener: @escaping (Date) -> Void) {
         listeners[id] = listener
@@ -55,7 +73,7 @@ enum LiveTick {
 
     func syncTimer() {
         guard !listeners.isEmpty else { return }
-        let want = LiveTick.interval(inFront: AppVisibility.shared.anyWindowShown)
+        let want = LiveTick.interval(inFront: inFront)
         if timer != nil && timerInterval == want { return }
         timer?.invalidate()
         timerInterval = want
@@ -138,7 +156,6 @@ struct LiveDurationText: NSViewRepresentable {
 
         func tick(_ now: Date) {
             guard let window, window.isVisible, !isHiddenOrHasHiddenAncestor, !visibleRect.isEmpty else { return }
-            LiveDurationTicker.shared.syncTimer()
             let next = textProvider(now) ?? ""
             guard next != currentText else { return }
             currentText = next

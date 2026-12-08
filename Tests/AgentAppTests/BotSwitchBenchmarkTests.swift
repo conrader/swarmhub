@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuartzCore
 import SwiftUI
 import Testing
@@ -807,5 +808,26 @@ import Testing
             #expect(postP95 < 160.0, "Post-switch expansion frame p95 \(postP95)ms exceeded 160ms budget")
             #expect(postMax < 300.0, "Post-switch expansion max single-frame spike \(postMax)ms exceeded 300ms budget")
         }
+    }
+
+    @MainActor @Test func liveDurationTickerSwitchesCadenceAndRefreshesOnVisibilityChange() {
+        let visibility = PassthroughSubject<Bool, Never>()
+        let ticker = LiveDurationTicker(visible: visibility.eraseToAnyPublisher(), initialInFront: false)
+        var ticks = 0
+        let token = NSObject()
+        ticker.add(ObjectIdentifier(token)) { _ in ticks += 1 }
+        #expect(ticker.timerInterval == 60)
+        #expect(ticks == 0)
+
+        visibility.send(true)
+        #expect(ticker.timerInterval == 1)
+        #expect(ticks == 1)
+
+        visibility.send(false)
+        #expect(ticker.timerInterval == 60)
+        #expect(ticks == 1)
+
+        ticker.remove(ObjectIdentifier(token))
+        #expect(ticker.timerInterval == 0)
     }
 }
