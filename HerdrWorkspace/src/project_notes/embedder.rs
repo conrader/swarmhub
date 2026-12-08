@@ -46,6 +46,15 @@ impl EmbedError {
     }
 }
 
+impl std::fmt::Display for EmbedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("embed request timed out"),
+            Self::Unavailable(msg) => f.write_str(msg),
+        }
+    }
+}
+
 pub(crate) type EmbedFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<Vec<f32>>, EmbedError>> + Send + 'a>>;
 
