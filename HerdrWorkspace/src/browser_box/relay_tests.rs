@@ -668,6 +668,45 @@ async fn cold_tool_list_skips_box_and_live_tool_list_is_kept_for_later_sessions(
 }
 
 #[tokio::test]
+async fn cold_mcp_discovery_requests_return_empty_without_starting_box_or_chrome() {
+    let r = rig("relay-cold-discovery").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let tools = c.recv().await;
+    assert_eq!(tools["id"], 2);
+    assert!(tools["result"]["tools"].as_array().is_some_and(|a| !a.is_empty()));
+
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"resources/list"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":3,"result":{"resources":[]}}));
+
+    c.send(json!({"jsonrpc":"2.0","id":4,"method":"resources/templates/list"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":4,"result":{"resourceTemplates":[]}}));
+
+    c.send(json!({"jsonrpc":"2.0","id":5,"method":"prompts/list"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":5,"result":{"prompts":[]}}));
+
+    c.send(json!({"jsonrpc":"2.0","id":6,"method":"logging/setLevel","params":{"level":"info"}})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":6,"result":{}}));
+
+    c.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":6}})).await;
+    c.send(json!({"jsonrpc":"2.0","id":7,"method":"ping"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":7,"result":{}}));
+
+    assert_eq!(r.runs("relay-cold-discovery"), 0);
+    assert_eq!(r.chrome_spawns(), 0);
+    assert_eq!(r.boxes.state(&r.data(), "relay-cold-discovery"), "stopped");
+
+    // Subsequent tools/call still boots the box and connects normally.
+    c.send(call(8, "browser_navigate", "go")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "go");
+    assert_eq!(r.runs("relay-cold-discovery"), 1);
+    assert_eq!(r.chrome_spawns(), 0);
+    assert_eq!(r.boxes.state(&r.data(), "relay-cold-discovery"), "running");
+    assert_eq!(r.seen(), vec!["initialize", "notifications/initialized", "tools/call"]);
+}
+
+#[tokio::test]
 async fn garbage_and_batches_are_refused_and_never_forwarded() {
     let r = rig("relay-garbage").await;
     let mut c = r.open().await;
