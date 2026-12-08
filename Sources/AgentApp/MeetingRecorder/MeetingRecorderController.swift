@@ -1,0 +1,302 @@
+import Combine
+import Foundation
+
+/// Owns the full Meeting & Call Recorder lifecycle, live timer, live dual-channel audio meters,
+/// pre-upload deAPI pricing estimate, local `$0` transcription, and offline-resilient upload queue.
+@MainActor final class MeetingRecorderController: ObservableObject {
+    @Published var mode: MeetingCaptureMode = .call
+    @Published var visibility: MeetingVisibility = .work
+    @Published var engine: MeetingTranscriptionEngine = .local
+    @Published var diarize: Bool = true
+    @Published var meetingTitle: String = ""
+    @Published var sourceApp: String = ""
+
+    @Published private(set) var state: MeetingRecorderState = .idle
+    @Published private(set) var elapsedSeconds: TimeInterval = 0
+    @Published private(set) var micLevel: Float = 0
+    @Published private(set) var systemLevel: Float = 0
+    @Published private(set) var fallbackNotice: String? = nil
+    @Published private(set) var liveEstimatedPriceUSD: Double = 0
+    @Published private(set) var lastReceipt: MeetingUploadReceipt? = nil
+    @Published private(set) var pendingUploads: [MeetingPendingUpload] = []
+
+    /// Staged paid upload waiting for explicit user click after seeing the price estimate.
+    @Published private(set) var stagedPaidUpload: MeetingPendingUpload? = nil
+
+    private let capture: any MeetingAudioCaptureProviding
+    private let transcriber: any MeetingTranscribing
+    private let uploader: any MeetingUploading
+    private let pendingStore: PendingMeetingStore
+    private let now: () -> Date
+    private var timerTask: Task<Void, Never>?
+    private var recordingStartedAt: Date?
+    private var activeMicOnlyFallback = false
+
+    init(
+        capture: any MeetingAudioCaptureProviding = LiveMeetingAudioCapture(),
+        transcriber: any MeetingTranscribing = AppleLocalMeetingTranscriber(),
+        uploader: any MeetingUploading,
+        recordingsDirectory: URL = PendingMeetingStore.defaultDirectory(),
+        now: @escaping () -> Date = Date.init
+    ) {
+        self.capture = capture
+        self.transcriber = transcriber
+        self.uploader = uploader
+        self.pendingStore = PendingMeetingStore(rootDirectory: recordingsDirectory)
+        self.now = now
+        self.pendingUploads = pendingStore.loadAll()
+    }
+
+    var isRecording: Bool { state.isRecording }
+
+    var formattedElapsed: String { MeetingTimeFormatter.format(elapsedSeconds) }
+
+    /// Estimated price for the current (or minimum 1-hour preview) duration when deAPI is selected.
+    var preUploadPriceText: String {
+        guard engine == .deAPI else { return "$0.00 (on-device)" }
+        let previewSeconds = elapsedSeconds > 0 ? elapsedSeconds : 3600
+        let prefix = elapsedSeconds > 0 ? "Est. cost: " : "Est. rate: "
+        let suffix = elapsedSeconds > 0 ? "" : "/h"
+        let formatted = MeetingPriceEstimate.formattedPrice(
+            durationSeconds: previewSeconds,
+            engine: .deAPI,
+            diarize: diarize
+        )
+        return "\(prefix)\(formatted)\(suffix)"
+    }
+
+    func startRecording() async {
+        guard !state.isBusy else { return }
+        fallbackNotice = nil
+        stagedPaidUpload = nil
+        lastReceipt = nil
+        micLevel = 0
+        systemLevel = 0
+        elapsedSeconds = 0
+
+        do {
+            let result = try await capture.startCapture(
+                mode: mode,
+                recordingsDirectory: pendingStore.rootDirectory
+            ) { [weak self] levels in
+                Task { @MainActor [weak self] in
+                    guard let self, self.state.isRecording else { return }
+                    self.micLevel = levels.mic
+                    self.systemLevel = levels.system
+                }
+            }
+            let started = now()
+            recordingStartedAt = started
+            activeMicOnlyFallback = result.micOnlyFallback
+            fallbackNotice = result.fallbackNotice
+            state = .recording(startedAt: started, micOnlyFallback: result.micOnlyFallback)
+            startTimer()
+        } catch {
+            state = .failed(error.localizedDescription)
+        }
+    }
+
+    func stopRecording() async {
+        guard state.isRecording else { return }
+        stopTimer()
+        let started = recordingStartedAt ?? now()
+        let fallback = activeMicOnlyFallback
+        let currentMode = mode
+        let currentVisibility = visibility
+        let currentEngine = engine
+        let currentDiarize = diarize
+        let resolvedTitle = Self.resolvedTitle(meetingTitle, startedAt: started, mode: currentMode)
+        let resolvedSourceApp = sourceApp.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        micLevel = 0
+        systemLevel = 0
+        state = .processing(.compressing)
+
+        do {
+            let stopResult = try await capture.stopCapture()
+            let duration = max(stopResult.durationSeconds, elapsedSeconds)
+            elapsedSeconds = duration
+
+            var clientTranscript: MeetingClientTranscript? = nil
+            if currentEngine == .local {
+                state = .processing(.transcribingLocal)
+                clientTranscript = await transcriber.transcribeLocal(
+                    leftChannelURL: stopResult.leftChannelURL,
+                    rightChannelURL: stopResult.rightChannelURL,
+                    mode: currentMode,
+                    locale: Locale.current
+                )
+            }
+
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime]
+            let metadata = MeetingUploadMetadata(
+                title: resolvedTitle,
+                mode: currentMode,
+                visibility: currentVisibility,
+                engine: currentEngine,
+                sourceApp: resolvedSourceApp.isEmpty ? nil : resolvedSourceApp,
+                durationSeconds: duration,
+                startedAt: iso.string(from: started),
+                language: nil,
+                diarize: currentDiarize,
+                participants: ["Konrad"],
+                micOnlyFallback: fallback,
+                clientTranscript: clientTranscript
+            )
+
+            let pending = MeetingPendingUpload(
+                id: UUID(),
+                createdAt: now(),
+                metadata: metadata,
+                chunkPaths: stopResult.chunkURLs.map(\.path),
+                leftChannelPath: stopResult.leftChannelURL?.path,
+                rightChannelPath: stopResult.rightChannelURL?.path,
+                lastError: nil
+            )
+            // Always persist on disk first so nothing is lost on network failure or crash.
+            pendingStore.enqueue(pending)
+            pendingUploads = pendingStore.loadAll()
+
+            if currentEngine == .deAPI {
+                // Show exact estimated price BEFORE uploading to billable deAPI!
+                let quoted = await uploader.quoteMeeting(
+                    durationSeconds: duration,
+                    engine: .deAPI,
+                    diarize: currentDiarize
+                )
+                liveEstimatedPriceUSD = quoted
+                stagedPaidUpload = pending
+                state = .processing(.awaitingUploadConfirmation(estimatedUSD: quoted))
+                return
+            }
+
+            await uploadPendingItem(pending)
+        } catch {
+            state = .failed(error.localizedDescription)
+        }
+    }
+
+    /// Confirms and starts uploading a staged deAPI recording after the user has seen the price estimate.
+    func confirmStagedUpload() async {
+        guard let staged = stagedPaidUpload else { return }
+        stagedPaidUpload = nil
+        await uploadPendingItem(staged)
+    }
+
+    /// Switches a staged deAPI recording to Local ($0) instead of paying,
+    /// running local on-device transcription first when channel files are present.
+    func switchStagedUploadToLocal() async {
+        guard let staged = stagedPaidUpload else { return }
+        stagedPaidUpload = nil
+        var transcript = staged.metadata.clientTranscript
+        if transcript == nil, staged.leftChannelPath != nil || staged.rightChannelPath != nil {
+            state = .processing(.transcribingLocal)
+            transcript = await transcriber.transcribeLocal(
+                leftChannelURL: staged.leftChannelPath.map { URL(fileURLWithPath: $0) },
+                rightChannelURL: staged.rightChannelPath.map { URL(fileURLWithPath: $0) },
+                mode: staged.metadata.mode,
+                locale: Locale.current
+            )
+        }
+        let updatedMeta = MeetingUploadMetadata(
+            title: staged.metadata.title,
+            mode: staged.metadata.mode,
+            visibility: staged.metadata.visibility,
+            engine: .local,
+            sourceApp: staged.metadata.sourceApp,
+            durationSeconds: staged.metadata.durationSeconds,
+            startedAt: staged.metadata.startedAt,
+            language: staged.metadata.language,
+            diarize: false,
+            participants: staged.metadata.participants,
+            micOnlyFallback: staged.metadata.micOnlyFallback,
+            clientTranscript: transcript
+        )
+        let localItem = MeetingPendingUpload(
+            id: staged.id,
+            createdAt: staged.createdAt,
+            metadata: updatedMeta,
+            chunkPaths: staged.chunkPaths,
+            leftChannelPath: staged.leftChannelPath,
+            rightChannelPath: staged.rightChannelPath,
+            lastError: nil
+        )
+        pendingStore.enqueue(localItem)
+        pendingUploads = pendingStore.loadAll()
+        await uploadPendingItem(localItem)
+    }
+
+    func retryPendingUploads() async {
+        guard !state.isBusy else { return }
+        let items = pendingStore.loadAll()
+        guard let first = items.first else { return }
+        await uploadPendingItem(first)
+    }
+
+    func cancelRecording() async {
+        stopTimer()
+        await capture.cancelCapture()
+        micLevel = 0
+        systemLevel = 0
+        elapsedSeconds = 0
+        fallbackNotice = nil
+        stagedPaidUpload = nil
+        state = .idle
+    }
+
+    func dismissStatus() {
+        if case .completed = state { state = .idle }
+        if case .failed = state { state = .idle }
+        fallbackNotice = nil
+    }
+
+    private func uploadPendingItem(_ item: MeetingPendingUpload) async {
+        state = .processing(.uploading)
+        let urls = item.chunkPaths.map { URL(fileURLWithPath: $0) }
+        do {
+            let receipt = try await uploader.uploadMeeting(metadata: item.metadata, chunkURLs: urls)
+            pendingStore.remove(id: item.id)
+            pendingUploads = pendingStore.loadAll()
+            lastReceipt = receipt
+            meetingTitle = ""
+            state = .completed(receipt)
+        } catch {
+            var failed = item
+            failed.lastError = error.localizedDescription
+            pendingStore.enqueue(failed)
+            pendingUploads = pendingStore.loadAll()
+            state = .failed("Saved locally for retry. Upload failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func startTimer() {
+        stopTimer()
+        timerTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let self, let started = self.recordingStartedAt, self.state.isRecording else { break }
+                self.elapsedSeconds = max(0, self.now().timeIntervalSince(started))
+                self.liveEstimatedPriceUSD = MeetingPriceEstimate.estimatedUSD(
+                    durationSeconds: self.elapsedSeconds,
+                    engine: self.engine,
+                    diarize: self.diarize
+                )
+            }
+        }
+    }
+
+    private func stopTimer() {
+        timerTask?.cancel()
+        timerTask = nil
+    }
+
+    static func resolvedTitle(_ raw: String, startedAt: Date, mode: MeetingCaptureMode) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        let prefix = mode == .call ? "Call" : "Voice Note"
+        return "\(prefix) \(fmt.string(from: startedAt))"
+    }
+}

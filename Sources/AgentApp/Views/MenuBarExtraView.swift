@@ -241,17 +241,38 @@ struct MenuBarLabelView: View {
     @EnvironmentObject private var store: AppStore
 
     var body: some View {
+        MenuBarLabelContent(store: store, recorder: store.meetingRecorder)
+    }
+}
+
+private struct MenuBarLabelContent: View {
+    let store: AppStore
+    @ObservedObject var recorder: MeetingRecorderController
+
+    var body: some View {
         AttentionObserving(cache: store.attentionCache) {
             let summary = MenuBarSummary.build(from: store)
-            HStack(spacing: 3) {
-                Image(nsImage: MenuBarIcon.templateImage(hasAttention: false))
-                    .renderingMode(.template)
-                if summary.attentionCount > 0 {
-                    Text("\(summary.attentionCount)")
+            HStack(spacing: 4) {
+                if recorder.isRecording {
+                    Image(systemName: "record.circle.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.red)
+                    Text(recorder.formattedElapsed)
                         .monospacedDigit()
+                } else {
+                    Image(nsImage: MenuBarIcon.templateImage(hasAttention: false))
+                        .renderingMode(.template)
+                    if summary.attentionCount > 0 {
+                        Text("\(summary.attentionCount)")
+                            .monospacedDigit()
+                    }
                 }
             }
-            .accessibilityLabel(summary.hasAttention ? "\(AppConstants.name), \(summary.statusLine)" : AppConstants.name)
+            .accessibilityLabel(
+                recorder.isRecording
+                    ? "\(AppConstants.name), recording meeting \(recorder.formattedElapsed)"
+                    : (summary.hasAttention ? "\(AppConstants.name), \(summary.statusLine)" : AppConstants.name)
+            )
         }
     }
 }
@@ -263,6 +284,42 @@ struct MenuBarMenuView: View {
     @Environment(\.openSettings) private var openSettings
     @AppStorage(DockIconMode.preferenceKey) private var dockIconModeRaw = DockIconMode.defaultMode.rawValue
 
+    var body: some View {
+        MenuBarMenuContent(
+            store: store,
+            recorder: store.meetingRecorder,
+            dockIconModeRaw: $dockIconModeRaw,
+            openMainWindow: openMainWindow,
+            openSettings: {
+                openSettings()
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        )
+    }
+
+    private func openMainWindow() {
+        let existing = NSApp.orderedWindows.first { window in
+            let isMain = window.identifier?.rawValue.hasPrefix(ContentView.windowID) == true
+                || window.title == AppConstants.name
+            return isMain && (window.isVisible || window.isMiniaturized)
+        }
+        if let existing {
+            if existing.isMiniaturized { existing.deminiaturize(nil) }
+            existing.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow(id: ContentView.windowID)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+private struct MenuBarMenuContent: View {
+    let store: AppStore
+    @ObservedObject var recorder: MeetingRecorderController
+    @Binding var dockIconModeRaw: String
+    let openMainWindow: () -> Void
+    let openSettings: () -> Void
+
     private static let maxQuickJumpBots = 6
 
     var body: some View {
@@ -273,6 +330,68 @@ struct MenuBarMenuView: View {
             }
 
             Text(summary.statusLine)
+
+            Divider()
+
+            Section("Meeting Recorder") {
+                if recorder.isRecording {
+                    Text("Recording · \(recorder.formattedElapsed) · \(recorder.mode.shortLabel)")
+                    if let notice = recorder.fallbackNotice {
+                        Text(notice)
+                    }
+                    Button("Stop & Save Recording") {
+                        Task { await recorder.stopRecording() }
+                    }
+                    Button("Cancel Recording") {
+                        Task { await recorder.cancelRecording() }
+                    }
+                } else {
+                    if case .processing(let stage) = recorder.state {
+                        Text(stage.label)
+                        if case .awaitingUploadConfirmation = stage {
+                            Button("Confirm deAPI Upload") {
+                                Task { await recorder.confirmStagedUpload() }
+                            }
+                            Button("Switch to Local ($0)") {
+                                Task { await recorder.switchStagedUploadToLocal() }
+                            }
+                        }
+                    } else {
+                        Button("Start Recording (\(recorder.mode.shortLabel))") {
+                            Task { await recorder.startRecording() }
+                        }
+                    }
+                    Menu("Mode: \(recorder.mode.label)") {
+                        ForEach(MeetingCaptureMode.allCases) { item in
+                            Button(recorder.mode == item ? "✓ \(item.label)" : item.label) {
+                                recorder.mode = item
+                            }
+                        }
+                    }
+                    Menu("Visibility: \(recorder.visibility.detailLabel)") {
+                        ForEach(MeetingVisibility.allCases) { item in
+                            Button(recorder.visibility == item ? "✓ \(item.detailLabel)" : item.detailLabel) {
+                                recorder.visibility = item
+                            }
+                        }
+                    }
+                    Menu("Engine: \(recorder.engine.label)") {
+                        ForEach(MeetingTranscriptionEngine.allCases) { item in
+                            Button(recorder.engine == item ? "✓ \(item.label)" : item.label) {
+                                recorder.engine = item
+                            }
+                        }
+                    }
+                    if recorder.engine == .deAPI {
+                        Text(recorder.preUploadPriceText)
+                    }
+                    if !recorder.pendingUploads.isEmpty {
+                        Button("Retry Pending Upload (\(recorder.pendingUploads.count))") {
+                            Task { await recorder.retryPendingUploads() }
+                        }
+                    }
+                }
+            }
 
             if !summary.attentionBots.isEmpty {
                 Divider()
@@ -292,7 +411,6 @@ struct MenuBarMenuView: View {
 
             Button("Settings…") {
                 openSettings()
-                NSApp.activate(ignoringOtherApps: true)
             }
 
             Menu("Dock Icon") {
@@ -310,20 +428,5 @@ struct MenuBarMenuView: View {
                 NSApp.terminate(nil)
             }
         }
-    }
-
-    private func openMainWindow() {
-        let existing = NSApp.orderedWindows.first { window in
-            let isMain = window.identifier?.rawValue.hasPrefix(ContentView.windowID) == true
-                || window.title == AppConstants.name
-            return isMain && (window.isVisible || window.isMiniaturized)
-        }
-        if let existing {
-            if existing.isMiniaturized { existing.deminiaturize(nil) }
-            existing.makeKeyAndOrderFront(nil)
-        } else {
-            openWindow(id: ContentView.windowID)
-        }
-        NSApp.activate(ignoringOtherApps: true)
     }
 }

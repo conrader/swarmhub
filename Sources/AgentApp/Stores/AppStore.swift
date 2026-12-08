@@ -246,6 +246,17 @@ import AppKit
     @Published var showingNewGroup = false
     var migratedGroupNames: [String] = []
     private(set) lazy var attachmentEncoder = AttachmentEncoder(directory: fileURL.deletingLastPathComponent().appending(path: "attachments", directoryHint: .isDirectory))
+    private(set) lazy var meetingRecorder: MeetingRecorderController = {
+        let dir = fileURL.deletingLastPathComponent().appending(path: "meeting-recordings", directoryHint: .isDirectory)
+        let uploader = HerdrMeetingUploadClient { [weak self] in
+            try await MainActor.run {
+                guard let self else { throw BackendError.unavailable("Workspace unavailable.") }
+                let server = self.selectedBot.map { self.herdrServer(for: $0) } ?? self.herdrServers[0]
+                return try self.herdrClient(for: server)
+            }
+        }
+        return MeetingRecorderController(uploader: uploader, recordingsDirectory: dir)
+    }()
     /// The clock (tests set it).
     var now: () -> Date = { .now }
     /// Waits before a user's turn that never left the Mac is sent again (none in tests unless a test sets them), and the

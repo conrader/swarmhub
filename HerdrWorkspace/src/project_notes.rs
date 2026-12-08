@@ -1,7 +1,7 @@
 //! Project Library. Only approved revisions are inputs to retrieval. The operator uses the
 //! workspace bearer API. Bot commands run inside the desk's authenticated launch transaction.
 mod retrieval;
-mod secret_scan;
+pub(crate) mod secret_scan;
 mod web;
 pub(crate) use retrieval::prepare_search;
 pub(crate) use web::routes;
@@ -25,16 +25,16 @@ const STALE: &str = "The note has changed. Read the current revision before prop
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Provenance {
-    system: String,
-    record_id: String,
-    source_project: Option<String>,
-    revision: Option<String>,
-    created_ms: Option<i64>,
-    updated_ms: Option<i64>,
+    pub(crate) system: String,
+    pub(crate) record_id: String,
+    pub(crate) source_project: Option<String>,
+    pub(crate) revision: Option<String>,
+    pub(crate) created_ms: Option<i64>,
+    pub(crate) updated_ms: Option<i64>,
     #[serde(default)]
-    links: Vec<String>,
+    pub(crate) links: Vec<String>,
     #[serde(default)]
-    attachment_sha256: Vec<String>,
+    pub(crate) attachment_sha256: Vec<String>,
 }
 
 impl Provenance {
@@ -412,22 +412,22 @@ pub(super) fn archive_note(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BulkImportItem {
-    key: String,
-    title: String,
-    body: String,
-    source: String,
+pub(crate) struct BulkImportItem {
+    pub(crate) key: String,
+    pub(crate) title: String,
+    pub(crate) body: String,
+    pub(crate) source: String,
     #[serde(default)]
-    provenance: Option<Provenance>,
+    pub(crate) provenance: Option<Provenance>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum ImportError {
+pub(crate) enum ImportError {
     Input(String),
     Conflict(&'static str),
 }
 
-pub(super) fn bulk_import(
+pub(crate) fn bulk_import(
     db: &Connection,
     project: i64,
     items: &[BulkImportItem],

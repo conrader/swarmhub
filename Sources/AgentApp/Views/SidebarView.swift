@@ -49,6 +49,7 @@ struct SidebarView: View {
             if !belowWorkflowBar {
                 HStack(spacing: 8) {
                     Spacer(minLength: ChromeMetrics.lightsClearance)
+                    MeetingRecorderToolbarButton()
                     HideSidebarButton()
                     newMenu
                 }.padding(.trailing, SidebarMetrics.listInset)

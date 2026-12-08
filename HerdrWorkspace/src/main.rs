@@ -52,6 +52,7 @@ mod linked_files;
 mod live_reply;
 mod machines;
 mod markdown;
+mod meetings;
 mod memory_proposals;
 mod opencode_agent;
 mod page_share;
@@ -441,6 +442,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(roster_sections::routes())
         .merge(pages::routes())
         .merge(project_notes::routes())
+        .merge(meetings::routes())
         .merge(page_share::routes())
         .merge(pdf_assets::routes())
         .merge(search::routes())
