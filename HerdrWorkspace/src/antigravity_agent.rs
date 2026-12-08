@@ -17,6 +17,7 @@ use std::{
 
 type Error = Box<dyn std::error::Error>;
 const WORKSPACE: &str = "SWARMHUB_ANTIGRAVITY_WORKSPACE";
+pub(crate) const ROOT_PID_ENV: &str = "SWARMHUB_ANTIGRAVITY_ROOT_PID";
 const HOOK: &str = "swarmhub-chat-reply";
 const HELPER_HOOK: &str = "swarmhub-helper-reply";
 const HELPER_ENV: &str = "SWARMHUB_ANTIGRAVITY_HELPER";
@@ -120,6 +121,7 @@ pub fn launch() -> Result<(), Error> {
     let mut cmd = agy_command(home.as_deref());
     cmd.args(args)
         .env(WORKSPACE, &folder)
+        .env(ROOT_PID_ENV, std::process::id().to_string())
         .env_remove(crate::runtimes::MODEL_ENV)
         .env_remove(crate::TOKEN_ENV);
     if is_helper {
@@ -639,25 +641,81 @@ impl Session {
     }
 }
 
+fn recorded_terminal_tty(db: &Path, launch: &str) -> Option<String> {
+    let conn = history::connection(db).ok()?;
+    conn.query_row(
+        "SELECT tty FROM antigravity_terminals t JOIN journal j ON j.id=t.launch WHERE j.launch_key=?1",
+        [launch],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn hook_process_allowed(db: &Path, launch: &str) -> bool {
+    let tty = recorded_terminal_tty(db, launch);
+    let matcher =
+        agent::process_guard::AgentMatcher::antigravity(env::var_os("SWARMHUB_ANTIGRAVITY_BIN"));
+    agent::process_guard::verify_current_process(ROOT_PID_ENV, tty.as_deref(), &matcher)
+}
+
+#[cfg(test)]
+fn hook_ancestry_allowed(
+    db: &Path,
+    launch: &str,
+    ancestors: &[agent::process_guard::ProcessInfo],
+    root_pid_env: Option<std::ffi::OsString>,
+    bin_env: Option<std::ffi::OsString>,
+) -> bool {
+    let Ok(expected_root_pid) = agent::process_guard::parse_root_pid(root_pid_env) else {
+        return false;
+    };
+    let tty = recorded_terminal_tty(db, launch);
+    let matcher = agent::process_guard::AgentMatcher::antigravity(bin_env);
+    agent::process_guard::verify_ancestry(ancestors, expected_root_pid, tty.as_deref(), &matcher)
+}
+
 /// A new conversation has no Stop/usage snapshot yet. Bind only the session
 /// supplied by the hook running inside this launch's own allowed workspace.
 pub fn session_hook() -> Result<(), Error> {
     // Start telemetry is optional. A busy database must not veto a user prompt.
-    let _ = record_session_hook();
-    refresh_usage();
+    if !matches!(record_session_hook(), Ok(false)) {
+        refresh_usage();
+    }
     println!("{{}}");
     Ok(())
 }
 
-fn record_session_hook() -> Result<(), Error> {
-    if let Ok((db, launch)) = agent::session()
-        && let Some(folder) = env::var_os(WORKSPACE)
-        && let Ok(raw) = agent::read_input(1024 * 1024)
-        && let Ok(session) = serde_json::from_str::<Session>(&raw)
-        && session.belongs_to(&db, &launch, Path::new(&folder))
+fn record_session_hook() -> Result<bool, Error> {
+    let Ok((db, launch)) = agent::session() else {
+        return Ok(true);
+    };
+    let Some(folder) = env::var_os(WORKSPACE).map(PathBuf::from) else {
+        return Ok(true);
+    };
+    if !hook_process_allowed(&db, &launch) {
+        return Ok(false);
+    }
+    let Ok(raw) = agent::read_input(1024 * 1024) else {
+        return Ok(true);
+    };
+    let home = PathBuf::from(env::var_os("HOME").ok_or("Missing home directory.")?);
+    record_session_input(&db, &launch, &folder, &home, &raw)?;
+    Ok(true)
+}
+
+fn record_session_input(
+    db: &Path,
+    launch: &str,
+    folder: &Path,
+    home: &Path,
+    raw: &str,
+) -> Result<(), Error> {
+    if let Ok(session) = serde_json::from_str::<Session>(raw)
+        && session.belongs_to(db, launch, folder)
     {
-        let home = env::var_os("HOME").ok_or("Missing home directory.")?;
-        bind_session(&db, &launch, &session, Path::new(&home))?;
+        bind_session(db, launch, &session, home)?;
     }
     Ok(())
 }
@@ -909,7 +967,9 @@ struct Stop {
 
 pub fn capture() -> Result<(), Error> {
     let captured = capture_from_env();
-    refresh_usage();
+    if !matches!(captured, Ok(false)) {
+        refresh_usage();
+    }
     captured?;
     println!("{{}}");
     Ok(())
@@ -994,16 +1054,76 @@ fn run_bounded(mut command: std::process::Command, wait: std::time::Duration) ->
     Ok(text)
 }
 
-fn capture_from_env() -> Result<(), Error> {
+fn capture_from_env() -> Result<bool, Error> {
     let Ok((db, launch)) = agent::session() else {
-        return Ok(());
+        return Ok(true);
     };
     let Some(folder) = env::var_os(WORKSPACE).map(PathBuf::from) else {
-        return Ok(());
+        return Ok(true);
     };
+    if !hook_process_allowed(&db, &launch) {
+        return Ok(false);
+    }
     let home = PathBuf::from(env::var_os("HOME").ok_or("Missing home directory.")?);
     let raw = agent::read_input(1024 * 1024)?;
-    capture_stop(&db, &launch, &folder, &home, &raw)
+    capture_stop(&db, &launch, &folder, &home, &raw)?;
+    Ok(true)
+}
+
+/// For a non-helper bot launch, if `antigravity_sessions` already binds this launch to a
+/// conversation, refuse a `Stop` for a different conversation unless there is a matching
+/// dispatch in `antigravity_dispatches` (by `conversation` or by `prompt_hash` in the
+/// recent dispatch window). Legitimate `/new` / `/clear` inside the same root `agy`
+/// updates `antigravity_sessions` during `UserPromptSubmit`, so `bound == conversation_id` passes.
+fn conversation_allowed_for_stop(
+    conn: &rusqlite::Connection,
+    launch: &str,
+    conversation_id: &str,
+    input: Option<&Input>,
+) -> rusqlite::Result<bool> {
+    let bound: Option<String> = conn
+        .query_row(
+            "SELECT s.conversation
+             FROM antigravity_sessions s
+             JOIN journal l ON l.id = s.launch
+             WHERE l.launch_key = ?1",
+            [launch],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(bound) = bound else {
+        return Ok(true);
+    };
+    if bound == conversation_id {
+        return Ok(true);
+    }
+    let has_conv_dispatch: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM antigravity_dispatches
+             WHERE launch = ?1 AND conversation = ?2
+         )",
+        params![launch, conversation_id],
+        |r| r.get(0),
+    )?;
+    if has_conv_dispatch {
+        return Ok(true);
+    }
+    if let Some(input) = input {
+        let has_prompt_dispatch: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM antigravity_dispatches
+                 WHERE launch = ?1
+                   AND prompt_hash = ?2
+                   AND dispatched_ms BETWEEN ?3 - 135000 AND ?3 + 999
+             )",
+            params![launch, input.hash, input.at_ms],
+            |r| r.get(0),
+        )?;
+        if has_prompt_dispatch {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn capture_stop(
@@ -1093,7 +1213,8 @@ fn capture_stop(
         compact.as_ref()
     };
     let (session, turn) = usage_log.map(|log| log.usage(found.index)).unwrap_or_default();
-    if is_helper_launch(db, launch)?
+    let is_helper = is_helper_launch(db, launch)?;
+    if is_helper
         && has_active_background_tasks(usage_log.unwrap_or(&transcript), found.index)
     {
         let mut conn = history::connection(db)?;
@@ -1120,6 +1241,9 @@ fn capture_stop(
     let input = usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, &expected_real));
     let mut conn = history::connection(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !is_helper && !conversation_allowed_for_stop(&tx, launch, &id, input.as_ref())? {
+        return Ok(());
+    }
     let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=? AND event_key=?)",
         params![launch,key], |r| r.get(0))?;
     if !history::publish_reply_on(&tx, launch, "Antigravity CLI", &found.text, Some(&key))
@@ -2866,5 +2990,476 @@ mod tests {
         fs::write(&file, turn2).unwrap();
         sync_live_steps_at(&db, &drafts, &probe.launch, tmp.path());
         assert!(drafts.preview(&probe.launch).unwrap().steps.is_empty());
+    }
+
+    fn proc_entry(pid: u32, ppid: u32, tty: Option<&str>, comm: &str) -> agent::process_guard::ProcessInfo {
+        agent::process_guard::ProcessInfo {
+            pid,
+            ppid,
+            tty: tty.map(str::to_owned),
+            comm: comm.to_owned(),
+            args: None,
+        }
+    }
+
+    fn write_conversation_transcript(
+        home: &Path,
+        conv_id: &str,
+        prompt: &str,
+        reply: &str,
+        at_ms: i64,
+        step_base: i64,
+    ) -> PathBuf {
+        let dir = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(conv_id)
+            .join(LOGS);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        let model = json!({
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "step_index": step_base + 1,
+            "content": reply
+        });
+        fs::write(
+            &file,
+            format!("{}{model}\n", input_line(prompt, step_base, at_ms)),
+        )
+        .unwrap();
+        file
+    }
+
+    fn simulate_session_and_stop(
+        db: &Path,
+        launch: &str,
+        workspace: &Path,
+        home: &Path,
+        conv_id: &str,
+        transcript: &Path,
+        prompt: &str,
+        ancestors: &[agent::process_guard::ProcessInfo],
+        root_pid_env: Option<&str>,
+    ) {
+        let root_pid = root_pid_env.map(std::ffi::OsString::from);
+        if hook_ancestry_allowed(db, launch, ancestors, root_pid.clone(), None) {
+            let session_payload = json!({
+                "conversationId": conv_id,
+                "workspacePaths": [workspace],
+                "prompt": prompt
+            })
+            .to_string();
+            record_session_input(db, launch, workspace, home, &session_payload).unwrap();
+        }
+        if hook_ancestry_allowed(db, launch, ancestors, root_pid, None) {
+            let stop_payload = json!({
+                "conversationId": conv_id,
+                "transcriptPath": transcript,
+                "workspacePaths": [workspace],
+                "terminationReason": "NO_TOOL_CALL"
+            })
+            .to_string();
+            capture_stop(db, launch, workspace, home, &stop_payload).unwrap();
+        }
+    }
+
+    #[test]
+    fn process_guard_allows_root_agy_initial_and_new_conversation_and_blocks_child_agy() {
+        let (tmp, db, _task, probe, _orig_file) = dispatch_fixture();
+        let workspace = tmp.path().join("jarvis");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO antigravity_terminals(launch,tty)
+                 SELECT id,'/dev/ttys013' FROM journal WHERE launch_key=?1",
+                [&probe.launch],
+            )
+            .unwrap();
+
+        let root_ancestors = vec![
+            proc_entry(50001, 48298, Some("ttys013"), "/bin/sh"),
+            proc_entry(48298, 98798, Some("ttys013"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(98798, 929, None, "herdr-core"),
+        ];
+        // 1. Direct hook from root agy (initial turn) -> ALLOWED.
+        let root_file = write_conversation_transcript(
+            tmp.path(),
+            CONVERSATION,
+            "Audit",
+            "Jarvis initial answer",
+            probe.at_ms,
+            5,
+        );
+        simulate_session_and_stop(
+            db.file(),
+            &probe.launch,
+            &workspace,
+            tmp.path(),
+            CONVERSATION,
+            &root_file,
+            "Audit",
+            &root_ancestors,
+            Some("48298"),
+        );
+        let conn = db.db().unwrap();
+        let bound: String = conn
+            .query_row(
+                "SELECT s.conversation FROM antigravity_sessions s JOIN journal j ON j.id=s.launch WHERE j.launch_key=?1",
+                [&probe.launch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound, CONVERSATION);
+        let replies: Vec<String> = conn
+            .prepare("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id")
+            .unwrap()
+            .query_map([&probe.launch], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(replies, vec!["Jarvis initial answer"]);
+
+        // 2. Child `agy -p` spawned inside run_command -> BLOCKED (0 extra replies, session untouched).
+        let child_conv = "021f76cd-0000-0000-0000-000000000001";
+        let child_file = write_conversation_transcript(
+            tmp.path(),
+            child_conv,
+            "Write prorate_refund in Python",
+            "def prorate_refund(): pass",
+            probe.at_ms + 1000,
+            1,
+        );
+        let child_ancestors = vec![
+            proc_entry(60002, 60001, Some("ttys020"), "/bin/sh"),
+            proc_entry(60001, 60000, Some("ttys020"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(60000, 48298, Some("ttys020"), "zsh"),
+            proc_entry(48298, 98798, Some("ttys013"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(98798, 929, None, "herdr-core"),
+        ];
+        simulate_session_and_stop(
+            db.file(),
+            &probe.launch,
+            &workspace,
+            tmp.path(),
+            child_conv,
+            &child_file,
+            "Write prorate_refund in Python",
+            &child_ancestors,
+            Some("48298"),
+        );
+
+        // 3. Detached child `agy -p` with no TTY (`??`) even WITHOUT ROOT_PID env var -> BLOCKED.
+        let detached_conv = "2c9ed2b6-0000-0000-0000-000000000002";
+        let detached_file = write_conversation_transcript(
+            tmp.path(),
+            detached_conv,
+            "SELECT o.merchant_id",
+            "SELECT o.merchant_id FROM orders o;",
+            probe.at_ms + 2000,
+            1,
+        );
+        let detached_ancestors = vec![
+            proc_entry(70002, 70001, None, "/bin/sh"),
+            proc_entry(70001, 1, None, "/Users/konrad/.local/bin/agy"),
+        ];
+        simulate_session_and_stop(
+            db.file(),
+            &probe.launch,
+            &workspace,
+            tmp.path(),
+            detached_conv,
+            &detached_file,
+            "SELECT o.merchant_id",
+            &detached_ancestors,
+            None,
+        );
+
+        // Confirm neither child polluted antigravity_sessions or journal.
+        let bound_after: String = conn
+            .query_row(
+                "SELECT s.conversation FROM antigravity_sessions s JOIN journal j ON j.id=s.launch WHERE j.launch_key=?1",
+                [&probe.launch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound_after, CONVERSATION, "child agy must not overwrite antigravity_sessions");
+        let replies_after: Vec<String> = conn
+            .prepare("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id")
+            .unwrap()
+            .query_map([&probe.launch], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(replies_after, vec!["Jarvis initial answer"]);
+
+        // 4. Legitimate `/new` conversation in the SAME root `agy` process -> ALLOWED.
+        let new_file = write_conversation_transcript(
+            tmp.path(),
+            OTHER,
+            "Fresh topic after /new",
+            "Jarvis answer in /new conversation",
+            probe.at_ms + 3000,
+            1,
+        );
+        simulate_session_and_stop(
+            db.file(),
+            &probe.launch,
+            &workspace,
+            tmp.path(),
+            OTHER,
+            &new_file,
+            "Fresh topic after /new",
+            &root_ancestors,
+            Some("48298"),
+        );
+        let bound_new: String = conn
+            .query_row(
+                "SELECT s.conversation FROM antigravity_sessions s JOIN journal j ON j.id=s.launch WHERE j.launch_key=?1",
+                [&probe.launch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound_new, OTHER);
+        let replies_new: Vec<String> = conn
+            .prepare("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id")
+            .unwrap()
+            .query_map([&probe.launch], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            replies_new,
+            vec!["Jarvis initial answer", "Jarvis answer in /new conversation"]
+        );
+    }
+
+    #[test]
+    fn helper_root_agy_is_allowed_while_child_agy_spawned_by_helper_is_blocked() {
+        let (tmp, db, _task, probe, _orig_file) = dispatch_fixture();
+        let helper_dir = tmp.path().join("helper-worktree");
+        fs::create_dir_all(&helper_dir).unwrap();
+        let (_, parent_key) = db
+            .start_launch("core", "jarvis", "Parent", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+                 SELECT id,?2,'helper-1','medium','swarmhub-antigravity','gemini-4-neon-high'
+                 FROM journal WHERE launch_key=?1",
+                params![&probe.launch, &parent_key],
+            )
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO antigravity_terminals(launch,tty)
+                 SELECT id,'/dev/ttys023' FROM journal WHERE launch_key=?1",
+                [&probe.launch],
+            )
+            .unwrap();
+
+        let helper_file = write_conversation_transcript(
+            tmp.path(),
+            CONVERSATION,
+            "Fix bug",
+            "Helper final answer",
+            probe.at_ms,
+            5,
+        );
+        let helper_ancestors = vec![
+            proc_entry(66001, 65945, Some("ttys023"), "/bin/sh"),
+            proc_entry(65945, 98798, Some("ttys023"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(98798, 929, None, "herdr-core"),
+        ];
+        simulate_session_and_stop(
+            db.file(),
+            &probe.launch,
+            &helper_dir,
+            tmp.path(),
+            CONVERSATION,
+            &helper_file,
+            "Fix bug",
+            &helper_ancestors,
+            Some("65945"),
+        );
+
+        let child_conv = "68856df2-0000-0000-0000-000000000003";
+        let child_file = write_conversation_transcript(
+            tmp.path(),
+            child_conv,
+            "Benchmark inside helper",
+            "Leaked benchmark reply",
+            probe.at_ms + 1000,
+            1,
+        );
+        let child_of_helper = vec![
+            proc_entry(67002, 67001, None, "/bin/sh"),
+            proc_entry(67001, 67000, None, "/Users/konrad/.local/bin/agy"),
+            proc_entry(67000, 65945, Some("ttys024"), "zsh"),
+            proc_entry(65945, 98798, Some("ttys023"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(98798, 929, None, "herdr-core"),
+        ];
+        simulate_session_and_stop(
+            db.file(),
+            &probe.launch,
+            &helper_dir,
+            tmp.path(),
+            child_conv,
+            &child_file,
+            "Benchmark inside helper",
+            &child_of_helper,
+            Some("65945"),
+        );
+
+        let conn = db.db().unwrap();
+        let replies: Vec<String> = conn
+            .prepare("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id")
+            .unwrap()
+            .query_map([&probe.launch], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(replies, vec!["Helper final answer"]);
+        let bound: String = conn
+            .query_row(
+                "SELECT s.conversation FROM antigravity_sessions s JOIN journal j ON j.id=s.launch WHERE j.launch_key=?1",
+                [&probe.launch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound, CONVERSATION);
+    }
+
+    #[test]
+    fn stop_conversation_binding_blocks_foreign_conversation_but_allows_new_and_dispatched() {
+        let (tmp, db, _task, probe, _orig_file) = dispatch_fixture();
+        let workspace = tmp.path().join("bot-ws");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+
+        // Bind Jarvis's launch to CONVERSATION via UserPromptSubmit.
+        let initial_session = Session {
+            conversation_id: CONVERSATION.into(),
+            workspace_paths: vec![workspace.clone()],
+            prompt: Some("Audit".into()),
+        };
+        bind_session(db.file(), &probe.launch, &initial_session, tmp.path()).unwrap();
+
+        // 1. Foreign conversation Stop (not bound, no matching dispatch) -> BLOCKED by Layer 2.
+        let foreign_conv = "4ff5e73a-0000-0000-0000-000000000004";
+        let foreign_file = write_conversation_transcript(
+            tmp.path(),
+            foreign_conv,
+            "Unrelated benchmark question",
+            "def prorate_refund(amount): return amount",
+            probe.at_ms + 500,
+            1,
+        );
+        let foreign_payload = json!({
+            "conversationId": foreign_conv,
+            "transcriptPath": foreign_file,
+            "workspacePaths": [&workspace],
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string();
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &foreign_payload).unwrap();
+        let count_after_foreign: i64 = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM journal WHERE reply_for=?1 AND kind='reply'",
+                [&probe.launch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count_after_foreign, 0,
+            "foreign conversation without binding or dispatch must not hijack bot chat"
+        );
+
+        // 2. Different conversation WITH a matching prompt_hash dispatch in the recent window
+        // (e.g., `/new` where UserPromptSubmit missed due to busy DB) -> ALLOWED.
+        let matched_new_conv = "18fa7ef9-0000-0000-0000-000000000005";
+        let matched_new_file = write_conversation_transcript(
+            tmp.path(),
+            matched_new_conv,
+            "Audit",
+            "Dispatched answer after /new",
+            probe.at_ms + 100,
+            1,
+        );
+        let matched_payload = json!({
+            "conversationId": matched_new_conv,
+            "transcriptPath": matched_new_file,
+            "workspacePaths": [&workspace],
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string();
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &matched_payload).unwrap();
+
+        // 3. Legitimate `/new` updated via UserPromptSubmit (`bind_session`) -> ALLOWED even without dispatch.
+        let new_session = Session {
+            conversation_id: OTHER.into(),
+            workspace_paths: vec![workspace.clone()],
+            prompt: Some("Manual prompt after /new".into()),
+        };
+        bind_session(db.file(), &probe.launch, &new_session, tmp.path()).unwrap();
+        let manual_file = write_conversation_transcript(
+            tmp.path(),
+            OTHER,
+            "Manual prompt after /new",
+            "Reply in newly bound conversation",
+            probe.at_ms + 2000,
+            1,
+        );
+        let manual_payload = json!({
+            "conversationId": OTHER,
+            "transcriptPath": manual_file,
+            "workspacePaths": [&workspace],
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string();
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &manual_payload).unwrap();
+
+        // 4. Delayed Stop from earlier conversation (CONVERSATION) that has a matching dispatch -> ALLOWED.
+        let delayed_file = write_conversation_transcript(
+            tmp.path(),
+            CONVERSATION,
+            "Audit",
+            "Delayed answer from earlier conversation",
+            probe.at_ms,
+            5,
+        );
+        let delayed_payload = json!({
+            "conversationId": CONVERSATION,
+            "transcriptPath": delayed_file,
+            "workspacePaths": [&workspace],
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string();
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &delayed_payload).unwrap();
+
+        let replies: Vec<String> = db
+            .db()
+            .unwrap()
+            .prepare("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id")
+            .unwrap()
+            .query_map([&probe.launch], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            replies,
+            vec![
+                "Dispatched answer after /new",
+                "Reply in newly bound conversation",
+                "Delayed answer from earlier conversation",
+            ]
+        );
     }
 }

@@ -19,8 +19,10 @@ pub(crate) mod claude_preview;
 pub(crate) mod claude_children;
 pub(crate) mod claude_control;
 pub(crate) mod child_output;
+pub(crate) mod process_guard;
 
 pub(crate) const TOOL_REVIEW_ENV: &str = "SWARMHUB_REVIEW_EVERY_TOOL";
+pub(crate) const CLAUDE_ROOT_PID_ENV: &str = "SWARMHUB_CLAUDE_ROOT_PID";
 
 const MAX_TEXT: usize = 128 * 1024;
 /// How long an agent waits for its Stop hook to save the reply before giving up on it.
@@ -494,6 +496,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     Err(command
         .env("SWARMHUB_CLAUDE_CHILD_HOOKS", "1")
         .env(claude_control::ENABLED, "1")
+        .env(CLAUDE_ROOT_PID_ENV, std::process::id().to_string())
         .env_remove(crate::runtimes::MODEL_ENV).env_remove(crate::TOKEN_ENV)
         .args(["--settings", &settings.to_string()])
         .args(args)
@@ -681,7 +684,15 @@ fn claude_permission_args(
     }
 }
 
+pub(crate) fn claude_hook_process_allowed() -> bool {
+    let matcher = process_guard::AgentMatcher::claude(env::var_os("SWARMHUB_CLAUDE_BIN"));
+    process_guard::verify_current_process(CLAUDE_ROOT_PID_ENV, None, &matcher)
+}
+
 fn capture_claude() -> Result<(), Box<dyn std::error::Error>> {
+    if !claude_hook_process_allowed() {
+        return Ok(());
+    }
     let payload: ClaudeEvent = serde_json::from_str(&read_input(MAX_HOOK)?)?;
     if payload.hook_event_name == "Stop" {
         if let Some(prompt) = payload.prompt_id.as_deref()
