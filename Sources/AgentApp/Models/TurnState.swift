@@ -129,6 +129,7 @@ enum TurnKey {
     static let stopPending = "stop-pending"
     static let stopUnconfirmed = "stop-unconfirmed"
     static let forUser = "for", why = "why", ambiguous = "ambiguous", tone = "tone"
+    static let deliveryWarningFor = "deliveryWarningFor"
     /// A second tap is needed before a reply the agent may already have is sent again.
     static let end = "end", retry = "retry"
     /// A reply split by a delivered steer: "1" on the part before it, "2", "3"… on the parts after.

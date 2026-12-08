@@ -1374,6 +1374,7 @@ pub(crate) fn is_composer_footer(line: &str) -> bool {
         || lower.contains("ctrl+")
         || lower.contains("esc to cancel")
         || lower.contains("esc to interrupt")
+        || lower.contains("press up to edit queued messages")
         || lower.contains("/tasks")
         || (line.contains(" · ")
             && (lower.contains("auto · ")
@@ -1395,26 +1396,31 @@ pub(crate) fn is_composer_placeholder(rest: &str) -> bool {
         || lower.starts_with("plan mode:")
 }
 
-/// `Some(true)` means the composer shows input, `Some(false)` means a bare prompt, and `None` means unknown.
-pub(crate) fn composer_input(screen: &str, prompt: &str) -> Option<bool> {
-    let mut tail: Vec<_> = screen.trim_end().lines().rev().take(30).collect();
-    tail.reverse();
-    let mut lines = prompt.lines().filter(|line| !line.trim().is_empty());
-    let first = lines.next()?;
-    let last = lines.next_back().unwrap_or(first);
-    let words: Vec<_> = tail
+fn composer_slice_matches_prompt(lines: &[&str], prompt: &str) -> bool {
+    if lines.is_empty() {
+        return false;
+    }
+    let mut prompt_lines = prompt.lines().filter(|line| !line.trim().is_empty());
+    let Some(first) = prompt_lines.next() else {
+        return false;
+    };
+    let last = prompt_lines.next_back().unwrap_or(first);
+    let words: Vec<_> = lines
         .iter()
         .flat_map(|line| line.split_whitespace())
         .collect();
     let spaced = words.join(" ");
     let compact = words.concat();
     // A full-width terminal line can wrap in the middle of a word.
-    if [first, last].into_iter().map(prompt_probe).any(|probe| {
+    [first, last].into_iter().map(prompt_probe).any(|probe| {
         spaced.contains(&probe) || compact.contains(&probe.replace(' ', ""))
     }) || spaced.to_ascii_lowercase().contains("[pasted")
-    {
-        return Some(true);
-    }
+}
+
+/// `Some(true)` means the composer shows input, `Some(false)` means a bare prompt, and `None` means unknown.
+pub(crate) fn composer_input(screen: &str, prompt: &str) -> Option<bool> {
+    let mut tail: Vec<_> = screen.trim_end().lines().rev().take(30).collect();
+    tail.reverse();
 
     let mut bottom = tail.len();
     while bottom > 0 {
@@ -1425,18 +1431,45 @@ pub(crate) fn composer_input(screen: &str, prompt: &str) -> Option<bool> {
             break;
         }
     }
+    let slice = &tail[..bottom];
 
-    for (index, line) in tail[..bottom].iter().rev().enumerate() {
-        let line = line.trim();
+    // Locate the bottom-most composer prompt line, stopping at a horizontal rule so chat
+    // scrollback or queued-steer banners above the composer box never register as unsubmitted input.
+    let mut box_start = 0usize;
+    let mut prompt_index = None;
+    for (idx, raw) in slice.iter().enumerate().rev() {
+        let line = raw.trim();
+        if is_horizontal_rule(line) {
+            box_start = idx + 1;
+            break;
+        }
+        if line.strip_prefix(['>', '❯', '$']).is_some() {
+            prompt_index = Some(idx);
+            break;
+        }
+    }
+
+    if let Some(idx) = prompt_index {
+        let line = slice[idx].trim();
         if let Some(rest) = line.strip_prefix(['>', '❯', '$']) {
-            if is_composer_placeholder(rest) {
-                // Require the bare composer to be the last non-chrome line before retrying a paste.
-                return (index == 0).then_some(false);
-            }
-            if rest.starts_with(char::is_whitespace) {
+            if composer_slice_matches_prompt(&slice[idx..], prompt) {
                 return Some(true);
             }
+            if is_composer_placeholder(rest) {
+                if idx + 1 == slice.len() {
+                    return Some(false);
+                }
+                return None;
+            }
+            if idx + 1 == slice.len() && rest.starts_with(char::is_whitespace) {
+                return Some(true);
+            }
+            return None;
         }
+    }
+
+    if composer_slice_matches_prompt(&slice[box_start..], prompt) {
+        return Some(true);
     }
     None
 }
@@ -1950,6 +1983,105 @@ Completed the previous turn.\n\
 
         // Unrecognized text below a bare prompt still yields None.
         assert_eq!(composer_input(">\nUnrecognized content below the prompt\n", PROMPT), None);
+
+        // Live `agy` mid-turn queued-steer banner above an empty composer must return Some(false),
+        // never matching the queued banner or echoed scrollback as stuck unsubmitted input.
+        let agy_queued_steer = "\
+⢿  Running command... 5s\n\
+▸ Compare the two receipts and summarize the differ... (alt+m to send immediately)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  Press up to edit queued messages                  auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_queued_steer, PROMPT), Some(false));
+
+        // Echoed prompt in scrollback above the composer box must not trigger when `>` is bare.
+        let agy_echoed_in_scrollback = "\
+> Compare the two receipts and summarize the differences.\n\
+⠋ Thinking...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  esc to cancel                                     auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_echoed_in_scrollback, PROMPT), Some(false));
+
+        // Multi-line prompt genuinely stuck inside the composer box still returns Some(true).
+        let agy_multiline_stuck = "\
+Earlier reply\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Compare the two receipts and summarize the differences.\n\
+  Thanks.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_multiline_stuck, PROMPT), Some(true));
+
+        // Stranded prompt beginning with Plan mode: or Ask mode: still matches the sent probe before placeholder check.
+        let plan_prompt = "Plan mode: refactor auth middleware";
+        let plan_stuck = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Plan mode: refactor auth middleware\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(plan_stuck, plan_prompt), Some(true));
+
+        let ask_prompt = "Ask mode: explain the retry queue";
+        let ask_stuck = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Ask mode: explain the retry queue\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(ask_stuck, ask_prompt), Some(true));
+    }
+
+    #[tokio::test]
+    async fn recover_send_on_working_terminal_accepts_agy_queued_steer_without_enter_or_false_unconfirmed() {
+        let queued_screen = "\
+⢿  Running command... 5s\n\
+▸ Compare the two receipts and summarize the differ... (alt+m to send immediately)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  Press up to edit queued messages                  auto · Gemini 4 Neon · high\n";
+        let (delivery, calls) = {
+            let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+            let script = vec![
+                ("terminal.send", json!({"status":"working","started":true,"turn":3})),
+                ("terminal.read", json!({"text":queued_screen,"complete":true})),
+            ];
+            let expected_methods: Vec<_> = script.iter().map(|(m, _)| *m).collect();
+            let server = tokio::spawn(async move {
+                let mut script = script.into_iter();
+                let mut calls = Vec::new();
+                while let Some(stream) = connections.recv().await {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let result = script.next().map_or(Value::Null, |(_, r)| r);
+                    let reply = json!({"jsonrpc":"2.0","id":req["id"],"result":result});
+                    stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    calls.push(req);
+                }
+                calls
+            });
+            let core = Core(PathBuf::new());
+            let agent: Terminal = serde_json::from_value(terminal("working", 3)).unwrap();
+            let delivery = CONNECTIONS
+                .scope(connect, async {
+                    let sent = core.send(&agent, PROMPT).await?;
+                    core.recover_send(&agent, PROMPT, PROMPT, sent, || false, |_| true).await
+                })
+                .await
+                .unwrap();
+            let calls = server.await.unwrap();
+            assert_eq!(
+                calls.iter().map(|c| c["method"].as_str().unwrap()).collect::<Vec<_>>(),
+                expected_methods
+            );
+            (delivery, calls)
+        };
+        assert_eq!(calls.len(), 2);
+        assert_eq!(delivery.started, Some(true));
     }
 
     #[test]

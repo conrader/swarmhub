@@ -243,10 +243,13 @@ extension AppStore {
                     if uncertain {
                         message.discardQuickAcknowledgement()
                         message.metadata[SteerKey.steer] = "uncertain"
+                        addWarning(error.localizedDescription, in: conversation, after: message,
+                                   metadata: [TurnKey.deliveryWarningFor: message.id.uuidString])
                     } else {
                         markSteerFailure(message, recipient: recipient)
+                        addWarning(error.localizedDescription, in: conversation, after: message)
                     }
-                    addWarning(error.localizedDescription, in: conversation, after: message)
+                    reconcileUncertainSteers(in: conversation)
                 }
             }
             objectWillChange.send(); saveNow()
@@ -384,5 +387,177 @@ extension AppStore {
         let reply = turns.parts.removeValue(forKey: assistant.id) ?? assistant
         turns.steers[assistant.id] = nil
         return reply
+    }
+
+    static let herdrLastSaidAtKey = "herdrLastSaidAt"
+
+    /// Records the server timestamp of a confirmed `"said"` reply on `assistant` unless `replyToId`
+    /// explicitly correlates that reply to a non-steer user message.
+    static func recordHerdrReplyTimestamp(_ at: Date, on assistant: ChatMessage, replyToId: Int?, serverID: String, in messages: [ChatMessage]) {
+        if let replyToId {
+            let key = herdrTaskIDValue(serverID: serverID, taskID: replyToId)
+            if let owner = messages.last(where: { $0.role == .user && $0.metadata[herdrTaskIDKey] == key }),
+               !owner.isSteer && !owner.isCorrection {
+                return
+            }
+        }
+        let stamp = at.timeIntervalSince1970
+        let existing = assistant.metadata[herdrLastSaidAtKey].flatMap(TimeInterval.init) ?? 0
+        if stamp > existing {
+            assistant.metadata[herdrLastSaidAtKey] = String(stamp)
+        }
+    }
+
+    /// Reconciles `"uncertain"` or `"queued"` steers (and removes their paired delivery-unconfirmed
+    /// warning rows) once a subsequent non-empty assistant reply or explicit reply correlation
+    /// confirms the bot received and answered them. Also clears stale `TurnKey.ambiguous` state
+    /// on superseded `.notSent` rows for the same user message.
+    @discardableResult
+    func reconcileUncertainSteers(in conversation: any Conversation) -> Bool {
+        let rows = conversation.messages
+        guard !rows.isEmpty else { return false }
+
+        let correlatedUserIDs: Set<UUID> = Set(rows.compactMap { row in
+            guard row.role == .assistant,
+                  row.turnState != .notSent,
+                  !row.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let replyToID = row.replyToID else { return nil }
+            return replyToID
+        })
+
+        var indicesToRemove = IndexSet()
+        var reconciledUserIDs = Set<UUID>()
+        var reconciledSteerIDs = Set<UUID>()
+        var changed = false
+
+        for index in rows.indices {
+            let row = rows[index]
+            if row.role == .user,
+               let steerState = row.metadata[SteerKey.steer],
+               steerState == "uncertain" || steerState == "queued" {
+                let confirmed = correlatedUserIDs.contains(row.id)
+                    || hasOriginConfirmedReply(for: row, in: rows)
+                    || hasSubsequentAssistantReply(after: index, for: row, in: rows, isGroup: conversation is GroupChat)
+                guard confirmed else { continue }
+
+                row.metadata[SteerKey.steer] = row.metadata[TurnReplyText.origin] != nil ? "delivered" : "server"
+                row.metadata[SteerKey.failedRecipient] = nil
+                reconciledUserIDs.insert(row.id)
+                reconciledSteerIDs.insert(row.id)
+                changed = true
+
+                var scan = index + 1
+                while scan < rows.count, rows[scan].role == .system {
+                    let warning = rows[scan]
+                    if warning.metadata[TurnKey.deliveryWarningFor] == row.id.uuidString
+                        || (warning.metadata[TurnKey.deliveryWarningFor] == nil
+                            && (warning.content == HerdrClient.Failure.unconfirmedDelivery.errorDescription
+                                || warning.content == ReconcileNote.uncertainQueuePrefix + row.content)) {
+                        indicesToRemove.insert(scan)
+                    }
+                    scan += 1
+                }
+            } else if row.role == .assistant,
+                      row.turnState == .notSent,
+                      row.metadata[TurnKey.ambiguous] == "1",
+                      let userIDString = row.metadata[TurnKey.forUser],
+                      let userID = UUID(uuidString: userIDString) {
+                let hasConfirmedReply = rows.contains { other in
+                    other !== row
+                        && other.role == .assistant
+                        && other.turnState != .notSent
+                        && !other.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && (other.metadata[TurnKey.forUser] == userIDString || other.replyToID == userID)
+                        && (!(conversation is GroupChat) || row.authorID == nil || other.authorID == row.authorID)
+                } || hasSubsequentAssistantReply(after: index, for: row, in: rows, isGroup: conversation is GroupChat)
+                guard hasConfirmedReply else { continue }
+
+                [TurnKey.ambiguous, TurnKey.why, TurnKey.retry, TurnKey.end].forEach { row.metadata[$0] = nil }
+                row.turnState = .finished
+                row.metadata[TurnKey.why] = "later"
+                reconciledUserIDs.insert(userID)
+                changed = true
+
+                var scan = index + 1
+                while scan < rows.count, rows[scan].role == .system {
+                    let warning = rows[scan]
+                    if warning.metadata[TurnKey.deliveryWarningFor] == userIDString
+                        || (warning.metadata[TurnKey.deliveryWarningFor] == nil
+                            && warning.content == HerdrClient.Failure.unconfirmedDelivery.errorDescription) {
+                        indicesToRemove.insert(scan)
+                    }
+                    scan += 1
+                }
+            }
+        }
+
+        if !reconciledUserIDs.isEmpty {
+            let reconciledIDStrings = Set(reconciledUserIDs.map(\.uuidString))
+            for index in rows.indices where rows[index].role == .system {
+                if let owner = rows[index].metadata[TurnKey.deliveryWarningFor], reconciledIDStrings.contains(owner) {
+                    indicesToRemove.insert(index)
+                }
+            }
+        }
+
+        retireUncertainNextMessages(for: reconciledSteerIDs)
+
+        if !indicesToRemove.isEmpty {
+            for idx in indicesToRemove.sorted(by: >) {
+                conversation.messages.remove(at: idx)
+            }
+            changed = true
+        }
+        if changed {
+            if let bot = conversation as? Bot { bot.objectWillChange.send() }
+            else if let group = conversation as? GroupChat { group.objectWillChange.send() }
+            objectWillChange.send()
+        }
+        return changed
+    }
+
+    private func hasOriginConfirmedReply(for steerRow: ChatMessage, in rows: [ChatMessage]) -> Bool {
+        guard let origin = steerRow.metadata[TurnReplyText.origin] else { return false }
+        let steerTime = steerRow.createdAt.timeIntervalSince1970
+        return rows.contains { row in
+            row.role == .assistant
+                && row.turnState != .notSent
+                && row.turnState != .incomplete
+                && (row.id.uuidString == origin || row.metadata[TurnReplyText.origin] == origin)
+                && !row.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (row.metadata[Self.herdrLastSaidAtKey].flatMap(TimeInterval.init).map { $0 > steerTime } == true)
+        }
+    }
+
+    private func hasSubsequentAssistantReply(after index: Int, for anchorRow: ChatMessage, in rows: [ChatMessage], isGroup: Bool) -> Bool {
+        let targetUserID: UUID? = anchorRow.role == .user
+            ? anchorRow.id
+            : anchorRow.metadata[TurnKey.forUser].flatMap(UUID.init(uuidString:))
+        let anchorOrigin = anchorRow.metadata[TurnReplyText.origin]
+        let targetAuthorID: UUID? = {
+            guard isGroup else { return nil }
+            if anchorRow.role == .assistant { return anchorRow.authorID }
+            if let anchorOrigin,
+               let author = rows.first(where: { $0.id.uuidString == anchorOrigin })?.authorID {
+                return author
+            }
+            return rows[..<index].last(where: { $0.role == .assistant })?.authorID
+        }()
+        for next in rows[(index + 1)...] {
+            if next.role == .user && !next.isSteer && !next.isCorrection {
+                return false
+            }
+            if next.role == .assistant,
+               next.turnState != .notSent,
+               next.turnState != .incomplete,
+               !next.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let targetAuthorID, next.authorID != targetAuthorID { continue }
+                if let replyToID = next.replyToID, replyToID != targetUserID { continue }
+                if let forUser = next.metadata[TurnKey.forUser], forUser != targetUserID?.uuidString { continue }
+                if let anchorOrigin, let nextOrigin = next.metadata[TurnReplyText.origin], nextOrigin != anchorOrigin { continue }
+                return true
+            }
+        }
+        return false
     }
 }

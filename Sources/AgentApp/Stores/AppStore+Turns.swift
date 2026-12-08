@@ -69,9 +69,11 @@ extension AppStore {
             group?.objectWillChange.send()
             bot.objectWillChange.send()
         }
-        let buffer = TurnTextBuffer { orderChanged in
+        let targetConversation: any Conversation = group as (any Conversation)? ?? bot
+        let buffer = TurnTextBuffer { [weak self] orderChanged in
+            if orderChanged { _ = self?.reconcileUncertainSteers(in: targetConversation) }
             if let group { group.objectWillChange.send() } else { bot.objectWillChange.send() }
-            if orderChanged { self.objectWillChange.send() }
+            if orderChanged { self?.objectWillChange.send() }
         }
         turns.textBuffers[bufferID] = buffer
         defer { buffer.flush(); turns.textBuffers.removeValue(forKey: bufferID) }
@@ -290,16 +292,19 @@ extension AppStore {
             addWarning("\(bot.name): \(text)", in: conversation, after: assistant)
         }
         if case .stopsRest = outcome.round { turns.failureStreak += 1 } else if outcome.state == .finished { noteTurnSuccess() }
+        if outcome.state != .notSent { reconcileUncertainSteers(in: conversation) }
         return outcome
     }
 
     /// A `.system` warning row after `row` and the system lines already below it (or at the end); an identical line is not
     /// repeated back to back. P52: after those lines, so a failure never reads as earlier than the approval before it.
-    func addWarning(_ text: String, in conversation: any Conversation, after row: ChatMessage?) {
+    func addWarning(_ text: String, in conversation: any Conversation, after row: ChatMessage?, metadata extra: [String: String] = [:]) {
         let index = systemIndex(after: row, in: conversation)
         if index > 0, conversation.messages[index - 1].role == .system, conversation.messages[index - 1].content == text { return }
         if index < conversation.messages.endIndex, conversation.messages[index].role == .system, conversation.messages[index].content == text { return }
-        conversation.messages.insert(ChatMessage(role: .system, content: text, metadata: [TurnKey.tone: "warning"]), at: index)
+        var metadata = extra
+        metadata[TurnKey.tone] = "warning"
+        conversation.messages.insert(ChatMessage(role: .system, content: text, metadata: metadata), at: index)
         objectWillChange.send()
     }
 
@@ -401,13 +406,15 @@ extension AppStore {
         let outcome = finishTurn(end, assistant: assistant, bot: bot, in: conversation)
         if outcome.state == .finished, let herdr = activeBackend as? HerdrBackend,
            let correlation = herdr.takeReplyCorrelation(sessionID: turnSessionID(in: conversation, bot: bot)) {
-            Self.applyHerdrReplyCorrelation(
+            if Self.applyHerdrReplyCorrelation(
                 to: firstAssistant,
                 replyToId: correlation.replyToId,
                 replyToExcerpt: correlation.replyToExcerpt,
                 serverID: correlation.serverID,
                 in: conversation.messages
-            )
+            ) {
+                reconcileUncertainSteers(in: conversation)
+            }
         }
         if conversation === bot, isCurrent(token), let attempt = slot.goalAttempt {
             settleGoalTurn(in: bot, attempt: attempt, row: assistant, outcome: outcome, waitingForPerson: waitingForPerson)
