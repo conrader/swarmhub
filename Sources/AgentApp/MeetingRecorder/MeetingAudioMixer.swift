@@ -68,11 +68,23 @@ final class AudioFloatRingBuffer: @unchecked Sendable {
 /// Pure 2-channel mixing, level metering, and deAPI-safe chunk planning (<= 45 min, < 20 MB).
 enum MeetingAudioMixer {
     static let sampleRate: Double = 48_000
-    static let defaultBitRate: Int = 40_000 // 40 kbps AAC (spec: 32-48 kbps, ~18 MB/h)
+    static let defaultBitRate: Int = 40_000 // 40 kbps AAC for mono; stereo >= 44.1 kHz clamps to 64 kbps
+    static let minimumStereoBitRate: Int = 64_000
+    static let minimumMonoBitRate: Int = 40_000
     static let maxChunkDurationSeconds: TimeInterval = 45 * 60 // 45 minutes
     static let maxChunkBytes: Int = 20_000_000 // deAPI 20 MB upload ceiling
     /// Safety margin below 20 MB when splitting AAC files by duration.
     static let targetMaxChunkBytes: Int = 18_500_000
+
+    /// Returns a CoreAudio-valid AAC-LC bitrate for the given sample rate and channel count.
+    /// macOS CoreAudio rejects < 64 kbps for 2-channel >= 44.1 kHz AAC-LC (error 560226676).
+    static func effectiveBitRate(requested: Int, sampleRate: Double, channels: Int) -> Int {
+        let clampedChannels = max(1, channels)
+        if clampedChannels >= 2 && sampleRate >= 44_100 {
+            return max(requested, minimumStereoBitRate)
+        }
+        return max(requested, minimumMonoBitRate)
+    }
 
     struct MixResult: Equatable, Sendable {
         let interleavedStereo: [Float]
@@ -266,7 +278,12 @@ final class MeetingDiskRecorder: @unchecked Sendable {
         return (leftURL, rightURL)
     }
 
-    /// Compresses the captured PCM file into 1..N M4A/AAC chunks (32-48 kbps, each <= 45 min & < 20 MB).
+    private enum ChunkWriteOutcome {
+        case written
+        case needsReplan(actualBitRate: Int)
+    }
+
+    /// Compresses the captured PCM file into 1..N M4A/AAC chunks (each <= 45 min & < 20 MB).
     static func exportM4AChunks(
         from rawURL: URL,
         into directory: URL,
@@ -278,56 +295,186 @@ final class MeetingDiskRecorder: @unchecked Sendable {
         let sampleRate = input.fileFormat.sampleRate
         let channels = max(1, min(Int(input.fileFormat.channelCount), 2))
         let totalDuration = Double(input.length) / sampleRate
-        let plan = MeetingChunkPlanner.planChunks(
-            totalDurationSeconds: max(totalDuration, 0.05),
-            bitRateBps: bitRateBps,
-            maxDurationSeconds: maxChunkDuration,
-            maxBytes: maxChunkBytes
+        let effectiveBitRate = MeetingAudioMixer.effectiveBitRate(
+            requested: bitRateBps,
+            sampleRate: sampleRate,
+            channels: channels
         )
-        let effectivePlan = plan.isEmpty
-            ? [AudioChunkRange(index: 0, startSeconds: 0, durationSeconds: max(totalDuration, 0.05))]
-            : plan
 
-        let aacSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: sampleRate,
-            AVNumberOfChannelsKey: channels,
-            AVEncoderBitRateKey: bitRateBps,
-            AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
-        ]
-
-        var outputURLs: [URL] = []
+        let maxSizeReplans = 2
+        var didReplanForEncoderBitRate = false
+        var sizeReplanCount = 0
+        var planningBitRate = effectiveBitRate
+        var encodeBitRate = effectiveBitRate
         let chunkReadFrames: AVAudioFrameCount = 16_384
         let readBuf = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: chunkReadFrames)!
 
-        for range in effectivePlan {
-            let startFrame = AVAudioFramePosition((range.startSeconds * sampleRate).rounded(.down))
-            let targetFrames = AVAudioFramePosition((range.durationSeconds * sampleRate).rounded(.up))
-            let endFrame = min(input.length, startFrame + targetFrames)
-            guard endFrame > startFrame else { continue }
-
-            let filename = effectivePlan.count == 1
-                ? "audio.m4a"
-                : String(format: "audio-part-%02d.m4a", range.index + 1)
-            let outURL = directory.appendingPathComponent(filename)
-            try? FileManager.default.removeItem(at: outURL)
-
-            let outFile = try AVAudioFile(
-                forWriting: outURL,
-                settings: aacSettings,
-                commonFormat: input.processingFormat.commonFormat,
-                interleaved: input.processingFormat.isInterleaved
+        while true {
+            let plan = MeetingChunkPlanner.planChunks(
+                totalDurationSeconds: max(totalDuration, 0.05),
+                bitRateBps: planningBitRate,
+                maxDurationSeconds: maxChunkDuration,
+                maxBytes: maxChunkBytes
             )
+            let effectivePlan = plan.isEmpty
+                ? [AudioChunkRange(index: 0, startSeconds: 0, durationSeconds: max(totalDuration, 0.05))]
+                : plan
 
-            input.framePosition = startFrame
-            while input.framePosition < endFrame {
-                let remaining = AVAudioFrameCount(min(AVAudioFramePosition(chunkReadFrames), endFrame - input.framePosition))
-                try input.read(into: readBuf, frameCount: remaining)
-                if readBuf.frameLength == 0 { break }
-                try outFile.write(from: readBuf)
+            var outputURLs: [URL] = []
+            var nextPlanningBitRate: Int?
+            var nextEncodeBitRate: Int?
+            var replannedForEncoderBitRate = false
+
+            for range in effectivePlan {
+                let startFrame = AVAudioFramePosition((range.startSeconds * sampleRate).rounded(.down))
+                let targetFrames = AVAudioFramePosition((range.durationSeconds * sampleRate).rounded(.up))
+                let endFrame = min(input.length, startFrame + targetFrames)
+                guard endFrame > startFrame else { continue }
+
+                let filename = effectivePlan.count == 1
+                    ? "audio.m4a"
+                    : String(format: "audio-part-%02d.m4a", range.index + 1)
+                let outURL = directory.appendingPathComponent(filename)
+
+                let outcome = try writeAACChunk(
+                    from: input,
+                    startFrame: startFrame,
+                    endFrame: endFrame,
+                    to: outURL,
+                    sampleRate: sampleRate,
+                    channels: channels,
+                    encodeBitRate: encodeBitRate,
+                    planningBitRate: planningBitRate,
+                    allowBitRateReplan: !didReplanForEncoderBitRate,
+                    readBuffer: readBuf
+                )
+
+                switch outcome {
+                case .needsReplan(let actualBitRate):
+                    try? FileManager.default.removeItem(at: outURL)
+                    nextPlanningBitRate = actualBitRate
+                    nextEncodeBitRate = actualBitRate
+                    replannedForEncoderBitRate = true
+                case .written:
+                    let actualBytes = (try? FileManager.default.attributesOfItem(atPath: outURL.path)[.size] as? NSNumber)?.intValue ?? 0
+                    if actualBytes > maxChunkBytes && sizeReplanCount < maxSizeReplans {
+                        let chunkDuration = Double(endFrame - startFrame) / sampleRate
+                        let observedBitRate = Int((Double(actualBytes) * 8.0 / max(chunkDuration, 0.1)) * 1.15)
+                        if observedBitRate > planningBitRate {
+                            try? FileManager.default.removeItem(at: outURL)
+                            nextPlanningBitRate = observedBitRate
+                        }
+                    }
+                }
+
+                if nextPlanningBitRate != nil {
+                    for priorURL in outputURLs {
+                        try? FileManager.default.removeItem(at: priorURL)
+                    }
+                    break
+                }
+
+                outputURLs.append(outURL)
             }
-            outputURLs.append(outURL)
+
+            if let replanBitRate = nextPlanningBitRate {
+                planningBitRate = replanBitRate
+                if let newEncodeBitRate = nextEncodeBitRate {
+                    encodeBitRate = newEncodeBitRate
+                }
+                if replannedForEncoderBitRate {
+                    didReplanForEncoderBitRate = true
+                } else {
+                    sizeReplanCount += 1
+                }
+                continue
+            }
+
+            return outputURLs
         }
-        return outputURLs
+    }
+
+    private static func writeAACChunk(
+        from input: AVAudioFile,
+        startFrame: AVAudioFramePosition,
+        endFrame: AVAudioFramePosition,
+        to outURL: URL,
+        sampleRate: Double,
+        channels: Int,
+        encodeBitRate: Int,
+        planningBitRate: Int,
+        allowBitRateReplan: Bool,
+        readBuffer: AVAudioPCMBuffer
+    ) throws -> ChunkWriteOutcome {
+        let (outFile, actualBitRate) = try openAACFileForWriting(
+            url: outURL,
+            sampleRate: sampleRate,
+            channels: channels,
+            bitRateBps: encodeBitRate,
+            commonFormat: input.processingFormat.commonFormat,
+            interleaved: input.processingFormat.isInterleaved
+        )
+
+        if allowBitRateReplan, let actualBitRate, actualBitRate > planningBitRate {
+            return .needsReplan(actualBitRate: actualBitRate)
+        }
+
+        let chunkReadFrames = readBuffer.frameCapacity
+        input.framePosition = startFrame
+        while input.framePosition < endFrame {
+            let remaining = AVAudioFrameCount(min(AVAudioFramePosition(chunkReadFrames), endFrame - input.framePosition))
+            try input.read(into: readBuffer, frameCount: remaining)
+            if readBuffer.frameLength == 0 { break }
+            try outFile.write(from: readBuffer)
+        }
+        return .written
+    }
+
+    private static func openAACFileForWriting(
+        url: URL,
+        sampleRate: Double,
+        channels: Int,
+        bitRateBps: Int,
+        commonFormat: AVAudioCommonFormat,
+        interleaved: Bool
+    ) throws -> (file: AVAudioFile, actualBitRate: Int?) {
+        let baseSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: channels,
+            AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
+        ]
+
+        var candidateSettings: [(settings: [String: Any], bitRate: Int?)] = []
+        var primary = baseSettings
+        primary[AVEncoderBitRateKey] = bitRateBps
+        candidateSettings.append((primary, bitRateBps))
+
+        let scaledBitRate = max(bitRateBps, 64_000 * max(1, channels))
+        if scaledBitRate != bitRateBps {
+            var fallback = baseSettings
+            fallback[AVEncoderBitRateKey] = scaledBitRate
+            candidateSettings.append((fallback, scaledBitRate))
+        }
+
+        // Last resort: omit AVEncoderBitRateKey so CoreAudio selects a valid bitrate.
+        candidateSettings.append((baseSettings, nil))
+
+        var lastError: Error?
+        for candidate in candidateSettings {
+            try? FileManager.default.removeItem(at: url)
+            do {
+                let file = try AVAudioFile(
+                    forWriting: url,
+                    settings: candidate.settings,
+                    commonFormat: commonFormat,
+                    interleaved: interleaved
+                )
+                return (file, candidate.bitRate)
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError!
     }
 }
