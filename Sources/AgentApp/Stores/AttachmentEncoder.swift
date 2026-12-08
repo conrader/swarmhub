@@ -39,16 +39,11 @@ struct AttachmentEncoder {
             guard (values?.fileSize ?? 0) <= 64 * 1024 * 1024, let data = try? Data(contentsOf: fileURL) else { throw AttachmentError.unreadable(name) }
             return try prepare(imageData: data, name: name)
         }
-        if let type, type.conforms(to: .movie) {
-            let limit = HerdrClient.TaskFile.maxBytes
-            guard let size = values?.fileSize, size <= limit else { throw AttachmentError.tooLarge(name, "8 MB") }
-            let handle = try FileHandle(forReadingFrom: fileURL)
-            defer { try? handle.close() }
-            let data = try handle.read(upToCount: limit + 1) ?? Data()
-            guard !data.isEmpty else { throw AttachmentError.unreadable(name) }
-            guard data.count <= limit else { throw AttachmentError.tooLarge(name, "8 MB") }
-            return try store(data, kind: .video, mime: type.preferredMIMEType ?? "application/octet-stream", name: name,
-                             ext: fileURL.pathExtension.lowercased())
+        if let type, type.conforms(to: .movie) || type.conforms(to: .audio) {
+            let fallbackMime = (type.conforms(to: .audio) && fileURL.pathExtension.lowercased() == "m4a")
+                ? "audio/mp4"
+                : "application/octet-stream"
+            return try prepareBinaryMedia(fileURL: fileURL, fileSize: values?.fileSize, mime: type.preferredMIMEType ?? fallbackMime, name: name)
         }
         // Documents need the asynchronous reader (`prepareAll`).
         if DocumentKind.detect(fileURL) != nil { throw AttachmentError.unsupported(name) }
@@ -96,6 +91,17 @@ struct AttachmentEncoder {
     func prepare(imageData: Data, name: String) throws -> ChatAttachment {
         let encoded = try Self.encodeImageResult(imageData, name: name)
         return try store(encoded.data, kind: .image, mime: encoded.mime, name: encoded.name, ext: String(encoded.mime.split(separator: "/").last ?? "img"))
+    }
+
+    private func prepareBinaryMedia(fileURL: URL, fileSize: Int?, mime: String, name: String) throws -> ChatAttachment {
+        let limit = HerdrClient.TaskFile.maxBytes
+        guard let size = fileSize, size <= limit else { throw AttachmentError.tooLarge(name, "8 MB") }
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
+        guard !data.isEmpty else { throw AttachmentError.unreadable(name) }
+        guard data.count <= limit else { throw AttachmentError.tooLarge(name, "8 MB") }
+        return try store(data, kind: .video, mime: mime, name: name, ext: fileURL.pathExtension.lowercased())
     }
 
     private func store(_ data: Data, kind: ChatAttachment.Kind, mime: String, name: String, ext: String) throws -> ChatAttachment {
