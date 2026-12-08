@@ -125,13 +125,10 @@ struct InfoPanel: View {
                       isBrowserBot: store.isBrowserBot(bot), mainBotLabel: store.herdrMainBotLabel(bot))
             VStack(alignment: .leading, spacing: 2) {
                 Text(bot.name).font(.headline)
-                if !bot.title.isEmpty, bot.title != Bot.placeholderTitle {
+                if !Bot.isHiddenTitle(bot.title) {
                     Text(bot.title).font(.callout).foregroundStyle(.secondary)
                 }
-                if bot.grokSourceID != nil, PreparedGrokBundle.meaningful(bot.botDescription).isEmpty {
-                    Text("No specific description in Grok").font(.caption).foregroundStyle(.secondary)
-                    Button("Edit description") { store.editingBot = bot }.buttonStyle(.link)
-                } else if !bot.botDescription.isEmpty {
+                if !bot.botDescription.isEmpty {
                     Text(verbatim: bot.botDescription).font(.caption).foregroundStyle(.secondary).lineLimit(3).help(bot.botDescription)
                 }
             }
