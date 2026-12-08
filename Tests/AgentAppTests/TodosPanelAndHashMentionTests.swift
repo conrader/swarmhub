@@ -104,6 +104,20 @@ import Testing
         #expect(defaults.string(forKey: AppStore.inspectorTabKey) == AgentInfoTab.todos.rawValue)
     }
 
+    @Test func legacyPersistedRoutinesTabMigratesCleanlyToTodos() {
+        let file = temporaryStore()
+        let defaults = isolatedDefaults()
+        defaults.set("Routines", forKey: AppStore.inspectorTabKey)
+
+        #expect(AgentInfoTab.fromPersisted("Routines") == .todos)
+        #expect(AgentInfoTab.fromPersisted("Todos") == .todos)
+        #expect(AgentInfoTab.fromPersisted("Skills") == .skills)
+        #expect(AgentInfoTab.fromPersisted("UnknownTab") == nil)
+
+        let reopened = makeStore(file: file, defaults: defaults)
+        #expect(reopened.infoTab == .todos)
+    }
+
     // MARK: - 2. AgentInfoTab.todos & AppCommand.todos
 
     @Test func todosTabIsPrimaryAndCommandWiredCleanly() {
@@ -139,6 +153,20 @@ import Testing
 
         store.selectedGroup = group
         #expect(AppCommand.todos.isEnabled(in: store))
+
+        // AppCommand.routines (⌘8) maps cleanly to .todos without a separate tab.
+        #expect(AppCommand.routines.infoTab == .todos)
+        #expect(AppCommand.routines.shortcutText == "⌘8")
+        store.selectedGroup = nil
+        store.selectedBot = herdrBot
+        store.infoTab = .overview
+        store.showInfo = false
+        #expect(AppCommand.routines.isEnabled(in: store))
+        AppCommand.routines.performWorkspaceAction(in: store)
+        #expect(store.showInfo && store.infoTab == .todos)
+
+        store.selectedBot = mockBot
+        #expect(!AppCommand.routines.isEnabled(in: store))
     }
 
     // MARK: - 3. TodoMention parsing, filtering, completion & menu navigation
@@ -393,6 +421,47 @@ import Testing
             #expect(text.contains("Cut release tag"))
             #expect(!text.contains("Hand-offs"))
             #expect(!text.contains("Secret handoff ask"))
+        }
+    }
+
+    @Test func botTodosPanelOmitsDuplicateCheckinsInThisBotScopeWhileKeepingHashMentions() async throws {
+        let botA = Bot(name: "Jarvis", backend: .herdr)
+        let fixture = ServerFixture { _ in (404, [:]) }
+        let store = fixture.store
+        store.launchWorkEnabled = false
+        store.saveHerdrServers([fixture.server])
+        store.bots = [botA]
+
+        store.fleetTodosByServer[fixture.server.id] = FleetTodosResponse(
+            generatedMs: 1_745_000_000_000,
+            promises: [],
+            handoffs: [],
+            goals: [],
+            checkins: [
+                FleetCheckinTodo(id: 66, botID: botA.id.uuidString.lowercased(), botName: "Jarvis", text: "Daily check-in #66", schedule: "daily 09:00", nextMs: nil)
+            ],
+            liveChecklists: []
+        )
+
+        // '#' autocomplete still includes #checkin-66.
+        let mentions = store.todoMentionItems(for: botA)
+        #expect(mentions.contains { $0.token == "#checkin-66" && $0.title == "Daily check-in #66" })
+
+        // "This bot" scope omits Scheduled Check-ins because Routines sits right below with toggle controls.
+        store.inspectorTodosScope = .currentBot
+        try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 280), fixture: fixture, size: .init(width: 280, height: 320)) { host in
+            let text = try await mountedText(host)
+            #expect(text.contains("No open todos for Jarvis."))
+            #expect(!text.contains("Scheduled Check-ins"))
+            #expect(!text.contains("Daily check-in #66"))
+        }
+
+        // "All fleet" scope still shows Scheduled Check-ins across the fleet.
+        store.inspectorTodosScope = .allFleet
+        try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 280), fixture: fixture, size: .init(width: 280, height: 320)) { host in
+            let text = try await mountedText(host)
+            #expect(text.contains("Scheduled Check-ins"))
+            #expect(text.contains("Daily check-in #66"))
         }
     }
 

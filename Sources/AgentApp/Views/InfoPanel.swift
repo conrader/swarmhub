@@ -67,7 +67,14 @@ struct InfoPanel: View {
     @ViewBuilder private var panelContent: some View {
         switch store.visibleInfoTab(for: bot) {
         case .overview: overview.id(bot.id)
-        case .todos: BotTodosPanel(bot: bot).id(bot.id)
+        case .todos:
+            let server = store.herdrServer(for: bot)
+            VStack(alignment: .leading, spacing: 14) {
+                BotTodosPanel(bot: bot).id(bot.id)
+                Divider()
+                ScheduleSections(bot: bot, server: server).id(server.id + bot.id.uuidString)
+            }
+            .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
         case .approvals:
             let server = store.herdrServer(for: bot)
             VStack(alignment: .leading, spacing: 12) {
@@ -105,15 +112,14 @@ struct InfoPanel: View {
                     .buttonStyle(.appleSecondary).controlSize(.small)
                     .help("Edit this bot’s helper instructions in Advanced settings")
             }.id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
-        case .routines:
+        case .skills:
             let server = store.herdrServer(for: bot)
-            VStack(alignment: .leading, spacing: 12) {
-                ScheduleSections(bot: bot, server: server).id(server.id + bot.id.uuidString)
+            VStack(alignment: .leading, spacing: 14) {
+                HerdrSkillsPanel(bot: bot, preset: skillsPreset)
                 Divider()
-                InspectorSharedSkills(server: server)
+                InspectorSharedSkills(server: server, showsManageLink: false)
             }
-                .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
-        case .skills: HerdrSkillsPanel(bot: bot, preset: skillsPreset)
+            .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
         case .media: MediaTabView(bot: bot)
         case .desktop: BrowserBoxPanel(bot: bot)
         }

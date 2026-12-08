@@ -4,9 +4,11 @@ import SwiftUI
 /// and controls to pause, restart, delete or add one.
 struct HerdrTriggersPanel: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var bot: Bot
     let server: HerdrServer
     var inInspector = false
+    var collapsible = false
     var sharedError: String?
     var refreshAll = 0
     var reportConnection: (ScheduleSource, String?) -> Void = { _, _ in }
@@ -20,39 +22,44 @@ struct HerdrTriggersPanel: View {
     @State private var creating = false
     @State private var deleting: HerdrClient.Trigger?
     @State private var expanded: Set<Int64> = []
+    @State private var expandedPanel = false
     @State private var events: [Int64: [HerdrClient.TriggerEvent]] = [:]
     @State private var eventErrors: [Int64: String] = [:]
     @State private var revealed: HerdrClient.TriggerCreated?
 
     private var busy: Bool { loading || changing }
+    private var isLoading: Bool { loading || (triggers == nil && listError == nil) }
     private var mine: [HerdrClient.Trigger] { (triggers ?? []).filter { $0.ownedBy(bot.id) } }
+    private var activeCount: Int { mine.filter { $0.enabled && !$0.circuitOpen }.count }
+    private var isExpanded: Bool { !collapsible || expandedPanel || revealed != nil }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             header
-            Text("Triggers wake this bot when something happens: a page changes, mail arrives, a service calls in, or CI fails or passes. They spend nothing until they fire.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if let revealed { secretCard(revealed) }
-            if let actionError {
-                StatusCard(kind: .warning, title: "Trigger action failed", detail: actionError, inInspector: inInspector) {}
-            }
-            if let listError {
-                if listError != sharedError {
-                    StatusCard(kind: .warning, title: "Couldn’t load triggers", detail: listError, inInspector: inInspector) {
-                        Button("Try again") { refresh += 1 }.disabled(busy)
-                    }
+            if isExpanded {
+                Text("Webhooks, page watchers, email, and GitHub CI events — zero tokens until triggered.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if let revealed { secretCard(revealed) }
+                if let actionError {
+                    StatusCard(kind: .warning, title: "Trigger action failed", detail: actionError, inInspector: inInspector) {}
                 }
-            } else if triggers == nil {
-                ProgressView().controlSize(.small)
-            } else if mine.isEmpty {
-                Text("No triggers yet. Add one, or ask the bot in chat to watch something for you.")
-                    .font(.callout).foregroundStyle(.secondary)
-            } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(mine) { row($0) }
+                if let listError {
+                    if listError != sharedError {
+                        StatusCard(kind: .warning, title: "Couldn’t load triggers", detail: listError, inInspector: inInspector) {
+                            Button("Try again") { refresh += 1 }.disabled(busy)
+                        }
+                    }
+                } else if triggers != nil, mine.isEmpty {
+                    Text("No triggers yet. Add one, or ask the bot in chat to watch something.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else if !mine.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(mine) { row($0) }
+                    }
                 }
             }
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isExpanded)
         .onChange(of: refreshAll) { refresh += 1 }
         .task(id: refresh) { await load() }
         .sheet(isPresented: $creating) {
@@ -76,16 +83,76 @@ struct HerdrTriggersPanel: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
-            Text("Triggers").font(.headline).accessibilityAddTraits(.isHeader)
+        HStack(spacing: 6) {
+            if collapsible {
+                Button { expandedPanel.toggle() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            .accessibilityHidden(true)
+                        Text("Triggers").font(.subheadline.weight(.semibold))
+                        if activeCount > 0 {
+                            Text("\(activeCount)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        } else if !mine.isEmpty {
+                            Text("\(mine.count)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.primary.opacity(0.07), in: Capsule())
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+            } else {
+                Text("Triggers").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                if !mine.isEmpty {
+                    Text("\(mine.count)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                }
+            }
             Spacer(minLength: 4)
-            Button("New trigger", systemImage: "plus") { creating = true }
-                .disabled(busy || bot.isReadOnlyArchive || triggers == nil)
-                .help("New trigger")
-            Button("Refresh", systemImage: "arrow.clockwise") { refresh += 1 }
-                .labelStyle(.iconOnly).help("Refresh triggers").disabled(busy)
+            if isLoading {
+                ProgressView().controlSize(.mini)
+            }
+            Button {
+                expandedPanel = true
+                creating = true
+            } label: {
+                Label("New", systemImage: "plus")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.appleSecondary)
+            .controlSize(.mini)
+            .disabled(busy || bot.isReadOnlyArchive || triggers == nil)
+            .help("New trigger")
+            .accessibilityLabel("New trigger")
+            Button { refresh += 1 } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption.weight(.medium))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Refresh triggers")
+            .accessibilityLabel("Refresh triggers")
+            .disabled(busy)
         }
-        .controlSize(.small)
     }
 
     private func row(_ trigger: HerdrClient.Trigger) -> some View {
@@ -123,8 +190,7 @@ struct HerdrTriggersPanel: View {
             .controlSize(.small).disabled(busy)
             if open { activity(trigger) }
         }
-        .padding(10)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+        .appleCard(padding: 10, inInspector: inInspector)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(trigger.name), \(TriggerText.kind(trigger.sourceKind)), \(TriggerText.state(trigger))")
     }

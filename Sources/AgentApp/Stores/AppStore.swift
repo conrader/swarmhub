@@ -421,7 +421,7 @@ import AppKit
         guard persistenceEnabled else { return }
         restoringInspectorPreferences = true
         defer { restoringInspectorPreferences = false }
-        if let raw = defaults.string(forKey: Self.inspectorTabKey), let tab = AgentInfoTab(rawValue: raw) {
+        if let raw = defaults.string(forKey: Self.inspectorTabKey), let tab = AgentInfoTab.fromPersisted(raw) {
             infoTab = tab
         }
         if defaults.object(forKey: Self.inspectorVisibleKey) != nil {

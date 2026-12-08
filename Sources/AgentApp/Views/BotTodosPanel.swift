@@ -220,8 +220,20 @@ private struct InspectorTodosContent: View {
         return total
     }
 
+    /// In single-bot "This bot" scope, `HerdrRoutinesPanel` right below already lists this bot's check-ins
+    /// with toggle controls, so avoid duplicating them above Routines. Keep them in "All fleet" and group views.
+    private var showsCheckins: Bool {
+        if scope == .allFleet { return true }
+        if case .group = target { return true }
+        return false
+    }
+
+    private var visibleCheckins: [ScopedItem<FleetCheckinTodo>] {
+        showsCheckins ? checkins : []
+    }
+
     private var isEmpty: Bool {
-        checklists.isEmpty && promises.isEmpty && goals.isEmpty && checkins.isEmpty
+        checklists.isEmpty && promises.isEmpty && goals.isEmpty && visibleCheckins.isEmpty
     }
 
     private var showsBotTag: Bool {
@@ -282,9 +294,9 @@ private struct InspectorTodosContent: View {
                         goalCard(scoped.item, on: scoped.server)
                     }
                 }
-                if !checkins.isEmpty {
-                    sectionHeader("Scheduled Check-ins", count: checkins.count, symbol: "clock")
-                    ForEach(checkins) { scoped in
+                if !visibleCheckins.isEmpty {
+                    sectionHeader("Scheduled Check-ins", count: visibleCheckins.count, symbol: "clock")
+                    ForEach(visibleCheckins) { scoped in
                         checkinCard(scoped.item, on: scoped.server)
                     }
                 }
@@ -304,8 +316,7 @@ private struct InspectorTodosContent: View {
     private var header: some View {
         HStack(spacing: 6) {
             Text("Todos")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .font(.subheadline.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
             if openCount > 0 {
                 Text("\(openCount) open")
@@ -350,26 +361,19 @@ private struct InspectorTodosContent: View {
     }
 
     private var emptyState: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label(
-                scope == .currentBot ? "No open todos for \(target.displayName)" : "All caught up",
-                systemImage: "checkmark.circle"
-            )
-            .font(.callout.weight(.medium))
-            Text("Type # in the message box anytime to reference an item from a todo list.")
-                .font(.caption)
+        VStack(alignment: .leading, spacing: 4) {
+            Text(scope == .currentBot ? "No open todos for \(target.displayName)." : "No open todos across the fleet.")
+                .font(.callout)
                 .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             if scope == .currentBot, fleetActualTodoCount > 0 {
                 Button("Show all fleet todos (\(fleetActualTodoCount))") {
                     store.inspectorTodosScope = .allFleet
                 }
                 .buttonStyle(.link)
                 .font(.caption)
-                .padding(.top, 2)
             }
         }
-        .inspectorCard(padding: 10)
+        .padding(.vertical, 2)
     }
 
     private func noticeRow(symbol: String, color: Color, text: String) -> some View {
