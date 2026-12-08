@@ -533,20 +533,32 @@ fn ensure_private_dir(path: &Path, error: &str) -> Result<(), Error> {
 const HOOKS_MAX_BYTES: usize = 256 * 1024;
 const HOOKS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn lock_hooks_file(file: &fs::File, timeout: std::time::Duration) -> Result<(), Error> {
+fn lock_advisory_file(
+    file: &fs::File,
+    timeout: std::time::Duration,
+    timeout_error: &str,
+) -> Result<(), Error> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(fs::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
-                    return Err("Timed out waiting for Antigravity hooks.json lock.".into());
+                    return Err(timeout_error.into());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
     }
+}
+
+fn lock_hooks_file(file: &fs::File, timeout: std::time::Duration) -> Result<(), Error> {
+    lock_advisory_file(
+        file,
+        timeout,
+        "Timed out waiting for Antigravity hooks.json lock.",
+    )
 }
 
 fn install_hook_in(
@@ -564,7 +576,11 @@ fn install_hook_in(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(dir.join(".swarmhub-hooks.lock"))?;
-    lock_hooks_file(&lock_file, HOOKS_LOCK_TIMEOUT)?;
+    lock_advisory_file(
+        &lock_file,
+        HOOKS_LOCK_TIMEOUT,
+        "Timed out waiting for Antigravity hooks.json lock.",
+    )?;
     let path = dir.join("hooks.json");
     let mut hooks: serde_json::Map<String, Value> = match fs::OpenOptions::new()
         .read(true)
@@ -697,6 +713,8 @@ fn browser_plugin_is_ours(dir: &Path) -> bool {
 
 static GLOBAL_MCP_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+const MCP_CONFIG_MAX_BYTES: usize = 1024 * 1024;
+
 fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
     if !home.is_absolute() {
         return Err("Missing home directory.".into());
@@ -706,21 +724,53 @@ fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
     ensure_private_dir(&gemini, "Expected a ~/.gemini directory.")?;
     let config_dir = gemini.join("config");
     ensure_private_dir(&config_dir, "Expected a ~/.gemini/config directory.")?;
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(config_dir.join(".swarmhub-mcp-config.lock"))?;
+    lock_advisory_file(
+        &lock_file,
+        HOOKS_LOCK_TIMEOUT,
+        "Timed out waiting for Antigravity mcp_config.json lock.",
+    )?;
     let path = config_dir.join("mcp_config.json");
-    let existing_perms = fs::metadata(&path).ok().map(|m| m.permissions());
-    let mut root = match fs::read(&path) {
-        Ok(bytes) if bytes.iter().all(|b| b.is_ascii_whitespace()) => json!({}),
-        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(val) => val,
-            Err(err) => {
-                eprintln!(
-                    "Antigravity: {} contains malformed JSON ({err}); skipping browser MCP registration.",
-                    path.display(),
-                );
-                return Ok(());
+    let (existing_perms, mut root) = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.len() > MCP_CONFIG_MAX_BYTES as u64 {
+                return Err("Expected a ~/.gemini/config/mcp_config.json file.".into());
             }
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
+            let perms = meta.permissions();
+            let mut bytes = Vec::new();
+            file.take(MCP_CONFIG_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MCP_CONFIG_MAX_BYTES {
+                return Err("Unable to read ~/.gemini/config/mcp_config.json.".into());
+            }
+            let root = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                json!({})
+            } else {
+                match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(val) => val,
+                    Err(err) => {
+                        eprintln!(
+                            "Antigravity: {} contains malformed JSON ({err}); skipping browser MCP registration.",
+                            path.display(),
+                        );
+                        return Ok(());
+                    }
+                }
+            };
+            (Some(perms), root)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, json!({})),
         Err(err) => return Err(err.into()),
     };
     let Some(root_obj) = root.as_object_mut() else {
@@ -785,6 +835,73 @@ fn install_browser(folder: &Path, home: Option<&Path>, exe: &str, browser: bool)
         }
     }
     Ok(())
+}
+
+/// Whether `agent` is an Antigravity CLI launch.
+pub(crate) fn is_antigravity_launch(
+    history: &history::History,
+    agent: &crate::core::Terminal,
+) -> bool {
+    if agent
+        .template
+        .as_deref()
+        .is_some_and(|t| t == crate::runtimes::ANTIGRAVITY_TEMPLATE || t == "antigravity")
+    {
+        return true;
+    }
+    let Some(key) = agent.launch_key() else {
+        return false;
+    };
+    history.db().is_ok_and(|db| {
+        db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM journal l
+                WHERE l.launch_key = ?1
+                  AND (
+                      l.launch_template = ?2
+                      OR json_extract(CASE WHEN json_valid(l.launch_runtime) THEN l.launch_runtime END, '$.harness') = 'Antigravity CLI'
+                      OR EXISTS(SELECT 1 FROM antigravity_terminals t WHERE t.launch = l.id)
+                  )
+            )",
+            params![key, crate::runtimes::ANTIGRAVITY_TEMPLATE],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    })
+}
+
+/// Whether this launch is an Antigravity bot that expects `swarmhub_browser` MCP tools to load.
+pub(crate) fn browser_mcp_expected(
+    history: &history::History,
+    agent: &crate::core::Terminal,
+) -> bool {
+    let Some(key) = agent.launch_key() else {
+        return false;
+    };
+    is_antigravity_launch(history, agent) && crate::browser_box::browser_for(history.file(), key)
+}
+
+/// Number of `.json` tool schema files in `~/.gemini/antigravity-cli/mcp/<server>/` modified at or after `created_ms`.
+pub(crate) fn mcp_cache_fresh_count(home: &Path, server: &str, created_ms: u64) -> usize {
+    let dir = home.join(".gemini/antigravity-cli/mcp").join(server);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let since = std::time::UNIX_EPOCH + std::time::Duration::from_millis(created_ms);
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(".json")
+                && !name.starts_with(".tmp")
+                && entry
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .is_some_and(|mtime| mtime >= since)
+        })
+        .count()
 }
 
 fn valid_id(id: &str) -> bool {
@@ -2565,6 +2682,60 @@ mod tests {
         super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
         let mode = fs::metadata(&global_cfg).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
+    }
+
+    #[test]
+    fn concurrent_and_non_browser_launches_never_clobber_global_mcp_config() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("home");
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        let global_cfg = home.join(".gemini/config/mcp_config.json");
+        fs::write(
+            &global_cfg,
+            r#"{"mcpServers":{"docs":{"command":"docs-mcp","args":[]}},"theme":"dark"}"#,
+        )
+        .unwrap();
+
+        // Concurrent browser-holder writes + non-browser launches under the same HOME.
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let home = home.clone();
+            let folder = scratch.path().join(format!("bot-{i}"));
+            fs::create_dir_all(&folder).unwrap();
+            handles.push(std::thread::spawn(move || {
+                if i % 2 == 0 {
+                    super::install_browser(
+                        &folder,
+                        Some(&home),
+                        "/opt/bin/swarmhub-herdr",
+                        true,
+                    )
+                    .unwrap();
+                } else {
+                    // Non-browser bot launch must never clobber swarmhub_browser or docs.
+                    super::install_browser(
+                        &folder,
+                        Some(&home),
+                        "/opt/bin/swarmhub-herdr",
+                        false,
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&global_cfg).unwrap()).unwrap();
+        assert_eq!(saved["theme"], "dark");
+        assert_eq!(saved["mcpServers"]["docs"], json!({"command": "docs-mcp", "args": []}));
+        assert_eq!(
+            saved["mcpServers"][crate::browser_box::SERVER],
+            json!({"command": "/opt/bin/swarmhub-herdr", "args": ["mcp-browser"]})
+        );
+        assert!(home.join(".gemini/config/.swarmhub-mcp-config.lock").exists());
     }
 
     #[test]

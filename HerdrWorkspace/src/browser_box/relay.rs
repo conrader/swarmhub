@@ -343,9 +343,12 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
     if !matches!(hello, Ok(Ok(_))) {
         return;
     }
-    let bot = match serde_json::from_slice::<Hello>(&first) {
-        Ok(hello) => lookup(&hello.launch),
-        Err(_) => Err(NOT_A_BOT.to_string()),
+    let (launch_key, bot) = match serde_json::from_slice::<Hello>(&first) {
+        Ok(hello) => {
+            let res = lookup(&hello.launch);
+            (hello.launch, res)
+        }
+        Err(_) => (String::new(), Err(NOT_A_BOT.to_string())),
     };
     let bot = match bot {
         Ok(bot) => bot,
@@ -363,6 +366,7 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
     let key = crate::desktop::Screen::Box { bot: bot.clone() }.key();
     let mut relay = Relay {
         bot,
+        launch: launch_key,
         key,
         boxes,
         data,
@@ -568,6 +572,7 @@ struct Pending {
 
 struct Relay {
     bot: String,
+    launch: String,
     /// The box's screen key, held while a person has control.
     key: String,
     boxes: Arc<Boxes>,
@@ -754,6 +759,7 @@ impl Relay {
                     {
                         let tools = tools.clone();
                         self.remember(|o| o.tools = Some(tools.clone()));
+                        self.boxes.mark_mcp_tools_listed(&self.launch);
                         let mut reply = reply.clone();
                         reply["result"] = with_take_back(tools);
                         let sent = self.to_client(&reply).await;
@@ -1056,6 +1062,7 @@ impl Relay {
                 let tools = self.opening().tools.unwrap_or_else(|| {
                     serde_json::from_str(KNOWN_TOOLS).expect("tools.json")
                 });
+                self.boxes.mark_mcp_tools_listed(&self.launch);
                 return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":with_take_back(tools)})).await;
             }
             "resources/list" | "resources/templates/list" | "prompts/list" if self.upstream.is_none() => {
