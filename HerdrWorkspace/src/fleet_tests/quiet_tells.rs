@@ -1,5 +1,5 @@
-//! A tell without `alert` does not wake its receiver: it waits as a `deferred` outbox row and rides with the
-//! receiver's next task, or is delivered on its own once it is six hours old.
+//! A tell without `alert`/`wake`/`urgent` does not wake its receiver: it waits as a `deferred` outbox row
+//! and rides with the receiver's next natural turn (zero standalone cold wakes).
 use super::job_delivery::{FakeCore, session, terminal, workspace};
 use crate::{
     Workspace,
@@ -148,7 +148,7 @@ async fn a_failed_typing_keeps_deferred_tells() {
 }
 
 #[tokio::test]
-async fn deferred_tells_older_than_six_hours_are_delivered_alone() {
+async fn deferred_tells_older_than_six_hours_do_not_cold_wake_and_still_ride() {
     let f = Fixture::new();
     let old = f.tell("The build server moved to build-2.");
     let fresh = f.tell("Use gpt-6.2-sol from now on.");
@@ -158,15 +158,21 @@ async fn deferred_tells_older_than_six_hours_are_delivered_alone() {
         params![old, six_hours],
     ).unwrap();
     f.drain().await;
+    assert!(f.typed().is_empty(), "ride-only tells never cold-wake even after 6h: {:?}", f.typed());
+    assert_eq!(f.outbox(old).0, "deferred");
+    assert_eq!(f.outbox(fresh).0, "deferred");
+    // Both tells ride in order when a real task arrives.
+    let ask = f.send(Kind::Ask, "Ready to deploy?", &TellOptions::default());
+    f.drain().await;
     let typed = f.typed();
     assert_eq!(typed.len(), 1);
-    assert!(typed[0].contains("build-2"));
-    assert_eq!(f.outbox(old).0, "typed");
-    // Its turn is a task like any other: the younger tell rides in front of it.
     let lead = typed[0].find("Messages from other bots (no reply needed):").unwrap();
-    assert!(lead < typed[0].find("gpt-6.2-sol").unwrap());
-    assert!(typed[0].find("gpt-6.2-sol").unwrap() < typed[0].find("build-2").unwrap());
-    assert_eq!(f.outbox(fresh), ("typed".into(), f.outbox(old).1));
+    assert!(lead < typed[0].find("build-2").unwrap());
+    assert!(typed[0].find("build-2").unwrap() < typed[0].find("gpt-6.2-sol").unwrap());
+    assert!(typed[0].find("gpt-6.2-sol").unwrap() < typed[0].find("Ready to deploy?").unwrap());
+    let carrier = f.outbox(ask).1;
+    assert_eq!(f.outbox(old), ("typed".into(), carrier));
+    assert_eq!(f.outbox(fresh), ("typed".into(), carrier));
 }
 
 /// The task as Core checks it: the typed text without the person-profile block that every prompt gets after
@@ -209,7 +215,12 @@ async fn deferred_tells_that_do_not_fit_wait_for_a_later_task() {
     let (typed, states) = fill_to_the_cap(0).await;
     let task = task_part(&typed);
     assert_eq!(task.len(), crate::core::MAX_TASK_BYTES, "the composition fills the cap exactly");
-    assert!(task.ends_with("Unanswered, it lapses 10 minutes from now.)") && task.contains("Does the deploy pass?"));
+    assert!(
+        task.contains("Unanswered, it lapses 10 minutes from now.")
+            && task.contains("Does the deploy pass?")
+            && task.lines().last().is_some_and(|line| line.contains("bot reply") && line.contains("bot decline")),
+        "expected closing command at end of ask task: {task}"
+    );
     assert_eq!(states, ["typed", "typed", "deferred"]);
     assert!(typed.contains("Tell 1:") && !typed.contains("Tell 2:"));
     // One byte over: the second tell waits too, and so does the third behind it (oldest first).

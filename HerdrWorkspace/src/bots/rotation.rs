@@ -4,6 +4,8 @@ use super::{Bot, Ctx, Settings, Who, notes, rules};
 use crate::{ApiError, StoreError, Workspace, core::Terminal, history};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use std::collections::HashSet;
+
 const HANDOFF_HEADER: &str =
     "# Conversation so far\n\nRecent exchanges from the previous session, oldest first.\n";
 /// Total byte budget for a rotation handoff (~5.5 KiB, inside the 4–6 KB target).
@@ -11,6 +13,45 @@ const HANDOFF_MAX_BYTES: usize = 5_600;
 /// Cap per individual turn so one long reply cannot crowd out surrounding recent decisions.
 const ENTRY_MAX_BYTES: usize = 1_400;
 const RECENT_LIMIT: i64 = 32;
+/// Proactive ceiling on context rotation so main bots rotate before hitting 250k+ bloated context
+/// even when persisted workspace settings carry a higher legacy threshold.
+pub(crate) const PROACTIVE_CONTEXT_CEILING_TOKENS: i64 = 200_000;
+/// Proactive ceiling on idle context rotation threshold.
+pub(crate) const PROACTIVE_IDLE_CONTEXT_CEILING_TOKENS: i64 = 180_000;
+/// Age threshold (20 minutes) after which stale `session_active_task` rows for ended or idle
+/// launches are cleaned up automatically.
+pub(crate) const STALE_ACTIVE_TASK_MS: i64 = 20 * 60 * 1_000;
+
+pub(crate) fn effective_context_limit(set: &Settings) -> i64 {
+    (set.auto_rotate_context_tokens as i64).min(PROACTIVE_CONTEXT_CEILING_TOKENS)
+}
+
+pub(crate) fn effective_idle_context_limit(set: &Settings) -> i64 {
+    (set.auto_rotate_idle_context_tokens as i64).min(PROACTIVE_IDLE_CONTEXT_CEILING_TOKENS)
+}
+
+/// Removes stale `session_active_task` rows older than `STALE_ACTIVE_TASK_MS` (20 minutes) whose
+/// launch has ended or is currently idle (not in `live_working_keys`).
+pub(crate) fn cleanup_stale_active_tasks(
+    db: &Connection,
+    live_working_keys: &HashSet<&str>,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    let cutoff = now_ms.saturating_sub(STALE_ACTIVE_TASK_MS);
+    let mut stmt = db.prepare_cached(
+        "SELECT launch_key FROM session_active_task WHERE dispatched_ms <= ?1",
+    )?;
+    let stale: Vec<String> = stmt
+        .query_map([cutoff], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut removed = 0usize;
+    for key in stale {
+        if !live_working_keys.contains(key.as_str()) {
+            removed += db.execute("DELETE FROM session_active_task WHERE launch_key = ?1", [&key])?;
+        }
+    }
+    Ok(removed)
+}
 const STANDING_INSTRUCTIONS_LEAD: &str = "Standing instructions for this whole conversation:\n";
 const FIRST_MESSAGE_MARKER: &str = "\n\nMy first message:\n";
 const CARRY_OVER_LEAD: &str = "The chat so far, carried over from your previous session";
@@ -42,8 +83,10 @@ fn due(
     else { return Ok(None); };
     let idle_cutoff =
         now.saturating_sub((set.auto_rotate_idle_seconds as i64).saturating_mul(1000));
-    if tokens < set.auto_rotate_context_tokens as i64
-        && !(tokens >= set.auto_rotate_idle_context_tokens as i64
+    let context_limit = effective_context_limit(set);
+    let idle_context_limit = effective_idle_context_limit(set);
+    if tokens < context_limit
+        && !(tokens >= idle_context_limit
             && agent
                 .status_ms
                 .is_some_and(|ms| ms > 0 && ms <= idle_cutoff))
@@ -391,6 +434,9 @@ pub(crate) async fn rotate_if_due(
     }
     let result = w.core.end(&current).await;
     if result.is_ok() {
+        if let Ok(db) = w.history.db() {
+            let _ = db.execute("DELETE FROM session_active_task WHERE launch_key = ?1", [key]);
+        }
         // The open hand-offs that went into the old session are given back with the next one's first task.
         super::desk::replaced_session(w, &bot);
         super::desk::kick();
@@ -546,5 +592,88 @@ mod tests {
             assert!(clipped.len() <= limit, "limit={limit} got {}", clipped.len());
             assert!(clipped.ends_with('…'));
         }
+    }
+
+    #[test]
+    fn proactive_rotation_caps_high_thresholds_and_cleans_stale_active_tasks() {
+        let mut high = Settings::default();
+        high.auto_rotate_context_tokens = 350_000;
+        high.auto_rotate_idle_context_tokens = 260_000;
+        assert_eq!(effective_context_limit(&high), PROACTIVE_CONTEXT_CEILING_TOKENS);
+        assert_eq!(effective_idle_context_limit(&high), PROACTIVE_IDLE_CONTEXT_CEILING_TOKENS);
+
+        let default_set = Settings::default();
+        assert_eq!(effective_context_limit(&default_set), 100_000);
+        assert_eq!(effective_idle_context_limit(&default_set), 90_000);
+
+        let (_dir, history) = super::super::testing::journal(&["Jarvis", "Infra", "Comms"]);
+        let k_ended = super::super::testing::session(&history, "Jarvis", "t1");
+        let k_idle = super::super::testing::session(&history, "Infra", "t2");
+        let k_working = super::super::testing::session(&history, "Comms", "t3");
+        let db = history.db().unwrap();
+        let now_ms = 5_000_000_i64;
+        let old_ms = now_ms - STALE_ACTIVE_TASK_MS - 60_000;
+        let fresh_ms = now_ms - 5 * 60_000;
+
+        let task_of = |key: &str| -> i64 {
+            db.query_row("SELECT id FROM journal WHERE launch_key=?1", [key], |r| r.get(0)).unwrap()
+        };
+        let (t_ended, t_idle, t_working) = (task_of(&k_ended), task_of(&k_idle), task_of(&k_working));
+        db.execute(
+            "INSERT INTO session_active_task(launch_key, task_id, is_user, dispatched_ms) VALUES (?1, ?2, 0, ?3)",
+            params![k_ended, t_ended, old_ms],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_active_task(launch_key, task_id, is_user, dispatched_ms) VALUES (?1, ?2, 0, ?3)",
+            params![k_idle, t_idle, old_ms],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_active_task(launch_key, task_id, is_user, dispatched_ms) VALUES (?1, ?2, 1, ?3)",
+            params![k_working, t_working, old_ms],
+        )
+        .unwrap();
+
+        // Also verify due() triggers at 200k even when persisted settings specify 350k.
+        db.execute(
+            "UPDATE journal SET session_usage=?1 WHERE launch_key=?2",
+            params![r#"{"context_tokens":200000,"total_tokens":500000}"#, k_idle],
+        )
+        .unwrap();
+        let idle_terminal: Terminal = serde_json::from_value(serde_json::json!({
+            "address": "t2",
+            "created_ms": 42,
+            "name": "infra-infra",
+            "state": "live",
+            "status": {"state": "idle", "app": "antigravity", "msg": ""},
+            "status_ms": now_ms,
+            "labels": {"swarmhub.launch": k_idle}
+        }))
+        .unwrap();
+        assert!(due(&db, "core", &idle_terminal, &k_idle, &high, now_ms).unwrap().is_some());
+
+        // Only k_working is actively working; k_ended (ended) and k_idle (idle) >20m are cleaned up.
+        let mut live_working = HashSet::new();
+        live_working.insert(k_working.as_str());
+        let removed = cleanup_stale_active_tasks(&db, &live_working, now_ms).unwrap();
+        assert_eq!(removed, 2);
+
+        let remaining: Vec<String> = db
+            .prepare("SELECT launch_key FROM session_active_task ORDER BY launch_key")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(remaining, vec![k_working.clone()]);
+
+        // A fresh (<20m) idle row is NOT cleaned up yet.
+        db.execute(
+            "INSERT INTO session_active_task(launch_key, task_id, is_user, dispatched_ms) VALUES (?1, ?2, 0, ?3)",
+            params![k_idle, t_idle, fresh_ms],
+        )
+        .unwrap();
+        assert_eq!(cleanup_stale_active_tasks(&db, &live_working, now_ms).unwrap(), 0);
     }
 }

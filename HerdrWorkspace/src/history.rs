@@ -1207,6 +1207,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-reply-to.sql"),
         include_str!("migrate-disable-card-defaults.sql"),
         include_str!("migrate-project-notes-phase1.sql"),
+        include_str!("migrate-helper-review-kind.sql"),
     ]
 }
 
@@ -1297,6 +1298,21 @@ pub(crate) fn migrate(
             )?;
             if has_archived_ms {
                 let idempotent = script.replace("ALTER TABLE note_revisions ADD COLUMN archived_ms INTEGER;\n", "");
+                db.execute_batch(&idempotent)?;
+            } else {
+                db.execute_batch(script)?;
+            }
+        } else if target == 123 {
+            let has_is_review: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('helpers') WHERE name = 'is_review')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_is_review {
+                let idempotent = script.replace(
+                    "ALTER TABLE helpers ADD COLUMN is_review INTEGER NOT NULL DEFAULT 0 CHECK (is_review IN (0, 1));\n",
+                    "",
+                );
                 db.execute_batch(&idempotent)?;
             } else {
                 db.execute_batch(script)?;

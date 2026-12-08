@@ -214,11 +214,31 @@ pub(crate) struct Post<'a> {
     pub deferred: bool,
 }
 
+fn is_non_urgent_sleeping_cause(cause: &str, goal: Option<i64>, mission: Option<i64>) -> bool {
+    goal.is_none()
+        && mission.is_none()
+        && matches!(cause, "note" | "tell" | "checkin" | "notice")
+}
+
 pub(crate) fn post(ctx: &Ctx<'_>, post: Post<'_>) -> rusqlite::Result<i64> {
+    let skip_sleeping = is_non_urgent_sleeping_cause(post.cause, post.goal, post.mission)
+        && ctx
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM bots WHERE id=?1 AND sleeping=1)",
+                [post.bot],
+                |row| row.get::<_, bool>(0),
+            )?;
+    let (state, detail) = if skip_sleeping {
+        ("dropped", Some("Skipped while bot is sleeping."))
+    } else if post.deferred {
+        ("deferred", None)
+    } else {
+        ("pending", None)
+    };
     ctx.db.query_row(
-        "INSERT INTO bot_outbox (bot,text,cause,message,work,checkin,promise,quiet,created_ms,give_up_ms,delivery_receipt,goal,mission,state)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,CASE WHEN ?3 IN ('message','outcome','checkin') THEN 'unsent' END,?11,?12,
-                 CASE WHEN ?13 THEN 'deferred' ELSE 'pending' END) RETURNING id",
+        "INSERT INTO bot_outbox (bot,text,cause,message,work,checkin,promise,quiet,created_ms,give_up_ms,delivery_receipt,goal,mission,state,detail)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,CASE WHEN ?3 IN ('message','outcome','checkin') THEN 'unsent' END,?11,?12,?13,?14) RETURNING id",
         params![
             post.bot,
             post.text,
@@ -232,7 +252,8 @@ pub(crate) fn post(ctx: &Ctx<'_>, post: Post<'_>) -> rusqlite::Result<i64> {
             ctx.now + seconds(ctx.set.deliver_seconds),
             post.goal,
             post.mission,
-            post.deferred
+            state,
+            detail
         ],
         |row| row.get(0),
     )
@@ -600,6 +621,13 @@ fn everyone(
     Ok(Ok(Sent { id: first, text, created: true }))
 }
 
+/// Identical tells (same sender, receiver, normalized text) within this window are suppressed cleanly.
+pub(crate) const TELL_DEDUPE_WINDOW_MS: i64 = 5 * 60 * 1_000;
+
+fn normalize_tell_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deliver(
     ctx: &Ctx<'_>,
@@ -632,6 +660,32 @@ fn deliver(
     } else {
         None
     };
+    // Suppress identical rapid duplicate tells (same sender, receiver, normalized text) within 5 minutes.
+    if kind == Kind::Tell {
+        let normalized = normalize_tell_text(&text);
+        let mut stmt = ctx.db.prepare_cached(
+            "SELECT id, text FROM bot_messages
+             WHERE kind='tell' AND sender=?1 AND receiver=?2 AND sent_ms>=?3
+             ORDER BY id DESC LIMIT 32",
+        )?;
+        let duplicate = stmt
+            .query_map(params![sender.id, receiver.id, ctx.now - TELL_DEDUPE_WINDOW_MS], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .filter_map(Result::ok)
+            .find(|(_, prev)| normalize_tell_text(prev) == normalized)
+            .map(|(id, _)| id);
+        if let Some(existing_id) = duplicate {
+            return Ok(Ok(Sent {
+                id: existing_id,
+                text: format!(
+                    "Duplicate tell suppressed: identical message already sent to \"{}\" as tell #{existing_id} within the last 5 minutes.",
+                    notes::line(&receiver.name)
+                ),
+                created: false,
+            }));
+        }
+    }
     // A replay of an already committed event sends nothing, even if the recipient has since paused.
     if receiver.sleeping || !receiver.takes_messages {
         let name = notes::line(&receiver.name);
@@ -1190,8 +1244,9 @@ pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<boo
             ctx.db.execute("UPDATE bot_outbox SET state='pending',task=NULL,delivery_receipt='unsent',
                 retry_after_ms=?2+5000 WHERE id=?1", params![id, ctx.now])?;
             if !reachable { retry_unavailable(ctx, id)?; }
-            if ctx.db.query_row("SELECT give_up_ms<=?2 FROM bot_outbox WHERE id=?1", params![id,ctx.now], |r| r.get(0))? {
-                expire_pending(ctx, id)?;
+            if ctx.db.query_row("SELECT give_up_ms<=?2 FROM bot_outbox WHERE id=?1", params![id,ctx.now], |r| r.get(0))?
+                && expire_pending(ctx, id)?
+            {
                 return Ok(false);
             }
             return Ok(true);
@@ -1380,9 +1435,29 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         )?
         .query_map([ctx.now], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
+    let mut expired_late = 0;
     for id in &late {
-        expire_pending(ctx, *id)?;
+        if expire_pending(ctx, *id)? {
+            expired_late += 1;
+        }
     }
+    // Sleeping bots never accumulate non-urgent pending/deferred notice, tell, or check-in backlogs.
+    let sleeping_dropped = ctx.db.execute(
+        "UPDATE bot_outbox
+         SET state='dropped', detail='Skipped while bot is sleeping.'
+         WHERE state IN ('pending','deferred')
+           AND EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping=1)
+           AND goal IS NULL AND mission IS NULL
+           AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)
+           AND NOT EXISTS (SELECT 1 FROM bot_handoff_resume WHERE outbox=bot_outbox.id)
+           AND (
+               cause IN ('note','tell','checkin','notice')
+               OR (cause='message' AND EXISTS (
+                   SELECT 1 FROM bot_messages m WHERE m.id=bot_outbox.message AND m.kind='tell'
+               ))
+           )",
+        [],
+    )?;
     // A held result whose week is over is given up, whether it still waits for a turn to ride with or was
     // released to go alone at an idle moment.
     let spent: Vec<i64> = ctx.db.prepare_cached(
@@ -1404,8 +1479,11 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
          WHERE id=CAST(substr(bot_state.key,14) AS INTEGER) AND state IN ('pending','typing','deferred'))",
         [],
     )?;
-    Ok(jobs + uncertain + late.len() + spent.len())
+    Ok(jobs + uncertain + expired_late + spent.len() + sleeping_dropped)
 }
+
+/// Minimum positive grace window enforced after wake so an outbox row never expires with "0 seconds after wake".
+pub(crate) const MIN_WAKE_GRACE_MS: i64 = 120 * 1_000;
 
 /// How long a result whose agent stays busy is kept for it before it is given up.
 pub(crate) const HOLD_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
@@ -1430,9 +1508,9 @@ fn hold_result(ctx: &Ctx<'_>, id: i64, created_ms: i64) -> rusqlite::Result<bool
     Ok(true)
 }
 
-fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
-    let (window_ms, woke, reason, result, created_ms, held): (i64, bool, Option<String>, bool, i64, bool) = ctx.db.query_row(
-        "SELECT o.give_up_ms-coalesce(w.wake_ms,o.created_ms), w.wake_ms IS NOT NULL, b.reason,
+fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
+    let (window_ms, wake_ms, reason, result, created_ms, held): (i64, Option<i64>, Option<String>, bool, i64, bool) = ctx.db.query_row(
+        "SELECT o.give_up_ms-coalesce(w.wake_ms,o.created_ms), w.wake_ms, b.reason,
                 o.cause='outcome' AND o.message IS NULL, o.created_ms,
                 EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||o.id)
          FROM bot_outbox o LEFT JOIN bot_outbox_wake w ON w.outbox=o.id
@@ -1441,19 +1519,44 @@ fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
     )?;
     if result && (held || matches!(reason.as_deref(), Some("working" | "ready" | "prompt"))) {
         if hold_result(ctx, id, created_ms)? {
-            return Ok(());
+            return Ok(true);
         }
-        return untyped(ctx, id, HELD_EXPIRED);
+        untyped(ctx, id, HELD_EXPIRED)?;
+        return Ok(true);
+    }
+    // Enforce a positive minimum wake-grace window (>= 120s) when `give_up_ms` is already near or at `now`
+    // right after wake, rather than clamping to `0 seconds after wake` and expiring immediately.
+    if let Some(wake_ms) = wake_ms
+        && window_ms < MIN_WAKE_GRACE_MS
+    {
+        let effective_wake = if wake_ms.saturating_add(MIN_WAKE_GRACE_MS) <= ctx.now {
+            ctx.now
+        } else {
+            wake_ms
+        };
+        let grace_until = effective_wake.saturating_add(MIN_WAKE_GRACE_MS);
+        ctx.db.execute(
+            "INSERT INTO bot_outbox_wake(outbox,wake_ms) VALUES(?1,?2)
+             ON CONFLICT(outbox) DO UPDATE SET wake_ms=excluded.wake_ms",
+            params![id, effective_wake],
+        )?;
+        ctx.db.execute(
+            "UPDATE bot_outbox SET give_up_ms=max(give_up_ms,?2), retry_after_ms=0
+             WHERE id=?1 AND state='pending'",
+            params![id, grace_until],
+        )?;
+        return Ok(false);
     }
     let mut window = notes::span(window_ms.max(0) as u64 / 1000);
-    if woke { window.push_str(" after wake"); }
+    if wake_ms.is_some() { window.push_str(" after wake"); }
     let why = match reason.as_deref() {
         Some("working") => format!("its agent was busy when the delivery window ended ({window})."),
         Some("prompt") => format!("its agent was waiting at a prompt when the delivery window ended ({window})."),
         Some("ready") => format!("the delivery window ended ({window}) while it was queued after a busy turn."),
         _ => format!("its agent could not be reached within {window}."),
     };
-    untyped(ctx, id, &why)
+    untyped(ctx, id, &why)?;
+    Ok(true)
 }
 
 /// Takes `bot` out of every exchange it is part of: the person stopped it, turned its messages off, or removed
@@ -1604,27 +1707,32 @@ const SESSION_REPLACE_CAP_MS: i64 = 2 * 60 * 60 * 1_000;
 /// the past. Caps total lifetime so repeated session rotations cannot keep a row pending indefinitely
 /// (2 hours for non-held rows, or `HOLD_MS` if already held).
 pub(crate) fn refresh_pending_on_session_replace(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
-    let window = seconds(ctx.set.deliver_seconds);
-    ctx.db.execute(
-        "INSERT INTO bot_outbox_wake(outbox,wake_ms)
-         SELECT id,?2 FROM bot_outbox WHERE bot=?1 AND state='pending'
-         ON CONFLICT(outbox) DO UPDATE SET wake_ms=excluded.wake_ms",
-        params![bot, ctx.now],
-    )?;
+    let window = seconds(ctx.set.deliver_seconds).max(MIN_WAKE_GRACE_MS);
     ctx.db.execute(
         "UPDATE bot_outbox
-         SET give_up_ms=min(
-             CASE
-                 WHEN EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)
-                 THEN created_ms + ?3
-                 ELSE created_ms + ?4
-             END,
-             max(coalesce(
-                 (SELECT original_deadline_ms FROM bot_outbox_busy WHERE outbox=bot_outbox.id),
-                 give_up_ms), ?2)),
+         SET give_up_ms=max(
+             give_up_ms,
+             min(
+                 CASE
+                     WHEN EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)
+                     THEN created_ms + ?3
+                     ELSE created_ms + ?4
+                 END,
+                 max(coalesce(
+                     (SELECT original_deadline_ms FROM bot_outbox_busy WHERE outbox=bot_outbox.id),
+                     give_up_ms), ?2))),
              retry_after_ms=0
          WHERE bot=?1 AND state='pending'",
         params![bot, ctx.now.saturating_add(window), HOLD_MS, SESSION_REPLACE_CAP_MS],
+    )?;
+    // Only stamp a fresh wake marker on rows that actually have at least `MIN_WAKE_GRACE_MS` left;
+    // never stamp `wake_ms = now` onto an already-capped/expired row.
+    ctx.db.execute(
+        "INSERT INTO bot_outbox_wake(outbox,wake_ms)
+         SELECT id,?2 FROM bot_outbox
+         WHERE bot=?1 AND state='pending' AND give_up_ms>=?2+?3
+         ON CONFLICT(outbox) DO UPDATE SET wake_ms=excluded.wake_ms",
+        params![bot, ctx.now, MIN_WAKE_GRACE_MS],
     )?;
     ctx.db.execute(
         "DELETE FROM bot_outbox_busy WHERE outbox IN
@@ -2573,7 +2681,10 @@ mod tests {
         assert_eq!(send("B", "status", &fyi), Ok(id));
         db.execute("UPDATE bots SET sleeping=0 WHERE id='b-id'", []).unwrap();
         let no_key = TellOptions { informational: true, ..Default::default() };
-        assert_ne!(send("B", "status", &no_key).unwrap(), send("B", "status", &no_key).unwrap());
+        // Identical text without an event ID is suppressed within the 5-minute dedupe window;
+        // distinct text still sends a new deferred tell.
+        assert_eq!(send("B", "status", &no_key), Ok(id));
+        assert_ne!(send("B", "status update 2", &no_key).unwrap(), send("B", "status update 3", &no_key).unwrap());
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='deferred'"), 3);
         // The same event ID is a different event for another recipient.
         let other = send("C", "status", &fyi).unwrap();
@@ -2669,15 +2780,15 @@ mod tests {
         let set = Settings { messages_per_window: 1, ..Settings::default() };
         let db = crate::history::connection(history.file()).unwrap();
         let fyi = super::super::cli::TellOptions { informational: true, ..Default::default() };
-        let send = || testing::at(&history, T0, &set, |ctx|
-            send_with_options(ctx, &sender, None, Kind::Tell, "B", "news", "command", &fyi)).map_err(SendRefusal::text);
+        let send = |body: &str| testing::at(&history, T0, &set, |ctx|
+            send_with_options(ctx, &sender, None, Kind::Tell, "B", body, "command", &fyi)).map_err(SendRefusal::text);
         db.execute("UPDATE bots SET sleeping=1 WHERE id='b-id'", []).unwrap();
-        assert!(send().unwrap_err().contains("sleeping"));
+        assert!(send("news").unwrap_err().contains("sleeping"));
         db.execute("UPDATE bots SET sleeping=0,takes_messages=0 WHERE id='b-id'", []).unwrap();
-        assert!(send().unwrap_err().contains("does not take"));
+        assert!(send("news").unwrap_err().contains("does not take"));
         db.execute("UPDATE bots SET takes_messages=1 WHERE id='b-id'", []).unwrap();
-        assert!(send().is_ok());
-        assert!(send().unwrap_err().contains("limit"));
+        assert!(send("news").is_ok());
+        assert!(send("news 2").unwrap_err().contains("limit"));
         assert_eq!(count(&history, "SELECT count(*) FROM bot_messages"), 1);
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='deferred'"), 1);
     }
@@ -3799,8 +3910,8 @@ mod tests {
         let b = testing::session(&history, "B", "t1");
         super::super::noted(&history, "b-id", &b).unwrap();
         replied(&history, "B", &b, "Ready.", T0, &set);
-        for _ in 0..7 {
-            sent(&history, T0, &set, "A", Kind::Tell, "B", "Context").unwrap();
+        for i in 0..7 {
+            sent(&history, T0, &set, "A", Kind::Tell, "B", &format!("Context {i}")).unwrap();
         }
         deliver(&history, T0, &set);
         let ask = sent(&history, T0, &set, "A", Kind::Ask, "B", "Which version?").unwrap();
@@ -3939,8 +4050,8 @@ mod tests {
         // What is still open may always be closed: a limit leaves nothing hanging.
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
         let last = sent(&history, T0, &set, "Jarvis", Kind::Ask, "Infra", "One").unwrap();
-        for _ in 0..19 {
-            sent(&history, T0, &set, "Jarvis", Kind::Tell, "Infra", "More").unwrap();
+        for i in 0..19 {
+            sent(&history, T0, &set, "Jarvis", Kind::Tell, "Infra", &format!("More {i}")).unwrap();
         }
         assert!(
             sent(
@@ -4141,7 +4252,7 @@ mod tests {
         })
         .unwrap();
         let too_many = testing::at(&history, later, &set, |ctx| {
-            send(ctx, &boppy, task, Kind::Tell, "Jarvis", "Again", "command")
+            send(ctx, &boppy, task, Kind::Tell, "Jarvis", "Again 2", "command")
         })
         .unwrap_err();
         assert!(too_many.text().contains("exchanged"));
@@ -4164,7 +4275,7 @@ mod tests {
                 "Jarvis",
                 Kind::Tell,
                 to,
-                "FYI",
+                &format!("FYI {index}"),
             )
             .unwrap();
         }
@@ -4175,7 +4286,7 @@ mod tests {
             "Jarvis",
             Kind::Tell,
             "Shop",
-            "FYI",
+            "FYI 20",
         )
         .unwrap_err();
         assert!(refused.contains("sent 20 messages to other bots in the last 10 minutes"));
@@ -5607,5 +5718,194 @@ mod tests {
             .query_row("SELECT give_up_ms FROM bot_outbox WHERE id=?1", [outbox_id], |r| r.get(0))
             .unwrap();
         assert_eq!(held_capped, T0 + HOLD_MS);
+    }
+
+    #[test]
+    fn wake_grace_enforces_positive_minimum_and_never_expires_at_zero_seconds() {
+        let (_scratch, history) = testing::journal(&["Alpha", "Admin"]);
+        let set = Settings::default();
+        let ask = sent(&history, T0, &set, "Alpha", Kind::Ask, "Admin", "Check billing").unwrap();
+        let outbox_id: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE message=?1", [ask], |r| r.get(0))
+            .unwrap();
+
+        // Simulate a wake where give_up_ms is already at wake_ms (0 seconds left).
+        let wake_at = T0 + 3 * 60 * 60 * 1_000;
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO bot_outbox_wake(outbox, wake_ms) VALUES(?1, ?2)",
+                params![outbox_id, wake_at],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bot_outbox SET give_up_ms=?2 WHERE id=?1",
+                params![outbox_id, wake_at],
+            )
+            .unwrap();
+        }
+        // give_up right after wake must NOT expire with "0 seconds after wake": it grants >= 120s grace.
+        assert_eq!(testing::at(&history, wake_at, &set, give_up), 0);
+        let (state, give_up_ms): (String, i64) = history
+            .db()
+            .unwrap()
+            .query_row("SELECT state, give_up_ms FROM bot_outbox WHERE id=?1", [outbox_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(state, "pending");
+        assert_eq!(give_up_ms, wake_at + MIN_WAKE_GRACE_MS);
+
+        // Still pending just before 120s grace elapses.
+        assert_eq!(testing::at(&history, wake_at + MIN_WAKE_GRACE_MS - 1, &set, give_up), 0);
+        // Once the full 120s grace elapses, it expires cleanly with "2 minutes after wake" (never 0 seconds).
+        assert_eq!(testing::at(&history, wake_at + MIN_WAKE_GRACE_MS, &set, give_up), 1);
+        let (final_state, detail): (String, String) = history
+            .db()
+            .unwrap()
+            .query_row("SELECT state, detail FROM bot_outbox WHERE id=?1", [outbox_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(final_state, "failed");
+        assert_eq!(detail, "its agent could not be reached within 2 minutes after wake.");
+
+        // Clear Alpha's outcome notice from ask1 before testing sleep-wake + session replacement on ask2.
+        deliver(&history, wake_at + MIN_WAKE_GRACE_MS + 1_000, &set);
+
+        // Also verify sleep-wake followed by session replacement after >2h never shrinks give_up_ms into the past.
+        let ask2 = sent(&history, T0, &set, "Alpha", Kind::Ask, "Admin", "Second check").unwrap();
+        let outbox2: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE message=?1", [ask2], |r| r.get(0))
+            .unwrap();
+        let admin = testing::bot(&history, "Admin");
+        testing::set_sleeping(&history.db().unwrap(), &admin, true, T0 + 1_000).unwrap();
+        let woke_late = T0 + 5 * 60 * 60 * 1_000;
+        testing::set_sleeping(&history.db().unwrap(), &admin, false, woke_late).unwrap();
+        testing::at(&history, woke_late + 1_000, &set, |ctx| {
+            refresh_pending_on_session_replace(ctx, &admin.id)
+        });
+        let preserved_give_up: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT give_up_ms FROM bot_outbox WHERE id=?1", [outbox2], |r| r.get(0))
+            .unwrap();
+        assert!(preserved_give_up >= woke_late + seconds(set.deliver_seconds));
+        assert_eq!(testing::at(&history, woke_late + 2_000, &set, give_up), 0);
+        let state2: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT state FROM bot_outbox WHERE id=?1", [outbox2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state2, "pending");
+    }
+
+    #[test]
+    fn sleeping_bot_skips_and_auto_drops_non_urgent_notices_without_dropping_outcomes() {
+        let (_scratch, history) = testing::journal(&["Sender", "Sleeper"]);
+        let set = Settings::default();
+        let sleeper = testing::bot(&history, "Sleeper");
+
+        // Pre-existing note, checkin, tell, and outcome before going to sleep.
+        let tell_msg = sent(&history, T0, &set, "Sender", Kind::Tell, "Sleeper", "Routine FYI").unwrap();
+        let (note_id, checkin_id, outcome_id) = testing::at(&history, T0, &set, |ctx| -> rusqlite::Result<(i64, i64, i64)> {
+            let n = post(ctx, Post { bot: &sleeper.id, text: "Background note", cause: "note", ..Default::default() })?;
+            let c = post(ctx, Post { bot: &sleeper.id, text: "Check-in", cause: "checkin", ..Default::default() })?;
+            let o = post(ctx, Post { bot: &sleeper.id, text: "Helper finished", cause: "outcome", ..Default::default() })?;
+            Ok((n, c, o))
+        });
+
+        // Bot goes to sleep; give_up auto-drops non-urgent note/checkin/tell rows while preserving outcome.
+        testing::set_sleeping(&history.db().unwrap(), &sleeper, true, T0 + 1_000).unwrap();
+        let dropped = testing::at(&history, T0 + 2_000, &set, give_up);
+        assert!(dropped >= 3, "expected note, checkin, tell to be dropped, got {dropped}");
+
+        let state_of = |id: i64| -> String {
+            history
+                .db()
+                .unwrap()
+                .query_row("SELECT state FROM bot_outbox WHERE id=?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        let tell_outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE message=?1", [tell_msg], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state_of(note_id), "dropped");
+        assert_eq!(state_of(checkin_id), "dropped");
+        assert_eq!(state_of(tell_outbox), "dropped");
+        assert_eq!(state_of(outcome_id), "pending");
+
+        // Posting a new non-urgent notice while sleeping is immediately skipped as dropped.
+        let skipped_note = testing::at(&history, T0 + 3_000, &set, |ctx| {
+            post(ctx, Post { bot: &sleeper.id, text: "Another note while sleeping", cause: "note", ..Default::default() })
+        });
+        assert_eq!(state_of(skipped_note), "dropped");
+    }
+
+    #[test]
+    fn identical_tells_within_5m_are_deduplicated_and_ride_only_by_default() {
+        use crate::bots::cli::TellOptions;
+        let (_scratch, history) = testing::journal(&["Comms", "Reactor"]);
+        let set = Settings::default();
+        let comms = testing::bot(&history, "Comms");
+
+        // Default tell is ride-only (deferred: true, zero wake) and still recorded in chat history.
+        let first = testing::at(&history, T0, &set, |ctx| {
+            send_with_options(ctx, &comms, None, Kind::Tell, "Reactor", "Build  green\nnow", "command", &TellOptions::default())
+        })
+        .unwrap();
+        assert!(first.created);
+        let first_state: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT state FROM bot_outbox WHERE message=?1", [first.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(first_state, "deferred");
+
+        // Rapid duplicate (whitespace-normalized identical text) within 5m is suppressed cleanly.
+        let dup = testing::at(&history, T0 + 60_000, &set, |ctx| {
+            send_with_options(ctx, &comms, None, Kind::Tell, "Reactor", "  Build green now  ", "command", &TellOptions::default())
+        })
+        .unwrap();
+        assert!(!dup.created);
+        assert_eq!(dup.id, first.id);
+        assert!(dup.text.contains("Duplicate tell suppressed"), "{}", dup.text);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_messages WHERE kind='tell'"), 1);
+
+        // Explicit --wake / --urgent (alert: true) with new text creates a pending waking row.
+        let waking = testing::at(&history, T0 + 61_000, &set, |ctx| {
+            send_with_options(
+                ctx,
+                &comms,
+                None,
+                Kind::Tell,
+                "Reactor",
+                "Prod incident — wake now",
+                "command",
+                &TellOptions { alert: true, ..Default::default() },
+            )
+        })
+        .unwrap();
+        assert!(waking.created);
+        let waking_state: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT state FROM bot_outbox WHERE message=?1", [waking.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(waking_state, "pending");
+
+        // After the 5-minute window elapses, the identical tell text is allowed again.
+        let after_window = testing::at(&history, T0 + TELL_DEDUPE_WINDOW_MS + 1, &set, |ctx| {
+            send_with_options(ctx, &comms, None, Kind::Tell, "Reactor", "Build green now", "command", &TellOptions::default())
+        })
+        .unwrap();
+        assert!(after_window.created);
+        assert_ne!(after_window.id, first.id);
     }
 }

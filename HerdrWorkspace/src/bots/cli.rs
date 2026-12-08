@@ -10,9 +10,9 @@ use std::time::Duration;
 pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server; the person can read them in both chats):
   swarmhub-herdr bot list                     who you can write to, and what is open
   swarmhub-herdr bot ask NAME TEXT            you need an answer; it comes later as a message to you
-  swarmhub-herdr bot tell [--fyi | --alert] [--event-id KEY] NAME TEXT
-  swarmhub-herdr bot tell --all [--alert] [--event-id KEY] TEXT   every other bot that takes messages and is awake
-      A tell waits for the recipient's next turn (--fyi is the default); --alert wakes it now.
+  swarmhub-herdr bot tell [--fyi | --wake | --urgent | --alert] [--event-id KEY] NAME TEXT
+  swarmhub-herdr bot tell --all [--wake | --urgent | --alert] [--event-id KEY] TEXT   every other bot that takes messages and is awake
+      A tell rides the recipient's next natural turn with zero cold wake by default; --wake / --urgent / --alert wakes it now.
       An event ID deduplicates FYI retries for any recipient.
   swarmhub-herdr bot handoff NAME TEXT        it takes the work over and reports back when done
   swarmhub-herdr bot browser give NAME        main bot only (on the person's demand): NAME gets this server's one browser
@@ -62,6 +62,26 @@ pub(crate) const NOT_A_BOT: &str = "This terminal is not the agent of one of the
 pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 const TEXT_BYTES: usize = 32 * 1024;
 
+pub(crate) const LARGE_PAYLOAD_ADVISORY_CHARS: usize = 2_500;
+
+/// Returns a concise advisory when an inter-bot message (`tell`/`ask`/`handoff`/`reply`) exceeds
+/// `LARGE_PAYLOAD_ADVISORY_CHARS` characters, recommending file paths instead of inline large bodies.
+pub(crate) fn large_payload_advisory(text: &str) -> Option<String> {
+    let chars = text.chars().count();
+    (chars > LARGE_PAYLOAD_ADVISORY_CHARS).then(|| {
+        format!(
+            "Advisory: message body is {chars} chars (>{LARGE_PAYLOAD_ADVISORY_CHARS}). Pass file paths instead of pasting large bodies inline to save tokens."
+        )
+    })
+}
+
+pub(crate) fn payload_advisory_for_ask(ask: &Ask) -> Option<String> {
+    match ask {
+        Ask::Send { text, .. } | Ask::Reply { text, .. } => large_payload_advisory(text),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct TellOptions {
@@ -77,7 +97,7 @@ impl TellOptions {
 
     pub(super) fn validate(&self) -> Result<(), String> {
         if self.informational && self.alert {
-            return Err("Choose either --fyi or --alert.".into());
+            return Err("Choose either --fyi or --wake/--urgent/--alert.".into());
         }
         if let Some(key) = &self.event_id {
             if !self.informational {
@@ -494,7 +514,7 @@ fn parse(
             while kind == "tell" && rest.first().is_some_and(|s| s.starts_with("--")) {
                 match rest {
                     ["--fyi", tail @ ..] => { options.informational = true; rest = tail; }
-                    ["--alert", tail @ ..] => { options.alert = true; rest = tail; }
+                    ["--alert" | "--wake" | "--urgent", tail @ ..] => { options.alert = true; rest = tail; }
                     ["--all", tail @ ..] => { everyone = true; rest = tail; }
                     ["--event-id", key, tail @ ..] if options.event_id.is_none() => {
                         options.event_id = Some((*key).into());
@@ -654,8 +674,12 @@ pub(crate) fn run(family: &str) -> ! {
             std::process::exit(2)
         }
     };
+    let advisory = payload_advisory_for_ask(&ask);
     match road::ask(Action::Bot(ask), PATIENCE) {
         Ok(said) => {
+            if let Some(hint) = advisory {
+                eprintln!("{hint}");
+            }
             println!("{}", said.text);
             std::process::exit(0)
         }
@@ -1008,5 +1032,36 @@ mod tests {
             worded("A refusal of the workspace.".into()),
             "A refusal of the workspace."
         );
+    }
+
+    #[test]
+    fn tell_supports_wake_and_urgent_flags_and_payload_advisory_above_2500_chars() {
+        let Ask::Send { options: plain, .. } = ask("bot", "tell B hello") else { panic!() };
+        assert!(!plain.alert && !plain.informational);
+
+        let Ask::Send { options: wake, .. } = ask("bot", "tell --wake B wakeup") else { panic!() };
+        assert!(wake.alert && !wake.informational);
+
+        let Ask::Send { options: urgent, .. } = ask("bot", "tell --urgent B urgent") else { panic!() };
+        assert!(urgent.alert && !urgent.informational);
+
+        assert!(parsed("bot", "tell --fyi --wake B x").is_err());
+        assert!(parsed("bot", "tell --fyi --urgent B x").is_err());
+
+        // <= 2,500 chars: no advisory.
+        let at_limit = "a".repeat(LARGE_PAYLOAD_ADVISORY_CHARS);
+        assert!(large_payload_advisory(&at_limit).is_none());
+        // > 2,500 chars: concise advisory recommending file paths on tell/ask/handoff/reply.
+        let over_limit = "a".repeat(LARGE_PAYLOAD_ADVISORY_CHARS + 1);
+        for msg in [
+            Ask::Send { options: Default::default(), kind: "tell".into(), to: "B".into(), text: over_limit.clone() },
+            Ask::Send { options: Default::default(), kind: "ask".into(), to: "B".into(), text: over_limit.clone() },
+            Ask::Send { options: Default::default(), kind: "handoff".into(), to: "B".into(), text: over_limit.clone() },
+            Ask::Reply { id: 42, text: over_limit },
+        ] {
+            let hint = payload_advisory_for_ask(&msg).expect("expected payload advisory");
+            assert!(hint.contains("file paths") && hint.contains("2500"), "{hint}");
+        }
+        assert!(payload_advisory_for_ask(&Ask::List).is_none());
     }
 }
