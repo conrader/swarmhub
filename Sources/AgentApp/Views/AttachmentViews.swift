@@ -118,14 +118,17 @@ enum PasteboardAttachments {
 
     private static func image(from item: NSPasteboardItem) -> Image? {
         // An image may also carry a text caption or source URL. Pick one image representation per item.
-        for type in [UTType.png, .jpeg, .gif, .webP] {
+        for type in [UTType.png, .jpeg, .gif, .webP, .heic, .heif] {
             if let data = item.data(forType: NSPasteboard.PasteboardType(type.identifier)),
                let ext = type.preferredFilenameExtension {
                 return Image(data: data, name: "Pasted image." + ext)
             }
         }
-        if let tiff = item.data(forType: .tiff), let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
-            return Image(data: png, name: "Pasted image.png")
+        if let tiff = item.data(forType: .tiff) {
+            if let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                return Image(data: png, name: "Pasted image.png")
+            }
+            return Image(data: tiff, name: "Pasted image.tiff")
         }
         return nil
     }
