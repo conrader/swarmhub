@@ -13,11 +13,14 @@ import Foundation
     @Published private(set) var staleMachines: [String: [String]] = [:]
     /// Each server can go back to the version its last update replaced.
     @Published private(set) var canGoBack: [String: Bool] = [:]
+    /// True while a coordinated "Update All" (or hero "Update Now") run is active, including while awaiting checks.
+    @Published private(set) var isUpdatingAll = false
     /// How long the app waits for a server to come back from a restart: longer than the server's own limit for a new
     /// version to start (90 s), after which it puts the previous one back.
     var restartWait: Duration = .seconds(150)
     var restartPoll: Duration = .seconds(1)
     private var daily: Task<Void, Never>?
+    private var checkTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
 
     /// The one the app's windows share. Checks and renders make their own.
     static let shared = SoftwareUpdateModel()
@@ -62,6 +65,32 @@ import Foundation
     }
 
     func check(_ server: HerdrServer, store: AppStore) async {
+        if let existing = checkTasks[server.id] {
+            await existing.task.value
+            return
+        }
+        guard !state(for: server).isBusy else { return }
+        let serverID = server.id
+        let token = UUID()
+        let task = Task { @MainActor in
+            defer {
+                if self.checkTasks[serverID]?.id == token { self.checkTasks[serverID] = nil }
+            }
+            await self.performCheck(server, store: store)
+        }
+        checkTasks[serverID] = (id: token, task: task)
+        await task.value
+    }
+
+    /// Awaits any server update checks currently in flight.
+    func waitForChecks() async {
+        while !checkTasks.isEmpty {
+            let pending = checkTasks.values.map(\.task)
+            for task in pending { await task.value }
+        }
+    }
+
+    private func performCheck(_ server: HerdrServer, store: AppStore) async {
         guard !state(for: server).isBusy else { return }
         take(.checkBegan, for: server)
         do {
@@ -163,16 +192,71 @@ import Foundation
         servers[server.id] = state
     }
 
-    /// Every server with a release ready, one after another. The app itself is updated last, by Sparkle, because
-    /// that ends with a relaunch.
+    /// Every server with a release ready, one after another.
     func updateAll(store: AppStore) async {
-        for server in Self.listed(store: store) where state(for: server).installable != nil { await update(server, store: store) }
+        let serversToUpdate = Self.listed(store: store).filter { state(for: $0).installable != nil }
+        await updateServers(serversToUpdate, store: store)
+    }
+
+    /// Updates both workspace server(s) and the macOS client in a single click:
+    /// 1. Awaits any in-flight workspace check and Sparkle quiet check so neither side is missed.
+    /// 2. Runs workspace update(s) and client download/verification concurrently when both are available,
+    ///    holding client relaunch at `RelaunchGate` until workspace updates complete.
+    /// 3. Automatically relaunches on workspace success (zero extra clicks), or aborts client relaunch on
+    ///    workspace failure so the workspace error stays visible while the client Update button remains available.
+    func updateAll(store: AppStore, updater: AppUpdater) async {
+        guard !isUpdatingAll else { return }
+        isUpdatingAll = true
+        defer { isUpdatingAll = false }
+
+        async let serverChecks: Void = waitForChecks()
+        async let clientCheck: Void = updater.waitForCurrentCheck()
+        _ = await (serverChecks, clientCheck)
+
+        let serversToUpdate = Self.listed(store: store).filter { state(for: $0).installable != nil }
+        let shouldUpdateClient = updater.available != nil && updater.canAutoInstall
+
+        guard !serversToUpdate.isEmpty || shouldUpdateClient else { return }
+
+        if serversToUpdate.isEmpty {
+            _ = await updater.installUpdateNow(gate: AppUpdater.RelaunchGate(initialDecision: .proceed))
+            return
+        }
+
+        if !shouldUpdateClient {
+            await updateServers(serversToUpdate, store: store)
+            return
+        }
+
+        let gate = AppUpdater.RelaunchGate()
+        let clientTask = Task { @MainActor in
+            await updater.installUpdateNow(gate: gate)
+        }
+
+        let workspaceSucceeded = await updateServers(serversToUpdate, store: store)
+        gate.resolve(workspaceSucceeded ? .proceed : .abort)
+        _ = await clientTask.value
+    }
+
+    @discardableResult
+    private func updateServers(_ list: [HerdrServer], store: AppStore) async -> Bool {
+        var allSucceeded = true
+        for server in list where state(for: server).installable != nil {
+            await update(server, store: store)
+            switch state(for: server).phase {
+            case .updated, .upToDate:
+                break
+            default:
+                allSucceeded = false
+            }
+        }
+        return allSucceeded
     }
 
     func summary(store: AppStore, updater: AppUpdater) -> SoftwareUpdateSummary {
         let app = SoftwareUpdatePane.AppLine(version: "", available: updater.available, checking: updater.isChecking,
-            lastCheck: updater.lastCheck, problem: updater.problem, queued: updater.manualCheckQueued,
-            unavailable: updater.unavailableReason).state
-        return SoftwareUpdateSummary(app: app, servers: Self.listed(store: store).map(state(for:)))
+            installing: updater.installPhase, lastCheck: updater.lastCheck, problem: updater.problem,
+            queued: updater.manualCheckQueued, unavailable: updater.unavailableReason).state
+        return SoftwareUpdateSummary(app: app, servers: Self.listed(store: store).map(state(for:)), isUpdatingAll: isUpdatingAll)
     }
 }

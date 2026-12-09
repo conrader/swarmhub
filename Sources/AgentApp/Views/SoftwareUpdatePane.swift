@@ -5,14 +5,17 @@ import SwiftUI
 /// System Settings' own Software Update: the app's icon, one sentence and one button. Under it, this Mac's app with
 /// its two switches, and every Herdr server as a card that says what runs there and what, if anything, is behind.
 ///
-/// The app is updated by Sparkle (`AppUpdater`): Update Now opens its window with the release notes and Install. A
-/// server's workspace is updated by the server itself (`SoftwareUpdateModel`); Herdr Core by Herdr's own command.
+/// The app is updated by Sparkle (`AppUpdater`): Update All / Update Now installs directly without extra modal clicks
+/// (and coordinates with workspace updates so the app relaunches only after the workspace finishes). The application
+/// menu's Check for Updates… still opens Sparkle's interactive window with release notes. A server's workspace is
+/// updated by the server itself (`SoftwareUpdateModel`); Herdr Core by Herdr's own command.
 struct SoftwareUpdatePane: View {
     /// The app's own line, as plain values so a render needs no updater.
     struct AppLine: Equatable {
         var version: String
         var available: String? = nil
         var checking = false
+        var installing: AppUpdater.InstallPhase = .idle
         var lastCheck: Date? = nil
         var problem: String? = nil
         var queued = false
@@ -20,7 +23,10 @@ struct SoftwareUpdatePane: View {
         var unavailable: String? = nil
         var checksAutomatically = true, installsAutomatically = false, mayInstallAutomatically = true
 
+        var isInstalling: Bool { installing != .idle }
+
         var state: SoftwareUpdateSummary.App {
+            if isInstalling { return .updating }
             if checking { return .checking }
             if problem != nil { return .failed }
             if let available { return .available(available) }
@@ -29,10 +35,11 @@ struct SoftwareUpdatePane: View {
 
         var sentence: String {
             if let unavailable { return unavailable }
+            if let status = installing.statusSentence { return status }
             if queued { return "Update check queued. It will start when the updater is ready." }
             if checking { return "Checking…" }
             if let problem { return "Could not check: \(problem)" }
-            if let available { return "Version \(available) is available. Update Now shows what is new and installs it." }
+            if let available { return "Version \(available) is available. Installs automatically and relaunches \(AppConstants.name)." }
             guard let lastCheck else { return "Not checked yet." }
             return "Up to date. Last checked \(lastCheck.formatted(.relative(presentation: .named)))."
         }
@@ -50,26 +57,26 @@ struct SoftwareUpdatePane: View {
     private var model: SoftwareUpdateModel { preset ?? live }
     private var app: AppLine {
         presetApp ?? AppLine(version: info.version + (info.build.map { " (\($0))" } ?? ""), available: updater.available, checking: updater.isChecking,
-                             lastCheck: updater.lastCheck, problem: updater.problem, queued: updater.manualCheckQueued, unavailable: updater.unavailableReason,
-                             checksAutomatically: updater.automaticallyChecksForUpdates, installsAutomatically: updater.automaticallyDownloadsUpdates,
-                             mayInstallAutomatically: updater.automaticInstallPreferenceAvailable)
+                             installing: updater.installPhase, lastCheck: updater.lastCheck, problem: updater.problem, queued: updater.manualCheckQueued,
+                             unavailable: updater.unavailableReason, checksAutomatically: updater.automaticallyChecksForUpdates,
+                             installsAutomatically: updater.automaticallyDownloadsUpdates, mayInstallAutomatically: updater.automaticInstallPreferenceAvailable)
     }
 
     var body: some View {
         let servers = SoftwareUpdateModel.listed(store: store), app = app
-        let summary = SoftwareUpdateSummary(app: app.state, servers: servers.map(model.state(for:)))
+        let summary = SoftwareUpdateSummary(app: app.state, servers: servers.map(model.state(for:)), isUpdatingAll: model.isUpdatingAll)
         VStack(alignment: .leading, spacing: AppleMetrics.groupSpacing) {
             VStack(spacing: 14) {
                 HeroHeader(title: summary.headline, detail: Self.detail(summary, servers: servers.map(\.name))) { UpdateMark(summary: summary) }
                 HStack(spacing: 10) {
-                    if let action = summary.action { Button(action) { updateAll(summary) }.buttonStyle(.appleProminent).controlSize(.large).keyboardShortcut(.defaultAction) }
-                    Button("Check Now") { checkNow() }.buttonStyle(.appleSecondary).controlSize(.large).disabled(summary.isChecking || summary.isWorking || app.checking)
+                    if let action = summary.action { Button(action) { updateAll() }.buttonStyle(.appleProminent).controlSize(.large).keyboardShortcut(.defaultAction) }
+                    Button("Check Now") { checkNow() }.buttonStyle(.appleSecondary).controlSize(.large).disabled(summary.isChecking || summary.isWorking || app.checking || app.isInstalling)
                 }
             }.frame(maxWidth: .infinity)
 
             VStack(alignment: .leading, spacing: 12) {
                 GroupHeading(title: "This Mac")
-                appCard(app)
+                appCard(app, locked: summary.isWorking)
                 if app.unavailable == nil {
                     SettingSwitch(title: "Check for updates automatically", detail: "Once a day, in the background. Nothing opens over your work: an update shows as a line in the sidebar and here.",
                                   symbol: "clock.arrow.circlepath", colour: AppColor.sky, isOn: Binding(get: { app.checksAutomatically }, set: { updater.setAutomaticallyChecksForUpdates($0) }))
@@ -85,6 +92,7 @@ struct SoftwareUpdatePane: View {
                                  detail: "A server runs the \(AppConstants.name) workspace beside Herdr Core. Updating the workspace restarts only the workspace: your agents keep running.")
                     ForEach(servers) { server in
                         ServerUpdateCard(server: server, state: model.state(for: server), stale: model.staleMachines[server.id] ?? [], canGoBack: model.canGoBack[server.id] ?? false,
+                                         locked: summary.isWorking,
                                          update: { run { await $0.update(server, store: store) } }, check: { run { await $0.check(server, store: store) } },
                                          updateCore: { run { await $0.updateCore(server, store: store) } }, goBack: { run { await $0.goBack(server, store: store) } })
                     }
@@ -101,7 +109,19 @@ struct SoftwareUpdatePane: View {
     /// One sentence under the headline: what is ready to install, or what was looked at. `servers`: their names, in
     /// the order of the summary's states.
     nonisolated static func detail(_ summary: SoftwareUpdateSummary, servers: [String]) -> String {
-        if summary.isWorking { return "The workspace restarts by itself. Your agents keep running." }
+        if summary.isWorking {
+            let serversWorking = summary.servers.contains { $0.isBusy && $0.phase != .checking }
+            if serversWorking && summary.app == .updating {
+                return "Updating the workspace and preparing \(AppConstants.name) to relaunch. Your agents keep running."
+            }
+            if serversWorking {
+                return "The workspace restarts by itself. Your agents keep running."
+            }
+            if summary.app == .updating {
+                return "\(AppConstants.name) will relaunch when the update is ready."
+            }
+            return "Finishing update check before installing…"
+        }
         func list(_ names: [String]) -> String { names.count > 1 ? names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1] : names.first ?? "" }
         if summary.updates > 0 {
             let ready = zip(servers, summary.servers).filter { $0.1.installable != nil }.map(\.0)
@@ -112,7 +132,7 @@ struct SoftwareUpdatePane: View {
     }
 
 
-    private func appCard(_ app: AppLine) -> some View {
+    private func appCard(_ app: AppLine, locked: Bool) -> some View {
         HStack(alignment: .center, spacing: 12) {
             AppIconMark(size: 40) { SymbolTile(symbol: "arrow.down.app.fill", colour: AppColor.sky, size: 36) }
             VStack(alignment: .leading, spacing: 3) {
@@ -123,8 +143,8 @@ struct SoftwareUpdatePane: View {
                     if case .newer(let found) = release, let page = found.pageURL { Link(SimpleCopy.openRelease(found.name ?? found.tag), destination: page).font(.callout) }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
-            if case .available = app.state { Button("Update Now…") { updater.checkForUpdates() }.buttonStyle(.appleProminent) }
-            else if app.checking { ProgressView().controlSize(.small) }
+            if app.isInstalling || app.checking { ProgressView().controlSize(.small) }
+            else if case .available = app.state { Button("Update") { installAppUpdate() }.buttonStyle(.appleProminent).disabled(locked) }
             else if app.state == .upToDate { Image(systemName: "checkmark.circle.fill").font(.system(size: 20)).foregroundStyle(AppColor.good).accessibilityLabel("Up to date") }
         }.appleCard(padding: 12)
     }
@@ -143,14 +163,18 @@ struct SoftwareUpdatePane: View {
         run { await $0.refresh(store: store) }
     }
 
-    /// The servers first, one after another; then the app, whose update ends with a relaunch.
-    private func updateAll(_ summary: SoftwareUpdateSummary) {
+    private func installAppUpdate() {
         guard preset == nil else { return }
-        let model = live, appBehind = summary.appUpdate != nil
-        Task {
-            await model.updateAll(store: store)
-            if appBehind { updater.checkForUpdates() }
-        }
+        let updater = updater
+        Task { _ = await updater.installUpdateNow() }
+    }
+
+    /// Coordinates workspace and client updates in a single click: awaits any in-flight checks, runs both concurrently
+    /// when both are available, and relaunches the app automatically once the workspace finishes.
+    private func updateAll() {
+        guard preset == nil else { return }
+        let model = live, updater = updater
+        Task { await model.updateAll(store: store, updater: updater) }
     }
 }
 
@@ -180,6 +204,7 @@ private struct ServerUpdateCard: View {
     /// Its project servers whose Herdr helper needs an update.
     let stale: [String]
     let canGoBack: Bool
+    let locked: Bool
     let update: () -> Void, check: () -> Void, updateCore: () -> Void, goBack: () -> Void
 
     var body: some View {
@@ -196,16 +221,16 @@ private struct ServerUpdateCard: View {
                 if !stale.isEmpty {
                     HStack(spacing: 8) {
                         Text("Herdr on \(stale.joined(separator: ", ")) needs an update.").font(.callout).fixedSize(horizontal: false, vertical: true)
-                        Button("Update Herdr", action: updateCore).buttonStyle(.appleSecondary).controlSize(.small).disabled(state.isBusy)
+                        Button("Update Herdr", action: updateCore).buttonStyle(.appleSecondary).controlSize(.small).disabled(state.isBusy || locked)
                     }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 8) {
                 if state.isBusy { ProgressView().controlSize(.small) }
-                else if state.installable != nil { Button("Update", action: update).buttonStyle(.appleProminent) }
+                else if state.installable != nil { Button("Update", action: update).buttonStyle(.appleProminent).disabled(locked) }
                 else if good { Image(systemName: "checkmark.circle.fill").font(.system(size: 20)).foregroundStyle(AppColor.good).accessibilityLabel("Up to date") }
                 else if warns {
-                    Button("Retry", action: check).buttonStyle(.appleSecondary).controlSize(.small)
+                    Button("Retry", action: check).buttonStyle(.appleSecondary).controlSize(.small).disabled(locked)
                     Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 17)).foregroundStyle(AppColor.caution).accessibilityLabel("Needs attention")
                 }
                 Menu {
@@ -215,7 +240,7 @@ private struct ServerUpdateCard: View {
                         if canGoBack, let from = state.bridge?.version { Button("Go Back from Workspace \(from)", action: goBack) }
                     }
                 } label: { Image(systemName: "ellipsis.circle").font(.system(size: 16)) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(state.isBusy).accessibilityLabel("More for \(server.name)")
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(state.isBusy || locked).accessibilityLabel("More for \(server.name)")
             }
         }.appleCard(padding: 12)
     }

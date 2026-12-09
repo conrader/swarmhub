@@ -221,7 +221,7 @@ struct AppCommands: Commands {
             Button("About \(AppConstants.name)") { AppIconAppearance.showAboutPanel() }
             // SwiftUI can keep the menu's initial state while Sparkle runs its startup check.
             Button(updater.manualCheckQueued ? "Update Check Queued…" : "Check for Updates…", action: updater.checkForUpdates)
-                .disabled(updater.unavailableReason != nil || updater.manualCheckQueued)
+                .disabled(updater.unavailableReason != nil || updater.manualCheckQueued || updater.isInstalling)
         }
         // Replace the default New Window binding so ⌘N creates exactly one agent.
         CommandGroup(replacing: .newItem) {

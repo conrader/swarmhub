@@ -308,6 +308,10 @@ private final class UpdatingServer: @unchecked Sendable {
     private var version = "0.2.0", last: [String: Any]?, restartingFor = 0, applied: [String] = [], uploads = 0
     var outcome = Outcome.updated
     var feedReachable = true, versioned = true
+    var checkGate: DispatchSemaphore?
+    var applyGate: DispatchSemaphore?
+    var onApplyBegan: (@Sendable () -> Void)?
+    var onCheckBegan: (@Sendable () -> Void)?
     private(set) var session = URLSession.shared
     private(set) var host = ""
     var appliedVersions: [String] { lock.withLock { applied } }
@@ -319,8 +323,15 @@ private final class UpdatingServer: @unchecked Sendable {
     }
 
     private func answer(_ request: URLRequest) -> (Int, Any) {
-        lock.lock(); defer { lock.unlock() }
         let route = "\(request.httpMethod ?? "GET") \(request.url?.path ?? "")"
+        if route == "POST /api/update/check" {
+            onCheckBegan?()
+            checkGate?.wait()
+        } else if route == "POST /api/update/apply" {
+            onApplyBegan?()
+            applyGate?.wait()
+        }
+        lock.lock(); defer { lock.unlock() }
         if restartingFor > 0, route != "GET /api/workspace" {
             restartingFor -= 1
             if restartingFor == 0, outcome != .away {
@@ -597,4 +608,238 @@ private final class ServiceDownloadFixture: URLProtocol, @unchecked Sendable {
     #expect(!service.hasVerifiedProgram(publicKey: SignedRelease().publicKey))
     try service.place(Data("BAD PROGRAM".utf8))
     #expect(!service.hasVerifiedProgram(publicKey: signed.publicKey))
+}
+
+// MARK: One-click Update All coordination
+
+@MainActor @Test func oneClickUpdateAllRunsWorkspaceAndClientConcurrentlyAndWaitsBeforeRelaunch() async throws {
+    let bridge = UpdatingServer()
+    let applyHold = DispatchSemaphore(value: 0)
+    let applyReached = AwaitableLog<String>()
+    bridge.applyGate = applyHold
+    bridge.onApplyBegan = { applyReached.append("apply") }
+
+    let (store, server, model) = updateStore(bridge)
+    await model.refresh(store: store)
+    #expect(model.state(for: server).installable == "0.2.1")
+
+    let updater = AppUpdater(environment: ["SWARMHUB_DISABLE_UPDATES": "1"])
+    updater.setTestState(available: "0.8.175", isChecking: false, lastCheck: .now, unavailableReason: nil)
+
+    var clientStarted = false
+    var clientSawPendingGate = false
+    var clientDecision: AppUpdater.RelaunchGate.Decision?
+    var summaryWhileWorking: SoftwareUpdateSummary?
+
+    updater.oneClickInstallOverride = { gate in
+        clientStarted = true
+        // Wait until the workspace apply request is actively in flight to confirm concurrency.
+        clientSawPendingGate = (gate.decision == nil)
+        summaryWhileWorking = model.summary(store: store, updater: updater)
+        // Release the server apply now that the client has reached the relaunch gate.
+        applyHold.signal()
+        let decision = await withCheckedContinuation { continuation in
+            gate.whenResolved { continuation.resume(returning: $0) }
+        }
+        clientDecision = decision
+        return decision == .proceed ? .launchedRelaunch : .abortedByWorkspace
+    }
+
+    let runTask = Task { @MainActor in
+        await model.updateAll(store: store, updater: updater)
+    }
+
+    // Confirm workspace update actually started while client was running concurrently.
+    try await applyReached.wait { !$0.isEmpty }
+
+    await runTask.value
+
+    #expect(clientStarted)
+    #expect(clientSawPendingGate, "client must hold at relaunch gate until workspace finishes")
+    #expect(summaryWhileWorking?.isWorking == true)
+    #expect(summaryWhileWorking?.headline == "Updating…")
+    #expect(summaryWhileWorking?.action == nil)
+    #expect(model.state(for: server).phase == .updated(to: "0.2.1"))
+    #expect(clientDecision == .proceed, "successful workspace update must open relaunch gate automatically")
+    #expect(!model.isUpdatingAll)
+    #expect(!updater.isInstalling)
+}
+
+@MainActor @Test func oneClickUpdateAllAbortsClientRelaunchWhenWorkspaceFails() async {
+    for outcome in [UpdatingServer.Outcome.rolledBack, .away] {
+        let bridge = UpdatingServer()
+        bridge.outcome = outcome
+        let (store, server, model) = updateStore(bridge)
+        await model.refresh(store: store)
+
+        let updater = AppUpdater(environment: ["SWARMHUB_DISABLE_UPDATES": "1"])
+        updater.setTestState(available: "0.8.175", isChecking: false, lastCheck: .now, unavailableReason: nil)
+
+        var clientDecision: AppUpdater.RelaunchGate.Decision?
+        updater.oneClickInstallOverride = { gate in
+            let decision = await withCheckedContinuation { continuation in
+                gate.whenResolved { continuation.resume(returning: $0) }
+            }
+            clientDecision = decision
+            return decision == .proceed ? .launchedRelaunch : .abortedByWorkspace
+        }
+
+        await model.updateAll(store: store, updater: updater)
+
+        #expect(clientDecision == .abort, "client must NOT relaunch when workspace fails (\(outcome))")
+        if outcome == .rolledBack {
+            #expect(model.state(for: server).phase == .rolledBack(to: "0.2.1", reason: "It never starts."))
+        } else {
+            if case .failed(let why) = model.state(for: server).phase {
+                #expect(why.contains("has not answered"))
+            } else {
+                Issue.record("expected .failed for stayed-away server, got \(model.state(for: server).phase)")
+            }
+        }
+        #expect(updater.available == "0.8.175", "client update must remain available after workspace error")
+        #expect(!model.isUpdatingAll)
+        #expect(!updater.isInstalling)
+    }
+}
+
+@MainActor @Test func oneClickUpdateAllAwaitsInFlightChecksSoNeitherSideIsMissed() async throws {
+    // Case A: Workspace check finished first ("Update Now" visible); Sparkle quiet check is still running.
+    do {
+        let bridge = UpdatingServer()
+        let (store, server, model) = updateStore(bridge)
+        await model.refresh(store: store)
+        #expect(model.state(for: server).installable == "0.2.1")
+
+        let updater = AppUpdater(environment: ["SWARMHUB_DISABLE_UPDATES": "1"])
+        updater.setTestState(available: nil, isChecking: true, lastCheck: nil, unavailableReason: nil)
+
+        // Clicking early before Sparkle finishes: waitForCurrentCheck discovers the client update.
+        updater.checkWaitOverride = {
+            try? await Task.sleep(for: .milliseconds(30))
+            updater.setTestState(available: "0.8.175", isChecking: false, lastCheck: .now, unavailableReason: nil)
+        }
+
+        var clientDecision: AppUpdater.RelaunchGate.Decision?
+        updater.oneClickInstallOverride = { gate in
+            let decision = await withCheckedContinuation { continuation in
+                gate.whenResolved { continuation.resume(returning: $0) }
+            }
+            clientDecision = decision
+            return .launchedRelaunch
+        }
+
+        await model.updateAll(store: store, updater: updater)
+
+        #expect(model.state(for: server).phase == .updated(to: "0.2.1"))
+        #expect(clientDecision == .proceed, "slow client check discovered during wait must still be installed")
+    }
+
+    // Case B: Sparkle check finished first ("Update Now" visible); workspace check is still running.
+    do {
+        let bridge = UpdatingServer()
+        let checkHold = DispatchSemaphore(value: 0)
+        let checkReached = AwaitableLog<String>()
+        bridge.checkGate = checkHold
+        bridge.onCheckBegan = { checkReached.append("check") }
+
+        let (store, server, model) = updateStore(bridge)
+        let updater = AppUpdater(environment: ["SWARMHUB_DISABLE_UPDATES": "1"])
+        updater.setTestState(available: "0.8.175", isChecking: false, lastCheck: .now, unavailableReason: nil)
+
+        var clientDecision: AppUpdater.RelaunchGate.Decision?
+        var clientSawPendingGate = false
+        updater.oneClickInstallOverride = { gate in
+            clientSawPendingGate = (gate.decision == nil)
+            let decision = await withCheckedContinuation { continuation in
+                gate.whenResolved { continuation.resume(returning: $0) }
+            }
+            clientDecision = decision
+            return .launchedRelaunch
+        }
+
+        // Start server refresh and wait until it is actively in flight.
+        let refreshTask = Task { @MainActor in await model.refresh(store: store) }
+        try await checkReached.wait { !$0.isEmpty }
+
+        // User clicks hero button early while server check is still in flight.
+        let updateTask = Task { @MainActor in await model.updateAll(store: store, updater: updater) }
+        try? await Task.sleep(for: .milliseconds(25))
+        #expect(model.isUpdatingAll)
+        #expect(clientDecision == nil, "must wait for in-flight workspace check before deciding")
+
+        checkHold.signal()
+        await refreshTask.value
+        await updateTask.value
+
+        #expect(model.state(for: server).phase == .updated(to: "0.2.1"), "in-flight workspace update must not be skipped")
+        #expect(clientSawPendingGate, "client must still coordinate with newly discovered workspace update")
+        #expect(clientDecision == .proceed)
+    }
+}
+
+@MainActor @Test func oneClickUpdateAllHandlesClientOnlyAndDevBuildsGracefully() async {
+    // Client-only update (server up to date): gate is immediately open, zero extra clicks.
+    do {
+        let bridge = UpdatingServer()
+        let (store, server, model) = updateStore(bridge)
+        await model.refresh(store: store)
+        await model.update(server, store: store)
+        await model.check(server, store: store)
+        #expect(model.state(for: server).phase == .upToDate)
+
+        let updater = AppUpdater(environment: ["SWARMHUB_DISABLE_UPDATES": "1"])
+        updater.setTestState(available: "0.8.175", isChecking: false, lastCheck: .now, unavailableReason: nil)
+
+        var initialDecision: AppUpdater.RelaunchGate.Decision?
+        updater.oneClickInstallOverride = { gate in
+            initialDecision = gate.decision
+            return .launchedRelaunch
+        }
+
+        await model.updateAll(store: store, updater: updater)
+        #expect(initialDecision == .proceed, "client-only update opens relaunch gate immediately")
+        #expect(!model.isUpdatingAll)
+    }
+
+    // Dev build (`unavailableReason != nil`): updates workspace cleanly and falls back gracefully for client.
+    do {
+        let bridge = UpdatingServer()
+        let (store, server, model) = updateStore(bridge)
+        await model.refresh(store: store)
+        let devUpdater = AppUpdater(environment: ["SWARMHUB_DISABLE_UPDATES": "1"])
+        #expect(!devUpdater.canAutoInstall)
+
+        await model.updateAll(store: store, updater: devUpdater)
+        #expect(model.state(for: server).phase == .updated(to: "0.2.1"))
+        #expect(!model.isUpdatingAll)
+    }
+}
+
+@Test func summaryAndAppLineReflectUnifiedBusyStateDuringUpdateAll() {
+    let current = moved([answered, .checked(check("0.2.0", available: false), canUpdate: true)])
+    let behind = moved([answered, .checked(check("0.2.1"), canUpdate: true)])
+    let workingServer = moved(restarting)
+
+    let awaitingCheck = SoftwareUpdateSummary(app: .available("0.8.175"), servers: [behind], isUpdatingAll: true)
+    #expect(awaitingCheck.isWorking && awaitingCheck.headline == "Updating…" && awaitingCheck.action == nil)
+    #expect(SoftwareUpdatePane.detail(awaitingCheck, servers: ["Studio"]).contains("Finishing update check"))
+
+    let bothWorking = SoftwareUpdateSummary(app: .updating, servers: [workingServer], isUpdatingAll: true)
+    #expect(bothWorking.isWorking && bothWorking.headline == "Updating…" && bothWorking.action == nil)
+    #expect(SoftwareUpdatePane.detail(bothWorking, servers: ["Studio"]).contains("Your agents keep running"))
+    #expect(SoftwareUpdatePane.detail(bothWorking, servers: ["Studio"]).contains("relaunch"))
+
+    let clientOnlyWorking = SoftwareUpdateSummary(app: .updating, servers: [current], isUpdatingAll: true)
+    #expect(clientOnlyWorking.isWorking && clientOnlyWorking.headline == "Updating…" && clientOnlyWorking.action == nil)
+    #expect(SoftwareUpdatePane.detail(clientOnlyWorking, servers: ["Studio"]).contains("relaunch"))
+
+    var line = SoftwareUpdatePane.AppLine(version: "0.8.174", available: "0.8.175")
+    line.installing = .downloading(received: 50, expected: 100)
+    #expect(line.state == .updating && line.isInstalling && line.sentence == "Downloading update (50%)…")
+    line.installing = .extracting(progress: 0.6)
+    #expect(line.state == .updating && line.sentence == "Verifying and preparing update (60%)…")
+    line.installing = .waitingForWorkspace
+    #expect(line.state == .updating && line.sentence.contains("Waiting for workspace update"))
+    line.installing = .installing
+    #expect(line.state == .updating && line.sentence.contains("relaunching"))
 }

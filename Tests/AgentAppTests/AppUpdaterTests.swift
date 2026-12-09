@@ -103,3 +103,118 @@ private var updateInfo: [String: Any] {
     #expect(!SingleInstallation.isNewer(current, than: current))
     #expect(SingleInstallation.isNewer(AppBuildInfo(version: "0.8.5", build: "40"), than: current))
 }
+
+@MainActor private final class SpyStandardUserDriver: NSObject, SPUUserDriver {
+    var calls: [String] = []
+    func show(_ request: SPUUpdatePermissionRequest, reply: @escaping (SUUpdatePermissionResponse) -> Void) { calls.append("permission") }
+    func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) { calls.append("check") }
+    func showUpdateFound(with appcastItem: SUAppcastItem, state: SPUUserUpdateState, reply: @escaping (SPUUserUpdateChoice) -> Void) { calls.append("found") }
+    func showUpdateReleaseNotes(with downloadData: SPUDownloadData) { calls.append("notes") }
+    func showUpdateReleaseNotesFailedToDownloadWithError(_ error: any Error) { calls.append("notesFailed") }
+    func showUpdateNotFoundWithError(_ error: any Error, acknowledgement: @escaping () -> Void) { calls.append("notFound"); acknowledgement() }
+    func showUpdaterError(_ error: any Error, acknowledgement: @escaping () -> Void) { calls.append("error"); acknowledgement() }
+    func showDownloadInitiated(cancellation: @escaping () -> Void) { calls.append("downloadInit") }
+    func showDownloadDidReceiveExpectedContentLength(_ expectedContentLength: UInt64) { calls.append("expected") }
+    func showDownloadDidReceiveData(ofLength length: UInt64) { calls.append("data") }
+    func showDownloadDidStartExtractingUpdate() { calls.append("extractStart") }
+    func showExtractionReceivedProgress(_ progress: Double) { calls.append("extractProgress") }
+    func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) { calls.append("ready") }
+    func showInstallingUpdate(withApplicationTerminated applicationTerminated: Bool, retryTerminatingApplication: @escaping () -> Void) { calls.append("installing") }
+    func showUpdateInstalledAndRelaunched(_ relaunched: Bool, acknowledgement: @escaping () -> Void) { calls.append("installed"); acknowledgement() }
+    func dismissUpdateInstallation() { calls.append("dismiss") }
+    func showUpdateInFocus() { calls.append("focus") }
+}
+
+@MainActor @Test func oneClickUserDriverHoldsRelaunchUntilGateResolvesAndKeepsMenuInteractive() {
+    let spy = SpyStandardUserDriver()
+    let driver = AppUpdaterUserDriver(standard: spy)
+
+    // Interactive menu check (no active one-click session) forwards straight to the standard driver.
+    driver.showUserInitiatedUpdateCheck(cancellation: {})
+    driver.showDownloadInitiated(cancellation: {})
+    driver.showReady(toInstallAndRelaunch: { _ in })
+    driver.showUpdateInFocus()
+    #expect(spy.calls == ["check", "downloadInit", "ready", "focus"])
+    spy.calls.removeAll()
+
+    // One-click session: suppresses modal UI, reports download/extract progress, holds at ready until gate proceeds.
+    let gate = AppUpdater.RelaunchGate()
+    var phases: [AppUpdater.InstallPhase] = []
+    var outcome: AppUpdater.OneClickOutcome?
+    let session = AppUpdaterUserDriver.OneClickSession(
+        gate: gate,
+        initialVersion: "0.8.175",
+        onPhase: { phases.append($0) },
+        onFoundVersion: { _ in },
+        onComplete: { result, _ in outcome = result }
+    )
+    #expect(!driver.beginOneClick(session))
+
+    driver.showUserInitiatedUpdateCheck(cancellation: {})
+    driver.showDownloadInitiated(cancellation: {})
+    driver.showDownloadDidReceiveExpectedContentLength(200)
+    driver.showDownloadDidReceiveData(ofLength: 100)
+    driver.showDownloadDidStartExtractingUpdate()
+    driver.showExtractionReceivedProgress(0.5)
+
+    var relaunchChoice: SPUUserUpdateChoice?
+    driver.showReady(toInstallAndRelaunch: { choice in relaunchChoice = choice })
+
+    #expect(spy.calls.isEmpty, "one-click install must not open Sparkle standard modals")
+    #expect(relaunchChoice == nil, "must hold relaunch while workspace gate is pending")
+    #expect(phases.last == .waitingForWorkspace)
+
+    gate.resolve(.proceed)
+    #expect(relaunchChoice == .install, "opening gate must auto-reply .install with zero extra clicks")
+    #expect(phases.last == .installing)
+
+    var acknowledged = false
+    driver.showUpdateInstalledAndRelaunched(true) { acknowledged = true }
+    #expect(acknowledged && outcome == .launchedRelaunch)
+}
+
+@MainActor @Test func oneClickUserDriverAbortsRelaunchOrDownloadWhenGateRejects() {
+    // Abort while waiting at showReadyToInstallAndRelaunch -> replies .dismiss cleanly.
+    do {
+        let spy = SpyStandardUserDriver()
+        let driver = AppUpdaterUserDriver(standard: spy)
+        let gate = AppUpdater.RelaunchGate()
+        var outcome: AppUpdater.OneClickOutcome?
+        let session = AppUpdaterUserDriver.OneClickSession(
+            gate: gate, initialVersion: "0.8.175",
+            onPhase: { _ in }, onFoundVersion: { _ in },
+            onComplete: { result, _ in outcome = result }
+        )
+        driver.beginOneClick(session)
+
+        var relaunchChoice: SPUUserUpdateChoice?
+        driver.showReady(toInstallAndRelaunch: { relaunchChoice = $0 })
+        #expect(relaunchChoice == nil)
+
+        gate.resolve(.abort)
+        #expect(relaunchChoice == .dismiss, "aborting gate must dismiss instead of relaunching")
+        #expect(outcome == .abortedByWorkspace)
+    }
+
+    // Abort mid-download -> invokes download cancellation immediately and finishes cleanly on dismiss.
+    do {
+        let spy = SpyStandardUserDriver()
+        let driver = AppUpdaterUserDriver(standard: spy)
+        let gate = AppUpdater.RelaunchGate()
+        var outcome: AppUpdater.OneClickOutcome?
+        let session = AppUpdaterUserDriver.OneClickSession(
+            gate: gate, initialVersion: "0.8.175",
+            onPhase: { _ in }, onFoundVersion: { _ in },
+            onComplete: { result, _ in outcome = result }
+        )
+        driver.beginOneClick(session)
+
+        var cancelled = false
+        driver.showDownloadInitiated { cancelled = true }
+        gate.resolve(.abort)
+        #expect(cancelled, "aborting gate during download must cancel the Sparkle download")
+
+        driver.dismissUpdateInstallation()
+        #expect(outcome == .abortedByWorkspace)
+    }
+}
