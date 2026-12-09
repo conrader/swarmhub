@@ -13,6 +13,9 @@ pub(crate) fn reserved_name(name: &str) -> bool {
     name.eq_ignore_ascii_case(FIXTURE_ENTRY)
         || prefixed("imap ")
         || prefixed("watch ")
+        || prefixed("gdrive ")
+        || prefixed("gdrive_oauth_")
+        || prefixed("google_oauth_")
         || prefixed("gmail ")
         || prefixed("google oauth ")
 }

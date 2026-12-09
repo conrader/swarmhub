@@ -480,6 +480,10 @@ pub(crate) struct ConnectedAccount {
     pub scopes: String,
 }
 
+pub(crate) fn take_pending(workspace_path: &Path, state: &str) -> Result<Option<PendingAuth>, ApiError> {
+    global_pending().take(workspace_path, state)
+}
+
 pub(crate) async fn complete_callback_with_endpoints(
     history: &History,
     vault: &Vault,
@@ -491,6 +495,16 @@ pub(crate) async fn complete_callback_with_endpoints(
     let pending = pending_store
         .take(history.file(), state)?
         .ok_or(ApiError::Conflict("Invalid or expired Gmail OAuth state. Start connecting again."))?;
+    complete_pending_with_endpoints(history, vault, pending, endpoints, code).await
+}
+
+pub(crate) async fn complete_pending_with_endpoints(
+    history: &History,
+    vault: &Vault,
+    pending: PendingAuth,
+    endpoints: &OAuthEndpoints,
+    code: &str,
+) -> Result<ConnectedAccount, ApiError> {
     let config = load_client_config(history, Some(vault))?.ok_or(ApiError::Conflict(
         "Gmail OAuth client credentials are not configured in Vault.",
     ))?;
@@ -718,7 +732,6 @@ fn parse_send_flag(raw: Option<&str>) -> Result<bool, ApiError> {
 pub(crate) fn routes() -> Router<Workspace> {
     Router::new()
         .route("/api/integrations/gmail/oauth/start", get(oauth_start))
-        .route(CALLBACK_PATH, get(oauth_callback))
         .route(LEGACY_CALLBACK_PATH, get(oauth_callback))
         .route("/gmail/oauth/connected", get(connected))
         .route("/gmail/oauth/incomplete", get(incomplete))
@@ -752,21 +765,21 @@ async fn oauth_start(
     })))
 }
 
-async fn oauth_callback(
-    State(w): State<Workspace>,
-    Query(query): Query<CallbackQuery>,
+pub(crate) async fn finish_oauth_callback(
+    w: Workspace,
+    pending: PendingAuth,
+    code: Option<&str>,
+    error: Option<&str>,
 ) -> Response {
-    let success = if let (Some(vault), Some(state), Some(code)) = (
+    let success = if let (Some(vault), Some(code)) = (
         w.vault.as_ref(),
-        query.state.as_deref(),
-        query.code.as_deref().filter(|_| query.error.is_none()),
+        code.filter(|c| !c.is_empty() && error.is_none()),
     ) {
-        complete_callback_with_endpoints(
+        complete_pending_with_endpoints(
             &w.history,
             vault,
-            global_pending(),
+            pending,
             &OAuthEndpoints::default(),
-            state,
             code,
         )
         .await
@@ -774,6 +787,10 @@ async fn oauth_callback(
     } else {
         false
     };
+    redirect_callback_result(success)
+}
+
+fn redirect_callback_result(success: bool) -> Response {
     let mut response = Redirect::to(if success {
         "/gmail/oauth/connected"
     } else {
@@ -785,6 +802,19 @@ async fn oauth_callback(
         HeaderValue::from_static("no-referrer"),
     );
     response
+}
+
+async fn oauth_callback(
+    State(w): State<Workspace>,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
+    let Some(state) = query.state.as_deref().filter(|s| !s.is_empty()) else {
+        return redirect_callback_result(false);
+    };
+    let Ok(Some(pending)) = take_pending(w.history.file(), state) else {
+        return redirect_callback_result(false);
+    };
+    finish_oauth_callback(w, pending, query.code.as_deref(), query.error.as_deref()).await
 }
 
 async fn connected() -> Html<&'static str> {
