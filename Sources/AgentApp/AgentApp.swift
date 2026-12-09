@@ -49,7 +49,11 @@ import SwiftUI
         if ProcessInfo.processInfo.environment["AGENTAPP_BENCHMARK"] == "1" { exit(0) }
         if let path = ProcessInfo.processInfo.environment["AGENTAPP_SNAPSHOT"] { SnapshotRenderer.capture(store: appStore, to: path); exit(0) }
         _updater = StateObject(wrappedValue: AppUpdater())
-        if !TestRunGuard.isTestRun { UIClickDiagnostics.shared.installHeaderClickAudit() }
+        if !TestRunGuard.isTestRun {
+            UIClickDiagnostics.shared.attach(store: appStore)
+            UIClickDiagnostics.shared.recordSessionStart()
+            UIClickDiagnostics.shared.installClickAudit()
+        }
         SoftwareUpdateModel.shared.startDailyChecks(store: appStore)
         AnonymousUsageStats.sendIfEnabled(store: appStore)
     }

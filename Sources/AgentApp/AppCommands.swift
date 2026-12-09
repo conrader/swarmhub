@@ -268,6 +268,10 @@ struct AppCommands: Commands {
         }
         CommandGroup(replacing: .help) {
             command(.keyboardShortcuts)
+            Divider()
+            Button("Reveal UI Diagnostics Log") {
+                UIClickDiagnostics.shared.revealLogInFinder()
+            }
         }
     }
 

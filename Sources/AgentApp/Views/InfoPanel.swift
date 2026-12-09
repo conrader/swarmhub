@@ -31,7 +31,16 @@ struct PooledInfoPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                InfoTabBar(tabs: store.infoTabs(for: bot), selection: selectedTab) { store.infoTab = $0 }
+                InfoTabBar(tabs: store.infoTabs(for: bot), selection: selectedTab) { tab in
+                    UIClickDiagnostics.shared.recordUIAction(
+                        action: "select_info_tab",
+                        source: "inspector_tab_bar",
+                        botID: bot.id,
+                        botName: bot.name,
+                        target: tab.rawValue
+                    )
+                    store.infoTab = tab
+                }
                 CloseDetailsItem()
             }
             .padding(.trailing, 10)
@@ -129,7 +138,10 @@ struct PooledInfoPanel: View {
                 }
             }
             Spacer(minLength: 4)
-            Button("Edit…", systemImage: "pencil") { store.editingBot = bot }
+            Button("Edit…", systemImage: "pencil") {
+                UIClickDiagnostics.shared.recordUIAction(action: "edit_bot", source: "inspector_edit_button", botID: bot.id, botName: bot.name)
+                store.editingBot = bot
+            }
                 .buttonStyle(.appleGhost)
                 .controlSize(.small)
                 .fixedSize()

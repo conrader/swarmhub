@@ -149,14 +149,38 @@ extension AppStore {
                                               choice: ChatChoiceAnswer? = nil, pageDecision: PageDraft.Decision? = nil, editedDraft: DraftCard? = nil, shownContent: String? = nil) -> Bool {
         guard let (bot, conversation) = actionConversation(target),
               let source = conversation.messages.first(where: { $0.id == sourceID }),
-              source.role == .assistant else { return false }
-        if case .group = target, source.authorID != bot.id { return false }
+              source.role == .assistant else {
+            UIClickDiagnostics.shared.recordActionDropped(
+                action: "card_action",
+                source: "performCardAction",
+                reason: "missing_conversation_or_source",
+                details: ["source_id": sourceID.uuidString]
+            )
+            return false
+        }
+        if case .group = target, source.authorID != bot.id {
+            UIClickDiagnostics.shared.recordActionDropped(
+                action: "card_action",
+                source: "performCardAction",
+                reason: "group_author_mismatch",
+                botID: bot.id,
+                botName: bot.name
+            )
+            return false
+        }
         let blocks = ChatCardParser.parseVisibleReply(source.content)
         var index = index
         if !(shownContent == nil || shownContent == source.content) || !blocks.indices.contains(index) || blocks[index] != expected {
             // A draft or page that changed since it was reviewed is never sent: the person reviews the new version.
             let prompt: String? = switch expected { case .choices(let prompt, _, _, _): prompt; case .multiChoices(let prompt, _): prompt; default: nil }
             guard let prompt else {
+                UIClickDiagnostics.shared.recordActionDropped(
+                    action: "card_action",
+                    source: "performCardAction",
+                    reason: "card_changed_non_choice",
+                    botID: bot.id,
+                    botName: bot.name
+                )
                 presentError("This card changed. Review the current version before answering it.", reason: .card, bot: bot); return false
             }
             // The reply changed since the choice was drawn. The same card, once in it, is answered where it is now,
@@ -172,6 +196,13 @@ extension AppStore {
             let matches = blocks.indices.filter { blocks[$0] == expected }
             guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let shownLeadIn, matches.count == 1,
                   leadIn(blocks, before: matches[0]) == shownLeadIn else {
+                UIClickDiagnostics.shared.recordActionDropped(
+                    action: "card_action",
+                    source: "performCardAction",
+                    reason: "choice_replaced",
+                    botID: bot.id,
+                    botName: bot.name
+                )
                 addWarning(CardAnswerCopy.replaced, in: conversation, after: source)
                 save()
                 return false
@@ -184,7 +215,16 @@ extension AppStore {
         case .choices(let prompt, let options, _, _):
             let binary = ChoiceReply.isYesNo(options)
             guard choiceStatus(source, target: target, key: "picked.\(index)", binary: binary).enabled,
-                  let reply = choice?.text(options: options) else { return false }
+                  let reply = choice?.text(options: options) else {
+                UIClickDiagnostics.shared.recordActionDropped(
+                    action: "choice_card",
+                    source: "performCardAction",
+                    reason: "choice_not_enabled_or_empty",
+                    botID: bot.id,
+                    botName: bot.name
+                )
+                return false
+            }
             do {
                 // A marker-style card puts its question in the prose before the options.
                 if !prompt.isEmpty { question = prompt }
@@ -195,7 +235,16 @@ extension AppStore {
         case .multiChoices(let prompt, let options):
             question = prompt.isEmpty ? SwarmhubBlock.visibleText(source.content) : prompt
             guard choiceStatus(source, target: target, key: "picked.\(index)", binary: false).enabled,
-                  let reply = choice?.multipleText(options: options) else { return false }
+                  let reply = choice?.multipleText(options: options) else {
+                UIClickDiagnostics.shared.recordActionDropped(
+                    action: "multi_choice_card",
+                    source: "performCardAction",
+                    reason: "choice_not_enabled_or_empty",
+                    botID: bot.id,
+                    botName: bot.name
+                )
+                return false
+            }
             key = "picked.\(index)"; text = reply; value = reply
         case .pageDraft(let draft):
             key = "pageReview.\(index)"
@@ -217,9 +266,34 @@ extension AppStore {
             text = pageDecision.reply
             value = pageDecision.rawValue
         case .draft(let original):
-            guard !original.isInbound, editedDraft?.isInbound != true else { return false }
-            guard canSendDraft(source, at: index, bot: bot, in: conversation) else { return false }
+            guard !original.isInbound, editedDraft?.isInbound != true else {
+                UIClickDiagnostics.shared.recordActionDropped(
+                    action: "draft_card",
+                    source: "performCardAction",
+                    reason: "inbound_draft",
+                    botID: bot.id,
+                    botName: bot.name
+                )
+                return false
+            }
+            guard canSendDraft(source, at: index, bot: bot, in: conversation) else {
+                UIClickDiagnostics.shared.recordActionDropped(
+                    action: "draft_card",
+                    source: "performCardAction",
+                    reason: "draft_not_sendable",
+                    botID: bot.id,
+                    botName: bot.name
+                )
+                return false
+            }
             guard !original.isEmail, editedDraft?.isEmail != true else {
+                UIClickDiagnostics.shared.recordActionDropped(
+                    action: "draft_card",
+                    source: "performCardAction",
+                    reason: "email_requires_verified_approval",
+                    botID: bot.id,
+                    botName: bot.name
+                )
                 presentError("Email requires a verified sender and signed approval in the workspace.", reason: .card, bot: bot)
                 return false
             }
@@ -258,17 +332,43 @@ extension AppStore {
     @discardableResult func answerInferredChoice(target: ConversationActionTarget, source: ChatMessage, shownContent: String, answer: ChatChoiceAnswer) -> Bool {
         guard source.content == shownContent, let options = ChatChoiceInference.options(in: shownContent),
               let (bot, conversation) = actionConversation(target),
-              let reply = answer.text(options: options.map(\.reply)) else { return false }
+              let reply = answer.text(options: options.map(\.reply)) else {
+            UIClickDiagnostics.shared.recordActionDropped(
+                action: "inferred_choice_card",
+                source: "answerInferredChoice",
+                reason: "content_changed_or_missing_target"
+            )
+            return false
+        }
         let binary = ChoiceReply.isYesNo(options.map(\.label))
         let key = ChatChoiceInference.answerKey
-        guard choiceStatus(source, target: target, key: key, binary: binary).enabled else { return false }
+        guard choiceStatus(source, target: target, key: key, binary: binary).enabled else {
+            UIClickDiagnostics.shared.recordActionDropped(
+                action: "inferred_choice_card",
+                source: "answerInferredChoice",
+                reason: "choice_not_enabled",
+                botID: bot.id,
+                botName: bot.name
+            )
+            return false
+        }
         return sendCardReply(reply, bot: bot, in: conversation, source: source, key: key, value: reply,
                              question: SwarmhubBlock.visibleText(shownContent))
     }
 
     private func sendCardReply(_ text: String, bot: Bot, in conversation: any Conversation, source: ChatMessage,
                                key: String, value: String, question: String?) -> Bool {
-        guard source.metadata[key] == nil else { return false }
+        guard source.metadata[key] == nil else {
+            UIClickDiagnostics.shared.recordActionDropped(
+                action: "card_reply",
+                source: "sendCardReply",
+                reason: "already_answered",
+                botID: bot.id,
+                botName: bot.name,
+                details: ["card_key": key]
+            )
+            return false
+        }
         let draftSend = key.hasPrefix("draftSent.")
         var metadata = [ChoiceReply.cardKey: key]
         if let question, !draftSend, !key.hasPrefix("pageReview.") {
@@ -288,7 +388,25 @@ extension AppStore {
         if !accepted && draftSend { source.metadata[key] = nil }
         if accepted && !draftSend { source.metadata[key] = value; save() }
         // The person answered: the chat goes to the newest as their answer lands and the card collapses above it.
-        if accepted { chatScroll.personSent(conversation.id) }
+        if accepted {
+            chatScroll.personSent(conversation.id)
+            UIClickDiagnostics.shared.recordUIAction(
+                action: "card_reply",
+                source: "sendCardReply",
+                botID: bot.id,
+                botName: bot.name,
+                target: key
+            )
+        } else {
+            UIClickDiagnostics.shared.recordActionDropped(
+                action: "card_reply",
+                source: "sendCardReply",
+                reason: "store_send_rejected",
+                botID: bot.id,
+                botName: bot.name,
+                details: ["card_key": key]
+            )
+        }
         return accepted
     }
 }

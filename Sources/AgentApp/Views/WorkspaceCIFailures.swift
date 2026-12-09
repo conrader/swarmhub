@@ -14,15 +14,39 @@ struct WorkspaceCIFailureRow: View {
             HStack {
                 if let url = failure.checkURL { Link("Open failed check", destination: url) }
                 Button("Mark reviewed") {
+                    UIClickDiagnostics.shared.recordUIAction(action: "mark_ci_reviewed", source: "ci_failure_row")
                     saving = true
                     Task {
                         defer { saving = false }
-                        try? await store.dismissCI(failure, on: server)
+                        do {
+                            try await store.dismissCI(failure, on: server)
+                        } catch {
+                            UIClickDiagnostics.shared.recordUIError(
+                                domain: "ci_review",
+                                error: error.localizedDescription,
+                                action: "mark_ci_reviewed",
+                                userVisible: store.ciReviewProblems[AttentionMark.ci(failure, on: server).key] != nil
+                            )
+                        }
                     }
                 }.buttonStyle(.appleSecondary).disabled(saving)
             }.controlSize(.small)
             if let error { Text(error).font(.callout).foregroundStyle(.secondary) }
         }.padding(6)
-            .attentionAction("Dismiss") { Task { try? await store.dismissCI(failure, on: server) } }
+            .attentionAction("Dismiss") {
+                UIClickDiagnostics.shared.recordUIAction(action: "dismiss_ci", source: "ci_failure_row")
+                Task {
+                    do {
+                        try await store.dismissCI(failure, on: server)
+                    } catch {
+                        UIClickDiagnostics.shared.recordUIError(
+                            domain: "ci_review",
+                            error: error.localizedDescription,
+                            action: "dismiss_ci",
+                            userVisible: store.ciReviewProblems[AttentionMark.ci(failure, on: server).key] != nil
+                        )
+                    }
+                }
+            }
     }
 }

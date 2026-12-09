@@ -45,6 +45,12 @@ extension AppStore {
             return false
         } catch {
             fleetTodosErrors[server.id] = error.localizedDescription
+            UIClickDiagnostics.shared.recordUIError(
+                domain: "fleet_todos",
+                error: error.localizedDescription,
+                action: "refresh_fleet_todos",
+                userVisible: false
+            )
             return false
         }
     }

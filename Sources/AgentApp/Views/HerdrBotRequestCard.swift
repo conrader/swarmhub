@@ -164,14 +164,49 @@ private struct HerdrBotRequestCardBody: View {
             let offers = try await store.reviewedRuntimes(on: server)
             if !Task.isCancelled { review = .loaded(server, offers) }
         } catch {
-            if !Task.isCancelled { review = .blocked(server, "Couldn’t verify per-tool approval on \(server.name). \(error.localizedDescription)") }
+            if !Task.isCancelled {
+                review = .blocked(server, "Couldn’t verify per-tool approval on \(server.name). \(error.localizedDescription)")
+                UIClickDiagnostics.shared.recordUIError(
+                    domain: "bot_proposal_review",
+                    error: error.localizedDescription,
+                    action: "load_review",
+                    botID: manager.id,
+                    botName: manager.name,
+                    userVisible: true
+                )
+            }
         }
     }
 
     private func create(_ item: AppStore.PendingHerdrBot, runtime: HerdrReviewedRuntime?) {
-        guard creating.insert(item.id).inserted else { return }
+        guard creating.insert(item.id).inserted else {
+            UIClickDiagnostics.shared.recordActionDropped(
+                action: "create_proposed_bot",
+                source: "bot_request_card",
+                reason: "already_creating",
+                botID: manager.id,
+                botName: manager.name
+            )
+            return
+        }
+        UIClickDiagnostics.shared.recordUIAction(
+            action: "create_proposed_bot",
+            source: "bot_request_card",
+            botID: manager.id,
+            botName: manager.name
+        )
         Task {
             let bot = await store.acceptHerdrBot(item, manager: manager, reviewedRuntime: runtime)
+            if bot == nil {
+                UIClickDiagnostics.shared.recordUIError(
+                    domain: "bot_proposal",
+                    error: "acceptHerdrBot returned nil",
+                    action: "create_proposed_bot",
+                    botID: manager.id,
+                    botName: manager.name,
+                    userVisible: runtime != nil
+                )
+            }
             if bot == nil, let runtime {
                 review = .blocked(runtime.server, "Creation paused. The workspace could not confirm the reviewed launch. Check availability again.")
             }

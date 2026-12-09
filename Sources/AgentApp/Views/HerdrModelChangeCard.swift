@@ -61,9 +61,26 @@ private struct HerdrModelChangeCardBody: View {
     }
 
     private func apply(_ item: AppStore.PendingHerdrModel) {
+        UIClickDiagnostics.shared.recordUIAction(
+            action: "apply_model_change",
+            source: "model_change_card",
+            botID: manager.id,
+            botName: manager.name
+        )
         applying.insert(item.id)
         Task {
-            refused[item.id] = await store.acceptHerdrModel(item, manager: manager)?.text
+            let refusal = await store.acceptHerdrModel(item, manager: manager)?.text
+            refused[item.id] = refusal
+            if let refusal {
+                UIClickDiagnostics.shared.recordUIError(
+                    domain: "model_change",
+                    error: refusal,
+                    action: "apply_model_change",
+                    botID: manager.id,
+                    botName: manager.name,
+                    userVisible: true
+                )
+            }
             applying.remove(item.id)
         }
     }

@@ -84,12 +84,20 @@ extension AppStore {
         let wasAway = showOnlyAttention
         if showOnlyAttention { showOnlyAttention = false }
         openHerdrHelper = nil
-        if wasAway || selectedGroup?.id != group.id {
+        let switching = wasAway || selectedGroup?.id != group.id
+        if switching {
             chatScroll.toBottom(group.id)
         }
         selectedGroup = group
         if remember { rememberSelection(group: group) }
         if group.isUnread { group.unreadCount = 0; group.manualUnread = false; save() }
+        if switching {
+            UIClickDiagnostics.shared.recordUIAction(
+                action: "open_group",
+                source: "group_selection",
+                target: group.id.uuidString
+            )
+        }
     }
 
     func markUnread(_ group: GroupChat) { group.manualUnread = true; objectWillChange.send(); save() }

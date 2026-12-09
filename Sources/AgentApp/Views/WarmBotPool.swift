@@ -6,11 +6,36 @@ import SwiftUI
 /// avoiding offscreen layout churn and superview invalidation during bot switches, and
 /// replays any skipped layout pass once unfrozen.
 @MainActor final class PoolableHostingView: NSHostingView<AnyView> {
+    let slotBotID: UUID
+    let slotKind: WarmPoolContainerNSView.Kind
     var isSlotFrozen = false
     private(set) var needsLayoutWhileFrozen = false
 
+    init(botID: UUID, kind: WarmPoolContainerNSView.Kind, rootView: AnyView) {
+        self.slotBotID = botID
+        self.slotKind = kind
+        super.init(rootView: rootView)
+    }
+
+    @MainActor @preconcurrency required dynamic init?(coder aDecoder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @MainActor @preconcurrency required init(rootView: AnyView) {
+        self.slotBotID = UUID()
+        self.slotKind = .chat
+        super.init(rootView: rootView)
+    }
+
     override var intrinsicContentSize: CGSize {
         CGSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if isSlotFrozen || isHidden {
+            return nil
+        }
+        return super.hitTest(point)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
@@ -109,6 +134,19 @@ import SwiftUI
             }
         }
     }
+
+    /// Moves `target` to the front of `subviews` in place without detaching it from the window or resetting SwiftUI state.
+    func bringToFront(_ target: NSView) {
+        guard target.superview === self, subviews.last !== target else { return }
+        let targetPtr = Unmanaged.passUnretained(target).toOpaque()
+        sortSubviews({ lhs, rhs, context in
+            guard let context else { return .orderedSame }
+            let front = Unmanaged<NSView>.fromOpaque(context).takeUnretainedValue()
+            if lhs === front { return .orderedDescending }
+            if rhs === front { return .orderedAscending }
+            return .orderedSame
+        }, context: targetPtr)
+    }
 }
 
 /// Manages an LRU pool of hosted `ChatView` and `InfoPanel` views keyed by `bot.id`.
@@ -146,6 +184,7 @@ import SwiftUI
                 if let container, host.superview !== container {
                     container.addSubview(host)
                 }
+                (container as? WarmPoolContainerNSView)?.bringToFront(host)
                 let frameChanged = !containerBounds.isEmpty && host.frame != containerBounds
                 if frameChanged {
                     host.frame = containerBounds
@@ -235,6 +274,10 @@ import SwiftUI
     private var viewUpdateSyncGeneration = 0
     private var chatSyncScheduled = false
     private var inspectorSyncScheduled = false
+
+    init() {
+        UIClickDiagnostics.shared.register(warmPool: self)
+    }
 
     var hasChatHosts: Bool { !chatSlots.isEmpty }
     var cachedBotIDs: [UUID] { lruOrder }
@@ -509,6 +552,7 @@ import SwiftUI
     }
 
     func tearDownAll() {
+        UIClickDiagnostics.shared.unregister(warmPool: self)
         botsCancellable?.cancel()
         botsCancellable = nil
         selectionCancellable?.cancel()
@@ -558,7 +602,7 @@ import SwiftUI
             pauseSignal: pauseSignal,
             envBox: envBox
         )
-        let host = PoolableHostingView(rootView: AnyView(root))
+        let host = PoolableHostingView(botID: bot.id, kind: .chat, rootView: AnyView(root))
         host.sizingOptions = []
         host.safeAreaRegions = []
         return HostedSlot(bot: bot, relay: relay, activeBox: activeBox, pauseSignal: pauseSignal, envBox: envBox, host: host)
@@ -577,7 +621,7 @@ import SwiftUI
             pauseSignal: pauseSignal,
             envBox: envBox
         )
-        let host = PoolableHostingView(rootView: AnyView(root))
+        let host = PoolableHostingView(botID: bot.id, kind: .inspector, rootView: AnyView(root))
         host.sizingOptions = []
         host.safeAreaRegions = []
         return HostedSlot(bot: bot, relay: relay, activeBox: activeBox, pauseSignal: pauseSignal, envBox: envBox, host: host)
