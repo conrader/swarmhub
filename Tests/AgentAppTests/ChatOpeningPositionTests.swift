@@ -45,16 +45,45 @@ import Testing
         func top(_ id: UUID) -> CGFloat? { rows[id] }
     }
 
+    private func anchors(_ view: NSView, into result: inout [ChatRowAnchorNSView]) {
+        guard !view.isHidden else { return }
+        if let anchor = view as? ChatRowAnchorNSView, anchor.rowID != nil { result.append(anchor) }
+        for sub in view.subviews { anchors(sub, into: &result) }
+    }
+
     private func texts(_ view: NSView, into result: inout [TranscriptTextView]) {
+        guard !view.isHidden else { return }
         if let text = view as? TranscriptTextView { result.append(text) }
         for sub in view.subviews { texts(sub, into: &result) }
     }
 
     /// The transcript as drawn now, for the rows of `bot`; nil while another chat (or nothing) is drawn.
     func sample(_ bot: Bot) -> Frame? {
+        let ids = Set(bot.messages.map(\.id))
+        var allAnchors: [ChatRowAnchorNSView] = []
+        anchors(host, into: &allAnchors)
+        let myAnchors = allAnchors.filter { $0.rowID.map(ids.contains) == true && !$0.bounds.isEmpty }
+        if let scroll = myAnchors.lazy.compactMap({ $0.enclosingScrollView }).first(where: { $0.documentView != nil }),
+           let document = scroll.documentView {
+            let clip = scroll.contentView
+            let visible = clip.bounds
+            var frame = Frame(scroll: ObjectIdentifier(scroll))
+            frame.visibleHeight = visible.height
+            frame.atBottom = clip.isFlipped ? visible.maxY >= document.frame.height - 1 : visible.minY <= 1
+            var seen = Set<UUID>()
+            for anchor in myAnchors {
+                guard let id = anchor.rowID else { continue }
+                let rect = anchor.convert(anchor.bounds, to: clip)
+                let top = clip.isFlipped ? rect.minY - visible.minY : visible.maxY - rect.maxY
+                let bottom = clip.isFlipped ? rect.maxY - visible.minY : visible.maxY - rect.minY
+                if seen.insert(id).inserted { frame.mounted += 1 }
+                frame.rows[id] = min(frame.rows[id] ?? .infinity, top)
+                frame.rowBottoms[id] = max(frame.rowBottoms[id] ?? -.infinity, bottom)
+            }
+            return frame
+        }
         var all: [TranscriptTextView] = []
         texts(host, into: &all)
-        let ids = Set(bot.messages.map(\.id))
         let mine = all.filter { if case .message(let id)? = $0.row { ids.contains(id) } else { false } }
         guard let scroll = mine.lazy.compactMap({ $0.enclosingScrollView }).first(where: { $0.documentView != nil }),
               let document = scroll.documentView else { return nil }
@@ -204,13 +233,13 @@ import Testing
     expectOpensAtNewest(newest, last: none.messages.last!.id)
 
     // Even with 2,500 unread replies in a 10,000-row transcript, opening lands at the newest message
-    // and mounts a generous scrollable tail page (60..120 rows), not the whole transcript.
+    // and mounts a bounded tail window (<= maxMountedWindow), never the whole transcript.
     long.unreadCount = 2_500
     let far = try await harness.open(long) { $0.atBottom }
     expectOpensAtNewest(far, last: long.messages.last!.id)
     let mounted = far.frames.map(\.mounted).max() ?? 0
-    #expect(mounted >= ChatViewport.minOpeningRows && mounted <= ChatViewport.pageSize,
-            "a switch lays out a generous scrollable tail page, not the transcript (\(mounted))")
+    #expect(mounted >= ChatViewport.initialTailMin && mounted <= ChatViewport.maxMountedWindow,
+            "a switch lays out a bounded tail window, not the transcript (\(mounted))")
 
     // A chat that fits the view with an unread reply: nothing scrolls, and the opening still settles. It is at its
     // newest, so its position is the bottom and no Jump to latest is offered.

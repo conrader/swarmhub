@@ -100,7 +100,7 @@ import SwiftUI
 /// Switching between warm bots flips `isHidden` without tearing down or rebuilding SwiftUI / AppKit trees,
 /// while hidden slots are completely frozen from `AppStore`, `Bot`, `BotAvatarClock`, and `openingExpandTask` work.
 @MainActor final class WarmBotPoolController: ObservableObject {
-    static let capacity = 8
+    static let capacity = 5
 
     @MainActor private final class HostedSlot {
         let bot: Bot
@@ -109,6 +109,7 @@ import SwiftUI
         let pauseSignal: AvatarPauseSignal
         let envBox: PooledEnvironmentBox
         let host: PoolableHostingView
+        private var demoteTask: Task<Void, Never>?
 
         init(bot: Bot, relay: StoreRelay, activeBox: PooledHostActiveBox, pauseSignal: AvatarPauseSignal, envBox: PooledEnvironmentBox, host: PoolableHostingView) {
             self.bot = bot
@@ -121,6 +122,8 @@ import SwiftUI
 
         func setActive(_ active: Bool, containerBounds: CGRect, env: EnvironmentValues?, infoTab: AgentInfoTab? = nil, in container: NSView? = nil) {
             if active {
+                demoteTask?.cancel()
+                demoteTask = nil
                 if let env { envBox.sync(from: env) }
                 if let infoTab, activeBox.infoTab != infoTab {
                     activeBox.infoTab = infoTab
@@ -133,10 +136,11 @@ import SwiftUI
                     host.frame = containerBounds
                 }
                 if host.isHidden { host.isHidden = false }
-                host.unfreezeAndRestoreLayout(frameChanged: frameChanged)
                 if pauseSignal.isPaused { pauseSignal.isPaused = false }
                 if !activeBox.isActive { activeBox.isActive = true }
+                activeBox.chatViewport?.setPoolActive(true)
                 relay.setActive(true)
+                host.unfreezeAndRestoreLayout(frameChanged: frameChanged)
             } else {
                 resignResponderIfInsideHost()
                 if !pauseSignal.isPaused { pauseSignal.isPaused = true }
@@ -144,10 +148,29 @@ import SwiftUI
                 relay.setActive(false)
                 if !host.isHidden { host.isHidden = true }
                 host.isSlotFrozen = true
+                demoteTask?.cancel()
+                if let viewport = activeBox.chatViewport {
+                    // Demote hidden transcript to compact tail + deferred text views while hidden.
+                    // Update viewport state immediately (clearing transient scroll flags), and flush
+                    // the hidden host layout on the next main-actor turn off the synchronous switch path.
+                    viewport.setPoolActive(false)
+                    demoteTask = Task { @MainActor [weak self] in
+                        await Task.yield()
+                        guard !Task.isCancelled, let self, !self.activeBox.isActive else { return }
+                        self.demoteTask = nil
+                        self.host.isSlotFrozen = false
+                        self.host.needsLayout = true
+                        self.host.layoutSubtreeIfNeeded()
+                        self.activeBox.chatViewport?.clearPendingAnchorAfterHiddenDemote()
+                        self.host.isSlotFrozen = true
+                    }
+                }
             }
         }
 
         func tearDown() {
+            demoteTask?.cancel()
+            demoteTask = nil
             resignResponderIfInsideHost()
             host.isSlotFrozen = false
             activeBox.isActive = false

@@ -47,7 +47,114 @@ struct RunSummary: Codable, Equatable, Sendable {
     }
 }
 
+/// Thread-safe, O(1) bounded LRU cache keyed by `ObjectIdentifier`, used so parsed Markdown /
+/// transcript layouts never accumulate unboundedly across tens of thousands of historical messages.
+final class MessageRenderLRU<Value>: @unchecked Sendable {
+    private final class Node {
+        let key: ObjectIdentifier
+        var value: Value
+        var prev: Node?
+        var next: Node?
+
+        init(key: ObjectIdentifier, value: Value) {
+            self.key = key
+            self.value = value
+        }
+    }
+
+    let capacity: Int
+    private let lock = NSLock()
+    private var nodes: [ObjectIdentifier: Node] = [:]
+    private var head: Node? // most recently used
+    private var tail: Node? // least recently used
+
+    init(capacity: Int) {
+        precondition(capacity > 0)
+        self.capacity = capacity
+        self.nodes.reserveCapacity(capacity)
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return nodes.count
+    }
+
+    func contains(_ key: ObjectIdentifier) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return nodes[key] != nil
+    }
+
+    func get(for key: ObjectIdentifier) -> Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let node = nodes[key] else { return nil }
+        moveToHead(node)
+        return node.value
+    }
+
+    func set(_ value: Value, for key: ObjectIdentifier) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = nodes[key] {
+            existing.value = value
+            moveToHead(existing)
+            return
+        }
+        let node = Node(key: key, value: value)
+        nodes[key] = node
+        insertAtHead(node)
+        if nodes.count > capacity, let evicted = tail {
+            removeNode(evicted)
+            nodes.removeValue(forKey: evicted.key)
+        }
+    }
+
+    func remove(for key: ObjectIdentifier) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let node = nodes.removeValue(forKey: key) else { return }
+        removeNode(node)
+    }
+
+    func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        nodes.removeAll(keepingCapacity: false)
+        head = nil
+        tail = nil
+    }
+
+    private func insertAtHead(_ node: Node) {
+        node.prev = nil
+        node.next = head
+        head?.prev = node
+        head = node
+        if tail == nil { tail = node }
+    }
+
+    private func moveToHead(_ node: Node) {
+        guard head !== node else { return }
+        removeNode(node)
+        insertAtHead(node)
+    }
+
+    private func removeNode(_ node: Node) {
+        let prev = node.prev
+        let next = node.next
+        if let prev { prev.next = next } else { head = next }
+        if let next { next.prev = prev } else { tail = prev }
+        node.prev = nil
+        node.next = nil
+    }
+}
+
 final class ChatMessage: ObservableObject, Identifiable, Codable {
+    static let renderCacheCapacity = 180
+    static let renderedReplyCache = MessageRenderLRU<RenderedReply>(capacity: renderCacheCapacity)
+    static let userTextCache = MessageRenderLRU<TranscriptText>(capacity: renderCacheCapacity)
+
     /// The last value snapshot for saving (`StoreSnapshot.swift`); every saved field drops it when it changes.
     private var savedCache: Saved?
     /// This message as saved values, reused while none of its saved fields changes.
@@ -72,10 +179,30 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     }
     let mediaDidChange = PassthroughSubject<Void, Never>()
     let structureDidChange = PassthroughSubject<Void, Never>()
-    var renderedReply: RenderedReply?
+    var renderedReply: RenderedReply? {
+        get { Self.renderedReplyCache.get(for: ObjectIdentifier(self)) }
+        set {
+            let key = ObjectIdentifier(self)
+            if let newValue {
+                Self.renderedReplyCache.set(newValue, for: key)
+            } else {
+                Self.renderedReplyCache.remove(for: key)
+            }
+        }
+    }
     /// What the renders of this reply share while it streams (`RenderedReply`); memory only, gone once it ends.
     var renderCache: ReplyRenderCache?
-    var cachedUserText: TranscriptText?
+    var cachedUserText: TranscriptText? {
+        get { Self.userTextCache.get(for: ObjectIdentifier(self)) }
+        set {
+            let key = ObjectIdentifier(self)
+            if let newValue {
+                Self.userTextCache.set(newValue, for: key)
+            } else {
+                Self.userTextCache.remove(for: key)
+            }
+        }
+    }
     let createdAt: Date
     /// First output after a delivered steer when this row reused an empty placeholder.
     var continuedAt: Date? { didSet { savedCache = nil; contentRevision &+= 1 } }
@@ -144,6 +271,12 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     }
     /// Encoded through `Saved` (StoreSnapshot.swift), the same values a background save writes.
     func encode(to encoder: Encoder) throws { try saved.encode(to: encoder) }
+
+    deinit {
+        let key = ObjectIdentifier(self)
+        Self.renderedReplyCache.remove(for: key)
+        Self.userTextCache.remove(for: key)
+    }
 }
 
 final class Bot: ObservableObject, Identifiable, Codable, Hashable {

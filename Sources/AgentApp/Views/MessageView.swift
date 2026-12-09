@@ -70,8 +70,6 @@ struct MessageView: View {
 
 struct MessageRowView: View, @MainActor Equatable {
     @Environment(\.appStoreRef) private var storeRef
-    @Environment(\.deferTranscriptTextViews) private var deferTextViews
-    @Environment(\.chatRowRegistry) private var chatRowRegistry
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     @ObservedObject var message: ChatMessage
     let messageRevision: Int
@@ -93,9 +91,6 @@ struct MessageRowView: View, @MainActor Equatable {
     var botName: String = "your bot"
 
     @State private var showingReactions = false
-    @State private var hoveringQuote = false
-    @State private var hoveringJump = false
-    @State private var hoverUpgrade = false
 
     init(
         message: ChatMessage,
@@ -160,8 +155,6 @@ struct MessageRowView: View, @MainActor Equatable {
     var body: some View {
         let _ = (ChatScrollProfiler.messageRowBodyCount &+= 1)
         row
-            .environment(\.deferTranscriptTextViews, deferTextViews && !hoverUpgrade)
-            .onHover { if $0 && deferTextViews && !hoverUpgrade && chatRowRegistry?.isActivelyScrolling != true { hoverUpgrade = true } }
             .task(id: message.id) {
             // A reply read from the team history links the files its turn published by their paths on the bot's
             // machine. Fetch those publications once, so the links open them and the images show.
@@ -198,18 +191,16 @@ struct MessageRowView: View, @MainActor Equatable {
                     if let target = repliedMessage, let onJump {
                         Button { onJump(target.id) } label: {
                             HStack(spacing: 5) {
-                                Rectangle().fill(hoveringQuote ? Color.accentColor : Color.secondary.opacity(0.35)).frame(width: 2, height: 24)
+                                Rectangle().fill(Color.secondary.opacity(0.35)).frame(width: 2, height: 24)
                                 Text(quote).lineLimit(2).multilineTextAlignment(.leading)
                             }
                             .font(.caption)
-                            .foregroundStyle(hoveringQuote ? .primary : .secondary)
+                            .foregroundStyle(.secondary)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 2)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(hoveringQuote ? 0.06 : 0)))
                             .contentShape(RoundedRectangle(cornerRadius: 5))
                         }
-                        .buttonStyle(.plain)
-                        .onHover { hoveringQuote = $0 }
+                        .buttonStyle(TranscriptLinkButtonStyle())
                         .help(quote)
                     } else {
                         HStack(spacing: 5) {
@@ -278,10 +269,9 @@ struct MessageRowView: View, @MainActor Equatable {
                     Button { onJump(answer.id) } label: {
                         Text("Jump to answer ↓")
                             .font(.caption2)
-                            .foregroundStyle(hoveringJump ? .primary : .secondary)
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
-                    .onHover { hoveringJump = $0 }
+                    .buttonStyle(TranscriptLinkButtonStyle())
                     .accessibilityIdentifier("message.jumpToAnswer")
                 } else if showsWaitingForAnswer {
                     Text("Waiting for answer")
@@ -504,7 +494,6 @@ private struct MessageLiveStatusSectionBody: View {
     let answerMessage: ChatMessage?
     let showsWaitingForAnswer: Bool
     let onJump: ((UUID) -> Void)?
-    @State private var hoveringJump = false
 
     var body: some View {
         let canSendAsNext = store.canSendAsNextMessage(message, in: knownConversation)
@@ -548,10 +537,9 @@ private struct MessageLiveStatusSectionBody: View {
             Button { onJump(answer.id) } label: {
                 Text("Jump to answer ↓")
                     .font(.caption2)
-                    .foregroundStyle(hoveringJump ? .primary : .secondary)
+                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
-            .onHover { hoveringJump = $0 }
+            .buttonStyle(TranscriptLinkButtonStyle())
             .accessibilityIdentifier("message.jumpToAnswer")
         } else if showsWaitingForAnswer && !showsLiveDelivery {
             Text("Waiting for answer")
@@ -581,20 +569,24 @@ private struct MessageBubbleLayout: Layout {
     }
 }
 
-/// The small actions under a message (tapback, reply, copy): symbols in a colour that reads at 4.5:1 on the chat
-/// (they were drawn in the faintest text colour), each on a round ground that shows under the pointer.
-struct MessageActionStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { Mark(configuration: configuration) }
+/// Lightweight press-only button style for quote/jump controls inside transcript rows (avoids per-row `HoverResponder`).
+private struct TranscriptLinkButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.65 : 1)
+    }
+}
 
-    private struct Mark: View {
-        let configuration: Configuration
-        @State private var hovering = false
-        var body: some View {
-            configuration.label.font(.system(size: 12, weight: .medium)).foregroundStyle(hovering ? AnyShapeStyle(.primary) : AnyShapeStyle(AppColor.mark))
-                .frame(minWidth: 22).frame(height: 22)
-                .background(Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.16 : hovering ? 0.09 : 0)))
-                .contentShape(Capsule()).onHover { hovering = $0 }
-        }
+/// The small actions under a message (tapback, reply, copy): symbols in a colour that reads at 4.5:1 on the chat
+/// (they were drawn in the faintest text colour), with press feedback and zero per-row `HoverResponder` overhead.
+struct MessageActionStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(configuration.isPressed ? AnyShapeStyle(.primary) : AnyShapeStyle(AppColor.mark))
+            .frame(minWidth: 22).frame(height: 22)
+            .background(Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.16 : 0)))
+            .contentShape(Capsule())
     }
 }
 

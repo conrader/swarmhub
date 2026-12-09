@@ -212,6 +212,9 @@ enum TranscriptFont: Equatable, Hashable {
     }
 }
 
+/// Lightweight pure-SwiftUI text run used for offscreen, scrolling, and hidden-pool rows.
+/// Allocates zero `NSView`/`NSTextView`/`NSLayoutManager`/`CALayer` objects and opts out of hit testing
+/// so clicks pass through to `MessageSelection` (which upgrades the clicked row on demand).
 private struct DeferredRunView: View {
     let run: TranscriptText.Run
     let style: TranscriptFont
@@ -222,51 +225,7 @@ private struct DeferredRunView: View {
             .lineSpacing(style == .code ? 0 : 3)
             .foregroundStyle(style == .marker ? Color(nsColor: .controlAccentColor) : Color(nsColor: .labelColor))
             .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
-private struct FastRunView: NSViewRepresentable {
-    let run: TranscriptText.Run
-    let style: TranscriptFont
-
-    func makeNSView(context: Context) -> TranscriptFastLabel { TranscriptFastLabel() }
-
-    func updateNSView(_ view: TranscriptFastLabel, context: Context) {
-        if view.value != run.value || view.style != style {
-            view.value = run.value
-            view.style = style
-            view.attributed = style.render(run.value)
-            view.measuredSizes.removeAll(keepingCapacity: true)
-            view.needsDisplay = true
-        }
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView view: TranscriptFastLabel, context: Context) -> CGSize? {
-        let width = max(1, proposal.width ?? CGFloat.greatestFiniteMagnitude)
-        let current = view.style == style && view.value == run.value
-        if current, let cached = view.measuredSizes[width] { return cached }
-        let attributed = current ? (view.attributed ?? style.render(run.value)) : style.render(run.value)
-        let size = TranscriptFont.measure(attributed, value: run.value, style: style, width: width)
-        if current {
-            if view.measuredSizes.count >= 8 { view.measuredSizes.removeAll(keepingCapacity: true) }
-            view.measuredSizes[width] = size
-        }
-        return size
-    }
-}
-
-private final class TranscriptFastLabel: NSView {
-    var value: AttributedString?
-    var style: TranscriptFont?
-    var attributed: NSAttributedString?
-    var measuredSizes: [CGFloat: CGSize] = [:]
-
-    override var isFlipped: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let attributed, !bounds.isEmpty else { return }
-        TranscriptFont.draw(attributed, width: bounds.width)
+            .allowsHitTesting(false)
     }
 }
 

@@ -111,6 +111,7 @@ struct PooledChatView: View {
         let _ = (ChatScrollProfiler.chatViewBodyCount &+= 1)
         let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
         let shown = queue.transcript
+        let _ = (activeBox?.chatViewport = viewport)
         let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll, rows: shown, revision: bot.historyRevision)
         let commands = store.approvals(for: bot, in: nil, inboxes: approvalInboxes)
         let requests = store.pendingHerdrBots(for: bot)
@@ -444,7 +445,7 @@ private struct ChatTranscriptRows: View {
                     .id(message.id)
                     .chatRow(message.id)
                     .selectableMessage(message.id, in: selection)
-                    .environment(\.deferTranscriptTextViews, viewport.isTextViewDeferred(at: index, lastShownIndex: lastShownIndex))
+                    .environment(\.deferTranscriptTextViews, viewport.isTextViewDeferred(at: index, id: message.id, lastShownIndex: lastShownIndex))
             }
             if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
             if bot.backend == .herdr, !bot.isReadOnlyArchive, !viewport.hasLater, !viewport.hasMountedLater, viewport.mountedRange.upperBound >= shown.count {
