@@ -5,6 +5,7 @@ mod embedder;
 mod links;
 mod retrieval;
 pub(crate) mod secret_scan;
+mod stats;
 mod web;
 
 pub(crate) use embedder::{VectorCache, compact_legacy_f32_vectors};
@@ -397,6 +398,8 @@ fn bot_command_inner(
     if !bot.projects.contains(&project) || !projects::can_use(db, key, project)? {
         return Ok((Err(MISSING.into()), None));
     }
+    let started = std::time::Instant::now();
+    let elapsed_ms = || started.elapsed().as_millis().min(i64::MAX as u128) as i64;
     let mut auto_approved_proposal: Option<i64> = None;
     let result: Result<Value, String> = match command {
         Command::NoteSearch {
@@ -412,12 +415,45 @@ fn bot_command_inner(
                 limit: limit.unwrap_or(retrieval::DEFAULT_SEARCH_LIMIT),
                 expand_links: expand_links.unwrap_or(true),
             };
-            Ok(json!(retrieval::search_with_vector(
-                db, project, &query, opts, query_vec, cache
-            )?))
+            let res = retrieval::search_with_vector(
+                db, project, &query, opts, query_vec, cache,
+            )?;
+            let _ = stats::record_event(
+                db,
+                &stats::OwnedNoteEvent {
+                    project,
+                    event_type: "search",
+                    actor_name: bot.name.clone(),
+                    note_id: None,
+                    query_text: Some(query),
+                    confidence: Some(res.meta.confidence.as_str().to_owned()),
+                    hit_count: Some(res.hits.len() as i64),
+                    latency_ms: Some(elapsed_ms()),
+                    created_ms: now,
+                },
+            );
+            Ok(json!(res))
         }
-        Command::NoteGet { note, revision, .. } => get(db, project, note, revision, false)?
-            .ok_or_else(|| MISSING.to_owned()),
+        Command::NoteGet { note, revision, .. } => {
+            let found = get(db, project, note, revision, false)?;
+            if found.is_some() {
+                let _ = stats::record_event(
+                    db,
+                    &stats::OwnedNoteEvent {
+                        project,
+                        event_type: "read",
+                        actor_name: bot.name.clone(),
+                        note_id: Some(note),
+                        query_text: None,
+                        confidence: None,
+                        hit_count: None,
+                        latency_ms: Some(elapsed_ms()),
+                        created_ms: now,
+                    },
+                );
+            }
+            found.ok_or_else(|| MISSING.to_owned())
+        }
         Command::NoteList {
             prefix,
             limit,
@@ -471,9 +507,26 @@ fn bot_command_inner(
                 .unwrap_or(DEFAULT_CONTEXT_PACK_LIMIT)
                 .clamp(1, MAX_CONTEXT_PACK_LIMIT);
             let expand = expand_links.unwrap_or(true);
-            Ok(context_pack_with_vector(
+            let pack = context_pack_with_vector(
                 db, project, &query, max_chars, limit, expand, query_vec, cache,
-            )?)
+            )?;
+            let hit_count = pack["items"].as_array().map(|items| items.len() as i64);
+            let confidence = pack["meta"]["confidence"].as_str().map(str::to_owned);
+            let _ = stats::record_event(
+                db,
+                &stats::OwnedNoteEvent {
+                    project,
+                    event_type: "context_pack",
+                    actor_name: bot.name.clone(),
+                    note_id: None,
+                    query_text: Some(query),
+                    confidence,
+                    hit_count,
+                    latency_ms: Some(elapsed_ms()),
+                    created_ms: now,
+                },
+            );
+            Ok(pack)
         }
         Command::NotePropose {
             note,
@@ -605,6 +658,20 @@ fn bot_command_inner(
                         cache.invalidate_project(project);
                     }
                     auto_approved_proposal = Some(id);
+                    let _ = stats::record_event(
+                        db,
+                        &stats::OwnedNoteEvent {
+                            project,
+                            event_type: "write",
+                            actor_name: bot.name.clone(),
+                            note_id: Some(target_note),
+                            query_text: None,
+                            confidence: None,
+                            hit_count: None,
+                            latency_ms: Some(elapsed_ms()),
+                            created_ms: now,
+                        },
+                    );
                     Ok(json!({
                         "proposal": id,
                         "state": "approved",
@@ -613,6 +680,21 @@ fn bot_command_inner(
                         "approved_by": AUTO_APPROVE_BY,
                     }))
                 } else {
+                    let target_note = note.unwrap_or(id);
+                    let _ = stats::record_event(
+                        db,
+                        &stats::OwnedNoteEvent {
+                            project,
+                            event_type: "write",
+                            actor_name: bot.name.clone(),
+                            note_id: Some(target_note),
+                            query_text: None,
+                            confidence: None,
+                            hit_count: None,
+                            latency_ms: Some(elapsed_ms()),
+                            created_ms: now,
+                        },
+                    );
                     Ok(json!({"proposal": id, "state": "pending"}))
                 }
             }
@@ -1308,6 +1390,7 @@ pub(super) enum ReviewError {
     SecretRejected(String),
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn review(
     db: &Connection,
     project: i64,
@@ -1315,6 +1398,18 @@ fn review(
     approve: bool,
     now: i64,
 ) -> rusqlite::Result<Result<Value, ReviewError>> {
+    review_as(db, project, id, approve, now, "operator")
+}
+
+fn review_as(
+    db: &Connection,
+    project: i64,
+    id: i64,
+    approve: bool,
+    now: i64,
+    actor_name: &str,
+) -> rusqlite::Result<Result<Value, ReviewError>> {
+    let started = std::time::Instant::now();
     let draft = db
         .query_row(
             "SELECT note,base,state,author,launch,title,body,source,json_extract(provenance,'$.record_id')
@@ -1392,6 +1487,20 @@ fn review(
             &body,
             source_id.as_deref(),
         )?;
+        let _ = stats::record_event(
+            db,
+            &stats::OwnedNoteEvent {
+                project,
+                event_type: "write",
+                actor_name: actor_name.to_owned(),
+                note_id: Some(published_note),
+                query_text: None,
+                confidence: None,
+                hit_count: None,
+                latency_ms: Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64),
+                created_ms: now,
+            },
+        );
     }
     db.execute(
         "UPDATE note_proposals SET state=?3 WHERE project=?1 AND id=?2",
@@ -1825,6 +1934,14 @@ pub(crate) fn compact_archived_notes(
         }
     }
 
+    let pruned_events = stats::prune_events(
+        db,
+        project,
+        history::now(),
+        stats::EVENT_RETENTION_MS,
+        stats::MAX_EVENTS_PER_PROJECT,
+    )?;
+
     let remaining_archived_revisions: i64 = db.query_row(
         "SELECT count(*) FROM note_revisions WHERE project = ?1 AND archived_ms IS NOT NULL",
         [project],
@@ -1836,6 +1953,7 @@ pub(crate) fn compact_archived_notes(
         "purged_notes": purged_notes,
         "purged_revisions": purged_revisions,
         "purged_proposals": purged_proposals,
+        "pruned_events": pruned_events,
         "fts_optimized": fts_optimized,
         "remaining_archived_revisions": remaining_archived_revisions,
     }))
