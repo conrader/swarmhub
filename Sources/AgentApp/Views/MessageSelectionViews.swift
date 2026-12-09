@@ -116,6 +116,8 @@ import SwiftUI
         }
     }
 
+    var hasActiveSelection: Bool { !state.isEmpty || characters.hasText || characters.hasNativeSelection }
+
     /// Counted: a transcript recreated for another conversation may appear before the old one disappears.
     func install() {
         holders += 1
@@ -285,7 +287,7 @@ import SwiftUI
                 selectAll()
                 return nil
             }
-            if event.keyCode == 53, (!state.isEmpty || characters.hasText || characters.hasNativeSelection) {
+            if event.keyCode == 53, hasActiveSelection {
                 clear()
                 return nil
             } // Escape

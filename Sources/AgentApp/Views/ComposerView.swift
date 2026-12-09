@@ -9,6 +9,10 @@ struct ComposerView: View {
     /// P28 D2: a one-time caption under the composer after the first steer.
     var hint: String? = nil
     let send: () -> Void; let stop: () -> Void
+    var hasQueuedChain = false
+    var hasBlockingOverlay = false
+    var hasActiveSelection: () -> Bool = { false }
+    var cancelChain: (() -> String?)? = nil
     var attach: ([URL]) -> Void = { _ in }; var pasteImage: (Data, String) -> Void = { _, _ in }
     /// P19: files still being read ("Reading PDF…" chips; Send waits for them) and chip removal.
     var reading: [AttachmentIntake.Reading] = []; var cancelReading: (UUID) -> Void = { _ in }
@@ -39,12 +43,14 @@ struct ComposerView: View {
     var onDeliverVoiceMemo: ((QuickVoiceMemoResult) -> Void)? = nil
     @State private var slashMenu = SlashMenu()
     @State private var commandNotice: String?
+    @State private var cancelNotice: String?
     @State private var noticeDraft: String?
     @State private var imagePicker = false
     @Environment(\.pooledHostActive) private var envHostActive
     @Environment(\.pooledHostActiveBox) private var activeBox
     private var isHostActive: Bool { activeBox?.isActive ?? envHostActive }
     @State private var importing = false; @State private var editorMonitorBox = EditorMonitorBox(); @State private var focused = false
+    @State private var hostWindow: NSWindow?
     @State private var focusRequestToken = 0
     private func requestEditorFocus() { focusRequestToken &+= 1 }
     private var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
@@ -236,6 +242,10 @@ struct ComposerView: View {
                 QuickVoiceMemoStatusBanner(voiceMemo: voiceMemo, onRetryDeliver: onDeliverVoiceMemo)
             }
             if let commandNotice, noticeDraft == text { Text(commandNotice).font(.callout).textSelection(.enabled) }
+            if let cancelNotice {
+                Text(cancelNotice).font(.caption).foregroundStyle(AppColor.secondaryText)
+                    .padding(.leading, ComposerMetrics.control + ComposerMetrics.spacing)
+            }
             if let hint, hint != SteerCopy.hint || canSteer { Text(hint).font(.caption).foregroundStyle(AppColor.secondaryText).padding(.leading, ComposerMetrics.control + ComposerMetrics.spacing) }
         }.padding(8)
             .glassSurface(in: RoundedRectangle(cornerRadius: 10, style: .continuous), tint: AppColor.raised.opacity(AppGlass.surfaceTint))
@@ -270,8 +280,15 @@ struct ComposerView: View {
                 mentionMenu.reset()
                 todoMentionMenu.reset()
                 slashMenu.reset()
+                cancelNotice = nil
                 if draft != noticeDraft { commandNotice = nil }
                 if TodoMention.typedQuery(in: draft) != nil { onTodoMentionTrigger?() }
+            }
+            .task(id: cancelNotice) {
+                guard cancelNotice != nil else { return }
+                try? await Task.sleep(for: .milliseconds(2500))
+                guard !Task.isCancelled else { return }
+                cancelNotice = nil
             }
     }
 
@@ -291,6 +308,7 @@ struct ComposerView: View {
                             isHostActive: isHostActive,
                             activeBox: activeBox,
                             onFocusChange: { focused = $0 },
+                            onWindowChange: { hostWindow = $0 },
                             onDismantle: { editorMonitorBox.tearDown() }
                         )
                     }
@@ -362,6 +380,7 @@ struct ComposerView: View {
     private func submit() {
         if let choice = slashMenu.selection(for: text) { insert(choice); return }
         commandNotice = nil
+        cancelNotice = nil
         switch ComposerSubmission(draft: text, hasAttachments: !attachments.isEmpty) {
         case .message: send()
         case .edit(let draft, let hint):
@@ -378,15 +397,61 @@ struct ComposerView: View {
     }
 
     /// Intercept menu keys before NSTextView uses them for caret movement, tabbing
-    /// or newline insertion. Text paste and input-method composition stay in the editor.
+    /// or newline insertion, and handle Escape with Priority 1 (popups/menus/selection)
+    /// before Priority 2 (cancel active turn + queued follow-up chain).
     private func installEditorMonitor() {
         guard isHostActive else { return }
-        editorMonitorBox.install { event in
-            guard isHostActive, focused, event.window?.isKeyWindow == true,
-                  let editor = event.window?.firstResponder as? NSTextView,
+        editorMonitorBox.install { event, eventWindow in
+            guard isHostActive, let window = eventWindow, window.isKeyWindow else { return event }
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if event.keyCode == 53, modifiers.isEmpty {
+                let responderTextView = window.firstResponder as? NSTextView
+                let matchesHostWindow = hostWindow == nil || window === hostWindow
+                let outcome = ComposerEscapePolicy.decide(
+                    isHostActive: isHostActive,
+                    isKeyWindow: window.isKeyWindow,
+                    matchesHostWindow: matchesHostWindow,
+                    hasModalOrSheet: window.attachedSheet != nil || NSApp.modalWindow != nil,
+                    hasVisiblePopover: ComposerEscapePolicy.hasVisiblePopover(in: window),
+                    hasBlockingOverlay: hasBlockingOverlay,
+                    hasMarkedText: responderTextView?.hasMarkedText() == true,
+                    isFieldEditor: responderTextView?.isFieldEditor == true,
+                    hasSlashMenu: slashMenu.selection(for: text) != nil,
+                    hasMentionMenu: selectedMember != nil,
+                    hasTodoMenu: selectedTodoItem != nil,
+                    hasActiveSelection: hasActiveSelection(),
+                    canCancelChain: isStreaming || canStop || isStopping || hasQueuedChain
+                )
+                switch outcome {
+                case .ignore, .deferToSelectionOrPopup:
+                    return event
+                case .dismissSlashMenu:
+                    slashMenu.dismiss(text)
+                    return nil
+                case .dismissMentionMenu:
+                    if let member = selectedMember {
+                        _ = mentionMenu.handle(key: event.keyCode, choices: suggestions, selected: member, draft: text)
+                    }
+                    return nil
+                case .dismissTodoMenu:
+                    if let todo = selectedTodoItem {
+                        _ = todoMentionMenu.handle(key: event.keyCode, choices: todoSuggestions, selected: todo, draft: text)
+                    }
+                    return nil
+                case .cancelChain:
+                    if let cancelChain {
+                        cancelNotice = cancelChain()
+                    } else {
+                        stop()
+                        cancelNotice = "Stopped"
+                    }
+                    return nil
+                }
+            }
+            guard focused,
+                  let editor = window.firstResponder as? NSTextView,
                   editor.isEditable, !editor.isFieldEditor, !editor.isHiddenOrHasHiddenAncestor,
                   !editor.hasMarkedText() else { return event }
-            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if modifiers.isEmpty, let choice = slashMenu.selection(for: text) {
                 switch event.keyCode {
                 case 125, 126: // Down, Up
@@ -537,9 +602,64 @@ private struct ReadingChip: View {
     }
 }
 
-@MainActor private final class EditorMonitorBox {
+enum ComposerEscapeOutcome: Equatable {
+    case ignore
+    case dismissSlashMenu
+    case dismissMentionMenu
+    case dismissTodoMenu
+    case deferToSelectionOrPopup
+    case cancelChain
+}
+
+@MainActor enum ComposerEscapePolicy {
+    static func hasVisiblePopover(in window: NSWindow) -> Bool {
+        window.childWindows?.contains(where: { child in
+            child.isVisible && String(describing: type(of: child)).contains("Popover")
+        }) == true
+    }
+
+    static func decide(
+        isHostActive: Bool,
+        isKeyWindow: Bool,
+        matchesHostWindow: Bool,
+        hasModalOrSheet: Bool,
+        hasVisiblePopover: Bool,
+        hasBlockingOverlay: Bool,
+        hasMarkedText: Bool,
+        isFieldEditor: Bool,
+        hasSlashMenu: Bool,
+        hasMentionMenu: Bool,
+        hasTodoMenu: Bool,
+        hasActiveSelection: Bool,
+        canCancelChain: Bool
+    ) -> ComposerEscapeOutcome {
+        guard isHostActive, isKeyWindow, matchesHostWindow else { return .ignore }
+        guard !hasMarkedText, !isFieldEditor else { return .ignore }
+
+        // Priority 1: popups, sheets, alerts, overlays, autocomplete menus, or active selection.
+        if hasModalOrSheet || hasVisiblePopover || hasBlockingOverlay {
+            return .deferToSelectionOrPopup
+        }
+        if hasSlashMenu { return .dismissSlashMenu }
+        if hasMentionMenu { return .dismissMentionMenu }
+        if hasTodoMenu { return .dismissTodoMenu }
+        if hasActiveSelection { return .deferToSelectionOrPopup }
+
+        // Priority 2: cancel active turn + queued follow-up chain.
+        if canCancelChain { return .cancelChain }
+        return .ignore
+    }
+}
+
+@MainActor final class EditorMonitorBox {
+    private final class WeakBox {
+        weak var box: EditorMonitorBox?
+        init(_ box: EditorMonitorBox) { self.box = box }
+    }
+    private static var activeBoxes: [WeakBox] = []
+
     nonisolated(unsafe) private var monitor: Any?
-    private var onKeyDown: ((NSEvent) -> NSEvent?)?
+    private var onKeyDown: ((NSEvent, NSWindow?) -> NSEvent?)?
 
     deinit {
         if let monitor {
@@ -547,20 +667,33 @@ private struct ReadingChip: View {
         }
     }
 
-    func install(handler: @escaping (NSEvent) -> NSEvent?) {
+    func install(handler: @escaping (NSEvent, NSWindow?) -> NSEvent?) {
         onKeyDown = handler
+        Self.activeBoxes.removeAll { $0.box == nil || $0.box === self }
+        Self.activeBoxes.append(WeakBox(self))
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.onKeyDown?(event) ?? event
+            self?.onKeyDown?(event, event.window) ?? event
         }
     }
 
     func tearDown() {
         onKeyDown = nil
+        Self.activeBoxes.removeAll { $0.box == nil || $0.box === self }
         if let monitor {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
         }
+    }
+
+    static func dispatchForTesting(_ event: NSEvent, in window: NSWindow? = nil) -> NSEvent? {
+        activeBoxes.removeAll { $0.box == nil }
+        var current: NSEvent? = event
+        for entry in activeBoxes {
+            guard let next = current else { break }
+            current = entry.box?.onKeyDown?(next, window ?? next.window)
+        }
+        return current
     }
 }
 
@@ -675,6 +808,7 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
     let isHostActive: Bool
     let activeBox: PooledHostActiveBox?
     let onFocusChange: (Bool) -> Void
+    var onWindowChange: (NSWindow?) -> Void = { _ in }
     let onDismantle: () -> Void
 
     final class BridgeView: NSView {
@@ -698,6 +832,7 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
         var pendingFocusRequest = false
         var reportedFocused = false
         var onFocusChange: (Bool) -> Void = { _ in }
+        var onWindowChange: (NSWindow?) -> Void = { _ in }
         var onDismantle: () -> Void = {}
         weak var activeBox: PooledHostActiveBox?
         weak var bridgeView: BridgeView?
@@ -717,6 +852,7 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
         }
 
         func handleWindowChange(_ window: NSWindow?) {
+            onWindowChange(window)
             if observedWindow !== window {
                 responderObserver?.invalidate()
                 responderObserver = nil
@@ -874,6 +1010,7 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
         let view = BridgeView(frame: .zero)
         let coordinator = context.coordinator
         coordinator.bridgeView = view
+        coordinator.onWindowChange = onWindowChange
         coordinator.onDismantle = onDismantle
         view.onWindowChange = { [weak coordinator] window in
             coordinator?.handleWindowChange(window)
@@ -886,6 +1023,7 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: BridgeView, context: Context) {
+        context.coordinator.onWindowChange = onWindowChange
         context.coordinator.onDismantle = onDismantle
         context.coordinator.update(focusRequestToken: focusRequestToken, isHostActive: isHostActive, activeBox: activeBox, onFocusChange: onFocusChange)
     }
