@@ -420,8 +420,9 @@ struct MessageSelectionTests {
         #expect(!scrollModel2.scrolledUp(conversationID))
         overlay.removeFromSuperview()
 
-        // 4. Nested horizontal NSScrollView inside transcript -> excluded from fast-path while avoiding contentView.hitTest.
+        // 4. Vertically scrollable nested NSScrollView inside transcript -> excluded from fast-path while avoiding contentView.hitTest.
         let nestedScroll = NSScrollView(frame: NSRect(x: 20, y: 100, width: 200, height: 100))
+        nestedScroll.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 300))
         doc.addSubview(nestedScroll)
         let scrollModel3 = ChatScrollModel()
         let viewport3 = ChatViewport()
@@ -431,6 +432,86 @@ struct MessageSelectionTests {
         #expect(selection.handle(overNested, in: window) === overNested)
         #expect(content.hitTestCount == 0)
         #expect(!scrollModel3.scrolledUp(conversationID))
+    }
+
+    @MainActor @Test func inactivePooledMessageSelectionIgnoresWheelKeyAndMouseEvents() throws {
+        _ = NSApplication.shared
+        var copied: [String] = []
+        let selection = MessageSelection(copyText: { copied.append($0) })
+        let scrollModel = ChatScrollModel()
+        let viewport = ChatViewport()
+        let conversationID = UUID()
+        let row = ChatMessage(role: .assistant, content: "Pooled row content")
+        viewport.show(conversationID, order: [row.id], model: scrollModel, rows: [row])
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.contentView = nil; window.close() }
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let doc = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+        let reader = MessageSelectionReader(frame: doc.bounds)
+        reader.selection = selection
+        doc.addSubview(reader)
+        scroll.documentView = doc
+        window.contentView = scroll
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.orderFrontRegardless()
+        window.displayIfNeeded()
+        window.layoutIfNeeded()
+
+        selection.reader = reader
+        selection.viewport = viewport
+        selection.show(rows: [row], conversation: conversationID, body: { $0.content }) {
+            CopiedMessage(author: "Atlas", date: $0.createdAt, text: $0.content)
+        }
+        selection.place(row.id, reader.bounds)
+        selection.toggle(row.id)
+        #expect(window.makeFirstResponder(reader))
+
+        // Deactivate pool slot even while reader itself isn't hidden yet.
+        selection.setPoolActive(false)
+        #expect(!selection.isPoolActive)
+        #expect(!selection.canCopy(in: window))
+
+        // 1. Wheel event must pass through untouched without calling personScrolled.
+        let cg = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 12, wheel2: 0, wheel3: 0))
+        let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
+        cg.location = CGPoint(x: 200, y: mainHeight - 150)
+        let wheel = try #require(NSEvent(cgEvent: cg))
+        #expect(selection.handle(wheel, in: window) === wheel)
+        #expect(!scrollModel.scrolledUp(conversationID), "Inactive pooled MessageSelection must not intercept scrollWheel")
+
+        // 2. Key events (Escape, Cmd+C, Cmd+A, PageUp) must pass through untouched.
+        let esc = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                windowNumber: window.windowNumber, context: nil, characters: "\u{1B}",
+                                                charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53))
+        #expect(selection.handle(esc, in: window) === esc)
+        #expect(selection.isSelected(row.id), "Inactive pooled MessageSelection must not handle Escape")
+
+        let copyEv = try commandCopyEvent(in: window)
+        #expect(selection.handle(copyEv, in: window) === copyEv)
+        #expect(copied.isEmpty, "Inactive pooled MessageSelection must not handle Cmd+C")
+
+        let pageUp = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                   windowNumber: window.windowNumber, context: nil, characters: "",
+                                                   charactersIgnoringModifiers: "", isARepeat: false, keyCode: 116))
+        #expect(selection.handle(pageUp, in: window) === pageUp)
+        #expect(!scrollModel.scrolledUp(conversationID))
+
+        // 3. Mouse events (Cmd+click) must pass through untouched.
+        let cmdClick = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 100, y: 100),
+                                                       modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber,
+                                                       context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        #expect(selection.handle(cmdClick, in: window) === cmdClick)
+        #expect(selection.isSelected(row.id), "Inactive pooled MessageSelection must not toggle selection on Cmd+click")
+
+        // 4. Reactivating restores handling cleanly and clears stale wheel cache.
+        selection.setPoolActive(true)
+        #expect(selection.isPoolActive)
+        #expect(selection.canCopy(in: window))
+        #expect(selection.handle(wheel, in: window) === wheel)
+        #expect(scrollModel.scrolledUp(conversationID))
     }
 
     @MainActor private func copyWindow(_ selection: MessageSelection) -> (NSWindow, MessageSelectionReader) {

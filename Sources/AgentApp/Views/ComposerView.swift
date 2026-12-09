@@ -24,7 +24,7 @@ struct ComposerView: View {
     /// P22: the manager bot's chat offers the Manage bots menu (each item fills this composer with a plain request).
     var manageActions: [ManageBotsAction] = []; var manage: (ManageBotsAction) -> Void = { _ in }
     /// Request keyboard focus for the editor when the destination opens or its sidebar row is selected again.
-    var wantsFocus = false; var tookFocus: () -> Void = {}
+    var wantsFocus = false; var focusRequestID: UInt64 = 0; var tookFocus: () -> Void = {}
     /// Who the message goes to (a bot's or a group's name), for the placeholder.
     var recipient: String? = nil
     var offersGoal = false
@@ -247,7 +247,7 @@ struct ComposerView: View {
                 if wantsFocus {
                     requestEditorFocus()
                     DispatchQueue.main.async {
-                        if wantsFocus { tookFocus() }
+                        if isHostActive, wantsFocus { tookFocus() }
                     }
                 }
             } else {
@@ -289,6 +289,7 @@ struct ComposerView: View {
                         ComposerEditorFocusBridge(
                             focusRequestToken: focusRequestToken,
                             isHostActive: isHostActive,
+                            activeBox: activeBox,
                             onFocusChange: { focused = $0 },
                             onDismantle: { editorMonitorBox.tearDown() }
                         )
@@ -319,12 +320,15 @@ struct ComposerView: View {
                             .onTapGesture { requestEditorFocus() }
                     }
                     .onChange(of: wantsFocus, initial: true) { _, requested in
-                        if requested { requestEditorFocus() }
+                        if requested, isHostActive { requestEditorFocus() }
                     }
-                    .task(id: wantsFocus) {
-                        guard wantsFocus else { return }
+                    .onChange(of: focusRequestID) { _, next in
+                        if next > 0, isHostActive { requestEditorFocus() }
+                    }
+                    .task(id: "\(wantsFocus)-\(focusRequestID)-\(isHostActive)") {
+                        guard wantsFocus, isHostActive else { return }
                         await Task.yield()
-                        guard !Task.isCancelled else { return }
+                        guard !Task.isCancelled, isHostActive else { return }
                         requestEditorFocus()
                         tookFocus()
                     }
@@ -378,7 +382,9 @@ struct ComposerView: View {
     private func installEditorMonitor() {
         guard isHostActive else { return }
         editorMonitorBox.install { event in
-            guard isHostActive, focused, event.window?.isKeyWindow == true, let editor = event.window?.firstResponder as? NSTextView,
+            guard isHostActive, focused, event.window?.isKeyWindow == true,
+                  let editor = event.window?.firstResponder as? NSTextView,
+                  editor.isEditable, !editor.isFieldEditor, !editor.isHiddenOrHasHiddenAncestor,
                   !editor.hasMarkedText() else { return event }
             let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if modifiers.isEmpty, let choice = slashMenu.selection(for: text) {
@@ -667,15 +673,22 @@ private struct ComposerHostActiveObserver: View {
 private struct ComposerEditorFocusBridge: NSViewRepresentable {
     let focusRequestToken: Int
     let isHostActive: Bool
+    let activeBox: PooledHostActiveBox?
     let onFocusChange: (Bool) -> Void
     let onDismantle: () -> Void
 
     final class BridgeView: NSView {
         var onWindowChange: ((NSWindow?) -> Void)?
+        var onUnhide: (() -> Void)?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             onWindowChange?(window)
+        }
+
+        override func viewDidUnhide() {
+            super.viewDidUnhide()
+            onUnhide?()
         }
     }
 
@@ -686,11 +699,18 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
         var reportedFocused = false
         var onFocusChange: (Bool) -> Void = { _ in }
         var onDismantle: () -> Void = {}
+        weak var activeBox: PooledHostActiveBox?
         weak var bridgeView: BridgeView?
         weak var resolvedTextView: NSTextView?
         private weak var observedWindow: NSWindow?
         private var responderObserver: NSKeyValueObservation?
         private var focusScheduled = false
+
+        /// Reads live pool active state synchronously when inside a warm pool so responder
+        /// notifications or focus retries never see a stale `false` across hide/reveal transitions.
+        private var isEffectivelyActive: Bool {
+            activeBox?.isActive ?? lastHostActive
+        }
 
         deinit {
             responderObserver?.invalidate()
@@ -713,12 +733,26 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
                     reportFocused(false)
                 }
             }
-            if window != nil, pendingFocusRequest, lastHostActive {
+            if window != nil, pendingFocusRequest, isEffectivelyActive {
                 scheduleMakeFirstResponder()
             }
         }
 
-        func update(focusRequestToken: Int, isHostActive: Bool, onFocusChange: @escaping (Bool) -> Void) {
+        func handleUnhide() {
+            guard isEffectivelyActive, let window = bridgeView?.window else { return }
+            syncFocusedState(in: window)
+            if pendingFocusRequest {
+                scheduleMakeFirstResponder()
+            }
+        }
+
+        func update(
+            focusRequestToken: Int,
+            isHostActive: Bool,
+            activeBox: PooledHostActiveBox?,
+            onFocusChange: @escaping (Bool) -> Void
+        ) {
+            self.activeBox = activeBox
             self.onFocusChange = onFocusChange
             let wasHostActive = lastHostActive
             let becameInactive = wasHostActive && !isHostActive
@@ -739,7 +773,7 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
                    ComposerFocusBridgeLookup.isView(responder, insideSameHostingBoundaryAs: bridge),
                    (responder === resolvedTextView || ((responder as? NSTextView)?.isEditable == true && (responder as? NSTextView)?.isFieldEditor == false)) {
                     Task { @MainActor [weak self, weak window, weak responder] in
-                        guard let self, !self.lastHostActive,
+                        guard let self, !self.isEffectivelyActive,
                               let window, let responder,
                               window.firstResponder === responder else { return }
                         window.makeFirstResponder(nil)
@@ -771,29 +805,40 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.focusScheduled = false
-                self.attemptFocus(retriesRemaining: 3)
+                self.attemptFocus(retriesRemaining: 8)
             }
         }
 
         private func attemptFocus(retriesRemaining: Int) {
-            guard pendingFocusRequest, lastHostActive, let window = bridgeView?.window else { return }
-            guard let tv = findTextView(), tv.acceptsFirstResponder else {
+            guard pendingFocusRequest, isEffectivelyActive, let bridge = bridgeView, let window = bridge.window else { return }
+            guard !bridge.isHiddenOrHasHiddenAncestor,
+                  let tv = findTextView(),
+                  !tv.isHiddenOrHasHiddenAncestor,
+                  tv.acceptsFirstResponder else {
                 if retriesRemaining > 0 {
-                    DispatchQueue.main.async { [weak self] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10)) { [weak self] in
                         self?.attemptFocus(retriesRemaining: retriesRemaining - 1)
                     }
                 }
                 return
             }
-            pendingFocusRequest = false
             if window.firstResponder !== tv {
-                window.makeFirstResponder(tv)
+                _ = window.makeFirstResponder(tv)
             }
-            syncFocusedState(in: window)
+            // Only clear `pendingFocusRequest` once AppKit actually granted first responder;
+            // if a concurrent unfreeze/layout transition deferred responder acceptance, retry cleanly.
+            if window.firstResponder === tv {
+                pendingFocusRequest = false
+                syncFocusedState(in: window)
+            } else if retriesRemaining > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10)) { [weak self] in
+                    self?.attemptFocus(retriesRemaining: retriesRemaining - 1)
+                }
+            }
         }
 
         private func syncFocusedState(in window: NSWindow) {
-            guard lastHostActive, let tv = findTextView() else {
+            guard isEffectivelyActive, let tv = findTextView() else {
                 reportFocused(false)
                 return
             }
@@ -833,17 +878,21 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
         view.onWindowChange = { [weak coordinator] window in
             coordinator?.handleWindowChange(window)
         }
-        coordinator.update(focusRequestToken: focusRequestToken, isHostActive: isHostActive, onFocusChange: onFocusChange)
+        view.onUnhide = { [weak coordinator] in
+            coordinator?.handleUnhide()
+        }
+        coordinator.update(focusRequestToken: focusRequestToken, isHostActive: isHostActive, activeBox: activeBox, onFocusChange: onFocusChange)
         return view
     }
 
     func updateNSView(_ nsView: BridgeView, context: Context) {
         context.coordinator.onDismantle = onDismantle
-        context.coordinator.update(focusRequestToken: focusRequestToken, isHostActive: isHostActive, onFocusChange: onFocusChange)
+        context.coordinator.update(focusRequestToken: focusRequestToken, isHostActive: isHostActive, activeBox: activeBox, onFocusChange: onFocusChange)
     }
 
     static func dismantleNSView(_ nsView: BridgeView, coordinator: Coordinator) {
         nsView.onWindowChange = nil
+        nsView.onUnhide = nil
         coordinator.onDismantle()
         coordinator.teardown()
     }

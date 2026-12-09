@@ -410,4 +410,117 @@ struct ComposerSwitchFocusTests {
         try await Self.pump(window, host: host, ms: 60)
         #expect(store.drafts.text(for: botA.id) == "cleanResign")
     }
+
+    // (e) ComposerKeyboardHandoff ignores hidden/read-only NSTextViews, recovers focus to active pooled editor, and replays keys
+    @Test func keyboardHandoffIgnoresHiddenOrReadOnlyTextViewsAndRecoversActivePooledEditor() async throws {
+        _ = NSApplication.shared
+        let container = WarmPoolContainerNSView(kind: .chat)
+        container.frame = CGRect(x: 0, y: 0, width: 600, height: 400)
+
+        let window = KeyableComposerTestWindow(
+            contentRect: CGRect(x: 100, y: 100, width: 600, height: 400),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = container
+        window.makeKeyAndOrderFront(nil)
+        defer { window.contentView = nil; window.close() }
+
+        // Hidden departing slot with an editable NSTextView.
+        let hiddenHost = PoolableHostingView(rootView: AnyView(EmptyView()))
+        hiddenHost.frame = container.bounds
+        hiddenHost.isHidden = true
+        let hiddenEditor = NSTextView(frame: CGRect(x: 20, y: 20, width: 400, height: 40))
+        hiddenEditor.isEditable = true
+        hiddenHost.addSubview(hiddenEditor)
+
+        // Active visible slot with a read-only TranscriptTextView AND an editable composer NSTextView.
+        let activeHost = PoolableHostingView(rootView: AnyView(EmptyView()))
+        activeHost.frame = container.bounds
+        let transcriptView = TranscriptTextView(frame: CGRect(x: 20, y: 100, width: 400, height: 200))
+        transcriptView.isEditable = false
+        let activeEditor = NSTextView(frame: CGRect(x: 20, y: 20, width: 400, height: 40))
+        activeEditor.isEditable = true
+        activeHost.addSubview(transcriptView)
+        activeHost.addSubview(activeEditor)
+
+        container.addSubview(hiddenHost)
+        container.addSubview(activeHost)
+
+        #expect(!ComposerKeyboardHandoff.isActiveEditableEditor(hiddenEditor))
+        #expect(!ComposerKeyboardHandoff.isActiveEditableEditor(transcriptView))
+        #expect(ComposerKeyboardHandoff.isActiveEditableEditor(activeEditor))
+        #expect(ComposerKeyboardHandoff.findVisibleEditableEditor(in: window) === activeEditor)
+
+        // Start handoff while firstResponder is stuck on hiddenEditor (or nil -> window).
+        // Handoff must resign hiddenEditor, buffer keys while responder is window, then recover focus
+        // onto activeEditor and replay all buffered keys in order without dropping input.
+        window.makeFirstResponder(nil)
+        let handoff = ComposerKeyboardHandoff()
+        defer { handoff.cancel() }
+        handoff.begin(in: window, leavingEditor: hiddenEditor, isCurrent: { true })
+
+        for scalar in "hello" {
+            let s = String(scalar)
+            let ev = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: s,
+                charactersIgnoringModifiers: s,
+                isARepeat: false,
+                keyCode: 0
+            ))
+            let passthrough = handoff.handleMonitorEvent(ev, in: window)
+            #expect(passthrough == nil, "Expected printable key '\(s)' to be buffered while waiting for active editor")
+        }
+
+        // Wait for ComposerKeyboardHandoff's ~120ms recovery to focus activeEditor and replay buffered keys.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while activeEditor.string != "hello", ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(window.firstResponder === activeEditor, "Handoff must recover focus to active visible pooled editor")
+        #expect(activeEditor.string == "hello", "All buffered keystrokes must replay into active editor in order")
+        #expect(hiddenEditor.string.isEmpty, "Hidden departing editor must never receive buffered keystrokes")
+    }
+
+    // (f) Rapid synchronous back-to-back switches (without yielding) still focus and accept typing
+    @Test func rapidSynchronousWarmPoolSwitchesNeverDropFocusOrFreezeComposer() async throws {
+        let botA = Bot(name: "RunStage", backend: .mock, messages: [
+            ChatMessage(role: .assistant, content: "Output A", turnState: .finished)
+        ])
+        let botB = Bot(name: "Builder", backend: .mock, messages: [
+            ChatMessage(role: .assistant, content: "Output B", turnState: .finished)
+        ])
+        let store = Self.makeTestStore(bots: [botA, botB])
+        store.openAndFocusComposer(.bot(botA))
+
+        let (host, window) = Self.mountWindow(for: store)
+        defer { window.contentView = nil; window.close() }
+
+        let tvA = try await Self.waitUntilFocused(in: window, host: host)
+        // Warm up botB in pool as well.
+        store.openAndFocusComposer(.bot(botB))
+        let tvB = try await Self.waitUntilFocused(in: window, host: host) { $0 !== tvA }
+
+        // Rapid synchronous flip-flop A -> B -> A without awaiting between calls
+        // (stresses monotonic focusRequestID and PoolableHostingView unfreeze ordering).
+        store.openAndFocusComposer(.bot(botA))
+        store.openAndFocusComposer(.bot(botB))
+        store.openAndFocusComposer(.bot(botA))
+
+        let focusedA = try await Self.waitUntilFocused(in: window, host: host) { $0 === tvA }
+        #expect(focusedA === tvA)
+        #expect(tvB.isHiddenOrHasHiddenAncestor)
+
+        Self.typeText("stillAlive", in: window)
+        try await Self.pump(window, host: host, ms: 60)
+        #expect(store.drafts.text(for: botA.id) == "stillAlive")
+    }
 }

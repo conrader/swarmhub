@@ -443,6 +443,11 @@ import SwiftUI
         guard isPoolActive else { return false }
         if abs(delta) > 0.01 {
             noteScrollActivity()
+            // User wheel input supersedes any already-laid-out upgrade anchor so it cannot block
+            // `scrollPastEdge` or snap back against the user's scroll direction.
+            if let pending = pendingAnchor, pending.expectedRowID == pending.rowID, pending.evictedRowID == nil {
+                pendingAnchor = nil
+            }
         }
         if shouldSuppressMomentum(delta: delta, isMomentum: isMomentum) {
             return true
@@ -458,14 +463,19 @@ import SwiftUI
         if let pending = pendingAnchor, Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
             pendingAnchor = nil
         }
+        if let pending = pendingAnchor, pending.expectedRowID == pending.rowID, pending.evictedRowID == nil {
+            pendingAnchor = nil
+        }
         let awaitingLayout = !settled || pendingAnchor != nil
         guard awaitingLayout else { return false }
         let canEarlier = scrollObserver != nil ? mountedRange.lowerBound > 0 : hasEarlier
         let canLater = scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater
-        if delta > 0, canEarlier || pendingAnchor != nil, let top = visible.start, top >= -2 {
+        // Only suppress upward momentum at an actual top seam when earlier messages exist to mount.
+        if delta > 0, canEarlier, let top = visible.start, top >= -2 {
             return true
         }
-        if delta < 0, canLater || pendingAnchor != nil, let bottom = visible.bottom, bottom <= visible.height + Self.bottomTolerance {
+        // Only suppress downward momentum at an actual bottom seam when later messages exist to mount.
+        if delta < 0, canLater, let bottom = visible.bottom, bottom <= visible.height + Self.bottomTolerance {
             return true
         }
         return false
@@ -1117,7 +1127,13 @@ import SwiftUI
         if source == .bounds {
             if isPoolActive {
                 noteScrollActivity()
-                if inLiveScroll, previousMetrics.hasSample, start > previousMetrics.start + 0.5 {
+                // Unpin on any genuine upward bounds translation (including discrete mouse wheels,
+                // Accessibility/programmatic scrolls, or trackpad events that bypassed MessageSelection).
+                // Requiring `bottom` to move down alongside `start` distinguishes user scrolling up
+                // from a bottom-anchored content shrink clamping `clipView.bounds.origin.y`.
+                if previousMetrics.hasSample,
+                   start > previousMetrics.start + 0.5,
+                   inLiveScroll || (settled && bottom > previousMetrics.bottom + 0.5) {
                     personScrolled(delta: start - previousMetrics.start)
                 }
             }
@@ -1129,7 +1145,7 @@ import SwiftUI
         if source == .layout {
             if applyPendingAnchorFromRegistry(clipView: clipView) { return }
             if placeInLayoutFromRegistry(height: height, bottom: bottom) { return }
-            if !holds, destination == .latest,
+            if !holds, !isActivelyScrolling, !inLiveScroll, destination == .latest,
                !(scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater),
                let conversation, model?.follows(conversation) == true,
                metrics.tailMovedOutOfView(since: previousMetrics),
@@ -1147,14 +1163,20 @@ import SwiftUI
         }
 
         if returnIfSent() { return }
-        if applyPendingAnchorFromRegistry(clipView: clipView) { return }
+        if source == .bounds {
+            // Never compensate a pending anchor during user bounds scrolling (which would undo the
+            // user's scroll); instead track the anchor's new viewport minY for the upcoming layout pass.
+            updatePendingAnchorDuringUserScroll(clipView: clipView)
+        } else if applyPendingAnchorFromRegistry(clipView: clipView) {
+            return
+        }
         let placedNow = placeInLayoutFromRegistry(height: height, bottom: bottom)
         if fitOpeningPageFromRegistry(clipView: clipView, height: height) || placedNow { return }
         if let waitingForRow, rowRegistry.isLaidOut(waitingForRow) {
             self.waitingForRow = nil
             objectWillChange.send()
             revision += 1
-        } else if !holds, destination == .latest,
+        } else if !holds, !isActivelyScrolling, !inLiveScroll, destination == .latest,
                   !(scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater),
                   let conversation, model?.follows(conversation) == true,
                   metrics.tailMovedOutOfView(since: previousMetrics) {
@@ -1175,6 +1197,23 @@ import SwiftUI
                                             bottom: bottom, prevBottom: previousMetrics.bottom)
                 }
             }
+        }
+    }
+
+    private func updatePendingAnchorDuringUserScroll(clipView: NSClipView) {
+        guard var pending = pendingAnchor else { return }
+        if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
+            pendingAnchor = nil
+            return
+        }
+        // Clear any already-laid-out upgrade anchor immediately so user scroll is never undone.
+        if pending.expectedRowID == pending.rowID, pending.evictedRowID == nil {
+            pendingAnchor = nil
+            return
+        }
+        if let currentMinY = rowRegistry.frame(for: pending.rowID, in: clipView)?.minY {
+            pending.oldMinY = currentMinY
+            pendingAnchor = pending
         }
     }
 
@@ -1445,6 +1484,9 @@ import SwiftUI
         guard isPoolActive != active else { return }
         isPoolActive = active
         if active {
+            // Clear any stale transient scroll state or pendingAnchor left behind by an interrupted
+            // hidden demote (e.g. deactivate -> immediate reactivate before demoteTask flushed).
+            resetTransientScrollState()
             let targetUpgraded: Range<Int>
             if upgradedRange.isEmpty,
                !mountedRange.isEmpty,
@@ -1570,14 +1612,24 @@ import SwiftUI
             while !Task.isCancelled {
                 guard let self, self.isPoolActive, self.conversation == targetConversation,
                       self.mountedRange.lowerBound > self.openingMountedLowerBound() else { break }
-                if self.isActivelyScrolling {
+                // Once the user scrolls up away from the tail, yield control to on-demand
+                // `slideMountedEarlier()` instead of clobbering scroll position with background batches.
+                if let conv = targetConversation,
+                   self.model?.scrolledUp(conv) == true || self.model?.away[conv] != nil {
+                    break
+                }
+                if self.isActivelyScrolling || self.inLiveScroll {
                     try? await Task.sleep(for: .milliseconds(30))
                     continue
                 }
                 if await self.waitForOpeningAnchor(maxWaits: 30, waits: &anchorWaits, clearWhenExhausted: true) { continue }
                 try? await Task.sleep(for: .milliseconds(16))
                 guard !Task.isCancelled, self.isPoolActive, self.conversation == targetConversation else { break }
-                if self.isActivelyScrolling || self.shouldDeferForOpeningAnchor() { continue }
+                if let conv = targetConversation,
+                   self.model?.scrolledUp(conv) == true || self.model?.away[conv] != nil {
+                    break
+                }
+                if self.isActivelyScrolling || self.inLiveScroll || self.shouldDeferForOpeningAnchor() { continue }
                 let oldMounted = self.mountedRange
                 let targetLower = self.openingMountedLowerBound()
                 let nextLower = max(targetLower, oldMounted.lowerBound - Self.openingExpandBatch)
@@ -1595,6 +1647,7 @@ import SwiftUI
             anchorWaits = 0
             while !Task.isCancelled {
                 guard let self, self.isPoolActive, self.conversation == targetConversation else { break }
+                if self.isActivelyScrolling || self.inLiveScroll { break }
                 if await self.waitForOpeningAnchor(maxWaits: 30, waits: &anchorWaits, clearWhenExhausted: true) { continue }
                 break
             }
@@ -1611,13 +1664,13 @@ import SwiftUI
                     }
                     break
                 }
-                if self.isActivelyScrolling {
+                if self.isActivelyScrolling || self.inLiveScroll {
                     try? await Task.sleep(for: .milliseconds(30))
                     continue
                 }
                 try? await Task.sleep(for: .milliseconds(16))
                 guard !Task.isCancelled, self.isPoolActive, self.conversation == targetConversation else { break }
-                if self.isActivelyScrolling { continue }
+                if self.isActivelyScrolling || self.inLiveScroll { continue }
                 if self.pendingAnchor != nil {
                     self.pendingAnchor = nil
                 }
@@ -1634,7 +1687,9 @@ import SwiftUI
                 } else {
                     nextUpgraded = latestTarget
                 }
-                if let anchor = self.pickAnchor(within: self.mountedRange) {
+                let followingTail = self.destination == .latest
+                    && targetConversation.flatMap({ self.model?.follows($0) }) == true
+                if !followingTail, let anchor = self.pickAnchor(within: self.mountedRange) {
                     self.recordOpeningAnchor(within: self.mountedRange, expectedRowID: anchor.id)
                 }
                 self.objectWillChange.send()
@@ -1727,8 +1782,26 @@ import SwiftUI
     }
 
     func grew(proxy: any ChatScrolling) {
-        guard settled, destination == .latest, !hasLater, let conversation, model?.follows(conversation) == true else { return }
-        proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
+        let hasUnmountedTail = scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater
+        guard isPoolActive,
+              settled,
+              !isActivelyScrolling,
+              !inLiveScroll,
+              !isAdjustingScroll,
+              !holds,
+              pendingAnchor == nil,
+              destination == .latest,
+              !hasUnmountedTail,
+              let conversation,
+              model?.follows(conversation) == true else { return }
+        // Prefer synchronous AppKit adjustment (which sets `isAdjustingScroll = true`) when an
+        // observed scroll view is attached, avoiding async SwiftUI proxy bounds churn that would
+        // falsely mark `isActivelyScrolling` during 60ms token streaming.
+        if observedScrollView != nil {
+            scrollToBottomInAppKitOrProxy()
+        } else {
+            proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
+        }
     }
 }
 
