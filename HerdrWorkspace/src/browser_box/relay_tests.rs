@@ -2649,3 +2649,110 @@ async fn browser_totp_code_mcp_tool_and_secret_redaction() {
     assert!(!text.contains("JBSWY3DPEHPK3PXP"), "{text}");
     assert!(text.contains("••••"), "{text}");
 }
+
+#[tokio::test]
+async fn client_input_sets_nonblocking_on_os_pipe_and_restores_flags_on_drop() {
+    use std::io::Seek as _;
+    use std::os::fd::FromRawFd as _;
+
+    let mut fds = [-1; 2];
+    // SAFETY: `fds` is a valid 2-element array for pipe(2).
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // Duplicate the read end before wrapping so we can inspect the shared open file
+    // description's status flags both while ClientInput is live and after it drops.
+    // SAFETY: `fds[0]` is an open file descriptor returned by pipe(2).
+    let observer_fd = unsafe { libc::dup(fds[0]) };
+    assert!(observer_fd >= 0);
+    // SAFETY: each file descriptor is exclusively owned by its File wrapper.
+    let read_file = unsafe { fs::File::from_raw_fd(fds[0]) };
+    let mut write_file = unsafe { fs::File::from_raw_fd(fds[1]) };
+    let observer = unsafe { fs::File::from_raw_fd(observer_fd) };
+
+    let initial_flags = fd_flags(observer.as_raw_fd()).unwrap();
+    assert_eq!(initial_flags & libc::O_NONBLOCK, 0, "fresh OS pipe starts blocking");
+
+    let mut input = ClientInput::from_fd(read_file).unwrap();
+    assert_ne!(
+        fd_flags(observer.as_raw_fd()).unwrap() & libc::O_NONBLOCK,
+        0,
+        "ClientInput must set O_NONBLOCK while registered with AsyncFd"
+    );
+
+    // (a) With the write end open and silent, polling ClientInput must return Pending
+    // so tokio::select! timers and run_client_at deadlines complete promptly without
+    // blocking the current-thread Tokio runtime.
+    let mut scratch = [0u8; 16];
+    let timed_out = tokio::select! {
+        biased;
+        read = input.read(&mut scratch) => panic!("silent open pipe must not produce {read:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(30)) => true,
+    };
+    assert!(timed_out);
+
+    let deadline_result = timeout(
+        Duration::from_secs(2),
+        run_client_at(
+            || Err(io::ErrorKind::NotFound.into()),
+            "fixture-key",
+            &mut input,
+            io::sink(),
+            Duration::from_millis(50),
+        ),
+    )
+    .await
+    .expect("run_client_at must honor its deadline while pipe stdin is silent");
+    assert_eq!(deadline_result, Err(NO_WORKSPACE.into()));
+
+    // (b) Subsequent bytes written to the pipe are read cleanly through EOF.
+    write_file.write_all(b"first line\n").unwrap();
+    let mut reader = BufReader::new(&mut input);
+    let mut line = String::new();
+    let n = timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .expect("first line should arrive promptly")
+        .unwrap();
+    assert_eq!(n, "first line\n".len());
+    assert_eq!(line, "first line\n");
+
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        write_file.write_all(b"second chunk").unwrap();
+        drop(write_file);
+    });
+    let mut rest = Vec::new();
+    timeout(Duration::from_secs(2), reader.read_to_end(&mut rest))
+        .await
+        .expect("pipe should read cleanly through EOF")
+        .unwrap();
+    writer.join().unwrap();
+    assert_eq!(rest, b"second chunk");
+
+    // (c) Dropping ClientInput restores the original fd flags before closing the fd.
+    drop(reader);
+    drop(input);
+    assert_eq!(
+        fd_flags(observer.as_raw_fd()).unwrap(),
+        initial_flags,
+        "ClientInput drop must restore original fd status flags"
+    );
+
+    // Regular files fall back on EPERM (Linux) with immediate flag restoration and
+    // restore flags on drop everywhere while reading cleanly through EOF.
+    let mut regular = tempfile::tempfile().unwrap();
+    regular.write_all(b"regular payload\n").unwrap();
+    regular.seek(io::SeekFrom::Start(0)).unwrap();
+    let regular_flags = fd_flags(regular.as_raw_fd()).unwrap();
+    assert_eq!(regular_flags & libc::O_NONBLOCK, 0);
+    let mut regular_input = ClientInput::from_fd(regular.try_clone().unwrap()).unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        fd_flags(regular.as_raw_fd()).unwrap(),
+        regular_flags,
+        "EPERM fallback on regular files must restore original flags immediately"
+    );
+    let mut payload = Vec::new();
+    regular_input.read_to_end(&mut payload).await.unwrap();
+    assert_eq!(payload, b"regular payload\n");
+    drop(regular_input);
+    assert_eq!(fd_flags(regular.as_raw_fd()).unwrap(), regular_flags);
+}

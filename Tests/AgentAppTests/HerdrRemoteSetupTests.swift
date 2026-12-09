@@ -55,11 +55,12 @@ import Testing
         }
 
         func setup(occupied: Bool = false, ownPort: Int? = nil, listenerPID: Int = 1234,
-                   canEnable: Bool = false, systemd: Bool = true) throws -> (status: Int32, output: String, stderr: String) {
+                   canEnable: Bool = false, systemd: Bool = true,
+                   environmentOverrides: [String: String?] = [:]) throws -> (status: Int32, output: String, stderr: String) {
             let process = Process(), output = Pipe(), errors = Pipe()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
             process.arguments = ["-c", HerdrRemoteSetup.linuxMoveSetup(port: 8787)]
-            process.environment = [
+            var env = [
                 "HOME": home.path, "USER": "deployed", "PATH": "/usr/bin:/bin",
                 "SETUP_TRACE": trace.path, "SETUP_OCCUPIED": occupied ? "yes" : "no",
                 "SETUP_LISTENER_PID": String(listenerPID),
@@ -73,6 +74,10 @@ import Testing
                 "DOCKER_CONFIG": home.appendingPathComponent("docker-config").path,
                 "DOCKER_CERT_PATH": home.appendingPathComponent("docker-certs").path
             ]
+            for (key, value) in environmentOverrides {
+                env[key] = value
+            }
+            process.environment = env
             process.standardOutput = output
             process.standardError = errors
             try process.run()
@@ -205,6 +210,17 @@ import Testing
             let trace = try String(contentsOf: remote.trace, encoding: .utf8)
             #expect(trace.contains("service run"))
             #expect(!trace.contains("systemctl --user enable"))
+        }
+    }
+
+    @Test func emptyXDGStateHomeFallsBackToDefaultStateDirectory() throws {
+        try withRemote { remote in
+            let setup = try remote.setup(
+                environmentOverrides: ["SWARMHUB_DATA_DIR": nil, "XDG_STATE_HOME": ""]
+            )
+            #expect(setup.status == 0, Comment(rawValue: setup.stderr))
+            let unit = try String(contentsOf: remote.unit, encoding: .utf8)
+            #expect(unit.contains("Environment=\"SWARMHUB_DATA_DIR=\(remote.home.path)/.local/state/swarmhub-herdr\""))
         }
     }
 

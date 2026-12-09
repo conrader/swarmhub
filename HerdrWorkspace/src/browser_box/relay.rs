@@ -14,7 +14,7 @@ use std::{
     fs,
     future::Future,
     io::{self, Read as _},
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, RawFd},
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::SocketAddr,
@@ -26,7 +26,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, unix::AsyncFd},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Interest, ReadBuf, unix::AsyncFd},
     net::{UnixListener, UnixStream, unix},
     sync::{Semaphore, mpsc},
     task::JoinHandle,
@@ -240,38 +240,133 @@ pub(crate) async fn client() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Stdin has one reader. Read directly after readiness so there is no blocking stdin worker
-/// left behind when the relay refuses the session or the retry budget expires.
-struct ClientInput(Option<AsyncFd<io::Stdin>>);
+fn fd_flags(raw: RawFd) -> io::Result<libc::c_int> {
+    loop {
+        // SAFETY: `raw` is a live file descriptor owned or borrowed by the caller.
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        if flags < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(flags);
+    }
+}
 
-impl ClientInput {
+fn set_fd_flags(raw: RawFd, flags: libc::c_int) -> io::Result<()> {
+    loop {
+        // SAFETY: `raw` is a live file descriptor owned or borrowed by the caller.
+        if unsafe { libc::fcntl(raw, libc::F_SETFL, flags) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(());
+    }
+}
+
+fn read_fd(raw: RawFd, buf: &mut ReadBuf<'_>) -> io::Result<usize> {
+    let bytes = buf.initialize_unfilled();
+    loop {
+        // SAFETY: `raw` is owned or borrowed by `ClientInput` for this call, and `bytes`
+        // is a valid writable buffer of length `bytes.len()`.
+        let n = unsafe { libc::read(raw, bytes.as_mut_ptr().cast(), bytes.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(n as usize);
+    }
+}
+
+enum ClientInputState<F: AsRawFd> {
+    Async {
+        fd: AsyncFd<F>,
+        restore_flags: Option<libc::c_int>,
+    },
+    Blocking(F),
+}
+
+/// Stdin has one reader. Read directly after readiness with `O_NONBLOCK` so there is no
+/// blocking stdin worker left behind when the relay refuses the session or the retry budget expires.
+struct ClientInput<F: AsRawFd = io::Stdin>(Option<ClientInputState<F>>);
+
+impl ClientInput<io::Stdin> {
     fn new() -> io::Result<Self> {
-        match AsyncFd::new(io::stdin()) {
-            Ok(input) => Ok(Self(Some(input))),
-            // Regular files and /dev/null can be read directly when the poller rejects them.
-            Err(why) if why.raw_os_error() == Some(libc::EPERM) => Ok(Self(None)),
-            Err(why) => Err(why),
+        Self::from_fd(io::stdin())
+    }
+}
+
+impl<F: AsRawFd> ClientInput<F> {
+    fn from_fd(fd: F) -> io::Result<Self> {
+        let raw = fd.as_raw_fd();
+        let flags = fd_flags(raw)?;
+        let restore_flags = if flags & libc::O_NONBLOCK == 0 {
+            set_fd_flags(raw, flags | libc::O_NONBLOCK)?;
+            Some(flags)
+        } else {
+            None
+        };
+        // SAFETY: `fd` stays open and exclusively owned inside `AsyncFd` until `into_inner()`
+        // deregisters it in `Drop` before `fd` is dropped.
+        match unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) } {
+            Ok(fd) => Ok(Self(Some(ClientInputState::Async { fd, restore_flags }))),
+            Err(err) => {
+                let (fd, why) = err.into_parts();
+                if let Some(original) = restore_flags {
+                    let _ = set_fd_flags(fd.as_raw_fd(), original);
+                }
+                // Regular files and /dev/null can be read directly when the poller rejects them.
+                if why.raw_os_error() == Some(libc::EPERM) {
+                    Ok(Self(Some(ClientInputState::Blocking(fd))))
+                } else {
+                    Err(why)
+                }
+            }
         }
     }
 }
 
-impl AsyncRead for ClientInput {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let mut read = || {
-            let bytes = buf.initialize_unfilled();
-            // SAFETY: stdin is borrowed and the buffer is valid for bytes.len() bytes.
-            let n = unsafe { libc::read(libc::STDIN_FILENO, bytes.as_mut_ptr().cast(), bytes.len()) };
-            if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
-        };
-        let n = if let Some(input) = &self.0 {
-            loop {
-                let mut ready = std::task::ready!(input.poll_read_ready(cx))?;
-                if let Ok(result) = ready.try_io(|_| read()) {
-                    break result?;
+impl<F: AsRawFd> Drop for ClientInput<F> {
+    fn drop(&mut self) {
+        if let Some(ClientInputState::Async { fd, restore_flags }) = self.0.take() {
+            // Deregister from the reactor before restoring flags and closing `inner`.
+            let inner = fd.into_inner();
+            if let Some(original) = restore_flags {
+                let _ = set_fd_flags(inner.as_raw_fd(), original);
+            }
+        }
+    }
+}
+
+impl<F: AsRawFd> AsyncRead for ClientInput<F> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let n = match self.0.as_ref().expect("ClientInput state present until Drop") {
+            ClientInputState::Async { fd, .. } => {
+                let raw = fd.as_raw_fd();
+                loop {
+                    let mut ready = std::task::ready!(fd.poll_read_ready(cx))?;
+                    match ready.try_io(|_| read_fd(raw, buf)) {
+                        Ok(result) => break result?,
+                        Err(_would_block) => continue,
+                    }
                 }
             }
-        } else {
-            read()?
+            ClientInputState::Blocking(fd) => read_fd(fd.as_raw_fd(), buf)?,
         };
         buf.advance(n);
         Poll::Ready(Ok(()))

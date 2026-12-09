@@ -274,7 +274,7 @@ enum HerdrRemoteSetup {
             *) XDG_CONFIG_HOME="$HOME/.config" ;;
         esac
         if [ "${SWARMHUB_DATA_DIR+x}" != x ]; then
-            state_root="${XDG_STATE_HOME-$HOME/.local/state}"
+            state_root="${XDG_STATE_HOME:-$HOME/.local/state}"
             case "$state_root" in
                 /*) SWARMHUB_DATA_DIR="$state_root/swarmhub-herdr" ;;
                 *) echo "XDG_STATE_HOME must be an absolute workspace state path." >&2; exit 1 ;;
