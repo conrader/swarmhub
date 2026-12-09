@@ -11,6 +11,7 @@ struct ChatTranscriptView: View {
     var dismissSendFailure: ((String) -> Void)? = nil
     var sendHeldNow: (() -> Void)? = nil
     var cancelHeld: (() -> Void)? = nil
+    @Environment(MobileStore.self) private var store: MobileStore?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AccessibilityFocusState private var focusedLine: String?
     @State private var viewport = ChatViewport()
@@ -21,8 +22,24 @@ struct ChatTranscriptView: View {
     @State private var highlightTask: Task<Void, Never>?
     @State private var pendingJumpJournalID: Int?
     @State private var pendingJumpPagesRemaining = 0
+    @State private var openExchangeIDs: Set<String> = []
 
     private static let maxJumpOlderPages = 5
+
+    private func triggerLoadOlder() {
+        guard chat.before != nil, chat.loadingOlder == nil else { return }
+        viewport.readEarlier()
+        page.capture()
+        loadOlder()
+    }
+
+    private func toggleExchange(_ id: String) {
+        if openExchangeIDs.contains(id) {
+            openExchangeIDs.remove(id)
+        } else {
+            openExchangeIDs.insert(id)
+        }
+    }
 
     private func jumpToJournalID(_ id: Int) {
         if let entryID = chat.entryID(forJournalID: id) {
@@ -87,13 +104,26 @@ struct ChatTranscriptView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 if chat.before != nil {
-                    Button("Earlier messages") {
-                        viewport.readEarlier()
-                        page.capture()
-                        loadOlder()
+                    Group {
+                        if chat.loadingOlder != nil {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Loading earlier messages…")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                        } else {
+                            Button("Earlier messages") {
+                                triggerLoadOlder()
+                            }
+                            .font(.footnote)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                        }
                     }
-                    .disabled(chat.loadingOlder != nil)
-                    .font(.footnote).frame(maxWidth: .infinity)
+                    .id("chat.earlierHeader")
                 }
                 let isDraftEmpty = (draftIsEmpty ?? chat.draft.isEmpty) && chat.draftAttachments.isEmpty
                 let outboxByID = chat.outbox.isEmpty ? [:] : Dictionary(chat.outbox.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -104,6 +134,8 @@ struct ChatTranscriptView: View {
                             DayLine(title: day).equatable()
                         } else if let line = entry.line {
                             let item = outboxByID[line.displayID]
+                            let exchangeSender = line.exchange.flatMap { store?.partyLook(id: $0.fromID, name: $0.from) }
+                            let exchangeReceiver = line.exchange.flatMap { store?.partyLook(id: $0.toID, name: $0.to) }
                             LineView(line: line, time: entry.time,
                                      restoreText: item?.text,
                                      restoreAttachments: item?.attachments ?? [],
@@ -114,6 +146,10 @@ struct ChatTranscriptView: View {
                                      isHighlighted: highlightedEntryID == entry.id,
                                      isAwaitingAnswer: awaitingAnswerIDs.contains(entry.id),
                                      onJump: { jumpToJournalID($0) },
+                                     exchangeSender: exchangeSender,
+                                     exchangeReceiver: exchangeReceiver,
+                                     exchangeOpen: openExchangeIDs.contains(line.displayID),
+                                     toggleExchange: { toggleExchange(line.displayID) },
                                      choose: answer)
                                 .equatable()
                                 .accessibilityFocused($focusedLine, equals: line.displayID)
@@ -146,6 +182,15 @@ struct ChatTranscriptView: View {
         .onScrollPhaseChange { _, phase, context in
             if phase == .idle, chat.loadingOlder != nil { page.capture() }
             viewport.phaseChanged(phase, nearBottom: ChatViewport.nearBottom(context.geometry))
+            if !viewport.following, ChatViewport.nearTop(context.geometry) {
+                triggerLoadOlder()
+            }
+        }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            ChatViewport.nearTop(geometry)
+        } action: { wasNearTop, isNearTop in
+            guard isNearTop, !wasNearTop, !viewport.following else { return }
+            triggerLoadOlder()
         }
         .onChange(of: chat.lastOlderPage) {
             if let targetID = pendingJumpJournalID {

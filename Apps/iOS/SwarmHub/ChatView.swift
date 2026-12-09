@@ -84,6 +84,12 @@ struct ChatView: View {
         let active: Bool
     }
 
+    private struct BackfillKey: Equatable {
+        let botID: String
+        let session: SessionRef?
+        let loaded: Bool
+    }
+
     private func syncDraftToStore(immediately: Bool) {
         draftSyncTask?.cancel()
         draftSyncTask = nil
@@ -292,13 +298,19 @@ struct ChatView: View {
                 try? await Task.sleep(for: .seconds(4))
             }
         }
+        .task(id: BackfillKey(botID: bot.id, session: chat.session, loaded: chat.loaded)) {
+            guard chat.loaded, chat.session != nil else { return }
+            await store.backfillInitialHistory(bot, in: connection)
+        }
         .task(id: chat.readTarget) {
             if let target = chat.readTarget { await store.acknowledgeWhileOpen(bot, through: target, in: connection) }
         }
         .task(id: bot.id) {
+            // Defer initial identity recheck so opening a chat never races loadChat with /api/workspace + /api/profiles.
+            try? await Task.sleep(for: .seconds(4))
             while !Task.isCancelled {
                 await store.refreshChatIdentity(bot, in: connection)
-                try? await Task.sleep(for: .seconds(4))
+                try? await Task.sleep(for: .seconds(12))
             }
         }
         .task(id: chat.lastCompletedWrite) {
@@ -582,13 +594,20 @@ struct LineView: View, Equatable {
     let isAwaitingAnswer: Bool
     let canJump: Bool
     let onJump: ((Int) -> Void)?
+    let exchangeSender: BotExchangePartyLook?
+    let exchangeReceiver: BotExchangePartyLook?
+    let exchangeOpen: Bool
+    let toggleExchange: (() -> Void)?
     @State private var showsReview = false
+    @State private var localExchangeOpen = false
     let choose: (String, ChatLine.Choices) -> Void
 
     init(line: ChatLine, time: String = "", restoreText: String? = nil, restoreAttachments: [TaskAttachment] = [],
          restore: ((String, [TaskAttachment]) -> Void)? = nil,
          reviewed: Bool = false, review: (() -> Void)? = nil, dismissFailure: ((String) -> Void)? = nil,
          isHighlighted: Bool = false, isAwaitingAnswer: Bool = false, onJump: ((Int) -> Void)? = nil,
+         exchangeSender: BotExchangePartyLook? = nil, exchangeReceiver: BotExchangePartyLook? = nil,
+         exchangeOpen: Bool = false, toggleExchange: (() -> Void)? = nil,
          choose: @escaping (String, ChatLine.Choices) -> Void) {
         self.line = line
         self.time = time
@@ -605,6 +624,10 @@ struct LineView: View, Equatable {
         self.isAwaitingAnswer = isAwaitingAnswer
         self.canJump = onJump != nil
         self.onJump = onJump
+        self.exchangeSender = exchangeSender
+        self.exchangeReceiver = exchangeReceiver
+        self.exchangeOpen = exchangeOpen
+        self.toggleExchange = toggleExchange
         self.choose = choose
     }
 
@@ -620,6 +643,9 @@ struct LineView: View, Equatable {
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.isAwaitingAnswer == rhs.isAwaitingAnswer
             && lhs.canJump == rhs.canJump
+            && lhs.exchangeSender == rhs.exchangeSender
+            && lhs.exchangeReceiver == rhs.exchangeReceiver
+            && lhs.exchangeOpen == rhs.exchangeOpen
     }
 
     private var stamp: some View {
@@ -646,8 +672,27 @@ struct LineView: View, Equatable {
         Group {
             switch line.role {
             case .system:
-                Text(time.isEmpty ? line.text : "\(line.text) · \(time)").font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 2)
+                if let exchange = line.exchange {
+                    let isOpen = toggleExchange != nil ? exchangeOpen : localExchangeOpen
+                    BotExchangeCardView(
+                        info: exchange,
+                        time: time,
+                        sender: exchangeSender,
+                        receiver: exchangeReceiver,
+                        isOpen: isOpen,
+                        toggle: {
+                            if let toggleExchange {
+                                toggleExchange()
+                            } else {
+                                localExchangeOpen.toggle()
+                            }
+                        }
+                    )
+                    .equatable()
+                } else {
+                    Text(time.isEmpty ? line.text : "\(line.text) · \(time)").font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 2)
+                }
             case .person:
                 VStack(alignment: .trailing, spacing: 3) {
                     if let answering = line.answering {
