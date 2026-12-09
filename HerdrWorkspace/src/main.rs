@@ -36,6 +36,7 @@ mod fleet_policy;
 #[cfg(test)]
 mod fleet_tests;
 mod file_preview;
+mod media_http;
 mod first_time;
 mod gemini_agent;
 mod antigravity_agent;
@@ -665,7 +666,9 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     let page_viewer = request.uri().path() == "/view/page";
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    }
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     let policy = if page_viewer {
         "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".into()
@@ -2941,38 +2944,49 @@ async fn file_info(
     State(w): State<Workspace>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (name, data) = w.history.artifact(id)?.ok_or(ApiError::NotFound)?;
+    let (name, data) = history_http::read(&w.history, move |db| history::History::artifact_on(db, id))
+        .await
+        .map_err(ApiError::Journal)?
+        .ok_or(ApiError::NotFound)?;
     Ok(Json(file_preview::info(&name, &data)).into_response())
 }
 
-async fn file_image(State(w): State<Workspace>, Path(id): Path<i64>) -> Result<Response, ApiError> {
-    let (_, data) = w.history.artifact(id)?.ok_or(ApiError::NotFound)?;
-    file_preview::raster_response(data)
+async fn file_image(
+    State(w): State<Workspace>,
+    Path(id): Path<i64>,
+    Query(query): Query<media_http::ImageQuery>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    media_http::serve_artifact_image(w.history, id, &headers, &method, query.target_max_dim()).await
 }
 
 async fn download_file(
     State(w): State<Workspace>,
     Path(id): Path<i64>,
-) -> Result<impl IntoResponse, ApiError> {
-    let (name, data) = w.history.artifact(id)?.ok_or(ApiError::NotFound)?;
-    Ok(file_download_response(&name, data))
+    Query(query): Query<media_http::DownloadQuery>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    media_http::serve_artifact(
+        w.history,
+        id,
+        &headers,
+        &method,
+        query.inline.unwrap_or(0) != 0,
+    )
+    .await
 }
 
 pub(crate) fn file_download_response(name: &str, data: Vec<u8>) -> Response {
-    let mut encoded = String::with_capacity(name.len());
-    for byte in name.bytes() {
-        if byte.is_ascii_alphanumeric() || b"._-".contains(&byte) {
-            encoded.push(char::from(byte));
-        } else {
-            use std::fmt::Write;
-            let _ = write!(&mut encoded, "%{byte:02X}");
-        }
-    }
-    let disposition = format!("attachment; filename*=UTF-8''{encoded}");
+    let disposition = media_http::content_disposition(name, false);
+    let len = data.len().to_string();
     (
         [
             (header::CONTENT_TYPE, "application/octet-stream"),
             (header::CONTENT_DISPOSITION, disposition.as_str()),
+            (header::CONTENT_LENGTH, len.as_str()),
+            (header::ACCEPT_RANGES, "bytes"),
         ],
         data,
     )

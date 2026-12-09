@@ -840,15 +840,56 @@ impl History {
     }
 
     pub fn artifact(&self, id: i64) -> Result<Option<(String, Vec<u8>)>, StoreError> {
-        Ok(self
-            .db()?
-            .query_row(
-                "SELECT journal.detail, artifacts.data FROM journal JOIN artifacts USING(id)
+        Ok(Self::artifact_on(&*self.db()?, id)?)
+    }
+
+    pub(crate) fn artifact_on(
+        db: &Connection,
+        id: i64,
+    ) -> rusqlite::Result<Option<(String, Vec<u8>)>> {
+        db.query_row(
+            "SELECT journal.detail, artifacts.data FROM journal JOIN artifacts USING(id)
              WHERE journal.kind = 'artifact' AND id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?)
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+    }
+
+    /// Artifact filename and total byte size without reading the BLOB overflow chain.
+    pub(crate) fn artifact_meta_on(
+        db: &Connection,
+        id: i64,
+    ) -> rusqlite::Result<Option<(String, u64)>> {
+        db.query_row(
+            "SELECT journal.detail, length(artifacts.data) FROM journal JOIN artifacts USING(id)
+             WHERE journal.kind = 'artifact' AND id = ?1",
+            [id],
+            |row| {
+                let name: String = row.get(0)?;
+                let len: i64 = row.get(1)?;
+                Ok((name, len.max(0) as u64))
+            },
+        )
+        .optional()
+    }
+
+    /// Reads a byte slice `[offset, offset + len)` of an artifact BLOB using SQLite's 1-based `substr()`.
+    pub(crate) fn artifact_slice_on(
+        db: &Connection,
+        id: i64,
+        offset: u64,
+        len: usize,
+    ) -> rusqlite::Result<Option<Vec<u8>>> {
+        let start = i64::try_from(offset.saturating_add(1)).unwrap_or(i64::MAX);
+        let take = i64::try_from(len).unwrap_or(i64::MAX);
+        db.query_row(
+            "SELECT substr(artifacts.data, ?2, ?3) FROM journal JOIN artifacts USING(id)
+             WHERE journal.kind = 'artifact' AND id = ?1",
+            params![id, start, take],
+            |row| row.get(0),
+        )
+        .optional()
     }
 
     pub fn record_attachment(

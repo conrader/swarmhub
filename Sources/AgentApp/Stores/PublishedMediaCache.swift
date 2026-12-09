@@ -28,13 +28,19 @@ struct HelperReplyMedia {
     }
 }
 
-/// A bounded local copy of media already shown in chat. The server's journal remains the source
-/// for a new download if macOS reclaims the cache or the result has aged out.
+/// A bounded persistent disk + in-memory cache of media shown in chat.
+/// Files are stored with their sanitized extension so AVPlayer, PreparedImage and Quick Look can open
+/// cached files directly without copying multi-MB blobs into temporary directories on every mount.
 actor PublishedMediaCache {
     static let shared = PublishedMediaCache()
     private let directory: URL
     private let byteLimit: Int
     private let fileLimit: Int
+    private var memoryIndex: [String: URL] = [:]
+    private var inFlight: [String: Task<URL, Error>] = [:]
+    private var trackedBytes = 0
+    private var trackedCount = 0
+    private var hasScannedDirectory = false
 
     init(directory: URL? = nil, byteLimit: Int = 256 * 1024 * 1024, fileLimit: Int = 512) {
         self.directory = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -44,40 +50,239 @@ actor PublishedMediaCache {
         self.fileLimit = fileLimit
     }
 
-    func data(for item: HerdrPublishedResult, in message: UUID, storeURL: URL,
-              server: HerdrServer, client: HerdrClient) async throws -> Data {
+    static func sanitizedExtension(for filename: String) -> String {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        guard !ext.isEmpty, ext.count <= 10, ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            return ""
+        }
+        return ext
+    }
+
+    /// Stable cache key scoped to workspace store, server identity, credential, immutable artifact ID, title and variant.
+    static func cacheKey(for item: HerdrPublishedResult, storeURL: URL, server: HerdrServer,
+                         token: String, variant: String = "full") -> String {
         // The local port of an SSH forward can change between launches. Key on the configured
         // workspace and credential instead. Only the hash is written to the cache directory.
-        let identity = [storeURL.standardizedFileURL.path, message.uuidString, server.id, server.kind.rawValue,
-                        server.address, server.sshHost, server.sshUser, client.token, String(item.id), item.title]
-        let hash = SHA256.hash(data: try JSONEncoder().encode(identity)).map { String(format: "%02x", $0) }.joined()
-        let url = directory.appending(path: hash)
-        if let data = try? Data(contentsOf: url, options: .mappedIfSafe) {
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        let identity = [storeURL.standardizedFileURL.path, server.id, server.kind.rawValue,
+                        server.address, server.sshHost, server.sshUser, token, String(item.id), item.title, variant]
+        let encoded = (try? JSONEncoder().encode(identity)) ?? Data(identity.joined(separator: "\0").utf8)
+        return SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func fileLocation(hash: String, filename: String) -> URL {
+        let ext = Self.sanitizedExtension(for: filename)
+        let base = directory.appending(path: hash)
+        return ext.isEmpty ? base : base.appendingPathExtension(ext)
+    }
+
+    /// Returns the on-disk cached URL if already present, without touching the network.
+    func cachedFileURL(for item: HerdrPublishedResult, storeURL: URL, server: HerdrServer,
+                       token: String, variant: String = "full") -> URL? {
+        let hash = Self.cacheKey(for: item, storeURL: storeURL, server: server, token: token, variant: variant)
+        return existingURL(hash: hash, filename: item.title)
+    }
+
+    private func existingURL(hash: String, filename: String) -> URL? {
+        let fm = FileManager.default
+        if let hit = memoryIndex[hash] {
+            if fm.fileExists(atPath: hit.path) {
+                touchLazily(hit)
+                return hit
+            }
+            memoryIndex.removeValue(forKey: hash)
+        }
+        let target = fileLocation(hash: hash, filename: filename)
+        if fm.fileExists(atPath: target.path) {
+            memoryIndex[hash] = target
+            touchLazily(target)
+            return target
+        }
+        // Backwards compatibility with previously cached extensionless entries.
+        let legacy = directory.appending(path: hash)
+        if legacy != target, fm.fileExists(atPath: legacy.path) {
+            if (try? fm.moveItem(at: legacy, to: target)) != nil {
+                memoryIndex[hash] = target
+                touchLazily(target)
+                return target
+            }
+            memoryIndex[hash] = legacy
+            touchLazily(legacy)
+            return legacy
+        }
+        return nil
+    }
+
+    private func touchLazily(_ url: URL) {
+        if let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+           let modified = vals.contentModificationDate,
+           Date().timeIntervalSince(modified) < 60 {
+            return
+        }
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+    }
+
+    /// Persists an already-downloaded immutable artifact (e.g. after Range video streaming completes) so
+    /// subsequent opens load directly from disk.
+    @discardableResult
+    func store(_ data: Data, for item: HerdrPublishedResult, storeURL: URL, server: HerdrServer,
+               token: String, variant: String = "full") -> URL? {
+        guard data.count <= byteLimit else { return nil }
+        let hash = Self.cacheKey(for: item, storeURL: storeURL, server: server, token: token, variant: variant)
+        let url = fileLocation(hash: hash, filename: item.title)
+        do {
+            try save(data, to: url, hash: hash)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    func data(for item: HerdrPublishedResult, in message: UUID, storeURL: URL,
+              server: HerdrServer, client: HerdrClient) async throws -> Data {
+        let hash = Self.cacheKey(for: item, storeURL: storeURL, server: server, token: client.token)
+        if let cached = existingURL(hash: hash, filename: item.title),
+           let data = try? Data(contentsOf: cached, options: .mappedIfSafe) {
             return data
         }
         let data = try await client.publishedFile(id: item.id)
         try Task.checkCancellation()
         if data.count <= byteLimit {
+            let url = fileLocation(hash: hash, filename: item.title)
             // A full or read-only cache must still let the user view a successful download.
-            try? save(data, to: url)
+            try? save(data, to: url, hash: hash)
         }
         return data
     }
 
-    private func save(_ data: Data, to url: URL) throws {
+    /// Returns a direct on-disk URL for a published artifact (coalescing concurrent downloads for the same file).
+    /// Oversized files that exceed `byteLimit` are written to a temporary file with the original extension.
+    func fileURL(for item: HerdrPublishedResult, in message: UUID, storeURL: URL,
+                 server: HerdrServer, client: HerdrClient) async throws -> URL {
+        let hash = Self.cacheKey(for: item, storeURL: storeURL, server: server, token: client.token)
+        if let cached = existingURL(hash: hash, filename: item.title) {
+            return cached
+        }
+        if let pending = inFlight[hash] {
+            return try await pending.value
+        }
+        let task = Task<URL, Error> {
+            let data = try await client.publishedFile(id: item.id)
+            try Task.checkCancellation()
+            return try self.commitDownloaded(data, hash: hash, filename: item.title)
+        }
+        inFlight[hash] = task
+        defer { inFlight.removeValue(forKey: hash) }
+        return try await task.value
+    }
+
+    /// Fast inline image preview URL: reuses cached full-res file if present, else fetches a server-side
+    /// downscaled thumbnail (`/image?w=<maxPixels>`) falling back transparently to `/download`.
+    func imagePreviewURL(for item: HerdrPublishedResult, maxPixels: Int, in message: UUID, storeURL: URL,
+                         server: HerdrServer, client: HerdrClient) async throws -> URL {
+        let fullHash = Self.cacheKey(for: item, storeURL: storeURL, server: server, token: client.token, variant: "full")
+        if let cachedFull = existingURL(hash: fullHash, filename: item.title) {
+            return cachedFull
+        }
+        let variant = "thumb-\(maxPixels)"
+        let thumbHash = Self.cacheKey(for: item, storeURL: storeURL, server: server, token: client.token, variant: variant)
+        if let cachedThumb = existingURL(hash: thumbHash, filename: item.title) {
+            return cachedThumb
+        }
+        if let pending = inFlight[thumbHash] {
+            return try await pending.value
+        }
+        let task = Task<URL, Error> {
+            if let thumbData = try? await client.publishedImageThumbnail(id: item.id, maxPixels: maxPixels),
+               !thumbData.isEmpty {
+                try Task.checkCancellation()
+                return try self.commitDownloaded(thumbData, hash: thumbHash, filename: item.title)
+            }
+            try Task.checkCancellation()
+            let fullData = try await client.publishedFile(id: item.id)
+            try Task.checkCancellation()
+            return try self.commitDownloaded(fullData, hash: fullHash, filename: item.title)
+        }
+        inFlight[thumbHash] = task
+        defer { inFlight.removeValue(forKey: thumbHash) }
+        return try await task.value
+    }
+
+    /// Persistent disk cache for external `http(s)` images shown in chat and the Media tab.
+    func remoteImageURL(for url: URL, session: URLSession = HerdrClient.mediaSession) async throws -> URL {
+        let key = "remote|" + url.absoluteString
+        let hash = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        let filename = url.lastPathComponent.isEmpty ? "image.bin" : url.lastPathComponent
+        if let cached = existingURL(hash: hash, filename: filename) {
+            return cached
+        }
+        if let pending = inFlight[hash] {
+            return try await pending.value
+        }
+        let task = Task<URL, Error> {
+            var req = URLRequest(url: url, timeoutInterval: 30)
+            req.httpMethod = "GET"
+            let (data, response) = try await session.data(for: req)
+            try Task.checkCancellation()
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw URLError(.badServerResponse)
+            }
+            guard !data.isEmpty else { throw URLError(.zeroByteResource) }
+            return try self.commitDownloaded(data, hash: hash, filename: filename)
+        }
+        inFlight[hash] = task
+        defer { inFlight.removeValue(forKey: hash) }
+        return try await task.value
+    }
+
+    private func commitDownloaded(_ data: Data, hash: String, filename: String) throws -> URL {
+        if data.count <= byteLimit {
+            let target = fileLocation(hash: hash, filename: filename)
+            do {
+                try save(data, to: target, hash: hash)
+                return target
+            } catch {
+                // Fall back to temp file if cache directory is read-only/full.
+            }
+        }
+        let ext = Self.sanitizedExtension(for: filename)
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swarmhub-media-\(hash)")
+            .appendingPathExtension(ext.isEmpty ? "bin" : ext)
+        try data.write(to: temp, options: .atomic)
+        return temp
+    }
+
+    private func save(_ data: Data, to url: URL, hash: String? = nil) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try data.write(to: url, options: .atomic)
+        if let hash { memoryIndex[hash] = url }
+        trackedBytes += data.count
+        trackedCount += 1
+        guard !hasScannedDirectory || trackedBytes > byteLimit || trackedCount > fileLimit else { return }
         let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
         let urls = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
         let entries = try urls.map { ($0, try $0.resourceValues(forKeys: keys)) }
             .sorted { ($0.1.contentModificationDate ?? .distantPast) > ($1.1.contentModificationDate ?? .distantPast) }
         var bytes = 0
+        var keptCount = 0
+        var evicted = Set<URL>()
         for (index, entry) in entries.enumerated() {
-            bytes += entry.1.fileSize ?? 0
-            if index >= fileLimit || bytes > byteLimit { try? fm.removeItem(at: entry.0) }
+            let size = entry.1.fileSize ?? 0
+            if index >= fileLimit || bytes + size > byteLimit {
+                try? fm.removeItem(at: entry.0)
+                evicted.insert(entry.0.standardizedFileURL)
+            } else {
+                bytes += size
+                keptCount += 1
+            }
         }
+        if !evicted.isEmpty {
+            memoryIndex = memoryIndex.filter { !evicted.contains($0.value.standardizedFileURL) }
+        }
+        trackedBytes = bytes
+        trackedCount = keptCount
+        hasScannedDirectory = true
     }
 }
 
@@ -87,6 +292,25 @@ extension AppStore {
         let client = try herdrClient(for: server)
         guard ChatMediaKind(filename: item.title) != nil else { return try await client.publishedFile(id: item.id) }
         return try await PublishedMediaCache.shared.data(for: item, in: messageID, storeURL: fileURL, server: server, client: client)
+    }
+
+    func publishedReplyFileURL(_ item: HerdrPublishedResult, messageID: UUID, serverID: String) async throws -> URL {
+        guard let server = herdrServer(id: serverID) else { throw BackendError.unavailable("The server that published this result is no longer configured.") }
+        let client = try herdrClient(for: server)
+        return try await PublishedMediaCache.shared.fileURL(for: item, in: messageID, storeURL: fileURL, server: server, client: client)
+    }
+
+    func publishedImagePreviewURL(_ item: HerdrPublishedResult, maxPixels: Int = 840, messageID: UUID, serverID: String) async throws -> URL {
+        guard let server = herdrServer(id: serverID) else { throw BackendError.unavailable("The server that published this result is no longer configured.") }
+        let client = try herdrClient(for: server)
+        return try await PublishedMediaCache.shared.imagePreviewURL(for: item, maxPixels: maxPixels, in: messageID, storeURL: fileURL, server: server, client: client)
+    }
+
+    func publishedVideoSource(_ item: HerdrPublishedResult, serverID: String) throws -> (cacheKey: String, server: HerdrServer, client: HerdrClient) {
+        guard let server = herdrServer(id: serverID) else { throw BackendError.unavailable("The server that published this result is no longer configured.") }
+        let client = try herdrClient(for: server)
+        let key = PublishedMediaCache.cacheKey(for: item, storeURL: fileURL, server: server, token: client.token)
+        return (key, server, client)
     }
 }
 
@@ -98,7 +322,7 @@ extension PublishedMediaCache {
         let cached = directory.appendingPathComponent(hash).appendingPathExtension(source.pathExtension)
         let fm = FileManager.default
         if fm.fileExists(atPath: cached.path) {
-            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: cached.path)
+            touchLazily(cached)
             return cached
         }
         let file = source.resolvingSymlinksInPath().standardizedFileURL

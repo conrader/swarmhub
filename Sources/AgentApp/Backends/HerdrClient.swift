@@ -301,6 +301,19 @@ struct HerdrClient: Sendable {
     var expectedSessionCapCents: Int? = nil
     var forwardedHost: String? = nil
     var session: URLSession = .shared
+    /// Dedicated URLSession for chat media previews (images and video Range requests) so multi-MB transfers
+    /// never queue behind or starve control-plane API / SSE traffic on `URLSession.shared` over SSH tunnels.
+    static let mediaSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpMaximumConnectionsPerHost = 6
+        configuration.timeoutIntervalForRequest = 60
+        configuration.timeoutIntervalForResource = 300
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.urlCache = nil
+        return URLSession(configuration: TestRunGuard.guarded(configuration))
+    }()
+    /// Uses an explicitly injected test session when present, otherwise the dedicated `mediaSession`.
+    var effectiveMediaSession: URLSession { session === URLSession.shared ? Self.mediaSession : session }
     /// Per-server short-TTL cache & in-flight coalescer for `/api/workspace` and `/api/profiles`.
     var readCache: HerdrWorkspaceCache? = nil
     /// Between two reads of a session while waiting for its reply, and between two looks at the agent's status.
@@ -1259,15 +1272,25 @@ struct HerdrClient: Sendable {
 
     /// A request's body and status as they came, for routes whose refusals carry more than a sentence (`HerdrProjects.swift`).
     func raw(_ request: URLRequest) async throws -> (data: Data, status: Int) {
+        let (data, response) = try await rawResponse(request, on: session)
+        return (data, response?.statusCode ?? 0)
+    }
+
+    /// Executes an idempotent media GET/HEAD request on `effectiveMediaSession` (isolated from `URLSession.shared`).
+    func rawMedia(_ request: URLRequest) async throws -> (data: Data, response: HTTPURLResponse?) {
+        try await rawResponse(request, on: effectiveMediaSession)
+    }
+
+    private func rawResponse(_ request: URLRequest, on targetSession: URLSession) async throws -> (data: Data, response: HTTPURLResponse?) {
         let preparedRequest = try await prepared(request)
         try Task.checkCancellation()
-        let isMutation = preparedRequest.httpMethod != nil && preparedRequest.httpMethod != "GET"
+        let isMutation = preparedRequest.httpMethod != nil && preparedRequest.httpMethod != "GET" && preparedRequest.httpMethod != "HEAD"
         if preparedRequest.httpMethod == "POST" || preparedRequest.httpMethod == "PATCH", let beforeMutation { try await beforeMutation() }
         if isMutation { await readCache?.invalidate() }
         do {
-            let (data, response) = try await session.data(for: preparedRequest)
+            let (data, response) = try await targetSession.data(for: preparedRequest)
             if isMutation { await readCache?.invalidate() }
-            return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+            return (data, response as? HTTPURLResponse)
         } catch where recover != nil && Self.isIdempotent(preparedRequest) && Self.isRetryableConnectionDrop(error) {
             try Task.checkCancellation()
             var retryRequest = preparedRequest
@@ -1277,9 +1300,9 @@ struct HerdrClient: Sendable {
             }
             retryRequest.setValue("close", forHTTPHeaderField: "Connection")
             try Task.checkCancellation()
-            let (data, response) = try await session.data(for: retryRequest)
+            let (data, response) = try await targetSession.data(for: retryRequest)
             if isMutation { await readCache?.invalidate() }
-            return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+            return (data, response as? HTTPURLResponse)
         }
     }
 
