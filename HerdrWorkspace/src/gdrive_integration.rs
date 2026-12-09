@@ -1900,7 +1900,7 @@ fn parse_cli_args(args: &[String]) -> Result<Command, Box<dyn std::error::Error>
                 }
                 (Some(c), None) => c,
                 (None, Some(path)) => {
-                    let mut file = std::fs::File::open(path)?;
+                    let file = std::fs::File::open(path)?;
                     let mut buf = String::new();
                     file.take((MAX_CREATE_BYTES + 1) as u64)
                         .read_to_string(&mut buf)?;
@@ -2585,52 +2585,64 @@ mod tests {
         assert_eq!(list_json["accounts"][0]["email"], "ops@example.com");
 
         // Toggle off
-        let toggled: Value = client
-            .post(format!("{base}/api/integrations/gdrive/accounts/acc_http_1/toggle"))
-            .bearer_auth(&token)
-            .header(header::ORIGIN, &base)
-            .json(&json!({"enabled": false}))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let toggled: Value = serde_json::from_slice(
+            &client
+                .post(format!("{base}/api/integrations/gdrive/accounts/acc_http_1/toggle"))
+                .bearer_auth(&token)
+                .header(header::ORIGIN, &base)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(json!({"enabled": false}).to_string())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(toggled["enabled"], false);
 
         // Patch label + root_folder_id
-        let patched: Value = client
-            .patch(format!("{base}/api/integrations/gdrive/accounts/acc_http_1"))
-            .bearer_auth(&token)
-            .header(header::ORIGIN, &base)
-            .json(&json!({"label": "Shared Docs", "root_folder_id": "fld_99"}))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let patched: Value = serde_json::from_slice(
+            &client
+                .patch(format!("{base}/api/integrations/gdrive/accounts/acc_http_1"))
+                .bearer_auth(&token)
+                .header(header::ORIGIN, &base)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(json!({"label": "Shared Docs", "root_folder_id": "fld_99"}).to_string())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(patched["label"], "Shared Docs");
         assert_eq!(patched["root_folder_id"], "fld_99");
 
         // Update grants
-        let granted: Value = client
-            .put(format!("{base}/api/integrations/gdrive/accounts/acc_http_1/grants"))
-            .bearer_auth(&token)
-            .header(header::ORIGIN, &base)
-            .json(&json!({"grants": {"Planner": "read", "Builder": "read_write"}}))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let granted: Value = serde_json::from_slice(
+            &client
+                .put(format!("{base}/api/integrations/gdrive/accounts/acc_http_1/grants"))
+                .bearer_auth(&token)
+                .header(header::ORIGIN, &base)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(json!({"grants": {"Planner": "read", "Builder": "read_write"}}).to_string())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(granted["grants"]["Planner"], "read");
         assert_eq!(granted["grants"]["Builder"], "read_write");
 
@@ -2639,25 +2651,29 @@ mod tests {
             .put(format!("{base}/api/integrations/gdrive/accounts/acc_http_1/grants"))
             .bearer_auth(&token)
             .header(header::ORIGIN, &base)
-            .json(&json!({"grants": {"Planner": "superuser"}}))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({"grants": {"Planner": "superuser"}}).to_string())
             .send()
             .await
             .unwrap();
-        assert_eq!(bad_grant.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(bad_grant.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
         // Delete removes account, grants, and Vault token
-        let deleted: Value = client
-            .delete(format!("{base}/api/integrations/gdrive/accounts/acc_http_1"))
-            .bearer_auth(&token)
-            .header(header::ORIGIN, &base)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let deleted: Value = serde_json::from_slice(
+            &client
+                .delete(format!("{base}/api/integrations/gdrive/accounts/acc_http_1"))
+                .bearer_auth(&token)
+                .header(header::ORIGIN, &base)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(deleted["deleted"], true);
         let key = gdrive_oauth::vault_token_key("acc_http_1");
         assert!(load_vault_token(&vault, &history, &key).unwrap().is_none());
