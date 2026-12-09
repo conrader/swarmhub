@@ -1,25 +1,29 @@
 //! Persistent WebAuthn virtual passkeys and RFC 6238 TOTP 2FA keys for Browser Box.
 //!
 //! Credentials are stored per bot in `<data>/browser-keys/<bot>.json` (mode 0600, dir 0700)
-//! on the workspace host, NEVER mounted into or readable by the box container, and removed when
-//! the bot is deleted. `privateKey` and raw Base32 TOTP seeds never leave the Rust process
-//! except `WebAuthn.addCredential` directly to Chrome's virtual authenticator over CDP.
+//! on the workspace host, encrypted at rest with AES-256-GCM (random 96-bit nonce per write,
+//! AAD bound to `swarmhub-browser-keys:v1:<bot>`), NEVER mounted into or readable by the box
+//! container, and removed when the bot is deleted. `privateKey` and raw Base32 TOTP seeds never
+//! leave the Rust process except `WebAuthn.addCredential` directly to Chrome's virtual
+//! authenticator over CDP.
 
 use super::runtime::{self, Owner, Runtime};
 use base64::Engine as _;
 #[cfg(test)]
 use futures_util::{SinkExt, StreamExt};
 use ring::{
-    hmac,
+    aead, hmac,
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
-    io::Write as _,
-    os::unix::fs::DirBuilderExt,
+    fs,
+    fs::OpenOptions,
+    io,
+    io::{Read as _, Write as _},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -32,6 +36,12 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 const DIR: &str = "browser-keys";
+const MASTER_KEY_FILE: &str = ".master.key";
+const ENVELOPE_VERSION: u8 = 1;
+const ENVELOPE_ALG: &str = "aes-256-gcm";
+const KEY_DERIVATION_DOMAIN: &[u8] = b"swarmhub-browser-keys-v1";
+const AAD_PREFIX: &str = "swarmhub-browser-keys:v1:";
+const KEY_FILE_HINT: &str = "Browser keys master key file must be a private 0600 regular file with 64 hex characters.";
 #[allow(dead_code)]
 const CDP_BRIDGE: &str = include_str!("cdp_bridge.js");
 const RECONNECT_DELAY: Duration = Duration::from_millis(750);
@@ -42,6 +52,16 @@ static STORE_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
 
 fn store_lock(data: &Path, bot: &str) -> Arc<Mutex<()>> {
     let key = data.join(DIR).join(bot);
+    STORE_LOCKS
+        .lock()
+        .unwrap()
+        .entry(key)
+        .or_default()
+        .clone()
+}
+
+fn master_key_lock(data: &Path) -> Arc<Mutex<()>> {
+    let key = data.join(DIR).join(MASTER_KEY_FILE);
     STORE_LOCKS
         .lock()
         .unwrap()
@@ -378,7 +398,7 @@ impl std::fmt::Debug for StoredTotp {
     }
 }
 
-#[derive(Serialize, Deserialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct BotKeysStore {
     pub passkeys: Vec<StoredPasskey>,
@@ -454,36 +474,307 @@ impl From<&StoredTotp> for TotpView {
     }
 }
 
-pub(crate) fn file_path(data: &Path, bot: &str) -> Result<PathBuf, String> {
-    runtime::valid_bot(bot)?;
-    Ok(data.join(DIR).join(format!("{bot}.json")))
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct EncryptedEnvelope {
+    v: u8,
+    alg: String,
+    nonce: String,
+    ct: String,
 }
 
-pub(crate) fn load(data: &Path, bot: &str) -> BotKeysStore {
-    let Ok(path) = file_path(data, bot) else {
-        return BotKeysStore::default();
-    };
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-fn write_atomic(data: &Path, bot: &str, store: &BotKeysStore) -> io::Result<()> {
-    let path = file_path(data, bot).map_err(io::Error::other)?;
+fn ensure_keys_dir(data: &Path) -> io::Result<PathBuf> {
     let dir = data.join(DIR);
     match fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
-    let bytes = serde_json::to_vec_pretty(store).map_err(io::Error::other)?;
-    // NamedTempFile is created with mode 0600; persisting keeps 0600 atomically.
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-    tmp.write_all(&bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(dir)
+}
+
+fn read_hex_key_file(path: &Path) -> Result<[u8; 32], String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| "Could not read browser keys master key file.".to_string())?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "Could not inspect browser keys master key file.".to_string())?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(KEY_FILE_HINT.into());
+    }
+    let mut input = String::new();
+    file.take(67)
+        .read_to_string(&mut input)
+        .map_err(|_| KEY_FILE_HINT.to_string())?;
+    if input.len() > 66 {
+        return Err(KEY_FILE_HINT.into());
+    }
+    let input = input.trim_end_matches(['\r', '\n']);
+    if input.len() != 64 || !input.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(KEY_FILE_HINT.into());
+    }
+    let mut raw = [0u8; 32];
+    for (i, byte) in raw.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&input[i * 2..i * 2 + 2], 16)
+            .map_err(|_| KEY_FILE_HINT.to_string())?;
+    }
+    Ok(raw)
+}
+
+fn derive_subkey(master: &[u8; 32]) -> [u8; 32] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, master);
+    let tag = hmac::sign(&key, KEY_DERIVATION_DOMAIN);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+fn master_key_path(data: &Path) -> PathBuf {
+    data.join(DIR).join(MASTER_KEY_FILE)
+}
+
+fn configured_vault_key_file() -> Option<PathBuf> {
+    std::env::var_os(crate::vault::KEY_FILE)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Resolves the 32-byte AES-256-GCM encryption key for `<data>/browser-keys/`.
+/// Prefers `SWARMHUB_VAULT_KEY_FILE` (or explicit override) when configured; otherwise uses
+/// `<data>/browser-keys/.master.key` (mode 0600 in 0700 dir). Never touches macOS Keychain.
+fn resolve_encryption_key(
+    data: &Path,
+    vault_key_override: Option<&Path>,
+    create_if_missing: bool,
+) -> Result<aead::LessSafeKey, String> {
+    let env_key;
+    let vault_path = match vault_key_override {
+        Some(p) => Some(p),
+        None => {
+            env_key = configured_vault_key_file();
+            env_key.as_deref()
+        }
+    };
+    let master_bytes = if let Some(path) = vault_path {
+        read_hex_key_file(path)?
+    } else {
+        let key_path = master_key_path(data);
+        match read_hex_key_file(&key_path) {
+            Ok(bytes) => bytes,
+            Err(why) if fs::symlink_metadata(&key_path).is_ok() => return Err(why),
+            Err(_) if !create_if_missing => {
+                return Err("Browser keys master key is missing.".into());
+            }
+            Err(_) => {
+                let lock = master_key_lock(data);
+                let _guard = lock.lock().unwrap();
+                if fs::symlink_metadata(&key_path).is_ok() {
+                    read_hex_key_file(&key_path)?
+                } else {
+                    let dir = ensure_keys_dir(data)
+                        .map_err(|e| format!("Could not prepare browser keys directory: {e}"))?;
+                    let mut raw = [0u8; 32];
+                    SystemRandom::new()
+                        .fill(&mut raw)
+                        .map_err(|_| "Could not generate browser keys master key.".to_string())?;
+                    let mut hex = String::with_capacity(65);
+                    for b in &raw {
+                        use std::fmt::Write as _;
+                        let _ = write!(&mut hex, "{b:02x}");
+                    }
+                    hex.push('\n');
+                    let mut tmp = tempfile::NamedTempFile::new_in(&dir)
+                        .map_err(|e| format!("Could not create browser keys master key: {e}"))?;
+                    tmp.as_file()
+                        .set_permissions(fs::Permissions::from_mode(0o600))
+                        .map_err(|e| format!("Could not secure browser keys master key: {e}"))?;
+                    tmp.write_all(hex.as_bytes())
+                        .map_err(|e| format!("Could not write browser keys master key: {e}"))?;
+                    tmp.as_file()
+                        .sync_all()
+                        .map_err(|e| format!("Could not sync browser keys master key: {e}"))?;
+                    match tmp.persist_noclobber(&key_path) {
+                        Ok(_) => raw,
+                        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+                            read_hex_key_file(&key_path)?
+                        }
+                        Err(err) => {
+                            return Err(format!(
+                                "Could not save browser keys master key: {}",
+                                err.error
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let subkey = derive_subkey(&master_bytes);
+    let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, &subkey)
+        .map_err(|_| "Could not initialize browser keys cipher.".to_string())?;
+    Ok(aead::LessSafeKey::new(unbound))
+}
+
+fn store_aad(bot: &str) -> String {
+    format!("{AAD_PREFIX}{bot}")
+}
+
+fn encrypt_store(
+    data: &Path,
+    bot: &str,
+    store: &BotKeysStore,
+    vault_key_override: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    let key = resolve_encryption_key(data, vault_key_override, true)?;
+    let mut plaintext = serde_json::to_vec(store)
+        .map_err(|_| "Could not serialize browser keys store.".to_string())?;
+    let mut nonce_bytes = [0u8; 12];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| "Could not generate nonce for browser keys.".to_string())?;
+    let aad = store_aad(bot);
+    key.seal_in_place_append_tag(
+        aead::Nonce::assume_unique_for_key(nonce_bytes),
+        aead::Aad::from(aad.as_bytes()),
+        &mut plaintext,
+    )
+    .map_err(|_| "Could not encrypt browser keys store.".to_string())?;
+    let envelope = EncryptedEnvelope {
+        v: ENVELOPE_VERSION,
+        alg: ENVELOPE_ALG.to_string(),
+        nonce: base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
+        ct: base64::engine::general_purpose::STANDARD.encode(&plaintext),
+    };
+    serde_json::to_vec(&envelope)
+        .map_err(|_| "Could not encode encrypted browser keys envelope.".to_string())
+}
+
+fn decrypt_envelope(
+    data: &Path,
+    bot: &str,
+    envelope: EncryptedEnvelope,
+    vault_key_override: Option<&Path>,
+) -> Result<BotKeysStore, String> {
+    if envelope.v != ENVELOPE_VERSION || envelope.alg != ENVELOPE_ALG {
+        return Err("Unsupported encrypted browser keys format.".into());
+    }
+    let nonce_vec = base64::engine::general_purpose::STANDARD
+        .decode(envelope.nonce.trim())
+        .map_err(|_| "Could not decrypt browser keys store.".to_string())?;
+    let nonce_bytes: [u8; 12] = nonce_vec
+        .try_into()
+        .map_err(|_| "Could not decrypt browser keys store.".to_string())?;
+    let mut ct = base64::engine::general_purpose::STANDARD
+        .decode(envelope.ct.trim())
+        .map_err(|_| "Could not decrypt browser keys store.".to_string())?;
+    let key = resolve_encryption_key(data, vault_key_override, false)?;
+    let aad = store_aad(bot);
+    let plaintext = key
+        .open_in_place(
+            aead::Nonce::assume_unique_for_key(nonce_bytes),
+            aead::Aad::from(aad.as_bytes()),
+            &mut ct,
+        )
+        .map_err(|_| "Could not decrypt browser keys store.".to_string())?;
+    serde_json::from_slice::<BotKeysStore>(plaintext)
+        .map_err(|_| "Could not parse decrypted browser keys store.".to_string())
+}
+
+pub(crate) fn file_path(data: &Path, bot: &str) -> Result<PathBuf, String> {
+    runtime::valid_bot(bot)?;
+    Ok(data.join(DIR).join(format!("{bot}.json")))
+}
+
+fn load_unlocked(
+    data: &Path,
+    bot: &str,
+    vault_key_override: Option<&Path>,
+) -> Result<(BotKeysStore, bool), String> {
+    let path = file_path(data, bot)?;
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((BotKeysStore::default(), false)),
+        Err(_) => return Err("Could not read browser keys store.".into()),
+    };
+    let val: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "Could not parse browser keys store.".to_string())?;
+    let Some(obj) = val.as_object() else {
+        return Err("Could not parse browser keys store.".into());
+    };
+    if obj.contains_key("v")
+        || obj.contains_key("alg")
+        || obj.contains_key("nonce")
+        || obj.contains_key("ct")
+    {
+        let envelope: EncryptedEnvelope = serde_json::from_value(val)
+            .map_err(|_| "Could not decrypt browser keys store.".to_string())?;
+        let store = decrypt_envelope(data, bot, envelope, vault_key_override)?;
+        return Ok((store, false));
+    }
+    // Legacy plaintext JSON store: only allow known legacy top-level keys (`passkeys`, `totp`).
+    if !obj.keys().all(|k| k == "passkeys" || k == "totp") {
+        return Err("Could not parse browser keys store.".into());
+    }
+    let store: BotKeysStore = serde_json::from_value(val)
+        .map_err(|_| "Could not parse browser keys store.".to_string())?;
+    Ok((store, true))
+}
+
+fn write_atomic_unlocked(
+    data: &Path,
+    bot: &str,
+    store: &BotKeysStore,
+    vault_key_override: Option<&Path>,
+) -> Result<(), String> {
+    let path = file_path(data, bot)?;
+    let dir = ensure_keys_dir(data).map_err(|e| format!("Could not save browser keys: {e}"))?;
+    let bytes = encrypt_store(data, bot, store, vault_key_override)?;
+    // NamedTempFile is created with mode 0600; explicitly enforcing 0600 and persisting keeps it atomic.
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(&dir).map_err(|e| format!("Could not save browser keys: {e}"))?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("Could not save browser keys: {e}"))?;
+    tmp.write_all(&bytes)
+        .map_err(|e| format!("Could not save browser keys: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("Could not save browser keys: {e}"))?;
+    tmp.persist(path)
+        .map_err(|e| format!("Could not save browser keys: {}", e.error))?;
     Ok(())
+}
+
+pub(crate) fn load_checked_with_key_file(
+    data: &Path,
+    bot: &str,
+    vault_key_override: Option<&Path>,
+) -> Result<BotKeysStore, String> {
+    runtime::valid_bot(bot)?;
+    let lock = store_lock(data, bot);
+    let _guard = lock.lock().unwrap();
+    let (store, was_legacy) = load_unlocked(data, bot, vault_key_override)?;
+    if was_legacy {
+        // Best-effort transparent migration to encrypted envelope on read when writable.
+        let _ = write_atomic_unlocked(data, bot, &store, vault_key_override);
+    }
+    Ok(store)
+}
+
+pub(crate) fn load_checked(data: &Path, bot: &str) -> Result<BotKeysStore, String> {
+    load_checked_with_key_file(data, bot, None)
+}
+
+pub(crate) fn load(data: &Path, bot: &str) -> BotKeysStore {
+    match load_checked(data, bot) {
+        Ok(store) => store,
+        Err(why) => {
+            eprintln!("Browser Box keys load error for {bot}: {why}");
+            BotKeysStore::default()
+        }
+    }
 }
 
 fn update_store<R>(
@@ -491,20 +782,28 @@ fn update_store<R>(
     bot: &str,
     update: impl FnOnce(&mut BotKeysStore) -> Result<(bool, R), String>,
 ) -> Result<R, String> {
+    update_store_with_key_file(data, bot, None, update)
+}
+
+fn update_store_with_key_file<R>(
+    data: &Path,
+    bot: &str,
+    vault_key_override: Option<&Path>,
+    update: impl FnOnce(&mut BotKeysStore) -> Result<(bool, R), String>,
+) -> Result<R, String> {
     runtime::valid_bot(bot)?;
     let lock = store_lock(data, bot);
     let _guard = lock.lock().unwrap();
-    let mut store = load(data, bot);
+    let (mut store, was_legacy) = load_unlocked(data, bot, vault_key_override)?;
     let (changed, result) = update(&mut store)?;
-    if changed {
-        write_atomic(data, bot, &store).map_err(|e| format!("Could not save browser keys: {e}"))?;
+    if changed || was_legacy {
+        write_atomic_unlocked(data, bot, &store, vault_key_override)?;
     }
     Ok(result)
 }
 
 pub(crate) fn list_views(data: &Path, bot: &str) -> Result<KeysView, String> {
-    runtime::valid_bot(bot)?;
-    let store = load(data, bot);
+    let store = load_checked(data, bot)?;
     Ok(KeysView {
         passkeys: store.passkeys.iter().map(PasskeyView::from).collect(),
         totp: store.totp.iter().map(TotpView::from).collect(),
@@ -521,7 +820,11 @@ pub(crate) fn upsert_passkey(
         return Err("Passkey credential is missing required fields.".into());
     }
     update_store(data, bot, |store| {
-        if let Some(existing) = store.passkeys.iter_mut().find(|p| p.id == passkey.id) {
+        if let Some(existing) = store
+            .passkeys
+            .iter_mut()
+            .find(|p| credential_ids_match(&p.id, &passkey.id))
+        {
             let mut changed = false;
             if existing.sign_count < passkey.sign_count {
                 existing.sign_count = passkey.sign_count;
@@ -529,6 +832,10 @@ pub(crate) fn upsert_passkey(
             }
             if existing.user_name.is_none() && passkey.user_name.is_some() {
                 existing.user_name = passkey.user_name;
+                changed = true;
+            }
+            if existing.user_handle.is_none() && passkey.user_handle.is_some() {
+                existing.user_handle = passkey.user_handle;
                 changed = true;
             }
             return Ok((changed, false));
@@ -661,8 +968,7 @@ pub(crate) fn get_totp_code(
     bot: &str,
     totp_id: &str,
 ) -> Result<Option<TotpCodeView>, String> {
-    runtime::valid_bot(bot)?;
-    let store = load(data, bot);
+    let store = load_checked(data, bot)?;
     let Some(entry) = store.totp.iter().find(|t| t.id == totp_id) else {
         return Ok(None);
     };
@@ -691,8 +997,7 @@ pub(crate) fn lookup_totp_code_for_bot(
     bot: &str,
     issuer_or_id: Option<&str>,
 ) -> Result<TotpLookup, String> {
-    runtime::valid_bot(bot)?;
-    let store = load(data, bot);
+    let store = load_checked(data, bot)?;
     if store.totp.is_empty() {
         return Ok(TotpLookup::NoneConfigured);
     }
@@ -782,9 +1087,23 @@ struct PageSession {
 }
 
 enum PendingRequest {
-    AddVirtualAuth { session_id: String },
+    SetAutoAttach {
+        tried_without_filter: bool,
+    },
+    AddVirtualAuth {
+        session_id: String,
+    },
+    AddCredential {
+        session_id: String,
+        authenticator_id: String,
+        credential: StoredPasskey,
+        tried_without_user_name: bool,
+    },
     TypeTotp(oneshot::Sender<Result<(), String>>),
-    ProbeFocus { batch_id: u64, session_id: String },
+    ProbeFocus {
+        batch_id: u64,
+        session_id: String,
+    },
 }
 
 struct FocusProbeBatch {
@@ -851,17 +1170,30 @@ impl WebAuthnCoordinator {
         (id, msg)
     }
 
+    fn set_auto_attach_params(include_filter: bool) -> Value {
+        let mut params = json!({
+            "autoAttach": true,
+            "waitForDebuggerOnStart": false,
+            "flatten": true
+        });
+        if include_filter {
+            params["filter"] = json!([{"type": "page", "exclude": false}]);
+        }
+        params
+    }
+
     /// Initial CDP commands sent right after connecting to Chrome's browser-level WebSocket.
     pub(crate) fn on_connected(&mut self) -> Vec<Value> {
-        let (_, msg) = self.send_cmd(
+        let (id, msg) = self.send_cmd(
             None,
             "Target.setAutoAttach",
-            json!({
-                "autoAttach": true,
-                "waitForDebuggerOnStart": false,
-                "flatten": true,
-                "filter": [{"type": "page", "exclude": false}]
-            }),
+            Self::set_auto_attach_params(true),
+        );
+        self.pending.insert(
+            id,
+            PendingRequest::SetAutoAttach {
+                tried_without_filter: false,
+            },
         );
         vec![msg]
     }
@@ -886,6 +1218,7 @@ impl WebAuthnCoordinator {
         session_id: &str,
         authenticator_id: &str,
         cred: &StoredPasskey,
+        include_user_name: bool,
     ) -> Value {
         let mut credential = json!({
             "credentialId": cred.id,
@@ -897,17 +1230,31 @@ impl WebAuthnCoordinator {
         if let Some(uh) = cred.user_handle.as_deref().filter(|s| !s.is_empty()) {
             credential["userHandle"] = json!(uh);
         }
+        if include_user_name
+            && let Some(un) = cred.user_name.as_deref().filter(|s| !s.is_empty())
+        {
+            credential["userName"] = json!(un);
+        }
         self.known_replayed
             .entry(session_id.to_string())
             .or_default()
             .insert(cred.id.clone());
-        let (_, msg) = self.send_cmd(
+        let (id, msg) = self.send_cmd(
             Some(session_id),
             "WebAuthn.addCredential",
             json!({
                 "authenticatorId": authenticator_id,
                 "credential": credential
             }),
+        );
+        self.pending.insert(
+            id,
+            PendingRequest::AddCredential {
+                session_id: session_id.to_string(),
+                authenticator_id: authenticator_id.to_string(),
+                credential: cred.clone(),
+                tried_without_user_name: !include_user_name,
+            },
         );
         msg
     }
@@ -920,6 +1267,32 @@ impl WebAuthnCoordinator {
             && let Some(req) = self.pending.remove(&id)
         {
             match req {
+                PendingRequest::SetAutoAttach {
+                    tried_without_filter,
+                } => {
+                    if let Some(err) = msg.get("error") {
+                        if !tried_without_filter {
+                            let (rid, rmsg) = self.send_cmd(
+                                None,
+                                "Target.setAutoAttach",
+                                Self::set_auto_attach_params(false),
+                            );
+                            self.pending.insert(
+                                rid,
+                                PendingRequest::SetAutoAttach {
+                                    tried_without_filter: true,
+                                },
+                            );
+                            out.push(rmsg);
+                        } else {
+                            eprintln!(
+                                "Browser Box WebAuthn Target.setAutoAttach error for {}: {}",
+                                self.bot,
+                                err["message"].as_str().unwrap_or("unknown")
+                            );
+                        }
+                    }
+                }
                 PendingRequest::AddVirtualAuth { session_id } => {
                     if let Some(err) = msg.get("error") {
                         let retry = self
@@ -956,7 +1329,40 @@ impl WebAuthnCoordinator {
                         s.authenticator_id = Some(auth_id.clone());
                         let persisted = load(&self.data, &self.bot).passkeys;
                         for cred in &persisted {
-                            out.push(self.add_credential_msg(&session_id, &auth_id, cred));
+                            out.push(self.add_credential_msg(&session_id, &auth_id, cred, true));
+                        }
+                    }
+                }
+                PendingRequest::AddCredential {
+                    session_id,
+                    authenticator_id,
+                    credential,
+                    tried_without_user_name,
+                } => {
+                    if let Some(err) = msg.get("error") {
+                        let still_same_auth = self
+                            .sessions
+                            .get(&session_id)
+                            .and_then(|s| s.authenticator_id.as_deref())
+                            == Some(authenticator_id.as_str());
+                        let has_user_name = credential
+                            .user_name
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty());
+                        if !tried_without_user_name && has_user_name && still_same_auth {
+                            out.push(self.add_credential_msg(
+                                &session_id,
+                                &authenticator_id,
+                                &credential,
+                                false,
+                            ));
+                        } else if still_same_auth {
+                            eprintln!(
+                                "Browser Box WebAuthn addCredential error for {} ({}): {}",
+                                self.bot,
+                                credential.rp_id,
+                                err["message"].as_str().unwrap_or("unknown")
+                            );
                         }
                     }
                 }
@@ -1051,17 +1457,21 @@ impl WebAuthnCoordinator {
                     self.session_order.retain(|s| s != sid);
                     self.known_replayed.remove(sid);
                     let mut affected_batches = Vec::new();
-                    self.pending.retain(|_, req| {
-                        if let PendingRequest::ProbeFocus {
+                    self.pending.retain(|_, req| match req {
+                        PendingRequest::ProbeFocus {
                             batch_id,
                             session_id,
-                        } = req
-                            && session_id == sid
-                        {
+                        } if session_id == sid => {
                             affected_batches.push(*batch_id);
-                            return false;
+                            false
                         }
-                        true
+                        PendingRequest::AddVirtualAuth { session_id }
+                        | PendingRequest::AddCredential { session_id, .. }
+                            if session_id == sid =>
+                        {
+                            false
+                        }
+                        _ => true,
                     });
                     for batch_id in affected_batches {
                         if let Some(mut batch) = self.probes.remove(&batch_id) {
@@ -1081,10 +1491,10 @@ impl WebAuthnCoordinator {
                     return out;
                 };
                 if let Some(sid) = session_id
-                    && self
-                        .known_replayed
-                        .get(sid)
-                        .is_some_and(|set| set.contains(cred_id))
+                    && self.known_replayed.get(sid).is_some_and(|set| {
+                        set.contains(cred_id)
+                            || set.iter().any(|k| credential_ids_match(k, cred_id))
+                    })
                 {
                     return out;
                 }
@@ -1130,7 +1540,7 @@ impl WebAuthnCoordinator {
                             })
                             .collect();
                         for (other_sid, other_auth) in targets {
-                            out.push(self.add_credential_msg(&other_sid, &other_auth, &stored));
+                            out.push(self.add_credential_msg(&other_sid, &other_auth, &stored, true));
                         }
                     }
                     Ok(false) => {}
@@ -1363,6 +1773,13 @@ async fn connect_via_docker(runtime: &Runtime, box_name: &str) -> Result<CdpStre
     };
     let parsed: Value =
         serde_json::from_str(&first).map_err(|e| format!("CDP bridge bad greeting: {e}"))?;
+    if parsed.get("__bridge").and_then(Value::as_str) == Some("error") {
+        let detail = parsed
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        return Err(format!("CDP bridge failed to connect to Chrome: {detail}"));
+    }
     if parsed.get("__bridge").and_then(Value::as_str) != Some("ready") {
         return Err("CDP bridge failed to connect to Chrome.".into());
     }
@@ -1532,12 +1949,22 @@ pub(crate) fn spawn_authenticator(
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
     tokio::spawn(async move {
+        let mut last_connect_err: Option<String> = None;
         loop {
             let stream = tokio::select! {
                 _ = &mut stop_rx => return,
                 res = connector() => match res {
-                    Ok(s) => s,
-                    Err(_) => {
+                    Ok(s) => {
+                        if last_connect_err.take().is_some() {
+                            eprintln!("Browser Box WebAuthn CDP connected for {bot}.");
+                        }
+                        s
+                    }
+                    Err(why) => {
+                        if last_connect_err.as_deref() != Some(why.as_str()) {
+                            eprintln!("Browser Box WebAuthn CDP connect error for {bot}: {why}");
+                            last_connect_err = Some(why);
+                        }
                         tokio::select! {
                             _ = &mut stop_rx => return,
                             _ = tokio::time::sleep(RECONNECT_DELAY) => continue,

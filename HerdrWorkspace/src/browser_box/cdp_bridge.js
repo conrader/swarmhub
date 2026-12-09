@@ -6,6 +6,8 @@ const net = require("node:net");
 const crypto = require("node:crypto");
 
 const CDP_PORT = Number(process.env.CDP_PORT || 9222);
+const MAX_FRAME_BYTES = 67108864; // 64 MiB
+const MAX_HANDSHAKE_BYTES = 65536; // 64 KiB
 
 function getJsonVersion(port) {
   return new Promise((resolve, reject) => {
@@ -63,9 +65,11 @@ class WsParser {
   constructor(onMessage) {
     this.onMessage = onMessage;
     this.chunks = [];
+    this.offset = 0;
     this.total = 0;
     this.fragOp = null;
     this.fragParts = [];
+    this.fragTotal = 0;
   }
   push(chunk) {
     if (!chunk || chunk.length === 0) return;
@@ -73,22 +77,49 @@ class WsParser {
     this.total += chunk.length;
     this._drain();
   }
-  _peek() {
-    if (this.chunks.length === 1) return this.chunks[0];
-    const buf = Buffer.concat(this.chunks, this.total);
-    this.chunks = [buf];
-    return buf;
+  _byteAt(idx) {
+    let rem = idx + this.offset;
+    for (let i = 0; i < this.chunks.length; i++) {
+      const c = this.chunks[i];
+      if (rem < c.length) return c[rem];
+      rem -= c.length;
+    }
+    return 0;
   }
-  _consume(n) {
-    const rest = this._peek().subarray(n);
-    this.chunks = rest.length > 0 ? [rest] : [];
-    this.total = rest.length;
+  _readBytes(n) {
+    const first = this.chunks[0];
+    const avail = first.length - this.offset;
+    if (avail >= n) {
+      const out = first.subarray(this.offset, this.offset + n);
+      this.offset += n;
+      this.total -= n;
+      if (this.offset === first.length) {
+        this.chunks.shift();
+        this.offset = 0;
+      }
+      return out;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let copied = 0;
+    while (copied < n) {
+      const head = this.chunks[0];
+      const headAvail = head.length - this.offset;
+      const take = Math.min(n - copied, headAvail);
+      head.copy(out, copied, this.offset, this.offset + take);
+      copied += take;
+      this.offset += take;
+      this.total -= take;
+      if (this.offset === head.length) {
+        this.chunks.shift();
+        this.offset = 0;
+      }
+    }
+    return out;
   }
   _drain() {
     while (this.total >= 2) {
-      const buf = this._peek();
-      const b0 = buf[0];
-      const b1 = buf[1];
+      const b0 = this._byteAt(0);
+      const b1 = this._byteAt(1);
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
@@ -96,12 +127,15 @@ class WsParser {
       let pos = 2;
       if (len === 126) {
         if (this.total < 4) return;
-        len = buf.readUInt16BE(2);
+        len = (this._byteAt(2) << 8) | this._byteAt(3);
         pos = 4;
       } else if (len === 127) {
         if (this.total < 10) return;
-        const big = buf.readBigUInt64BE(2);
-        if (big > 67108864n) {
+        let big = 0n;
+        for (let i = 2; i < 10; i++) {
+          big = (big << 8n) | BigInt(this._byteAt(i));
+        }
+        if (big > BigInt(MAX_FRAME_BYTES)) {
           this.onMessage({ opcode: 0x8, payload: Buffer.alloc(0) });
           return;
         }
@@ -111,16 +145,16 @@ class WsParser {
       const maskLen = masked ? 4 : 0;
       const totalLen = pos + maskLen + len;
       if (this.total < totalLen) return;
+      const frame = this._readBytes(totalLen);
       let payload;
       if (masked) {
-        const key = buf.subarray(pos, pos + 4);
+        const key = frame.subarray(pos, pos + 4);
         payload = Buffer.allocUnsafe(len);
         const start = pos + 4;
-        for (let i = 0; i < len; i++) payload[i] = buf[start + i] ^ key[i & 3];
+        for (let i = 0; i < len; i++) payload[i] = frame[start + i] ^ key[i & 3];
       } else {
-        payload = Buffer.from(buf.subarray(pos, pos + len));
+        payload = Buffer.from(frame.subarray(pos, pos + len));
       }
-      this._consume(totalLen);
       if (opcode >= 0x8) {
         this.onMessage({ opcode, payload });
         continue;
@@ -131,14 +165,24 @@ class WsParser {
         } else {
           this.fragOp = opcode;
           this.fragParts = [payload];
+          this.fragTotal = payload.length;
         }
       } else if (this.fragOp !== null) {
+        this.fragTotal += payload.length;
+        if (this.fragTotal > MAX_FRAME_BYTES) {
+          this.fragOp = null;
+          this.fragParts = [];
+          this.fragTotal = 0;
+          this.onMessage({ opcode: 0x8, payload: Buffer.alloc(0) });
+          return;
+        }
         this.fragParts.push(payload);
         if (fin) {
-          const full = Buffer.concat(this.fragParts);
+          const full = Buffer.concat(this.fragParts, this.fragTotal);
           const op = this.fragOp;
           this.fragOp = null;
           this.fragParts = [];
+          this.fragTotal = 0;
           this.onMessage({ opcode: op, payload: full });
         }
       }
@@ -192,7 +236,12 @@ function connectWs(port, urlPath) {
     const onData = (chunk) => {
       headBuf = Buffer.concat([headBuf, chunk]);
       const idx = headBuf.indexOf("\r\n\r\n");
-      if (idx < 0) return;
+      if (idx < 0) {
+        if (headBuf.length > MAX_HANDSHAKE_BYTES) {
+          return fail(new Error("WebSocket upgrade response headers too large"));
+        }
+        return;
+      }
       const firstLine = headBuf.subarray(0, idx).toString("utf8").split("\r\n")[0] || "";
       if (!firstLine.includes(" 101 ")) {
         return fail(new Error(`WebSocket upgrade failed: ${firstLine}`));
@@ -216,17 +265,22 @@ async function main() {
     Number(wsUrl.port || CDP_PORT),
     wsUrl.pathname + wsUrl.search,
   );
-  const shutdown = () => {
+  let shuttingDown = false;
+  const shutdown = (code = 0) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     try { socket.destroy(); } catch {}
-    process.exit(0);
+    process.exit(code);
   };
+  process.stdout.on("error", () => shutdown(0));
+  process.stdin.on("error", () => shutdown(0));
   const parser = new WsParser(({ opcode, payload }) => {
     if (opcode === 0x9) {
       if (!socket.destroyed) socket.write(encodeWsFrame(payload, 0xa, true));
       return;
     }
     if (opcode === 0x8) {
-      shutdown();
+      shutdown(0);
       return;
     }
     if (opcode === 0x1) {
@@ -234,8 +288,13 @@ async function main() {
     }
   });
   socket.on("data", (c) => parser.push(c));
-  socket.on("close", shutdown);
-  socket.on("error", () => process.exit(1));
+  socket.on("close", () => shutdown(0));
+  socket.on("error", (err) => {
+    try {
+      process.stderr.write((err && err.message ? err.message : String(err)) + "\n");
+    } catch {}
+    shutdown(1);
+  });
   if (leftover && leftover.length > 0) parser.push(leftover);
 
   process.stdout.write('{"__bridge":"ready"}\n');
@@ -253,10 +312,16 @@ async function main() {
       }
     }
   });
-  process.stdin.on("end", shutdown);
+  process.stdin.on("end", () => shutdown(0));
 }
 
 main().catch((err) => {
-  process.stderr.write((err && err.message ? err.message : String(err)) + "\n");
+  const message = err && err.message ? err.message : String(err);
+  try {
+    process.stdout.write(JSON.stringify({ __bridge: "error", message }) + "\n");
+  } catch {}
+  try {
+    process.stderr.write(message + "\n");
+  } catch {}
   process.exit(1);
 });
