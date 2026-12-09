@@ -23,7 +23,7 @@ import SwiftUI
         max(viewportHeight * 1.5, 1000)
     }
 
-    private struct PendingAnchor {
+    struct PendingAnchor {
         let rowID: UUID
         var oldMinY: CGFloat
         /// A newly mounted row whose presence in `frames.rows` proves the updated range has laid out.
@@ -96,7 +96,7 @@ import SwiftUI
     private var waitingForRow: UUID?
     /// The revision whose destination is already scrolled to, in the layout that measured it.
     private var placed: Int?
-    private var pendingAnchor: PendingAnchor?
+    private(set) var pendingAnchor: PendingAnchor?
     private var proxy: (any ChatScrolling)?
     private weak var scrollAdjuster: (any ChatScrollOffsetAdjusting)?
     private weak var scrollObserver: ChatScrollObserverNSView?
@@ -120,15 +120,7 @@ import SwiftUI
     /// `rows`: the shown messages, in `order`; their text sizes the opening page.
     func show(_ id: UUID, order: [UUID], model: ChatScrollModel, rows: [ChatMessage] = [], revision: Int? = nil) {
         if conversation != id {
-            openingExpandTask?.cancel()
-            openingExpandTask = nil
-            scrollSettleTask?.cancel()
-            scrollSettleTask = nil
-            deferredLayoutTask?.cancel()
-            deferredLayoutTask = nil
-            inLiveScroll = false
-            isActivelyScrolling = false
-            rowRegistry.isActivelyScrolling = false
+            resetTransientScrollState()
             self.order = order
             self.historyRevision = revision
             self.shownCountForArrived = order.count
@@ -357,6 +349,7 @@ import SwiftUI
     /// a page transition or prepend is still settling; during normal scrolling and smooth early
     /// prefetch, returns `false` so native macOS inertia glides uninterrupted.
     func handleScrollWheel(delta: CGFloat, isMomentum: Bool) -> Bool {
+        guard isPoolActive else { return false }
         if abs(delta) > 0.01 {
             noteScrollActivity()
         }
@@ -370,7 +363,10 @@ import SwiftUI
     /// True only for momentum wheel events arriving at a hard buffer seam while the viewport is
     /// unsettled or awaiting anchor compensation for an in-flight batch load.
     func shouldSuppressMomentum(delta: CGFloat, isMomentum: Bool) -> Bool {
-        guard isMomentum, visible.height > 0 else { return false }
+        guard isPoolActive, isMomentum, visible.height > 0 else { return false }
+        if let pending = pendingAnchor, Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
+            pendingAnchor = nil
+        }
         let awaitingLayout = !settled || pendingAnchor != nil
         guard awaitingLayout else { return false }
         let canEarlier = scrollObserver != nil ? mountedRange.lowerBound > 0 : hasEarlier
@@ -1293,13 +1289,41 @@ import SwiftUI
         return true
     }
 
+    private func resetTransientScrollState() {
+        cancelOpeningExpansion()
+        scrollSettleTask?.cancel()
+        scrollSettleTask = nil
+        deferredLayoutTask?.cancel()
+        deferredLayoutTask = nil
+        inLiveScroll = false
+        isActivelyScrolling = false
+        rowRegistry.isActivelyScrolling = false
+        pendingAnchor = nil
+        isAdjustingScroll = false
+    }
+
+    private func resyncScrollAttachmentAndLayout() {
+        if let scrollObserver {
+            scrollObserver.syncObservation()
+            scrollObserver.needsLayout = true
+        }
+        if let scrollView = observedScrollView ?? scrollObserver?.enclosingScrollView {
+            scrollAdjuster = scrollView
+            scrollView.contentView.needsLayout = true
+            scrollView.documentView?.needsLayout = true
+            scrollView.layoutSubtreeIfNeeded()
+        }
+        scrollGeometryChanged(source: .layout)
+    }
+
     func setPoolActive(_ active: Bool) {
         guard isPoolActive != active else { return }
         isPoolActive = active
         if active {
+            resyncScrollAttachmentAndLayout()
             scheduleOpeningExpansionIfNeeded()
         } else {
-            cancelOpeningExpansion()
+            resetTransientScrollState()
         }
     }
 
@@ -1311,14 +1335,16 @@ import SwiftUI
             if delta > 0 {
                 shownCountForArrived = order.count
                 arrived(delta, follow: follow)
+                resyncScrollAttachmentAndLayout()
                 return
             }
         }
+        resyncScrollAttachmentAndLayout()
         if follow, model.follows(conversation) {
             if hasLater || destination != .latest {
                 latest()
             } else if visible.height > 0, visible.bottom.map({ $0 > visible.height + Self.bottomTolerance }) == true {
-                proxy?.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
+                scrollToBottomInAppKitOrProxy()
             }
         }
     }

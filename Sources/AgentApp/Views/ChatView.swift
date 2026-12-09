@@ -272,6 +272,7 @@ struct PooledChatView: View {
             .background {
                 PooledChatActiveObserver(activeBox: activeBox, envHostActive: envHostActive) { active in
                     viewport.setPoolActive(active)
+                    selection.setPoolActive(active)
                     if active {
                         let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
                         viewport.syncForPoolReveal(order: queue.order, model: store.chatScroll, rows: queue.transcript, revision: bot.historyRevision, follow: !selection.characters.holdsScroll)
