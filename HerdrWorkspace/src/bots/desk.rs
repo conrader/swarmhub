@@ -107,6 +107,9 @@ pub(crate) async fn answer(
         Ask::Gcal { command } => {
             crate::gcal_integration::bot_command_async(w, key, *command).await
         }
+        Ask::Gdrive { command } => {
+            crate::gdrive_integration::bot_command_async(w, key, command).await
+        }
         Ask::Park { command } => {
             let w = w.clone();
             let key = key.to_owned();
@@ -150,7 +153,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
              WHERE l.launch_key=?1 AND o.bot=?2 AND o.id=?3",
             params![key, bot.id, id], |r| r.get(0),
         ).optional()?.ok_or_else(|| "No such delivery for this launch.".into()),
-        Ask::FinalStatus { .. } | Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } | Ask::Park { .. } | Ask::Job { .. } | Ask::JobReview { .. } | Ask::Gcal { .. } => Err(UNKNOWN_BOT.into()),
+        Ask::FinalStatus { .. } | Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } | Ask::Park { .. } | Ask::Job { .. } | Ask::JobReview { .. } | Ask::Gcal { .. } | Ask::Gdrive { .. } => Err(UNKNOWN_BOT.into()),
         Ask::Send { kind, to, text, options } => match rules::Kind::parse(&kind) {
             Some(kind) => {
                 let task = rules::newest_task(ctx.db, key, None)?;
@@ -2148,13 +2151,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let auto = w.history.db().ok()
         .and_then(|db| crate::bot_agent_settings::for_bot(&db, &bot.id).ok())
         .map_or(crate::bot_agent_settings::Autonomy::Careful, |settings| settings.effective_autonomy());
-    let mut prefix = if unread {
-        let others = w
-            .history
-            .db()
-            .ok()
-            .and_then(|db| super::all(&db).ok())
-            .unwrap_or_default();
+    let (mut prefix, dynamic_note) = if unread {
         let connected_ais = w
             .core
             .templates()
@@ -2164,17 +2161,19 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
                 crate::runtimes::Catalog::load(w.history.file()).connected_programs(&templates)
             })
             .unwrap_or_default();
-        format!(
-            "{}\n\n",
-            notes::standing(
-                &bot,
-                &others,
-                &super::command(),
-                w.fleet_authority().configured().is_ok(),
-                auto,
-                &connected_ais,
-                &w.history.db().ok().and_then(|db| super::missions::standing(&db, &bot).ok()).unwrap_or_default(),
+        let dynamic_note = super::launch_dynamic_note(w, &bot.agent_name).ok().flatten();
+        (
+            format!(
+                "{}\n\n",
+                notes::standing(
+                    &bot,
+                    &super::command(),
+                    w.fleet_authority().configured().is_ok(),
+                    auto,
+                    &connected_ais,
+                ),
             ),
+            dynamic_note,
         )
     // A session from before the standing operational approvals reads them once. A bot that does not ask at
     // all is not given a list of when to ask.
@@ -2187,9 +2186,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             |row| row.get::<_, bool>(0),
         ).unwrap_or(false)
     }) {
-        format!("{}\n\n", crate::command_reviewer::OPERATIONAL_APPROVAL.trim())
+        (format!("{}\n\n", crate::command_reviewer::OPERATIONAL_APPROVAL.trim()), None)
     } else {
-        String::new()
+        (String::new(), None)
     };
     // An agent the app started ahead of its first message has read nothing yet: the app sends a bot's
     // instructions with the person's first message. When the workspace is first to write, it sends them.
@@ -2293,6 +2292,14 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         Err(_) => return Outcome::Later,
     };
     sent_full_notes &= full;
+    if let Some(dynamic) = dynamic_note.as_deref().filter(|_| sent_full_notes) {
+        let candidate = notes::append_dynamic(&text, dynamic);
+        if crate::core::validate_task(&candidate).is_ok()
+            && warm::task_fits(&w.history, &key, &candidate).unwrap_or(false)
+        {
+            text = candidate;
+        }
+    }
     let Ok((record, _)) = w
         .history
         .start_task(&hello.core.id, &agent, &text, None, false, &[])
@@ -3283,7 +3290,11 @@ mod tests {
         let auto = crate::bot_agent_settings::Autonomy::Balanced;
         let body = "data ".repeat(480);
         let roster = vec![testing::bot(&history, "B"); 200];
-        let full = notes::standing(&bot, &roster, "agent", true, auto, &[], &"context ".repeat(2100));
+        let full = format!(
+            "{}\n\n{}",
+            notes::standing(&bot, "agent", true, auto, &[]),
+            notes::dynamic_context(&bot, &roster, "agent", None, &"context ".repeat(2100)),
+        );
         for request in [notes::ask("agent", "B", 2, &body, &Default::default()),
                         notes::checkin("agent", 1, &body, None, now(), chrono_tz::UTC)] {
             let (text, all) = first_outbox_task(&history, &key, full.clone(), &request, 1,
@@ -3320,8 +3331,11 @@ mod tests {
         let auto = crate::bot_agent_settings::Autonomy::Balanced;
         let request = notes::checkin("swarmhub-herdr", 17, &"📚".repeat(1000),
             Some("every hour"), now(), chrono_tz::UTC);
-        let standing = notes::standing(&bot, &[], "swarmhub-herdr", true, auto, &[],
-            &"Mission context. ".repeat(200));
+        let standing = format!(
+            "{}\n\n{}",
+            notes::standing(&bot, "swarmhub-herdr", true, auto, &[]),
+            notes::dynamic_context(&bot, &[], "swarmhub-herdr", None, &"Mission context. ".repeat(200)),
+        );
         // A pre-existing agent needs the user's instructions inline. A warm launch
         // applies them later, inside a JSON envelope that the raw task budget cannot see.
         for inline in [true, false] {

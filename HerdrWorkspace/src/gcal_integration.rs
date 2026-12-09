@@ -2643,7 +2643,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, crate::history::latest_version());
-        assert!(version >= 131);
+        assert!(version >= 135);
 
         let ts = now();
         db.execute(
@@ -3091,17 +3091,24 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // Unauthenticated GET /api/integrations/gcal/oauth/callback is allowed through middleware (browser redirect).
-        let cb = client
-            .get(format!("{base}/api/integrations/gcal/oauth/callback?state=invalid&code=abc"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(cb.status(), StatusCode::OK);
-        assert_eq!(
-            cb.headers().get("referrer-policy").and_then(|v| v.to_str().ok()),
-            Some("no-referrer")
-        );
+        // Unauthenticated GET to both the unified /api/integrations/google/oauth/callback
+        // and legacy /api/integrations/gcal/oauth/callback are allowed through middleware (browser redirect).
+        for callback_path in [
+            "/api/integrations/google/oauth/callback",
+            "/api/integrations/gcal/oauth/callback",
+        ] {
+            let cb = client
+                .get(format!("{base}{callback_path}?state=invalid&code=abc"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cb.status(), StatusCode::OK, "path {callback_path}");
+            assert_eq!(
+                cb.headers().get("referrer-policy").and_then(|v| v.to_str().ok()),
+                Some("no-referrer"),
+                "path {callback_path}"
+            );
+        }
 
         // Authenticated GET /api/integrations/gcal/accounts returns metadata and NEVER leaks tokens or vault keys.
         let resp = client
@@ -3117,6 +3124,10 @@ mod tests {
         assert!(!body_text.contains("vault_token_key"));
         let listed: Value = serde_json::from_str(&body_text).unwrap();
         assert_eq!(listed["oauth_configured"], true);
+        assert_eq!(
+            listed["redirect_uri"],
+            format!("{base}/api/integrations/google/oauth/callback")
+        );
         assert_eq!(listed["accounts"][0]["email"], "op@example.com");
 
         // Toggle, patch, put grants, and delete all work with operator auth + Origin.

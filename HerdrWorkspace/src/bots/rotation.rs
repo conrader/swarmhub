@@ -13,11 +13,11 @@ const HANDOFF_MAX_BYTES: usize = 5_600;
 /// Cap per individual turn so one long reply cannot crowd out surrounding recent decisions.
 const ENTRY_MAX_BYTES: usize = 1_400;
 const RECENT_LIMIT: i64 = 32;
-/// Proactive ceiling on context rotation so main bots rotate before hitting 250k+ bloated context
+/// Proactive ceiling on context rotation so main bots rotate before hitting bloated context
 /// even when persisted workspace settings carry a higher legacy threshold.
-pub(crate) const PROACTIVE_CONTEXT_CEILING_TOKENS: i64 = 200_000;
+pub(crate) const PROACTIVE_CONTEXT_CEILING_TOKENS: i64 = 150_000;
 /// Proactive ceiling on idle context rotation threshold.
-pub(crate) const PROACTIVE_IDLE_CONTEXT_CEILING_TOKENS: i64 = 180_000;
+pub(crate) const PROACTIVE_IDLE_CONTEXT_CEILING_TOKENS: i64 = 130_000;
 /// Age threshold (20 minutes) after which stale `session_active_task` rows for ended or idle
 /// launches are cleaned up automatically.
 pub(crate) const STALE_ACTIVE_TASK_MS: i64 = 20 * 60 * 1_000;
@@ -81,22 +81,26 @@ fn due(
           AND NOT EXISTS(SELECT 1 FROM bot_context_rotations WHERE launch=j.id)",
         params![key, core, agent.address, agent.created_ms], |r| r.get::<_,Option<i64>>(0)).optional()?.flatten()
     else { return Ok(None); };
+    let Who::Bot(bot) = super::of_launch(db, key)? else {
+        return Ok(None);
+    };
+    if bot.sleeping {
+        return Ok(None);
+    }
+    let per_bot = crate::bot_agent_settings::for_bot(db, &bot.id)?;
     let idle_cutoff =
         now.saturating_sub((set.auto_rotate_idle_seconds as i64).saturating_mul(1000));
-    let context_limit = effective_context_limit(set);
-    let idle_context_limit = effective_idle_context_limit(set);
+    let context_limit = per_bot
+        .context_rotation_tokens
+        .map_or_else(|| effective_context_limit(set), |n| n.min(PROACTIVE_CONTEXT_CEILING_TOKENS));
+    let idle_context_limit =
+        effective_idle_context_limit(set).min(context_limit.saturating_mul(9) / 10);
     if tokens < context_limit
         && !(tokens >= idle_context_limit
             && agent
                 .status_ms
                 .is_some_and(|ms| ms > 0 && ms <= idle_cutoff))
     {
-        return Ok(None);
-    }
-    let Who::Bot(bot) = super::of_launch(db, key)? else {
-        return Ok(None);
-    };
-    if bot.sleeping {
         return Ok(None);
     }
     // Pending outbox rows wait for the rotated fresh session; only active typing blocks rollover.
@@ -124,8 +128,17 @@ pub(crate) fn stage_handoff(
     let Some(text) = handoff(db, bot).map_err(StoreError::from)? else {
         return Ok(None);
     };
+    const STAGED_MAX_BYTES: usize = 6 * 1024;
     let full = match super::memory::compact_for_launch(db, bot).map_err(StoreError::from)? {
-        Some(mem) => format!("{mem}\n\n{text}"),
+        Some(mem) if mem.len() + 2 + text.len() <= STAGED_MAX_BYTES => format!("{mem}\n\n{text}"),
+        Some(mem) => {
+            let budget = STAGED_MAX_BYTES.saturating_sub(mem.len() + 2);
+            if budget >= 512 {
+                format!("{mem}\n\n{}", clip_bytes(&text, budget))
+            } else {
+                text
+            }
+        }
         None => text,
     };
     let file = crate::groups::Upload {
@@ -224,7 +237,7 @@ fn strip_carry_over(text: &str) -> &str {
     text
 }
 
-fn sanitize_task(raw: &str, bot_instructions: &str) -> String {
+pub(super) fn sanitize_task(raw: &str, bot_instructions: &str) -> String {
     let unwrapped = unwrap_launch_json(raw);
     let without_profile = crate::person_profile::strip_prompt_context(unwrapped);
     let s = strip_standing_instructions(without_profile.trim(), bot_instructions);
@@ -249,12 +262,15 @@ fn sanitize_task(raw: &str, bot_instructions: &str) -> String {
                 continue;
             }
         }
-        if trimmed.starts_with(crate::warm::NOTE_LEAD) {
+        if trimmed.starts_with(crate::warm::NOTE_LEAD)
+            || trimmed.starts_with(notes::DYNAMIC_LEAD)
+        {
             skipping_notes = true;
             continue;
         }
         if trimmed == crate::command_reviewer::OPERATIONAL_APPROVAL.trim()
             || trimmed.starts_with(RELEASE_NOTE_LEAD)
+            || trimmed.starts_with("[Bot Memory:")
             || trimmed.starts_with("SwarmHub team commands: use swarmhub-herdr bot list to find peers,")
             || trimmed.starts_with("Page drafts for review: For release notes or Pages awaiting review,")
         {
@@ -603,8 +619,10 @@ mod tests {
         let mut high = Settings::default();
         high.auto_rotate_context_tokens = 350_000;
         high.auto_rotate_idle_context_tokens = 260_000;
-        assert_eq!(effective_context_limit(&high), PROACTIVE_CONTEXT_CEILING_TOKENS);
-        assert_eq!(effective_idle_context_limit(&high), PROACTIVE_IDLE_CONTEXT_CEILING_TOKENS);
+        assert_eq!(PROACTIVE_CONTEXT_CEILING_TOKENS, 150_000);
+        assert_eq!(PROACTIVE_IDLE_CONTEXT_CEILING_TOKENS, 130_000);
+        assert_eq!(effective_context_limit(&high), 150_000);
+        assert_eq!(effective_idle_context_limit(&high), 130_000);
 
         let default_set = Settings::default();
         assert_eq!(effective_context_limit(&default_set), 100_000);
@@ -615,7 +633,7 @@ mod tests {
         let k_idle = super::super::testing::session(&history, "Infra", "t2");
         let k_working = super::super::testing::session(&history, "Comms", "t3");
         let db = history.db().unwrap();
-        let now_ms = 5_000_000_i64;
+        let now_ms = 100_000_000_i64;
         let old_ms = now_ms - STALE_ACTIVE_TASK_MS - 60_000;
         let fresh_ms = now_ms - 5 * 60_000;
 
@@ -639,10 +657,10 @@ mod tests {
         )
         .unwrap();
 
-        // Also verify due() triggers at 200k even when persisted settings specify 350k.
+        // Also verify due() triggers at 150k active (and 130k idle) even when persisted settings specify 350k/260k.
         db.execute(
             "UPDATE journal SET session_usage=?1 WHERE launch_key=?2",
-            params![r#"{"context_tokens":200000,"total_tokens":500000}"#, k_idle],
+            params![r#"{"context_tokens":150000,"total_tokens":500000}"#, k_idle],
         )
         .unwrap();
         let idle_terminal: Terminal = serde_json::from_value(serde_json::json!({
@@ -656,6 +674,26 @@ mod tests {
         }))
         .unwrap();
         assert!(due(&db, "core", &idle_terminal, &k_idle, &high, now_ms).unwrap().is_some());
+
+        // 130k triggers when idle past auto_rotate_idle_seconds, but not when freshly idle.
+        db.execute(
+            "UPDATE journal SET session_usage=?1 WHERE launch_key=?2",
+            params![r#"{"context_tokens":130000,"total_tokens":400000}"#, k_idle],
+        )
+        .unwrap();
+        assert!(due(&db, "core", &idle_terminal, &k_idle, &high, now_ms).unwrap().is_none());
+        let long_idle_ms = now_ms - (high.auto_rotate_idle_seconds as i64) * 1000 - 1000;
+        let long_idle_terminal: Terminal = serde_json::from_value(serde_json::json!({
+            "address": "t2",
+            "created_ms": 42,
+            "name": "infra-infra",
+            "state": "live",
+            "status": {"state": "idle", "app": "antigravity", "msg": ""},
+            "status_ms": long_idle_ms,
+            "labels": {"swarmhub.launch": k_idle}
+        }))
+        .unwrap();
+        assert!(due(&db, "core", &long_idle_terminal, &k_idle, &high, now_ms).unwrap().is_some());
 
         // Only k_working is actively working; k_ended (ended) and k_idle (idle) >20m are cleaned up.
         let mut live_working = HashSet::new();
@@ -679,5 +717,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cleanup_stale_active_tasks(&db, &live_working, now_ms).unwrap(), 0);
+    }
+
+    #[test]
+    fn per_bot_context_rotation_override_triggers_at_custom_limit_and_scales_idle_limit() {
+        let (_dir, history) = super::super::testing::journal(&["Jarvis", "Infra"]);
+        let k_jarvis = super::super::testing::session(&history, "Jarvis", "t1");
+        let db = history.db().unwrap();
+        let jarvis_id = super::super::testing::id_of("Jarvis");
+        let set = Settings::default(); // 100k active / 90k idle
+        let now_ms = 100_000_000_i64;
+        let long_idle_ms = now_ms - (set.auto_rotate_idle_seconds as i64) * 1000 - 1_000;
+
+        db.execute(
+            "INSERT INTO bot_agent_settings(bot,context_rotation_tokens,auto_mode) VALUES(?1,50000,1)",
+            [&jarvis_id],
+        )
+        .unwrap();
+
+        let make_terminal = |status_ms: i64| -> Terminal {
+            serde_json::from_value(serde_json::json!({
+                "address": "t1",
+                "created_ms": 42,
+                "name": "jarvis-jarvis",
+                "state": "live",
+                "status": {"state": "idle", "app": "antigravity", "msg": ""},
+                "status_ms": status_ms,
+                "labels": {"swarmhub.launch": k_jarvis}
+            }))
+            .unwrap()
+        };
+        let set_tokens = |tokens: i64| {
+            db.execute(
+                "UPDATE journal SET session_usage=?1 WHERE launch_key=?2",
+                params![format!(r#"{{"context_tokens":{tokens},"total_tokens":{tokens}}}"#), k_jarvis],
+            )
+            .unwrap();
+        };
+
+        // Below both 50k active and 45k idle (90% of 50k): does not trigger even when long-idle.
+        set_tokens(44_999);
+        assert!(due(&db, "core", &make_terminal(long_idle_ms), &k_jarvis, &set, now_ms).unwrap().is_none());
+
+        // At 45k (90% of 50k): triggers when long-idle, does not trigger when freshly idle.
+        set_tokens(45_000);
+        assert!(due(&db, "core", &make_terminal(now_ms), &k_jarvis, &set, now_ms).unwrap().is_none());
+        assert!(due(&db, "core", &make_terminal(long_idle_ms), &k_jarvis, &set, now_ms).unwrap().is_some());
+
+        // At 49,999 freshly idle: still below 50k active limit.
+        set_tokens(49_999);
+        assert!(due(&db, "core", &make_terminal(now_ms), &k_jarvis, &set, now_ms).unwrap().is_none());
+
+        // At 50,000 freshly idle: triggers immediately via per-bot override even though workspace default is 100k.
+        set_tokens(50_000);
+        assert!(due(&db, "core", &make_terminal(now_ms), &k_jarvis, &set, now_ms).unwrap().is_some());
     }
 }

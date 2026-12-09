@@ -26,5 +26,5 @@ CREATE TABLE IF NOT EXISTS gcal_bot_grants (
 CREATE INDEX IF NOT EXISTS gcal_bot_grants_by_bot
     ON gcal_bot_grants(bot_name, account_id);
 
-PRAGMA user_version = 131;
+PRAGMA user_version = 135;
 COMMIT;

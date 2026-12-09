@@ -30,6 +30,10 @@ pub(crate) struct Wanted {
     pub(crate) branch: Option<String>,
 }
 
+/// Static worktree rules placed in the shared helper prompt prefix before `Task: {task}` so
+/// per-helper worktree hashes do not invalidate cross-helper prompt caching.
+pub(crate) const RULES: &str = "You work in your own git worktree, so other helpers working at the same time never touch your files. You start in the repository's top folder. Create your assigned worktree folder and branch first (details at the end of this prompt), then work only inside that worktree; if git refuses, say so in your final answer and stop. To keep the folder out of `git status`, add the line `/.swarmhub-worktrees/` to the file `$(git rev-parse --git-common-dir)/info/exclude` if it is not there. Commit your work on your assigned branch; do not switch branches, push or merge, and never use `git stash` (every worktree shares it). Run at most 2 release builds at once on this machine. Before your final answer: if you committed nothing and `git status --porcelain` in your worktree shows nothing, go back to the top folder and remove your worktree and branch; otherwise keep both and name the branch and the folder in your answer.";
+
 /// The worktree a helper is to make for itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
@@ -50,13 +54,20 @@ impl Plan {
         format!("{FOLDER}/{}", self.dir)
     }
 
-    /// What the helper is told to do first and last. Branch and folder hold only `[A-Za-z0-9._/-]`, so the
-    /// commands need no quoting.
-    pub(crate) fn brief(&self) -> String {
+    /// Per-helper dynamic worktree dir/branch commands appended AFTER `Task: {task}` so unique
+    /// worktree hashes do not break the helper prompt prefix. Branch and folder hold only
+    /// `[A-Za-z0-9._/-]`, so the commands need no quoting.
+    pub(crate) fn assignment(&self) -> String {
         let (dir, branch) = (self.relative(), &self.branch);
         format!(
-            "You work in your own git worktree, so other helpers working at the same time never touch your files. You start in the repository's top folder. First run `git worktree add {dir} -b {branch}`, then work only in {dir}; if git refuses, say so in your final answer and stop. To keep the folder out of `git status`, add the line `/{FOLDER}/` to the file `$(git rev-parse --git-common-dir)/info/exclude` if it is not there. Commit your work on {branch}; do not switch branches, push or merge, and never use `git stash` (every worktree shares it). Run at most 2 release builds at once on this machine. Before your final answer: if you committed nothing and `git status --porcelain` in {dir} shows nothing, go back to the top folder and run `git worktree remove {dir} && git branch -D {branch}`; otherwise keep both and name the branch and the folder in your answer."
+            "Worktree assignment: First run `git worktree add {dir} -b {branch}`, then work only in {dir}. Commit your work on {branch}. Before your final answer: if you committed nothing and `git status --porcelain` in {dir} shows nothing, go back to the top folder and run `git worktree remove {dir} && git branch -D {branch}`; otherwise keep both and name the branch and the folder in your answer."
         )
+    }
+
+    /// Combined static rules + dynamic assignment (kept for tests/callers needing the full text).
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn brief(&self) -> String {
+        format!("{RULES} {}", self.assignment())
     }
 }
 

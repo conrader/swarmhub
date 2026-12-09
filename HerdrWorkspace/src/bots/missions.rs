@@ -1738,9 +1738,13 @@ mod tests {
         f.at(NOON, |ctx| {
             let mission = live(ctx.db, &chief.id)?.unwrap();
             for _ in 0..20 { log(ctx, &mission, "note", &"📚".repeat(180))?; }
-            let note = notes::standing(&chief, &super::super::all(ctx.db)?, ctx.cmd, true,
-                crate::bot_agent_settings::Autonomy::Balanced, &[], &standing(ctx.db, &chief)?);
-            assert!(note.contains("Your standing mission") && note.contains("chief of staff"));
+            let note = notes::standing(&chief, ctx.cmd, true,
+                crate::bot_agent_settings::Autonomy::Balanced, &[]);
+            let dyn_note = notes::dynamic_context(&chief, &super::super::all(ctx.db)?, ctx.cmd, None,
+                &standing(ctx.db, &chief)?);
+            assert!(dyn_note.contains("Your standing mission") && dyn_note.contains("chief of staff"));
+            // Matches desk::deliver: standing notes form the static Turn-1 prefix; volatile dynamic_context
+            // is appended at the tail only when room remains.
             let prefix = notes::instructed(&"x".repeat(1000), &format!("{note}\n\n"));
             let token = token();
             let full = mission.request(ctx, &chief, &token, REQUEST_BYTES)?;

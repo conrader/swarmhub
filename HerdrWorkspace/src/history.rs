@@ -1232,6 +1232,10 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-browser-chrome-cleanup.sql"),
         include_str!("migrate-note-archive-purge.sql"),
         include_str!("migrate-helper-chain-review.sql"),
+        include_str!("migrate-context-rotation.sql"),
+        include_str!("migrate-note-events.sql"),
+        include_str!("migrate-gmail-integration.sql"),
+        include_str!("migrate-gdrive-integration.sql"),
         include_str!("migrate-gcal-integration.sql"),
     ]
 }
@@ -1397,6 +1401,17 @@ pub(crate) fn migrate(
             if has_chain_review_base {
                 let idempotent = script.replace("ALTER TABLE helpers ADD COLUMN chain_review_base TEXT;\n", "");
                 db.execute_batch(&idempotent)?;
+            } else {
+                db.execute_batch(script)?;
+            }
+        } else if target == 131 {
+            let has_context_rotation_tokens: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bot_agent_settings') WHERE name = 'context_rotation_tokens')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_context_rotation_tokens {
+                db.execute_batch("PRAGMA user_version = 131;")?;
             } else {
                 db.execute_batch(script)?;
             }
@@ -2624,5 +2639,29 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn note_events_migration_creates_table_and_index_idempotently() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("db")).unwrap();
+        let db = history.db().unwrap();
+        let version: usize = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, latest_version());
+        assert!(version >= 132);
+        for (kind, name) in [
+            ("table", "note_events"),
+            ("index", "idx_note_events_project_created"),
+        ] {
+            let exists: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = ?1 AND name = ?2)",
+                    params![kind, name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "{kind} {name} must exist after migration");
+        }
+        migrate(&db, None).unwrap();
     }
 }

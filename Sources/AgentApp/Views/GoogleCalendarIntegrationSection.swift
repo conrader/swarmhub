@@ -188,12 +188,12 @@ extension HerdrClient {
     }
 }
 
-// MARK: - SwiftUI Section (ready for Settings -> Integrations)
+// MARK: - SwiftUI Section (Settings -> Integrations)
 
 @MainActor
 struct GoogleCalendarIntegrationSection: View {
     @EnvironmentObject private var store: AppStore
-    let server: HerdrServer
+    private let explicitServer: HerdrServer?
 
     @State private var state = LoadState.loading
     @State private var attempt = 0
@@ -207,6 +207,14 @@ struct GoogleCalendarIntegrationSection: View {
     @State private var editingAccount: GcalAccount?
     @State private var disconnectingAccount: GcalAccount?
 
+    init(server: HerdrServer? = nil) {
+        self.explicitServer = server
+    }
+
+    private var server: HerdrServer? {
+        explicitServer ?? store.theHerdrServer
+    }
+
     private enum LoadState {
         case loading
         case loaded(GcalAccountsResponse)
@@ -219,26 +227,32 @@ struct GoogleCalendarIntegrationSection: View {
             HStack(alignment: .firstTextBaseline) {
                 GroupHeading(
                     title: "Google Calendar",
-                    detail: "Connect Google Calendar accounts on \(server.name) and control which bots may read or edit events. Tokens stay sealed in Vault."
+                    detail: server.map {
+                        "Connect Google Calendar accounts on \($0.name) and control which bots may read or edit events. Tokens stay sealed in Vault."
+                    } ?? "Connect Google Calendar accounts and control which bots may read or edit events. Tokens stay sealed in Vault."
                 )
                 Button("Refresh") { attempt += 1 }
-                    .disabled(connecting)
+                    .disabled(connecting || server == nil)
             }
 
-            switch state {
-            case .loading:
-                StatusCard(kind: .working, title: "Loading Google Calendar accounts…")
-            case .unsupported:
-                StatusCard(kind: .info, title: "Update \(server.name) to use Google Calendar integration.")
-                SettingsPaneButton(title: "Software Update…", pane: .updates)
-            case .failed(let problem):
-                StatusCard(kind: .warning, title: "Couldn’t load Google Calendar accounts.", detail: problem)
-                Button("Retry") { attempt += 1 }
-            case .loaded(let listing):
-                loadedContent(listing)
+            if let server {
+                switch state {
+                case .loading:
+                    StatusCard(kind: .working, title: "Loading Google Calendar accounts…")
+                case .unsupported:
+                    StatusCard(kind: .info, title: "Update \(server.name) to use Google Calendar integration.")
+                    SettingsPaneButton(title: "Software Update…", pane: .updates)
+                case .failed(let problem):
+                    StatusCard(kind: .warning, title: "Couldn’t load Google Calendar accounts.", detail: problem)
+                    Button("Retry") { attempt += 1 }
+                case .loaded(let listing):
+                    loadedContent(listing)
+                }
+            } else {
+                StatusCard(kind: .info, title: "Connect a workspace server first.", detail: "Google Calendar accounts are managed on your active workspace server.")
             }
         }
-        .task(id: attempt) {
+        .task(id: "\(server?.id ?? "none")-\(attempt)") {
             if store.launchWorkEnabled { await load() }
         }
         .sheet(item: $editingAccount) { account in
@@ -278,7 +292,7 @@ struct GoogleCalendarIntegrationSection: View {
             StatusCard(
                 kind: .info,
                 title: "Google OAuth client credentials needed",
-                detail: "Save `google_oauth_client_id` and `google_oauth_client_secret` in Settings → Vault (or set SWARMHUB_GOOGLE_CLIENT_ID and SWARMHUB_GOOGLE_CLIENT_SECRET on the workspace host). Add the redirect URI below to your Google Cloud OAuth 2.0 Web client."
+                detail: "Configure the shared Google Cloud App above (`google oauth client` in Settings → Vault, or `google_oauth_client_id` / `google_oauth_client_secret`). Gmail, Google Drive, and Google Calendar all share this single Redirect URI:"
             ) {
                 VStack(alignment: .leading, spacing: 8) {
                     CopyBox(text: listing.redirectUri)
@@ -510,19 +524,21 @@ struct GoogleCalendarIntegrationSection: View {
         return names
     }
 
-    private var isCurrent: Bool { !Task.isCancelled && store.theHerdrServer == server }
+    private func isCurrent(_ target: HerdrServer) -> Bool {
+        !Task.isCancelled && server == target
+    }
 
     private func load() async {
-        guard isCurrent else { return }
+        guard let server, isCurrent(server) else { return }
         if case .loaded = state {} else { state = .loading }
         do {
             let listing = try await store.herdrClient(for: server).gcalAccounts()
-            guard isCurrent else { return }
+            guard isCurrent(server) else { return }
             state = .loaded(listing)
             actionError = nil
             awaitingCallback = false
         } catch {
-            guard isCurrent else { return }
+            guard isCurrent(server) else { return }
             if case .http(404, _)? = error as? HerdrClient.Failure {
                 state = .unsupported
             } else {
@@ -532,7 +548,7 @@ struct GoogleCalendarIntegrationSection: View {
     }
 
     private func startConnect() async {
-        guard !connecting, isCurrent else { return }
+        guard !connecting, let server, isCurrent(server) else { return }
         connecting = true
         actionError = nil
         defer { connecting = false }
@@ -541,7 +557,7 @@ struct GoogleCalendarIntegrationSection: View {
                 label: connectLabel,
                 write: connectScope.allowsWrite
             )
-            guard isCurrent else { return }
+            guard isCurrent(server) else { return }
             guard let url = URL(string: resp.url) else {
                 actionError = "Server returned an invalid Google OAuth URL."
                 return
@@ -550,22 +566,22 @@ struct GoogleCalendarIntegrationSection: View {
             connectLabel = ""
             awaitingCallback = true
         } catch {
-            guard isCurrent else { return }
+            guard isCurrent(server) else { return }
             actionError = error.localizedDescription
         }
     }
 
     private func toggleAccount(_ id: String, enabled: Bool) async {
-        guard isCurrent else { return }
+        guard let server, isCurrent(server) else { return }
         busyAccounts.insert(id)
         actionError = nil
         defer { busyAccounts.remove(id) }
         do {
             let updated = try await store.herdrClient(for: server).gcalToggleAccount(id: id, enabled: enabled)
-            guard isCurrent else { return }
+            guard isCurrent(server) else { return }
             replaceAccount(updated)
         } catch {
-            guard isCurrent else { return }
+            guard isCurrent(server) else { return }
             actionError = error.localizedDescription
         }
     }
@@ -576,19 +592,19 @@ struct GoogleCalendarIntegrationSection: View {
         defaultCalendarId: String,
         timezone: String
     ) async throws {
-        guard isCurrent else { throw HerdrClient.Failure.invalidURL }
+        guard let server, isCurrent(server) else { throw HerdrClient.Failure.invalidURL }
         let updated = try await store.herdrClient(for: server).gcalUpdateAccount(
             id: id,
             label: label,
             defaultCalendarId: defaultCalendarId,
             timezone: timezone
         )
-        guard isCurrent else { return }
+        guard isCurrent(server) else { return }
         replaceAccount(updated)
     }
 
     private func setGrant(account: GcalAccount, botName: String, access: GcalAccess) async {
-        guard isCurrent else { return }
+        guard let server, isCurrent(server) else { return }
         busyAccounts.insert(account.id)
         actionError = nil
         defer { busyAccounts.remove(account.id) }
@@ -597,22 +613,22 @@ struct GoogleCalendarIntegrationSection: View {
                 id: account.id,
                 grants: [botName: access]
             )
-            guard isCurrent else { return }
+            guard isCurrent(server) else { return }
             replaceAccount(updated)
         } catch {
-            guard isCurrent else { return }
+            guard isCurrent(server) else { return }
             actionError = error.localizedDescription
         }
     }
 
     private func testAccount(_ id: String) async {
-        guard isCurrent else { return }
+        guard let server, isCurrent(server) else { return }
         busyAccounts.insert(id)
         actionError = nil
         defer { busyAccounts.remove(id) }
         do {
             let result = try await store.herdrClient(for: server).gcalTestAccount(id: id)
-            guard isCurrent else { return }
+            guard isCurrent(server) else { return }
             replaceAccount(result.account)
             if result.ok {
                 let calName = result.summary ?? result.calendarId ?? "primary"
@@ -622,23 +638,23 @@ struct GoogleCalendarIntegrationSection: View {
                 testFeedback[id] = (false, result.error ?? "Google Calendar connection test failed.")
             }
         } catch {
-            guard isCurrent else { return }
+            guard isCurrent(server) else { return }
             testFeedback[id] = (false, error.localizedDescription)
         }
     }
 
     private func disconnect(_ id: String) async {
-        guard isCurrent else { return }
+        guard let server, isCurrent(server) else { return }
         busyAccounts.insert(id)
         actionError = nil
         defer { busyAccounts.remove(id) }
         do {
             _ = try await store.herdrClient(for: server).gcalDeleteAccount(id: id)
-            guard isCurrent else { return }
+            guard isCurrent(server) else { return }
             testFeedback.removeValue(forKey: id)
             removeAccount(id)
         } catch {
-            guard isCurrent else { return }
+            guard isCurrent(server) else { return }
             actionError = error.localizedDescription
         }
     }

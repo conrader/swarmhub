@@ -231,4 +231,72 @@ struct ChatScrollPoolSwitchTests {
         #expect(viewport.pendingAnchor == nil)
         #expect(!viewport.shouldSuppressMomentum(delta: 20, isMomentum: true))
     }
+
+    @Test func immediateReactivateCancellingDemoteTaskUnfreezesBeforeSyncAndClearsStalePendingAnchor() async throws {
+        _ = NSApplication.shared
+        let store = AppStore(
+            storeURL: temporaryStore(),
+            autoStart: false,
+            readOnly: true,
+            keyStore: InMemoryKeyStore(),
+            defaults: isolatedDefaults()
+        )
+        let botA = makeRichBot(name: "RunStage", count: 40)
+        let botB = makeRichBot(name: "PeerBot", count: 40)
+        store.bots = [botA, botB]
+        store.open(botA, remember: false)
+
+        let controller = WarmBotPoolController()
+        let host = NSHostingView(rootView: PoolChatHarness(controller: controller, store: store))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 640),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.orderFrontRegardless()
+        defer {
+            controller.tearDownAll()
+            window.contentView = nil
+            window.close()
+        }
+
+        let slotA = try await waitUntilReady(window: window, host: host)
+        // Let opening expansion mount > hiddenDemoteTailWindow rows so demoteForHiddenPool creates a pendingAnchor.
+        let expandDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while slotA.viewport.mountedRange.count <= ChatViewport.hiddenDemoteTailWindow, ContinuousClock.now < expandDeadline {
+            await pumpLayout(window: window, host: host)
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(slotA.viewport.mountedRange.count > ChatViewport.hiddenDemoteTailWindow)
+
+        let poolHostA = try #require(
+            sequence(first: slotA.scrollView as NSView, next: \.superview).first { $0 is PoolableHostingView } as? PoolableHostingView
+        )
+        #expect(!poolHostA.isSlotFrozen)
+
+        // Deactivate Bot A (sets pendingAnchor + spawns demoteTask + freezes poolHostA), then IMMEDIATELY
+        // reactivate Bot A on the same turn BEFORE demoteTask can flush!
+        store.open(botB, remember: false)
+        #expect(poolHostA.isSlotFrozen, "Deactivating A should freeze its hosting view")
+        #expect(!slotA.selection.isPoolActive, "Deactivating A must synchronously deactivate its MessageSelection")
+        #expect(slotA.viewport.pendingAnchor != nil, "Hidden demote of >12 rows records a pendingAnchor while demoteTask is pending")
+
+        // Immediately return to Bot A (cancelling demoteTask).
+        store.open(botA, remember: false)
+        #expect(!poolHostA.isSlotFrozen, "Reactivating A must unfreeze host before viewport sync")
+        #expect(slotA.selection.isPoolActive, "Reactivating A must synchronously reactivate its MessageSelection")
+        #expect(slotA.viewport.pendingAnchor == nil, "Reactivating A must clear stale pendingAnchor from cancelled demoteTask")
+
+        await pumpLayout(window: window, host: host)
+
+        // Verify upward scrolling (both normal and momentum) works immediately with no lockup.
+        let movedUp = try scrollWithWheel(deltaY: 50, scrollView: slotA.scrollView, selection: slotA.selection, window: window)
+        #expect(movedUp, "Expected immediate upward scroll after cancelled demoteTask")
+        let movedMomentum = try scrollWithWheel(deltaY: 24, scrollView: slotA.scrollView, selection: slotA.selection, window: window, momentumPhaseValue: 2)
+        #expect(movedMomentum, "Expected upward momentum not to be suppressed after cancelled demoteTask")
+    }
 }

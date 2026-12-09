@@ -397,6 +397,80 @@ extension AppStore {
 
     func hasWaitingTurn(in conversation: any Conversation) -> Bool { turns.nextMessages.contains { $0.conversation === conversation } }
 
+    /// Whether the bot currently holds an unsent burst or a flush waiting for its quick acknowledgement.
+    func hasHeldBurst(in conversation: any Conversation) -> Bool {
+        guard let bot = conversation as? Bot else { return false }
+        return turns.bursts[bot.id] != nil || turns.pendingFlushes[bot.id] != nil
+    }
+
+    /// Whether Escape has an active turn or any queued/prepared unsent messages to cancel in `conversation`.
+    func hasCancelableChain(in conversation: any Conversation) -> Bool {
+        isStreaming(in: conversation)
+            || canStop(in: conversation)
+            || hasWaitingTurn(in: conversation)
+            || hasHeldBurst(in: conversation)
+    }
+
+    /// Cancels all queued follow-up messages for `conversation` (excluding any steer currently in flight),
+    /// returning the number of queued entries cleared.
+    @discardableResult func cancelQueuedChain(in conversation: any Conversation) -> Int {
+        let matching = turns.nextMessages.filter {
+            $0.conversation === conversation && !turns.inFlightSteers.contains($0.bubble.id)
+        }
+        guard !matching.isEmpty else { return 0 }
+        let cancelIDs = Set(matching.map(\.id))
+        let anchorIDs = Set(matching.map(\.anchorID))
+        if persistenceEnabled {
+            do {
+                let ledger = try journal()
+                let records = try ledger.records(NextMessageRecord.self, kind: Self.nextMessageKind)
+                let claims = records.filter {
+                    (cancelIDs.contains($0.id) || anchorIDs.contains($0.anchorID)) && $0.state != .removed
+                }
+                if !claims.isEmpty {
+                    try ledger.putMany(claims.map { record in
+                        var copy = record
+                        copy.state = .removed
+                        copy.returnWarning = TurnWaitCopy.cancelled
+                        return (id: copy.id.uuidString, value: copy)
+                    }, kind: Self.nextMessageKind)
+                }
+            } catch {
+                errorMessage = "Could not save the message queue: \(error.localizedDescription)"
+                return 0
+            }
+        }
+        turns.nextMessages.removeAll { cancelIDs.contains($0.id) }
+        for next in matching {
+            giveBackBubble(next, warning: TurnWaitCopy.cancelled)
+        }
+        objectWillChange.send()
+        save()
+        return matching.count
+    }
+
+    /// Cancels the active turn (and any held burst) AND clears all queued/prepared follow-up messages
+    /// for `conversation`, returning a brief confirmation string for the composer if anything was cancelled.
+    @discardableResult func cancelMessageChain(in conversation: any Conversation) -> String? {
+        guard hasCancelableChain(in: conversation) else { return nil }
+        let hadActiveTurn = isStreaming(in: conversation) || canStop(in: conversation)
+        let hadHeldBurst = hasHeldBurst(in: conversation)
+        let clearedCount = cancelQueuedChain(in: conversation)
+        if hadActiveTurn || hadHeldBurst {
+            stop(conversation)
+        }
+        if hadActiveTurn && clearedCount > 0 {
+            return clearedCount == 1 ? "Stopped & cleared 1 queued message" : "Stopped & cleared \(clearedCount) queued messages"
+        }
+        if clearedCount > 0 {
+            return clearedCount == 1 ? "Cleared 1 queued message" : "Cleared \(clearedCount) queued messages"
+        }
+        if hadHeldBurst {
+            return "Cleared unsent message"
+        }
+        return "Stopped"
+    }
+
     /// The message leaves the wait: its marker and the "Waiting" line go.
     func endWait(_ user: ChatMessage, in conversation: any Conversation) {
         user.metadata[TurnWaitCopy.key] = nil

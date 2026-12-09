@@ -14,6 +14,11 @@ final class BrowserBoxWebView: WKWebView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
 
+    override func mouseDown(with event: NSEvent) {
+        if viewer?.handleCanvasMouseDown(event) == true { return }
+        super.mouseDown(with: event)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         viewer?.windowDidChange(window)
@@ -94,6 +99,8 @@ final class BrowserBoxWebView: WKWebView {
     nonisolated(unsafe) private var keyWindowObserver: NSObjectProtocol?
 
     var evaluateJS: ((String) -> Void)?
+    /// Called when the user double-clicks the canvas while watching (not in Take Control).
+    var onCanvasDoubleClick: (() -> Void)?
     var readPasteboard: () -> (text: String?, changeCount: Int) = {
         let pb = NSPasteboard.general
         return (pb.string(forType: .string), pb.changeCount)
@@ -118,7 +125,7 @@ final class BrowserBoxWebView: WKWebView {
         webView.viewer = self
         configuration.userContentController.add(Messages(self), name: "box")
         webView.navigationDelegate = self
-        webView.setValue(false, forKey: "drawsBackground")
+        webView.underPageBackgroundColor = NSColor(red: 0.08, green: 0.08, blue: 0.09, alpha: 1)
     }
 
     deinit {
@@ -158,6 +165,27 @@ final class BrowserBoxWebView: WKWebView {
         guard ready else { return }
         runJS("window.swarmBox && window.swarmBox.pause && window.swarmBox.pause(\(paused))")
     }
+
+    /// Synchronously recalculates noVNC scale & pointer mapping right after reparenting or resizing.
+    func refitScreen() {
+        guard ready else { return }
+        runJS("window.swarmBox && window.swarmBox.refit && window.swarmBox.refit()")
+    }
+
+    /// Handles a left mouse-down on the Browser Box canvas. In watching mode (not Take Control),
+    /// an unmodified double-click toggles the full-window overlay without taking control.
+    /// In Take Control mode, double-clicks always pass through to the remote webpage (e.g. word selection).
+    func handleCanvasMouseDown(_ event: NSEvent) -> Bool {
+        guard event.type == .leftMouseDown,
+              event.clickCount == 2,
+              link != .controlling,
+              let onCanvasDoubleClick else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        guard modifiers.isEmpty else { return false }
+        onCanvasDoubleClick()
+        return true
+    }
+
     func failed(_ message: String) { link = .ended(message) }
 
     func disconnect() {
@@ -318,13 +346,19 @@ struct BrowserBoxScreen: NSViewRepresentable {
     }
 
     static func show(_ screen: NSView, in host: NSView) {
+        var changed = false
         if screen.superview !== host {
             screen.removeFromSuperview()
             screen.autoresizingMask = [.width, .height]
             host.addSubview(screen)
+            changed = true
         }
         if screen.frame != host.bounds {
             screen.frame = host.bounds
+            changed = true
+        }
+        if changed, let webView = screen as? BrowserBoxWebView {
+            webView.viewer?.refitScreen()
         }
     }
 }
@@ -375,6 +409,136 @@ private struct BrowserBoxWindowStyle: NSViewRepresentable {
     }
 }
 
+/// Intercepts Escape while the full-window Browser Box overlay is active in `targetWindow`,
+/// collapsing back to the right inspector pane (even when `WKWebView` is first responder in
+/// Take Control mode) and returning focus cleanly to the previous responder.
+@MainActor final class BrowserBoxExpandEscapeMonitor {
+    static let escapeKeyCode: UInt16 = 53
+
+    nonisolated(unsafe) private var monitor: Any?
+    private weak var targetWindow: NSWindow?
+    private weak var previousResponder: NSResponder?
+    private var onEscape: (() -> Void)?
+
+    deinit {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+    }
+
+    func attach(to window: NSWindow?, onEscape: @escaping () -> Void) {
+        self.onEscape = onEscape
+        guard targetWindow !== window else { return }
+        detach(restoreFocus: false)
+        guard let window else { return }
+        targetWindow = window
+        if let responder = window.firstResponder, responder !== window {
+            previousResponder = responder
+        }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            return self.handleKeyDown(event)
+        }
+    }
+
+    /// Evaluates a `keyDown` event. Returns `nil` when consumed as Escape to collapse the overlay.
+    func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        guard Self.shouldConsumeEscape(event, targetWindow: targetWindow) else { return event }
+        let collapse = onEscape
+        detach(restoreFocus: true)
+        collapse?()
+        return nil
+    }
+
+    static func shouldConsumeEscape(_ event: NSEvent, targetWindow: NSWindow?) -> Bool {
+        guard event.type == .keyDown, event.keyCode == escapeKeyCode else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option])
+        guard modifiers.isEmpty else { return false }
+        if let targetWindow {
+            if let eventWindow = event.window, eventWindow !== targetWindow { return false }
+            if targetWindow.attachedSheet != nil { return false }
+        }
+        return true
+    }
+
+    func detach(restoreFocus: Bool) {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+        let window = targetWindow
+        let previous = previousResponder
+        targetWindow = nil
+        previousResponder = nil
+        if restoreFocus, let window {
+            Self.restoreFocus(previous, in: window)
+        }
+    }
+
+    private static func restoreFocus(_ previous: NSResponder?, in window: NSWindow) {
+        if let webView = previous as? BrowserBoxWebView {
+            // Wait one runloop tick so SwiftUI finishes reparenting the live web view back into the inspector.
+            DispatchQueue.main.async {
+                if webView.window === window, !webView.isHiddenOrHasHiddenAncestor, webView.acceptsFirstResponder {
+                    window.makeFirstResponder(webView)
+                } else {
+                    window.makeFirstResponder(nil)
+                }
+            }
+            return
+        }
+        if let view = previous as? NSView,
+           view.window === window,
+           !view.isHiddenOrHasHiddenAncestor,
+           view.acceptsFirstResponder {
+            window.makeFirstResponder(view)
+        } else if let previous, !(previous is NSView), previous.acceptsFirstResponder {
+            window.makeFirstResponder(previous)
+        } else {
+            window.makeFirstResponder(nil)
+        }
+    }
+}
+
+private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
+    let onEscape: () -> Void
+
+    func makeNSView(context: Context) -> EscapeHostView {
+        let view = EscapeHostView()
+        view.onEscape = onEscape
+        return view
+    }
+
+    func updateNSView(_ view: EscapeHostView, context: Context) {
+        view.onEscape = onEscape
+        view.syncMonitor()
+    }
+
+    static func dismantleNSView(_ view: EscapeHostView, coordinator: ()) {
+        view.teardown()
+    }
+
+    final class EscapeHostView: NSView {
+        let monitor = BrowserBoxExpandEscapeMonitor()
+        var onEscape: () -> Void = {}
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            syncMonitor()
+        }
+
+        func syncMonitor() {
+            if let window {
+                monitor.attach(to: window, onEscape: onEscape)
+            } else {
+                monitor.detach(restoreFocus: true)
+            }
+        }
+
+        func teardown() {
+            monitor.detach(restoreFocus: true)
+        }
+    }
+}
+
 // MARK: Model
 
 /// One bot's box and its screen connection, owned by the store (`AppStore.browserBoxSession`), not by a view: the
@@ -397,14 +561,18 @@ private struct BrowserBoxWindowStyle: NSViewRepresentable {
     var client: @MainActor () throws -> HerdrClient = { throw HerdrClient.Failure.invalidURL }
     /// Whether the screen can open on a connection (`BrowserBox.screenReachable`); a test sets its own.
     var reachable: (URL) -> Bool = BrowserBox.screenReachable
-    /// Views showing the box now (the Desktop tab, the window).
-    private var attached = 0
+    /// Views showing the box now (the Desktop tab, the window, the expanded overlay).
+    private(set) var attached = 0
     /// Since when no view shows the box (nil while one does).
     private(set) var hiddenSince: Date?
     private var idleClose: Task<Void, Never>?
     var hidden: Bool { attached == 0 }
     /// Told when the idle close ended the connection, so the store lets this session (and its web view) go.
     var onClosed: (() -> Void)?
+    /// Toggles the full-window Browser Box overlay on canvas double-click when not shown in a separate window.
+    var onToggleExpand: (() -> Void)? {
+        didSet { syncCanvasDoubleClick() }
+    }
     /// How often a shown box's state is read.
     var pollInterval: Duration = .seconds(3)
     /// The views polling now (the Desktop tab, the window): only the first reads.
@@ -492,8 +660,13 @@ private struct BrowserBoxWindowStyle: NSViewRepresentable {
     func setInWindow(_ shown: Bool) {
         guard shown != inWindow else { return }
         inWindow = shown
+        syncCanvasDoubleClick()
         // The window and the tab share this connection: only where it is drawn changes.
         if !shown { Task { await refresh() } }
+    }
+
+    private func syncCanvasDoubleClick() {
+        viewer.onCanvasDoubleClick = inWindow ? nil : onToggleExpand
     }
 
     func refresh() async { await refresh(readingChrome: false) }
@@ -732,10 +905,18 @@ private struct BrowserBoxPanelBody: View {
         case .controls:
             let server = store.herdrServer(for: bot)
             let session = store.browserBoxSession(bot: bot.id, server: server)
-            BrowserBoxContent(model: session, botName: bot.name, server: server, compact: true) {
+            let request = BrowserBoxWindowRequest(server: server, bot: bot.id, botName: bot.name)
+            BrowserBoxContent(
+                model: session,
+                botName: bot.name,
+                server: server,
+                compact: true,
+                toggleExpand: { store.toggleExpandedBrowserBox(request) }
+            ) {
+                store.collapseBrowserBox()
                 store.browserBoxWindows.insert(bot.id)
                 session.setInWindow(true)
-                openWindow(value: BrowserBoxWindowRequest(server: server, bot: bot.id, botName: bot.name))
+                openWindow(value: request)
             }
             .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
         case .elsewhere(let id):
@@ -790,21 +971,301 @@ struct BrowserBoxWindow: View {
     }
 }
 
+/// Full-window Browser Box overlay inside the main SwarmHub window: reparents the exact live
+/// `WKWebView` without reconnecting or flashing blank, and collapses immediately on Escape or click.
+struct BrowserBoxExpandedOverlay: View {
+    let request: BrowserBoxWindowRequest
+    @EnvironmentObject private var store: AppStore
+
+    var body: some View {
+        let server = store.bots.first(where: { $0.id == request.bot }).map { store.herdrServer(for: $0) } ?? request.server
+        let session = store.browserBoxSession(bot: request.bot, server: server)
+        BrowserBoxExpandedOverlayBody(store: store, request: request, server: server, model: session)
+    }
+}
+
+private struct BrowserBoxExpandedOverlayBody: View {
+    let store: AppStore
+    let request: BrowserBoxWindowRequest
+    let server: HerdrServer
+    @ObservedObject private var model: BrowserBoxModel
+    @ObservedObject private var viewer: BrowserBoxViewer
+    @Environment(\.openWindow) private var openWindow
+
+    init(store: AppStore, request: BrowserBoxWindowRequest, server: HerdrServer, model: BrowserBoxModel) {
+        self.store = store
+        self.request = request
+        self.server = server
+        _model = ObservedObject(wrappedValue: model)
+        _viewer = ObservedObject(wrappedValue: model.viewer)
+    }
+
+    private var statusDotColor: Color {
+        BrowserBoxContent.statusDotColor(state: model.state, problem: model.problem, link: viewer.link)
+    }
+
+    private var statusText: String {
+        if viewer.link == .controlling { return "Controlling" }
+        return BrowserBoxContent.statusLabel(state: model.state, problem: model.problem)
+    }
+
+    var body: some View {
+        let link = viewer.link
+        let opening = if case .opening = link { true } else { false }
+        ZStack {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .overlay(Color(red: 0.05, green: 0.05, blue: 0.06).opacity(0.88))
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                topBar(link: link, opening: opening)
+                Divider().overlay(Color.white.opacity(0.08))
+
+                stage(link: link)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 12)
+                    .padding(.bottom, 8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                bottomBar(link: link)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+            }
+        }
+        .background(BrowserBoxExpandEscapeHost(onEscape: { store.collapseBrowserBox() }))
+        .onAppear {
+            model.attach()
+        }
+        .onDisappear {
+            model.detach()
+        }
+        .task { await model.follow() }
+        .onChange(of: store.browserBoxWindows.contains(request.bot), initial: true) { _, inWindow in
+            if inWindow { store.collapseBrowserBox() }
+        }
+        .onChange(of: model.chromeMode) { _, chromeMode in
+            if chromeMode { store.collapseBrowserBox() }
+        }
+        .onChange(of: model.state) { _, state in
+            if state == .off || state == .unavailable || state == .unknownBot {
+                store.collapseBrowserBox()
+            }
+        }
+        .onChange(of: store.showingCommandPalette) { _, shown in
+            if shown { store.collapseBrowserBox() }
+        }
+        .onChange(of: store.workspaceSelection.selectedBot?.id) { _, botID in
+            if botID != request.bot { store.collapseBrowserBox() }
+        }
+        .onChange(of: store.workspaceSelection.selectedGroup?.id) { _, groupID in
+            if groupID != nil { store.collapseBrowserBox() }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Expanded Browser Box")
+    }
+
+    private func topBar(link: BrowserBoxViewer.Link, opening: Bool) -> some View {
+        HStack(spacing: 10) {
+            SymbolTile(symbol: "globe", colour: AppColor.sky, size: 24)
+            Text("\(request.botName) · Browser Box")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .lineLimit(1)
+
+            HStack(spacing: 5) {
+                Circle().fill(statusDotColor).frame(width: 7, height: 7)
+                Text(statusText)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.92))
+            }
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(Color.white.opacity(0.09), in: Capsule())
+            .overlay { Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75) }
+
+            Spacer(minLength: 8)
+
+            if model.state == .stopped || model.state == .stopping {
+                Button {
+                    Task { await model.open(control: false) }
+                } label: {
+                    Label("Start", systemImage: "play.fill")
+                }
+                .buttonStyle(.appleProminent)
+                .controlSize(.small)
+                .disabled(opening || model.state == .stopping)
+            } else if model.screenReachable {
+                switch link {
+                case .controlling:
+                    Button {
+                        Task { await model.open(control: false) }
+                    } label: {
+                        Label("Return to watching", systemImage: "eye")
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+
+                    Button {
+                        model.viewer.pasteFromMacClipboard()
+                    } label: {
+                        Label("Paste", systemImage: "doc.on.clipboard")
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .help("Paste Mac clipboard into Browser Box (⌘V)")
+                case .watching:
+                    Button {
+                        Task { await model.open(control: true) }
+                    } label: {
+                        Label("Take over", systemImage: "cursorarrow.click.2")
+                    }
+                    .buttonStyle(.appleProminent)
+                    .controlSize(.small)
+                    .help("Use the box’s keyboard and mouse, for example to solve a captcha.")
+                case .idle, .ended:
+                    Button {
+                        Task { await model.open(control: false) }
+                    } label: {
+                        Label("Watch", systemImage: "eye")
+                    }
+                    .buttonStyle(.appleProminent)
+                    .controlSize(.small)
+                case .opening:
+                    EmptyView()
+                }
+            }
+
+            Button {
+                store.collapseBrowserBox()
+                store.browserBoxWindows.insert(request.bot)
+                model.setInWindow(true)
+                openWindow(value: request)
+            } label: {
+                Image(systemName: "arrow.up.forward.app")
+            }
+            .buttonStyle(.appleGhost)
+            .controlSize(.small)
+            .foregroundStyle(.white.opacity(0.85))
+            .help("Pop out into floating window")
+            .accessibilityLabel("Open Browser Box in floating window")
+
+            Button {
+                store.collapseBrowserBox()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .font(.caption.weight(.semibold))
+                    Text("Esc to exit")
+                        .font(.caption.weight(.medium))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.11), in: Capsule())
+                .overlay { Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75) }
+                .foregroundStyle(.white.opacity(0.92))
+            }
+            .buttonStyle(.plain)
+            .help("Collapse back to Details panel (Esc)")
+            .accessibilityLabel("Collapse Browser Box")
+            .accessibilityIdentifier("browserBox.expanded.collapse")
+        }
+        .padding(.leading, ChromeMetrics.lightsClearance)
+        .padding(.trailing, 14)
+        .frame(height: 46)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { store.collapseBrowserBox() }
+    }
+
+    private func stage(link: BrowserBoxViewer.Link) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return ZStack {
+            Color(red: 0.08, green: 0.08, blue: 0.09)
+            BrowserBoxScreen(viewer: model.viewer)
+            if case .opening(let control) = link {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(control ? "Taking over…" : (model.state == .running ? "Opening the screen…" : "Starting the box…"))
+                        .font(.callout.weight(.medium))
+                }
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                .background(.ultraThinMaterial, in: Capsule())
+            }
+        }
+        .aspectRatio(1280.0 / 800.0, contentMode: .fit)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(
+                link == .controlling ? Color.accentColor : Color.white.opacity(0.15),
+                lineWidth: link == .controlling ? 2 : 1
+            )
+        }
+        .shadow(color: .black.opacity(0.45), radius: 24, y: 10)
+        .accessibilityLabel("Expanded Browser Box screen")
+    }
+
+    @ViewBuilder private func bottomBar(link: BrowserBoxViewer.Link) -> some View {
+        HStack(spacing: 8) {
+            switch link {
+            case .watching:
+                Label("Watching live · Double-click screen or press Esc to collapse.", systemImage: "eye")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.65))
+            case .controlling:
+                Label("You have control · Press Esc to collapse (double-clicking the page selects text normally).", systemImage: "cursorarrow.click.2")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+            case .ended(let why):
+                Label(why ?? "The screen connection ended.", systemImage: "wifi.slash")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.65))
+            case .opening, .idle:
+                EmptyView()
+            }
+            Spacer(minLength: 4)
+        }
+    }
+}
+
 struct BrowserBoxContent: View {
     let model: BrowserBoxModel
     let botName: String
     let server: HerdrServer
     let compact: Bool
     let floating: Binding<Bool>?
+    let toggleExpand: (() -> Void)?
     let openWindow: (() -> Void)?
 
-    init(model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, floating: Binding<Bool>? = nil, openWindow: (() -> Void)?) {
-        self.model = model; self.botName = botName; self.server = server; self.compact = compact; self.floating = floating; self.openWindow = openWindow
+    init(
+        model: BrowserBoxModel,
+        botName: String,
+        server: HerdrServer,
+        compact: Bool,
+        floating: Binding<Bool>? = nil,
+        toggleExpand: (() -> Void)? = nil,
+        openWindow: (() -> Void)?
+    ) {
+        self.model = model
+        self.botName = botName
+        self.server = server
+        self.compact = compact
+        self.floating = floating
+        self.toggleExpand = toggleExpand
+        self.openWindow = openWindow
     }
 
     var body: some View {
         StoreAware { relay in
-            BrowserBoxContentBody(store: relay.store, model: model, botName: botName, server: server, compact: compact, floating: floating, openWindow: openWindow)
+            BrowserBoxContentBody(
+                store: relay.store,
+                model: model,
+                botName: botName,
+                server: server,
+                compact: compact,
+                floating: floating,
+                toggleExpand: toggleExpand,
+                openWindow: openWindow
+            )
         }
     }
 
@@ -835,12 +1296,18 @@ private struct BrowserBoxContentBody: View {
     let server: HerdrServer
     let compact: Bool
     let floating: Binding<Bool>?
+    let toggleExpand: (() -> Void)?
     let openWindow: (() -> Void)?
     @ObservedObject private var model: BrowserBoxModel
     @ObservedObject private var viewer: BrowserBoxViewer
     @ObservedObject private var chrome: BrowserChromeModel
     private var bot: UUID { model.bot }
     private var shownInWindow: Bool { compact && model.inWindow }
+    private var shownExpanded: Bool { compact && store.expandedBrowserBox?.bot == bot }
+    private var canExpandInline: Bool {
+        compact && !chromeMode && !shownInWindow && model.screenReachable && toggleExpand != nil
+            && (model.state == .running || model.state == .starting)
+    }
     private var chromeMode: Bool { model.chromeMode }
     @StateObject private var serverSwitch = BrowserBoxSwitch()
     @State private var importing: PasswordImport?
@@ -848,9 +1315,23 @@ private struct BrowserBoxContentBody: View {
     @State private var importProblem: String?
     @State private var retrying = false
 
-    init(store: AppStore, model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, floating: Binding<Bool>? = nil, openWindow: (() -> Void)?) {
+    init(
+        store: AppStore,
+        model: BrowserBoxModel,
+        botName: String,
+        server: HerdrServer,
+        compact: Bool,
+        floating: Binding<Bool>? = nil,
+        toggleExpand: (() -> Void)? = nil,
+        openWindow: (() -> Void)?
+    ) {
         self.store = store
-        self.botName = botName; self.server = server; self.compact = compact; self.floating = floating; self.openWindow = openWindow
+        self.botName = botName
+        self.server = server
+        self.compact = compact
+        self.floating = floating
+        self.toggleExpand = toggleExpand
+        self.openWindow = openWindow
         _model = ObservedObject(wrappedValue: model)
         _viewer = ObservedObject(wrappedValue: model.viewer)
         _chrome = ObservedObject(wrappedValue: model.chrome)
@@ -892,9 +1373,13 @@ private struct BrowserBoxContentBody: View {
             serverSwitch.client = model.client
             await model.follow()
         }
-        .onChange(of: store.browserBoxWindows.contains(bot), initial: true) { _, shown in model.setInWindow(shown) }
+        .onChange(of: store.browserBoxWindows.contains(bot), initial: true) { _, shown in
+            model.setInWindow(shown)
+        }
         // Shown here: attached; leaving the chat keeps the connection (`BrowserBoxModel.detach`).
-        .onAppear { model.attach() }
+        .onAppear {
+            model.attach()
+        }
         .onDisappear { model.detach() }
         .sheet(item: $importing) { job in
             PasswordImportSheet(job: job, botName: botName, model: model) { importing = nil }
@@ -933,6 +1418,19 @@ private struct BrowserBoxContentBody: View {
             .background(AppColor.raised, in: Capsule())
             .overlay { Capsule().strokeBorder(AppColor.outline.opacity(0.45), lineWidth: 0.75) }
 
+            if canExpandInline, let toggleExpand {
+                Button {
+                    toggleExpand()
+                } label: {
+                    Image(systemName: shownExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                }
+                .buttonStyle(.appleGhost)
+                .controlSize(.small)
+                .help(shownExpanded ? "Collapse Browser Box (Esc)" : "Expand Browser Box to fill window (or double-click while watching)")
+                .accessibilityLabel(shownExpanded ? "Collapse Browser Box" : "Expand Browser Box")
+                .accessibilityIdentifier("browserBox.expand")
+            }
+
             if let floating {
                 Button {
                     floating.wrappedValue.toggle()
@@ -944,6 +1442,10 @@ private struct BrowserBoxContentBody: View {
                 .help(floating.wrappedValue ? "Floating above other windows (click to unpin)" : "Keep floating above other windows")
                 .accessibilityLabel(floating.wrappedValue ? "Unpin floating window" : "Pin floating window")
             }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            if canExpandInline { toggleExpand?() }
         }
     }
 
@@ -1119,6 +1621,21 @@ private struct BrowserBoxContentBody: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 24)
             .appleCard(padding: 12)
+        } else if shownExpanded {
+            VStack(spacing: 10) {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 22)).foregroundStyle(.secondary)
+                Text("Expanded in full window.")
+                    .font(.callout.weight(.medium))
+                if let toggleExpand {
+                    Button("Collapse") { toggleExpand() }
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+            .appleCard(padding: 12)
         } else if model.state == .stopped {
             VStack(spacing: 8) {
                 Image(systemName: "globe")
@@ -1188,7 +1705,11 @@ private struct BrowserBoxContentBody: View {
                 }
                 switch link {
                 case .watching:
-                    Label("Watching live · Take over when the bot needs you (e.g. a captcha).", systemImage: "eye")
+                    Label(
+                        compact ? "Watching live · Double-click screen to expand, or Take over."
+                                : "Watching live · Take over when the bot needs you (e.g. a captcha).",
+                        systemImage: "eye"
+                    )
                         .font(.caption).foregroundStyle(.secondary)
                 case .controlling:
                     Label("You have control · Bot waits until you return to watching.", systemImage: "cursorarrow.click.2")

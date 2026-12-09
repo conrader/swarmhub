@@ -104,6 +104,8 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         Some("vault") => crate::vault::cli(),
         Some("drive-list") => crate::drive_access::cli(false),
         Some("drive-read") => crate::drive_access::cli(true),
+        Some("gdrive") => crate::gdrive_integration::cli(),
+        Some("gmail") => crate::gmail_integration::cli(),
         Some("version" | "--version") => crate::update::cli_version(),
         Some("update-probe") => crate::update::cli_probe(),
         Some("update-watch") => crate::update::cli_watch(),
@@ -135,6 +137,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
                 "Proposals: propose-routine (name, task, and schedule JSON on standard input)"
             );
             println!("Google Drive (granted sessions): drive-list [FOLDER] | drive-read FILE");
+            println!("Gmail (granted bots): gmail search|read|thread|wait-code");
             println!("Memory: propose-memory (one preference or instruction on standard input)");
             println!("Email drafts: propose-email (to, subject, and body JSON on standard input)");
             println!(
@@ -149,6 +152,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", crate::projects::cli::USAGE);
             println!("{}", crate::project_notes::CLI_USAGE);
             println!("{}", crate::gcal_integration::CLI_USAGE);
+            println!("{}", crate::gdrive_integration::CLI_USAGE);
             println!("{}", crate::bots::cli::USAGE);
             println!("MCP server (stdio JSON-RPC 2.0): mcp");
             Ok(())

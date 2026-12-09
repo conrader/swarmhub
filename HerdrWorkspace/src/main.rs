@@ -25,6 +25,10 @@ mod desktop;
 mod drive_access;
 mod drive_files;
 mod drive_oauth;
+mod gdrive_integration;
+mod gdrive_oauth;
+mod gmail_integration;
+mod gmail_oauth;
 mod email_drafts;
 mod events;
 mod fleet_notes;
@@ -481,6 +485,11 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(drive_oauth::routes())
         .merge(gcal_oauth::routes())
         .merge(gcal_integration::routes())
+        .merge(gdrive_integration::routes())
+        .merge(gdrive_oauth::routes())
+        .merge(gmail_oauth::routes())
+        .merge(gmail_integration::routes())
+        .route(gmail_oauth::CALLBACK_PATH, get(google_oauth_callback))
         .merge(github_project::routes())
         .merge(vault::routes())
         .route("/api/workspace", get(workspace_state))
@@ -548,12 +557,80 @@ fn workspace_router(workspace: Workspace) -> Router {
         .with_state(workspace)
 }
 
+#[derive(Deserialize)]
+struct GoogleOAuthCallbackQuery {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Shared Google Cloud Console OAuth callback (`/api/integrations/google/oauth/callback`).
+/// Dispatches to Gmail, Google Drive, or Google Calendar based on which integration owns the PKCE
+/// `state` token, so the operator only registers a single Redirect URI in their Google Cloud Console app.
+async fn google_oauth_callback(
+    State(w): State<Workspace>,
+    Query(query): Query<GoogleOAuthCallbackQuery>,
+) -> Response {
+    if let Some(state) = query.state.as_deref().filter(|s| !s.is_empty()) {
+        if let Ok(Some(pending)) = gmail_oauth::take_pending(w.history.file(), state) {
+            return gmail_oauth::finish_oauth_callback(
+                w,
+                pending,
+                query.code.as_deref(),
+                query.error.as_deref(),
+            )
+            .await;
+        }
+        if let Ok(Some(flow)) = gdrive_oauth::take_pending(state) {
+            return gdrive_oauth::finish_oauth_callback(
+                w,
+                flow,
+                query.code.as_deref(),
+                query.error.as_deref(),
+            )
+            .await;
+        }
+        if let Ok(Some(attempt)) = gcal_oauth::take_pending(state) {
+            return gcal_oauth::finish_oauth_callback(
+                w,
+                attempt,
+                query.code.as_deref(),
+                query.error.as_deref(),
+            )
+            .await;
+        }
+    }
+    let mut response = (
+        StatusCode::OK,
+        Html(
+            "<!doctype html><meta charset=utf-8><title>Google sign-in incomplete</title>\
+             <style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}h1{font-size:22px}p{color:#515154;line-height:1.5}</style>\
+             <h1>Google sign-in incomplete</h1>\
+             <p>This Google OAuth link has expired, was cancelled, or was already used. Return to SwarmHub Settings → Integrations and try connecting again.</p>",
+        ),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
 async fn local_browser(State(state): State<Workspace>, request: Request, next: Next) -> Response {
     let local_hook = (request.uri().path().starts_with("/hooks/routines/")
         || request.uri().path().starts_with("/hooks/triggers/")
         || request.uri().path() == "/hooks/slack")
         && !request.headers().contains_key(header::ORIGIN);
-    let api = request.uri().path().starts_with("/api/");
+    let oauth_callback = request.method() == axum::http::Method::GET
+        && (request.uri().path() == gmail_oauth::CALLBACK_PATH
+            || request.uri().path() == gmail_oauth::LEGACY_CALLBACK_PATH
+            || request.uri().path() == gdrive_oauth::LEGACY_CALLBACK_PATH
+            || request.uri().path() == gcal_oauth::LEGACY_CALLBACK_PATH);
+    let api = request.uri().path().starts_with("/api/") && !oauth_callback;
     let authorized = api && request
         .headers()
         .get(header::AUTHORIZATION)
@@ -588,9 +665,7 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let gcal_oauth_callback = request.method() == axum::http::Method::GET
-        && request.uri().path() == gcal_oauth::CALLBACK_PATH;
-    if api && !authorized && !extension && !gcal_oauth_callback {
+    if api && !authorized && !extension {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error":"Enter the workspace access token to connect."})),
@@ -1664,8 +1739,13 @@ async fn launch_agent(
     };
     let task = runtime_task(&body.task, body.turn_reference.as_deref())?;
     let first_task = staged.as_ref().map(|(_, suffix)| format!("{task}{suffix}"));
+    let dynamic_note = if body.warm {
+        None
+    } else {
+        bots::launch_dynamic_note(&w, &body.name)?
+    };
     // A warm agent reads the same words around its first message. Check now that a message still fits.
-    let message = warm::first_message(
+    let message = warm::first_message_with_dynamic(
         if body.warm {
             "A first message."
         } else {
@@ -1673,6 +1753,8 @@ async fn launch_agent(
         },
         &instructions,
         &hints,
+        dynamic_note.as_deref(),
+        false,
     )?;
     let (message, shown) = if body.warm {
         (message, person_profile::Shown::default())

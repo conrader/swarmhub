@@ -46,7 +46,8 @@ pub(crate) const GOOGLE_SCOPE_CALENDAR_EVENTS: &str =
 pub(crate) const GOOGLE_SCOPE_USERINFO_EMAIL: &str =
     "https://www.googleapis.com/auth/userinfo.email";
 
-pub(crate) const CALLBACK_PATH: &str = "/api/integrations/gcal/oauth/callback";
+pub(crate) const CALLBACK_PATH: &str = "/api/integrations/google/oauth/callback";
+pub(crate) const LEGACY_CALLBACK_PATH: &str = "/api/integrations/gcal/oauth/callback";
 pub(crate) const START_PATH: &str = "/api/integrations/gcal/oauth/start";
 
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -323,6 +324,12 @@ pub(crate) fn load_client_credentials(
     if let Some(creds) = load_env_pair("SWARMHUB_GCAL_CLIENT_ID", "SWARMHUB_GCAL_CLIENT_SECRET") {
         return Ok(Some(creds));
     }
+    if let Some(creds) = load_env_pair(
+        "SWARMHUB_GOOGLE_OAUTH_CLIENT_ID",
+        "SWARMHUB_GOOGLE_OAUTH_CLIENT_SECRET",
+    ) {
+        return Ok(Some(creds));
+    }
     if let Some(creds) = load_env_pair("SWARMHUB_GOOGLE_CLIENT_ID", "SWARMHUB_GOOGLE_CLIENT_SECRET")
     {
         return Ok(Some(creds));
@@ -417,7 +424,11 @@ struct PrimaryCalendarResponse {
 pub(crate) fn routes() -> Router<Workspace> {
     Router::new()
         .route(START_PATH, get(start_oauth))
-        .route(CALLBACK_PATH, get(callback_oauth))
+        .route(LEGACY_CALLBACK_PATH, get(callback_oauth))
+}
+
+pub(crate) fn take_pending(state: &str) -> Result<Option<PendingAttempt>, ApiError> {
+    PENDING.take(state)
 }
 
 fn parse_write_flag(raw: Option<&str>) -> Result<bool, Failure> {
@@ -458,16 +469,13 @@ async fn start_oauth(
     })))
 }
 
-async fn callback_oauth(
-    State(w): State<Workspace>,
-    Query(query): Query<CallbackQuery>,
-) -> Response {
-    let outcome = complete_callback_from_workspace(&w, query).await;
+fn render_callback_response(outcome: Result<String, String>) -> Response {
     let (status, html) = match outcome {
         Ok(email) => (
             StatusCode::OK,
             format!(
                 "<!doctype html><meta charset=utf-8><title>Google Calendar connected</title>\
+                 <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}}h1{{font-size:22px}}p{{color:#515154;line-height:1.5}}</style>\
                  <h1>Google Calendar connected</h1>\
                  <p>Connected <strong>{}</strong> to SwarmHub. You may close this tab and return to Settings.</p>",
                 escape_html(&email)
@@ -477,6 +485,7 @@ async fn callback_oauth(
             StatusCode::OK,
             format!(
                 "<!doctype html><meta charset=utf-8><title>Google Calendar setup incomplete</title>\
+                 <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}}h1{{font-size:22px}}p{{color:#515154;line-height:1.5}}</style>\
                  <h1>Google Calendar setup incomplete</h1>\
                  <p>{}</p><p>Close this tab, return to SwarmHub, and try again.</p>",
                 escape_html(&reason)
@@ -491,20 +500,53 @@ async fn callback_oauth(
     response
 }
 
-async fn complete_callback_from_workspace(
-    w: &Workspace,
-    query: CallbackQuery,
-) -> Result<String, String> {
+pub(crate) async fn finish_oauth_callback(
+    w: Workspace,
+    attempt: PendingAttempt,
+    code: Option<&str>,
+    error: Option<&str>,
+) -> Response {
+    let outcome = complete_attempt_from_workspace(&w, attempt, code, error).await;
+    render_callback_response(outcome)
+}
+
+async fn callback_oauth(
+    State(w): State<Workspace>,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
     if let Some(error) = query.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        return render_callback_response(Err(format!(
+            "Google declined the connection ({}).",
+            sanitize_error_token(error)
+        )));
+    }
+    let Some(state) = query.state.as_deref().filter(|s| !s.is_empty()) else {
+        return render_callback_response(Err("Missing OAuth state parameter.".to_owned()));
+    };
+    let attempt = match take_pending(state) {
+        Ok(Some(attempt)) => attempt,
+        Ok(None) => {
+            return render_callback_response(Err(
+                "The OAuth session expired or is invalid. Start connecting again.".to_owned(),
+            ));
+        }
+        Err(_) => {
+            return render_callback_response(Err("OAuth state storage unavailable.".to_owned()));
+        }
+    };
+    finish_oauth_callback(w, attempt, query.code.as_deref(), query.error.as_deref()).await
+}
+
+async fn complete_attempt_from_workspace(
+    w: &Workspace,
+    attempt: PendingAttempt,
+    code: Option<&str>,
+    error: Option<&str>,
+) -> Result<String, String> {
+    if let Some(error) = error.filter(|e| !e.trim().is_empty()) {
         return Err(format!("Google declined the connection ({}).", sanitize_error_token(error)));
     }
-    let state = query
-        .state
-        .as_deref()
-        .ok_or_else(|| "Missing OAuth state parameter.".to_owned())?;
-    let code = query
-        .code
-        .as_deref()
+    let code = code
         .filter(|c| valid_credential(c))
         .ok_or_else(|| "Missing or invalid authorization code.".to_owned())?;
     let vault = w
@@ -515,17 +557,7 @@ async fn complete_callback_from_workspace(
         .map_err(|_| "Could not read Google OAuth client credentials.".to_owned())?
         .ok_or_else(|| "Google OAuth client credentials are not configured.".to_owned())?;
     let endpoints = OAuthEndpoints::default();
-    complete_oauth_flow(
-        &w.history,
-        vault,
-        &PENDING,
-        &PROD_HTTP,
-        &endpoints,
-        &creds,
-        state,
-        code,
-    )
-    .await
+    exchange_attempt(&w.history, vault, &PROD_HTTP, &endpoints, &creds, attempt, code).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -543,6 +575,19 @@ pub(crate) async fn complete_oauth_flow(
         .take(state)
         .map_err(|_| "OAuth state storage unavailable.".to_owned())?
         .ok_or_else(|| "The OAuth session expired or is invalid. Start connecting again.".to_owned())?;
+    exchange_attempt(history, vault, http, endpoints, creds, attempt, code).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exchange_attempt(
+    history: &History,
+    vault: &Vault,
+    http: &Client,
+    endpoints: &OAuthEndpoints,
+    creds: &ClientCredentials,
+    attempt: PendingAttempt,
+    code: &str,
+) -> Result<String, String> {
 
     let form = [
         ("client_id", creds.client_id.as_str()),
@@ -776,7 +821,7 @@ mod tests {
         let auth_url = Url::parse(GOOGLE_AUTH_URL).unwrap();
 
         let ro_url = store
-            .begin("cid-123", "http://127.0.0.1:8787/api/integrations/gcal/oauth/callback", "Work".into(), false, &auth_url)
+            .begin("cid-123", "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "Work".into(), false, &auth_url)
             .unwrap();
         let pairs: std::collections::HashMap<_, _> = ro_url.query_pairs().into_owned().collect();
         assert_eq!(pairs.get("client_id").map(String::as_str), Some("cid-123"));
@@ -801,7 +846,7 @@ mod tests {
 
         // Write scope includes calendar.events + calendar.readonly + userinfo.email.
         let rw_url = store
-            .begin("cid-123", "http://127.0.0.1:8787/api/integrations/gcal/oauth/callback", "".into(), true, &auth_url)
+            .begin("cid-123", "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "".into(), true, &auth_url)
             .unwrap();
         let rw_pairs: std::collections::HashMap<_, _> = rw_url.query_pairs().into_owned().collect();
         let rw_scope = rw_pairs.get("scope").unwrap();
@@ -815,7 +860,7 @@ mod tests {
         let store = PendingStore::default();
         let auth_url = Url::parse(GOOGLE_AUTH_URL).unwrap();
         let url = store
-            .begin("cid", "http://127.0.0.1:8787/api/integrations/gcal/oauth/callback", "".into(), false, &auth_url)
+            .begin("cid", "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "".into(), false, &auth_url)
             .unwrap();
         let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
         assert!(store.take("wrong-state").unwrap().is_none());
@@ -951,7 +996,7 @@ mod tests {
 
         // 1. Initial readonly connect.
         let url1 = pending
-            .begin(&creds.client_id, "http://127.0.0.1:8787/api/integrations/gcal/oauth/callback", "Work".into(), false, &endpoints.auth_url)
+            .begin(&creds.client_id, "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "Work".into(), false, &endpoints.auth_url)
             .unwrap();
         let state1 = url1.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
         let email = complete_oauth_flow(&history, &vault, &pending, &http, &endpoints, &creds, &state1, "auth-code-1")
@@ -977,7 +1022,7 @@ mod tests {
 
         // 2. Re-connect with write scope: preserves account ID & label if empty, upgrades scopes.
         let url2 = pending
-            .begin(&creds.client_id, "http://127.0.0.1:8787/api/integrations/gcal/oauth/callback", "".into(), true, &endpoints.auth_url)
+            .begin(&creds.client_id, "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "".into(), true, &endpoints.auth_url)
             .unwrap();
         let state2 = url2.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
         complete_oauth_flow(&history, &vault, &pending, &http, &endpoints, &creds, &state2, "auth-code-2")

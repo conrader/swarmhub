@@ -35,7 +35,13 @@ pub(crate) struct Settings {
     /// How much the bot asks before acting, as the person set it; `None` follows Auto mode.
     pub autonomy: Option<Autonomy>,
     pub guarded_autonomy: bool,
+    /// Per-bot context rotation threshold in tokens; `None` inherits workspace default.
+    pub context_rotation_tokens: Option<i64>,
 }
+
+pub(crate) const MIN_CONTEXT_ROTATION_TOKENS: i64 = 10_000;
+pub(crate) const MAX_CONTEXT_ROTATION_TOKENS: i64 =
+    crate::bots::rotation::PROACTIVE_CONTEXT_CEILING_TOKENS;
 
 /// How much a bot asks the person before it acts. The person can turn it up or down for each bot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +96,7 @@ impl Default for Settings {
             auto_changed_ms: None,
             autonomy: None,
             guarded_autonomy: true,
+            context_rotation_tokens: None,
         }
     }
 }
@@ -106,6 +113,7 @@ enum Edit {
     ToolReview(ToolReviewEdit),
     Reviewer(ReviewerEdit),
     BotReviewer(BotReviewerEdit),
+    ContextRotation(ContextRotationEdit),
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,6 +163,13 @@ struct SessionCapEdit { session_cap_cents: i64 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DocumentReviewEdit { document_read_only: bool }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextRotationEdit {
+    // Require the field to be present in JSON while allowing explicit `null` to reset to inherit.
+    #[serde(deserialize_with = "Option::deserialize")]
+    context_rotation_tokens: Option<i64>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -246,7 +261,7 @@ pub(crate) fn routes() -> Router<Workspace> {
 pub(crate) fn for_bot(db: &Connection, id: &str) -> rusqlite::Result<Settings> {
     let mut settings = db
         .query_row(
-            "SELECT helper_template,helper_model,auto_mode,auto_changed_ms,command_reviewer,reviewer_bot_id,review_every_tool,session_cap_cents,document_read_only,autonomy FROM bot_agent_settings WHERE bot=?1",
+            "SELECT helper_template,helper_model,auto_mode,auto_changed_ms,command_reviewer,reviewer_bot_id,review_every_tool,session_cap_cents,document_read_only,autonomy,context_rotation_tokens FROM bot_agent_settings WHERE bot=?1",
             [id],
             |r| {
                 let template: Option<String> = r.get(0)?;
@@ -254,6 +269,7 @@ pub(crate) fn for_bot(db: &Connection, id: &str) -> rusqlite::Result<Settings> {
                 Ok(Settings {
                     guarded_autonomy: true,
                     autonomy: Autonomy::stored(r.get::<_, Option<String>>(9)?.as_deref()),
+                    context_rotation_tokens: r.get(10)?,
                     review_every_tool: r.get(6)?,
                     reviewed_role: None,
                     session_cap_cents: r.get(7)?,
@@ -387,7 +403,11 @@ async fn save(
     Json(body): Json<Edit>,
 ) -> Result<Json<Settings>, ApiError> {
     let existing: &[String] = match &body {
-        Edit::SessionCap(_) | Edit::DocumentReview(_) | Edit::Autonomy(_) | Edit::GuardedAutonomy(_) => &[],
+        Edit::SessionCap(_)
+        | Edit::DocumentReview(_)
+        | Edit::Autonomy(_)
+        | Edit::GuardedAutonomy(_)
+        | Edit::ContextRotation(_) => &[],
         Edit::Model(e) => &e.existing_agents,
         Edit::Auto(e) => &e.existing_agents,
         Edit::ToolReview(e) => &e.existing_agents,
@@ -517,6 +537,21 @@ async fn save(
                  ON CONFLICT(bot) DO UPDATE SET auto_mode=excluded.auto_mode,
                  auto_changed_ms=CASE WHEN auto_mode!=excluded.auto_mode THEN excluded.auto_changed_ms ELSE auto_changed_ms END",
                  params![bot,edit.auto_mode,crate::history::now()]),
+            Edit::ContextRotation(edit) => {
+                if let Some(tokens) = edit.context_rotation_tokens
+                    && !(MIN_CONTEXT_ROTATION_TOKENS..=MAX_CONTEXT_ROTATION_TOKENS).contains(&tokens)
+                {
+                    return Err(Failure::Input(
+                        "Enter a context rotation limit between 10,000 and 150,000 tokens, or null to inherit.",
+                    )
+                    .into());
+                }
+                tx.execute(
+                    "INSERT INTO bot_agent_settings(bot,context_rotation_tokens,auto_mode) VALUES(?1,?2,1)
+                     ON CONFLICT(bot) DO UPDATE SET context_rotation_tokens=excluded.context_rotation_tokens",
+                    params![bot, edit.context_rotation_tokens],
+                )
+            }
         }.map_err(StoreError::from)?;
         for agent in existing {
             tx.execute(
@@ -675,5 +710,111 @@ mod tests {
         // Afterwards the person's Off stays off.
         db.execute("UPDATE bot_agent_settings SET auto_mode=0 WHERE bot=?1", [id("Infra")]).unwrap();
         assert!(!for_bot(&db, &id("Infra")).unwrap().auto_mode);
+    }
+
+    #[tokio::test]
+    async fn context_rotation_tokens_round_trip_db_and_api_validation() {
+        let (scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let bot_id = crate::bots::testing::id_of("Jarvis");
+
+        // Default is None (inherit workspace default).
+        assert_eq!(for_bot(&history.db().unwrap(), &bot_id).unwrap().context_rotation_tokens, None);
+        assert_eq!(Settings::default().context_rotation_tokens, None);
+        // Empty JSON object must not match Edit::ContextRotation.
+        assert!(serde_json::from_str::<Edit>("{}").is_err());
+
+        // DB CHECK constraint enforces >= 10000 when non-NULL.
+        assert!(
+            history
+                .db()
+                .unwrap()
+                .execute(
+                    "INSERT INTO bot_agent_settings(bot,context_rotation_tokens,auto_mode) VALUES(?1,9999,1)",
+                    [&bot_id],
+                )
+                .is_err()
+        );
+
+        let w = Workspace {
+            core: crate::core::Core(scratch.path().join("core.sock")),
+            history: history.clone(),
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        };
+        let sock = scratch.path().join("settings-api.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, routes().with_state(w)).await.unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .unix_socket(sock)
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let url = format!("http://localhost/api/bot-agent-settings/{bot_id}");
+        async fn parse_json(res: reqwest::Response) -> serde_json::Value {
+            let bytes = res.bytes().await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+        async fn post_json(
+            client: &reqwest::Client,
+            url: &str,
+            body: serde_json::Value,
+        ) -> reqwest::Response {
+            client
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap()
+        }
+
+        // GET default returns null.
+        let initial = parse_json(client.get(&url).send().await.unwrap()).await;
+        assert_eq!(initial["context_rotation_tokens"], serde_json::Value::Null);
+
+        // Invalid bounds are rejected with 422 (Failure::Input) and leave DB untouched.
+        for bad in [0_i64, -1, 9_999, 150_001, 200_000] {
+            let res = post_json(&client, &url, serde_json::json!({ "context_rotation_tokens": bad })).await;
+            assert_eq!(res.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY, "expected 422 for {bad}");
+        }
+        assert_eq!(for_bot(&history.db().unwrap(), &bot_id).unwrap().context_rotation_tokens, None);
+
+        // Valid lower, mid, and upper bounds persist in DB and return in GET/POST.
+        for valid in [10_000_i64, 50_000, 150_000] {
+            let res = post_json(&client, &url, serde_json::json!({ "context_rotation_tokens": valid })).await;
+            assert_eq!(res.status(), reqwest::StatusCode::OK, "expected 200 for {valid}");
+            let body = parse_json(res).await;
+            assert_eq!(body["context_rotation_tokens"], serde_json::json!(valid));
+            assert_eq!(
+                for_bot(&history.db().unwrap(), &bot_id).unwrap().context_rotation_tokens,
+                Some(valid)
+            );
+            assert!(for_bot(&history.db().unwrap(), &bot_id).unwrap().auto_mode);
+        }
+
+        // Explicit null resets back to None (inherit workspace default).
+        let res = post_json(&client, &url, serde_json::json!({ "context_rotation_tokens": null })).await;
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let reset = parse_json(res).await;
+        assert_eq!(reset["context_rotation_tokens"], serde_json::Value::Null);
+        assert_eq!(for_bot(&history.db().unwrap(), &bot_id).unwrap().context_rotation_tokens, None);
+
+        let after = parse_json(client.get(&url).send().await.unwrap()).await;
+        assert_eq!(after["context_rotation_tokens"], serde_json::Value::Null);
+        server.abort();
     }
 }

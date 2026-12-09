@@ -10,7 +10,7 @@ struct GoogleCalendarIntegrationTests {
           "oauth_configured": true,
           "oauth_source": "vault",
           "vault_configured": true,
-          "redirect_uri": "http://127.0.0.1:8787/api/integrations/gcal/oauth/callback",
+          "redirect_uri": "http://127.0.0.1:8787/api/integrations/google/oauth/callback",
           "bots": [
             { "id": "b1", "name": "Chief" },
             { "id": "b2", "name": "Research" }

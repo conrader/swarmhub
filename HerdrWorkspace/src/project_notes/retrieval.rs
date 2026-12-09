@@ -79,6 +79,16 @@ pub(crate) enum Confidence {
     Weak,
 }
 
+impl Confidence {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Strong => "strong",
+            Self::Moderate => "moderate",
+            Self::Weak => "weak",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct VectorCoverage {
     pub(crate) indexed: usize,
