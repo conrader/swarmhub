@@ -679,6 +679,45 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             status: required_str(args, "status")?.to_ascii_lowercase(),
             summary: required_str(args, "summary")?.to_owned(),
         },
+        "whatsapp_chats" => cli::Ask::Whatsapp {
+            command: crate::whatsapp_integration::Command::Chats {
+                account_id: optional_str(args, "account_id"),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok()),
+            },
+        },
+        "whatsapp_search" => cli::Ask::Whatsapp {
+            command: crate::whatsapp_integration::Command::Search {
+                account_id: optional_str(args, "account_id"),
+                query: required_str(args, "query")?.to_owned(),
+                chat_jid: optional_str(args, "chat_jid"),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok()),
+            },
+        },
+        "whatsapp_read" => cli::Ask::Whatsapp {
+            command: crate::whatsapp_integration::Command::Read {
+                account_id: optional_str(args, "account_id"),
+                chat_jid: required_str(args, "chat_jid")?.to_owned(),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok()),
+            },
+        },
+        "whatsapp_draft" => cli::Ask::Whatsapp {
+            command: crate::whatsapp_integration::Command::Draft {
+                account_id: optional_str(args, "account_id"),
+                chat_jid: required_str(args, "chat_jid")?.to_owned(),
+                recipient_name: optional_str(args, "recipient_name"),
+                body: required_str(args, "body")?.to_owned(),
+                mode: optional_str(args, "mode"),
+            },
+        },
         other => return Err(format!("Unknown SwarmHub tool `{other}`.")),
     };
     Ok(Action::Bot(ask))
@@ -1297,6 +1336,7 @@ fn tool_definitions() -> Value {
         }
     ]);
     tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
+    tools.as_array_mut().unwrap().extend(crate::whatsapp_integration::mcp_definitions());
     tools
 }
 
@@ -1427,9 +1467,13 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 50);
+        assert_eq!(tools.len(), 54);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
+            "whatsapp_chats",
+            "whatsapp_search",
+            "whatsapp_read",
+            "whatsapp_draft",
             "note_search",
             "note_get",
             "note_propose",
@@ -1703,5 +1747,47 @@ mod tests {
             let msg = err_reply["result"]["content"][0]["text"].as_str().unwrap();
             assert!(msg.contains(bad_field) && msg.contains("boolean"), "{msg}");
         }
+    }
+
+    #[test]
+    fn mcp_whatsapp_tools_parse_and_disallow_direct_approve() {
+        let chats = parse_tool_call("whatsapp_chats", &json!({"limit": 10})).unwrap();
+        assert!(matches!(
+            chats,
+            Action::Bot(cli::Ask::Whatsapp {
+                command: crate::whatsapp_integration::Command::Chats { limit: Some(10), .. }
+            })
+        ));
+        let search = parse_tool_call(
+            "whatsapp_search",
+            &json!({"query": "invoice", "chat_jid": "1555@s.whatsapp.net", "limit": 5}),
+        )
+        .unwrap();
+        assert!(matches!(
+            search,
+            Action::Bot(cli::Ask::Whatsapp {
+                command: crate::whatsapp_integration::Command::Search { ref query, limit: Some(5), .. }
+            }) if query == "invoice"
+        ));
+        let read = parse_tool_call("whatsapp_read", &json!({"chat_jid": "1555@s.whatsapp.net"})).unwrap();
+        assert!(matches!(
+            read,
+            Action::Bot(cli::Ask::Whatsapp {
+                command: crate::whatsapp_integration::Command::Read { .. }
+            })
+        ));
+        let draft = parse_tool_call(
+            "whatsapp_draft",
+            &json!({"chat_jid": "1555@s.whatsapp.net", "body": "Hi", "mode": "approval"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            draft,
+            Action::Bot(cli::Ask::Whatsapp {
+                command: crate::whatsapp_integration::Command::Draft { .. }
+            })
+        ));
+        assert!(parse_tool_call("whatsapp_approve", &json!({"draft_id": "abc"})).is_err());
+        assert!(parse_tool_call("whatsapp_send", &json!({"chat_jid": "x", "body": "y"})).is_err());
     }
 }

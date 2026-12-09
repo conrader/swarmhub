@@ -116,6 +116,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         Some("helper") => crate::helpers::cli::run(),
         Some("project") => crate::projects::cli::run(),
         Some("notes") => crate::project_notes::cli(),
+        Some("whatsapp") => crate::whatsapp_integration::cli(),
         Some(family @ ("bot" | "checkin" | "promise")) => crate::bots::cli::run(family),
         Some("mcp") => crate::bots::mcp::run(),
         Some("--help" | "-h") => {

@@ -24,7 +24,13 @@ struct SettingsView: View {
                         case .servers:
                             ScrollViewReader { proxy in
                                 ScrollView {
-                                    SettingsAccountPane(serverAIsRequest: $serverAIsRequest)
+                                    VStack(alignment: .leading, spacing: AppleMetrics.groupSpacing) {
+                                        SettingsAccountPane(serverAIsRequest: $serverAIsRequest)
+                                        if store.herdrConfigured {
+                                            WhatsAppIntegrationSection(server: store.theHerdrServer)
+                                                .id(store.theHerdrServer)
+                                        }
+                                    }
                                         .padding(.horizontal, 28).padding(.vertical, 22)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .id(SettingsLayout.Pane.servers)
