@@ -2,7 +2,7 @@ use crate::{
     ApiError, Workspace,
     agent::shell_quote,
     core::{Failure, Terminal, validate_task},
-    delivery_failure, file_download_response, file_preview,
+    delivery_failure, file_preview,
     group_forms::Values,
     group_handoffs::{self, Candidate},
     groups::{Delivery, Group, Queued, Quote, Target, Upload},
@@ -213,21 +213,36 @@ pub(crate) async fn send_handoff(
 async fn download(
     State(w): State<Workspace>,
     Path((group, file)): Path<(i64, i64)>,
+    method: axum::http::Method,
+    headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (name, data) = w
-        .history
-        .group_file(group, file)?
+    let history = w.history.clone();
+    let (name, data) = tokio::task::spawn_blocking(move || history.group_file(group, file))
+        .await
+        .map_err(|_| crate::history::StoreError)??
         .ok_or(ApiError::NotFound)?;
-    Ok(file_download_response(&name, data))
+    let etag = format!("\"group-{group}-file-{file}-{}\"", data.len());
+    let disposition = crate::media_http::content_disposition(&name, false);
+    Ok(crate::media_http::serve_bytes(
+        &name,
+        data,
+        &headers,
+        &method,
+        &etag,
+        "private, max-age=31536000, immutable",
+        None,
+        Some(&disposition),
+    ))
 }
 
 async fn group_file_info(
     State(w): State<Workspace>,
     Path((group, file)): Path<(i64, i64)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (name, data) = w
-        .history
-        .group_file(group, file)?
+    let history = w.history.clone();
+    let (name, data) = tokio::task::spawn_blocking(move || history.group_file(group, file))
+        .await
+        .map_err(|_| crate::history::StoreError)??
         .ok_or(ApiError::NotFound)?;
     Ok(Json(file_preview::info(&name, &data)).into_response())
 }
@@ -235,12 +250,26 @@ async fn group_file_info(
 async fn group_file_image(
     State(w): State<Workspace>,
     Path((group, file)): Path<(i64, i64)>,
+    method: axum::http::Method,
+    headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (_, data) = w
-        .history
-        .group_file(group, file)?
+    let history = w.history.clone();
+    let (name, data) = tokio::task::spawn_blocking(move || history.group_file(group, file))
+        .await
+        .map_err(|_| crate::history::StoreError)??
         .ok_or(ApiError::NotFound)?;
-    file_preview::raster_response(data)
+    let raster = file_preview::raster(&data).ok_or(ApiError::NotFound)?;
+    let etag = format!("\"group-{group}-img-{file}-{}\"", data.len());
+    Ok(crate::media_http::serve_bytes(
+        &name,
+        data,
+        &headers,
+        &method,
+        &etag,
+        "private, max-age=31536000, immutable",
+        Some(raster.mime),
+        None,
+    ))
 }
 
 async fn send_group(

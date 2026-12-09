@@ -30,9 +30,9 @@ pub struct Media {
 
 #[derive(Serialize)]
 pub struct Raster {
-    mime: &'static str,
-    width: usize,
-    height: usize,
+    pub(crate) mime: &'static str,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
 }
 
 #[derive(Serialize)]
@@ -82,6 +82,8 @@ fn media(name: &str, data: &[u8]) -> Option<Media> {
     let (_, extension) = name.rsplit_once('.')?;
     let (kind, mime, label) = if extension.eq_ignore_ascii_case("mp4") && is_mp4(data) {
         ("video", "video/mp4", "MP4 video")
+    } else if extension.eq_ignore_ascii_case("mov") && is_quicktime(data) {
+        ("video", "video/quicktime", "QuickTime video")
     } else if extension.eq_ignore_ascii_case("webm") && is_webm(data) {
         ("video", "video/webm", "WebM video")
     } else if extension.eq_ignore_ascii_case("weba") && is_webm(data) {
@@ -143,12 +145,35 @@ fn is_mp4(data: &[u8]) -> bool {
             })
 }
 
+fn is_quicktime(data: &[u8]) -> bool {
+    if data.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let Some(size) = data
+        .get(..4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_be_bytes)
+    else {
+        return false;
+    };
+    let Some(brands) = data.get(8..size as usize) else {
+        return false;
+    };
+    let (brands, trailing) = brands.as_chunks::<4>();
+    trailing.is_empty()
+        && brands.len() >= 2
+        && brands
+            .iter()
+            .enumerate()
+            .any(|(i, brand)| i != 1 && matches!(brand, b"qt  " | b"isom" | b"mp42"))
+}
+
 pub fn raster_response(data: Vec<u8>) -> Result<Response, ApiError> {
     let image = raster(&data).ok_or(ApiError::NotFound)?;
     Ok(([(header::CONTENT_TYPE, image.mime)], data).into_response())
 }
 
-fn raster(data: &[u8]) -> Option<Raster> {
+pub(crate) fn raster(data: &[u8]) -> Option<Raster> {
     let mime = if data.starts_with(b"\x89PNG\r\n\x1a\n") && data.get(12..16) == Some(b"IHDR") {
         "image/png"
     } else if data.starts_with(&[0xff, 0xd8, 0xff]) {

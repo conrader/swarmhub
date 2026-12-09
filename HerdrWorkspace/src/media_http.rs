@@ -1,0 +1,1044 @@
+//! Streaming media delivery for published workspace artifacts and bot-linked files.
+//!
+//! Supports RFC 9110 byte ranges (`Accept-Ranges: bytes`, `206 Partial Content`, `416 Range Not Satisfiable`),
+//! conditional `ETag` / `If-None-Match` (`304 Not Modified`), explicit `Cache-Control`, `HEAD` probes without
+//! reading full blobs, chunked streaming without buffering entire multi-megabyte files in RAM, and cached
+//! downscaled PNG thumbnails for fast inline chat previews.
+
+use crate::{
+    ApiError, file_preview,
+    history::{History, StoreError},
+    history_http,
+};
+use axum::{
+    body::{Body, Bytes},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use rusqlite::{Connection, OpenFlags};
+use std::{
+    fs::{DirBuilder, File, Metadata},
+    io::{Read, Seek, SeekFrom},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::sync::mpsc;
+
+/// Chunk size for streaming SQLite blobs and disk files without holding multi-MB buffers in RAM.
+pub(crate) const STREAM_CHUNK: usize = 256 * 1024;
+const DEFAULT_THUMB_MAX_DIM: u32 = 840;
+const MIN_THUMB_MAX_DIM: u32 = 64;
+const MAX_THUMB_MAX_DIM: u32 = 2048;
+const MAX_CACHED_THUMBS: usize = 256;
+
+const IMMUTABLE_CACHE: &str = "private, max-age=31536000, immutable";
+const REVALIDATE_CACHE: &str = "private, max-age=60, must-revalidate";
+
+/// Minimal `futures_util::Stream` adapter over a Tokio `mpsc::Receiver` so we avoid extra crates.
+struct ChannelStream {
+    rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
+}
+
+impl futures_util::Stream for ChannelStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+/// Parses a single HTTP byte range (`bytes=START-END`, `bytes=START-`, `bytes=-SUFFIX`) against `total`.
+///
+/// - `Ok(None)`: no valid single range (e.g. non-bytes unit or multi-range -> fall back to full `200 OK`).
+/// - `Ok(Some((start, end)))`: inclusive byte offsets `[start, end]`, guaranteed `start <= end < total`.
+/// - `Err(())`: unsatisfiable single byte range -> respond `416 Range Not Satisfiable`.
+pub(crate) fn parse_byte_range(header: &str, total: u64) -> Result<Option<(u64, u64)>, ()> {
+    let trimmed = header.trim();
+    let Some(spec) = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| trimmed.strip_prefix("BYTES="))
+    else {
+        return Ok(None);
+    };
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err(());
+    }
+    // Multi-range requests fall back to a full 200 OK (RFC 9110 §14.1.2).
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    let (start_str, end_str) = spec.split_once('-').ok_or(())?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+    if total == 0 {
+        return Err(());
+    }
+    if start_str.is_empty() {
+        // Suffix byte range: `-N` asks for the last N bytes.
+        let suffix: u64 = end_str.parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let start = total.saturating_sub(suffix);
+        return Ok(Some((start, total - 1)));
+    }
+    let start: u64 = start_str.parse().map_err(|_| ())?;
+    if start >= total {
+        return Err(());
+    }
+    let end = if end_str.is_empty() {
+        total - 1
+    } else {
+        let parsed: u64 = end_str.parse().map_err(|_| ())?;
+        if parsed < start {
+            return Err(());
+        }
+        parsed.min(total - 1)
+    };
+    Ok(Some((start, end)))
+}
+
+/// Checks whether `If-None-Match` matches `etag` (handles `*`, weak `W/` tags, and comma-separated lists).
+pub(crate) fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let target = strip_weak(etag.trim());
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|value| {
+            value.split(',').any(|candidate| {
+                let c = candidate.trim();
+                c == "*" || strip_weak(c) == target
+            })
+        })
+}
+
+fn strip_weak(tag: &str) -> &str {
+    tag.strip_prefix("W/").unwrap_or(tag).trim()
+}
+
+/// Infers a safe binary media MIME type from the filename and leading magic bytes.
+/// Never returns active document types (`text/html`, `image/svg+xml`, JavaScript).
+pub(crate) fn safe_media_content_type(name: &str, head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") && head.get(12..16) == Some(b"IHDR") {
+        return Some("image/png");
+    }
+    if head.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+        return Some("image/webp");
+    }
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    if head.get(4..8) == Some(b"ftyp") {
+        if ext.eq_ignore_ascii_case("mov") || is_quicktime_brand(head) {
+            return Some("video/quicktime");
+        }
+        if ext.eq_ignore_ascii_case("m4a") {
+            return Some("audio/mp4");
+        }
+        return Some("video/mp4");
+    }
+    if head.starts_with(b"\x1a\x45\xdf\xa3") {
+        return if ext.eq_ignore_ascii_case("weba") {
+            Some("audio/webm")
+        } else {
+            Some("video/webm")
+        };
+    }
+    if head.starts_with(b"OggS") {
+        return Some("audio/ogg");
+    }
+    if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
+        return Some("audio/wav");
+    }
+    if head.starts_with(b"ID3")
+        || (head.len() >= 2 && head[0] == 0xff && (head[1] & 0xe0) == 0xe0)
+    {
+        if ext.eq_ignore_ascii_case("mp3") {
+            return Some("audio/mpeg");
+        }
+    }
+    if head.starts_with(b"%PDF-") && ext.eq_ignore_ascii_case("pdf") {
+        return Some("application/pdf");
+    }
+    None
+}
+
+fn is_quicktime_brand(head: &[u8]) -> bool {
+    let Some(size) = head
+        .get(..4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_be_bytes)
+    else {
+        return false;
+    };
+    let end = (size as usize).min(head.len());
+    let Some(brands) = head.get(8..end) else {
+        return false;
+    };
+    brands
+        .chunks_exact(4)
+        .enumerate()
+        .any(|(i, brand)| i != 1 && brand == b"qt  ")
+}
+
+pub(crate) fn content_disposition(name: &str, inline: bool) -> String {
+    let mut encoded = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || b"._-".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut encoded, "%{byte:02X}");
+        }
+    }
+    let kind = if inline { "inline" } else { "attachment" };
+    format!("{kind}; filename*=UTF-8''{encoded}")
+}
+
+fn not_modified(etag: &str, cache_control: &'static str) -> Response {
+    let mut response = StatusCode::NOT_MODIFIED.into_response();
+    let headers = response.headers_mut();
+    if let Ok(val) = HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, val);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response
+}
+
+fn range_not_satisfiable(total: u64, etag: &str, cache_control: &'static str) -> Response {
+    let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+    let headers = response.headers_mut();
+    if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total}")) {
+        headers.insert(header::CONTENT_RANGE, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, val);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response
+}
+
+fn build_media_response(
+    status: StatusCode,
+    body: Body,
+    content_type: &'static str,
+    disposition: Option<&str>,
+    content_length: u64,
+    content_range: Option<(u64, u64, u64)>,
+    etag: &str,
+    cache_control: &'static str,
+) -> Response {
+    let mut response = (status, body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Some(disp) = disposition
+        && let Ok(val) = HeaderValue::from_str(disp)
+    {
+        headers.insert(header::CONTENT_DISPOSITION, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&content_length.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, val);
+    }
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some((start, end, total)) = content_range
+        && let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
+    {
+        headers.insert(header::CONTENT_RANGE, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, val);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    response
+}
+
+/// Serves an immutable workspace journal artifact with Range (206), ETag (304), HEAD, and streaming I/O.
+/// Uses read-only WAL snapshot connections off the Tokio worker thread (never holds the global write mutex).
+pub(crate) async fn serve_artifact(
+    history: History,
+    id: i64,
+    headers: &HeaderMap,
+    method: &Method,
+    inline: bool,
+) -> Result<Response, ApiError> {
+    let (name, total) = history_http::read(&history, move |db| History::artifact_meta_on(db, id))
+        .await
+        .map_err(ApiError::Journal)?
+        .ok_or(ApiError::NotFound)?;
+
+    let etag = format!("\"artifact-{id}-{total}\"");
+    if etag_matches(headers, &etag) {
+        return Ok(not_modified(&etag, IMMUTABLE_CACHE));
+    }
+
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let has_range = range_header.is_some();
+    let range = match range_header {
+        Some(raw) => match parse_byte_range(raw, total) {
+            Ok(parsed) => parsed,
+            Err(()) => return Ok(range_not_satisfiable(total, &etag, IMMUTABLE_CACHE)),
+        },
+        None => None,
+    };
+
+    let (status, start, length, content_range) = match range {
+        Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e - s + 1, Some((s, e, total))),
+        None => (StatusCode::OK, 0, total, None),
+    };
+
+    // Sniff magic bytes (64 B only) when serving inline or byte-ranged media so AVPlayer/images get exact MIME.
+    let content_type = if inline || has_range {
+        let head = history_http::read(&history, move |db| History::artifact_slice_on(db, id, 0, 64))
+            .await
+            .map_err(ApiError::Journal)?
+            .unwrap_or_default();
+        safe_media_content_type(&name, &head).unwrap_or("application/octet-stream")
+    } else {
+        "application/octet-stream"
+    };
+    let disposition = content_disposition(&name, inline);
+
+    if *method == Method::HEAD || length == 0 {
+        return Ok(build_media_response(
+            status,
+            Body::empty(),
+            content_type,
+            Some(&disposition),
+            length,
+            content_range,
+            &etag,
+            IMMUTABLE_CACHE,
+        ));
+    }
+
+    // Small slice (typical AVPlayer moov/header probe or small image): single snapshot read.
+    if length as usize <= STREAM_CHUNK {
+        let slice_len = length as usize;
+        let bytes = history_http::read(&history, move |db| {
+            History::artifact_slice_on(db, id, start, slice_len)
+        })
+        .await
+        .map_err(ApiError::Journal)?
+        .ok_or(ApiError::NotFound)?;
+        return Ok(build_media_response(
+            status,
+            Body::from(bytes),
+            content_type,
+            Some(&disposition),
+            length,
+            content_range,
+            &etag,
+            IMMUTABLE_CACHE,
+        ));
+    }
+
+    // Large payload: stream 256 KB chunks on a blocking worker via a dedicated read-only SQLite connection.
+    let db_path = history.file().to_path_buf();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    tokio::task::spawn_blocking(move || {
+        let conn = match Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(c) => {
+                let _ = c.busy_timeout(Duration::from_millis(500));
+                c
+            }
+            Err(err) => {
+                let _ = tx.blocking_send(Err(std::io::Error::other(err.to_string())));
+                return;
+            }
+        };
+        let mut offset = start;
+        let mut remaining = length;
+        while remaining > 0 {
+            let take = (remaining as usize).min(STREAM_CHUNK);
+            match History::artifact_slice_on(&conn, id, offset, take) {
+                Ok(Some(chunk)) if !chunk.is_empty() => {
+                    let got = chunk.len() as u64;
+                    offset += got;
+                    remaining = remaining.saturating_sub(got);
+                    if tx.blocking_send(Ok(Bytes::from(chunk))).is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => break,
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(std::io::Error::other(err.to_string())));
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(build_media_response(
+        status,
+        Body::from_stream(ChannelStream { rx }),
+        content_type,
+        Some(&disposition),
+        length,
+        content_range,
+        &etag,
+        IMMUTABLE_CACHE,
+    ))
+}
+
+/// Serves an immutable in-memory payload (e.g. small group file or cached image bytes) with Range/ETag/Cache-Control.
+pub(crate) fn serve_bytes(
+    name: &str,
+    data: Vec<u8>,
+    headers: &HeaderMap,
+    method: &Method,
+    etag: &str,
+    cache_control: &'static str,
+    forced_content_type: Option<&'static str>,
+    disposition: Option<&str>,
+) -> Response {
+    if etag_matches(headers, etag) {
+        return not_modified(etag, cache_control);
+    }
+    let total = data.len() as u64;
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let has_range = range_header.is_some();
+    let range = match range_header {
+        Some(raw) => match parse_byte_range(raw, total) {
+            Ok(parsed) => parsed,
+            Err(()) => return range_not_satisfiable(total, etag, cache_control),
+        },
+        None => None,
+    };
+    let content_type = forced_content_type.unwrap_or_else(|| {
+        if has_range {
+            safe_media_content_type(name, &data[..data.len().min(64)])
+                .unwrap_or("application/octet-stream")
+        } else {
+            "application/octet-stream"
+        }
+    });
+    let (status, start, length, content_range) = match range {
+        Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e - s + 1, Some((s, e, total))),
+        None => (StatusCode::OK, 0, total, None),
+    };
+    if *method == Method::HEAD || length == 0 {
+        return build_media_response(
+            status,
+            Body::empty(),
+            content_type,
+            disposition,
+            length,
+            content_range,
+            etag,
+            cache_control,
+        );
+    }
+    let body = if start == 0 && length == total {
+        Body::from(data)
+    } else {
+        Body::from(data[start as usize..(start + length) as usize].to_vec())
+    };
+    build_media_response(
+        status,
+        body,
+        content_type,
+        disposition,
+        length,
+        content_range,
+        etag,
+        cache_control,
+    )
+}
+
+/// Streams an already-verified disk `File` (such as a bot-linked file) with Range/206, ETag/304, and HEAD.
+pub(crate) fn stream_disk_file(
+    mut file: File,
+    name: String,
+    meta: &Metadata,
+    headers: &HeaderMap,
+    method: &Method,
+    inline: bool,
+) -> Response {
+    let total = meta.len();
+    let etag = format!(
+        "\"file-{:x}-{:x}-{}-{}-{}\"",
+        meta.dev(),
+        meta.ino(),
+        total,
+        meta.mtime(),
+        meta.mtime_nsec()
+    );
+    if etag_matches(headers, &etag) {
+        return not_modified(&etag, REVALIDATE_CACHE);
+    }
+
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let has_range = range_header.is_some();
+    let range = match range_header {
+        Some(raw) => match parse_byte_range(raw, total) {
+            Ok(parsed) => parsed,
+            Err(()) => return range_not_satisfiable(total, &etag, REVALIDATE_CACHE),
+        },
+        None => None,
+    };
+
+    let (status, start, length, content_range) = match range {
+        Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e - s + 1, Some((s, e, total))),
+        None => (StatusCode::OK, 0, total, None),
+    };
+
+    let content_type = if inline || has_range {
+        let mut head = [0u8; 64];
+        let n = file.read(&mut head).unwrap_or(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        safe_media_content_type(&name, &head[..n]).unwrap_or("application/octet-stream")
+    } else {
+        "application/octet-stream"
+    };
+    let disposition = content_disposition(&name, inline);
+
+    if *method == Method::HEAD || length == 0 {
+        return build_media_response(
+            status,
+            Body::empty(),
+            content_type,
+            Some(&disposition),
+            length,
+            content_range,
+            &etag,
+            REVALIDATE_CACHE,
+        );
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = file.seek(SeekFrom::Start(start)) {
+            let _ = tx.blocking_send(Err(err));
+            return;
+        }
+        let mut remaining = length;
+        let mut buf = vec![0u8; STREAM_CHUNK.min(remaining as usize)];
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            match file.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    remaining -= n as u64;
+                    if tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(err));
+                    break;
+                }
+            }
+        }
+    });
+
+    build_media_response(
+        status,
+        Body::from_stream(ChannelStream { rx }),
+        content_type,
+        Some(&disposition),
+        length,
+        content_range,
+        &etag,
+        REVALIDATE_CACHE,
+    )
+}
+
+/// Optional query parameters for `/api/library/files/{id}/image`.
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct ImageQuery {
+    pub(crate) w: Option<u32>,
+    pub(crate) thumb: Option<u8>,
+}
+
+impl ImageQuery {
+    pub(crate) fn target_max_dim(&self) -> Option<u32> {
+        if let Some(w) = self.w {
+            Some(w.clamp(MIN_THUMB_MAX_DIM, MAX_THUMB_MAX_DIM))
+        } else if self.thumb.unwrap_or(0) != 0 {
+            Some(DEFAULT_THUMB_MAX_DIM)
+        } else {
+            None
+        }
+    }
+}
+
+/// Optional query parameters for `/api/library/files/{id}/download` and `/api/bots/{id}/linked-file`.
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct DownloadQuery {
+    pub(crate) inline: Option<u8>,
+}
+
+/// Serves `/api/library/files/{id}/image` with optional cached PNG downsampling (`?w=` / `?thumb=1`),
+/// ETag/304, Cache-Control immutable, Range/206, and read-only SQLite snapshots.
+pub(crate) async fn serve_artifact_image(
+    history: History,
+    id: i64,
+    headers: &HeaderMap,
+    method: &Method,
+    max_dim: Option<u32>,
+) -> Result<Response, ApiError> {
+    let (name, total) = history_http::read(&history, move |db| History::artifact_meta_on(db, id))
+        .await
+        .map_err(ApiError::Journal)?
+        .ok_or(ApiError::NotFound)?;
+
+    let variant = max_dim.unwrap_or(0);
+    let etag = format!("\"img-{id}-{total}-{variant}\"");
+    if etag_matches(headers, &etag) {
+        return Ok(not_modified(&etag, IMMUTABLE_CACHE));
+    }
+
+    if let Some(dim) = max_dim {
+        let thumb_path = thumb_cache_path(history.file(), id, total, dim);
+        if let Ok(cached) = tokio::task::spawn_blocking({
+            let p = thumb_path.clone();
+            move || std::fs::read(&p)
+        })
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("join")))
+        {
+            if let Some(raster) = file_preview::raster(&cached) {
+                return Ok(serve_bytes(
+                    &name,
+                    cached,
+                    headers,
+                    method,
+                    &etag,
+                    IMMUTABLE_CACHE,
+                    Some(raster.mime),
+                    None,
+                ));
+            }
+        }
+    }
+
+    let (_, data) = history_http::read(&history, move |db| History::artifact_on(db, id))
+        .await
+        .map_err(ApiError::Journal)?
+        .ok_or(ApiError::NotFound)?;
+    let raster = file_preview::raster(&data).ok_or(ApiError::NotFound)?;
+
+    let data = if let Some(dim) = max_dim
+        && raster.mime == "image/png"
+        && (raster.width > dim as usize || raster.height > dim as usize)
+    {
+        let thumb_path = thumb_cache_path(history.file(), id, total, dim);
+        match tokio::task::spawn_blocking(move || match downsample_png(&data, dim) {
+            Some(out) => {
+                let _ = write_thumb_cache(&thumb_path, &out);
+                Ok(out)
+            }
+            None => Err(data),
+        })
+        .await
+        .map_err(|_| StoreError)?
+        {
+            Ok(resized_png) => {
+                return Ok(serve_bytes(
+                    &name,
+                    resized_png,
+                    headers,
+                    method,
+                    &etag,
+                    IMMUTABLE_CACHE,
+                    Some("image/png"),
+                    None,
+                ));
+            }
+            Err(original) => original,
+        }
+    } else {
+        data
+    };
+
+    Ok(serve_bytes(
+        &name,
+        data,
+        headers,
+        method,
+        &etag,
+        IMMUTABLE_CACHE,
+        Some(raster.mime),
+        None,
+    ))
+}
+
+fn thumb_cache_path(db_file: &Path, id: i64, total: u64, dim: u32) -> PathBuf {
+    db_file
+        .with_file_name("media-thumbs")
+        .join(format!("{id}-{total}-{dim}.png"))
+}
+
+fn write_thumb_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    let _ = std::fs::rename(&tmp, path);
+    // Prune oldest thumbnails if directory grows past MAX_CACHED_THUMBS.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("png") {
+                    return None;
+                }
+                let mtime = e
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((p, mtime))
+            })
+            .collect();
+        if files.len() > MAX_CACHED_THUMBS {
+            files.sort_by_key(|(_, t)| *t);
+            let remove = files.len() - MAX_CACHED_THUMBS;
+            for (old, _) in files.into_iter().take(remove) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fast pure-Rust PNG downscaler (box filter, using the already-bundled `png` crate).
+pub(crate) fn downsample_png(data: &[u8], max_dim: u32) -> Option<Vec<u8>> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let output_len = reader.output_buffer_size()?;
+    if output_len > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; output_len];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let src = &buf[..info.buffer_size()];
+    let (src_w, src_h) = (info.width as usize, info.height as usize);
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let channels: usize = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::Indexed => return None,
+    };
+    if src.len() < src_w * src_h * channels {
+        return None;
+    }
+    let max_side = src_w.max(src_h);
+    let limit = max_dim as usize;
+    if max_side <= limit {
+        return None;
+    }
+    let dst_w = ((src_w as u64 * limit as u64) / max_side as u64).max(1) as usize;
+    let dst_h = ((src_h as u64 * limit as u64) / max_side as u64).max(1) as usize;
+    let mut dst = vec![0u8; dst_w * dst_h * channels];
+
+    for dy in 0..dst_h {
+        let y0 = (dy * src_h) / dst_h;
+        let y1 = (((dy + 1) * src_h) / dst_h).max(y0 + 1).min(src_h);
+        for dx in 0..dst_w {
+            let x0 = (dx * src_w) / dst_w;
+            let x1 = (((dx + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
+            let count = ((y1 - y0) * (x1 - x0)) as u32;
+            let mut sums = [0u32; 4];
+            for sy in y0..y1 {
+                let row = sy * src_w * channels;
+                for sx in x0..x1 {
+                    let px = row + sx * channels;
+                    for c in 0..channels {
+                        sums[c] += src[px + c] as u32;
+                    }
+                }
+            }
+            let out = (dy * dst_w + dx) * channels;
+            for c in 0..channels {
+                dst[out + c] = ((sums[c] + count / 2) / count) as u8;
+            }
+        }
+    }
+
+    let mut encoded = Vec::with_capacity(dst.len() / 2);
+    {
+        let mut encoder = png::Encoder::new(&mut encoded, dst_w as u32, dst_h as u32);
+        encoder.set_color(info.color_type);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&dst).ok()?;
+    }
+    Some(encoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[test]
+    fn parses_standard_and_edge_byte_ranges() {
+        assert_eq!(parse_byte_range("bytes=0-9", 100), Ok(Some((0, 9))));
+        assert_eq!(parse_byte_range("bytes=50-", 100), Ok(Some((50, 99))));
+        assert_eq!(parse_byte_range("bytes=-20", 100), Ok(Some((80, 99))));
+        assert_eq!(parse_byte_range("bytes=-500", 100), Ok(Some((0, 99))));
+        assert_eq!(parse_byte_range("bytes=0-9999", 100), Ok(Some((0, 99))));
+        assert_eq!(parse_byte_range("bytes=0-1, 4-5", 100), Ok(None));
+        assert_eq!(parse_byte_range("items=0-5", 100), Ok(None));
+        assert_eq!(parse_byte_range("bytes=100-110", 100), Err(()));
+        assert_eq!(parse_byte_range("bytes=50-40", 100), Err(()));
+        assert_eq!(parse_byte_range("bytes=-0", 100), Err(()));
+        assert_eq!(parse_byte_range("bytes=0-0", 0), Err(()));
+    }
+
+    #[test]
+    fn etag_matching_handles_strong_weak_lists_and_wildcard() {
+        let mut h = HeaderMap::new();
+        h.insert(header::IF_NONE_MATCH, "\"artifact-7-1024\"".parse().unwrap());
+        assert!(etag_matches(&h, "\"artifact-7-1024\""));
+        assert!(!etag_matches(&h, "\"artifact-7-2048\""));
+
+        h.insert(
+            header::IF_NONE_MATCH,
+            "\"other\", W/\"artifact-7-1024\"".parse().unwrap(),
+        );
+        assert!(etag_matches(&h, "\"artifact-7-1024\""));
+
+        h.insert(header::IF_NONE_MATCH, "*".parse().unwrap());
+        assert!(etag_matches(&h, "\"anything\""));
+    }
+
+    #[test]
+    fn safe_media_content_type_sniffs_video_and_images_and_rejects_html() {
+        let mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41";
+        assert_eq!(safe_media_content_type("clip.mp4", mp4), Some("video/mp4"));
+        let mov = b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  ";
+        assert_eq!(
+            safe_media_content_type("clip.mov", mov),
+            Some("video/quicktime")
+        );
+        assert_eq!(
+            safe_media_content_type("evil.html", b"<html><script>alert(1)</script></html>"),
+            None
+        );
+        assert_eq!(
+            safe_media_content_type("evil.svg", b"<svg onload=alert(1)>"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn artifact_streaming_supports_range_206_416_head_etag_304_and_large_streaming() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+
+        // Build a synthetic MP4 larger than STREAM_CHUNK (300 KB) to exercise chunked streaming.
+        let mut payload = Vec::with_capacity(STREAM_CHUNK + 40_000);
+        payload.extend_from_slice(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41");
+        while payload.len() < STREAM_CHUNK + 40_000 {
+            payload.push((payload.len() % 251) as u8);
+        }
+        let total = payload.len() as u64;
+
+        let id: i64 = {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                 VALUES ('core', 'a', 1, 'RunStage', 'artifact', 'saved', '', 'demo.mp4', 1000)",
+                [],
+            )
+            .unwrap();
+            let id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO artifacts (id, data) VALUES (?1, ?2)",
+                rusqlite::params![id, &payload],
+            )
+            .unwrap();
+            id
+        };
+
+        // 1. Range 206 Partial Content (AVPlayer header probe)
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert(header::RANGE, "bytes=0-1023".parse().unwrap());
+        let resp = serve_artifact(history.clone(), id, &range_headers, &Method::GET, false)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(resp.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "video/mp4");
+        assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "1024");
+        assert_eq!(
+            resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes 0-1023/{total}")
+        );
+        let etag = resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_owned();
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            IMMUTABLE_CACHE
+        );
+        let slice = to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert_eq!(&slice[..], &payload[..1024]);
+
+        // 2. Suffix range (AVPlayer reading trailing moov atom)
+        let mut suffix_headers = HeaderMap::new();
+        suffix_headers.insert(header::RANGE, "bytes=-512".parse().unwrap());
+        let resp = serve_artifact(history.clone(), id, &suffix_headers, &Method::GET, false)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "512");
+        let tail = to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert_eq!(&tail[..], &payload[payload.len() - 512..]);
+
+        // 3. Unsatisfiable range -> 416
+        let mut bad_range = HeaderMap::new();
+        bad_range.insert(header::RANGE, "bytes=99999999-".parse().unwrap());
+        let resp = serve_artifact(history.clone(), id, &bad_range, &Method::GET, false)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes */{total}")
+        );
+
+        // 4. Conditional If-None-Match -> 304 Not Modified
+        let mut cond_headers = HeaderMap::new();
+        cond_headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+        let resp = serve_artifact(history.clone(), id, &cond_headers, &Method::GET, false)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+
+        // 5. HEAD -> headers only, empty body
+        let resp = serve_artifact(history.clone(), id, &HeaderMap::new(), &Method::HEAD, true)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &total.to_string()
+        );
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "video/mp4");
+        let head_body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert!(head_body.is_empty());
+
+        // 6. Full streamed GET (> STREAM_CHUNK) matches payload byte-for-byte
+        let resp = serve_artifact(history.clone(), id, &HeaderMap::new(), &Method::GET, false)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &total.to_string()
+        );
+        let full = to_bytes(resp.into_body(), payload.len() + 1024).await.unwrap();
+        assert_eq!(&full[..], &payload[..]);
+    }
+
+    #[tokio::test]
+    async fn png_thumbnail_endpoint_downscales_caches_and_supports_304() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+
+        // Create a 1600x800 PNG (exceeds 400px target).
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 1600, 800);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let pixels = vec![120u8; 1600 * 800 * 3];
+            w.write_image_data(&pixels).unwrap();
+        }
+        let id: i64 = {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                 VALUES ('core', 'a', 1, 'RunStage', 'artifact', 'saved', '', 'hero.png', 1000)",
+                [],
+            )
+            .unwrap();
+            let id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO artifacts (id, data) VALUES (?1, ?2)",
+                rusqlite::params![id, &png_bytes],
+            )
+            .unwrap();
+            id
+        };
+
+        let resp = serve_artifact_image(history.clone(), id, &HeaderMap::new(), &Method::GET, Some(400))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), IMMUTABLE_CACHE);
+        let etag = resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_owned();
+        let thumb_bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let size = imagesize::blob_size(&thumb_bytes).unwrap();
+        assert_eq!((size.width, size.height), (400, 200));
+
+        // Cached file exists on disk.
+        let cached_path = thumb_cache_path(history.file(), id, png_bytes.len() as u64, 400);
+        assert!(cached_path.is_file());
+
+        // Conditional request returns 304.
+        let mut cond = HeaderMap::new();
+        cond.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+        let resp304 = serve_artifact_image(history.clone(), id, &cond, &Method::GET, Some(400))
+            .await
+            .unwrap();
+        assert_eq!(resp304.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn disk_file_streaming_supports_range_and_etag() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("clip.mp4");
+        let mut content = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41".to_vec();
+        content.extend(std::iter::repeat_n(b'Z', 5000));
+        std::fs::write(&path, &content).unwrap();
+
+        let file = File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(header::RANGE, "bytes=100-199".parse().unwrap());
+        let resp = stream_disk_file(file, "clip.mp4".into(), &meta, &h, &Method::GET, true);
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "video/mp4");
+        assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "100");
+        assert_eq!(resp.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        let etag = resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_owned();
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], &content[100..200]);
+
+        let file2 = File::open(&path).unwrap();
+        let meta2 = file2.metadata().unwrap();
+        let mut cond = HeaderMap::new();
+        cond.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+        let resp304 = stream_disk_file(file2, "clip.mp4".into(), &meta2, &cond, &Method::GET, true);
+        assert_eq!(resp304.status(), StatusCode::NOT_MODIFIED);
+    }
+}

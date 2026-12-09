@@ -73,12 +73,13 @@ enum PublishedFileOpening {
     static var keptRoot: URL { FileManager.default.temporaryDirectory.appending(path: "SwarmHub Opened Files", directoryHint: .isDirectory) }
 
     /// `folder`: one per source, so two files with the same name stay apart.
-    static func keptCopy(of file: URL, folder: String, in root: URL = keptRoot) throws -> URL {
+    static func keptCopy(of file: URL, folder: String, filename: String? = nil, in root: URL = keptRoot) throws -> URL {
         let fm = FileManager.default
         let directory = root.appending(path: folder, directoryHint: .isDirectory)
         try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let name = file.lastPathComponent
-        let copy = directory.appending(path: name.isEmpty || name.hasPrefix(".") ? "Published file" : name, directoryHint: .notDirectory)
+        let rawName = filename.map { ($0 as NSString).lastPathComponent } ?? file.lastPathComponent
+        let name = rawName.isEmpty || rawName.hasPrefix(".") || rawName == "/" ? "Published file" : rawName
+        let copy = directory.appending(path: name, directoryHint: .notDirectory)
         if fm.fileExists(atPath: copy.path) { try fm.removeItem(at: copy) }
         try fm.copyItem(at: file, to: copy)
         try quarantine(copy)

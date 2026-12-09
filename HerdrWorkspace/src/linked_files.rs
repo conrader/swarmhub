@@ -13,7 +13,7 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Path, Query},
-    http::StatusCode,
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -123,16 +123,25 @@ pub(crate) fn routes() -> Router<Workspace> {
 #[derive(Deserialize)]
 struct LinkedQuery {
     path: String,
+    inline: Option<u8>,
 }
 
-async fn linked_file(Path(bot): Path<String>, Query(query): Query<LinkedQuery>) -> Response {
-    let read = tokio::task::spawn_blocking(move || {
+async fn linked_file(
+    Path(bot): Path<String>,
+    Query(query): Query<LinkedQuery>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let inline = query.inline.unwrap_or(0) != 0;
+    let opened = tokio::task::spawn_blocking(move || {
         let roots = roots().ok_or(Refusal::NoFolder)?;
-        read(&roots, &bot, &query.path)
+        open_verified(&roots, &bot, &query.path)
     })
     .await;
-    match read {
-        Ok(Ok((name, data))) => crate::file_download_response(&name, data),
+    match opened {
+        Ok(Ok((name, file, meta))) => {
+            crate::media_http::stream_disk_file(file, name, &meta, &headers, &method, inline)
+        }
         Ok(Err(refusal)) => refusal.into_response(),
         Err(_) => Refusal::Failed.into_response(),
     }
@@ -166,10 +175,12 @@ fn roots() -> Option<Roots> {
     Some(Roots::new(canonical, configured))
 }
 
-/// The linked file at `path` when it lies in the folder of the app's bot `bot`: its name and contents.
-/// Checked by name only (no link is followed, no `..` is read) and then opened one component at a time from the
-/// canonical root, so a link or a renamed folder cannot move the walk elsewhere between check and open.
-pub(crate) fn read(roots: &Roots, bot: &str, path: &str) -> Result<(String, Vec<u8>), Refusal> {
+/// Opens and verifies the linked file at `path` inside `bot`'s folder without buffering its bytes in RAM.
+pub(crate) fn open_verified(
+    roots: &Roots,
+    bot: &str,
+    path: &str,
+) -> Result<(String, File, std::fs::Metadata), Refusal> {
     let folder = core::bot_folder_name(bot).ok_or(Refusal::Outside)?;
     let path = FilePath::new(path);
     if !path.is_absolute()
@@ -206,7 +217,7 @@ pub(crate) fn read(roots: &Roots, bot: &str, path: &str) -> Result<(String, Vec<
         _ => return Err(Refusal::NotPlain),
     }
     let opened = openat(&dir, *name, FILE, Mode::empty()).map_err(|error| why(&dir, name, error))?;
-    let mut file = File::from(opened);
+    let file = File::from(opened);
     let meta = file.metadata().map_err(|error| Refusal::from_io(&error))?;
     if meta.dev() != before.st_dev as u64 || meta.ino() != before.st_ino as u64 {
         return Err(Refusal::Missing);
@@ -217,6 +228,15 @@ pub(crate) fn read(roots: &Roots, bot: &str, path: &str) -> Result<(String, Vec<
     if !results::bounded_regular_artifact(&meta, MAX_FILE) {
         return Err(Refusal::NotPlain);
     }
+    Ok((name.to_string_lossy().into_owned(), file, meta))
+}
+
+/// The linked file at `path` when it lies in the folder of the app's bot `bot`: its name and contents.
+/// Checked by name only (no link is followed, no `..` is read) and then opened one component at a time from the
+/// canonical root, so a link or a renamed folder cannot move the walk elsewhere between check and open.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn read(roots: &Roots, bot: &str, path: &str) -> Result<(String, Vec<u8>), Refusal> {
+    let (name, mut file, _meta) = open_verified(roots, bot, path)?;
     let mut data = Vec::new();
     (&mut file)
         .take(MAX_FILE as u64 + 1)
@@ -225,7 +245,7 @@ pub(crate) fn read(roots: &Roots, bot: &str, path: &str) -> Result<(String, Vec<
     if data.len() > MAX_FILE {
         return Err(Refusal::TooLarge);
     }
-    Ok((name.to_string_lossy().into_owned(), data))
+    Ok((name, data))
 }
 
 /// Opens the folder `name` inside `dir`, refusing a symbolic link.

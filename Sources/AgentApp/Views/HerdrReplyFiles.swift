@@ -204,17 +204,28 @@ private struct HerdrMemoryProposalCardBody: View {
 
 final class PublishedLocalFile {
     let url: URL
+    private let ownsDirectory: Bool
+
+    init(cachedURL: URL) {
+        self.url = cachedURL
+        self.ownsDirectory = false
+    }
 
     init(data: Data, title: String) throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let name = (title as NSString).lastPathComponent
         url = directory.appendingPathComponent(name.isEmpty || name.hasPrefix(".") || name == "/" ? "Published file" : name)
+        ownsDirectory = true
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         do { try data.write(to: url, options: .atomic) }
         catch { try? FileManager.default.removeItem(at: directory); throw error }
     }
 
-    deinit { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    deinit {
+        if ownsDirectory {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+        }
+    }
 }
 
 private struct PublishedResultRow: View {
@@ -234,29 +245,47 @@ private struct PublishedResultRowBody: View {
     let messageID: UUID
     let serverID: String
     let item: HerdrPublishedResult
-    @State private var file: PublishedLocalFile?
+    @State private var imageURL: URL?
+    @State private var videoSource: ChatVideoSource?
+    @State private var loadedKey: LoadKey?
     @State private var error: String?
     @State private var showing = false
     @State private var retry = 0
 
+    private struct LoadKey: Equatable {
+        let serverID: String
+        let itemID: Int
+        let retry: Int
+    }
+
     private var kind: ChatMediaKind? { item.kind == .file ? ChatMediaKind(filename: item.title) : nil }
+    private var currentKey: LoadKey { LoadKey(serverID: serverID, itemID: item.id, retry: retry) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             if let kind {
-                if let file {
-                    switch kind {
-                    case .image:
+                switch kind {
+                case .image:
+                    if let imageURL {
                         Button { showing = true } label: {
-                            PreparedImage(source: .file(file.url), bounds: CGSize(width: 420, height: 300))
+                            PreparedImage(source: .file(imageURL), bounds: CGSize(width: 420, height: 300))
                         }.buttonStyle(.plain).accessibilityLabel(item.title)
-                    case .video:
-                        ChatVideo(url: file.url).frame(maxWidth: 420).frame(height: 208).accessibilityLabel(item.title)
+                    } else if let error {
+                        Text(error).font(.caption)
+                        Button("Retry preview") { retry += 1 }
+                    } else {
+                        ProgressView("Loading preview…").controlSize(.small)
                     }
-                } else if let error {
-                    Text(error).font(.caption)
-                    Button("Retry preview") { retry += 1 }
-                } else { ProgressView("Loading preview…").controlSize(.small) }
+                case .video:
+                    if let videoSource {
+                        ChatVideo(source: videoSource).frame(maxWidth: 420).frame(height: 208).accessibilityLabel(item.title)
+                    } else if let error {
+                        Text(error).font(.caption)
+                        Button("Retry preview") { retry += 1 }
+                    } else {
+                        ProgressView("Loading preview…").controlSize(.small)
+                    }
+                }
             }
             if item.kind == .page, let excerpt = item.excerpt {
                 PublishedBriefCard(title: item.title, excerpt: excerpt, revision: item.revision, routineAt: item.routineAt) { showing = true }
@@ -266,19 +295,49 @@ private struct PublishedResultRowBody: View {
                 }
             }
         }
-        .task(id: retry) {
-            guard kind != nil, file == nil else { return }
+        .task(id: currentKey) {
+            guard let kind, loadedKey != currentKey else { return }
             error = nil
             do {
-                let data = try await store.publishedReplyFile(item, messageID: messageID, serverID: serverID)
-                try Task.checkCancellation()
-                file = try PublishedLocalFile(data: data, title: item.title)
+                switch kind {
+                case .image:
+                    let url = try await store.publishedImagePreviewURL(item, maxPixels: 840, messageID: messageID, serverID: serverID)
+                    try Task.checkCancellation()
+                    imageURL = url
+                    loadedKey = currentKey
+                case .video:
+                    let resolved = try store.publishedVideoSource(item, serverID: serverID)
+                    if let cached = await PublishedMediaCache.shared.cachedFileURL(
+                        for: item, storeURL: store.fileURL, server: resolved.server, token: resolved.client.token
+                    ) {
+                        try Task.checkCancellation()
+                        videoSource = .url(cached)
+                    } else {
+                        try Task.checkCancellation()
+                        videoSource = .published(
+                            cacheKey: resolved.cacheKey,
+                            filename: item.title,
+                            item: item,
+                            storeURL: store.fileURL,
+                            server: resolved.server,
+                            client: resolved.client
+                        )
+                    }
+                    loadedKey = currentKey
+                }
             } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
         .sheet(isPresented: $showing) {
             if item.kind == .page, let id = item.pageID {
                 WorkspacePageReader(link: .init(serverID: serverID, pageID: id, revision: item.revision, title: item.title))
-            } else { HerdrResultSheet(messageID: messageID, serverID: serverID, item: item, preview: file) }
+            } else {
+                // Pass a cached local file only if it is the full-res video already on disk; otherwise let
+                // HerdrResultSheet load the lossless full-res original (from cache or network) for preview/save.
+                let fullPreview: PublishedLocalFile? = if case .url(let cached) = videoSource {
+                    PublishedLocalFile(cachedURL: cached)
+                } else { nil }
+                HerdrResultSheet(messageID: messageID, serverID: serverID, item: item, preview: fullPreview)
+            }
         }
     }
 }
@@ -339,12 +398,22 @@ struct HerdrResultSheet: View {
     private func load() async {
         guard file == nil else { return }
         do {
-            let data = switch source {
-            case .published(let messageID, let serverID, let item): try await store.publishedReplyFile(item, messageID: messageID, serverID: serverID)
-            case .linked(let linked): try await store.linkedBotFile(linked)
+            switch source {
+            case .published(let messageID, let serverID, let item):
+                if ChatMediaKind(filename: item.title) != nil {
+                    let cached = try await store.publishedReplyFileURL(item, messageID: messageID, serverID: serverID)
+                    try Task.checkCancellation()
+                    downloaded = PublishedLocalFile(cachedURL: cached)
+                } else {
+                    let data = try await store.publishedReplyFile(item, messageID: messageID, serverID: serverID)
+                    try Task.checkCancellation()
+                    downloaded = try PublishedLocalFile(data: data, title: title)
+                }
+            case .linked(let linked):
+                let data = try await store.linkedBotFile(linked)
+                try Task.checkCancellation()
+                downloaded = try PublishedLocalFile(data: data, title: title)
             }
-            try Task.checkCancellation()
-            downloaded = try PublishedLocalFile(data: data, title: title)
         } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
 
@@ -354,15 +423,16 @@ struct HerdrResultSheet: View {
             case .published(_, _, let item): String(item.id)
             case .linked(let linked): linked.keptFolder
             }
-            ExternalLink.open(try PublishedFileOpening.keptCopy(of: file, folder: folder))
+            ExternalLink.open(try PublishedFileOpening.keptCopy(of: file, folder: folder, filename: title))
         } catch { self.error = error.localizedDescription }
     }
 
     private func save(_ file: URL) {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = file.lastPathComponent
+        let suggested = (title as NSString).lastPathComponent
+        panel.nameFieldStringValue = suggested.isEmpty || suggested.hasPrefix(".") || suggested == "/" ? file.lastPathComponent : suggested
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try Data(contentsOf: file).write(to: url, options: .atomic) }
+        do { try Data(contentsOf: file, options: .mappedIfSafe).write(to: url, options: .atomic) }
         catch { self.error = error.localizedDescription }
     }
 }
