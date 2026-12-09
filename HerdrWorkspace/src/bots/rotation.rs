@@ -619,7 +619,7 @@ mod tests {
         let k_idle = super::super::testing::session(&history, "Infra", "t2");
         let k_working = super::super::testing::session(&history, "Comms", "t3");
         let db = history.db().unwrap();
-        let now_ms = 5_000_000_i64;
+        let now_ms = 100_000_000_i64;
         let old_ms = now_ms - STALE_ACTIVE_TASK_MS - 60_000;
         let fresh_ms = now_ms - 5 * 60_000;
 
@@ -712,7 +712,7 @@ mod tests {
         let db = history.db().unwrap();
         let jarvis_id = super::super::testing::id_of("Jarvis");
         let set = Settings::default(); // 100k active / 90k idle
-        let now_ms = 5_000_000_i64;
+        let now_ms = 100_000_000_i64;
         let long_idle_ms = now_ms - (set.auto_rotate_idle_seconds as i64) * 1000 - 1_000;
 
         db.execute(
