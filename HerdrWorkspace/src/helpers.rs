@@ -88,6 +88,16 @@ const NESTED: &str = "Helpers cannot start helpers. Do the task yourself, or say
 const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
 const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. You are stopped after your final answer (unless background tasks are still running in your session), so finish all work before giving your final answer.\nNever poll in a loop: no `manage_task(status/list)` loops, no repeated `read_file` on `task-*.log`, and no `grep`/`tail`/`ps`/`ssh ... ps` polling loops. Instead, pass `WaitMsBeforeAsync` + `NotificationTimeoutSeconds` (or run one bounded synchronous shell command) and end your turn with no tool calls to wait reactively for completion.\nBudget: aim for <80 calls and <150k context. You will be hard-stopped at 150 calls or 220k context—if approaching the limit, wrap up, save/commit your progress, and report cleanly so the parent can split follow-up work.";
 
+/// Builds the helper prompt with static rules before `Task: {task}` and any per-helper dynamic
+/// worktree folder/branch assignment appended after `Task: {task}` so unique worktree hashes
+/// do not invalidate the shared prompt prefix.
+fn build_helper_message(task: &str, plan: Option<&worktree::Plan>) -> String {
+    match plan {
+        None => format!("{BRIEF} Task: {task}"),
+        Some(plan) => format!("{BRIEF} {} Task: {task}\n\n{}", worktree::RULES, plan.assignment()),
+    }
+}
+
 const SOFT_CALL_LIMIT: u32 = 80;
 const SOFT_CONTEXT_LIMIT: i64 = 150_000;
 const SOFT_POLL_LIMIT: u32 = 6;
@@ -2065,7 +2075,7 @@ async fn start(
     };
     let runtime = serde_json::to_string(&runtime).map_err(|_| STORAGE)?;
     let model = target.selection(&tier.model);
-    let message = format!("{BRIEF} Task: {task}");
+    let message = build_helper_message(&task, None);
     core::validate_task(&message).map_err(explain)?;
 
     // No awaits between Core's list of running terminals and the record of this launch: two requests cannot
@@ -2125,7 +2135,7 @@ async fn start(
         None => (cwd, folder, message, String::new()),
         Some((repo, branch)) => {
             let plan = worktree::plan(repo, &name, &helper_key, branch);
-            let message = format!("{BRIEF} {} Task: {task}", plan.brief());
+            let message = build_helper_message(&task, Some(&plan));
             let remembered = stored(w.history.db())
                 .and_then(|db| worktree::remember(&db, record, &plan).map_err(|_| STORAGE.to_owned()));
             if let Err(why) = remembered.and_then(|()| core::validate_task(&message).map_err(explain)) {
@@ -3477,6 +3487,44 @@ mod tests {
         assert!(BRIEF.contains("150k"));
         assert!(BRIEF.contains("150"));
         assert!(BRIEF.contains("220k"));
+    }
+
+    #[test]
+    fn worktree_helper_prompt_prefix_is_identical_across_names_and_keys() {
+        let task = "Implement prompt cache hygiene and run tests.";
+        let plan_a = worktree::plan("/repo".into(), "alpha", "111111aaaa", None);
+        let plan_b = worktree::plan("/repo".into(), "beta", "222222bbbb", None);
+        let plan_c = worktree::plan("/repo".into(), "gamma", "333333cccc", Some("feat/custom".into()));
+
+        let msg_a = build_helper_message(task, Some(&plan_a));
+        let msg_b = build_helper_message(task, Some(&plan_b));
+        let msg_c = build_helper_message(task, Some(&plan_c));
+
+        let marker = format!("Task: {task}");
+        fn split_prefix<'a>(msg: &'a str, marker: &str) -> (&'a str, &'a str) {
+            let at = msg.find(marker).expect("prompt contains Task marker");
+            let end = at + marker.len();
+            (&msg[..end], &msg[end..])
+        }
+
+        let (prefix_a, tail_a) = split_prefix(&msg_a, &marker);
+        let (prefix_b, tail_b) = split_prefix(&msg_b, &marker);
+        let (prefix_c, tail_c) = split_prefix(&msg_c, &marker);
+
+        // Prefix up through `Task: {task}` is byte-identical across different helper names/keys/branches.
+        assert_eq!(prefix_a, prefix_b);
+        assert_eq!(prefix_a, prefix_c);
+        assert!(prefix_a.starts_with(BRIEF));
+        assert!(prefix_a.contains(worktree::RULES));
+        assert!(!prefix_a.contains("alpha-111111") && !prefix_a.contains("beta-222222") && !prefix_a.contains("feat/custom"));
+
+        // Per-helper dynamic worktree dir/branch commands live cleanly after `Task: {task}`.
+        assert!(tail_a.contains(".swarmhub-worktrees/alpha-111111") && tail_a.contains("helper/alpha-111111"));
+        assert!(tail_b.contains(".swarmhub-worktrees/beta-222222") && tail_b.contains("helper/beta-222222"));
+        assert!(tail_c.contains(".swarmhub-worktrees/gamma-333333") && tail_c.contains("feat/custom"));
+        assert!(core::validate_task(&msg_a).is_ok());
+        assert!(core::validate_task(&msg_b).is_ok());
+        assert!(core::validate_task(&msg_c).is_ok());
     }
 
     #[test]

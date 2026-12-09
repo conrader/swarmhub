@@ -15,5 +15,5 @@ CREATE TABLE IF NOT EXISTS note_events (
 );
 CREATE INDEX IF NOT EXISTS idx_note_events_project_created
   ON note_events(project, created_ms DESC);
-PRAGMA user_version = 131;
+PRAGMA user_version = 132;
 COMMIT;
