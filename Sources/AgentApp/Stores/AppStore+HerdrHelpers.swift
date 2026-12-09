@@ -174,6 +174,11 @@ extension AppStore {
         return (nativeWorking, unansweredDirect)
     }
 
+    func activeCodingBotIDs() -> Set<UUID> {
+        let sets = activeCodingBotSets()
+        return sets.nativeWorking.union(sets.unansweredDirect)
+    }
+
     func hasActiveCodingAgent(_ bot: Bot) -> Bool {
         guard bot.backend == .herdr, !bot.isReadOnlyArchive else { return false }
         let sets = activeCodingBotSets()

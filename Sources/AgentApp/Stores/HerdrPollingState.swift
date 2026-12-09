@@ -23,11 +23,16 @@ import Observation
         var helpersRevision: UInt64 = 0
         /// Whether this bot currently has any root sidebar helper sessions (`source == nil && hasSidebarSessions`).
         var hasSidebarHelperSessions: Bool = false
+        /// Live checklist steps for this bot's active turn.
+        var liveSteps: [HerdrTodoStep] = []
+        /// Incremented whenever `liveSteps` changes for this bot.
+        var liveStepsRevision: UInt64 = 0
 
-        init(readiness: HerdrAgentReadiness?, reading: HerdrAgentReading?, hasSidebarHelperSessions: Bool) {
+        init(readiness: HerdrAgentReadiness?, reading: HerdrAgentReading?, hasSidebarHelperSessions: Bool, liveSteps: [HerdrTodoStep] = []) {
             self.readiness = readiness
             self.reading = reading
             self.hasSidebarHelperSessions = hasSidebarHelperSessions
+            self.liveSteps = liveSteps
         }
     }
 
@@ -46,6 +51,16 @@ import Observation
         var requestsByServer: [String: HerdrServer] = [:]
     }
 
+    /// Scoped observable state for `/api/fleet/todos` snapshots and live checklist badges.
+    /// `openBadgeCount` is separated so `SidebarView`'s Todos badge only invalidates when the count changes,
+    /// and `byServer` ignores `generatedMs`-only poll ticks so unchanged 15s polls cause zero invalidations.
+    @Observable @MainActor final class TodosBox {
+        var byServer: [String: FleetTodosResponse] = [:]
+        var openBadgeCount: Int = 0
+        var contentRevision: UInt64 = 0
+        var liveStepsRevision: UInt64 = 0
+    }
+
     /// Fleet-wide revisions for views that aggregate polling state across all bots
     /// (e.g. `MenuBarSummary`, `WorkspaceActivityView`, fleet-wide `HerdrActiveHelpersSection`,
     /// `WorkspaceTerminals`, `NativeThreadOutput`).
@@ -61,13 +76,16 @@ import Observation
     private(set) var helpers: [HerdrHelperParent: HerdrClient.Helpers] = [:]
     private(set) var helperReads: [HerdrHelperParent: HerdrHelperRead] = [:]
     private(set) var helperGroupNames: [HerdrHelperParent: String] = [:]
+    private(set) var liveSteps: [UUID: [HerdrTodoStep]] = [:]
 
     let quotas = QuotaBox()
     let rosters = RosterBox()
     let sshLogins = SSHLoginBox()
+    let todos = TodosBox()
     let fleet = FleetBox()
 
     private var botBoxes: [UUID: BotBox] = [:]
+    private var todoMentionCache: [UUID: (serverID: String, contentRev: UInt64, stepsRev: UInt64, items: [TodoMentionItem])] = [:]
 
     /// Called when attention-relevant polling state (structural presence, readiness, or helpers) changes
     /// so `WorkspaceAttentionCache` marks its snapshot dirty without broadcasting `objectWillChange`.
@@ -78,7 +96,8 @@ import Observation
         let created = BotBox(
             readiness: readiness[botID],
             reading: readings[botID],
-            hasSidebarHelperSessions: computeHasSidebarHelperSessions(for: botID)
+            hasSidebarHelperSessions: computeHasSidebarHelperSessions(for: botID),
+            liveSteps: liveSteps[botID] ?? []
         )
         botBoxes[botID] = created
         return created
@@ -227,5 +246,73 @@ import Observation
         if sshLogins.requestsByServer != newValue {
             sshLogins.requestsByServer = newValue
         }
+    }
+
+    private func recomputeTodoBadgeCount() {
+        let next: Int
+        if !todos.byServer.isEmpty {
+            next = todos.byServer.values.reduce(0) { $0 + $1.openBadgeCount }
+        } else {
+            next = liveSteps.values.filter { !$0.isEmpty }.count
+        }
+        if todos.openBadgeCount != next {
+            todos.openBadgeCount = next
+        }
+    }
+
+    func setLiveSteps(_ newValue: [UUID: [HerdrTodoStep]]) {
+        let old = liveSteps
+        var changedIDs = Set<UUID>()
+        for (id, steps) in newValue where old[id] != steps {
+            changedIDs.insert(id)
+        }
+        for id in old.keys where newValue[id] == nil {
+            changedIDs.insert(id)
+        }
+        guard !changedIDs.isEmpty else { return }
+        liveSteps = newValue
+        for id in changedIDs {
+            if let box = botBoxes[id] {
+                box.liveSteps = newValue[id] ?? []
+                box.liveStepsRevision &+= 1
+            }
+            todoMentionCache.removeValue(forKey: id)
+        }
+        todos.liveStepsRevision &+= 1
+        if todos.byServer.isEmpty {
+            recomputeTodoBadgeCount()
+        }
+    }
+
+    func setFleetTodos(_ newValue: [String: FleetTodosResponse]) {
+        let old = todos.byServer
+        if old.count == newValue.count {
+            var contentChanged = false
+            for (serverID, response) in newValue {
+                guard let prev = old[serverID], prev.contentEquals(response) else {
+                    contentChanged = true
+                    break
+                }
+            }
+            if !contentChanged { return }
+        }
+        todos.byServer = newValue
+        todos.contentRevision &+= 1
+        todoMentionCache.removeAll(keepingCapacity: true)
+        recomputeTodoBadgeCount()
+    }
+
+    func cachedTodoMentionItems(for botID: UUID, serverID: String, build: () -> [TodoMentionItem]) -> [TodoMentionItem] {
+        let contentRev = todos.contentRevision
+        let stepsRev = botBoxes[botID]?.liveStepsRevision ?? todos.liveStepsRevision
+        if let hit = todoMentionCache[botID],
+           hit.serverID == serverID,
+           hit.contentRev == contentRev,
+           hit.stepsRev == stepsRev {
+            return hit.items
+        }
+        let items = build()
+        todoMentionCache[botID] = (serverID, contentRev, stepsRev, items)
+        return items
     }
 }
