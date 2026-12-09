@@ -1696,7 +1696,7 @@ mod tests {
 
     fn test_history() -> (TempDir, History) {
         let dir = TempDir::new().unwrap();
-        let history = History::open_at(dir.path()).unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
         (dir, history)
     }
 
@@ -1716,13 +1716,17 @@ mod tests {
             sleeping: false,
             notifications: true,
             fallback: false,
+            noted_launch: None,
+            read_through: 0,
+            created_ms: 1000,
+            updated_ms: 1000,
             revision: 1,
         }
     }
 
     fn insert_bot_row(db: &Connection, bot: &bots::Bot) {
         db.execute(
-            "INSERT INTO bots(id, name, agent_name, is_main, template, instructions, created_ms, updated_ms)
+            "INSERT INTO bots(id, name, agent_name, main, template, instructions, created_ms, updated_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, '', 1000, 1000)",
             params![bot.id, bot.name, bot.agent_name, if bot.main { 1 } else { 0 }, bot.template],
         )
