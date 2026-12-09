@@ -88,6 +88,12 @@ extension AppStore {
             guard let self else { throw HerdrClient.Failure.invalidURL }
             return try self.herdrClient(for: server)
         }
+        session.onToggleExpand = { [weak self, server] in
+            guard let self else { return }
+            let resolvedServer = self.bots.first(where: { $0.id == bot }).map { self.herdrServer(for: $0) } ?? server
+            let botName = self.bots.first(where: { $0.id == bot })?.name ?? "Agent"
+            self.toggleExpandedBrowserBox(BrowserBoxWindowRequest(server: resolvedServer, bot: bot, botName: botName))
+        }
         session.onClosed = { [weak self, weak session] in
             guard let self, let session, self.browserBoxSessions[key] === session else { return }
             self.browserBoxSessions[key] = nil
@@ -96,8 +102,36 @@ extension AppStore {
         return session
     }
 
+    /// Expands a bot's Browser Box into the full-window overlay (ignored while its floating window is open).
+    func expandBrowserBox(_ request: BrowserBoxWindowRequest) {
+        guard !browserBoxWindows.contains(request.bot) else { return }
+        if expandedBrowserBox != request { expandedBrowserBox = request }
+    }
+
+    /// Collapses the full-window Browser Box overlay back into the Details panel.
+    func collapseBrowserBox() {
+        if expandedBrowserBox != nil { expandedBrowserBox = nil }
+    }
+
+    /// Toggles the full-window Browser Box overlay for `request`.
+    func toggleExpandedBrowserBox(_ request: BrowserBoxWindowRequest) {
+        if expandedBrowserBox == request {
+            expandedBrowserBox = nil
+        } else {
+            expandBrowserBox(request)
+        }
+    }
+
     /// Closes the connections of bots that no longer hold their server's browser, and those hidden too long.
     func dropBrowserBoxSessions(now: Date = .now) {
+        if let expanded = expandedBrowserBox {
+            let holder = browserBoxBots[expanded.server.id]
+            let stillHolds = switch holder {
+            case .bot(let id): id == expanded.bot.uuidString.lowercased()
+            case .everyBot, nil: true
+            }
+            if !stillHolds { expandedBrowserBox = nil }
+        }
         for (key, session) in browserBoxSessions {
             let holder = browserBoxBots[session.serverID]
             let stillHolds = switch holder {
