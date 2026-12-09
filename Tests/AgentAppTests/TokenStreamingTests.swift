@@ -74,7 +74,11 @@ struct TokenStreamingTests {
         continuation.finish()
 
         let end = try await consumeTask.value
-        #expect(end == .completed)
+        if case .completed = end {
+            // expected
+        } else {
+            Issue.record("Expected .completed turn end, got \(end)")
+        }
         #expect(assistant.content == "Deployment is green on all nodes.")
         #expect(bot.messages.filter { $0.role == .assistant }.count == 1)
     }
@@ -245,7 +249,8 @@ struct TokenStreamingTests {
 
         var follower = HerdrTurnFollower(after: 0)
         let now = ContinuousClock.now
-        #expect(follower.append(draft: "d1", offset: 0, text: "Hello"))
+        let appended = follower.append(draft: "d1", offset: 0, text: "Hello")
+        #expect(appended)
         #expect(follower.judgeSaved(now: now) == .waiting)
         #expect(follower.drain() == [.partial("Hello")])
 
