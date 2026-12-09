@@ -1232,6 +1232,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-browser-chrome-cleanup.sql"),
         include_str!("migrate-note-archive-purge.sql"),
         include_str!("migrate-helper-chain-review.sql"),
+        include_str!("migrate-context-rotation.sql"),
     ]
 }
 
@@ -1396,6 +1397,17 @@ pub(crate) fn migrate(
             if has_chain_review_base {
                 let idempotent = script.replace("ALTER TABLE helpers ADD COLUMN chain_review_base TEXT;\n", "");
                 db.execute_batch(&idempotent)?;
+            } else {
+                db.execute_batch(script)?;
+            }
+        } else if target == 131 {
+            let has_context_rotation_tokens: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bot_agent_settings') WHERE name = 'context_rotation_tokens')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_context_rotation_tokens {
+                db.execute_batch("PRAGMA user_version = 131;")?;
             } else {
                 db.execute_batch(script)?;
             }
