@@ -44,7 +44,7 @@ actor HerdrWorkspaceCache {
         inFlightProfiles = nil
     }
 
-    func workspace(useCache: Bool = true, fetch: @escaping @Sendable () async throws -> HerdrClient.Workspace) async throws -> HerdrClient.Workspace {
+    func workspace(useCache: Bool = false, fetch: @escaping @Sendable () async throws -> HerdrClient.Workspace) async throws -> HerdrClient.Workspace {
         if useCache {
             if let cached = cachedWorkspace, now() - cached.at < ttl {
                 return cached.value
@@ -71,7 +71,7 @@ actor HerdrWorkspaceCache {
         }
     }
 
-    func profiles(useCache: Bool = true, fetch: @escaping @Sendable () async throws -> [HerdrClient.Profile]) async throws -> [HerdrClient.Profile] {
+    func profiles(useCache: Bool = false, fetch: @escaping @Sendable () async throws -> [HerdrClient.Profile]) async throws -> [HerdrClient.Profile] {
         if useCache {
             if let cached = cachedProfiles, now() - cached.at < ttl {
                 return cached.value

@@ -24,8 +24,7 @@ struct HerdrPollingCacheTests {
                     "archived_helper_parents": [
                         [
                             "core": "c1",
-                            "address": "old-1",
-                            "created_ms": 1000,
+                            "session": ["address": "old-1", "created_ms": 1000],
                             "agent": agentName,
                             "revision": rev
                         ]
@@ -86,6 +85,8 @@ struct HerdrPollingCacheTests {
     @Test func agentReadingAndWorkspaceDeduplicateInFlightAndReuseFreshTTL() async throws {
         let botA = Bot(name: "Alpha", backend: .herdr)
         let botB = Bot(name: "Beta", backend: .herdr)
+        let botAName = botA.herdrAgentName
+        let botBName = botB.herdrAgentName
         let counts = LockedValue((workspace: 0, profiles: 0))
 
         let http = MockHTTPProtocol.serve { request in
@@ -107,14 +108,14 @@ struct HerdrPollingCacheTests {
                         [
                             "address": "a-1",
                             "created_ms": 100,
-                            "name": botA.herdrAgentName,
+                            "name": botAName,
                             "state": "live",
                             "template": "claude"
                         ],
                         [
                             "address": "b-1",
                             "created_ms": 200,
-                            "name": botB.herdrAgentName,
+                            "name": botBName,
                             "state": "live",
                             "template": "claude"
                         ]
@@ -126,7 +127,8 @@ struct HerdrPollingCacheTests {
                 counts.with { $0.profiles += 1 }
                 return (200, [
                     [
-                        "name": "default",
+                        "id": 1,
+                        "runtime_name": "default",
                         "sessions": [
                             [
                                 "core": "c1",
@@ -157,10 +159,10 @@ struct HerdrPollingCacheTests {
         store.setHerdrServer(server.id, for: botB)
 
         // 1. Three concurrent refreshes for Bot A (e.g. ChatView + PooledChatActiveObserver + Overview) coalesce into one read.
-        async let r1 = store.refreshHerdrAgentReading(for: botA)
-        async let r2 = store.refreshHerdrAgentReading(for: botA)
-        async let r3 = store.refreshHerdrAgentReading(for: botA)
-        let results = await [r1, r2, r3]
+        let t1 = Task { @MainActor in await store.refreshHerdrAgentReading(for: botA) }
+        let t2 = Task { @MainActor in await store.refreshHerdrAgentReading(for: botA) }
+        let t3 = Task { @MainActor in await store.refreshHerdrAgentReading(for: botA) }
+        let results = await [t1.value, t2.value, t3.value]
         #expect(results.allSatisfy { $0?.short == "Sonnet" })
         #expect(counts.with { $0.workspace } == 1, "Concurrent agentReading calls must coalesce GET /api/workspace")
         #expect(counts.with { $0.profiles } == 1, "Concurrent agentReading calls must coalesce GET /api/profiles")
@@ -183,14 +185,16 @@ struct HerdrPollingCacheTests {
         #expect(counts.with { $0.workspace } == 2, "requireFresh must fetch fresh workspace")
         #expect(counts.with { $0.profiles } == 2, "requireFresh must fetch fresh profiles")
 
-        // 5. Polling workspaceWithHelperParents seeds readCache so subsequent client.workspace() hits cache.
+        // 5. Polling workspaceWithHelperParents seeds readCache so opt-in cached reads reuse it while default workspace() stays fresh.
         let client = try store.herdrClient(for: server)
         await client.readCache?.invalidate()
         let beforePoll = counts.with { $0.workspace }
         _ = try await client.workspaceWithHelperParents(preferLegacy: false)
         #expect(counts.with { $0.workspace } == beforePoll + 1)
+        _ = try await client.workspace(useCache: true)
+        #expect(counts.with { $0.workspace } == beforePoll + 1, "workspace(useCache: true) immediately after helper poll must reuse seeded snapshot")
         _ = try await client.workspace()
-        #expect(counts.with { $0.workspace } == beforePoll + 1, "workspace() immediately after helper poll must reuse seeded snapshot")
+        #expect(counts.with { $0.workspace } == beforePoll + 2, "workspace() default must stay authoritative and read fresh")
     }
 
     @MainActor
@@ -293,7 +297,7 @@ struct HerdrPollingCacheTests {
             core: "c1"
         )
         store.herdrAIQuotas[server.id] = AIQuota.rows(
-            [.init(provider: "Claude", remainingPercent: 80, resetsAt: nil, label: "5h", error: nil)],
+            [AIQuota(provider: "Claude", primary: .init(usedPercent: 20, windowMins: 300), updatedMs: 9003)],
             server: server,
             core: "c1"
         )

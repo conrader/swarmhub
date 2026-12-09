@@ -365,7 +365,7 @@ struct HerdrClient: Sendable {
 
     // MARK: Requests
 
-    func workspace(useCache: Bool = true) async throws -> Workspace {
+    func workspace(useCache: Bool = false) async throws -> Workspace {
         guard let readCache else { return Self.offered(try await get("/api/workspace")) }
         return try await readCache.workspace(useCache: useCache) {
             Self.offered(try await self.get("/api/workspace"))
@@ -415,7 +415,7 @@ struct HerdrClient: Sendable {
         let legacy: Workspace = try await get(legacyPath)
         return (legacy, legacy.includesHelperParents && legacy.helperParentsQuery != true)
     }
-    func profiles(useCache: Bool = true) async throws -> [Profile] {
+    func profiles(useCache: Bool = false) async throws -> [Profile] {
         guard let readCache else { return try await get("/api/profiles") }
         return try await readCache.profiles(useCache: useCache) {
             try await self.get("/api/profiles")
