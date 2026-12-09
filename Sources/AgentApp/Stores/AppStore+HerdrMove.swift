@@ -443,7 +443,7 @@ extension AppStore {
 
     private func cleanHerdrMove(_ record: HerdrServerMoveRecord, client: HerdrClient?, names: [UUID: [String]]) async -> HerdrServerMoveRecord.Cleanup {
         var result = HerdrServerMoveRecord.Cleanup()
-        guard let client, let workspace = try? await client.workspace(), let core = workspace.core else {
+        guard let client, let workspace = try? await client.workspace(useCache: false), let core = workspace.core else {
             result.failed = record.changes.map(\.name)
             return result
         }
@@ -457,7 +457,7 @@ extension AppStore {
             for agent in agents {
                 // Recheck the exact launch immediately before ending it. A new task or helper may have started.
                 guard herdrServer(id: record.source.id) == record.source,
-                      let current = try? await client.workspace(), current.core == workspace.core else { failed = true; break }
+                      let current = try? await client.workspace(useCache: false), current.core == workspace.core else { failed = true; break }
                 guard let live = current.agents.first(where: { $0.isLive && $0.ref == agent.ref }) else { continue }
                 guard !herdrAgentIsBusy(live, in: current.agents), live.isIdleForRollover else { busy = true; continue }
                 if let bot = bots.first(where: { $0.id == change.botID }), herdrServer(for: bot).id == record.source.id {

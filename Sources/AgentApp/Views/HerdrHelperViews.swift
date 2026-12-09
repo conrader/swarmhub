@@ -8,16 +8,19 @@ extension Bot {
 struct SidebarBotSessions<ParentRow: View>: View {
     @EnvironmentObject private var store: AppStore
     let bot: Bot
-    let groups: [SidebarSessionGroup]
+    let explicitGroups: [SidebarSessionGroup]?
     let parentRow: (CGFloat) -> ParentRow
 
-    init(bot: Bot, groups: [SidebarSessionGroup], @ViewBuilder row: @escaping (CGFloat) -> ParentRow) {
+    init(bot: Bot, groups: [SidebarSessionGroup]? = nil, @ViewBuilder row: @escaping (CGFloat) -> ParentRow) {
         self.bot = bot
-        self.groups = groups
+        explicitGroups = groups
         parentRow = row
     }
 
     var body: some View {
+        let pollingBox = store.herdrPolling.botBox(for: bot.id)
+        let _ = pollingBox.helpersRevision
+        let groups = explicitGroups ?? store.sidebarSessionGroups(for: bot, roots: store.sidebarRoots(for: bot))
         let expanded = store.sessionsExpanded(for: bot)
         let hasSessions = !groups.isEmpty
         let count = groups.reduce(0) { $0 + $1.rows.count }
@@ -442,6 +445,7 @@ private struct HerdrHelpersSectionBody: View {
     let store: AppStore
     let bot: Bot
     var body: some View {
+        let _ = store.herdrPolling.botBox(for: bot.id).helpersRevision
         if let list = store.herdrHelpers[bot.id], !list.helpers.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
@@ -532,6 +536,8 @@ struct HerdrHelperView: View {
     private var unavailable: Bool { store.herdrHelperReads[selection.parent] == .unavailable }
 
     var body: some View {
+        let pollingBox = store.herdrPolling.botBox(for: bot.id)
+        let _ = (pollingBox.helpersRevision, pollingBox.presenceRevision)
         let back = store.backDestination(for: selection, of: bot)
         let pinActions = compactHeight && closeOverviewDetails == nil && !showDetails
         let backTitle = "Back to " + back.name

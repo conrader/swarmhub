@@ -18,6 +18,7 @@ private struct BotUsageOverviewContent: View {
 
     var body: some View {
         let server = store.herdrServer(for: bot)
+        let _ = (store.herdrPolling.botBox(for: bot.id).presenceRevision, store.herdrPolling.rosters.rostersByServer[server.id])
         let presence = store.herdrPresence(for: bot)
         let usage = usageEntry.usage ?? presence?.usage
         VStack(alignment: .leading, spacing: 6) {
