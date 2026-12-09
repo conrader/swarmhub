@@ -58,10 +58,15 @@ pub(super) const NOT_A_BOT: &str = "This session does not belong to a SwarmHub b
 const PAUSED: &str = "The person has taken over the browser. Wait, or ask them to hand it back.";
 /// The tool a bot ends the person's take-over with, added to the box's own tools.
 const TAKE_BACK: &str = "browser_take_back";
+/// The tool a bot holds the Browser Box with while waiting for the person to act (before Take Control).
+const HAND_TO_PERSON: &str = "browser_hand_to_person";
 /// Safe MCP tool returning a current RFC 6238 TOTP code without exposing the underlying seed secret.
 const TOTP_CODE: &str = "browser_totp_code";
 const TOOK_BACK: &str = "You have the browser again; the person's take-over ended and they were told.";
+const WAITING_CLEARED: &str = "You have the browser again; the waiting-for-person hold ended.";
 const NOT_TAKEN: &str = "Nobody has taken over the browser; it is yours.";
+const NO_HAND_TO_PERSON_CHROME: &str =
+    "browser_hand_to_person is only available in Browser Box (in Chrome mode, the person uses Chrome directly and can toggle Pause).";
 /// An answer that could not be checked for imported passwords (`secrets::Redacted::Unreadable`).
 const HIDDEN: &str = "[answer hidden: could not check it for passwords]";
 /// Tools the box has but the agent is not offered: raw Playwright code could read and pass on anything.
@@ -78,6 +83,35 @@ fn take_back_tool() -> Value {
         "description": "End the person's take-over of your browser (Desktop tab), when they asked you to carry on. A browser action after the person wrote to you does this by itself.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
         "annotations": {"title": "Take the browser back", "readOnlyHint": false}})
+}
+
+/// Soft waiting-for-person lock so inter-bot tasks cannot yank tabs away before the person clicks Take Control.
+fn hand_to_person_tool() -> Value {
+    json!({
+        "name": HAND_TO_PERSON,
+        "description": "Hold the Browser Box for the person while waiting for them to act (for example 2FA, CAPTCHA, or login), preventing other tasks from switching tabs or mutating the browser before they click Take Control. Clears automatically once the person replies to you or completes Take Control and hands it back.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "Optional short description of what the person needs to do (e.g. '2FA verification' or 'CAPTCHA')."
+                },
+                "tab_index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional 0-based index of the tab prepared for the person."
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Hand browser to person",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "openWorldHint": false
+        }
+    })
 }
 
 /// The extra relay-local tool for copying a file from the bot's workspace into persistent Browser Box `/files`.
@@ -127,12 +161,15 @@ fn totp_code_tool() -> Value {
 }
 
 /// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back`,
-/// `browser_stage_file`, and `browser_totp_code` (once each).
+/// `browser_hand_to_person`, `browser_stage_file`, and `browser_totp_code` (once each).
 fn with_take_back(mut result: Value) -> Value {
     if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
         tools.retain(|tool| !NOT_OFFERED.iter().any(|name| tool["name"] == *name));
         if !tools.iter().any(|tool| tool["name"] == TAKE_BACK) {
             tools.push(take_back_tool());
+        }
+        if !tools.iter().any(|tool| tool["name"] == HAND_TO_PERSON) {
+            tools.push(hand_to_person_tool());
         }
         if !tools.iter().any(|tool| tool["name"] == STAGE_FILE) {
             tools.push(stage_file_tool());
@@ -1215,6 +1252,37 @@ fn refuse_with(text: &'static str) -> Option<Answer> {
     Some(Box::new(move |id: &Value| tool_error(id, text)))
 }
 
+fn refuse_owned(text: String) -> Option<Answer> {
+    Some(Box::new(move |id: &Value| tool_error(id, &text)))
+}
+
+fn waiting_for_person_error(wait: &super::WaitingForPerson) -> String {
+    let mut text = String::from("Browser Box is waiting on the person");
+    if let Some(reason) = &wait.reason {
+        text.push_str(" for ");
+        text.push_str(reason);
+    }
+    if let Some(tab_index) = wait.tab_index {
+        text.push_str(&format!(" on tab {tab_index}"));
+    }
+    text.push_str("; defer other browser tasks until they reply or hand it back.");
+    text
+}
+
+/// Only read-only tab listing and `browser_hand_to_person` itself are allowed while waiting on the person.
+fn allowed_while_waiting_for_person(tool: &str, message: &Value) -> bool {
+    if tool == HAND_TO_PERSON {
+        return true;
+    }
+    tool == "browser_tabs"
+        && message
+            .get("params")
+            .and_then(|p| p.get("arguments"))
+            .and_then(|a| a.get("action"))
+            .and_then(Value::as_str)
+            == Some("list")
+}
+
 fn tool_error(id: &Value, text: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}],"isError":true}})
 }
@@ -1402,23 +1470,142 @@ impl Relay {
         self.drop_upstream(PAUSED, None).await
     }
 
-    /// While the person has taken over: `None` lets the call go on, else the answer to give instead.
-    /// No tool works meanwhile, not even a screenshot: looking tools would show what the person types (not
-    /// masked, it is no imported password), and any call attaches DevTools to the pages, which a captcha checks
-    /// for. `browser_take_back`, or any call after the person wrote to the bot since taking over, ends the
-    /// take-over (their screen goes back to watching, with a note).
-    fn take_over(&self, tool: &str) -> Option<Answer> {
-        let (answer, refuse) = (answer_with, refuse_with);
-        let Some(since) = crate::desktop::controlled_since(&self.key) else {
-            return if tool == TAKE_BACK { answer(NOT_TAKEN) } else { None };
-        };
-        // Acting, or taking the browser back, only once the person has asked the bot for something since.
-        let (name, asked) = self.boxes.asked(&self.bot, since);
-        if !asked {
-            return refuse(PAUSED);
+    /// Evaluates the soft waiting-for-person lock for this bot:
+    /// - `None`: no soft lock is set.
+    /// - `Some(Ok(()))`: a soft lock was set and just auto-cleared (person replied or completed Take Control -> hand back).
+    /// - `Some(Err(wait))`: a soft lock is still active.
+    fn check_waiting_for_person(&self) -> Option<Result<(), super::WaitingForPerson>> {
+        let wait = self.boxes.waiting_for_person(&self.bot)?;
+        let (_, asked) = self.boxes.asked(&self.bot, wait.since_ms);
+        let handed_back = crate::desktop::handback_seq(&self.key) > wait.handback_seq;
+        if asked || handed_back {
+            self.boxes
+                .clear_waiting_for_person_if(&self.bot, wait.since_ms, wait.handback_seq);
+            return Some(Ok(()));
         }
-        crate::desktop::take_back(&self.key, format!("{} took the browser back.", crate::bots::notes::line(&name)));
-        if tool == TAKE_BACK { answer(TOOK_BACK) } else { None }
+        Some(Err(wait))
+    }
+
+    /// While the person has taken over or Browser Box is waiting on the person: `None` lets the call go on,
+    /// else the answer to give instead.
+    /// Take Control always takes precedence (no tool works meanwhile, not even a screenshot, and CDP detaches).
+    /// When Take Control is not active and a soft waiting-for-person lock is held, mutating and focus-changing
+    /// tools (and premature `browser_take_back`) are refused until the person replies or completes Take Control ->
+    /// hand back, while read-only `browser_tabs(action="list")` and `browser_hand_to_person` remain allowed.
+    fn take_over(&self, tool: &str, message: &Value) -> Option<Answer> {
+        let (answer, refuse) = (answer_with, refuse_with);
+        if let Some(since) = crate::desktop::controlled_since(&self.key) {
+            // Acting, or taking the browser back, only once the person has asked the bot for something since.
+            let (name, asked) = self.boxes.asked(&self.bot, since);
+            if !asked {
+                return refuse(PAUSED);
+            }
+            crate::desktop::take_back(&self.key, format!("{} took the browser back.", crate::bots::notes::line(&name)));
+            self.boxes.clear_waiting_for_person(&self.bot);
+            return if tool == TAKE_BACK { answer(TOOK_BACK) } else { None };
+        }
+        match self.check_waiting_for_person() {
+            Some(Err(wait)) => {
+                if allowed_while_waiting_for_person(tool, message) {
+                    None
+                } else {
+                    refuse_owned(waiting_for_person_error(&wait))
+                }
+            }
+            Some(Ok(())) => {
+                if tool == TAKE_BACK {
+                    answer(WAITING_CLEARED)
+                } else {
+                    None
+                }
+            }
+            None => {
+                if tool == TAKE_BACK {
+                    answer(NOT_TAKEN)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Records the soft waiting-for-person lock on the Browser Box without detaching CDP.
+    fn handle_hand_to_person(&self, id: &Value, message: &Value) -> Value {
+        let args = match message.get("params").and_then(|p| p.get("arguments")) {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(obj)) => Some(obj),
+            Some(_) => {
+                return tool_error(
+                    id,
+                    "Cannot hand browser to person: 'arguments' must be an object.",
+                );
+            }
+        };
+        let reason = match args.and_then(|a| a.get("reason")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Some(_) => {
+                return tool_error(
+                    id,
+                    "Cannot hand browser to person: 'reason' must be a string.",
+                );
+            }
+        };
+        let tab_index = match args.and_then(|a| a.get("tab_index")) {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => match n.as_u64() {
+                Some(idx) => Some(idx),
+                None => {
+                    return tool_error(
+                        id,
+                        "Cannot hand browser to person: 'tab_index' must be a non-negative integer.",
+                    );
+                }
+            },
+            Some(_) => {
+                return tool_error(
+                    id,
+                    "Cannot hand browser to person: 'tab_index' must be a non-negative integer.",
+                );
+            }
+        };
+        let since_ms = crate::history::now();
+        let handback_seq = crate::desktop::handback_seq(&self.key);
+        self.boxes.set_waiting_for_person(
+            &self.bot,
+            super::WaitingForPerson {
+                since_ms,
+                handback_seq,
+                reason: reason.clone(),
+                tab_index,
+            },
+        );
+        self.boxes.touch(&self.bot);
+        let mut summary = String::from("Browser Box is now held for the person");
+        if let Some(reason) = &reason {
+            summary.push_str(" for ");
+            summary.push_str(reason);
+        }
+        if let Some(tab_index) = tab_index {
+            summary.push_str(&format!(" on tab {tab_index}"));
+        }
+        summary.push_str(". Other mutating or focus-changing browser tasks will be deferred until the person replies or completes Take Control and hands it back.");
+        let body = json!({
+            "waiting_for_person": true,
+            "since_ms": since_ms,
+            "reason": reason,
+            "tab_index": tab_index,
+            "message": summary,
+        });
+        let text = serde_json::to_string(&body).unwrap_or(summary);
+        json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
     }
 
     /// Konrad's Pause in Chrome, in place of the box's take-over: every tool waits (a screenshot too, since the
@@ -1445,6 +1632,9 @@ impl Relay {
         }
         if tool == STAGE_FILE {
             return refuse_with(NO_STAGE_CHROME);
+        }
+        if tool == HAND_TO_PERSON {
+            return refuse_with(NO_HAND_TO_PERSON_CHROME);
         }
         if tool == TOTP_CODE {
             return refuse_with("2FA (TOTP) keys are configured per Browser Box.");
@@ -1641,10 +1831,14 @@ impl Relay {
             let tool = message["params"]["name"].as_str().unwrap_or_default().to_string();
             let answer = match mode {
                 Mode::Chrome => self.chrome_gate(&tool),
-                Mode::Box => self.take_over(&tool),
+                Mode::Box => self.take_over(&tool, &message),
             };
             if let Some(answer) = answer {
                 return self.to_client(&answer(id)).await;
+            }
+            if mode == Mode::Box && tool == HAND_TO_PERSON {
+                let reply = self.handle_hand_to_person(id, &message);
+                return self.to_client(&reply).await;
             }
             if mode == Mode::Box && tool == STAGE_FILE {
                 let reply = match self.stage_workspace_file(&message).await {
@@ -1680,21 +1874,26 @@ impl Relay {
         if let Some(mode) = mode
             && id.is_none()
         {
+            let tool = message["params"]["name"].as_str().unwrap_or_default();
             let held = match mode {
                 Mode::Chrome => {
                     let status = self.boxes.chrome.status();
                     !status.connected || status.paused
                 }
-                Mode::Box => crate::desktop::controlled(&self.key),
+                Mode::Box => {
+                    crate::desktop::controlled(&self.key)
+                        || (matches!(self.check_waiting_for_person(), Some(Err(_)))
+                            && !allowed_while_waiting_for_person(tool, &message))
+                }
             };
             if held || self.upstream.as_ref().is_some_and(|up| up.mode != mode) {
                 return true; // Nobody would hear why it was refused: dropped.
             }
-            if message["params"]["name"] == STAGE_FILE {
+            if matches!(tool, STAGE_FILE | HAND_TO_PERSON | TAKE_BACK | TOTP_CODE) {
                 return true;
             }
             if mode == Mode::Box
-                && message["params"]["name"] == FILE_UPLOAD
+                && tool == FILE_UPLOAD
                 && self.stage_upload_paths(&mut message).await.is_err()
             {
                 return true;

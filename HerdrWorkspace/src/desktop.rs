@@ -52,6 +52,10 @@ static TICKETS: Mutex<Vec<Grant>> = Mutex::new(Vec::new());
 static VIEWERS: Semaphore = Semaphore::const_new(12);
 static CONTROLLERS: LazyLock<Mutex<HashMap<String, Held>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Per screen: monotonic sequence number bumped whenever a person's Take Control session ends.
+static HANDBACKS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static HANDBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Per screen: the last sentence about a take-over a bot ended ("Jarvis took the browser back"), until the
 /// next take-over. Shown by the app once its control connection closes.
 static NOTES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -122,10 +126,27 @@ pub(crate) fn controlled_since(key: &str) -> Option<i64> {
     CONTROLLERS.lock().ok()?.get(key).map(|held| held.since_ms)
 }
 
+/// Monotonic sequence number of the last completed Take Control session on this screen (0 if none).
+pub(crate) fn handback_seq(key: &str) -> u64 {
+    HANDBACKS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(key).copied())
+        .unwrap_or(0)
+}
+
+fn record_handback(key: &str) {
+    let seq = HANDBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if let Ok(mut map) = HANDBACKS.lock() {
+        map.insert(key.to_string(), seq);
+    }
+}
+
 /// A bot ends the person's take-over: their control connection closes (the app goes back to watching) and
 /// `note` is kept for the app to show. False when nobody had control.
 pub(crate) fn take_back(key: &str, note: String) -> bool {
     let Some(held) = CONTROLLERS.lock().ok().and_then(|mut held| held.remove(key)) else { return false };
+    record_handback(key);
     if let Ok(mut notes) = NOTES.lock() {
         notes.insert(key.to_string(), note);
     }
@@ -143,8 +164,15 @@ pub(crate) fn note(key: &str) -> Option<String> {
 pub(crate) fn set_controlled_for_test(key: &str, held: bool) {
     if held {
         std::mem::forget(acquire(key.to_string()).ok());
-    } else if let Ok(mut set) = CONTROLLERS.lock() {
-        set.remove(key);
+    } else {
+        let removed = CONTROLLERS
+            .lock()
+            .ok()
+            .and_then(|mut set| set.remove(key))
+            .is_some();
+        if removed {
+            record_handback(key);
+        }
     }
 }
 
@@ -188,10 +216,15 @@ pub(crate) fn acquire(key: String) -> Result<Control, StatusCode> {
 
 impl Drop for Control {
     fn drop(&mut self) {
-        if let Ok(mut held) = CONTROLLERS.lock()
+        let removed = if let Ok(mut held) = CONTROLLERS.lock()
             && held.get(&self.key).is_some_and(|h| h.generation == self.generation)
         {
-            held.remove(&self.key);
+            held.remove(&self.key).is_some()
+        } else {
+            false
+        };
+        if removed {
+            record_handback(&self.key);
         }
     }
 }
