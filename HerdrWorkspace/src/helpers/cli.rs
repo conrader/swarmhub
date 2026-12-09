@@ -25,7 +25,10 @@ pub(crate) const USAGE: &str = "Helpers (another agent for one task; the workspa
   swarmhub-herdr helper after NAME NEXT_STEP     resume your bot when this assignment finishes
   swarmhub-herdr helper read NAME [--lines N]     its latest answer, or the last N lines of its screen
   swarmhub-herdr helper send NAME TEXT            give it a follow-up
-  swarmhub-herdr helper stop NAME                 end it when you no longer need it";
+  swarmhub-herdr helper stop NAME                 end it when you no longer need it
+  swarmhub-herdr helper approvals                 list pending approval prompts for your helpers
+  swarmhub-herdr helper approve ID [REASON]       approve a pending prompt for one of your helpers
+  swarmhub-herdr helper deny ID [REASON]          deny a pending prompt for one of your helpers";
 
 pub(crate) const OFFLINE: &str = "The SwarmHub workspace server is not running, so helpers are unavailable. Nothing was started or changed.";
 pub(crate) const BLOCKED: &str = "A sandbox stopped this command from reaching the SwarmHub workspace, and it found no .swarmhub-helpers folder it may write to. Nothing was started or changed. Run the command from the folder this agent was started in.";
@@ -240,6 +243,30 @@ fn parse(
             Command::Call(Action::Stop {
                 name: name(&words)?,
             })
+        }
+        "approvals" => {
+            alone(&words, 0)?;
+            Command::Call(Action::Approvals)
+        }
+        "approve" | "deny" => {
+            let raw_id = words
+                .first()
+                .ok_or_else(|| format!("Give the approval ID.\n{USAGE}"))?;
+            let id = raw_id
+                .parse::<i64>()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or_else(|| format!("Approval ID must be a positive whole number.\n{USAGE}"))?;
+            let reason = if words.len() > 1 {
+                Some(words[1..].join(" "))
+            } else {
+                None
+            };
+            if verb == "approve" {
+                Command::Call(Action::Approve { id, reason })
+            } else {
+                Command::Call(Action::Deny { id, reason })
+            }
         }
         other => {
             return Err(format!(
@@ -1181,6 +1208,28 @@ mod tests {
                 name: "easy-1".into()
             }))
         );
+        assert_eq!(parsed("approvals"), Ok(Command::Call(Action::Approvals)));
+        assert_eq!(
+            parsed("approve 42"),
+            Ok(Command::Call(Action::Approve {
+                id: 42,
+                reason: None
+            }))
+        );
+        assert_eq!(
+            parsed("approve 42 routine build check"),
+            Ok(Command::Call(Action::Approve {
+                id: 42,
+                reason: Some("routine build check".into())
+            }))
+        );
+        assert_eq!(
+            parsed("deny 7 touches production"),
+            Ok(Command::Call(Action::Deny {
+                id: 7,
+                reason: Some("touches production".into())
+            }))
+        );
         assert_eq!(parse(&[], None, || unreachable!()), Ok(Command::Help));
         assert_eq!(parsed("--help"), Ok(Command::Help));
         for line in [
@@ -1191,6 +1240,12 @@ mod tests {
             "wait",
             "send easy-1",
             "stop",
+            "approvals extra",
+            "approve",
+            "approve 0",
+            "approve abc",
+            "deny",
+            "deny -1",
             "list extra",
             "launch x",
         ] {
