@@ -380,6 +380,10 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         | "note_context_pack" => cli::Ask::ProjectNote {
             command: crate::project_notes::Command::parse(name, args)?,
         },
+        "gcal_calendars" | "gcal_events" | "gcal_freebusy" | "gcal_create_event"
+        | "gcal_update_event" | "gcal_delete_event" => cli::Ask::Gcal {
+            command: Box::new(crate::gcal_integration::GcalCommand::parse_mcp(name, args)?),
+        },
         "gdrive_list" | "gdrive_search" | "gdrive_read" | "gdrive_create_file"
         | "gdrive_create_folder" => cli::Ask::Gdrive {
             command: crate::gdrive_integration::Command::parse_mcp(name, args)?,
@@ -1305,6 +1309,7 @@ fn tool_definitions() -> Value {
         }
     ]);
     tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
+    tools.as_array_mut().unwrap().extend(crate::gcal_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::gdrive_integration::tool_definitions());
     tools.as_array_mut().unwrap().extend(crate::gmail_integration::mcp_definitions());
     tools
@@ -1437,9 +1442,15 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 59);
+        assert_eq!(tools.len(), 65);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
+            "gcal_calendars",
+            "gcal_events",
+            "gcal_freebusy",
+            "gcal_create_event",
+            "gcal_update_event",
+            "gcal_delete_event",
             "gdrive_list",
             "gdrive_search",
             "gdrive_read",

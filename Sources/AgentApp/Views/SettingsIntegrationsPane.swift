@@ -9,6 +9,9 @@ struct SettingsIntegrationsPane: View {
             Section {
                 GoogleDriveIntegrationSection()
             }
+            Section {
+                GoogleCalendarIntegrationSection()
+            }
         }
         .formStyle(.grouped)
     }

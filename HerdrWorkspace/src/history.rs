@@ -1277,6 +1277,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-note-events.sql"),
         include_str!("migrate-gmail-integration.sql"),
         include_str!("migrate-gdrive-integration.sql"),
+        include_str!("migrate-gcal-integration.sql"),
     ]
 }
 

@@ -38,6 +38,8 @@ mod fleet_tests;
 mod file_preview;
 mod media_http;
 mod first_time;
+mod gcal_integration;
+mod gcal_oauth;
 mod gemini_agent;
 mod antigravity_agent;
 mod antigravity_reaper;
@@ -482,6 +484,8 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(webdav::routes())
         .merge(drive_files::routes())
         .merge(drive_oauth::routes())
+        .merge(gcal_oauth::routes())
+        .merge(gcal_integration::routes())
         .merge(gdrive_integration::routes())
         .merge(gdrive_oauth::routes())
         .merge(gmail_oauth::routes())
@@ -565,8 +569,8 @@ struct GoogleOAuthCallbackQuery {
 }
 
 /// Shared Google Cloud Console OAuth callback (`/api/integrations/google/oauth/callback`).
-/// Dispatches to Gmail or Google Drive based on which integration owns the PKCE `state` token,
-/// so the operator only registers a single Redirect URI in their Google Cloud Console app.
+/// Dispatches to Gmail, Google Drive, or Google Calendar based on which integration owns the PKCE
+/// `state` token, so the operator only registers a single Redirect URI in their Google Cloud Console app.
 async fn google_oauth_callback(
     State(w): State<Workspace>,
     Query(query): Query<GoogleOAuthCallbackQuery>,
@@ -585,6 +589,15 @@ async fn google_oauth_callback(
             return gdrive_oauth::finish_oauth_callback(
                 w,
                 flow,
+                query.code.as_deref(),
+                query.error.as_deref(),
+            )
+            .await;
+        }
+        if let Ok(Some(attempt)) = gcal_oauth::take_pending(state) {
+            return gcal_oauth::finish_oauth_callback(
+                w,
+                attempt,
                 query.code.as_deref(),
                 query.error.as_deref(),
             )
@@ -616,7 +629,8 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     let oauth_callback = request.method() == axum::http::Method::GET
         && (request.uri().path() == gmail_oauth::CALLBACK_PATH
             || request.uri().path() == gmail_oauth::LEGACY_CALLBACK_PATH
-            || request.uri().path() == gdrive_oauth::LEGACY_CALLBACK_PATH);
+            || request.uri().path() == gdrive_oauth::LEGACY_CALLBACK_PATH
+            || request.uri().path() == gcal_oauth::LEGACY_CALLBACK_PATH);
     let api = request.uri().path().starts_with("/api/") && !oauth_callback;
     let authorized = api && request
         .headers()
