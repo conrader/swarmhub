@@ -231,7 +231,7 @@ struct ComposerView: View {
                 Spacer(minLength: 4)
                 jump
                 Text("⌘↵ send").font(.caption.monospaced()).foregroundStyle(AppColor.secondaryText)
-            }.buttonStyle(.bordered).controlSize(.small)
+            }.buttonStyle(.appleSecondary).controlSize(.small)
             if let voiceMemo {
                 QuickVoiceMemoStatusBanner(voiceMemo: voiceMemo, onRetryDeliver: onDeliverVoiceMemo)
             }

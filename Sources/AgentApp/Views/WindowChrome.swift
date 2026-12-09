@@ -78,6 +78,7 @@ struct WindowDragArea: NSViewRepresentable {
 final class ChromeProbeView: NSView {
     var probeID = "" { didSet { register() } }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func isAccessibilityElement() -> Bool { false }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); register() }
     private func register() { if window != nil, !probeID.isEmpty { ChromeProbes.register(self, id: probeID) } }
 }
@@ -100,8 +101,8 @@ struct HideSidebarButton: View {
     @Environment(\.compactWorkspace) private var compact
     @EnvironmentObject private var store: AppStore
     var body: some View {
-        Button { if compact { store.compactPane = nil } else { store.sidebarHidden = true } } label: { Image(systemName: "sidebar.left").font(.system(size: 12, weight: .medium)).frame(width: 24, height: 24).contentShape(Rectangle()) }
-            .buttonStyle(.plain).help("Hide sidebar").accessibilityLabel("Hide sidebar").chromeProbe("hide_sidebar")
+        Button { if compact { store.compactPane = nil } else { store.sidebarHidden = true } } label: { Image(systemName: "sidebar.left") }
+            .buttonStyle(.appleIcon).help("Hide sidebar").accessibilityLabel("Hide sidebar").chromeProbe("hide_sidebar")
     }
 }
 
@@ -121,9 +122,12 @@ private struct ShowSidebarItemBody: View {
         if compact ? store.compactPane != .sidebar : store.sidebarHidden {
             HStack(spacing: 0) {
                 Color.clear.frame(width: ChromeMetrics.lightsClearance - ChromeMetrics.headerPadding, height: 1)
-                Button { if compact { store.compactPane = .sidebar } else { store.sidebarHidden = false } } label: { Image(systemName: "sidebar.left").font(.system(size: 12, weight: .medium)).frame(width: 24, height: 24).contentShape(Rectangle()) }
-                    .buttonStyle(.plain).help("Show sidebar").accessibilityLabel("Show sidebar").chromeProbe("show_sidebar")
-                ReviewUpdatesButton(compact: true)
+                HStack(spacing: 6) {
+                    Button { if compact { store.compactPane = .sidebar } else { store.sidebarHidden = false } } label: { Image(systemName: "sidebar.left") }
+                        .buttonStyle(.appleIcon).help("Show sidebar").accessibilityLabel("Show sidebar").chromeProbe("show_sidebar")
+                    CollapsedSidebarRecordingPill(recorder: store.meetingRecorder, store: store)
+                    ReviewUpdatesButton(compact: true)
+                }
             }
         }
     }
@@ -142,8 +146,10 @@ private struct CloseDetailsItemBody: View {
     let store: AppStore
     var body: some View {
         Button(InspectorCopy.close, systemImage: "xmark") { if compact { store.compactPane = nil } else { store.showInfo = false } }
-            .labelStyle(.iconOnly).buttonStyle(.bordered).controlSize(.small)
-            .help(InspectorCopy.close).accessibilityIdentifier("details.close")
+            .buttonStyle(.appleIcon)
+            .help(InspectorCopy.close)
+            .accessibilityIdentifier("details.close")
+            .chromeProbe("details_close")
     }
 }
 
@@ -177,10 +183,11 @@ private struct ShowDetailsItemBody: View {
     var body: some View {
         let visible = windowVisibility ?? store.showInfo
         Button("Details", systemImage: "sidebar.right") { if compact { store.compactPane = visible ? nil : .details } else { store.showInfo = !visible } }
-            .buttonStyle(.bordered).controlSize(.small).fixedSize()
+            .buttonStyle(.appleSecondary).fixedSize()
             .help(visible ? "Hide details (⇧⌘I)" : "Show details (⇧⌘I)")
             .accessibilityValue(visible ? "Expanded" : "Collapsed")
             .accessibilityIdentifier("chat.showDetails")
+            .chromeProbe("chat_details")
     }
 }
 

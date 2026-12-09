@@ -17,7 +17,7 @@ enum AgentInfoTab: String, CaseIterable {
 /// Menu items, the quick switcher and the shortcut reference share the same actions and bindings.
 enum AppCommand: String, CaseIterable, Identifiable {
     case settings, newAgent, newGroup, importTemplate, quickSwitcher, activity
-    case toggleSidebar, toggleInfo, hiddenChats
+    case toggleSidebar, toggleInfo, hiddenChats, liveTerminals
     case overview, todos, media, members, model, team, routines, skills
     case previousChat, nextChat, agentSettings, stopResponse, keyboardShortcuts
 
@@ -33,6 +33,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .toggleSidebar: "Show or Hide Sidebar"
         case .toggleInfo: "Show or Hide Details"
         case .hiddenChats: "Show or Hide Hidden Chats"
+        case .liveTerminals: "Live Terminals…"
         case .overview: "Overview"
         case .todos: "Todos"
         case .media: "Media"
@@ -60,6 +61,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .toggleInfo, .overview: "info.circle"
         case .todos: AgentInfoTab.todos.symbol
         case .hiddenChats: "eye.slash"
+        case .liveTerminals: "terminal"
         case .media: "photo.on.rectangle"
         case .team: AgentInfoTab.team.symbol
         case .model: AgentInfoTab.model.symbol
@@ -75,7 +77,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         switch self {
         case .settings, .keyboardShortcuts: "App"
         case .newAgent, .newGroup, .importTemplate: "File"
-        case .toggleSidebar, .toggleInfo, .hiddenChats, .overview, .todos, .media, .members, .model, .team, .routines, .skills: "View"
+        case .toggleSidebar, .toggleInfo, .hiddenChats, .liveTerminals, .overview, .todos, .media, .members, .model, .team, .routines, .skills: "View"
         case .quickSwitcher, .activity, .previousChat, .nextChat: "Navigate"
         case .agentSettings, .stopResponse: "Chat"
         }
@@ -90,6 +92,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .toggleSidebar: "s"
         case .toggleInfo: "i"
         case .hiddenChats: "h"
+        case .liveTerminals: "t"
         case .overview: "1"
         case .todos: "4"
         case .media: "3"
@@ -108,7 +111,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         switch self {
         case .activity, .newGroup, .importTemplate, .toggleInfo, .hiddenChats: [.command, .shift]
         case .toggleSidebar: [.command, .control]
-        case .previousChat, .nextChat, .agentSettings: [.command, .option]
+        case .previousChat, .nextChat, .agentSettings, .liveTerminals: [.command, .option]
         default: .command
         }
     }
@@ -154,6 +157,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         // A group has members to show; a chat with one bot has only the two of you.
         case .members: return store.selectedGroup != nil
         case .toggleInfo: return store.selectedGroup != nil || store.selectedBot != nil
+        case .liveTerminals: return store.selectedBot != nil || !store.herdrServers.isEmpty
         case .stopResponse: return store.openConversation.map(store.canStop(in:)) == true
         case .previousChat, .nextChat: return store.visibleChatCount > 1
         default: return true
@@ -165,6 +169,10 @@ enum AppCommand: String, CaseIterable, Identifiable {
         switch self {
         case .settings: openSettings()
         case .keyboardShortcuts: openWindow(id: KeyboardShortcutsView.windowID)
+        case .liveTerminals:
+            if let server = store.selectedBot.map({ store.herdrServer(for: $0) }) ?? store.herdrServers.first {
+                openWindow(value: TerminalBrowserRequest(server: server))
+            }
         default:
             // Workspace commands stay useful from Settings too.
             let window = NSApp.orderedWindows.first { $0.title == AppConstants.name }
@@ -234,6 +242,8 @@ struct AppCommands: Commands {
             command(.toggleSidebar)
             command(.toggleInfo)
             command(.hiddenChats)
+            Divider()
+            command(.liveTerminals)
             Menu("Details") {
                 command(.overview)
                 command(.todos)
