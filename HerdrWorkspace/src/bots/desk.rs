@@ -104,6 +104,9 @@ pub(crate) async fn answer(
         Ask::ProjectNote { command } => {
             crate::project_notes::bot_command_async(w, key, command).await
         }
+        Ask::Gdrive { command } => {
+            crate::gdrive_integration::bot_command_async(w, key, command).await
+        }
         Ask::Park { command } => {
             let w = w.clone();
             let key = key.to_owned();
@@ -147,7 +150,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
              WHERE l.launch_key=?1 AND o.bot=?2 AND o.id=?3",
             params![key, bot.id, id], |r| r.get(0),
         ).optional()?.ok_or_else(|| "No such delivery for this launch.".into()),
-        Ask::FinalStatus { .. } | Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } | Ask::Park { .. } | Ask::Job { .. } | Ask::JobReview { .. } => Err(UNKNOWN_BOT.into()),
+        Ask::FinalStatus { .. } | Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } | Ask::Park { .. } | Ask::Job { .. } | Ask::JobReview { .. } | Ask::Gdrive { .. } => Err(UNKNOWN_BOT.into()),
         Ask::Send { kind, to, text, options } => match rules::Kind::parse(&kind) {
             Some(kind) => {
                 let task = rules::newest_task(ctx.db, key, None)?;

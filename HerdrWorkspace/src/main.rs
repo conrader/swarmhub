@@ -25,6 +25,8 @@ mod desktop;
 mod drive_access;
 mod drive_files;
 mod drive_oauth;
+mod gdrive_integration;
+mod gdrive_oauth;
 mod email_drafts;
 mod events;
 mod fleet_notes;
@@ -477,6 +479,8 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(webdav::routes())
         .merge(drive_files::routes())
         .merge(drive_oauth::routes())
+        .merge(gdrive_integration::routes())
+        .merge(gdrive_oauth::routes())
         .merge(github_project::routes())
         .merge(vault::routes())
         .route("/api/workspace", get(workspace_state))
@@ -549,7 +553,9 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
         || request.uri().path().starts_with("/hooks/triggers/")
         || request.uri().path() == "/hooks/slack")
         && !request.headers().contains_key(header::ORIGIN);
-    let api = request.uri().path().starts_with("/api/");
+    let oauth_callback = request.method() == axum::http::Method::GET
+        && request.uri().path() == gdrive_oauth::CALLBACK_PATH;
+    let api = request.uri().path().starts_with("/api/") && !oauth_callback;
     let authorized = api && request
         .headers()
         .get(header::AUTHORIZATION)

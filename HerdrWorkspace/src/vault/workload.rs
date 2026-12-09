@@ -10,7 +10,11 @@ pub(crate) fn reserved_name(name: &str) -> bool {
         name.get(..prefix.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
     };
-    name.eq_ignore_ascii_case(FIXTURE_ENTRY) || prefixed("imap ") || prefixed("watch ")
+    name.eq_ignore_ascii_case(FIXTURE_ENTRY)
+        || prefixed("imap ")
+        || prefixed("watch ")
+        || prefixed("gdrive ")
+        || prefixed("google_oauth_")
 }
 
 #[cfg(test)]

@@ -376,6 +376,10 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         | "note_context_pack" => cli::Ask::ProjectNote {
             command: crate::project_notes::Command::parse(name, args)?,
         },
+        "gdrive_list" | "gdrive_search" | "gdrive_read" | "gdrive_create_file"
+        | "gdrive_create_folder" => cli::Ask::Gdrive {
+            command: crate::gdrive_integration::Command::parse_mcp(name, args)?,
+        },
         "bot_list" => cli::Ask::List,
         "bot_delivery_read" => cli::Ask::DeliveryRead { id: required_id(args, "id")? },
         "bot_ask" => cli::Ask::Send {
@@ -1297,6 +1301,7 @@ fn tool_definitions() -> Value {
         }
     ]);
     tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
+    tools.as_array_mut().unwrap().extend(crate::gdrive_integration::tool_definitions());
     tools
 }
 
@@ -1427,9 +1432,14 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 50);
+        assert_eq!(tools.len(), 55);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
+            "gdrive_list",
+            "gdrive_search",
+            "gdrive_read",
+            "gdrive_create_file",
+            "gdrive_create_folder",
             "note_search",
             "note_get",
             "note_propose",
