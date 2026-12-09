@@ -1631,6 +1631,6 @@ mod helper_auto_tests {
             .execute("UPDATE approvals SET state='denied' WHERE id=105", [])
             .unwrap();
         assert!(desk.decide_child_helper(&history, &boppy_key, 105, true, None).is_err());
-        assert!(matches!(rx_stale.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(matches!(rx_stale.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
     }
 }
