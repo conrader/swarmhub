@@ -211,6 +211,8 @@ fn valid_calendar_id(id: &str) -> Result<&str, String> {
     let trimmed = id.trim();
     if trimmed.is_empty()
         || trimmed.len() > 256
+        || trimmed == "."
+        || trimmed == ".."
         || trimmed
             .chars()
             .any(|c| c.is_control() || c.is_whitespace())
@@ -224,6 +226,8 @@ fn valid_event_id(id: &str) -> Result<&str, String> {
     let trimmed = id.trim();
     if trimmed.is_empty()
         || trimmed.len() > 256
+        || trimmed == "."
+        || trimmed == ".."
         || trimmed
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '?')
@@ -3302,5 +3306,25 @@ mod tests {
         assert_eq!(count, 1);
 
         server.abort();
+    }
+
+    #[test]
+    fn calendar_and_event_id_validators_reject_dot_segments() {
+        for bad in [".", "..", " . ", " .. "] {
+            assert!(
+                valid_calendar_id(bad).is_err(),
+                "expected valid_calendar_id({bad:?}) to fail"
+            );
+            assert!(
+                valid_event_id(bad).is_err(),
+                "expected valid_event_id({bad:?}) to fail"
+            );
+        }
+        assert_eq!(valid_calendar_id("primary").unwrap(), "primary");
+        assert_eq!(
+            valid_calendar_id("team.cal@group.calendar.google.com").unwrap(),
+            "team.cal@group.calendar.google.com"
+        );
+        assert_eq!(valid_event_id("evt_123.abc").unwrap(), "evt_123.abc");
     }
 }
