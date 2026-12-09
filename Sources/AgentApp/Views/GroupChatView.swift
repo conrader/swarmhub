@@ -101,7 +101,7 @@ struct GroupChatView: View {
                                  pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
                                  reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
                                  mentionMembers: GroupRouting.mentionable(store.routingMembers(of: group)),
-                                 todoMentionItems: store.todoMentionItems(for: group),
+                                 todoMentionItems: draft.contains("#") ? store.todoMentionItems(for: group) : [],
                                  onTodoMentionTrigger: { refreshMissingGroupTodos() },
                                  isGroupChat: true,
                                  wantsFocus: composerWantsFocus,

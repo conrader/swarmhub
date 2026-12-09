@@ -112,7 +112,8 @@ extension AppStore {
 
     /// Merged live steps for `bot`: prefers in-flight streamed `liveSteps[bot.id]`, falling back to `fleetTodosByServer`.
     func effectiveLiveSteps(for bot: Bot) -> [HerdrTodoStep] {
-        if let streamed = liveSteps[bot.id], !streamed.isEmpty {
+        let streamed = herdrPolling.botBox(for: bot.id).liveSteps
+        if !streamed.isEmpty {
             return streamed
         }
         guard bot.backend == .herdr else { return [] }
@@ -127,37 +128,38 @@ extension AppStore {
 
     /// Builds `#` todo mention candidates for a direct bot chat: this bot's items first, then other fleet items on the same server.
     func todoMentionItems(for bot: Bot) -> [TodoMentionItem] {
-        var result: [TodoMentionItem] = []
-        var seen: Set<String> = []
-
-        func appendUnique(_ item: TodoMentionItem) {
-            if seen.insert(item.id).inserted { result.append(item) }
-        }
-
-        let fleet: FleetTodosResponse? = bot.backend == .herdr ? fleetTodosByServer[herdrServer(for: bot).id] : nil
         let serverID: String = bot.backend == .herdr ? herdrServer(for: bot).id : "local"
+        return herdrPolling.cachedTodoMentionItems(for: bot.id, serverID: serverID) {
+            var result: [TodoMentionItem] = []
+            var seen: Set<String> = []
 
-        let ownOpenTodos = Self.sortedBotTodos(
-            (fleet?.todos ?? []).filter { $0.isOpen && todoMatchesBot(bot, botID: $0.botID, botName: $0.botName) }
-        )
-        let otherOpenTodos = Self.sortedBotTodos(
-            (fleet?.todos ?? []).filter { $0.isOpen && !todoMatchesBot(bot, botID: $0.botID, botName: $0.botName) }
-        )
+            func appendUnique(_ item: TodoMentionItem) {
+                if seen.insert(item.id).inserted { result.append(item) }
+            }
 
-        // 1. Current bot's failed, in-review & in-progress bot todos (highest priority)
-        for todo in ownOpenTodos where todo.isFailed || todo.isInReview || todo.isInProgress {
-            appendUnique(Self.makeTodoMention(todo, serverID: serverID, includeBotName: false, isCurrentBot: true))
-        }
+            let fleet: FleetTodosResponse? = bot.backend == .herdr ? fleetTodosByServer[serverID] : nil
 
-        // 2. Current bot's live steps (streamed or server fallback)
-        let ownSteps = effectiveLiveSteps(for: bot)
-        for (index, step) in ownSteps.enumerated() {
-            appendUnique(Self.makeStepMention(
-                step: step,
-                number: index + 1,
-                scopeID: bot.id.uuidString.lowercased(),
-                botLabel: nil,
-                isCurrentBot: true
+            let ownOpenTodos = Self.sortedBotTodos(
+                (fleet?.todos ?? []).filter { $0.isOpen && todoMatchesBot(bot, botID: $0.botID, botName: $0.botName) }
+            )
+            let otherOpenTodos = Self.sortedBotTodos(
+                (fleet?.todos ?? []).filter { $0.isOpen && !todoMatchesBot(bot, botID: $0.botID, botName: $0.botName) }
+            )
+
+            // 1. Current bot's failed, in-review & in-progress bot todos (highest priority)
+            for todo in ownOpenTodos where todo.isFailed || todo.isInReview || todo.isInProgress {
+                appendUnique(Self.makeTodoMention(todo, serverID: serverID, includeBotName: false, isCurrentBot: true))
+            }
+
+            // 2. Current bot's live steps (streamed or server fallback)
+            let ownSteps = effectiveLiveSteps(for: bot)
+            for (index, step) in ownSteps.enumerated() {
+                appendUnique(Self.makeStepMention(
+                    step: step,
+                    number: index + 1,
+                    scopeID: bot.id.uuidString.lowercased(),
+                    botLabel: nil,
+                    isCurrentBot: true
             ))
         }
 
@@ -217,6 +219,7 @@ extension AppStore {
         }
 
         return result
+        }
     }
 
     /// Builds `#` todo mention candidates for a group chat: member bots' todos first, then other fleet items on their servers.

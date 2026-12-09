@@ -95,6 +95,16 @@ struct FleetTodosResponse: Codable, Sendable, Equatable {
             && checkins.isEmpty
             && liveChecklists.allSatisfy { $0.steps.isEmpty }
     }
+
+    /// Structural equality ignoring `generatedMs` so 15s repeat polls with unchanged items do not trigger view invalidation.
+    func contentEquals(_ other: FleetTodosResponse) -> Bool {
+        promises == other.promises
+            && handoffs == other.handoffs
+            && goals == other.goals
+            && checkins == other.checkins
+            && liveChecklists == other.liveChecklists
+            && todos == other.todos
+    }
 }
 
 /// A moderated per-bot task queue item (`bot_todos`), including zero-token auto-tracked helpers.

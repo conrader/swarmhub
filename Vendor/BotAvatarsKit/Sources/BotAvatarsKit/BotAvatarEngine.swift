@@ -212,6 +212,12 @@ public final class BotAvatarSim {
     /* the smoothed yaw the head is turning to on its own */
     private var baseYaw = 0.0
 
+    /// True when the rig is in an active/high-motion animation (working, flipping/poking, blinking, or state transition)
+    /// that benefits from full 24 Hz updates rather than throttled idle cadence.
+    public var isHighMotion: Bool {
+        state == .working || flip.active || blink.active || dart.active || tr < 1 || hopGain > 0.02
+    }
+
     /// `seed` 0–1 offsets every loop so a row of avatars never moves in step.
     public init(seed: Double, state: BotAvatarState = .default) {
         rand = Mulberry32(seed: UInt32(truncatingIfNeeded: Int(floor(seed * 1e6)) + 1))

@@ -111,6 +111,22 @@ struct CGAvatarCanvas: AvatarCanvas {
     init(cg: CGContext) {
         self.cg = cg
         self.baseCTM = cg.ctm
+        cg.setFillColorSpace(sRGBColorSpace)
+        cg.setStrokeColorSpace(sRGBColorSpace)
+    }
+
+    @inline(__always) private func setFillRGBA(_ r: Double, _ g: Double, _ b: Double, _ a: Double) {
+        var comps: (CGFloat, CGFloat, CGFloat, CGFloat) = (CGFloat(r), CGFloat(g), CGFloat(b), CGFloat(a))
+        withUnsafePointer(to: &comps) { ptr in
+            ptr.withMemoryRebound(to: CGFloat.self, capacity: 4) { cg.setFillColor($0) }
+        }
+    }
+
+    @inline(__always) private func setStrokeRGBA(_ r: Double, _ g: Double, _ b: Double, _ a: Double) {
+        var comps: (CGFloat, CGFloat, CGFloat, CGFloat) = (CGFloat(r), CGFloat(g), CGFloat(b), CGFloat(a))
+        withUnsafePointer(to: &comps) { ptr in
+            ptr.withMemoryRebound(to: CGFloat.self, capacity: 4) { cg.setStrokeColor($0) }
+        }
     }
 
     mutating func clip(to path: CGPath) {
@@ -120,16 +136,20 @@ struct CGAvatarCanvas: AvatarCanvas {
     private func withPreparedContext(_ body: () -> Void) {
         cg.saveGState()
         defer { cg.restoreGState() }
-        var applied = CGAffineTransform.identity
-        for clip in clips {
-            let delta = clip.transform.concatenating(applied.inverted())
+        if clips.isEmpty {
+            cg.concatenate(transform)
+        } else {
+            var applied = CGAffineTransform.identity
+            for clip in clips {
+                let delta = clip.transform.concatenating(applied.inverted())
+                cg.concatenate(delta)
+                applied = clip.transform
+                cg.addPath(clip.path)
+                cg.clip()
+            }
+            let delta = transform.concatenating(applied.inverted())
             cg.concatenate(delta)
-            applied = clip.transform
-            cg.addPath(clip.path)
-            cg.clip()
         }
-        let delta = transform.concatenating(applied.inverted())
-        cg.concatenate(delta)
         cg.setAlpha(opacity)
         cg.setBlendMode(isMultiplyBlend ? .multiply : .normal)
         body()
@@ -144,7 +164,7 @@ struct CGAvatarCanvas: AvatarCanvas {
     private func drawShadingClipped(_ shading: AvatarShading) {
         switch shading {
         case .color(let r, let g, let b, let a):
-            cg.setFillColor(CGColor(colorSpace: sRGBColorSpace, components: [r, g, b, a])!)
+            setFillRGBA(r, g, b, a)
             cg.fillPath()
         case .linearGradient(let stops, let start, let end):
             guard let grad = makeCGGradient(stops) else { return }
@@ -172,7 +192,7 @@ struct CGAvatarCanvas: AvatarCanvas {
                 let g = (s0.g + s1.g) * 0.5
                 let b = (s0.b + s1.b) * 0.5
                 let a = (s0.a + s1.a) * 0.5
-                cg.setFillColor(CGColor(colorSpace: sRGBColorSpace, components: [r, g, b, a])!)
+                setFillRGBA(r, g, b, a)
                 cg.addPath(p)
                 cg.fillPath()
             }
@@ -189,7 +209,7 @@ struct CGAvatarCanvas: AvatarCanvas {
     mutating func fill(_ path: CGPath, with shading: AvatarShading) {
         withPreparedContext {
             if case .color(let r, let g, let b, let a) = shading {
-                cg.setFillColor(CGColor(colorSpace: sRGBColorSpace, components: [r, g, b, a])!)
+                setFillRGBA(r, g, b, a)
                 cg.addPath(path)
                 cg.fillPath()
             } else {
@@ -205,7 +225,7 @@ struct CGAvatarCanvas: AvatarCanvas {
             cg.setLineCap(lineCap)
             cg.setLineJoin(lineJoin)
             if case .color(let r, let g, let b, let a) = shading {
-                cg.setStrokeColor(CGColor(colorSpace: sRGBColorSpace, components: [r, g, b, a])!)
+                setStrokeRGBA(r, g, b, a)
                 cg.addPath(path)
                 cg.strokePath()
             } else {
