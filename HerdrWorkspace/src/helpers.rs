@@ -165,6 +165,8 @@ pub(crate) enum Action {
     Project(crate::projects::Ask),
     /// `swarmhub-herdr bot|checkin|promise …` (`bots`).
     Bot(crate::bots::Ask),
+    /// `swarmhub-herdr gmail search|read|thread|wait-code` (`gmail_integration`).
+    Gmail(crate::gmail_integration::Ask),
 }
 
 /// The workspace's answer: text for the agent to read, or why nothing was done.
@@ -829,6 +831,15 @@ async fn perform(
             };
             return Ok((reply, None));
         }
+        Action::Gmail(ask) => {
+            let core_id = registered(w, &request.launch).await;
+            let text = crate::gmail_integration::answer(w, core_id, &request.launch, ask).await?;
+            let reply = Reply {
+                text,
+                ..Reply::default()
+            };
+            return Ok((reply, None));
+        }
         action => action,
     };
     manage(w, request.launch, action)
@@ -911,7 +922,8 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
         | Action::Approve { .. }
         | Action::Deny { .. }
         | Action::Project(_)
-        | Action::Bot(_) => unreachable!("handled above"),
+        | Action::Bot(_)
+        | Action::Gmail(_) => unreachable!("handled above"),
         Action::List => Ok(Reply {
             text: list_text(
                 &helpers,
