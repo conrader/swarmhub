@@ -418,7 +418,7 @@ fn list_account_summaries(
 
 async fn list_accounts_http(State(w): State<Workspace>) -> Response {
     let bridge = manager_for(&w.history);
-    let avail = bridge.availability();
+    let avail = bridge.availability_async().await;
     let now_ms = now();
     let Ok(db) = w.history.db() else {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not open workspace history.");
@@ -488,6 +488,9 @@ async fn create_account_http(
 
     let bridge = manager_for(&w.history);
     if let Err(err) = bridge.connect(&id) {
+        if let Ok(db) = w.history.db() {
+            let _ = db.execute("DELETE FROM whatsapp_accounts WHERE id = ?1", params![id]);
+        }
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
 
@@ -558,6 +561,9 @@ async fn connect_account_http(State(w): State<Workspace>, Path(id): Path<String>
 
     let bridge = manager_for(&w.history);
     if let Err(err) = bridge.connect(&id) {
+        if let Ok(db) = w.history.db() {
+            let _ = db.execute("DELETE FROM whatsapp_accounts WHERE id = ?1", params![id]);
+        }
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
 
@@ -2316,5 +2322,167 @@ mod tests {
             }
         );
         assert!(parse_cli(&to_vec(&["approve", "draft-1"])).is_err());
+    }
+
+    #[tokio::test]
+    async fn logged_out_event_clears_sqlite_jid_phone_and_auth_dir() {
+        let (_dir, history) = test_history();
+        let factory = MockTransportFactory::new();
+        let bridge = BridgeManager::with_factory(history.clone(), factory);
+        let account_id = "acct-unlink";
+
+        {
+            let db = history.db().unwrap();
+            insert_account(&db, account_id, true, true);
+        }
+
+        let auth_dir = bridge.auth_dir(account_id);
+        std::fs::create_dir_all(&auth_dir).unwrap();
+        let creds_path = auth_dir.join("creds.json");
+        std::fs::write(&creds_path, b"{\"me\":\"15551234567@s.whatsapp.net\"}").unwrap();
+        assert!(creds_path.exists());
+
+        bridge.handle_event(
+            account_id,
+            WorkerEvent::Status {
+                status: "connected".into(),
+                jid: Some("15551234567@s.whatsapp.net".into()),
+                phone: Some("+15551234567".into()),
+                error: None,
+            },
+            1000,
+        );
+        {
+            let db = history.db().unwrap();
+            let (status, jid, phone): (String, Option<String>, Option<String>) = db
+                .query_row(
+                    "SELECT status, jid, phone_number FROM whatsapp_accounts WHERE id = ?1",
+                    params![account_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "connected");
+            assert_eq!(jid.as_deref(), Some("15551234567@s.whatsapp.net"));
+            assert_eq!(phone.as_deref(), Some("+15551234567"));
+        }
+
+        bridge.handle_event(
+            account_id,
+            WorkerEvent::Status {
+                status: "logged_out".into(),
+                jid: None,
+                phone: None,
+                error: Some("Device was unlinked from WhatsApp.".into()),
+            },
+            2000,
+        );
+
+        let live = bridge.live_state(account_id).unwrap();
+        assert_eq!(live.status, "logged_out");
+        assert_eq!(live.jid, None);
+        assert_eq!(live.phone, None);
+        assert!(!auth_dir.exists());
+
+        let db = history.db().unwrap();
+        let (status, jid, phone, err): (String, Option<String>, Option<String>, Option<String>) = db
+            .query_row(
+                "SELECT status, jid, phone_number, last_error FROM whatsapp_accounts WHERE id = ?1",
+                params![account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "logged_out");
+        assert_eq!(jid, None);
+        assert_eq!(phone, None);
+        assert_eq!(err.as_deref(), Some("Device was unlinked from WhatsApp."));
+    }
+
+    #[tokio::test]
+    async fn availability_async_runs_off_worker_and_caches_within_ttl() {
+        use crate::whatsapp_bridge::{BridgeAvailability, SpawnError, TransportFactory, WorkerSession};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingFactory {
+            calls: AtomicUsize,
+        }
+
+        impl TransportFactory for CountingFactory {
+            fn availability(&self, state_dir: &std::path::Path) -> BridgeAvailability {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                BridgeAvailability {
+                    ready: true,
+                    bridge_dir: state_dir.display().to_string(),
+                    hint: None,
+                }
+            }
+
+            fn spawn(
+                &self,
+                _state_dir: &std::path::Path,
+                _account_id: &str,
+                _auth_dir: &std::path::Path,
+            ) -> Result<WorkerSession, SpawnError> {
+                Err(SpawnError {
+                    message: "not used".into(),
+                    retryable: false,
+                })
+            }
+        }
+
+        let (_dir, history) = test_history();
+        let factory = Arc::new(CountingFactory {
+            calls: AtomicUsize::new(0),
+        });
+        let bridge = BridgeManager::with_factory(history, factory.clone());
+
+        let first = bridge.availability_async().await;
+        let second = bridge.availability_async().await;
+        assert!(first.ready);
+        assert_eq!(first, second);
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn create_account_http_cleans_up_row_when_bridge_connect_fails() {
+        let (dir, history) = test_history();
+        // Make `<state_dir>/whatsapp` a regular file so `ensure_private_dir(&auth_dir)` fails.
+        let state_dir = history.file().parent().unwrap();
+        std::fs::write(state_dir.join("whatsapp"), b"not-a-directory").unwrap();
+
+        let workspace = Workspace {
+            core: crate::core::Core(dir.path().join("core.sock")),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: crate::live_reply::Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        };
+
+        let resp = create_account_http(
+            State(workspace),
+            Json(CreateAccountBody {
+                label: Some("FailTest".into()),
+                ingest_groups: Some(true),
+                self_chat_drafts: Some(true),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let db = history.db().unwrap();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM whatsapp_accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "orphaned pairing row should be deleted on connect failure");
     }
 }

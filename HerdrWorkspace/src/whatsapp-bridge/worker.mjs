@@ -276,6 +276,11 @@ async function main() {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const reason = lastDisconnect?.error?.message || `Disconnected (code ${statusCode ?? "unknown"})`;
       if (statusCode === DisconnectReason.loggedOut) {
+        try {
+          fs.rmSync(authDir, { recursive: true, force: true });
+        } catch {
+          // Ignore cleanup errors.
+        }
         emitStatus("logged_out", { error: "Device was unlinked from WhatsApp." });
         process.exit(0);
       } else {

@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -38,6 +38,7 @@ const WORKER_PACKAGE_JSON: &str = include_str!("whatsapp-bridge/package.json");
 /// How long an emitted WhatsApp pairing QR remains valid before the UI treats it as expired.
 pub(crate) const QR_TTL_MS: i64 = 60_000;
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+const AVAILABILITY_CACHE_TTL: Duration = Duration::from_secs(5);
 const RECONNECT_BACKOFF_SECS: [u64; 5] = [2, 4, 8, 16, 30];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +202,7 @@ pub(crate) struct BridgeManager {
     state_dir: PathBuf,
     accounts: Mutex<HashMap<String, AccountRuntime>>,
     pending_sends: Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>,
+    cached_availability: Mutex<Option<(Instant, BridgeAvailability)>>,
     factory: Arc<dyn TransportFactory>,
 }
 
@@ -216,6 +218,7 @@ impl BridgeManager {
             state_dir,
             accounts: Mutex::new(HashMap::new()),
             pending_sends: Mutex::new(HashMap::new()),
+            cached_availability: Mutex::new(None),
             factory: Arc::new(SubprocessTransportFactory),
         })
     }
@@ -232,12 +235,39 @@ impl BridgeManager {
             state_dir,
             accounts: Mutex::new(HashMap::new()),
             pending_sends: Mutex::new(HashMap::new()),
+            cached_availability: Mutex::new(None),
             factory,
         })
     }
 
     pub(crate) fn availability(&self) -> BridgeAvailability {
         self.factory.availability(&self.state_dir)
+    }
+
+    /// Returns bridge availability without blocking async worker threads, using a short TTL cache
+    /// so frequent UI polling during pairing does not repeatedly spawn `node --version`.
+    pub(crate) async fn availability_async(self: &Arc<Self>) -> BridgeAvailability {
+        {
+            let guard = self
+                .cached_availability
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((fetched_at, cached)) = guard.as_ref()
+                && fetched_at.elapsed() < AVAILABILITY_CACHE_TTL
+            {
+                return cached.clone();
+            }
+        }
+        let manager = Arc::clone(self);
+        let avail = tokio::task::spawn_blocking(move || manager.availability())
+            .await
+            .unwrap_or_else(|_| self.availability());
+        let mut guard = self
+            .cached_availability
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Instant::now(), avail.clone()));
+        avail
     }
 
     pub(crate) fn auth_dir(&self, account_id: &str) -> PathBuf {
@@ -615,6 +645,9 @@ impl BridgeManager {
                         rt.state.phone = None;
                     }
                 }
+                if normalized == "logged_out" {
+                    let _ = fs::remove_dir_all(self.auth_dir(account_id));
+                }
                 self.persist_status(
                     account_id,
                     normalized,
@@ -692,8 +725,8 @@ impl BridgeManager {
         let _ = db.execute(
             "UPDATE whatsapp_accounts
              SET status = ?2,
-                 jid = COALESCE(?3, jid),
-                 phone_number = COALESCE(?4, phone_number),
+                 jid = CASE WHEN ?2 = 'logged_out' THEN NULL ELSE COALESCE(?3, jid) END,
+                 phone_number = CASE WHEN ?2 = 'logged_out' THEN NULL ELSE COALESCE(?4, phone_number) END,
                  last_connected_ms = COALESCE(?5, last_connected_ms),
                  last_error = ?6,
                  updated_ms = ?7
