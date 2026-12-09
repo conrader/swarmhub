@@ -33,6 +33,8 @@ mod fleet_policy;
 mod fleet_tests;
 mod file_preview;
 mod first_time;
+mod gcal_integration;
+mod gcal_oauth;
 mod gemini_agent;
 mod antigravity_agent;
 mod antigravity_reaper;
@@ -477,6 +479,8 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(webdav::routes())
         .merge(drive_files::routes())
         .merge(drive_oauth::routes())
+        .merge(gcal_oauth::routes())
+        .merge(gcal_integration::routes())
         .merge(github_project::routes())
         .merge(vault::routes())
         .route("/api/workspace", get(workspace_state))
@@ -584,7 +588,9 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if api && !authorized && !extension {
+    let gcal_oauth_callback = request.method() == axum::http::Method::GET
+        && request.uri().path() == gcal_oauth::CALLBACK_PATH;
+    if api && !authorized && !extension && !gcal_oauth_callback {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error":"Enter the workspace access token to connect."})),

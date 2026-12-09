@@ -124,6 +124,7 @@ pub(crate) enum Ask {
     List,
     DeliveryRead { id: i64 },
     ProjectNote { command: crate::project_notes::Command },
+    Gcal { command: Box<crate::gcal_integration::GcalCommand> },
     CompletionInbox { id: Option<String> },
     CompletionAck { id: String },
     Park { command: Box<crate::parks::Command> },
