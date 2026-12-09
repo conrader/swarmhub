@@ -10,12 +10,14 @@ use std::{
 };
 
 pub(crate) const USAGE: &str = "Helpers (another agent for one task; the workspace picks its model from the difficulty):
-  swarmhub-herdr helper start --difficulty easy|medium|hard [--name NAME] [--here|--dir PATH] [--worktree[=BRANCH]] [--after \"NEXT STEP\"] TASK
+  swarmhub-herdr helper start --difficulty easy|medium|hard [--name NAME] [--here|--dir PATH] [--worktree[=BRANCH]] [--chain-review[=BASE]] [--after \"NEXT STEP\"] TASK
       TASK `-` reads standard input. --here starts it in this folder; --dir PATH starts it in PATH (or names the repo for --worktree).
       --worktree starts it in its own git worktree of this folder's repository, on a new branch (BRANCH, or one named
       after the helper). The helper makes it and removes it when it finishes cleanly without commits; after a stop
       or timeout, or when it kept commits, you remove it once you have checked the branch. Split independent work
       into helpers started together, each with --worktree. Never use `git stash`: every worktree shares it.
+      --chain-review [BASE] (requires --worktree; BASE defaults to main) automatically runs a 1-pass cross-AI review
+      inside the worktree when the helper finishes with commits, then wakes your bot once with both summary and verdict.
       --after \"NEXT STEP\" registers the follow-up atomically so you can end your turn immediately.
   swarmhub-herdr helper start --review [BASE] [--after \"NEXT STEP\"]
       Before a merge: a cheap helper on another AI provider reviews `git diff BASE...HEAD` (BASE defaults to main) and answers PASS, CONCERNS or FAIL.
@@ -71,7 +73,8 @@ fn parse(
     let mut here = false;
     let mut review = false;
     let mut worktree: Option<super::worktree::Wanted> = None;
-    let mut rest = rest.iter();
+    let mut chain_review: Option<String> = None;
+    let mut rest = rest.iter().peekable();
     while let Some(arg) = rest.next() {
         if arg == "--" {
             words.extend(rest.by_ref().map(String::as_str));
@@ -88,6 +91,43 @@ fn parse(
                 return Err("Name the branch after --worktree=, or leave out the `=`.".into());
             }
             worktree = Some(super::worktree::Wanted { branch });
+        } else if verb == "start" && (arg == "--chain-review" || arg.starts_with("--chain-review=")) {
+            if chain_review.is_some() {
+                return Err("--chain-review was given twice.".into());
+            }
+            let base = if let Some(explicit) = arg.strip_prefix("--chain-review=") {
+                if explicit.is_empty() {
+                    return Err("Name the base after --chain-review=, or leave out the `=`.".into());
+                }
+                explicit.to_owned()
+            } else {
+                // Consume a separate BASE token only when unambiguous (followed by another flag,
+                // `-` stdin marker, or a multi-word quoted task string), so unquoted tasks like
+                // `--chain-review fix the bug` default BASE to `main`.
+                let mut probe = rest.clone();
+                let next = probe.next().map(String::as_str);
+                let after_next = probe.next().map(String::as_str);
+                let take_next = next.is_some_and(|candidate| {
+                    super::valid_chain_review_base(candidate)
+                        && match after_next {
+                            Some(following) => {
+                                following.starts_with("--")
+                                    || following == "-"
+                                    || following.chars().any(char::is_whitespace)
+                            }
+                            None => false,
+                        }
+                });
+                if take_next {
+                    rest.next().unwrap().clone()
+                } else {
+                    "main".to_owned()
+                }
+            };
+            if !super::valid_chain_review_base(&base) {
+                return Err("Name a valid branch or commit as the base for --chain-review.".into());
+            }
+            chain_review = Some(base);
         } else if let Some(option) = arg.strip_prefix("--") {
             let (name, value) = match option.split_once('=') {
                 Some((name, value)) => (name, value.to_owned()),
@@ -139,8 +179,8 @@ fn parse(
     let command = match verb.as_str() {
         "--help" | "-h" | "help" => return Ok(Command::Help),
         "start" if review => {
-            if option("difficulty").is_some() || here || worktree.is_some() {
-                return Err("--review picks the helper itself: leave out --difficulty, --here and --worktree.".into());
+            if option("difficulty").is_some() || here || worktree.is_some() || chain_review.is_some() {
+                return Err("--review picks the helper itself: leave out --difficulty, --here, --worktree and --chain-review.".into());
             }
             let after = option("after");
             if let Some((unknown, _)) = options.first() {
@@ -161,6 +201,9 @@ fn parse(
             let after = option("after");
             if dir.is_some() && here {
                 return Err("Use either --dir PATH or --here, not both.".into());
+            }
+            if chain_review.is_some() && worktree.is_none() {
+                return Err("--chain-review requires --worktree so the chained review has an isolated branch to inspect.".into());
             }
             let task = match words.as_slice() {
                 [] => return Err(format!("Give the helper a task.\n{USAGE}")),
@@ -200,6 +243,7 @@ fn parse(
                 fingerprint: None,
                 worktree,
                 after,
+                chain_review,
             })
         }
         "list" => {
@@ -583,6 +627,7 @@ fn review_action(
         diff: Some(diff),
         fingerprint: Some(fingerprint),
         after,
+        chain_review: None,
     };
     // JSON escaping can make the request bigger than the diff.
     if serde_json::to_vec(&action).map_or(true, |line| line.len() > REQUEST_LIMIT - 16 * 1024) {
@@ -752,6 +797,7 @@ mod tests {
             fingerprint: None,
             worktree: None,
             after: None,
+            chain_review: None,
         }))
     }
 
@@ -791,6 +837,7 @@ mod tests {
                 fingerprint: None,
                 worktree: None,
                 after: None,
+                chain_review: None,
             }))
         );
         let args = ["start", "--difficulty", "easy", "--here", "x"].map(str::to_owned);
@@ -1074,6 +1121,7 @@ mod tests {
                     branch: branch.map(str::to_owned),
                 }),
                 after: None,
+                chain_review: None,
             }))
         };
         assert_eq!(parsed("start --worktree --difficulty easy x"), in_worktree(None, "x"));
@@ -1122,6 +1170,7 @@ mod tests {
                 fingerprint: None,
                 worktree: Some(super::super::worktree::Wanted { branch: None }),
                 after: Some("verify and merge".into()),
+                chain_review: None,
             }))
         );
         // Relative --dir resolves against cwd.
@@ -1141,6 +1190,7 @@ mod tests {
                 fingerprint: None,
                 worktree: Some(super::super::worktree::Wanted { branch: None }),
                 after: None,
+                chain_review: None,
             }))
         );
         assert!(parsed("start --difficulty easy --dir /repo --here x").unwrap_err().contains("not both"));
@@ -1272,5 +1322,88 @@ mod tests {
                 .unwrap()
                 .contains("too long")
         );
+    }
+
+    #[test]
+    fn chain_review_flag_parses_default_and_explicit_base_and_requires_worktree() {
+        let expected = |base: &str, task: &str, after: Option<&str>| {
+            Ok(Command::Call(Action::Start {
+                difficulty: "medium".into(),
+                name: None,
+                task: task.into(),
+                cwd: Some("/work".into()),
+                review: false,
+                diff: None,
+                fingerprint: None,
+                worktree: Some(super::super::worktree::Wanted { branch: None }),
+                after: after.map(str::to_owned),
+                chain_review: Some(base.into()),
+            }))
+        };
+        assert_eq!(
+            parsed("start --difficulty medium --worktree --chain-review fix the bug"),
+            expected("main", "fix the bug", None)
+        );
+        assert_eq!(
+            parsed("start --difficulty medium --worktree --chain-review=develop fix the bug"),
+            expected("develop", "fix the bug", None)
+        );
+        assert_eq!(
+            parse(
+                &[
+                    "start",
+                    "--difficulty",
+                    "medium",
+                    "--worktree",
+                    "--chain-review",
+                    "release/v2",
+                    "--after",
+                    "merge if PASS",
+                    "Implement feature"
+                ]
+                .map(str::to_owned),
+                Some("/work".into()),
+                || unreachable!(),
+            ),
+            expected("release/v2", "Implement feature", Some("merge if PASS"))
+        );
+        assert_eq!(
+            parse(
+                &[
+                    "start",
+                    "--difficulty",
+                    "medium",
+                    "--worktree",
+                    "--chain-review",
+                    "Implement feature"
+                ]
+                .map(str::to_owned),
+                Some("/work".into()),
+                || unreachable!(),
+            ),
+            expected("main", "Implement feature", None)
+        );
+        assert_eq!(
+            parse(
+                &[
+                    "start",
+                    "--difficulty",
+                    "medium",
+                    "--worktree",
+                    "--chain-review",
+                    "develop",
+                    "Implement feature"
+                ]
+                .map(str::to_owned),
+                Some("/work".into()),
+                || unreachable!(),
+            ),
+            expected("develop", "Implement feature", None)
+        );
+        // Errors: without --worktree, with --review, duplicate, empty `=`.
+        assert!(parsed("start --difficulty medium --chain-review fix bug").unwrap_err().contains("--worktree"));
+        assert!(parsed("start --review --chain-review").is_err());
+        assert!(parsed("start --difficulty medium --worktree --chain-review --chain-review x").is_err());
+        assert!(parsed("start --difficulty medium --worktree --chain-review= x").is_err());
     }
 }

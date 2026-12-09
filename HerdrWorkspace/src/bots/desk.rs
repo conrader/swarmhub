@@ -1357,12 +1357,12 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
 /// never resent.
 pub(super) const UNCERTAIN_QUARANTINE_MS: i64 = 25_000;
 
-/// Priority lane for outbox row `alias`:
+/// Priority lane for outbox row `alias` (always behind human `person_pending` messages):
 /// 1) reply / ask-handoff outcome (`cause='outcome' AND message IS NOT NULL`)
 /// 2) ask (`cause='message'` for `bot_messages.kind='ask'`)
 /// 3) handoff (`cause='message'` for `bot_messages.kind='handoff'`)
-/// 4) checkin (`cause='checkin'`)
-/// 5) background_outcome (`cause='outcome' AND message IS NULL`)
+/// 4) helper wakeup / background outcome (`cause='outcome' AND message IS NULL`)
+/// 5) planned check-in (`cause='checkin'`)
 /// 6) tell / note / other
 pub(super) fn lane_sql(alias: &str) -> String {
     format!(
@@ -1370,8 +1370,8 @@ pub(super) fn lane_sql(alias: &str) -> String {
             WHEN {alias}.cause='outcome' AND {alias}.message IS NOT NULL THEN 1 \
             WHEN {alias}.cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id={alias}.message AND m.kind='ask') THEN 2 \
             WHEN {alias}.cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id={alias}.message AND m.kind='handoff') THEN 3 \
-            WHEN {alias}.cause='checkin' THEN 4 \
-            WHEN {alias}.cause='outcome' AND {alias}.message IS NULL THEN 5 \
+            WHEN {alias}.cause='outcome' AND {alias}.message IS NULL THEN 4 \
+            WHEN {alias}.cause='checkin' THEN 5 \
             ELSE 6 \
          END"
     )
@@ -4058,15 +4058,97 @@ mod tests {
 
         let db = history.db().unwrap();
         let ids: Vec<i64> = ready_outbox_at(&db, 200).into_iter().map(|w| w.id).collect();
-        // Priority order: reply (1) > ask (2) > handoff (3) > checkin (4) > background_outcome (5) > tell/note (6).
+        // Priority order: reply (1) > ask (2) > handoff (3) > helper wakeup / background_outcome (4) > checkin (5) > tell/note (6).
         // Within each lane, only the FIFO head is eligible (ask_2, bg_2, note_outbox stay behind their lane heads).
         assert_eq!(
             ids,
-            vec![reply_outbox, ask_1_outbox, handoff_outbox, checkin_outbox, bg_1, tell_outbox]
+            vec![reply_outbox, ask_1_outbox, handoff_outbox, bg_1, checkin_outbox, tell_outbox]
         );
         assert!(!ids.contains(&ask_2_outbox));
         assert!(!ids.contains(&bg_2));
         assert!(!ids.contains(&note_outbox));
+    }
+
+    #[test]
+    fn human_message_strictly_preempts_all_queued_outbox_lanes_and_enforces_priority_order() {
+        let (_scratch, history) = testing::journal(&["Sender", "Jarvis"]);
+        let sender = testing::bot(&history, "Sender");
+        let jarvis = testing::bot(&history, "Jarvis");
+        let set = Settings::default();
+
+        // Queue lowest-priority items first so pure FIFO would invert the strict order.
+        let alert_tell = crate::bots::cli::TellOptions { alert: true, ..Default::default() };
+        let tell_id = super::super::testing::at(&history, 100, &set, |ctx| {
+            rules::send_with_options(ctx, &sender, None, rules::Kind::Tell, &jarvis.id, "fyi", "test", &alert_tell)
+        })
+        .unwrap()
+        .id;
+        let tell_outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE message=?1", [tell_id], |r| r.get(0))
+            .unwrap();
+        let checkin_outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+                 VALUES(?1,'checkin','planned check-in','pending',101,9999999999999) RETURNING id",
+                [&jarvis.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let helper_wakeup_outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+                 VALUES(?1,'outcome','helper finished','pending',102,9999999999999) RETURNING id",
+                [&jarvis.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ask_id = super::super::testing::at(&history, 103, &set, |ctx| {
+            rules::send(ctx, &sender, None, rules::Kind::Ask, &jarvis.id, "urgent ask", "test")
+        })
+        .unwrap()
+        .id;
+        let ask_outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE message=?1", [ask_id], |r| r.get(0))
+            .unwrap();
+
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "address": "t-jarvis",
+            "name": jarvis.agent_name,
+            "state": "live",
+            "status": null,
+            "template": "fixture",
+            "created_ms": 10
+        }))
+        .unwrap();
+        let (human_task, _) = history
+            .start_task("core", &agent, "Hey Jarvis, status?", None, false, &[])
+            .unwrap();
+        let pending_id = history
+            .enqueue_person_pending(Some(&jarvis.id), "core", &agent, human_task, "Hey Jarvis, status?")
+            .unwrap();
+
+        // While the human message is pending or delivering, ZERO bot outbox rows (not even Urgent/Ask,
+        // Helper wakeup, Check-in, or Tell) are eligible for Jarvis.
+        {
+            let db = history.db().unwrap();
+            assert!(ready_outbox_at(&db, 200).is_empty());
+            assert!(crate::history::History::claim_person_pending(&db, pending_id).unwrap());
+            assert!(ready_outbox_at(&db, 200).is_empty());
+
+            // Once the human message is delivered, the remaining queue drains in exact strict priority:
+            // Urgent/Ask > Helper wakeup > Check-in > Tell.
+            crate::history::History::finish_person_pending(&db, pending_id, "delivered").unwrap();
+            let order: Vec<i64> = ready_outbox_at(&db, 200).into_iter().map(|w| w.id).collect();
+            assert_eq!(order, vec![ask_outbox, helper_wakeup_outbox, checkin_outbox, tell_outbox]);
+        }
     }
 
     #[test]

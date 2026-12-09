@@ -1231,6 +1231,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-card-life-drafts.sql"),
         include_str!("migrate-browser-chrome-cleanup.sql"),
         include_str!("migrate-note-archive-purge.sql"),
+        include_str!("migrate-helper-chain-review.sql"),
     ]
 }
 
@@ -1383,6 +1384,18 @@ pub(crate) fn migrate(
             )?;
             if has_kind {
                 db.execute_batch("PRAGMA user_version = 127;")?;
+            } else {
+                db.execute_batch(script)?;
+            }
+        } else if target == 130 {
+            let has_chain_review_base: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('helpers') WHERE name = 'chain_review_base')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_chain_review_base {
+                let idempotent = script.replace("ALTER TABLE helpers ADD COLUMN chain_review_base TEXT;\n", "");
+                db.execute_batch(&idempotent)?;
             } else {
                 db.execute_batch(script)?;
             }

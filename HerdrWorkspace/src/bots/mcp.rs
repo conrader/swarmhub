@@ -302,6 +302,25 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             } else {
                 None
             };
+            let chain_review = match args.get("chain_review") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+                Some(Value::Bool(true)) => Some("main".to_owned()),
+                Some(Value::String(base)) if crate::helpers::valid_chain_review_base(base.trim()) => {
+                    Some(base.trim().to_owned())
+                }
+                Some(_) => {
+                    return Err(
+                        "Argument `chain_review` must be true or a valid git base ref (e.g. \"main\")."
+                            .into(),
+                    );
+                }
+            };
+            if chain_review.is_some() && worktree.is_none() {
+                return Err(
+                    "Argument `chain_review` requires `worktree` so the chained review has an isolated branch to inspect."
+                        .into(),
+                );
+            }
             return Ok(Action::Start {
                 difficulty,
                 name: helper_name,
@@ -312,6 +331,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 fingerprint: None,
                 worktree,
                 after,
+                chain_review,
             });
         }
         "helper_list" => return Ok(Action::List),
@@ -1040,7 +1060,11 @@ fn tool_definitions() -> Value {
                         "type": ["boolean", "string"],
                         "description": "true, or a new branch name: start the helper in its own git worktree of your current folder's (or `dir`'s) repository, on a new branch. The helper makes the worktree itself and removes it when it finishes cleanly without commits; after a stop or timeout, or when it kept commits, you remove it once you have checked the branch."
                     },
-                    "after": { "type": "string", "description": "Optional next step registered atomically on helper admission so you are woken automatically when done and can end your turn immediately." }
+                    "after": { "type": "string", "description": "Optional next step registered atomically on helper admission so you are woken automatically when done and can end your turn immediately." },
+                    "chain_review": {
+                        "type": ["boolean", "string"],
+                        "description": "Requires `worktree`. true (defaults base to 'main') or a base ref: when the helper finishes with commits, SwarmHub automatically spawns a 1-pass cross-AI review inside that worktree without waking you in between, then delivers one combined wakeup."
+                    }
                 },
                 "required": ["task"],
                 "additionalProperties": false
@@ -1300,6 +1324,7 @@ mod tests {
             fingerprint: None,
             worktree: Some(crate::helpers::worktree::Wanted { branch: branch.map(str::to_owned) }),
             after: None,
+            chain_review: None,
         };
         assert_eq!(parse_tool_call("helper_start", &json!({"task":"x","worktree":true})).unwrap(), wanted(None));
         assert_eq!(
@@ -1322,6 +1347,7 @@ mod tests {
                 fingerprint: None,
                 worktree: Some(crate::helpers::worktree::Wanted { branch: None }),
                 after: Some("verify and merge".into()),
+                chain_review: None,
             }
         );
         assert!(parse_tool_call("helper_start", &json!({"task":"x","dir":"/repos/app","here":true})).is_err());
@@ -1605,6 +1631,7 @@ mod tests {
                 fingerprint: None,
                 worktree: None,
                 after: None,
+                chain_review: None,
             }
         );
         assert_eq!(
