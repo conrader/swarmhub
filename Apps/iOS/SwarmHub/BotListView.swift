@@ -454,7 +454,7 @@ struct HelperTranscriptView: View {
                     if let day = entry.dayTitle {
                         DayLine(title: day).equatable()
                     } else if let line = entry.line {
-                        LineView(line: line, time: entry.time, choiceState: .closed(reason: "Read-only")) { _, _ in }.equatable()
+                        LineView(line: line, time: entry.time, choiceState: .closed(reason: "Read-only")) { _, _ in false }.equatable()
                     }
                 }
             }

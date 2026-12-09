@@ -180,7 +180,7 @@ struct ChatView: View {
                                        heldBurst: heldBurst,
                                        loadOlder: { Task { await store.loadOlder(bot, in: connection) } },
                                        answer: { option, choices, lineID in
-                                           _ = store.submitChoice(option, to: choices, on: lineID, from: bot, in: connection)
+                                           store.submitChoice(option, to: choices, on: lineID, from: bot, in: connection) != nil
                                        },
                                        restore: { restoredText, restoredAttachments in
                                            draftSyncTask?.cancel()
@@ -586,7 +586,7 @@ struct LineView: View, Equatable {
     let canJump: Bool
     let onJump: ((Int) -> Void)?
     @State private var showsReview = false
-    let choose: (String, ChatLine.Choices) -> Void
+    let choose: (String, ChatLine.Choices) -> Bool
 
     init(line: ChatLine, time: String = "", restoreText: String? = nil, restoreAttachments: [TaskAttachment] = [],
          restore: ((String, [TaskAttachment]) -> Void)? = nil,
@@ -594,7 +594,7 @@ struct LineView: View, Equatable {
          isHighlighted: Bool = false, isAwaitingAnswer: Bool = false,
          choiceState: MobileStore.Chat.ChoiceState = .open(),
          onJump: ((Int) -> Void)? = nil,
-         choose: @escaping (String, ChatLine.Choices) -> Void) {
+         choose: @escaping (String, ChatLine.Choices) -> Bool) {
         self.line = line
         self.time = time
         self.restoreText = restoreText
@@ -781,7 +781,7 @@ struct LineView: View, Equatable {
 struct ChoiceCardView: View {
     let choices: ChatLine.Choices
     let state: MobileStore.Chat.ChoiceState
-    let onSelect: (String) -> Void
+    let onSelect: (String) -> Bool
 
     @State private var localSubmittingOption: String?
     @State private var selectedOptions: Set<String> = []
@@ -796,7 +796,9 @@ struct ChoiceCardView: View {
     private func submit(_ option: String) {
         guard effectiveState.isInteractive else { return }
         localSubmittingOption = option
-        onSelect(option)
+        if !onSelect(option) {
+            localSubmittingOption = nil
+        }
     }
 
     var body: some View {

@@ -324,8 +324,13 @@ extension MobileStore {
         }
 
         mutating func applyChoiceDelivery(_ delivery: MessageDelivery, for lineID: String, outboxID: String, option fallbackOption: String, reviewed: Bool = false) {
-            if let existing = choiceSubmissions[lineID], let existingOutboxID = existing.outboxID, existingOutboxID != outboxID {
-                return
+            if let existing = choiceSubmissions[lineID] {
+                if existing.phase == .answered && existing.outboxID != outboxID {
+                    return
+                }
+                if let existingOutboxID = existing.outboxID, existingOutboxID != outboxID {
+                    return
+                }
             }
             let option = choiceSubmissions[lineID]?.option ?? fallbackOption
             switch delivery {
@@ -410,6 +415,7 @@ extension MobileStore {
             // Never infer success for an uncertain write from somebody else's identical words.
             var hidden = Set<String>()
             var hiddenRefusals = Set<Int>()
+            var answeredChoiceLineIDs = Set<String>()
             var remaining: [Outgoing] = []
             for item in outbox {
                 var match = item.taskID
@@ -440,6 +446,7 @@ extension MobileStore {
                             let option = choiceSubmissions[lineID]?.option ?? Transcript.splitAnswerQuote(item.text)?.body ?? item.text
                             choiceSubmissions[lineID] = ChoiceSubmission(option: option, phase: .answered, outboxID: nil, error: nil)
                             choiceErrors.removeValue(forKey: lineID)
+                            answeredChoiceLineIDs.insert(lineID)
                         }
                     case "not_sent":
                         var failed = item
@@ -469,6 +476,14 @@ extension MobileStore {
                         applyChoiceDelivery(item.delivery, for: lineID, outboxID: item.id, option: option, reviewed: item.reviewed)
                     }
                     remaining.append(item)
+                }
+            }
+            if !answeredChoiceLineIDs.isEmpty {
+                remaining.removeAll { item in
+                    guard let lineID = item.choiceLineID, answeredChoiceLineIDs.contains(lineID) else { return false }
+                    if item.delivery.isFailure { return true }
+                    if case .uncertain = item.delivery { return true }
+                    return false
                 }
             }
             outbox = remaining

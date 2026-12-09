@@ -208,7 +208,7 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
 
 private struct TranscriptFixtureView: View {
     @ObservedObject var model: TranscriptFixtureModel
-    var body: some View { ChatTranscriptView(chat: model.chat, loadOlder: {}, answer: { _, _, _ in }) }
+    var body: some View { ChatTranscriptView(chat: model.chat, loadOlder: {}, answer: { _, _, _ in false }) }
 }
 
 @MainActor @Test func iPhoneTranscriptLandsAtTheBottomAfterLayoutAndFollowsLongerReplies() async throws {
@@ -1386,9 +1386,120 @@ private struct TranscriptFixtureView: View {
     #expect(choices.options == ["Commercial", "Narrative", "Cinema"])
 
     let line = ChatLine(id: "h40", role: .bot, text: "Pick any:", atMs: 40, choices: choices)
-    let openView = LineView(line: line, time: "07:05", choiceState: .open()) { _, _ in }
-    let submittingView = LineView(line: line, time: "07:05", choiceState: .submitting(option: "Commercial, Cinema")) { _, _ in }
-    let answeredView = LineView(line: line, time: "07:05", choiceState: .answered(option: "Commercial, Cinema")) { _, _ in }
+    let openView = LineView(line: line, time: "07:05", choiceState: .open()) { _, _ in true }
+    let submittingView = LineView(line: line, time: "07:05", choiceState: .submitting(option: "Commercial, Cinema")) { _, _ in true }
+    let answeredView = LineView(line: line, time: "07:05", choiceState: .answered(option: "Commercial, Cinema")) { _, _ in true }
     #expect(openView != submittingView)
     #expect(submittingView != answeredView)
+}
+
+@MainActor @Test func staleFailedOutboxEntryNeverOverwritesSettledAnsweredChoiceAcrossRebuilds() {
+    var chat = MobileStore.Chat()
+    chat.select(chatSession)
+    let promptItem = HistoryPage.Item(
+        id: 20,
+        kind: "reply",
+        state: "sent",
+        text: "```choices\nDeploy build?\n- Deploy\n- Cancel\n```",
+        atMs: 20
+    )
+    chat.apply(HistoryPage(items: [promptItem], before: nil))
+
+    // Attempt 1 failed and stayed in the outbox; attempt 2 succeeded and is awaiting server "sent" settlement.
+    let failedAttempt = MobileStore.Chat.Outgoing(
+        id: "local-failed",
+        text: "In reply to “Alpha: Deploy build?”\nDeploy",
+        atMs: 21,
+        draftRevision: 0,
+        delivery: .failed("Server unavailable"),
+        session: chatSession,
+        choiceLineID: "h20"
+    )
+    let retriedAttempt = MobileStore.Chat.Outgoing(
+        id: "local-retry",
+        text: "In reply to “Alpha: Deploy build?”\nCancel",
+        atMs: 22,
+        draftRevision: 0,
+        delivery: .accepted,
+        session: chatSession,
+        taskID: 23,
+        choiceLineID: "h20"
+    )
+    chat.choiceSubmissions["h20"] = MobileStore.Chat.ChoiceSubmission(option: "Cancel", phase: .answered, outboxID: "local-retry")
+    chat.outbox = [failedAttempt, retriedAttempt]
+    chat.rebuild()
+    #expect(chat.choiceState(for: "h20") == .answered(option: "Cancel"))
+
+    // Server confirms retried task 23 as "sent": settles submission with outboxID == nil and prunes stale failed outbox entry.
+    let sentRow = HistoryPage.Item(
+        id: 23,
+        kind: "task",
+        state: "sent",
+        text: "In reply to “Alpha: Deploy build?”\nCancel",
+        atMs: 23
+    )
+    chat.apply(HistoryPage(items: [promptItem, sentRow], before: nil))
+    #expect(chat.choiceState(for: "h20") == .answered(option: "Cancel"))
+    #expect(chat.choiceSubmissions["h20"] == MobileStore.Chat.ChoiceSubmission(option: "Cancel", phase: .answered, outboxID: nil, error: nil))
+    #expect(chat.outbox.isEmpty)
+
+    // Even if a stale failed or uncertain outbox entry for the same choiceLineID is still present across subsequent rebuild() calls,
+    // applyChoiceDelivery must never overwrite the settled .answered submission.
+    let staleUncertain = MobileStore.Chat.Outgoing(
+        id: "local-uncertain",
+        text: "In reply to “Alpha: Deploy build?”\nDeploy",
+        atMs: 21,
+        draftRevision: 0,
+        delivery: .uncertain("Connection lost"),
+        session: chatSession,
+        choiceLineID: "h20"
+    )
+    chat.outbox = [failedAttempt, staleUncertain]
+    chat.rebuild()
+    chat.rebuild()
+    #expect(chat.choiceState(for: "h20") == .answered(option: "Cancel"))
+    #expect(chat.choiceSubmissions["h20"] == MobileStore.Chat.ChoiceSubmission(option: "Cancel", phase: .answered, outboxID: nil, error: nil))
+    #expect(chat.choiceErrors["h20"] == nil)
+}
+
+@MainActor @Test func disconnectedOrUnconfiguredChoiceSubmitRejectsSynchronouslyAndRemainsRetryable() async throws {
+    let choices = ChatLine.Choices(prompt: "Ship release?", options: ["Ship now", "Hold"], recommended: "Ship now")
+
+    // 1) Unconfigured store (api == nil) rejects synchronously without mutating chat state.
+    let suite = "SwarmHubTests.UnconfiguredChoice.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let journalDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let unconfigured = MobileStore(defaults: defaults, api: nil, journalDirectory: journalDir)
+    #expect(!unconfigured.connected)
+    #expect(unconfigured.submitChoice("Ship now", to: choices, on: "h20", from: chatBot, in: unconfigured.connectionID) == nil)
+    #expect(unconfigured.chats[chatBot.id] == nil)
+
+    // 2) Disconnected / stale connection on an open choice card returns nil and leaves the card open & retryable.
+    let f = ChatFixture()
+    let choicePage = """
+    {"items":[{"id":20,"kind":"reply","state":"sent","text":"```choices\\nShip release?\\n- Ship now\\n- Hold\\n```","at_ms":20}],"before":null}
+    """
+    let open = Task { await f.store.loadChat(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(choicePage)
+    await open.value
+
+    let loadedChoices = try #require(f.store.chats[chatBot.id]?.lines.first?.choices)
+    f.store.rotateConnectionIDForTesting()
+    try await ChatRequests.expectNoRequests(to: [f.host]) {
+        #expect(f.store.submitChoice("Ship now", to: loadedChoices, on: "h20", from: chatBot, in: f.connection) == nil)
+    }
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .open(error: nil))
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20").isInteractive == true)
+    #expect(f.store.chats[chatBot.id]?.outbox.isEmpty == true)
+
+    // Once retried on the active connection, the same open card submits normally.
+    let retry = try #require(f.store.submitChoice("Ship now", to: loadedChoices, on: "h20", from: chatBot, in: f.store.connectionID))
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .submitting(option: "Ship now"))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(choicePage)
+    try await f.next("/api/agents/t1/1/messages").finish(#"{"task_id":21,"started":true}"#)
+    await retry.value
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .answered(option: "Ship now"))
 }

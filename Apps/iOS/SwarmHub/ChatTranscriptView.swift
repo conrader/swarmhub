@@ -5,7 +5,7 @@ struct ChatTranscriptView: View {
     var draftIsEmpty: Bool? = nil
     var heldBurst: MobileStore.HeldBurst? = nil
     let loadOlder: () -> Void
-    let answer: (String, ChatLine.Choices, String) -> Void
+    let answer: (String, ChatLine.Choices, String) -> Bool
     var restore: ((String, [TaskAttachment]) -> Void)? = nil
     var allowAnotherSend: ((String) -> Void)? = nil
     var dismissSendFailure: ((String) -> Void)? = nil
