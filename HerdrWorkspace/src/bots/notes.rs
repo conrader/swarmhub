@@ -265,7 +265,12 @@ pub(crate) fn append_dynamic(task: &str, dynamic: &str) -> String {
             .last()
             .filter(|line| line.starts_with("Before finishing your turn, "))
     {
-        format!("{task}\n\n{dynamic}\n\n{closing}")
+        let body = task
+            .trim_end_matches(['\r', '\n'])
+            .strip_suffix(closing)
+            .unwrap_or(task)
+            .trim_end_matches(['\r', '\n']);
+        format!("{body}\n\n{dynamic}\n\n{closing}")
     } else {
         format!("{task}\n\n{dynamic}")
     }
@@ -1057,5 +1062,26 @@ mod tests {
         let (static_3, dyn_3) = snap();
         assert_eq!(static_3, static_0, "peer wake + holder restore must leave static standing note byte-identical");
         assert_eq!(dyn_3, dyn_0, "restored volatile state matches baseline dynamic context");
+    }
+
+    #[test]
+    fn append_dynamic_moves_handoff_closing_command_once_to_end() {
+        let set = Settings::default();
+        let handed = handoff("swarmhub-herdr", "Jarvis", 101, "Take over release.", &set, true);
+        let dynamic = format!("{DYNAMIC_LEAD}\n- Other bots here now: \"Infra\".");
+        let combined = append_dynamic(&handed, &dynamic);
+        let closing = handed.lines().last().unwrap();
+        assert!(closing.starts_with("Before finishing your turn, "));
+        assert_eq!(combined.lines().last(), Some(closing));
+        assert_eq!(
+            combined.matches("Before finishing your turn, ").count(),
+            1,
+            "closing command must not be duplicated:\n{combined}"
+        );
+        let dyn_pos = combined.find(&dynamic).expect("dynamic context present");
+        let closing_pos = combined.find(closing).expect("closing command present");
+        assert!(dyn_pos < closing_pos, "dynamic context must precede closing command");
+        assert!(combined.starts_with("FIRST run: swarmhub-herdr bot accept 101\n"));
+        assert_eq!(append_dynamic(&handed, ""), handed);
     }
 }
