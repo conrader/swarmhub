@@ -1019,7 +1019,7 @@ mod tests {
 
         let snap = || -> (String, String) {
             let db = history.db().unwrap();
-            let bot = testing::bot(&history, "Jarvis");
+            let bot = super::super::one(&db, &jarvis.id).unwrap().unwrap();
             let all = super::super::all(&db).unwrap();
             let holder = crate::browser_box::holder(&db, data).unwrap();
             let mission = super::super::missions::standing(&db, &bot).unwrap();
