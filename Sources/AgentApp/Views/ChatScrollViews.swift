@@ -1504,6 +1504,19 @@ import SwiftUI
             clearSettlingAnchor()
             return false
         }
+        let currentClipCoord = Self.clipCoord(of: clipView)
+        let currentDocHeight = observedScrollView?.documentView?.frame.height ?? settling.lastDocHeight
+        let clipDelta = currentClipCoord - settling.lastClipCoord
+        let shrinkClamped = Self.isDocumentShrinkClamp(
+            clipView: clipView,
+            newDocHeight: currentDocHeight,
+            lastDocHeight: settling.lastDocHeight
+        )
+        if !shrinkClamped, abs(clipDelta) > 0.5 {
+            // Clip view moved externally without a `.bounds` event (e.g. notifications suppressed);
+            // rebase `targetMinY` instead of fighting the scroll position.
+            settling.targetMinY -= clipDelta
+        }
         let deltaY = newMinY - settling.targetMinY
         var didAdjust = false
         if abs(deltaY) > 0.5 {
