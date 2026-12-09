@@ -117,6 +117,7 @@ final class ChatJournalWriter: @unchecked Sendable {
         var draftAttachments: [TaskAttachment]?
         var draftRevision: Int
         var outbox: [MobileStore.Chat.Outgoing]
+        var choiceSubmissions: [String: MobileStore.Chat.ChoiceSubmission]?
         var dismissedSendFailures: Set<String>?
 
         init(_ chat: MobileStore.Chat) {
@@ -125,6 +126,7 @@ final class ChatJournalWriter: @unchecked Sendable {
             draftAttachments = chat.draftAttachments.isEmpty ? nil : chat.draftAttachments
             draftRevision = chat.draftRevision
             outbox = chat.outbox
+            choiceSubmissions = chat.choiceSubmissions.isEmpty ? nil : chat.choiceSubmissions
             dismissedSendFailures = chat.dismissedSendFailures.isEmpty ? nil : chat.dismissedSendFailures
         }
 
@@ -134,6 +136,7 @@ final class ChatJournalWriter: @unchecked Sendable {
             chat.draft = draft
             chat.draftAttachments = draftAttachments ?? []
             chat.draftRevision = draftRevision
+            chat.choiceSubmissions = choiceSubmissions ?? [:]
             chat.dismissedSendFailures = dismissedSendFailures ?? []
             chat.outbox = outbox.map { original in
                 guard interrupted else { return original }
@@ -144,6 +147,15 @@ final class ChatJournalWriter: @unchecked Sendable {
                 default: break
                 }
                 return item
+            }
+            if interrupted {
+                let outboxIDs = Set(chat.outbox.map(\.id))
+                for (lineID, submission) in chat.choiceSubmissions where submission.phase == .submitting {
+                    if let outboxID = submission.outboxID, outboxIDs.contains(outboxID) {
+                        continue
+                    }
+                    chat.choiceSubmissions.removeValue(forKey: lineID)
+                }
             }
             chat.rebuild()
             return chat
@@ -190,6 +202,9 @@ final class ChatJournalWriter: @unchecked Sendable {
                 chat.draftRevision += edits.draftRevision
             }
             chat.outbox += edits.outbox
+            for (lineID, submission) in edits.choiceSubmissions ?? [:] {
+                chat.choiceSubmissions[lineID] = submission
+            }
             chat.dismissedSendFailures.formUnion(edits.dismissedSendFailures ?? [])
             disk[id] = Saved(chat)
             dirty = true
@@ -201,7 +216,7 @@ final class ChatJournalWriter: @unchecked Sendable {
     func save(_ chat: MobileStore.Chat, for botID: String, immediately: Bool = true) throws {
         let entry = Saved(chat)
         guard loaded else {
-            if chat.draftRevision > 0 || !chat.outbox.isEmpty { saved[botID] = entry }
+            if chat.draftRevision > 0 || !chat.outbox.isEmpty || !chat.choiceSubmissions.isEmpty { saved[botID] = entry }
             throw CocoaError(.fileReadUnknown)
         }
         if saved[botID] != entry {

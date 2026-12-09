@@ -917,11 +917,11 @@ import SwiftUI
     viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
     #expect(viewport.deferNonTailTextViews)
 
-    // Jump to an earlier row so mountedRange is bounded away from the tail (0..<64),
+    // Jump to an earlier row so mountedRange is bounded away from the tail (0..<maxMountedWindow),
     // then slide earlier while deferNonTailTextViews can leave upgradedRange empty/stale.
     viewport.jump(to: rows[20].id)
     #expect(viewport.range == 0..<120)
-    #expect(viewport.mountedRange == 0..<64)
+    #expect(viewport.mountedRange == 4..<(4 + ChatViewport.maxMountedWindow))
 
     // Simulate a new message arriving while scrolled up, with a stale/removed tail row.
     rows.removeLast()
@@ -942,22 +942,22 @@ import SwiftUI
     var rows = (0..<120).map { ChatMessage(role: .assistant, content: "Message \($0)") }
     viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
 
-    // Scroll up to the start of the 120-row page so range=0..<120, mountedRange=0..<64.
+    // Scroll up to the start of the 120-row page so range=0..<120, mountedRange=0..<maxMountedWindow.
     viewport.jump(to: rows[0].id)
     viewport.personScrolled(delta: 20)
     #expect(viewport.range == 0..<120)
-    #expect(viewport.mountedRange == 0..<64)
+    #expect(viewport.mountedRange == 0..<ChatViewport.maxMountedWindow)
     #expect(!viewport.hasEarlier)
     #expect(!viewport.hasLater)
     #expect(!viewport.hasMountedEarlier)
     #expect(viewport.hasMountedLater)
 
-    // A new message arrives while the user is reading rows 0..<64.
+    // A new message arrives while the user is reading rows 0..<maxMountedWindow.
     rows.append(ChatMessage(role: .assistant, content: "New arrival 120"))
     viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
 
-    // Must preserve the user's mounted window (0..<64) instead of snapping to 56..<120.
-    #expect(viewport.mountedRange == 0..<64)
+    // Must preserve the user's mounted window (0..<maxMountedWindow) instead of snapping to the tail.
+    #expect(viewport.mountedRange == 0..<ChatViewport.maxMountedWindow)
     #expect(!viewport.hasMountedEarlier)
     #expect(viewport.hasMountedLater)
 }
@@ -1023,4 +1023,160 @@ import SwiftUI
     #expect(viewport.isActivelyScrolling)
     try await Task.sleep(for: .milliseconds(220))
     #expect(!viewport.isActivelyScrolling, "non-live scroll must settle after the 140ms fallback timer")
+}
+
+private final class ChatScrollFlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+@MainActor @Test func messageSelectionHorizontalOnlyNestedScrollViewDoesNotBlockVerticalScrollUp() {
+    _ = NSApplication.shared
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 500, height: 400),
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: false
+    )
+    window.isReleasedWhenClosed = false
+    defer {
+        window.contentView = nil
+        window.close()
+    }
+
+    let outer = NSScrollView(frame: NSRect(x: 0, y: 0, width: 500, height: 400))
+    let doc = ChatScrollFlippedView(frame: NSRect(x: 0, y: 0, width: 500, height: 1200))
+    outer.documentView = doc
+
+    // Horizontal-only nested scroll view (like a Markdown table or code block): wider than clip, fits vertically.
+    let horizontalNested = NSScrollView(frame: NSRect(x: 20, y: 20, width: 460, height: 120))
+    horizontalNested.documentView = ChatScrollFlippedView(frame: NSRect(x: 0, y: 0, width: 900, height: 120))
+    doc.addSubview(horizontalNested)
+
+    // Vertically scrollable nested scroll view: taller than clip.
+    let verticalNested = NSScrollView(frame: NSRect(x: 20, y: 180, width: 460, height: 120))
+    verticalNested.documentView = ChatScrollFlippedView(frame: NSRect(x: 0, y: 0, width: 460, height: 400))
+    doc.addSubview(verticalNested)
+
+    window.contentView = outer
+    outer.layoutSubtreeIfNeeded()
+
+    #expect(!MessageSelection.canScrollVertically(horizontalNested))
+    #expect(MessageSelection.canScrollVertically(verticalNested))
+
+    let selection = MessageSelection()
+    let ptOverHorizontal = doc.convert(NSPoint(x: 100, y: 80), to: nil)
+    let ptOverVertical = doc.convert(NSPoint(x: 100, y: 240), to: nil)
+
+    #expect(!selection.hasNestedScrollView(in: outer.contentView, windowPoint: ptOverHorizontal, excluding: outer),
+            "Horizontal-only nested NSScrollViews must not suppress transcript vertical scroll-up handling")
+    #expect(selection.hasNestedScrollView(in: outer.contentView, windowPoint: ptOverVertical, excluding: outer),
+            "Vertically scrollable nested NSScrollViews must still be excluded from outer transcript wheel capture")
+}
+
+@MainActor @Test func chatViewportLiveUpwardBoundsScrollMarksPersonScrolledUpAndPreventsSnapBack() async {
+    _ = NSApplication.shared
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let bot = UUID()
+    let rows = (0..<24).map { ChatMessage(role: .assistant, content: "Message \($0)") }
+    let order = rows.map(\.id)
+
+    let rowHeight: CGFloat = 100
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 400))
+    let doc = ChatScrollFlippedView(frame: NSRect(x: 0, y: 0, width: 420, height: CGFloat(rows.count) * rowHeight))
+    scroll.documentView = doc
+
+    let observer = ChatScrollObserverNSView(frame: doc.bounds)
+    doc.addSubview(observer)
+    viewport.attachScrollObserver(observer, scrollView: scroll)
+
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 420, height: 400),
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: false
+    )
+    window.isReleasedWhenClosed = false
+    window.contentView = scroll
+    defer {
+        window.contentView = nil
+        window.close()
+    }
+
+    viewport.show(bot, order: order, model: model, rows: rows)
+    for (idx, id) in order.enumerated() where viewport.mountedRange.contains(idx) {
+        let anchor = ChatRowAnchorNSView(frame: NSRect(x: 0, y: CGFloat(idx) * rowHeight, width: 420, height: rowHeight))
+        anchor.rowID = id
+        anchor.registry = viewport.rowRegistry
+        doc.addSubview(anchor)
+        viewport.rowRegistry.register(anchor, for: id)
+    }
+
+    // Place at .latest and let it settle at the bottom.
+    viewport.scrollGeometryChanged(source: .layout)
+    for _ in 0..<4 { await Task.yield() }
+    #expect(viewport.settled)
+    #expect(abs(scroll.contentView.bounds.minY - 2000) <= 1)
+    #expect(!model.scrolledUp(bot))
+    #expect(model.follows(bot))
+
+    // Simulate a live user scroll upward whose scroll-wheel event bypassed MessageSelection.handle
+    // (only boundsDidChange fires during live scroll).
+    viewport.liveScrollBegan()
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: 1800))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    viewport.scrollGeometryChanged(source: .bounds)
+
+    #expect(model.scrolledUp(bot), "Live upward scroll in scrollGeometryChanged(source: .bounds) must mark personScrolledUp")
+    #expect(!model.follows(bot))
+    #expect(model.away[bot] != nil)
+    #expect(abs(scroll.contentView.bounds.minY - 1800) <= 1, "Transcript must stay at user's scrolled-up offset and not snap back to bottom")
+    viewport.liveScrollEnded()
+}
+
+@MainActor @Test func chatViewportPlaceInLayoutSettlesLatestAndPoolRevealSettlesPlacedRevision() async {
+    _ = NSApplication.shared
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let botA = UUID()
+    let rowsA = (0..<20).map { ChatMessage(role: .assistant, content: "Alpha \($0)") }
+
+    let rowHeight: CGFloat = 100
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 400))
+    let doc = ChatScrollFlippedView(frame: NSRect(x: 0, y: 0, width: 420, height: CGFloat(rowsA.count) * rowHeight))
+    scroll.documentView = doc
+
+    let observer = ChatScrollObserverNSView(frame: doc.bounds)
+    doc.addSubview(observer)
+    viewport.attachScrollObserver(observer, scrollView: scroll)
+
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 420, height: 400),
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: false
+    )
+    window.isReleasedWhenClosed = false
+    window.contentView = scroll
+    defer {
+        window.contentView = nil
+        window.close()
+    }
+
+    // 1. placeInLayoutFromRegistry settles .latest even when SwiftUI position(proxy:) never runs.
+    viewport.show(botA, order: rowsA.map(\.id), model: model, rows: rowsA)
+    #expect(!viewport.settled)
+    viewport.scrollGeometryChanged(source: .layout)
+    for _ in 0..<4 { await Task.yield() }
+    #expect(viewport.settled, "placeInLayoutFromRegistry must settle .latest without requiring waitingForRow != nil")
+    #expect(abs(scroll.contentView.bounds.minY - 1600) <= 1)
+
+    // 2. setPoolActive(true) settles synchronously when placed == revision && !settled.
+    viewport.setPoolActive(false)
+    let botB = UUID()
+    let rowsB = (0..<20).map { ChatMessage(role: .assistant, content: "Beta \($0)") }
+    viewport.show(botB, order: rowsB.map(\.id), model: model, rows: rowsB)
+    #expect(!viewport.settled)
+    viewport.setPoolActive(true)
+    #expect(viewport.settled, "setPoolActive(true) must settle immediately when placed == revision && !settled")
 }

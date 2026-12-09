@@ -28,11 +28,15 @@ struct ChatLine: Identifiable, Equatable, Sendable {
     var attachments: [TaskAttachment] = []
     /// Attachment filenames parsed from server history when local image bytes are absent.
     var attachmentNames: [String] = []
+    /// Structured inter-bot exchange metadata rendered with `BotExchangeCardView`.
+    var exchange: BotExchangeInfo? = nil
     var displayID: String { localID ?? id }
 
     struct Choices: Equatable, Sendable {
         let prompt: String
         let options: [String]
+        var recommended: String? = nil
+        var isMultiple: Bool = false
     }
 }
 
@@ -53,16 +57,55 @@ enum Transcript {
         "In reply to “\(bot): \(prompt)”\n\(option)"
     }
 
-    static func lines(from items: [HistoryPage.Item]) -> [ChatLine] {
-        items.compactMap(line)
+    /// Splits an `"In reply to “QUOTE”\nANSWER"` message into `(quote, answer)`, if present.
+    static func splitAnswerQuote(_ text: String) -> (answering: String, body: String)? {
+        guard text.hasPrefix("In reply to “"), let end = text.range(of: "”\n") else { return nil }
+        let quoted = String(text[text.index(text.startIndex, offsetBy: 13)..<end.lowerBound])
+        let answer = String(text[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (quoted, answer)
     }
 
-    static func line(_ item: HistoryPage.Item) -> ChatLine? {
+    /// Normalizes a choice question the same way as macOS `ChoiceLifecycle.sameQuestion` and server `card_life`.
+    static func normalizedQuestion(_ question: String) -> String {
+        var text = question.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        while let last = text.last, "?.!: ".contains(last) { text.removeLast() }
+        return text
+    }
+
+    /// Whether a quoted `"Bot: Question"` string answers a choice card with `prompt`.
+    static func matchesChoiceQuote(_ answering: String, prompt: String) -> Bool {
+        let normalizedPrompt = normalizedQuestion(prompt)
+        guard !normalizedPrompt.isEmpty, let colon = answering.range(of: ": ") else { return false }
+        let speaker = answering[..<colon.lowerBound].trimmingCharacters(in: .whitespaces)
+        guard !speaker.isEmpty, speaker.count <= 64, !speaker.contains("\n") else { return false }
+        let asked = String(answering[colon.upperBound...]).trimmingCharacters(in: .whitespaces)
+        if asked.hasPrefix("…") {
+            let suffix = normalizedQuestion(String(asked.dropFirst()))
+            return !suffix.isEmpty && normalizedPrompt.hasSuffix(suffix)
+        }
+        let normalizedAsked = normalizedQuestion(asked)
+        if normalizedAsked == normalizedPrompt { return true }
+        // Match legacy iOS quotes that leaked trailing `recommended:`/`default:` metadata into the prompt.
+        for marker in [" recommended:", " default:", " deadline:"] {
+            if let range = normalizedAsked.range(of: marker) {
+                var head = String(normalizedAsked[..<range.lowerBound])
+                while let last = head.last, "?.!: ".contains(last) { head.removeLast() }
+                if head == normalizedPrompt { return true }
+            }
+        }
+        return false
+    }
+
+    static func lines(from items: [HistoryPage.Item], receiverName: String = "") -> [ChatLine] {
+        items.compactMap { line($0, receiverName: receiverName) }
+    }
+
+    static func line(_ item: HistoryPage.Item, receiverName: String = "") -> ChatLine? {
         let id = "h\(item.id)"
         switch item.kind {
         case "task":
             let fileNames = (item.files ?? []).map(\.name)
-            var line = task(item.text, id: id, at: item.atMs, state: item.state, fileNames: fileNames)
+            var line = task(item.text, id: id, at: item.atMs, state: item.state, fileNames: fileNames, receiverName: receiverName)
             line?.journalID = item.id
             if line?.role == .person {
                 line?.delivery = MessageDelivery(journalState: item.state, detail: item.detail)
@@ -80,7 +123,7 @@ enum Transcript {
         }
     }
 
-    static func task(_ raw: String, id: String, at: Int64, state: String, fileNames: [String] = []) -> ChatLine? {
+    static func task(_ raw: String, id: String, at: Int64, state: String, fileNames: [String] = [], receiverName: String = "") -> ChatLine? {
         var text = raw
         if text.hasPrefix(instructionsLead), let range = text.range(of: firstTaskMarker) {
             text = String(text[range.upperBound...])
@@ -96,15 +139,18 @@ enum Transcript {
         }
         // The workspace adds the person's time zone to what is typed; it is not part of what they wrote.
         text = stripProfile(text)
-        // A task the workspace typed by itself: another bot's message, a check-in, a goal step, a mission cycle.
-        if let lead = workspaceLead(text) {
+        let normalized = BotExchangeInfo.stripFirstRunPrefix(text)
+        if let exchange = BotExchangeInfo.parseJournalTask(normalized, receiverName: receiverName) {
+            let lead = workspaceLead(normalized) ?? exchange.routeTitle
+            return ChatLine(id: id, role: .system, text: lead, atMs: at, exchange: exchange)
+        }
+        // A task the workspace typed by itself: a check-in, a goal step, a mission cycle.
+        if let lead = workspaceLead(normalized) {
             return ChatLine(id: id, role: .system, text: lead, atMs: at)
         }
         let pending = ["pending", "not_sent", "start_not_observed", "unconfirmed"].contains(state)
-        if text.hasPrefix("In reply to “"), let end = text.range(of: "”\n") {
-            let quoted = String(text[text.index(text.startIndex, offsetBy: 13)..<end.lowerBound])
-            let answer = String(text[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            return ChatLine(id: id, role: .person, text: answer, atMs: at, answering: quoted, pending: pending)
+        if let split = splitAnswerQuote(text) {
+            return ChatLine(id: id, role: .person, text: split.body, atMs: at, answering: split.answering, pending: pending)
         }
         var attachmentNames: [String] = []
         let attachedMarker = "\n\nAttached files (name and terminal path):\n"
@@ -208,8 +254,9 @@ enum Transcript {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if var open = fence {
                 if trimmed.hasPrefix("```") && trimmed.allSatisfy({ $0 == "`" }) {
-                    if open.language == "choices", let card = card(open.body) { choices = card }
-                    else if open.language != "swarmhub" && open.language != "choices" {
+                    if open.language == "choices", let card = card(open.body, isMultiple: false) { choices = card }
+                    else if open.language == "choices-multiple", let card = card(open.body, isMultiple: true) { choices = card }
+                    else if open.language != "swarmhub" && open.language != "choices" && open.language != "choices-multiple" {
                         kept.append("```" + open.language); kept.append(contentsOf: open.body); kept.append("```")
                     }
                     fence = nil
@@ -226,7 +273,9 @@ enum Transcript {
             kept.append(line)
         }
         // An unclosed fence is a reply still being written: keep what it holds unless it is hidden.
-        if let open = fence, open.language != "swarmhub", open.language != "choices" { kept.append(contentsOf: open.body) }
+        if let open = fence, open.language != "swarmhub", open.language != "choices", open.language != "choices-multiple" {
+            kept.append(contentsOf: open.body)
+        }
         while let last = kept.last, last.trimmingCharacters(in: .whitespaces).isEmpty { kept.removeLast() }
         if let last = kept.last, isReportLine(last) { kept.removeLast() }
         return (kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), choices)
@@ -239,12 +288,40 @@ enum Transcript {
         return object["iteration"] != nil || object["cycle"] != nil
     }
 
-    static func card(_ body: [String]) -> ChatLine.Choices? {
-        var prompt: [String] = [], options: [String] = []
+    static func card(_ body: [String], isMultiple: Bool = false) -> ChatLine.Choices? {
+        var rawPrompt: [String] = [], options: [String] = []
         for line in body where !line.trimmingCharacters(in: .whitespaces).isEmpty {
-            if let option = listItem(line) { options.append(option) } else { prompt.append(line.trimmingCharacters(in: .whitespaces)) }
+            if let option = listItem(line) { options.append(option) } else { rawPrompt.append(line.trimmingCharacters(in: .whitespaces)) }
         }
-        return options.count >= 2 ? .init(prompt: prompt.joined(separator: " "), options: options) : nil
+        guard options.count >= 2 else { return nil }
+        if isMultiple && Set(options).count != options.count { return nil }
+        var prompt: [String] = []
+        var recommended: String? = nil
+        for line in rawPrompt {
+            if let field = choiceField(line) {
+                if field.key == "recommended", !isMultiple {
+                    recommended = matchedOption(field.value, in: options)
+                }
+                continue
+            }
+            prompt.append(line)
+        }
+        return .init(prompt: prompt.joined(separator: " "), options: options, recommended: recommended, isMultiple: isMultiple)
+    }
+
+    private static func choiceField(_ line: String) -> (key: String, value: String)? {
+        guard let colon = line.firstIndex(of: ":") else { return nil }
+        let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+        guard key == "default" || key == "deadline" || key == "recommended" else { return nil }
+        return (key, line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces))
+    }
+
+    private static func matchedOption(_ value: String, in options: [String]) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let exact = options.first(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) { return exact }
+        if let index = Int(trimmed), (1...options.count).contains(index) { return options[index - 1] }
+        return nil
     }
 
     /// `- x`, `* x`, `+ x`, `1. x` or `1) x` → `x`.
@@ -276,6 +353,16 @@ enum Transcript {
         switch entry.kind {
         case "notice":
             return ChatLine(id: "b\(entry.id)", role: .system, text: entry.text, atMs: entry.atMs)
+        case "message":
+            guard let exchange = entry.message else { return nil }
+            let info = BotExchangeInfo(entry: entry, exchange: exchange)
+            return ChatLine(
+                id: "b\(entry.id)",
+                role: .system,
+                text: info.body.isEmpty ? info.routeTitle : info.body,
+                atMs: entry.atMs,
+                exchange: info
+            )
         default:
             return nil
         }

@@ -434,13 +434,13 @@ private final class StaticPollProtocol: URLProtocol, @unchecked Sendable {
 
 @MainActor @Test func lineViewEquatableSkipsClosureIdentityChanges() {
     let line = ChatLine(id: "h1", role: .bot, text: "Hello **world**", atMs: 1000)
-    let a = LineView(line: line, time: "14:05", restore: { _, _ in }, choose: { _, _ in })
-    let b = LineView(line: line, time: "14:05", restore: { _, _ in }, choose: { _, _ in })
+    let a = LineView(line: line, time: "14:05", restore: { _, _ in }, choose: { _, _ in true })
+    let b = LineView(line: line, time: "14:05", restore: { _, _ in }, choose: { _, _ in true })
     #expect(a == b)
 
-    let c = LineView(line: line, time: "14:06", restore: { _, _ in }, choose: { _, _ in })
+    let c = LineView(line: line, time: "14:06", restore: { _, _ in }, choose: { _, _ in true })
     #expect(a != c)
 
-    let d = LineView(line: line, time: "14:05", restore: nil, choose: { _, _ in })
+    let d = LineView(line: line, time: "14:05", restore: nil, choose: { _, _ in true })
     #expect(a != d)
 }

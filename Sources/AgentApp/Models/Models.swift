@@ -47,7 +47,128 @@ struct RunSummary: Codable, Equatable, Sendable {
     }
 }
 
+/// Thread-safe, O(1) bounded LRU cache keyed by `ObjectIdentifier`, used so parsed Markdown /
+/// transcript layouts never accumulate unboundedly across tens of thousands of historical messages.
+final class MessageRenderLRU<Value>: @unchecked Sendable {
+    private final class Node {
+        let key: ObjectIdentifier
+        var value: Value
+        weak var prev: Node?
+        var next: Node?
+
+        init(key: ObjectIdentifier, value: Value) {
+            self.key = key
+            self.value = value
+        }
+    }
+
+    let capacity: Int
+    private let lock = NSLock()
+    private var nodes: [ObjectIdentifier: Node] = [:]
+    private var head: Node? // most recently used
+    private var tail: Node? // least recently used
+
+    init(capacity: Int) {
+        precondition(capacity > 0)
+        self.capacity = capacity
+        self.nodes.reserveCapacity(capacity)
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return nodes.count
+    }
+
+    func contains(_ key: ObjectIdentifier) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return nodes[key] != nil
+    }
+
+    func get(for key: ObjectIdentifier) -> Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let node = nodes[key] else { return nil }
+        moveToHead(node)
+        return node.value
+    }
+
+    func set(_ value: Value, for key: ObjectIdentifier) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = nodes[key] {
+            existing.value = value
+            moveToHead(existing)
+            return
+        }
+        let node = Node(key: key, value: value)
+        nodes[key] = node
+        insertAtHead(node)
+        if nodes.count > capacity, let evicted = tail {
+            removeNode(evicted)
+            nodes.removeValue(forKey: evicted.key)
+        }
+    }
+
+    func remove(for key: ObjectIdentifier) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let node = nodes.removeValue(forKey: key) else { return }
+        removeNode(node)
+    }
+
+    deinit {
+        unlinkAll()
+    }
+
+    func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        unlinkAll()
+    }
+
+    private func unlinkAll() {
+        var cursor = head
+        while let node = cursor {
+            cursor = node.next
+            node.prev = nil
+            node.next = nil
+        }
+        nodes.removeAll(keepingCapacity: false)
+        head = nil
+        tail = nil
+    }
+
+    private func insertAtHead(_ node: Node) {
+        node.prev = nil
+        node.next = head
+        head?.prev = node
+        head = node
+        if tail == nil { tail = node }
+    }
+
+    private func moveToHead(_ node: Node) {
+        guard head !== node else { return }
+        removeNode(node)
+        insertAtHead(node)
+    }
+
+    private func removeNode(_ node: Node) {
+        let prev = node.prev
+        let next = node.next
+        if let prev { prev.next = next } else { head = next }
+        if let next { next.prev = prev } else { tail = prev }
+        node.prev = nil
+        node.next = nil
+    }
+}
+
 final class ChatMessage: ObservableObject, Identifiable, Codable {
+    static let renderCacheCapacity = 180
+    static let renderedReplyCache = MessageRenderLRU<RenderedReply>(capacity: renderCacheCapacity)
+    static let userTextCache = MessageRenderLRU<TranscriptText>(capacity: renderCacheCapacity)
+
     /// The last value snapshot for saving (`StoreSnapshot.swift`); every saved field drops it when it changes.
     private var savedCache: Saved?
     /// This message as saved values, reused while none of its saved fields changes.
@@ -72,10 +193,30 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     }
     let mediaDidChange = PassthroughSubject<Void, Never>()
     let structureDidChange = PassthroughSubject<Void, Never>()
-    var renderedReply: RenderedReply?
+    var renderedReply: RenderedReply? {
+        get { Self.renderedReplyCache.get(for: ObjectIdentifier(self)) }
+        set {
+            let key = ObjectIdentifier(self)
+            if let newValue {
+                Self.renderedReplyCache.set(newValue, for: key)
+            } else {
+                Self.renderedReplyCache.remove(for: key)
+            }
+        }
+    }
     /// What the renders of this reply share while it streams (`RenderedReply`); memory only, gone once it ends.
     var renderCache: ReplyRenderCache?
-    var cachedUserText: TranscriptText?
+    var cachedUserText: TranscriptText? {
+        get { Self.userTextCache.get(for: ObjectIdentifier(self)) }
+        set {
+            let key = ObjectIdentifier(self)
+            if let newValue {
+                Self.userTextCache.set(newValue, for: key)
+            } else {
+                Self.userTextCache.remove(for: key)
+            }
+        }
+    }
     let createdAt: Date
     /// First output after a delivered steer when this row reused an empty placeholder.
     var continuedAt: Date? { didSet { savedCache = nil; contentRevision &+= 1 } }
@@ -112,7 +253,64 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     var deliveryReceipt: HerdrDeliveryReceipt? { didSet { savedCache = nil } }
     @Published var publishedResults: HerdrReplyResults? { didSet { savedCache = nil; mediaDidChange.send() } }
     /// P27: the tools this reply ran (bounded); encoded only when set. `lastTextAt` (memory only): when text last arrived.
-    @Published var activity: ToolActivity? { didSet { savedCache = nil; renderedReply = nil } }; @Published var lastTextAt: Date?
+    @Published var activity: ToolActivity? { didSet { savedCache = nil; renderedReply = nil } }
+    private var isBatchingStreamUpdate = false
+    /// Transient quick-ack placeholder shown inside an empty streaming assistant bubble until the first real token arrives.
+    var streamingPlaceholder: String? = nil {
+        willSet {
+            guard newValue != streamingPlaceholder, !isBatchingStreamUpdate else { return }
+            objectWillChange.send()
+        }
+        didSet {
+            guard oldValue != streamingPlaceholder else { return }
+            contentRevision &+= 1
+        }
+    }
+    var lastTextAt: Date? {
+        willSet {
+            guard newValue != lastTextAt, !isBatchingStreamUpdate else { return }
+            objectWillChange.send()
+        }
+    }
+
+    /// Quick-ack placeholder shown only while this assistant reply is actively streaming with no real tokens yet.
+    var liveQuickAckPlaceholder: String? {
+        guard role == .assistant, isStreaming, content.isEmpty else { return nil }
+        let raw = streamingPlaceholder ?? metadata[QuickAckKey.sentence]
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    /// Applies a coalesced streaming text update in a single `objectWillChange` broadcast,
+    /// atomically replacing any transient quick-ack/status placeholder once real text arrives.
+    @discardableResult
+    func applyStreamedText(_ value: String, replacing: Bool, at date: Date?) -> Bool {
+        let nextContent = replacing ? value : content + value
+        let contentChanged = nextContent != content
+        let clearingPlaceholder = !nextContent.isEmpty && streamingPlaceholder != nil
+        let clearingStatus = !nextContent.isEmpty && metadata["status"] != nil
+        let clearingQuickAckMeta = !nextContent.isEmpty && metadata[QuickAckKey.sentence] != nil
+        let dateChanged = lastTextAt != date
+        guard contentChanged || clearingPlaceholder || clearingStatus || clearingQuickAckMeta || dateChanged else {
+            return false
+        }
+        isBatchingStreamUpdate = true
+        defer { isBatchingStreamUpdate = false }
+        if clearingPlaceholder { streamingPlaceholder = nil }
+        if dateChanged { lastTextAt = date }
+        if clearingStatus || clearingQuickAckMeta {
+            var updated = metadata
+            if clearingStatus { updated["status"] = nil }
+            if clearingQuickAckMeta { updated[QuickAckKey.sentence] = nil }
+            metadata = updated
+        }
+        if contentChanged {
+            content = nextContent
+        } else {
+            objectWillChange.send()
+        }
+        return contentChanged
+    }
     init(id: UUID = UUID(), role: MessageRole, content: String, createdAt: Date = .now, isStreaming: Bool = false, presentation: MessagePresentation = .text, metadata: [String: String] = [:], reactions: [String] = [], replyToID: UUID? = nil, attachments: [ChatAttachment] = [], authorID: UUID? = nil, turnState: TurnState? = nil) {
         self.id = id; self.role = role; self.content = content; self.createdAt = createdAt; self.isStreaming = isStreaming
         self.presentation = presentation; self.metadata = metadata; self.reactions = reactions; self.replyToID = replyToID; self.attachments = attachments; self.authorID = authorID
@@ -144,6 +342,12 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     }
     /// Encoded through `Saved` (StoreSnapshot.swift), the same values a background save writes.
     func encode(to encoder: Encoder) throws { try saved.encode(to: encoder) }
+
+    deinit {
+        let key = ObjectIdentifier(self)
+        Self.renderedReplyCache.remove(for: key)
+        Self.userTextCache.remove(for: key)
+    }
 }
 
 final class Bot: ObservableObject, Identifiable, Codable, Hashable {

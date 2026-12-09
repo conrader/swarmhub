@@ -24,7 +24,7 @@ import Testing
         #expect(bot.messages.last?.turnState == .finished && bot.messages.last?.activity == nil)
         #expect([first, second].map { $0.metadata[SteerKey.steer] } == ["delivered", "delivered"])
         #expect([first, second].map { SteerCopy.caption($0) } == ["Delivered", "Delivered"])
-        let saved = try StoreFile.decode(Data(contentsOf: url))
+        let saved = try StoreFile.load(from: url)
         #expect(saved.bots.first?.messages.filter(\.isSteer).map { $0.metadata[SteerKey.steer] } == ["delivered", "delivered"])
     }
 
@@ -156,7 +156,7 @@ import Testing
 
         let reopened = AppStore(storeURL: url, autoStart: false, keyStore: InMemoryKeyStore(), defaults: store.defaults)
         let data = try Data(contentsOf: url)
-        let saved = try StoreFile.decode(data)
+        let saved = try StoreFile.load(from: url)
         let botStates = ["uncertain", "uncertain", "uncertain", "delivered", "failed"]
         let groupStates = ["uncertain", "uncertain"]
         #expect(reopened.bots.first?.messages.filter(\.isSteer).compactMap { $0.metadata[SteerKey.steer] } == botStates)

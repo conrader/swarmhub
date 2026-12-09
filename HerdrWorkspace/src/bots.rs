@@ -33,6 +33,7 @@ pub(crate) mod cli;
 pub(crate) mod desk;
 pub(crate) mod fleet_todos;
 pub(crate) mod goals;
+pub(crate) mod memory;
 pub(crate) mod missions;
 pub(crate) mod mcp;
 pub(crate) mod notes;
@@ -852,8 +853,9 @@ pub(crate) fn launch_note_for(
     Ok(Some((bot.id.clone(), note)))
 }
 
-/// Volatile per-launch context (active peers, sleeping peers, standing mission, Browser Box holder)
-/// appended at the tail of Turn 1 so the leading standing-note prefix remains cache-stable.
+/// Volatile per-launch context (active peers, sleeping peers, standing mission, Browser Box holder,
+/// compact bot memory) appended at the tail of Turn 1 so the leading standing-note prefix remains
+/// cache-stable.
 pub(crate) fn launch_dynamic_note(
     w: &crate::Workspace,
     agent: &str,
@@ -867,7 +869,13 @@ pub(crate) fn launch_dynamic_note(
     let holder = crate::browser_box::holder(&db, data)?;
     let cmd = command();
     let mission = missions::standing(&db, &bot)?;
-    let note = notes::dynamic_context(&bot, &others, &cmd, holder.as_ref(), &mission);
+    let mut note = notes::dynamic_context(&bot, &others, &cmd, holder.as_ref(), &mission);
+    if let Some(mem) = memory::compact_for_launch(&db, &bot.id)? {
+        if !note.is_empty() {
+            note.push_str("\n\n");
+        }
+        note.push_str(&mem);
+    }
     Ok((!note.is_empty()).then_some(note))
 }
 

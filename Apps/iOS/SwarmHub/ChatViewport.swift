@@ -9,6 +9,11 @@ struct ChatViewport {
         geometry.contentSize.height + geometry.contentInsets.bottom - geometry.visibleRect.maxY <= 32
     }
 
+    static func nearTop(_ geometry: ScrollGeometry, threshold: CGFloat = 140) -> Bool {
+        geometry.contentSize.height > geometry.containerSize.height
+            && (geometry.contentOffset.y + geometry.contentInsets.top) <= threshold
+    }
+
     mutating func phaseChanged(_ phase: ScrollPhase, nearBottom: Bool) {
         switch phase {
         case .tracking, .interacting, .decelerating:

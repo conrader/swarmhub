@@ -184,14 +184,14 @@ struct HerdrAgentReading: Equatable, Sendable {
 extension HerdrClient {
     /// Reads what `agentName`'s bot runs on: the server's templates, the models of the resolved one, the bot's live
     /// agent and what it was launched with.
-    func agentReading(agentName: String, ownTemplate: String?, sharedTemplate: String?, ownModel: String?) async throws -> HerdrAgentReading {
-        let current = try await workspace(), usable = current.templates.filter { $0.error == nil }
+    func agentReading(agentName: String, ownTemplate: String?, sharedTemplate: String?, ownModel: String?, requireFresh: Bool = false) async throws -> HerdrAgentReading {
+        let current = try await workspace(useCache: !requireFresh), usable = current.templates.filter { $0.error == nil }
         let resolved = HerdrAgentReading.template(own: ownTemplate, shared: sharedTemplate, in: usable).template
         var offered: [Template.Model] = []
         if let resolved, resolved.takesModel { offered = (try? await models(for: resolved)) ?? resolved.models ?? [] }
         let agent = liveAgent(named: agentName, in: current)
         // The profiles only matter for a running agent, and a failed read of them leaves its model unknown, not wrong.
-        let saved = agent == nil ? [] : ((try? await profiles()) ?? [])
+        let saved = agent == nil ? [] : ((try? await profiles(useCache: !requireFresh)) ?? [])
         var reading = HerdrAgentReading(templates: usable, ownTemplate: ownTemplate, sharedTemplate: sharedTemplate, ownModel: ownModel, offered: offered, agent: agent, profiles: saved, core: current.core)
         reading.core = current.core
         if let agent, let core = current.core, current.templates.first(where: { $0.name == agent.template })?.modelAgent == "OpenCode",

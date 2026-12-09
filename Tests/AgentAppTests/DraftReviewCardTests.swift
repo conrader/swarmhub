@@ -335,7 +335,7 @@ extension DraftReviewCardTests {
         let original = try JSONDecoder().decode([String: String].self, from: Data(quote.utf8))
         #expect(original == ["to": "Team", "body": longBody + "End.", "channel": "Slack"])
         #expect(backend.sent.all.isEmpty && other.sent.all.isEmpty)
-        let saved = try StoreFile.decode(Data(contentsOf: store.fileURL))
+        let saved = try StoreFile.load(from: store.fileURL)
         let messages = inGroup ? saved.groups.first?.messages : saved.bots.first?.messages
         #expect(messages?.first(where: { $0.id == card.id })?.metadata == card.metadata)
         #expect(rows.allSatisfy { row in messages?.contains { $0.id == row.id } == true })

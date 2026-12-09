@@ -174,6 +174,11 @@ extension AppStore {
         return (nativeWorking, unansweredDirect)
     }
 
+    func activeCodingBotIDs() -> Set<UUID> {
+        let sets = activeCodingBotSets()
+        return sets.nativeWorking.union(sets.unansweredDirect)
+    }
+
     func hasActiveCodingAgent(_ bot: Bot) -> Bool {
         guard bot.backend == .herdr, !bot.isReadOnlyArchive else { return false }
         let sets = activeCodingBotSets()
@@ -380,6 +385,7 @@ extension AppStore {
         herdrHelperReads = herdrHelperReads.filter { $0.key.botID != bot.id }
         herdrAgentPresence[bot.id] = nil
         herdrReadingUpdated[bot.id] = nil
+        herdrReadingConfigKeys[bot.id] = nil
         herdrAgentReadings[bot.id] = nil
         herdrReadiness[bot.id] = nil
     }
@@ -711,10 +717,16 @@ extension AppStore {
             for (parent, archive) in targets {
                 if Task.isCancelled { break }
                 let hasLiveChildren = archive.core == workspace.core && liveParents.contains(archive.session)
-                if !hasLiveChildren, archivedHelperRevisions[parent] == archive.revision,
-                   let cached = previous[parent], cached.helpers.isEmpty {
-                    results[parent] = .success(cached)
-                    continue
+                if !hasLiveChildren, archivedHelperRevisions[parent] == archive.revision {
+                    if let cached = previous[parent] {
+                        if !cached.helpers.contains(where: \.isLive) && !cached.nativeThreads.contains(where: \.isWorking) {
+                            results[parent] = .success(cached)
+                            continue
+                        }
+                    } else {
+                        results[parent] = .success(nil)
+                        continue
+                    }
                 }
                 if pending == 6, let (key, result) = await group.next() {
                     results[key] = result

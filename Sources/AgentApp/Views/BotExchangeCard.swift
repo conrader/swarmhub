@@ -246,7 +246,6 @@ private struct BotExchangeFold: View {
     let receiver: Bot?
     @ObservedObject var folds: ChatFolds
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var hovering = false
 
     private var isOpen: Bool { folds.state.isOpen(info.id) }
     private var senderColours: BotTint { sender?.colours ?? .app }
@@ -306,14 +305,13 @@ private struct BotExchangeFold: View {
                 lineWidth: 1
             )
         )
-        .onHover { hovering = $0 }
     }
 
     private func cardBackground(open: Bool) -> Color {
         if info.wakes {
-            return AppColor.caution.opacity(hovering && !open ? 0.13 : 0.08)
+            return AppColor.caution.opacity(0.08)
         }
-        return Color.primary.opacity(hovering && !open ? 0.04 : 0.0)
+        return Color.clear
     }
 
     private func header(open: Bool) -> some View {

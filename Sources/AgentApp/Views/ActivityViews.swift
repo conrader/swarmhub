@@ -19,7 +19,6 @@ extension EnvironmentValues {
 /// A chevron opens the steps whenever there is one, streaming or not, and one view for both states keeps the row open
 /// when the turn ends.
 struct ActivityRow: View {
-    @EnvironmentObject private var store: AppStore
     @Environment(\.activityNow) private var fixedNow
     @ObservedObject private var visibility = AppVisibility.shared
     @ObservedObject var message: ChatMessage

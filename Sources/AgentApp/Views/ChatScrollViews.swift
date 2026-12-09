@@ -15,8 +15,10 @@ import SwiftUI
     static let openingExpandBatch = 4
     static let openingUpgradeBatch = 4
     static let scrollMountBatch = 2
-    static let maxMountedWindow = 64
-    static let minMountedKeepBeyondViewport = 18
+    static let maxMountedWindow = 32
+    static let minMountedKeepBeyondViewport = 10
+    static let visibleUpgradeBuffer = 2
+    static let hiddenDemoteTailWindow = 12
     static let minKeepBeyondViewport = 120
     nonisolated static let bottomTolerance: CGFloat = 12
     static func prefetchMargin(for viewportHeight: CGFloat) -> CGFloat {
@@ -88,11 +90,12 @@ import SwiftUI
     private var order: [UUID] = []
     private var openingExpandTask: Task<Void, Never>?
     private var openingExpandToken = 0
-    private var isPoolActive = true
+    private(set) var isPoolActive = true
+    private var interactionUpgradedIDs: Set<UUID> = []
     private var needsOpen = true
     /// The opening page is sized from estimated row heights; if the rows turn out shorter, it grows (rarely).
     private var fitting = false
-    private var settled = false
+    private(set) var settled = false
     private var waitingForRow: UUID?
     /// The revision whose destination is already scrolled to, in the layout that measured it.
     private var placed: Int?
@@ -145,10 +148,24 @@ import SwiftUI
             let opening = openingPage(at: nil, rows: rows, viewport: model.viewportHeight)
             range = restoredOpeningRange(base: opening, cached: model.cachedBuffer(for: id))
             let heavy = Self.hasHeavyTailContent(within: range, rows: rows)
-            mountedRange = heavy ? Self.initialTailWindow(within: range, rows: rows, viewport: model.viewportHeight) : range
-            let shouldDefer = heavy && order.count > 6 && mountedRange.count > 1
-            deferNonTailTextViews = shouldDefer
-            upgradedRange = shouldDefer ? max(0, order.count - 1)..<order.count : mountedRange
+            interactionUpgradedIDs.removeAll()
+            mountedRange = heavy
+                ? Self.initialTailWindow(within: range, rows: rows, viewport: model.viewportHeight)
+                : max(range.lowerBound, range.upperBound - Self.maxMountedWindow)..<range.upperBound
+            if !isPoolActive {
+                deferNonTailTextViews = true
+                upgradedRange = mountedRange.upperBound..<mountedRange.upperBound
+            } else if heavy && order.count > 6 && mountedRange.count > 1 {
+                deferNonTailTextViews = true
+                upgradedRange = (mountedRange.upperBound - 1)..<mountedRange.upperBound
+            } else if mountedRange.count > Self.visibleUpgradeBuffer * 2 + 1 {
+                deferNonTailTextViews = true
+                let seedCount = min(mountedRange.count, Self.visibleUpgradeBuffer * 2 + 1)
+                upgradedRange = (mountedRange.upperBound - seedCount)..<mountedRange.upperBound
+            } else {
+                deferNonTailTextViews = false
+                upgradedRange = mountedRange
+            }
             fitting = range.count < Self.pageSize
             recordBuffer()
         } else {
@@ -202,17 +219,27 @@ import SwiftUI
                     ? rawMounted.lowerBound..<(rawMounted.lowerBound + Self.maxMountedWindow)
                     : rawMounted
             }
-            if deferNonTailTextViews {
+            if !isPoolActive {
+                upgradedRange = mountedRange.upperBound..<mountedRange.upperBound
+                deferNonTailTextViews = true
+            } else {
+                let mappedUpgraded: Range<Int>
                 if let uFirst = upgradedFirst.flatMap({ order.firstIndex(of: $0) }),
                    let uLast = upgradedLast.flatMap({ order.firstIndex(of: $0) }),
                    uFirst <= uLast {
-                    upgradedRange = (uFirst..<(uLast + 1)).clamped(to: mountedRange)
+                    mappedUpgraded = (uFirst..<(uLast + 1)).clamped(to: mountedRange)
                 } else {
-                    upgradedRange = min(mountedRange.upperBound, max(mountedRange.lowerBound, order.count - 1))..<mountedRange.upperBound
+                    mappedUpgraded = desiredVisibleUpgradedRange()
                 }
-                if upgradedRange == mountedRange { deferNonTailTextViews = false }
-            } else {
-                upgradedRange = mountedRange
+                if wasAtTailFollowing, !mountedRange.isEmpty {
+                    let maxSpan = Self.visibleUpgradeBuffer * 2 + 3
+                    let lower = max(mountedRange.lowerBound, min(mappedUpgraded.lowerBound, mountedRange.upperBound - 1))
+                    let boundedLower = max(lower, mountedRange.upperBound - maxSpan)
+                    upgradedRange = boundedLower..<mountedRange.upperBound
+                } else {
+                    upgradedRange = mappedUpgraded
+                }
+                deferNonTailTextViews = upgradedRange != mountedRange
             }
             if let pending = pendingAnchor {
                 let mounted = Set(mountedRange.map { order[$0] })
@@ -304,12 +331,76 @@ import SwiftUI
         return CGFloat(lines) * 15 + 16 + (message.attachments.isEmpty ? 0 : 120)
     }
 
-    func isTextViewDeferred(at index: Int, lastShownIndex: Int?) -> Bool {
-        deferNonTailTextViews && index != lastShownIndex && !upgradedRange.contains(index)
+    func isTextViewDeferred(at index: Int, id: UUID? = nil, lastShownIndex: Int?) -> Bool {
+        guard isPoolActive else { return true }
+        if let id, interactionUpgradedIDs.contains(id) { return false }
+        guard deferNonTailTextViews else { return false }
+        if let lastShownIndex, index == lastShownIndex, mountedRange.contains(index) {
+            return false
+        }
+        return !upgradedRange.contains(index)
+    }
+
+    func isRowDeferred(_ id: UUID) -> Bool {
+        guard isPoolActive else { return true }
+        guard let index = order.firstIndex(of: id) else { return false }
+        let lastShownIndex = order.isEmpty ? nil : order.count - 1
+        return isTextViewDeferred(at: index, id: id, lastShownIndex: lastShownIndex)
+    }
+
+    /// Immediately upgrades a clicked deferred row (plus visible buffer) so link opening and text selection
+    /// succeed on the very first click without installing per-row hover responders.
+    @discardableResult
+    func upgradeRowForInteraction(_ id: UUID) -> Bool {
+        guard isPoolActive, let index = order.firstIndex(of: id), mountedRange.contains(index) else { return false }
+        let wasDeferred = isRowDeferred(id)
+        let target = desiredVisibleUpgradedRange()
+        let desiredLower = min(target.lowerBound, max(mountedRange.lowerBound, index - Self.visibleUpgradeBuffer))
+        let desiredUpper = max(target.upperBound, min(mountedRange.upperBound, index + 1 + Self.visibleUpgradeBuffer))
+        let nextUpgraded = desiredLower..<desiredUpper
+        guard wasDeferred || upgradedRange != nextUpgraded else { return false }
+        interactionUpgradedIDs.insert(id)
+        objectWillChange.send()
+        upgradedRange = nextUpgraded
+        deferNonTailTextViews = upgradedRange != mountedRange
+        return true
+    }
+
+    /// Target contiguous slice of `mountedRange` that should hold interactive `TranscriptTextView`s:
+    /// strictly the visible clip-rect rows plus `visibleUpgradeBuffer` (+/- 2 rows), never all mounted rows.
+    func desiredVisibleUpgradedRange() -> Range<Int> {
+        let mounted = mountedRange.clamped(to: 0..<order.count)
+        guard isPoolActive, !mounted.isEmpty else {
+            return mounted.upperBound..<mounted.upperBound
+        }
+        if let vis = visibleIndexRange() {
+            let lower = max(mounted.lowerBound, vis.lowerBound - Self.visibleUpgradeBuffer)
+            let upper = min(mounted.upperBound, vis.upperBound + 1 + Self.visibleUpgradeBuffer)
+            if lower < upper { return lower..<upper }
+        }
+        if case .row(let id, _) = destination, let idx = order.firstIndex(of: id), mounted.contains(idx) {
+            let lower = max(mounted.lowerBound, idx - Self.visibleUpgradeBuffer)
+            let upper = min(mounted.upperBound, idx + 1 + Self.visibleUpgradeBuffer)
+            return lower..<upper
+        }
+        let tailCount = min(mounted.count, Self.visibleUpgradeBuffer * 2 + 1)
+        return (mounted.upperBound - tailCount)..<mounted.upperBound
+    }
+
+    /// Upgrades rows intersecting the visible clip rect (+/- 2 buffer) and demotes offscreen rows back to `DeferredRunView`.
+    func syncVisibleUpgradedRange(clearInteractions: Bool = true) {
+        guard isPoolActive else { return }
+        if clearInteractions { interactionUpgradedIDs.removeAll() }
+        let target = desiredVisibleUpgradedRange()
+        let nextDefer = target != mountedRange
+        guard upgradedRange != target || deferNonTailTextViews != nextDefer else { return }
+        objectWillChange.send()
+        upgradedRange = target
+        deferNonTailTextViews = nextDefer
     }
 
     private func openingMountedLowerBound() -> Int {
-        scrollObserver != nil ? max(range.lowerBound, range.upperBound - Self.maxMountedWindow) : range.lowerBound
+        max(range.lowerBound, range.upperBound - Self.maxMountedWindow)
     }
 
     var hasEarlier: Bool { range.lowerBound > 0 }
@@ -494,10 +585,11 @@ import SwiftUI
         ChatScrollProfiler.prefetchCount &+= 1
         openingExpandTask?.cancel()
         openingExpandTask = nil
-        deferNonTailTextViews = false
         range = newRange
         mountedRange = newRange
-        upgradedRange = newRange
+        let targetUpgraded = desiredVisibleUpgradedRange()
+        upgradedRange = targetUpgraded
+        deferNonTailTextViews = !isPoolActive || targetUpgraded != newRange
         recordBuffer()
         return true
     }
@@ -527,10 +619,11 @@ import SwiftUI
         ChatScrollProfiler.prefetchCount &+= 1
         openingExpandTask?.cancel()
         openingExpandTask = nil
-        deferNonTailTextViews = false
         range = newRange
         mountedRange = newRange
-        upgradedRange = newRange
+        let targetUpgraded = desiredVisibleUpgradedRange()
+        upgradedRange = targetUpgraded
+        deferNonTailTextViews = !isPoolActive || targetUpgraded != newRange
         recordBuffer()
         return true
     }
@@ -724,7 +817,7 @@ import SwiftUI
         openingExpandTask = nil
         deferredLayoutTask?.cancel()
         deferredLayoutTask = nil
-        deferNonTailTextViews = false
+        interactionUpgradedIDs.removeAll()
         needsOpen = false
         fitting = false
         settled = false
@@ -751,7 +844,9 @@ import SwiftUI
             initialMounted = range
         }
         self.mountedRange = initialMounted
-        self.upgradedRange = initialMounted
+        let targetUpgraded = desiredVisibleUpgradedRange()
+        self.upgradedRange = targetUpgraded
+        self.deferNonTailTextViews = !isPoolActive || targetUpgraded != initialMounted
         revision += 1
         if walkthroughStart == nil, archive == nil { recordBuffer() }
     }
@@ -792,6 +887,10 @@ import SwiftUI
             reportFromRegistry(clipView: clipView, height: vis.height, bottom: bottom, source: .settle)
         } else {
             report()
+        }
+        if isPoolActive, !isActivelyScrolling {
+            syncVisibleUpgradedRange(clearInteractions: false)
+            scheduleOpeningExpansionIfNeeded()
         }
     }
 
@@ -915,10 +1014,11 @@ import SwiftUI
         }
         guard grown != range, range.count < Self.pageSize else { fitting = false; return false }
         objectWillChange.send()
-        deferNonTailTextViews = false
         range = grown
         mountedRange = grown
-        upgradedRange = grown
+        let targetUpgraded = desiredVisibleUpgradedRange()
+        upgradedRange = targetUpgraded
+        deferNonTailTextViews = !isPoolActive || targetUpgraded != grown
         recordBuffer()
         settled = false
         revision += 1
@@ -958,6 +1058,7 @@ import SwiftUI
         isActivelyScrolling = false
         rowRegistry.isActivelyScrolling = false
         scrollGeometryChanged(source: .settle)
+        syncVisibleUpgradedRange(clearInteractions: true)
         scheduleOpeningExpansionIfNeeded()
     }
 
@@ -973,6 +1074,7 @@ import SwiftUI
             self.isActivelyScrolling = false
             self.rowRegistry.isActivelyScrolling = false
             self.scrollGeometryChanged(source: .settle)
+            self.syncVisibleUpgradedRange(clearInteractions: true)
             self.scheduleOpeningExpansionIfNeeded()
         }
     }
@@ -1013,7 +1115,12 @@ import SwiftUI
         holds = !observer.follow()
 
         if source == .bounds {
-            noteScrollActivity()
+            if isPoolActive {
+                noteScrollActivity()
+                if inLiveScroll, previousMetrics.hasSample, start > previousMetrics.start + 0.5 {
+                    personScrolled(delta: start - previousMetrics.start)
+                }
+            }
         }
 
         // Synchronous AppKit scroll-offset compensation runs immediately even during `.layout`
@@ -1058,9 +1165,15 @@ import SwiftUI
             }
         } else if settled {
             reportFromRegistry(clipView: clipView, height: height, bottom: bottom, source: source)
-            if source == .bounds && previousMetrics.hasSample {
-                prefetchIfNeededMetrics(height: height, start: start, prevStart: previousMetrics.start,
-                                        bottom: bottom, prevBottom: previousMetrics.bottom)
+            if source == .bounds {
+                if holds, let vis = visibleIndexRange(),
+                   !(upgradedRange.lowerBound <= vis.lowerBound && upgradedRange.upperBound > vis.upperBound) {
+                    syncVisibleUpgradedRange(clearInteractions: false)
+                }
+                if previousMetrics.hasSample {
+                    prefetchIfNeededMetrics(height: height, start: start, prevStart: previousMetrics.start,
+                                            bottom: bottom, prevBottom: previousMetrics.bottom)
+                }
             }
         }
     }
@@ -1155,8 +1268,16 @@ import SwiftUI
         case .archive: return false
         }
         placed = revision
+        let shouldSettle: Bool
         if waitingForRow != nil {
             waitingForRow = nil
+            shouldSettle = true
+        } else if case .latest = destination {
+            shouldSettle = true
+        } else {
+            shouldSettle = false
+        }
+        if shouldSettle {
             let request = revision
             Task { @MainActor [weak self] in
                 await Task.yield()
@@ -1189,10 +1310,14 @@ import SwiftUI
         }
         guard grown != range, range.count < Self.pageSize else { fitting = false; return false }
         objectWillChange.send()
-        deferNonTailTextViews = false
         range = grown
-        mountedRange = grown
-        upgradedRange = grown
+        let nextMounted = scrollObserver != nil && grown.count > Self.maxMountedWindow
+            ? max(grown.lowerBound, grown.upperBound - Self.maxMountedWindow)..<grown.upperBound
+            : grown
+        mountedRange = nextMounted
+        let targetUpgraded = desiredVisibleUpgradedRange()
+        upgradedRange = targetUpgraded
+        deferNonTailTextViews = !isPoolActive || targetUpgraded != nextMounted
         recordBuffer()
         settled = false
         revision += 1
@@ -1320,11 +1445,79 @@ import SwiftUI
         guard isPoolActive != active else { return }
         isPoolActive = active
         if active {
+            let targetUpgraded: Range<Int>
+            if upgradedRange.isEmpty,
+               !mountedRange.isEmpty,
+               destination == .latest,
+               conversation.flatMap({ model?.follows($0) }) != false {
+                // Fast reveal: seed only the newest tail row synchronously so warm switches stay
+                // within the single-frame latency budget, then upgrade the remaining visible buffer
+                // asynchronously via scheduleOpeningExpansionIfNeeded().
+                targetUpgraded = (mountedRange.upperBound - 1)..<mountedRange.upperBound
+            } else {
+                targetUpgraded = desiredVisibleUpgradedRange()
+            }
+            let nextDefer = targetUpgraded != mountedRange
+            if upgradedRange != targetUpgraded || deferNonTailTextViews != nextDefer {
+                objectWillChange.send()
+                upgradedRange = targetUpgraded
+                deferNonTailTextViews = nextDefer
+            }
             resyncScrollAttachmentAndLayout()
+            if placed == revision, !settled {
+                settle()
+            }
             scheduleOpeningExpansionIfNeeded()
         } else {
-            resetTransientScrollState()
+            demoteForHiddenPool()
         }
+    }
+
+    /// Shrinks a hidden pooled slot to a compact tail/visible window (~12 rows) with all text runs deferred
+    /// so hidden slots hold ~0 `NSTextView`s while keeping instant visual reveal ready on switch back.
+    private func demoteForHiddenPool() {
+        resetTransientScrollState()
+        interactionUpgradedIDs.removeAll()
+        let mounted = mountedRange.clamped(to: 0..<order.count)
+        let compactMounted: Range<Int>
+        if mounted.count > Self.hiddenDemoteTailWindow {
+            if destination == .latest, conversation.flatMap({ model?.follows($0) }) != false {
+                compactMounted = (mounted.upperBound - Self.hiddenDemoteTailWindow)..<mounted.upperBound
+            } else if let vis = visibleIndexRange() {
+                let visCount = vis.upperBound - vis.lowerBound + 1
+                let span = max(Self.hiddenDemoteTailWindow, visCount + Self.visibleUpgradeBuffer * 2)
+                var lower = max(mounted.lowerBound, vis.lowerBound - Self.visibleUpgradeBuffer)
+                let upper = min(mounted.upperBound, lower + span)
+                lower = max(mounted.lowerBound, upper - span)
+                compactMounted = lower..<upper
+            } else {
+                compactMounted = (mounted.upperBound - Self.hiddenDemoteTailWindow)..<mounted.upperBound
+            }
+        } else {
+            compactMounted = mounted
+        }
+        let nextUpgraded = compactMounted.upperBound..<compactMounted.upperBound
+        if scrollObserver != nil, compactMounted != mounted, let anchor = pickAnchor(within: compactMounted) {
+            let evicted: UUID? = compactMounted.lowerBound > mounted.lowerBound
+                ? order[mounted.lowerBound]
+                : (compactMounted.upperBound < mounted.upperBound ? order[mounted.upperBound - 1] : nil)
+            pendingAnchor = PendingAnchor(
+                rowID: anchor.id,
+                oldMinY: anchor.minY,
+                expectedRowID: anchor.id,
+                evictedRowID: evicted
+            )
+        }
+        if mountedRange != compactMounted || upgradedRange != nextUpgraded || !deferNonTailTextViews {
+            objectWillChange.send()
+            mountedRange = compactMounted
+            upgradedRange = nextUpgraded
+            deferNonTailTextViews = true
+        }
+    }
+
+    func clearPendingAnchorAfterHiddenDemote() {
+        resetTransientScrollState()
     }
 
     func syncForPoolReveal(order: [UUID], model: ChatScrollModel, rows: [ChatMessage], revision: Int?, follow: Bool) {
@@ -1356,7 +1549,7 @@ import SwiftUI
 
     private func scheduleOpeningExpansionIfNeeded() {
         let needsMountExpand = mountedRange.lowerBound > openingMountedLowerBound()
-        let needsTextUpgrade = deferNonTailTextViews && upgradedRange != mountedRange
+        let needsTextUpgrade = upgradedRange != desiredVisibleUpgradedRange()
         guard isPoolActive, needsMountExpand || needsTextUpgrade, openingExpandTask == nil else { return }
         let targetConversation = conversation
         if let targetConversation { model?.setOpeningExpansion(true, for: targetConversation) }
@@ -1375,7 +1568,7 @@ import SwiftUI
             try? await Task.sleep(for: .milliseconds(120))
             var anchorWaits = 0
             while !Task.isCancelled {
-                guard let self, self.conversation == targetConversation,
+                guard let self, self.isPoolActive, self.conversation == targetConversation,
                       self.mountedRange.lowerBound > self.openingMountedLowerBound() else { break }
                 if self.isActivelyScrolling {
                     try? await Task.sleep(for: .milliseconds(30))
@@ -1383,7 +1576,7 @@ import SwiftUI
                 }
                 if await self.waitForOpeningAnchor(maxWaits: 30, waits: &anchorWaits, clearWhenExhausted: true) { continue }
                 try? await Task.sleep(for: .milliseconds(16))
-                guard !Task.isCancelled, self.conversation == targetConversation else { break }
+                guard !Task.isCancelled, self.isPoolActive, self.conversation == targetConversation else { break }
                 if self.isActivelyScrolling || self.shouldDeferForOpeningAnchor() { continue }
                 let oldMounted = self.mountedRange
                 let targetLower = self.openingMountedLowerBound()
@@ -1401,17 +1594,21 @@ import SwiftUI
             }
             anchorWaits = 0
             while !Task.isCancelled {
-                guard let self, self.conversation == targetConversation,
-                      self.deferNonTailTextViews else { break }
+                guard let self, self.isPoolActive, self.conversation == targetConversation else { break }
                 if await self.waitForOpeningAnchor(maxWaits: 30, waits: &anchorWaits, clearWhenExhausted: true) { continue }
                 break
             }
+            // Upgrade strictly the visible viewport rows (+/- visibleUpgradeBuffer) and demote offscreen rows;
+            // never eagerly upgrade all mounted rows.
             while !Task.isCancelled {
-                guard let self, self.conversation == targetConversation,
-                      self.deferNonTailTextViews else { break }
-                if self.upgradedRange == self.mountedRange {
-                    self.objectWillChange.send()
-                    self.deferNonTailTextViews = false
+                guard let self, self.isPoolActive, self.conversation == targetConversation else { break }
+                let target = self.desiredVisibleUpgradedRange()
+                if self.upgradedRange == target {
+                    let nextDefer = target != self.mountedRange
+                    if self.deferNonTailTextViews != nextDefer {
+                        self.objectWillChange.send()
+                        self.deferNonTailTextViews = nextDefer
+                    }
                     break
                 }
                 if self.isActivelyScrolling {
@@ -1419,38 +1616,30 @@ import SwiftUI
                     continue
                 }
                 try? await Task.sleep(for: .milliseconds(16))
-                guard !Task.isCancelled, self.conversation == targetConversation else { break }
+                guard !Task.isCancelled, self.isPoolActive, self.conversation == targetConversation else { break }
                 if self.isActivelyScrolling { continue }
-                // If the previous upgrade batch did not shift any measured row heights, clear its unconsumed
-                // anchor immediately instead of stalling the 16ms frame cadence.
                 if self.pendingAnchor != nil {
                     self.pendingAnchor = nil
                 }
-                let mounted = self.mountedRange
-                let curUpgraded = self.upgradedRange.clamped(to: mounted)
-                let visible = self.visibleIndexRange()
+                let latestTarget = self.desiredVisibleUpgradedRange()
+                let trimmed = self.upgradedRange.clamped(to: latestTarget)
                 let nextUpgraded: Range<Int>
-                if curUpgraded.isEmpty {
-                    let visStart = visible?.lowerBound ?? max(mounted.lowerBound, mounted.upperBound - 1)
-                    let seedStart = max(mounted.lowerBound, min(visStart, mounted.upperBound - 1))
-                    nextUpgraded = seedStart..<min(mounted.upperBound, seedStart + Self.openingUpgradeBatch)
-                } else if let visible, visible.lowerBound < curUpgraded.lowerBound {
-                    nextUpgraded = max(mounted.lowerBound, curUpgraded.lowerBound - Self.openingUpgradeBatch)..<curUpgraded.upperBound
-                } else if let visible, visible.upperBound >= curUpgraded.upperBound {
-                    nextUpgraded = curUpgraded.lowerBound..<min(mounted.upperBound, curUpgraded.upperBound + Self.openingUpgradeBatch)
-                } else if curUpgraded.lowerBound > mounted.lowerBound {
-                    nextUpgraded = max(mounted.lowerBound, curUpgraded.lowerBound - Self.openingUpgradeBatch)..<curUpgraded.upperBound
+                if trimmed.isEmpty {
+                    let seedUpper = min(latestTarget.upperBound, latestTarget.lowerBound + Self.openingUpgradeBatch)
+                    nextUpgraded = latestTarget.lowerBound..<seedUpper
+                } else if trimmed.lowerBound > latestTarget.lowerBound {
+                    nextUpgraded = max(latestTarget.lowerBound, trimmed.lowerBound - Self.openingUpgradeBatch)..<trimmed.upperBound
+                } else if trimmed.upperBound < latestTarget.upperBound {
+                    nextUpgraded = trimmed.lowerBound..<min(latestTarget.upperBound, trimmed.upperBound + Self.openingUpgradeBatch)
                 } else {
-                    nextUpgraded = curUpgraded.lowerBound..<min(mounted.upperBound, curUpgraded.upperBound + Self.openingUpgradeBatch)
+                    nextUpgraded = latestTarget
                 }
-                if let anchor = self.pickAnchor(within: mounted) {
-                    self.recordOpeningAnchor(within: mounted, expectedRowID: anchor.id)
+                if let anchor = self.pickAnchor(within: self.mountedRange) {
+                    self.recordOpeningAnchor(within: self.mountedRange, expectedRowID: anchor.id)
                 }
                 self.objectWillChange.send()
                 self.upgradedRange = nextUpgraded
-                if nextUpgraded == mounted {
-                    self.deferNonTailTextViews = false
-                }
+                self.deferNonTailTextViews = nextUpgraded != self.mountedRange
             }
         }
     }
@@ -1538,7 +1727,7 @@ import SwiftUI
     }
 
     func grew(proxy: any ChatScrolling) {
-        guard settled, let conversation, model?.follows(conversation) == true else { return }
+        guard settled, destination == .latest, !hasLater, let conversation, model?.follows(conversation) == true else { return }
         proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
     }
 }
@@ -1746,4 +1935,24 @@ private struct JumpToLatestLabel: View {
 /// Owns a `ChatViewport` across view updates without subscribing the enclosing chat view's body to scroll changes.
 @MainActor final class ChatViewportBox: ObservableObject {
     let viewport = ChatViewport()
+}
+
+/// Observes only the active streaming tail message so incremental token growth auto-follows the bottom
+/// (respecting `ChatPin`) without re-evaluating `ChatView`, `GroupChatView`, or unrelated transcript rows.
+struct StreamingTailScrollFollower: View {
+    @ObservedObject var message: ChatMessage
+    let isActive: Bool
+    let canFollow: () -> Bool
+    let viewport: ChatViewport
+    let proxy: ScrollViewProxy
+
+    var body: some View {
+        let revision = message.contentRevision
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: revision) { _, _ in
+                guard isActive, canFollow() else { return }
+                viewport.grew(proxy: proxy)
+            }
+    }
 }

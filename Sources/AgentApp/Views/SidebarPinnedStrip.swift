@@ -50,6 +50,8 @@ private struct PinnedBotTile: View {
     var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
 
     @ViewBuilder private var content: some View {
+        let pollingBox = store.herdrPolling.botBox(for: bot.id)
+        let _ = (pollingBox.presenceRevision, pollingBox.helpersRevision)
         let selected = store.workspaceSelection.isDirectBotSelected(bot.id)
         let coding = store.hasActiveCodingAgent(bot), attention = store.needsAttention(bot)
         let failed = store.hasConfirmedSendFailure(bot)

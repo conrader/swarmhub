@@ -76,7 +76,7 @@ enum ChoiceLifecycle {
         case closed(ChoiceClosure)
     }
 
-    static func serverVerdict(_ source: ChatMessage, key: String, now: Date) -> ServerVerdict {
+    static func serverVerdict(_ source: ChatMessage, key: String, now: Date, inMemorySeen: Date? = nil) -> ServerVerdict {
         guard let saved = source.metadata[serverKey(key)] else { return .none }
         let parts = saved.components(separatedBy: "\t")
         guard parts.count >= 2, let askedMs = Int64(parts[1]) else { return .none }
@@ -86,7 +86,9 @@ enum ChoiceLifecycle {
             return .closed(closure)
         }
         let seenMs = parts.count > 4 ? Int64(parts[4]) ?? askedMs : askedMs
-        return now.timeIntervalSince(Date(timeIntervalSince1970: Double(seenMs) / 1000)) > feedWindow ? .staleOpen : .open
+        let persistedSeen = Date(timeIntervalSince1970: Double(seenMs) / 1000)
+        let effectiveSeen = inMemorySeen.map { max($0, persistedSeen) } ?? persistedSeen
+        return now.timeIntervalSince(effectiveSeen) > feedWindow ? .staleOpen : .open
     }
 
     /// "45 min", "26 h", "3 days".
@@ -383,9 +385,9 @@ enum ChoiceLifecycle {
     /// Card `key` of `source`: a click or a typed reply in chat closes it at once, even before the server reports
     /// back; otherwise the server decides where it said something, and the chat's own rules where it did not.
     /// A card the server reports open is never shown out of date.
-    static func closure(_ source: ChatMessage, key: String, messages: [ChatMessage], position: Int, now: Date) -> ChoiceClosure? {
+    static func closure(_ source: ChatMessage, key: String, messages: [ChatMessage], position: Int, now: Date, inMemorySeen: Date? = nil) -> ChoiceClosure? {
         if source.metadata[key] != nil { return .answered }
-        switch serverVerdict(source, key: key, now: now) {
+        switch serverVerdict(source, key: key, now: now, inMemorySeen: inMemorySeen) {
         case .closed(let closure): return closure
         case .open:
             let verdict = local(source, key: key, messages: messages, position: position, now: now)
@@ -432,8 +434,9 @@ extension AppStore {
         if source.metadata[key] != nil { return .answered }
         guard let (_, conversation) = actionConversation(target),
               let position = rowPosition(of: source, in: conversation) else { return nil }
+        let seen = lookupCaches.serverCardSeenAt[.init(messageID: source.id, key: key)]
         return ChoiceLifecycle.closure(source, key: key, messages: conversation.messages, position: position,
-                                       now: now())
+                                       now: now(), inMemorySeen: seen)
     }
 
     /// Whether an open card of Needs Attention has closed by the lifecycle rules (choices and outbound drafts).
@@ -470,12 +473,12 @@ extension AppStore {
                 source?.metadata[card.key] ?? "", source?.metadata[ChoiceLifecycle.serverKey(card.key)] ?? ""].joined(separator: "|")
     }
 
-    /// Saves the server's state of each card on its reply row. Returns whether anything changed.
+    /// Saves the server's state of each card on its reply row. Returns whether any meaningful card state changed.
+    /// Freshness (`seen`) is tracked in memory so repeating unchanged cards never triggers hourly persistence churn.
     @discardableResult func applyServerCards(_ cards: [HerdrServerCard]?, on server: HerdrServer) -> Bool {
         guard let cards, !cards.isEmpty else { return false }
         let currentNow = now()
         let currentSec = currentNow.timeIntervalSince1970
-        let seenHourBucket = Int(currentSec / 3600)
 
         var serverBots: [Bot] = []
         var botRevisions: [UUID: Int] = [:]
@@ -490,21 +493,26 @@ extension AppStore {
         }
 
         let generation = lookupCaches.serverCardsGeneration
-        if let cached = lookupCaches.serverCardsCache[server.id],
+        if var cached = lookupCaches.serverCardsCache[server.id],
            cached.generation == generation,
-           cached.seenHourBucket == seenHourBucket,
-           currentSec < cached.nextSeenRefreshAt,
            cached.botRevisions == botRevisions,
            cached.groupRevisions == groupRevisions,
            cached.cards == cards {
+            // Keep in-memory freshness current without rescanning chats or mutating persisted metadata.
+            if currentSec - cached.lastSeenUpdatedAt >= 60 {
+                for seenKey in cached.seenKeys {
+                    lookupCaches.serverCardSeenAt[seenKey] = currentNow
+                }
+                cached.lastSeenUpdatedAt = currentSec
+                lookupCaches.serverCardsCache[server.id] = cached
+            }
             return false
         }
 
         lookupCaches.serverCardsEvaluations &+= 1
         let byBot = Dictionary(grouping: cards, by: \.bot)
         var changed = false
-        var stateChanged = false
-        var nextSeenRefreshAt = TimeInterval.infinity
+        var seenKeys: [AppStoreLookupCaches.ServerCardSeenKey] = []
         let prefix = server.id + ":"
         var botJournalCache = lookupCaches.serverBotJournalCache[server.id] ?? [:]
 
@@ -549,30 +557,29 @@ extension AppStore {
                                                     maxChoiceCardByJournal: maxByJournal.choice,
                                                     maxDraftCardByJournal: maxByJournal.draft),
                       done.insert(row.id.uuidString + key).inserted else { continue }
-                // The time the feed said so is refreshed hourly, not on every poll (each change saves the chat).
+                let seenKey = AppStoreLookupCaches.ServerCardSeenKey(messageID: row.id, key: key)
+                lookupCaches.serverCardSeenAt[seenKey] = currentNow
+                seenKeys.append(seenKey)
+
+                // Keep seen freshness in memory unless a meaningful card state (state/askedMs/note/reason) changes.
                 let saved = row.metadata[ChoiceLifecycle.serverKey(key)]?.components(separatedBy: "\t")
                 let value = ChoiceLifecycle.encode(state: card.state, askedMs: card.askedMs, note: card.note, reason: card.reason, seen: currentNow)
                 let fresh = value.components(separatedBy: "\t")
-                let seenMs = saved.flatMap { $0.count > 4 ? Int64($0[4]) : nil } ?? 0
                 let prefixChanged = saved.map({ Array($0.prefix(4)) }) != Array(fresh.prefix(4))
-                if prefixChanged || Double(seenMs) / 1000 < currentSec - 3600 {
+                if prefixChanged {
                     row.metadata[ChoiceLifecycle.serverKey(key)] = value
                     changed = true
-                    if prefixChanged { stateChanged = true }
-                    nextSeenRefreshAt = min(nextSeenRefreshAt, currentSec + 3600)
-                } else if seenMs > 0 {
-                    nextSeenRefreshAt = min(nextSeenRefreshAt, Double(seenMs) / 1000 + 3600)
                 }
             }
         }
-        if stateChanged { attentionCache.invalidate() }
+        if changed { attentionCache.invalidate() }
         lookupCaches.serverBotJournalCache[server.id] = botJournalCache
         lookupCaches.serverCardsCache[server.id] = AppStoreLookupCaches.ServerCardsSnapshot(
             cards: cards,
             botRevisions: botRevisions,
             groupRevisions: groupRevisions,
-            seenHourBucket: seenHourBucket,
-            nextSeenRefreshAt: nextSeenRefreshAt,
+            seenKeys: seenKeys,
+            lastSeenUpdatedAt: currentSec,
             generation: generation
         )
         return changed

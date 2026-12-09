@@ -99,9 +99,27 @@ struct HerdrTurnFollower: Sendable {
     /// Text the reply so far gained. False when it does not fit what is held (another message, or another length):
     /// the reader must connect again to get it whole.
     mutating func append(draft id: String, offset: Int, text: String) -> Bool {
+        if draft == nil, offset == 0 {
+            draft = HerdrEvent.Draft(id: id, text: text)
+            return true
+        }
         guard let held = draft, held.id == id, held.text.utf8.count == offset else { return false }
         draft = HerdrEvent.Draft(id: id, text: held.text + text)
         return true
+    }
+
+    /// Appends an offset-free SSE token delta (`draft_delta` / `token` / `delta`) directly to the live draft.
+    mutating func appendDelta(id: String?, text: String) {
+        guard !text.isEmpty else { return }
+        if let held = draft {
+            if let id, !held.id.isEmpty, id != held.id {
+                draft = HerdrEvent.Draft(id: id, text: text)
+            } else {
+                draft = HerdrEvent.Draft(id: held.id.isEmpty ? (id ?? "") : held.id, text: held.text + text)
+            }
+        } else {
+            draft = HerdrEvent.Draft(id: id ?? "", text: text)
+        }
     }
 
     mutating func take(agent: HerdrClient.Agent) {
@@ -263,6 +281,8 @@ extension HerdrClient {
                     case .draftAppend(let id, let offset, let text):
                         // Text that does not fit what is held: connect again and take the reply so far whole.
                         if !follower.append(draft: id, offset: offset, text: text) { break connection }
+                    case .draftDelta(let id, let text):
+                        follower.appendDelta(id: id, text: text)
                     case .tool(let call):
                         follower.take(tools: [call])
                         if HerdrBackend.toolName(call.tool) == "todo",

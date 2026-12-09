@@ -1996,3 +1996,123 @@ async fn ollama_keep_alive_payload_and_exact_id_short_circuit() {
     assert!(matches!(qv_nl, embedder::QueryVector::Vector { .. }));
     assert_eq!(counter.0.load(Ordering::SeqCst), 2, "must call embedder for multi-word queries");
 }
+
+
+#[test]
+fn compact_archived_notes_purges_only_archived_and_protects_active() {
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+    let (receipt, _) = bulk_import(
+        &db,
+        1,
+        &[
+            BulkImportItem {
+                key: "cmp-active".into(),
+                title: "Active keep".into(),
+                body: "Active body stays".into(),
+                source: "wiki/keep.md".into(),
+                provenance: Some(test_prov("wiki/keep.md")),
+            },
+            BulkImportItem {
+                key: "cmp-old-arch".into(),
+                title: "Old archived duplicate".into(),
+                body: "x".repeat(4000),
+                source: "wiki/old.md".into(),
+                provenance: Some(test_prov("wiki/old.md")),
+            },
+            BulkImportItem {
+                key: "cmp-recent-arch".into(),
+                title: "Recent archived duplicate".into(),
+                body: "y".repeat(4000),
+                source: "wiki/recent.md".into(),
+                provenance: Some(test_prov("wiki/recent.md")),
+            },
+        ],
+        100,
+    )
+    .unwrap()
+    .unwrap();
+    let active_note = receipt["items"][0]["note"].as_i64().unwrap();
+    let old_arch_note = receipt["items"][1]["note"].as_i64().unwrap();
+    let recent_arch_note = receipt["items"][2]["note"].as_i64().unwrap();
+
+    archive_note(&db, 1, old_arch_note, true, 1_000).unwrap();
+    archive_note(&db, 1, recent_arch_note, true, 9_000).unwrap();
+
+    // Direct deletion of an active revision must still be blocked by trigger.
+    let active_del = db.execute("DELETE FROM note_revisions WHERE note = ?1", [active_note]);
+    assert!(active_del.is_err(), "active revision must remain protected by trigger");
+
+    // Cutoff at 5_000 purges only old_arch_note, leaves recent_arch_note and active_note intact.
+    let c1 = compact_archived_notes(&db, 1, Some(5_000), true).unwrap();
+    assert_eq!(c1["purged_notes"], 1);
+    assert_eq!(c1["purged_revisions"], 1);
+    assert_eq!(c1["purged_proposals"], 1);
+    assert_eq!(c1["fts_optimized"], true);
+    assert_eq!(c1["remaining_archived_revisions"], 1);
+
+    // Full compaction purges remaining archived note while keeping active note searchable.
+    let c2 = compact_archived_notes(&db, 1, None, true).unwrap();
+    assert_eq!(c2["purged_notes"], 1);
+    assert_eq!(c2["purged_revisions"], 1);
+    assert_eq!(c2["purged_proposals"], 1);
+    assert_eq!(c2["remaining_archived_revisions"], 0);
+
+    let active_cnt: i64 = db
+        .query_row("SELECT count(*) FROM current_project_notes WHERE project = 1", [], |r| r.get(0))
+        .unwrap();
+    let total_props: i64 = db
+        .query_row("SELECT count(*) FROM note_proposals WHERE project = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(active_cnt, 1);
+    assert_eq!(total_props, 1);
+}
+
+#[test]
+fn multi_word_query_prefers_exact_lex_match_over_high_in_degree_hub() {
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+    let mut items = vec![
+        BulkImportItem {
+            key: "mw-exact".into(),
+            title: "Send-as kontakt@saldora.pl pending approval".into(),
+            body: "Saldora email send-as status: DNS verified, awaiting operator approval.".into(),
+            source: "wiki/queries/sendas-kontakt-pending.md".into(),
+            provenance: Some(test_prov("wiki/queries/sendas-kontakt-pending.md")),
+        },
+        BulkImportItem {
+            key: "mw-hub".into(),
+            title: "Saldora launch review".into(),
+            body: "Saldora general launch readiness checklist. Email setup mentioned briefly; status TBD.".into(),
+            source: "wiki/projects/saldora-hub.md".into(),
+            provenance: Some(test_prov("wiki/projects/saldora-hub.md")),
+        },
+    ];
+    for i in 0..14 {
+        items.push(BulkImportItem {
+            key: format!("mw-ref-{i}"),
+            title: format!("Ref {i}"),
+            body: "See [[saldora-hub]] for project overview.".into(),
+            source: format!("wiki/notes/mw-ref-{i}.md"),
+            provenance: Some(test_prov(&format!("wiki/notes/mw-ref-{i}.md"))),
+        });
+    }
+    bulk_import(&db, 1, &items, 100).unwrap().unwrap();
+    links::rebuild_project_links(&db, 1).unwrap();
+
+    let resp = retrieval::search_with_vector(
+        &db,
+        1,
+        "Saldora email send-as status",
+        retrieval::SearchOptions::default(),
+        &embedder::QueryVector::Disabled,
+        None,
+    )
+    .unwrap();
+    assert!(!resp.hits.is_empty());
+    assert_eq!(
+        resp.hits[0].source_id.as_deref(),
+        Some("wiki/queries/sendas-kontakt-pending.md"),
+        "exact multi-word match must beat higher in-degree hub"
+    );
+}

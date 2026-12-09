@@ -76,29 +76,16 @@ struct SidebarView: View {
             }.padding(.horizontal, SidebarMetrics.listInset).padding(.vertical, 4)
             ReviewUpdatesButton()
             let layout = store.sidebarLayout
-            let roots: [UUID: [HerdrHelperParent]] = store.herdrHelpers.isEmpty
-                ? [:]
-                : Dictionary(grouping: store.herdrHelpers.keys.filter { $0.source == nil && store.herdrHelpers[$0]?.hasSidebarSessions == true }, by: \.botID)
             SidebarSessionScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if !layout.pinned.isEmpty {
-                        let sessions: [UUID: [SidebarSessionGroup]] = roots.isEmpty ? [:] : Dictionary(uniqueKeysWithValues: layout.pinned.compactMap { chat -> (UUID, [SidebarSessionGroup])? in
-                            guard case .bot(let bot) = chat, let parents = roots[bot.id] else { return nil }
-                            let groups = store.sidebarSessionGroups(for: bot, roots: parents)
-                            return groups.isEmpty ? nil : (bot.id, groups)
-                        })
-                        let pinnedParents = layout.pinned.compactMap { chat -> Bot? in
-                            if case .bot(let bot) = chat, sessions[bot.id] != nil { return bot }
-                            return nil
-                        }
-                        let tiles = layout.pinned.filter { chat in
-                            if case .bot(let bot) = chat { return sessions[bot.id] == nil }
-                            return true
-                        }
-                        if !tiles.isEmpty {
-                            SidebarPinnedStrip(chats: tiles, askNewSection: { sectionPrompt = .new($0) }, requestDelete: requestDelete)
-                        }
-                        ForEach(pinnedParents) { bot in row(bot, groups: sessions[bot.id] ?? []) }
+                        SidebarPinnedSection(
+                            store: store,
+                            pinned: layout.pinned,
+                            botToDelete: $botToDelete,
+                            askNewSection: { sectionPrompt = .new($0) },
+                            requestDelete: requestDelete
+                        )
                     }
                     ForEach(layout.sections) { bucket in
                         if bucket.showsHeader {
@@ -108,7 +95,7 @@ struct SidebarView: View {
                             if bucket.showsHeader && bucket.chats.isEmpty { SidebarEmptySectionLine() }
                             ForEach(bucket.chats) { chat in
                                 switch chat {
-                                case .bot(let bot): row(bot, groups: roots[bot.id].map { store.sidebarSessionGroups(for: bot, roots: $0) } ?? [])
+                                case .bot(let bot): row(bot)
                                 case .group(let group): GroupRow(group: group, drafts: store.drafts, botToDelete: $groupToDelete, askNewSection: { sectionPrompt = .new($0) })
                                 }
                             }
@@ -124,24 +111,14 @@ struct SidebarView: View {
                         }.buttonStyle(.plain).padding(.top, 6)
                     }
                     if store.showingHiddenBots {
-                        ForEach(store.hiddenChatBots) { bot in row(bot, groups: roots[bot.id].map { store.sidebarSessionGroups(for: bot, roots: $0) } ?? []) }
+                        ForEach(store.hiddenChatBots) { bot in row(bot) }
                         ForEach(store.groups.filter(\.isHidden)) { group in GroupRow(group: group, drafts: store.drafts, botToDelete: $groupToDelete, askNewSection: { sectionPrompt = .new($0) }) }
                     }
                 }.padding(.horizontal, SidebarMetrics.listInset).padding(.top, 4)
             }.chromeProbe("sidebar_list")
             Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
             VStack(spacing: 0) {
-                let quotas = store.herdrServers.flatMap { store.herdrAIQuotas[$0.id] ?? [] }
-                if !quotas.isEmpty {
-                    HStack(spacing: 0) {
-                        AIQuotaFooter(quotas: quotas, selected: store.selectedBotQuota(in: quotas))
-                        if isVisible {
-                            let server = store.theHerdrServer
-                            QuotaServerLoad(server: server).id(server)
-                        }
-                    }.font(.caption).foregroundStyle(.secondary)
-                        .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
-                }
+                SidebarQuotaFooter(store: store, isVisible: isVisible)
                 HStack {
                     let endpoints = Set(store.herdrServers.filter { $0.kind == .ssh }.compactMap(\.sshEndpoint)
                         .map { "\($0.host.lowercased()):\($0.port ?? 22)" })
@@ -201,31 +178,7 @@ struct SidebarView: View {
                 }
             } label: { Image(systemName: "terminal").frame(width: 24, height: SidebarMetrics.roundButton) }
                 .buttonStyle(.plain).accessibilityLabel("Live terminals").help("Preview agent and helper terminals")
-            Button { store.showOnlyAttention = false; store.showingTodos = true } label: {
-                let todoCount = store.fleetTodoOpenCount
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 4) {
-                        Label("Todos", systemImage: "checklist").fixedSize()
-                        if todoCount > 0 {
-                            Text(todoCount > 99 ? "99+" : "\(todoCount)")
-                                .font(.caption2.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(Color.accentColor.opacity(0.14), in: Capsule())
-                        }
-                    }.fixedSize()
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "checklist").frame(width: 24, height: SidebarMetrics.roundButton)
-                        if todoCount > 0 {
-                            Circle().fill(Color.accentColor).frame(width: 6, height: 6).offset(x: -2, y: 4)
-                        }
-                    }
-                }.font(.system(size: 13, weight: .medium))
-                    .frame(height: SidebarMetrics.roundButton)
-            }.buttonStyle(.plain).accessibilityLabel("Todos")
-                .accessibilityValue(store.fleetTodoOpenCount == 0 ? "None" : "\(store.fleetTodoOpenCount) open")
-                .help("Fleet todos across all bots")
-                .accessibilityIdentifier("sidebar.todos")
+            SidebarTodosButton(store: store)
             Button { store.showOnlyAttention = false; store.showingActivity = true } label: {
                 ViewThatFits(in: .horizontal) {
                     Label("Activity", systemImage: AppCommand.activity.icon).fixedSize()
@@ -238,9 +191,114 @@ struct SidebarView: View {
 
     /// The bot's row; under it, while its Herdr agent has helper agents, one row for each. With a helper open the
     /// helper's row is the selected one.
-    @ViewBuilder private func row(_ bot: Bot, groups: [SidebarSessionGroup]) -> some View {
-        SidebarBotSessions(bot: bot, groups: groups) { headerInset in
+    @ViewBuilder private func row(_ bot: Bot) -> some View {
+        SidebarBotSessions(bot: bot) { headerInset in
             BotRow(bot: bot, drafts: store.drafts, botToDelete: $botToDelete, askNewSection: { sectionPrompt = .new($0) }, headerInset: headerInset)
+        }
+    }
+}
+
+/// Pinned strip + pinned bots with unfolded helper sessions. Subscribes only to each pinned bot's
+/// `hasSidebarHelperSessions` flag so polling ticks on unpinned bots (or helper status ticks on pinned bots)
+/// never invalidate `SidebarView`.
+private struct SidebarPinnedSection: View {
+    let store: AppStore
+    let pinned: [SidebarChat]
+    @Binding var botToDelete: Bot?
+    let askNewSection: (UUID?) -> Void
+    let requestDelete: (SidebarChat) -> Void
+
+    var body: some View {
+        let attentionOnly = store.workspaceSelection.showOnlyAttention
+        let partition: (tiles: [SidebarChat], parents: [Bot]) = {
+            var pinnedParents: [Bot] = []
+            var tiles: [SidebarChat] = []
+            for chat in pinned {
+                if case .bot(let bot) = chat {
+                    let box = store.herdrPolling.botBox(for: bot.id)
+                    if box.hasSidebarHelperSessions {
+                        let _ = box.helpersRevision
+                        let groups = store.sidebarSessionGroups(for: bot, roots: store.sidebarRoots(for: bot))
+                        if !groups.isEmpty {
+                            pinnedParents.append(bot)
+                            continue
+                        }
+                    }
+                    _ = attentionOnly
+                }
+                tiles.append(chat)
+            }
+            return (tiles, pinnedParents)
+        }()
+        if !partition.tiles.isEmpty {
+            SidebarPinnedStrip(chats: partition.tiles, askNewSection: askNewSection, requestDelete: requestDelete)
+        }
+        ForEach(partition.parents) { bot in
+            SidebarBotSessions(bot: bot) { headerInset in
+                BotRow(bot: bot, drafts: store.drafts, botToDelete: $botToDelete, askNewSection: askNewSection, headerInset: headerInset)
+            }
+        }
+    }
+}
+
+/// Scoped Todos button observing only `herdrPolling.todos.openBadgeCount` so 15s todo polls
+/// and live checklist step updates never invalidate `SidebarView`.
+private struct SidebarTodosButton: View {
+    let store: AppStore
+
+    var body: some View {
+        let todoCount = store.herdrPolling.todos.openBadgeCount
+        Button { store.showOnlyAttention = false; store.showingTodos = true } label: {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    Label("Todos", systemImage: "checklist").fixedSize()
+                    if todoCount > 0 {
+                        Text(todoCount > 99 ? "99+" : "\(todoCount)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
+                }.fixedSize()
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "checklist").frame(width: 24, height: SidebarMetrics.roundButton)
+                    if todoCount > 0 {
+                        Circle().fill(Color.accentColor).frame(width: 6, height: 6).offset(x: -2, y: 4)
+                    }
+                }
+            }.font(.system(size: 13, weight: .medium))
+                .frame(height: SidebarMetrics.roundButton)
+        }.buttonStyle(.plain).accessibilityLabel("Todos")
+            .accessibilityValue(todoCount == 0 ? "None" : "\(todoCount) open")
+            .help("Fleet todos across all bots")
+            .accessibilityIdentifier("sidebar.todos")
+    }
+}
+
+/// Scoped AI quota footer observing only `herdrPolling.quotas`, `workspaceSelection`, and the selected bot's box
+/// so 3s/5s quota ticks never invalidate `SidebarView` or any `BotRowBody`.
+private struct SidebarQuotaFooter: View {
+    let store: AppStore
+    let isVisible: Bool
+
+    var body: some View {
+        let quotasByServer = store.herdrPolling.quotas.quotasByServer
+        let quotas = store.herdrServers.flatMap { quotasByServer[$0.id] ?? [] }
+        if !quotas.isEmpty {
+            let selection = store.workspaceSelection
+            let _ = (selection.showOnlyAttention, selection.selectedGroup, selection.openHerdrHelper)
+            let _ = selection.selectedBot.map { bot -> (UInt64, HerdrAgentReading?) in
+                let box = store.herdrPolling.botBox(for: bot.id)
+                return (box.presenceRevision, box.reading)
+            }
+            HStack(spacing: 0) {
+                AIQuotaFooter(quotas: quotas, selected: store.selectedBotQuota(in: quotas))
+                if isVisible {
+                    let server = store.theHerdrServer
+                    QuotaServerLoad(server: server).id(server)
+                }
+            }.font(.caption).foregroundStyle(.secondary)
+                .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
         }
     }
 }

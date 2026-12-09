@@ -47,6 +47,119 @@ pub(crate) const HEAVY_INLINE_NUDGE: &str = "[From SwarmHub] Your main session h
 
 pub(crate) const PERSON_WAITING_NUDGE: &str = "[From SwarmHub] A message from the person is waiting while this background turn runs (>15s). Offload remaining work via `helper start --after \"NEXT STEP\"` (or save state) and finish this turn promptly so the person gets an answer.";
 
+pub(crate) const HUMAN_PREEMPT_HELPER_STEER: &str = "[From SwarmHub] URGENT — A human message just arrived while you are handling a background helper wakeup. Pause and wrap up this background housekeeping immediately and finish this turn now so the human's message can be delivered and answered directly. Nothing is lost: the helper result stays readable via `swarmhub-herdr helper read`.";
+
+pub(crate) const HUMAN_PREEMPT_CHECKIN_STEER: &str = "[From SwarmHub] URGENT — A human message just arrived while you are running a planned check-in. Pause and wrap up this background housekeeping immediately and finish this turn now so the human's message can be delivered and answered directly. Any pending helper results stay readable via `swarmhub-herdr helper read`.";
+
+/// Classifies the active turn a bot session is currently executing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ActiveTurnKind {
+    /// Human-initiated turn (direct message, steer, or no active background outbox task).
+    #[default]
+    Human,
+    /// Background helper wakeup (`bot_outbox.cause = 'outcome' AND message IS NULL`).
+    HelperWakeup,
+    /// Background planned check-in (`bot_outbox.cause = 'checkin'`).
+    Checkin,
+    /// Other background outbox delivery (peer ask/handoff/reply/tell/note/mission/goal).
+    OtherBackground,
+}
+
+impl ActiveTurnKind {
+    /// Whether this turn is background housekeeping (helper wakeup or planned check-in)
+    /// that must yield immediately when a human message arrives.
+    pub(crate) fn is_background_housekeeping(self) -> bool {
+        matches!(self, Self::HelperWakeup | Self::Checkin)
+    }
+
+    /// Whether this turn originated from a background `bot_outbox` delivery.
+    pub(crate) fn is_background_outbox(self) -> bool {
+        !matches!(self, Self::Human)
+    }
+}
+
+pub(crate) fn preemption_steer_message(kind: ActiveTurnKind) -> Option<&'static str> {
+    match kind {
+        ActiveTurnKind::HelperWakeup => Some(HUMAN_PREEMPT_HELPER_STEER),
+        ActiveTurnKind::Checkin => Some(HUMAN_PREEMPT_CHECKIN_STEER),
+        ActiveTurnKind::Human | ActiveTurnKind::OtherBackground => None,
+    }
+}
+
+/// Determines the latest task ID, start timestamp, and `ActiveTurnKind` for a bot's live session.
+pub(crate) fn active_turn_kind(
+    db: &Connection,
+    core_id: &str,
+    address: &str,
+    created_ms: u64,
+    launch_key: Option<&str>,
+) -> rusqlite::Result<(i64, i64, ActiveTurnKind)> {
+    let latest: Option<(i64, i64, Option<String>, Option<String>)> = db
+        .prepare_cached(
+            "SELECT id, at_ms, task_origin, detail FROM journal
+             WHERE kind='task' AND core_id=?1 AND address=?2 AND created_ms=?3 AND state!='not_sent'
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row(params![core_id, address, created_ms as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .optional()?;
+    let Some((turn_id, started_ms, task_origin, detail)) = latest else {
+        return Ok((0, 0, ActiveTurnKind::Human));
+    };
+    if let Some(key) = launch_key {
+        let active_user: Option<(i64, i64)> = db
+            .prepare_cached("SELECT task_id, is_user FROM session_active_task WHERE launch_key=?1")?
+            .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if matches!(active_user, Some((sat_task, 1)) if sat_task >= turn_id) {
+            return Ok((turn_id, started_ms, ActiveTurnKind::Human));
+        }
+    }
+    if task_origin.as_deref() == Some("user") || detail.as_deref() == Some("steer") {
+        return Ok((turn_id, started_ms, ActiveTurnKind::Human));
+    }
+    let outbox: Option<(String, Option<i64>)> = db
+        .prepare_cached(
+            "SELECT cause, message FROM bot_outbox WHERE task=?1 ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([turn_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let kind = match outbox {
+        Some((ref cause, None)) if cause == "outcome" => ActiveTurnKind::HelperWakeup,
+        Some((ref cause, _)) if cause == "checkin" => ActiveTurnKind::Checkin,
+        Some(_) => ActiveTurnKind::OtherBackground,
+        None => ActiveTurnKind::Human,
+    };
+    Ok((turn_id, started_ms, kind))
+}
+
+fn bg_preempt_state_key(turn_id: i64) -> String {
+    format!("bg_preempted:{turn_id}")
+}
+
+fn is_turn_already_preempted(db: &Connection, turn_id: i64) -> bool {
+    if turn_id <= 0 {
+        return false;
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key IN (?1, ?2))",
+        params![bg_preempt_state_key(turn_id), format!("person_steered:{turn_id}")],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn mark_turn_preempted(db: &Connection, turn_id: i64) {
+    if turn_id <= 0 {
+        return;
+    }
+    let _ = db.execute(
+        "INSERT OR REPLACE INTO bot_state(key, value) VALUES (?1, '1')",
+        [bg_preempt_state_key(turn_id)],
+    );
+}
+
 fn format_marathon_soft_nudge(reasons: &str) -> String {
     format!(
         "{MARATHON_STEER_PREFIX}: {reasons}. Keep main turns lean (<20-25 tool calls): wrap up this turn, offload remaining multi-step work via `swarmhub-herdr helper start --difficulty easy|medium|hard --worktree --after \"NEXT STEP\" \"TASK\"` (or MCP `helper_start` with `after`), and reply concisely so main chat stays responsive."
@@ -88,6 +201,10 @@ pub(crate) struct Observation {
     pub working: bool,
     /// Whether this turn is a background outbox delivery (check-in, trigger, mission, outcome, peer message).
     pub background_outbox: bool,
+    /// Classification of the active turn (Human vs HelperWakeup vs Checkin vs OtherBackground).
+    pub turn_kind: ActiveTurnKind,
+    /// Whether this background turn already received an immediate human-preemption steer.
+    pub already_preempted: bool,
     /// Whether a direct message from the person is waiting to be delivered to this bot.
     pub person_waiting: bool,
     /// Number of active (live or pending) helpers owned by this launch.
@@ -104,6 +221,7 @@ pub(crate) struct Observation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NudgeReason {
     HeavyInlineTools,
+    HumanPreemptBackground,
     BackgroundPersonWaiting,
     MarathonSoftWarn,
     MarathonCeiling,
@@ -129,6 +247,7 @@ struct ActiveTurn {
     first_seen_ms: i64,
     baseline_tool_calls: u64,
     inline_or_waiting_nudged: bool,
+    background_preempted: bool,
     marathon_soft_warned: bool,
     marathon_ceiling_hit: bool,
 }
@@ -233,6 +352,7 @@ impl TurnGuard {
                     first_seen_ms: started,
                     baseline_tool_calls: total_tools.saturating_sub(recent_tools),
                     inline_or_waiting_nudged: false,
+                    background_preempted: false,
                     marathon_soft_warned: false,
                     marathon_ceiling_hit: false,
                 }
@@ -290,6 +410,28 @@ impl TurnGuard {
                         reason: NudgeReason::MarathonSoftWarn,
                         message: format_marathon_soft_nudge(&summary),
                         reasons_summary: Some(summary),
+                    });
+                    continue;
+                }
+            }
+
+            if obs.turn_kind.is_background_housekeeping()
+                && obs.person_waiting
+                && !obs.already_preempted
+                && !entry.background_preempted
+            {
+                if let Some(message) = preemption_steer_message(obs.turn_kind) {
+                    entry.background_preempted = true;
+                    entry.inline_or_waiting_nudged = true;
+                    steers.push(Steer {
+                        bot_id: obs.bot_id.clone(),
+                        bot_name: obs.bot_name.clone(),
+                        launch_key: obs.launch_key.clone(),
+                        turn_id: obs.turn_id,
+                        journal_id,
+                        reason: NudgeReason::HumanPreemptBackground,
+                        reasons_summary: None,
+                        message: message.to_owned(),
                     });
                     continue;
                 }
@@ -380,13 +522,6 @@ fn observe_bots(
          LEFT JOIN antigravity_sessions s ON s.launch=j.id
          WHERE j.launch_key=?1 AND j.core_id=?2",
     )?;
-    let mut latest_task_stmt = db.prepare_cached(
-        "SELECT id, at_ms FROM journal
-         WHERE kind='task' AND core_id=?1 AND address=?2 AND created_ms=?3 AND state!='not_sent'
-         ORDER BY id DESC LIMIT 1",
-    )?;
-    let mut outbox_stmt =
-        db.prepare_cached("SELECT EXISTS(SELECT 1 FROM bot_outbox WHERE task=?1)")?;
     let mut helpers_stmt = db.prepare_cached(
         "SELECT j.launch_key, j.state FROM helpers h JOIN journal j ON j.id=h.launch WHERE h.parent_key=?1",
     )?;
@@ -428,19 +563,15 @@ fn observe_bots(
             .as_ref()
             .is_some_and(|status| matches!(status.state.as_str(), "working" | "running"));
 
-        let latest_task: Option<(i64, i64)> = latest_task_stmt
-            .query_row(
-                params![core_id, terminal.address, terminal.created_ms as i64],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let (turn_id, started_ms) = latest_task.unwrap_or((0, 0));
-
-        let background_outbox = if turn_id > 0 {
-            outbox_stmt.query_row([turn_id], |row| row.get(0))?
-        } else {
-            false
-        };
+        let (turn_id, started_ms, turn_kind) = active_turn_kind(
+            db,
+            core_id,
+            &terminal.address,
+            terminal.created_ms,
+            Some(launch_key),
+        )?;
+        let background_outbox = turn_kind.is_background_outbox();
+        let already_preempted = is_turn_already_preempted(db, turn_id);
 
         let helper_rows = helpers_stmt.query_map([launch_key], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -495,6 +626,8 @@ fn observe_bots(
             started_ms,
             working,
             background_outbox,
+            turn_kind,
+            already_preempted,
             person_waiting: person_waiting_bots.contains(&bot.id),
             active_helpers,
             turn_tool_calls,
@@ -603,13 +736,68 @@ pub(crate) async fn tick_and_steer(
                 .send_if_working(terminal, &steer.message)
                 .await
                 .is_ok()
-                && steer.reason == NudgeReason::MarathonCeiling
             {
-                let _ = record_marathon_ceiling_notice(&w.history, steer);
+                if steer.reason == NudgeReason::MarathonCeiling {
+                    let _ = record_marathon_ceiling_notice(&w.history, steer);
+                } else if steer.reason == NudgeReason::HumanPreemptBackground
+                    && let Ok(db) = w.history.db()
+                {
+                    mark_turn_preempted(&db, steer.turn_id);
+                }
             }
         }
     }
     steers
+}
+
+/// Immediately injects a high-priority preemption steer via `core.send_if_working` when a human
+/// message arrives while the bot is mid-turn on a background housekeeping turn (helper wakeup or
+/// planned check-in). No-ops on human-initiated turns, non-working agents, or already-preempted
+/// turns. Returns `true` when a preemption steer was sent.
+pub(crate) async fn preempt_background_turn_if_working(
+    w: &Workspace,
+    core_id: &str,
+    agent: &Terminal,
+) -> bool {
+    if agent.require_live().is_err() {
+        return false;
+    }
+    let working = agent
+        .status
+        .as_ref()
+        .is_some_and(|status| matches!(status.state.as_str(), "working" | "running"));
+    if !working {
+        return false;
+    }
+    let (turn_id, turn_kind, already_preempted) = match w.history.db().and_then(|db| {
+        let (turn_id, _, kind) = active_turn_kind(
+            &db,
+            core_id,
+            &agent.address,
+            agent.created_ms,
+            agent.launch_key(),
+        )
+        .map_err(|_| crate::history::StoreError)?;
+        let preempted = is_turn_already_preempted(&db, turn_id);
+        Ok((turn_id, kind, preempted))
+    }) {
+        Ok(info) => info,
+        Err(_) => return false,
+    };
+    if already_preempted {
+        return false;
+    }
+    let Some(message) = preemption_steer_message(turn_kind) else {
+        return false;
+    };
+    if w.core.send_if_working(agent, message).await.is_ok() {
+        if let Ok(db) = w.history.db() {
+            mark_turn_preempted(&db, turn_id);
+        }
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -644,6 +832,8 @@ mod tests {
             started_ms,
             working: true,
             background_outbox: false,
+            turn_kind: ActiveTurnKind::Human,
+            already_preempted: false,
             person_waiting: false,
             active_helpers: 0,
             turn_tool_calls: 0,
@@ -1079,5 +1269,243 @@ mod tests {
         assert!(!notify);
         assert!(text.contains("50/50 tool calls in this turn"));
         assert!(text.contains("Infra"));
+    }
+
+    #[test]
+    fn active_turn_kind_distinguishes_human_helper_wakeup_checkin_and_other_background() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let bot = crate::bots::testing::bot(&history, "Jarvis");
+        let db = history.db().unwrap();
+
+        // 1. Human-initiated turn (`task_origin='user'`).
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+             VALUES (1,'{MAIN_KEY}','core','t1',100,'{}','task','sent','Hi Jarvis',1000,'user');",
+            bot.agent_name
+        ))
+        .unwrap();
+        let (id, _, kind) = active_turn_kind(&db, "core", "t1", 100, Some(MAIN_KEY)).unwrap();
+        assert_eq!((id, kind), (1, ActiveTurnKind::Human));
+        assert!(!kind.is_background_housekeeping());
+        assert!(!kind.is_background_outbox());
+
+        // 2. Background helper wakeup (`bot_outbox.cause='outcome'` with `message IS NULL`).
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES (2,'core','t1',100,'{}','task','sent','Helper finished',2000);
+             INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
+             VALUES ('{}','outcome','Helper finished','typed',2,2000,9999999);",
+            bot.agent_name, bot.id
+        ))
+        .unwrap();
+        let (id, _, kind) = active_turn_kind(&db, "core", "t1", 100, Some(MAIN_KEY)).unwrap();
+        assert_eq!((id, kind), (2, ActiveTurnKind::HelperWakeup));
+        assert!(kind.is_background_housekeeping());
+
+        // 3. Background planned check-in (`bot_outbox.cause='checkin'`).
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES (3,'core','t1',100,'{}','task','sent','Daily check-in',3000);
+             INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
+             VALUES ('{}','checkin','Daily check-in','typed',3,3000,9999999);",
+            bot.agent_name, bot.id
+        ))
+        .unwrap();
+        let (id, _, kind) = active_turn_kind(&db, "core", "t1", 100, Some(MAIN_KEY)).unwrap();
+        assert_eq!((id, kind), (3, ActiveTurnKind::Checkin));
+        assert!(kind.is_background_housekeeping());
+
+        // 4. Other background outbox delivery (e.g. peer message).
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES (4,'core','t1',100,'{}','task','sent','Peer ask',4000);
+             INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
+             VALUES ('{}','message','Peer ask','typed',4,4000,9999999);",
+            bot.agent_name, bot.id
+        ))
+        .unwrap();
+        let (id, _, kind) = active_turn_kind(&db, "core", "t1", 100, Some(MAIN_KEY)).unwrap();
+        assert_eq!((id, kind), (4, ActiveTurnKind::OtherBackground));
+        assert!(!kind.is_background_housekeeping());
+        assert!(kind.is_background_outbox());
+
+        // 5. Subsequent human turn is NOT falsely marked background.
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+             VALUES (5,'core','t1',100,'{}','task','sent','Follow-up question',5000,'user');",
+            bot.agent_name
+        ))
+        .unwrap();
+        let (id, _, kind) = active_turn_kind(&db, "core", "t1", 100, Some(MAIN_KEY)).unwrap();
+        assert_eq!((id, kind), (5, ActiveTurnKind::Human));
+        assert!(!kind.is_background_housekeeping());
+        assert!(!kind.is_background_outbox());
+    }
+
+    #[test]
+    fn human_arrival_immediately_preempts_helper_wakeup_and_checkin_but_not_human_turn() {
+        let mut guard = TurnGuard::new();
+        let drafts = Drafts::default();
+        let now = crate::history::now();
+
+        // Helper wakeup turn on a specialist (non-main) bot: preempts IMMEDIATELY (0ms elapsed).
+        let mut helper_turn = base_obs(now);
+        helper_turn.bot_id = "infra-bot".into();
+        helper_turn.is_main_bot = false;
+        helper_turn.background_outbox = true;
+        helper_turn.turn_kind = ActiveTurnKind::HelperWakeup;
+        helper_turn.person_waiting = true;
+        let steers = guard.tick(&[helper_turn.clone()], &drafts, now);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::HumanPreemptBackground);
+        assert_eq!(steers[0].message, HUMAN_PREEMPT_HELPER_STEER);
+        assert!(steers[0].message.contains("helper read"));
+
+        // Rate-limited: does not fire twice on the same turn.
+        assert!(guard.tick(&[helper_turn], &drafts, now + 20_000).is_empty());
+
+        // Planned check-in turn: preempts IMMEDIATELY (0ms elapsed).
+        let mut checkin_turn = base_obs(now);
+        checkin_turn.turn_id = 20;
+        checkin_turn.background_outbox = true;
+        checkin_turn.turn_kind = ActiveTurnKind::Checkin;
+        checkin_turn.person_waiting = true;
+        let steers = guard.tick(&[checkin_turn], &drafts, now);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::HumanPreemptBackground);
+        assert_eq!(steers[0].message, HUMAN_PREEMPT_CHECKIN_STEER);
+
+        // Human-initiated turn with another human message waiting: NEVER triggers background preemption.
+        let mut human_turn = base_obs(now - 30_000);
+        human_turn.turn_id = 30;
+        human_turn.background_outbox = false;
+        human_turn.turn_kind = ActiveTurnKind::Human;
+        human_turn.person_waiting = true;
+        assert!(guard.tick(&[human_turn], &drafts, now).is_empty());
+    }
+
+    #[tokio::test]
+    async fn preempt_background_turn_if_working_steers_via_core_only_for_background_housekeeping() {
+        use std::sync::{Arc, Mutex};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+
+        let (scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let bot = crate::bots::testing::bot(&history, "Jarvis");
+        let send_calls: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("turn-guard-preempt.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let sends_srv = send_calls.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let sends = sends_srv.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "terminal.send" => {
+                                sends.lock().unwrap().push(req["params"].clone());
+                                serde_json::json!({"status": "working", "started": true, "turn": 1})
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                        let _ = writer.write_all(resp.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+
+        let w = Workspace {
+            core: crate::core::Core(socket),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        };
+        let working_agent: Terminal = serde_json::from_value(json!({
+            "address": "t1",
+            "name": bot.agent_name,
+            "state": "live",
+            "created_ms": 100,
+            "status": { "state": "working" },
+            "labels": { "swarmhub.launch": MAIN_KEY }
+        }))
+        .unwrap();
+
+        // 1. Human-initiated active turn: must NOT preempt or call Core.
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES (1,'{MAIN_KEY}','core','t1',100,'{}','task','sent','Human msg',1000,'user');",
+                bot.agent_name
+            ))
+            .unwrap();
+        }
+        assert!(!preempt_background_turn_if_working(&w, "core", &working_agent).await);
+        assert!(send_calls.lock().unwrap().is_empty());
+
+        // 2. Helper-wakeup active turn: immediately calls `core.send_if_working` (`if: "working"`).
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES (2,'core','t1',100,'{}','task','sent','Helper finished',2000);
+                 INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
+                 VALUES ('{}','outcome','Helper finished','typed',2,2000,9999999);",
+                bot.agent_name, bot.id
+            ))
+            .unwrap();
+        }
+        assert!(preempt_background_turn_if_working(&w, "core", &working_agent).await);
+        // Second arrival during the same helper-wakeup turn is deduped via `bg_preempted:{turn_id}`.
+        assert!(!preempt_background_turn_if_working(&w, "core", &working_agent).await);
+        {
+            let calls = send_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["if"], "working");
+            assert_eq!(calls[0]["text"], HUMAN_PREEMPT_HELPER_STEER);
+        }
+
+        // 3. Check-in active turn: immediately calls `core.send_if_working` with check-in preemption steer.
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES (3,'core','t1',100,'{}','task','sent','Check-in',3000);
+                 INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
+                 VALUES ('{}','checkin','Check-in','typed',3,3000,9999999);",
+                bot.agent_name, bot.id
+            ))
+            .unwrap();
+        }
+        assert!(preempt_background_turn_if_working(&w, "core", &working_agent).await);
+        {
+            let calls = send_calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1]["if"], "working");
+            assert_eq!(calls[1]["text"], HUMAN_PREEMPT_CHECKIN_STEER);
+        }
+
+        server.abort();
     }
 }

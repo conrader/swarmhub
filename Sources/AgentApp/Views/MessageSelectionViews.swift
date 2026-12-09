@@ -204,18 +204,25 @@ import SwiftUI
             if parent === window.contentView { break }
             child = parent
         }
-        // Exclude nested scroll views inside the transcript (e.g. horizontal code blocks / Markdown tables)
-        // using frame-pruned traversal so we never call `NSHostingView.hitTest` at 120 Hz.
+        // Exclude only nested scroll views that can actually scroll vertically (horizontal-only Markdown tables and
+        // code blocks forward vertical wheel events to the transcript) using frame-pruned traversal so we never call
+        // `NSHostingView.hitTest` at 120 Hz.
         let hit = !hasNestedScrollView(in: clip.contentView, windowPoint: loc, excluding: clip)
         cachedWheelTranscriptHit = (loc, hit)
         return hit
     }
 
-    private func hasNestedScrollView(in parent: NSView, windowPoint: NSPoint, excluding transcriptScroll: NSScrollView) -> Bool {
+    static func canScrollVertically(_ scrollView: NSScrollView) -> Bool {
+        guard let document = scrollView.documentView else { return false }
+        let clipHeight = scrollView.contentView.bounds.height
+        return clipHeight > 0 && document.frame.height > clipHeight + 1
+    }
+
+    func hasNestedScrollView(in parent: NSView, windowPoint: NSPoint, excluding transcriptScroll: NSScrollView) -> Bool {
         let ptInParent = parent.convert(windowPoint, from: nil)
         for subview in parent.subviews.reversed() {
             guard !subview.isHidden, subview.alphaValue > 0.01, subview.frame.contains(ptInParent) else { continue }
-            if let nested = subview as? NSScrollView, nested !== transcriptScroll {
+            if let nested = subview as? NSScrollView, nested !== transcriptScroll, Self.canScrollVertically(nested) {
                 return true
             }
             if !subview.subviews.isEmpty,
@@ -270,7 +277,18 @@ import SwiftUI
             return event
         case .rightMouseDown: return menu(event, in: window)
         case .leftMouseDown:
-            let hit = window.contentView.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
+            var hit = window.contentView.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
+            if !(hit is TranscriptTextView),
+               !(hit is NSControl || hit is NSTextInputClient || hit is NSScroller),
+               !flags.contains(.control), !flags.contains(.command),
+               isInsideTranscript(event, in: window),
+               let viewport,
+               let clickedID = row(at: event),
+               viewport.isRowDeferred(clickedID),
+               viewport.upgradeRowForInteraction(clickedID) {
+                window.contentView?.layoutSubtreeIfNeeded()
+                hit = window.contentView.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
+            }
             if let clip = reader.enclosingScrollView?.contentView,
                let scroller = hit as? NSScroller,
                scroller.enclosingScrollView === reader.enclosingScrollView, let viewport {

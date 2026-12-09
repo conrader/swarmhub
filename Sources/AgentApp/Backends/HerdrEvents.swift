@@ -30,6 +30,8 @@ enum HerdrEvent: Sendable, Equatable {
     case draft(Draft?)
     /// The reply so far gained `text`; `offset` is the UTF-8 length of what the reader should already hold.
     case draftAppend(id: String, offset: Int, text: String)
+    /// Incremental token delta emitted by Direct-API Fast Front Desk or streaming adapters without byte offsets.
+    case draftDelta(id: String?, text: String)
     /// A tool call starts, and again with the same `seq` when it ends.
     case tool(HerdrClient.ToolCall)
     /// The turn's live checklist steps.
@@ -45,6 +47,7 @@ enum HerdrEvent: Sendable, Equatable {
     /// One event from its name and JSON. An event this build does not know, or cannot read, is nil and skipped.
     static func decode(name: String, data: String) -> HerdrEvent? {
         struct Appended: Decodable { let id: String; let offset: Int; let text: String }
+        struct Delta: Decodable { let id: String?; let text: String?; let delta: String? }
         struct Ended: Decodable { let reason: String? }
         struct Wire: Decodable {
             struct Page: Decodable { let items: [HerdrClient.Item] }
@@ -59,6 +62,11 @@ enum HerdrEvent: Sendable, Equatable {
         case "history": return read(HerdrClient.Item.self).map(HerdrEvent.history)
         case "draft": return data.trimmingCharacters(in: .whitespaces) == "null" ? .draft(nil) : read(Draft.self).map { .draft($0) }
         case "draft_append": return read(Appended.self).map { .draftAppend(id: $0.id, offset: $0.offset, text: $0.text) }
+        case "draft_delta", "token", "delta":
+            return read(Delta.self).flatMap { payload in
+                guard let piece = payload.text ?? payload.delta else { return nil }
+                return .draftDelta(id: payload.id, text: piece)
+            }
         case "tool": return read(HerdrClient.ToolCall.self).map(HerdrEvent.tool)
         case "steps": return data.trimmingCharacters(in: .whitespaces) == "null" ? .steps([]) : read([HerdrTodoStep].self).map(HerdrEvent.steps)
         case "agent": return read(HerdrClient.Agent.self).map(HerdrEvent.agent)
@@ -242,8 +250,19 @@ extension HerdrClient.HelperLog {
         case .history(let row): place(row)
         case .draft(let now): draft = now?.text; draftID = now?.id
         case .draftAppend(let id, let offset, let text):
-            guard id == draftID, (draft ?? "").utf8.count == offset else { return false }
-            draft = (draft ?? "") + text
+            if draft == nil, offset == 0 {
+                draft = text; draftID = id
+            } else {
+                guard id == draftID, (draft ?? "").utf8.count == offset else { return false }
+                draft = (draft ?? "") + text
+            }
+        case .draftDelta(let id, let text):
+            if let id, let current = draftID, id != current {
+                draft = text; draftID = id
+            } else {
+                draft = (draft ?? "") + text
+                if draftID == nil { draftID = id }
+            }
         case .tool(let call): note(call)
         case .steps, .agent, .helpers, .end, .heartbeat: break
         }

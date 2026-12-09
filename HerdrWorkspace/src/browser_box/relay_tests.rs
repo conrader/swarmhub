@@ -218,6 +218,10 @@ async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>
             {
                 json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":message["params"]["arguments"]["paths"].to_string()}]}})
             }
+            "tools/call" if message["params"]["name"] == "browser_tabs" => {
+                let action = message["params"]["arguments"]["action"].as_str().unwrap_or_default();
+                json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":format!("tabs:{action}")}]}})
+            }
             "tools/call" => json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":message["params"]["arguments"]["text"]}]}}),
             _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
         };
@@ -2755,4 +2759,393 @@ async fn client_input_sets_nonblocking_on_os_pipe_and_restores_flags_on_drop() {
     assert_eq!(payload, b"regular payload\n");
     drop(regular_input);
     assert_eq!(fd_flags(regular.as_raw_fd()).unwrap(), regular_flags);
+}
+
+fn hand_to_person_call(id: u64, reason: Option<&str>, tab_index: Option<u64>) -> Value {
+    let mut args = serde_json::Map::new();
+    if let Some(reason) = reason {
+        args.insert("reason".into(), json!(reason));
+    }
+    if let Some(tab_index) = tab_index {
+        args.insert("tab_index".into(), json!(tab_index));
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": HAND_TO_PERSON,
+            "arguments": Value::Object(args)
+        }
+    })
+}
+
+fn tabs_call(id: u64, action: &str, index: Option<u64>) -> Value {
+    let mut args = serde_json::Map::new();
+    args.insert("action".into(), json!(action));
+    if let Some(index) = index {
+        args.insert("index".into(), json!(index));
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_tabs",
+            "arguments": Value::Object(args)
+        }
+    })
+}
+
+#[tokio::test]
+async fn hand_to_person_locks_mutations_and_tab_switches_while_allowing_tabs_list() {
+    let r = rig("relay-hand-lock").await;
+    r.boxes
+        .set_asked(Arc::new(|_, _| ("Operator".into(), false)));
+    let mut c1 = r.open().await;
+    c1.start().await;
+
+    // Cold tools/list advertises browser_hand_to_person.
+    c1.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let cold = c1.recv().await;
+    let cold_names: Vec<&str> = cold["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(cold_names.contains(&HAND_TO_PERSON), "{cold_names:?}");
+
+    // Warm up the box so an upstream CDP connection is open.
+    c1.send(call(3, "browser_navigate", "login-page")).await;
+    assert_eq!(text_of(&c1.recv().await), "login-page");
+    // Live tools/list also includes browser_hand_to_person.
+    c1.send(json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})).await;
+    let live = c1.recv().await;
+    assert!(
+        live["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == HAND_TO_PERSON),
+        "{live}"
+    );
+    let closed_before = r.closed();
+    let calls_before = r.seen().iter().filter(|m| *m == "tools/call").count();
+
+    // Hand Browser Box to the person with reason + tab_index.
+    c1.send(hand_to_person_call(5, Some("2FA verification"), Some(2)))
+        .await;
+    let handed = c1.recv().await;
+    assert_eq!(handed["id"], 5);
+    assert!(handed["result"].get("isError").is_none(), "{handed}");
+    let body: Value = serde_json::from_str(text_of(&handed)).unwrap();
+    assert_eq!(body["waiting_for_person"], true);
+    assert_eq!(body["reason"], "2FA verification");
+    assert_eq!(body["tab_index"], 2);
+    assert!(body["since_ms"].as_i64().is_some(), "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("held for the person for 2FA verification on tab 2"),
+        "{body}"
+    );
+    // Soft lock must NOT detach the upstream CDP connection prematurely.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(r.closed(), closed_before, "hand_to_person must not detach CDP");
+
+    // Second relay session (e.g. incoming inter-bot task or helper) sees the same soft lock.
+    let mut c2 = r.open().await;
+    c2.start().await;
+
+    let expected_err = "Browser Box is waiting on the person for 2FA verification on tab 2; defer other browser tasks until they reply or hand it back.";
+    for (id, msg) in [
+        (10, tabs_call(10, "select", Some(0))),
+        (11, tabs_call(11, "new", None)),
+        (12, tabs_call(12, "close", Some(2))),
+        (13, call(13, "browser_navigate", "https://other.example")),
+        (14, call(14, "browser_navigate_back", "")),
+        (15, call(15, "browser_click", "btn")),
+        (16, call(16, "browser_type", "hi")),
+        (17, call(17, "browser_fill_form", "x")),
+        (18, call(18, "browser_press_key", "Enter")),
+        (19, call(19, "browser_select_option", "a")),
+        (20, call(20, "browser_file_upload", "/files/a.pdf")),
+        (21, call(21, "browser_drag", "x")),
+        (22, call(22, "browser_handle_dialog", "ok")),
+        (23, call(23, "browser_evaluate", "1+1")),
+        (24, call(24, "browser_resize", "800")),
+        (25, call(25, "browser_take_screenshot", "s")),
+        (26, call(26, "browser_snapshot", "s")),
+    ] {
+        c2.send(msg).await;
+        let reply = c2.recv().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["isError"], true, "id={id}: {reply}");
+        assert_eq!(text_of(&reply), expected_err, "id={id}: {reply}");
+    }
+    assert_eq!(
+        r.seen().iter().filter(|m| *m == "tools/call").count(),
+        calls_before,
+        "refused calls must never reach the box"
+    );
+
+    // Read-only browser_tabs(action="list") is still allowed.
+    c2.send(tabs_call(30, "list", None)).await;
+    let listed_tabs = c2.recv().await;
+    assert_eq!(listed_tabs["id"], 30);
+    assert!(listed_tabs["result"].get("isError").is_none(), "{listed_tabs}");
+    assert_eq!(text_of(&listed_tabs), "tabs:list");
+
+    // Graceful error formatting when reason and/or tab_index are omitted (and re-calling updates the lock).
+    for (id, reason, tab, expected) in [
+        (
+            40,
+            Some("CAPTCHA"),
+            None,
+            "Browser Box is waiting on the person for CAPTCHA; defer other browser tasks until they reply or hand it back.",
+        ),
+        (
+            42,
+            None,
+            Some(3),
+            "Browser Box is waiting on the person on tab 3; defer other browser tasks until they reply or hand it back.",
+        ),
+        (
+            44,
+            None,
+            None,
+            "Browser Box is waiting on the person; defer other browser tasks until they reply or hand it back.",
+        ),
+    ] {
+        c1.send(hand_to_person_call(id, reason, tab)).await;
+        let ack = c1.recv().await;
+        assert!(ack["result"].get("isError").is_none(), "{ack}");
+        c2.send(call(id + 1, "browser_navigate", "x")).await;
+        let refused = c2.recv().await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert_eq!(text_of(&refused), expected);
+    }
+
+    // Invalid argument types return clear tool errors.
+    c1.send(json!({
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "tools/call",
+        "params": {"name": HAND_TO_PERSON, "arguments": {"tab_index": -1}}
+    }))
+    .await;
+    let bad_tab = c1.recv().await;
+    assert_eq!(bad_tab["result"]["isError"], true, "{bad_tab}");
+    assert!(text_of(&bad_tab).contains("non-negative integer"), "{bad_tab}");
+
+    c1.send(json!({
+        "jsonrpc": "2.0",
+        "id": 51,
+        "method": "tools/call",
+        "params": {"name": HAND_TO_PERSON, "arguments": {"reason": 123}}
+    }))
+    .await;
+    let bad_reason = c1.recv().await;
+    assert_eq!(bad_reason["result"]["isError"], true, "{bad_reason}");
+    assert!(text_of(&bad_reason).contains("must be a string"), "{bad_reason}");
+}
+
+#[tokio::test]
+async fn hand_to_person_cannot_be_bypassed_prematurely_and_clears_on_person_reply() {
+    let r = rig("relay-hand-reply").await;
+    let replied_at = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    {
+        let replied_at = replied_at.clone();
+        r.boxes.set_asked(Arc::new(move |_, since_ms| {
+            let at = replied_at.load(std::sync::atomic::Ordering::SeqCst);
+            ("Operator".into(), at > 0 && at >= since_ms)
+        }));
+    }
+    let mut c = r.open().await;
+    c.start().await;
+
+    // Set the soft lock.
+    c.send(hand_to_person_call(2, Some("login"), Some(0))).await;
+    let ack = c.recv().await;
+    assert!(ack["result"].get("isError").is_none(), "{ack}");
+
+    let expected_err = "Browser Box is waiting on the person for login on tab 0; defer other browser tasks until they reply or hand it back.";
+
+    // Premature browser_take_back cannot bypass the lock before the person replies or hands back.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": TAKE_BACK, "arguments": {}}
+    }))
+    .await;
+    let denied = c.recv().await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert_eq!(text_of(&denied), expected_err);
+
+    // An id-less mutating tool notification is dropped and never reaches the box.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {"name": "browser_navigate", "arguments": {"text": "sneaky"}}
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+
+    // A stale message from BEFORE `since` must not clear the lock.
+    replied_at.store(1, std::sync::atomic::Ordering::SeqCst);
+    c.send(call(4, "browser_navigate", "still-locked")).await;
+    let still = c.recv().await;
+    assert_eq!(still["result"]["isError"], true, "{still}");
+    assert_eq!(text_of(&still), expected_err);
+
+    // Person replies after `since`: lock auto-clears on the next mutating call.
+    replied_at.store(crate::history::now() + 1000, std::sync::atomic::Ordering::SeqCst);
+    c.send(call(5, "browser_navigate", "resumed")).await;
+    let ok = c.recv().await;
+    assert!(ok["result"].get("isError").is_none(), "{ok}");
+    assert_eq!(text_of(&ok), "resumed");
+
+    c.send(tabs_call(6, "select", Some(1))).await;
+    let tab_ok = c.recv().await;
+    assert!(tab_ok["result"].get("isError").is_none(), "{tab_ok}");
+    assert_eq!(text_of(&tab_ok), "tabs:select");
+
+    // Re-arm lock, then verify browser_take_back succeeds once the person has replied.
+    replied_at.store(0, std::sync::atomic::Ordering::SeqCst);
+    c.send(hand_to_person_call(7, Some("2FA"), None)).await;
+    assert!(c.recv().await["result"].get("isError").is_none());
+
+    replied_at.store(crate::history::now() + 1000, std::sync::atomic::Ordering::SeqCst);
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {"name": TAKE_BACK, "arguments": {}}
+    }))
+    .await;
+    let took = c.recv().await;
+    assert!(took["result"].get("isError").is_none(), "{took}");
+    assert_eq!(text_of(&took), WAITING_CLEARED);
+
+    // Once cleared, another browser_take_back reports NOT_TAKEN.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": TAKE_BACK, "arguments": {}}
+    }))
+    .await;
+    assert_eq!(text_of(&c.recv().await), NOT_TAKEN);
+}
+
+#[tokio::test]
+async fn hand_to_person_auto_clears_after_take_control_hand_back_preserving_cdp_detach() {
+    let r = rig("relay-hand-takecontrol").await;
+    r.boxes
+        .set_asked(Arc::new(|_, _| ("Operator".into(), false)));
+    let key = crate::desktop::Screen::Box {
+        bot: "relay-hand-takecontrol".into(),
+    }
+    .key();
+    let mut c = r.open().await;
+    c.start().await;
+
+    // An earlier Take Control -> hand-back BEFORE hand_to_person must NOT falsely clear a later lock.
+    let earlier = crate::desktop::acquire(key.clone()).unwrap();
+    drop(earlier);
+
+    // Open upstream connection.
+    c.send(call(2, "browser_navigate", "before-hand")).await;
+    assert_eq!(text_of(&c.recv().await), "before-hand");
+    let closed_base = r.closed();
+
+    // Hand to person: lock is active, CDP stays attached, browser_tabs(list) works, navigate refused.
+    c.send(hand_to_person_call(3, Some("CAPTCHA"), Some(1))).await;
+    assert!(c.recv().await["result"].get("isError").is_none());
+    assert_eq!(r.closed(), closed_base, "soft lock must not detach CDP");
+
+    c.send(call(4, "browser_navigate", "blocked")).await;
+    let blocked = c.recv().await;
+    assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+    assert_eq!(
+        text_of(&blocked),
+        "Browser Box is waiting on the person for CAPTCHA on tab 1; defer other browser tasks until they reply or hand it back."
+    );
+
+    c.send(tabs_call(5, "list", None)).await;
+    assert_eq!(text_of(&c.recv().await), "tabs:list");
+
+    // Person clicks Take Control: existing let_go_while_taken() detaches CDP and take_over() takes precedence.
+    let held = crate::desktop::acquire(key.clone()).unwrap();
+    r.wait_closed(closed_base + 1).await;
+
+    // While Take Control is active, even browser_tabs(list) gets PAUSED (no DevTools attach during Take Control).
+    c.send(tabs_call(6, "list", None)).await;
+    let during_tc = c.recv().await;
+    assert_eq!(during_tc["result"]["isError"], true, "{during_tc}");
+    assert_eq!(text_of(&during_tc), PAUSED);
+
+    c.send(call(7, "browser_navigate", "during-tc")).await;
+    assert_eq!(text_of(&c.recv().await), PAUSED);
+
+    // Person finishes and hands control back (no chat message sent).
+    drop(held);
+
+    // Soft lock auto-clears: subsequent navigate and tab select proceed cleanly and replay initialize.
+    c.send(call(8, "browser_navigate", "after-handback")).await;
+    let after = c.recv().await;
+    assert_eq!(after["id"], 8);
+    assert!(after["result"].get("isError").is_none(), "{after}");
+    assert_eq!(text_of(&after), "after-handback");
+
+    c.send(tabs_call(9, "select", Some(1))).await;
+    let selected = c.recv().await;
+    assert_eq!(selected["id"], 9);
+    assert!(selected["result"].get("isError").is_none(), "{selected}");
+    assert_eq!(text_of(&selected), "tabs:select");
+    assert_eq!(r.runs("relay-hand-takecontrol"), 1);
+}
+
+#[tokio::test]
+async fn hand_to_person_clears_on_box_stop_and_is_refused_in_chrome_mode() {
+    let r = rig("relay-hand-stop").await;
+    r.boxes
+        .set_asked(Arc::new(|_, _| ("Operator".into(), false)));
+    let mut c = r.open().await;
+    c.start().await;
+
+    // Start box and set waiting-for-person lock.
+    c.send(call(2, "browser_navigate", "start")).await;
+    assert_eq!(text_of(&c.recv().await), "start");
+    c.send(hand_to_person_call(3, Some("login"), None)).await;
+    assert!(c.recv().await["result"].get("isError").is_none());
+
+    c.send(call(4, "browser_navigate", "locked")).await;
+    assert_eq!(c.recv().await["result"]["isError"], true);
+
+    // Stopping the Browser Box clears the soft lock cleanly.
+    r.boxes.stop(&r.data(), "relay-hand-stop", false).await.unwrap();
+    r.kill.send_modify(|n| *n += 1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(r.boxes.waiting_for_person("relay-hand-stop").is_none());
+
+    c.send(call(5, "browser_navigate", "fresh-box")).await;
+    let fresh = c.recv().await;
+    assert_eq!(fresh["id"], 5);
+    assert!(fresh["result"].get("isError").is_none(), "{fresh}");
+    assert_eq!(text_of(&fresh), "fresh-box");
+
+    // In Chrome mode, browser_hand_to_person is refused cleanly without starting Chrome tool.
+    r.set_mode(Mode::Chrome);
+    let _chrome = r.chrome_connects();
+    c.send(hand_to_person_call(6, Some("2FA"), None)).await;
+    assert_eq!(
+        c.recv().await,
+        tool_error(&json!(6), NO_HAND_TO_PERSON_CHROME)
+    );
+    assert_eq!(r.chrome_spawns(), 0);
 }

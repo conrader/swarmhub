@@ -128,9 +128,22 @@ pub(crate) fn stage_handoff(
     let Some(text) = handoff(db, bot).map_err(StoreError::from)? else {
         return Ok(None);
     };
+    const STAGED_MAX_BYTES: usize = 6 * 1024;
+    let full = match super::memory::compact_for_launch(db, bot).map_err(StoreError::from)? {
+        Some(mem) if mem.len() + 2 + text.len() <= STAGED_MAX_BYTES => format!("{mem}\n\n{text}"),
+        Some(mem) => {
+            let budget = STAGED_MAX_BYTES.saturating_sub(mem.len() + 2);
+            if budget >= 512 {
+                format!("{mem}\n\n{}", clip_bytes(&text, budget))
+            } else {
+                text
+            }
+        }
+        None => text,
+    };
     let file = crate::groups::Upload {
         name: "conversation-so-far.md".into(),
-        data: text.into_bytes().into(),
+        data: full.into_bytes().into(),
     };
     let (dir, attachment) = crate::task_files::stage_launch_files(folder, &[file])?;
     Ok(Some((
@@ -224,7 +237,7 @@ fn strip_carry_over(text: &str) -> &str {
     text
 }
 
-fn sanitize_task(raw: &str, bot_instructions: &str) -> String {
+pub(super) fn sanitize_task(raw: &str, bot_instructions: &str) -> String {
     let unwrapped = unwrap_launch_json(raw);
     let without_profile = crate::person_profile::strip_prompt_context(unwrapped);
     let s = strip_standing_instructions(without_profile.trim(), bot_instructions);
@@ -257,6 +270,7 @@ fn sanitize_task(raw: &str, bot_instructions: &str) -> String {
         }
         if trimmed == crate::command_reviewer::OPERATIONAL_APPROVAL.trim()
             || trimmed.starts_with(RELEASE_NOTE_LEAD)
+            || trimmed.starts_with("[Bot Memory:")
             || trimmed.starts_with("SwarmHub team commands: use swarmhub-herdr bot list to find peers,")
             || trimmed.starts_with("Page drafts for review: For release notes or Pages awaiting review,")
         {

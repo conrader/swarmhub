@@ -194,6 +194,7 @@ private struct InspectorTodosContent: View {
         }
 
         // All fleet: prefer streamed liveSteps for any local bot, then append remaining server checklists.
+        let _ = store.herdrPolling.todos.liveStepsRevision
         for bot in store.bots where !bot.isHidden {
             guard let steps = store.liveSteps[bot.id], !steps.isEmpty else { continue }
             coveredBotIDs.insert(bot.id)

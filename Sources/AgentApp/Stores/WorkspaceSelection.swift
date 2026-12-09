@@ -255,6 +255,7 @@ import SwiftUI
 @Observable @MainActor final class PooledHostActiveBox {
     var isActive: Bool
     var infoTab: AgentInfoTab
+    @ObservationIgnored weak var chatViewport: ChatViewport?
 
     init(isActive: Bool = true, infoTab: AgentInfoTab = .overview) {
         self.isActive = isActive

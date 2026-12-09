@@ -32,6 +32,15 @@ private struct HerdrActiveHelpersSectionBody: View {
 
     var body: some View {
         let server = bot.map { store.herdrServer(for: $0) }
+        let _ = {
+            if let bot, let server {
+                let box = store.herdrPolling.botBox(for: bot.id)
+                _ = (box.helpersRevision, box.presenceRevision, store.herdrPolling.rosters.rostersByServer[server.id])
+            } else {
+                let fleet = store.herdrPolling.fleet
+                _ = (fleet.helpersRevision, fleet.presenceRevision, store.herdrPolling.rosters.rostersByServer)
+            }
+        }()
         let overview = HerdrActiveHelpersSection.scopedOverview(store.herdrHelperOverview, for: bot, on: server)
         if overview.hasBots {
             VStack(alignment: .leading, spacing: 8) {

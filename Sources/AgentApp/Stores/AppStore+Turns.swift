@@ -71,10 +71,16 @@ extension AppStore {
         }
         let targetConversation: any Conversation = group as (any Conversation)? ?? bot
         var invalidateCardsOnFlush = false
-        let buffer = TurnTextBuffer { [weak self] orderChanged in
-            if orderChanged { _ = self?.reconcileUncertainSteers(in: targetConversation) }
-            if let group { group.objectWillChange.send() } else { bot.objectWillChange.send() }
-            if orderChanged { self?.objectWillChange.send() }
+        let buffer = TurnTextBuffer(interval: TurnTextBuffer.defaultInterval, flushFirstImmediately: true) { [weak self] info in
+            if info.sidebarOrderMayChange { _ = self?.reconcileUncertainSteers(in: targetConversation) }
+            // Only the transition from empty -> first visible token needs to refresh the enclosing
+            // conversation / sidebar row (clearing delivery status and switching Thinking -> Typing).
+            // Subsequent ~60ms token chunks update strictly the active ChatMessage row without
+            // invalidating ChatView, ChatTranscriptRows, BotRow, or AppStore observers.
+            if info.becameNonEmpty || info.sidebarOrderMayChange {
+                if let group { group.objectWillChange.send() } else { bot.objectWillChange.send() }
+            }
+            if info.sidebarOrderMayChange { self?.objectWillChange.send() }
             if invalidateCardsOnFlush {
                 invalidateCardsOnFlush = false
                 self?.lookupCaches.invalidateServerCards()
@@ -179,15 +185,20 @@ extension AppStore {
                     row.metadata[TurnReplyText.separator] = "\n\n"
                     addition.removeFirst(2)
                 }
-                if !addition.isEmpty { row.content += addition }
+                if !addition.isEmpty {
+                    row.applyStreamedText(addition, replacing: false, at: now())
+                } else if row.content.isEmpty {
+                    row.lastTextAt = nil
+                }
                 if cumulativeReplacements, let previous = earlierParts.last {
                     TurnReplyText.keepProseTogether(previous, row)
                 }
-                row.lastTextAt = row.content.isEmpty ? nil : now()
                 if pendingJournalCardInvalidation { lookupCaches.invalidateServerCards() }
-                chatChanged(); autosaveIfDue()
-                // Like the buffer: a row that starts or stops counting for the sidebar's date may reorder it.
-                if !continued, dated.row === row, dated.was != row.contributesToSidebarDate { objectWillChange.send() }
+                if !continued, dated.row === row, dated.was != row.contributesToSidebarDate {
+                    chatChanged()
+                    objectWillChange.send()
+                }
+                autosaveIfDue()
             case .status(let value) where value == TurnErrorCopy.reconnecting: row.metadata[TurnKey.reconnecting] = "1"; chatChanged()
             case .status(let value) where HerdrTurnStatus(code: value) != nil:
                 agentStatus = value; row.metadata[TurnKey.agent] = value
@@ -231,7 +242,7 @@ extension AppStore {
                 }
                 if assistant.metadata[GoalKey.attempt] == nil {
                     assistant.deliveryReceipt = receipt
-                    saveNow()   // the receipt is what recovers this reply after a crash
+                    await saveNowAsync()   // the receipt is what recovers this reply after a crash
                 }
             case .journal(let server, let ids): finalJournal = ids.map { "\(server):\($0)" }.joined(separator: " ")
             case .sessionModel(let name, let source):
@@ -253,7 +264,7 @@ extension AppStore {
                 completed = true
             case .failed(let value): failure = value
             }
-            if continued { objectWillChange.send(); saveNow() }   // the new part anchors reply recovery
+            if continued { objectWillChange.send(); await saveNowAsync() }   // the new part anchors reply recovery
         }
         if Task.isCancelled { throw CancellationError() }
         if let failure { return .failedByAgent(failure) }
@@ -271,6 +282,7 @@ extension AppStore {
     @discardableResult func finishTurn(_ end: TurnEnd, assistant: ChatMessage, bot: Bot, in conversation: any Conversation,
                                        warn: Bool = true, alert: Bool = true) -> TurnOutcome {
         assistant.isStreaming = false
+        assistant.streamingPlaceholder = nil
         // The live "first tool" status ends with the turn.
         assistant.metadata["status"] = nil; assistant.metadata[TurnKey.reconnecting] = nil; assistant.metadata[TurnKey.agent] = nil
         herdrTurnStatus(nil, for: bot, in: conversation as? GroupChat)
@@ -505,7 +517,7 @@ extension AppStore {
 
     /// The reply row as it was before anything arrived, with `status` under it.
     func resetForResend(_ assistant: ChatMessage, status: String) {
-        assistant.content = ""; assistant.activity = nil; assistant.publishedResults = nil; assistant.lastTextAt = nil
+        assistant.content = ""; assistant.activity = nil; assistant.publishedResults = nil; assistant.lastTextAt = nil; assistant.streamingPlaceholder = nil
         assistant.turnState = .incomplete; assistant.isStreaming = true
         [TurnKey.why, TurnKey.ambiguous, TurnKey.agent].forEach { assistant.metadata[$0] = nil }
         assistant.metadata["status"] = status

@@ -139,6 +139,10 @@ extension AppStore {
         row.metadata[QuickAckKey.sentence] = sentence
         if waiting {
             row.metadata[QuickAckKey.forwarded] = sentenceFits(sentence, rows: [row], bot: bot) ? "1" : nil
+        } else if let assistant = turn(in: bot)?.assistant,
+                  assistant.metadata[TurnKey.forUser] == row.id.uuidString,
+                  assistant.isStreaming, assistant.content.isEmpty {
+            assistant.streamingPlaceholder = sentence
         }
         objectWillChange.send(); save()
     }
