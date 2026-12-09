@@ -183,7 +183,7 @@ pub(crate) fn remember(db: &Connection, launch: i64, plan: &Plan) -> rusqlite::R
     Ok(())
 }
 
-fn remembered(db: &Connection, launch: i64) -> rusqlite::Result<Option<Plan>> {
+pub(crate) fn remembered(db: &Connection, launch: i64) -> rusqlite::Result<Option<Plan>> {
     db.query_row(
         "SELECT repo,dir,branch FROM helper_worktrees WHERE launch=?1",
         [launch],
@@ -196,6 +196,171 @@ fn remembered(db: &Connection, launch: i64) -> rusqlite::Result<Option<Plan>> {
         },
     )
     .optional()
+}
+
+fn is_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Reads a plain non-symlink file capped at `max_bytes`, returning `None` if missing, symlinked, or too large.
+fn read_plain_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// Joins `rel` onto `base`, verifying none of the intermediate or final segments is a symlink or traversal.
+fn safe_join_under(base: &Path, rel: &str) -> Option<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        cur.push(part);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+/// Resolves `(repo_git_dir, common_git_dir)` for `repo` using plain file metadata only (no symlinks, no subprocesses).
+fn git_dirs(repo: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = repo.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some((dot_git.clone(), dot_git));
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let content = read_plain_file(&dot_git, 4096)?;
+    let raw = content.trim().strip_prefix("gitdir:")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let repo_dir = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        repo.join(raw)
+    };
+    let repo_meta = std::fs::symlink_metadata(&repo_dir).ok()?;
+    if !repo_meta.is_dir() {
+        return None;
+    }
+    let common_dir = if let Some(commondir) = read_plain_file(&repo_dir.join("commondir"), 4096) {
+        let rel = commondir.trim();
+        let candidate = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            repo_dir.join(rel)
+        };
+        if std::fs::symlink_metadata(&candidate)
+            .ok()
+            .is_some_and(|m| m.is_dir())
+        {
+            candidate
+        } else {
+            return None;
+        }
+    } else {
+        repo_dir.clone()
+    };
+    Some((repo_dir, common_dir))
+}
+
+fn resolve_full_ref(common_dir: &Path, full_ref: &str, depth: usize) -> Option<String> {
+    if depth > 5 {
+        return None;
+    }
+    if let Some(path) = safe_join_under(common_dir, full_ref)
+        && let Some(contents) = read_plain_file(&path, 4096)
+    {
+        let trimmed = contents.trim();
+        if let Some(target) = trimmed.strip_prefix("ref:") {
+            return resolve_full_ref(common_dir, target.trim(), depth + 1);
+        }
+        if is_hex_oid(trimmed) {
+            return Some(trimmed.to_ascii_lowercase());
+        }
+    }
+    let packed = read_plain_file(&common_dir.join("packed-refs"), 4 * 1024 * 1024)?;
+    for line in packed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(oid), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if name == full_ref && is_hex_oid(oid) {
+            return Some(oid.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn resolve_head(repo_git_dir: &Path, common_dir: &Path) -> Option<String> {
+    let head = read_plain_file(&repo_git_dir.join("HEAD"), 4096)?;
+    let trimmed = head.trim();
+    if let Some(target) = trimmed.strip_prefix("ref:") {
+        resolve_full_ref(common_dir, target.trim(), 0)
+    } else if is_hex_oid(trimmed) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn resolve_base(repo_git_dir: &Path, common_dir: &Path, base: &str) -> Option<String> {
+    if is_hex_oid(base) {
+        return Some(base.to_ascii_lowercase());
+    }
+    if base == "HEAD" {
+        return resolve_head(repo_git_dir, common_dir);
+    }
+    resolve_full_ref(common_dir, &format!("refs/heads/{base}"), 0)
+        .or_else(|| resolve_full_ref(common_dir, &format!("refs/remotes/origin/{base}"), 0))
+        .or_else(|| resolve_full_ref(common_dir, &format!("refs/remotes/{base}"), 0))
+        .or_else(|| resolve_full_ref(common_dir, &format!("refs/tags/{base}"), 0))
+        .or_else(|| resolve_full_ref(common_dir, base, 0))
+}
+
+/// Whether the remembered worktree for `launch` still exists (non-symlink directory) and its branch
+/// ref points to a commit different from `base` (or the repository's HEAD when `base` is unresolved).
+/// Uses plain symlink-safe file reads only — never spawns any subprocess.
+pub(crate) fn has_commits_on_plan(plan: &Plan, base: &str) -> bool {
+    let path = plan.path();
+    if !std::fs::symlink_metadata(&path)
+        .ok()
+        .is_some_and(|meta| meta.is_dir())
+    {
+        return false;
+    }
+    let Some((repo_git_dir, common_dir)) = git_dirs(&plan.repo) else {
+        return false;
+    };
+    let Some(branch_oid) =
+        resolve_full_ref(&common_dir, &format!("refs/heads/{}", plan.branch), 0)
+    else {
+        return false;
+    };
+    let base_oid = resolve_base(&repo_git_dir, &common_dir, base)
+        .or_else(|| resolve_head(&repo_git_dir, &common_dir));
+    base_oid.is_some_and(|base_oid| branch_oid != base_oid)
+}
+
+/// Whether the `--worktree` helper `launch` still has its worktree directory and has commits on its
+/// branch ahead of `base`.
+pub(crate) fn has_commits(db: &Connection, launch: i64, base: &str) -> bool {
+    let Some(plan) = remembered(db, launch).ok().flatten() else {
+        return false;
+    };
+    has_commits_on_plan(&plan, base)
 }
 
 /// For the parent bot, once the helper launch `launch` has ended: a sentence about its worktree if the folder is
@@ -353,6 +518,57 @@ mod tests {
         std::fs::remove_dir(plan.path()).unwrap();
         std::os::unix::fs::symlink(scratch.path(), plan.path()).unwrap();
         assert_eq!(left_behind(&db, record), None);
+    }
+
+    #[test]
+    fn has_commits_detects_branch_commits_packed_refs_and_rejects_no_commits_or_symlinks() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        let sha_base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sha_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        std::fs::create_dir_all(repo.join(".git/refs/heads/helper")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(repo.join(".git/refs/heads/main"), format!("{sha_base}\n")).unwrap();
+
+        let plan = plan(repo.clone(), "coder", "1122334455", None);
+        // 1. Worktree directory absent -> false even if branch ref exists.
+        std::fs::write(
+            repo.join(format!(".git/refs/heads/{}", plan.branch)),
+            format!("{sha_new}\n"),
+        )
+        .unwrap();
+        assert!(!has_commits_on_plan(&plan, "main"));
+
+        // 2. Worktree directory exists and branch differs from main -> true.
+        std::fs::create_dir_all(plan.path()).unwrap();
+        assert!(has_commits_on_plan(&plan, "main"));
+
+        // 3. Branch equals main (no commits made) -> false.
+        std::fs::write(
+            repo.join(format!(".git/refs/heads/{}", plan.branch)),
+            format!("{sha_base}\n"),
+        )
+        .unwrap();
+        assert!(!has_commits_on_plan(&plan, "main"));
+
+        // 4. Packed-refs base resolution works when loose refs/heads/main is removed.
+        std::fs::remove_file(repo.join(".git/refs/heads/main")).unwrap();
+        std::fs::write(
+            repo.join(".git/packed-refs"),
+            format!("# pack-refs with: peeled fully-peeled\n{sha_base} refs/heads/main\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(format!(".git/refs/heads/{}", plan.branch)),
+            format!("{sha_new}\n"),
+        )
+        .unwrap();
+        assert!(has_commits_on_plan(&plan, "main"));
+
+        // 5. Symlink in place of worktree directory is rejected.
+        std::fs::remove_dir(plan.path()).unwrap();
+        std::os::unix::fs::symlink(scratch.path(), plan.path()).unwrap();
+        assert!(!has_commits_on_plan(&plan, "main"));
     }
 
     /// Code outside `#[cfg(test)] mod …` blocks.

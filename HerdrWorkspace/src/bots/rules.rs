@@ -1723,6 +1723,10 @@ pub(crate) fn stop(ctx: &Ctx<'_>, bot: &Bot, why: Why) -> rusqlite::Result<usize
             [&bot.id],
         )?;
         ctx.db.execute(
+            "UPDATE helper_review_chains SET state='skipped' WHERE bot=?1 AND state IN ('pending','running')",
+            [&bot.id],
+        )?;
+        ctx.db.execute(
             "UPDATE bot_outbox SET state='dropped', detail='The bot was stopped.'
              WHERE state='pending' AND id IN (SELECT outbox FROM helper_followups WHERE bot=?1 AND cancelled=1)",
             [&bot.id],

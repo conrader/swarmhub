@@ -91,7 +91,19 @@ pub(crate) fn register(
         if stopped {
             return Ok(Err("This assignment was stopped.".to_owned()));
         }
-        insert_for_launch(ctx.db, task, launch, &bot_id, step)?;
+        let existing_empty: bool = ctx.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM helper_followups WHERE task=?1 AND outbox IS NULL AND cancelled=0 AND instruction='')",
+            [task],
+            |row| row.get(0),
+        )?;
+        if existing_empty {
+            ctx.db.execute(
+                "UPDATE helper_followups SET instruction=?2 WHERE task=?1 AND outbox IS NULL AND cancelled=0 AND instruction=''",
+                params![task, step],
+            )?;
+        } else {
+            insert_for_launch(ctx.db, task, launch, &bot_id, step)?;
+        }
         let (existing, cancelled): (String, bool) = ctx.db.query_row(
             "SELECT instruction, cancelled FROM helper_followups WHERE task=?1",
             [task], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -169,6 +181,115 @@ struct Ready {
     launch: i64,
 }
 
+/// A finished `--worktree --chain-review` coding helper waiting for its automatic 1-pass review helper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingChainReview {
+    pub source_launch: i64,
+    pub source_task: i64,
+    pub bot: String,
+    pub base: String,
+    pub source_name: String,
+    pub source_summary: String,
+    pub instruction: String,
+}
+
+pub(crate) fn pending_chain_reviews(
+    db: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<PendingChainReview>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT source_launch, source_task, bot, base, source_name, source_summary, instruction
+         FROM helper_review_chains
+         WHERE state='pending'
+         ORDER BY source_launch",
+    )?;
+    stmt.query_map([], |row| {
+        Ok(PendingChainReview {
+            source_launch: row.get(0)?,
+            source_task: row.get(1)?,
+            bot: row.get(2)?,
+            base: row.get(3)?,
+            source_name: row.get(4)?,
+            source_summary: row.get(5)?,
+            instruction: row.get(6)?,
+        })
+    })?
+    .collect()
+}
+
+pub(crate) fn mark_chain_review_running(
+    db: &rusqlite::Connection,
+    source_launch: i64,
+    review_launch: i64,
+    review_name: &str,
+) -> rusqlite::Result<bool> {
+    let changed = db.execute(
+        "UPDATE helper_review_chains
+         SET review_launch=?2, review_name=?3, state='running'
+         WHERE source_launch=?1 AND state='pending'",
+        params![source_launch, review_launch, review_name],
+    )?;
+    Ok(changed == 1)
+}
+
+/// If spawning the chained `--review` helper fails, fall back cleanly to delivering the coding
+/// helper's summary and saved `--after` step to the parent bot so nothing is ever lost.
+pub(crate) fn fallback_chain_review_wakeup(
+    ctx: &Ctx<'_>,
+    source_launch: i64,
+    skip_reason: &str,
+) -> rusqlite::Result<bool> {
+    let row: Option<(String, String, String, String, String)> = ctx
+        .db
+        .query_row(
+            "SELECT bot, base, source_name, source_summary, instruction
+             FROM helper_review_chains
+             WHERE source_launch=?1 AND state IN ('pending','running')",
+            [source_launch],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .optional()?;
+    let Some((bot, base, source_name, source_summary, instruction)) = row else {
+        return Ok(false);
+    };
+    ctx.db.execute(
+        "UPDATE helper_review_chains SET state='skipped' WHERE source_launch=?1",
+        [source_launch],
+    )?;
+    let steps = format_saved_step(&instruction);
+    let mut text = format!(
+        "[From SwarmHub] Your helper {source_name} finished its assignment.{steps}\n\nHelper reply (up to 2,000 characters):\n{source_summary}\n\nAutomatic --chain-review against {base} was skipped ({skip_reason}); run `swarmhub-herdr helper start --review {base}` manually before merging."
+    );
+    if let Some(note) = crate::helpers::worktree::left_behind(ctx.db, source_launch) {
+        text = format!("{text}\n\n{note}");
+    }
+    rules::post(
+        ctx,
+        rules::Post {
+            bot: &bot,
+            text: &text,
+            cause: "outcome",
+            ..Default::default()
+        },
+    )?;
+    Ok(true)
+}
+
+fn sanitize_reply(reply: &str) -> String {
+    reply
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+fn format_saved_step(instruction: &str) -> String {
+    let trimmed = instruction.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(" Your saved next step: {trimmed}")
+    }
+}
+
 /// Whether the helper launched as journal row `launch` is a review helper.
 fn is_review(db: &rusqlite::Connection, launch: i64) -> bool {
     db.query_row("SELECT launch_key FROM journal WHERE id=?1", [launch], |row| row.get::<_, String>(0))
@@ -184,7 +305,8 @@ fn has_active_sibling_helpers(
     live: Option<&HashSet<&str>>,
 ) -> rusqlite::Result<bool> {
     let pending_followup: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM helper_followups WHERE bot=?1 AND outbox IS NULL AND cancelled=0)",
+        "SELECT EXISTS(SELECT 1 FROM helper_followups WHERE bot=?1 AND outbox IS NULL AND cancelled=0)
+             OR EXISTS(SELECT 1 FROM helper_review_chains WHERE bot=?1 AND state IN ('pending','running'))",
         [bot],
         |row| row.get(0),
     )?;
@@ -251,14 +373,128 @@ fn stage_with_live(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut staged_by_bot: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     for item in ready {
-        let steps = format!("Your saved next step: {}", item.instruction);
         let name = &item.name;
+        // 1. If this finished helper is a chained `--review` helper, deliver ONE combined wakeup
+        // containing both the coding helper's summary, the review verdict, and the saved --after step.
+        let running_chain: Option<(i64, String, String, String, String)> = ctx
+            .db
+            .query_row(
+                "SELECT source_launch, source_name, source_summary, base, instruction
+                 FROM helper_review_chains
+                 WHERE review_launch=?1 AND state='running'",
+                [item.launch],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()?;
+        if let Some((source_launch, source_name, source_summary, base, chain_instruction)) = running_chain {
+            let effective_instruction = if item.instruction.trim().is_empty() {
+                chain_instruction.as_str()
+            } else {
+                item.instruction.as_str()
+            };
+            let steps = format_saved_step(effective_instruction);
+            let review_section = match &item.answer {
+                Some(reply) => {
+                    let reply = sanitize_reply(reply);
+                    let review_note = match item.source.as_deref() {
+                        Some(crate::helpers::STOPPED_SOURCE) => {
+                            format!("Chained review helper {name} was stopped before giving a final verdict. Last output (up to 2,000 characters):\n{reply}")
+                        }
+                        Some(crate::helpers::CLOSED_SOURCE) => {
+                            format!("Chained review helper {name} closed without a final verdict. Last output (up to 2,000 characters):\n{reply}")
+                        }
+                        _ => format!("Review helper ({name} against {base}) verdict (up to 2,000 characters):\n{reply}"),
+                    };
+                    format!(
+                        "{review_note}\n\nVerify full details before merging with `swarmhub-herdr helper read {name}` (and `swarmhub-herdr helper read {source_name}`)."
+                    )
+                }
+                None => format!(
+                    "Chained review helper {name} closed without a saved verdict. Run `swarmhub-herdr helper read {name}` or run `swarmhub-herdr helper start --review {base}` before merging."
+                ),
+            };
+            let mut text = format!(
+                "[From SwarmHub] Your helper {source_name} finished its assignment and completed automatic --chain-review ({name} against {base}).{steps}\n\nCoding helper ({source_name}) summary (up to 2,000 characters):\n{source_summary}\n\n{review_section}"
+            );
+            if let Some(note) = crate::helpers::worktree::left_behind(ctx.db, source_launch) {
+                text = format!("{text}\n\n{note}");
+            }
+            ctx.db.execute(
+                "UPDATE helper_review_chains SET state='completed' WHERE source_launch=?1",
+                [source_launch],
+            )?;
+            let outbox = rules::post(
+                ctx,
+                rules::Post {
+                    bot: &item.bot,
+                    text: &text,
+                    cause: "outcome",
+                    ..Default::default()
+                },
+            )?;
+            ctx.db.execute(
+                "UPDATE helper_followups SET outbox=?2 WHERE task=?1",
+                params![item.task, outbox],
+            )?;
+            staged_by_bot.entry(item.bot).or_default().push(outbox);
+            continue;
+        }
+
+        // 2. If this finished coding helper was started with `--worktree --chain-review [BASE]`
+        // and finished cleanly WITH commits on its branch, stage a pending chained review WITHOUT
+        // waking the parent bot in between. If it made no commits or failed/stopped without commits,
+        // skip the chained review and wake the parent bot normally.
+        let chain_base: Option<String> = ctx
+            .db
+            .query_row(
+                "SELECT chain_review_base FROM helpers WHERE launch=?1",
+                [item.launch],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(base) = chain_base
+            && let Some(reply) = &item.answer
+            && !matches!(
+                item.source.as_deref(),
+                Some(crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
+            )
+            && crate::helpers::worktree::has_commits(ctx.db, item.launch, &base)
+        {
+            let already_chained: bool = ctx.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM helper_review_chains WHERE source_launch=?1)",
+                [item.launch],
+                |row| row.get(0),
+            )?;
+            if !already_chained {
+                let summary = sanitize_reply(reply);
+                ctx.db.execute(
+                    "INSERT INTO helper_review_chains(
+                        source_launch, source_task, bot, base, source_name, source_summary, instruction, state, created_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+                    params![
+                        item.launch,
+                        item.task,
+                        item.bot,
+                        base,
+                        item.name,
+                        summary,
+                        item.instruction,
+                        ctx.now
+                    ],
+                )?;
+                ctx.db.execute(
+                    "UPDATE helper_followups SET cancelled=1 WHERE task=?1",
+                    [item.task],
+                )?;
+                continue;
+            }
+        }
+
+        let steps = format_saved_step(&item.instruction);
         let text = match &item.answer {
             Some(reply) => {
-                let reply: String = reply
-                    .chars()
-                    .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-                    .collect();
+                let reply = sanitize_reply(reply);
                 let opening = match item.source.as_deref() {
                     Some(crate::helpers::STOPPED_SOURCE) => {
                         format!("Your helper {name} was stopped before it gave a final answer. Its last output is below: check it before you go on.")
@@ -273,13 +509,13 @@ fn stage_with_live(
                 } else {
                     String::new()
                 };
-                format!("[From SwarmHub] {opening} {steps}\n\nHelper reply (up to 2,000 characters):\n{reply}{unverified}")
+                format!("[From SwarmHub] {opening}{steps}\n\nHelper reply (up to 2,000 characters):\n{reply}{unverified}")
             }
             None if item.shared => format!(
-                "[From SwarmHub] Your helper {name} closed without a separate answer to your later message. The answer it gave after that message (already sent to you) may cover it. {steps}"
+                "[From SwarmHub] Your helper {name} closed without a separate answer to your later message. The answer it gave after that message (already sent to you) may cover it.{steps}"
             ),
             None => format!(
-                "[From SwarmHub] Your helper {name} closed without a saved answer to this assignment. Check its result before continuing. {steps}"
+                "[From SwarmHub] Your helper {name} closed without a saved answer to this assignment. Check its result before continuing.{steps}"
             ),
         };
         // A worktree the helper kept, or never removed.
@@ -814,5 +1050,263 @@ mod tests {
         assert_eq!(merged_all.len(), 2);
         assert!(merged_all[0].text.contains("H2 DONE"));
         assert!(merged_all[1].text.contains("H3 DONE"));
+    }
+
+    fn setup_chain_repo(
+        scratch: &tempfile::TempDir,
+        branch: &str,
+        dir: &str,
+        base_sha: &str,
+        branch_sha: &str,
+        create_worktree_dir: bool,
+    ) -> std::path::PathBuf {
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git/refs/heads")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(repo.join(".git/refs/heads/main"), format!("{base_sha}\n")).unwrap();
+        let branch_ref = repo.join(".git/refs/heads").join(branch);
+        if let Some(parent) = branch_ref.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&branch_ref, format!("{branch_sha}\n")).unwrap();
+        if create_worktree_dir {
+            std::fs::create_dir_all(repo.join(".swarmhub-worktrees").join(dir)).unwrap();
+        }
+        repo
+    }
+
+    #[test]
+    fn chain_review_helper_with_commits_defers_parent_wakeup_until_review_completes_then_delivers_combined() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let sha_base = "1111111111111111111111111111111111111111";
+        let sha_commit = "2222222222222222222222222222222222222222";
+        let branch = "helper/coder-child1";
+        let dir = "coder-child1";
+        let repo = setup_chain_repo(&scratch, branch, dir, sha_base, sha_commit, true);
+
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Jarvis','jarvis',1,1);
+                 INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                      (1,'parent-key','core','t1',1,'jarvis','task','sent','parent work',1),
+                      (2,'child1-key','core','t2',2,'coder-t1','task','sent','implement feature X',2);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review,chain_review_base)
+                      VALUES(2,'parent-key','coder','medium','claude','sonnet',0,'main');",
+            )
+            .unwrap();
+            crate::helpers::worktree::remember(
+                &db,
+                2,
+                &crate::helpers::worktree::Plan {
+                    repo: repo.clone(),
+                    dir: dir.into(),
+                    branch: branch.into(),
+                },
+            )
+            .unwrap();
+            insert_for_launch(&db, 2, 2, "owner", "Merge branch if review PASS").unwrap();
+            // Coding helper finishes cleanly with a summary.
+            db.execute(
+                "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+                 VALUES('core','child1-key','coder-t1','reply','received','Implemented feature X and added tests.',3)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Step 1: Staging the coding helper queues `helper_review_chains` WITHOUT waking parent bot!
+        let set = crate::bots::Settings::default();
+        let woke = crate::bots::testing::at(&history, 100, &set, |ctx| {
+            stage_with_live(ctx, "core", "[]", None)
+        });
+        assert!(!woke, "parent bot must NOT be woken before chained review finishes");
+        {
+            let db = history.db().unwrap();
+            let outbox_count: i64 = db
+                .query_row("SELECT count(*) FROM bot_outbox WHERE bot='owner'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(outbox_count, 0, "bot_outbox must stay empty while chained review runs");
+            let chains = pending_chain_reviews(&db).unwrap();
+            assert_eq!(chains.len(), 1);
+            assert_eq!(chains[0].source_launch, 2);
+            assert_eq!(chains[0].base, "main");
+            assert_eq!(chains[0].source_name, "coder");
+            assert_eq!(chains[0].source_summary, "Implemented feature X and added tests.");
+            assert_eq!(chains[0].instruction, "Merge branch if review PASS");
+        }
+
+        // Step 2: Simulate spawned chained review helper completing with a PASS verdict.
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                      (3,'review-key','core','t3',4,'review-2-t1','task','sent','review worktree',4);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review)
+                      VALUES(3,'parent-key','review-2','easy','codex','gpt-5',1);",
+            )
+            .unwrap();
+            insert_for_launch(&db, 3, 3, "owner", "Merge branch if review PASS").unwrap();
+            assert!(mark_chain_review_running(&db, 2, 3, "review-2").unwrap());
+            db.execute(
+                "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+                 VALUES('core','review-key','review-2-t1','reply','received','PASS: Clean implementation and solid tests.',5)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Step 3: Staging the review helper delivers ONE combined wakeup with both coding summary,
+        // review verdict, saved --after next step, and worktree note!
+        let woke = crate::bots::testing::at(&history, 200, &set, |ctx| {
+            stage_with_live(ctx, "core", "[]", None)
+        });
+        assert!(woke);
+        let db = history.db().unwrap();
+        let texts: Vec<String> = db
+            .prepare("SELECT text FROM bot_outbox WHERE bot='owner' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(texts.len(), 1, "must deliver exactly ONE combined wakeup");
+        let combined = &texts[0];
+        assert!(combined.contains("Implemented feature X and added tests."), "{combined}");
+        assert!(combined.contains("PASS: Clean implementation and solid tests."), "{combined}");
+        assert!(combined.contains("Your saved next step: Merge branch if review PASS"), "{combined}");
+        assert!(combined.contains(branch), "{combined}");
+        let chain_state: String = db
+            .query_row(
+                "SELECT state FROM helper_review_chains WHERE source_launch=2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(chain_state, "completed");
+    }
+
+    #[test]
+    fn chain_review_skips_review_and_wakes_parent_normally_when_no_commits_or_stopped() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let sha_same = "3333333333333333333333333333333333333333";
+        let sha_diff = "4444444444444444444444444444444444444444";
+
+        // Case A: worktree exists, but branch SHA == main SHA (zero commits).
+        let repo_no_commits = setup_chain_repo(&scratch, "helper/nocommit-a", "nocommit-a", sha_same, sha_same, true);
+        // Case B: helper stopped without finishing cleanly (even if branch has commits).
+        let repo_stopped_dir = scratch.path().join("repo2");
+        std::fs::create_dir_all(repo_stopped_dir.join(".git/refs/heads/helper")).unwrap();
+        std::fs::write(repo_stopped_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(repo_stopped_dir.join(".git/refs/heads/main"), format!("{sha_same}\n")).unwrap();
+        std::fs::write(repo_stopped_dir.join(".git/refs/heads/helper/stopped-b"), format!("{sha_diff}\n")).unwrap();
+        std::fs::create_dir_all(repo_stopped_dir.join(".swarmhub-worktrees/stopped-b")).unwrap();
+
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Jarvis','jarvis',1,1);
+                 INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                      (1,'parent-key','core','t1',1,'jarvis','task','sent','parent work',1),
+                      (2,'nocommit-key','core','t2',2,'nocommit-t1','task','sent','investigate',2),
+                      (3,'stopped-key','core','t3',3,'stopped-t1','task','sent','wip',3);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review,chain_review_base) VALUES
+                      (2,'parent-key','nocommit','easy','claude','sonnet',0,'main'),
+                      (3,'parent-key','stopped','easy','claude','sonnet',0,'main');",
+            )
+            .unwrap();
+            crate::helpers::worktree::remember(
+                &db,
+                2,
+                &crate::helpers::worktree::Plan {
+                    repo: repo_no_commits,
+                    dir: "nocommit-a".into(),
+                    branch: "helper/nocommit-a".into(),
+                },
+            )
+            .unwrap();
+            crate::helpers::worktree::remember(
+                &db,
+                3,
+                &crate::helpers::worktree::Plan {
+                    repo: repo_stopped_dir,
+                    dir: "stopped-b".into(),
+                    branch: "helper/stopped-b".into(),
+                },
+            )
+            .unwrap();
+            insert_for_launch(&db, 2, 2, "owner", "Check findings").unwrap();
+            insert_for_launch(&db, 3, 3, "owner", "Inspect partial work").unwrap();
+            db.execute(
+                "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+                 VALUES('core','nocommit-key','nocommit-t1','reply','received','No code change needed.',4)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,detail,at_ms)
+                 VALUES('core','stopped-key','stopped-t1','reply','received','Partial log output',?1,5)",
+                [crate::helpers::STOPPED_SOURCE],
+            )
+            .unwrap();
+        }
+
+        let set = crate::bots::Settings::default();
+        let woke = crate::bots::testing::at(&history, 100, &set, |ctx| {
+            stage_with_live(ctx, "core", "[]", None)
+        });
+        assert!(woke);
+
+        let db = history.db().unwrap();
+        assert!(pending_chain_reviews(&db).unwrap().is_empty(), "neither case may queue a chained review");
+        let texts: Vec<String> = db
+            .prepare("SELECT text FROM bot_outbox WHERE bot='owner' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].contains("No code change needed.") && texts[0].contains("Check findings"), "{}", texts[0]);
+        assert!(texts[1].contains("was stopped before it gave a final answer") && texts[1].contains("Inspect partial work"), "{}", texts[1]);
+    }
+
+    #[test]
+    fn chain_review_spawn_failure_falls_back_to_waking_parent_with_coding_summary() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Jarvis','jarvis',1,1);
+             INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                  (1,'parent-key','core','t1',1,'jarvis','task','sent','parent work',1),
+                  (2,'child-key','core','t2',2,'coder-t1','task','sent','code task',2);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review,chain_review_base)
+                  VALUES(2,'parent-key','coder','medium','claude','sonnet',0,'main');
+             INSERT INTO helper_review_chains(source_launch,source_task,bot,base,source_name,source_summary,instruction,state,created_ms)
+                  VALUES(2,2,'owner','main','coder','Done coding!','Merge when ready','pending',10);",
+        )
+        .unwrap();
+        drop(db);
+
+        let set = crate::bots::Settings::default();
+        let woke = crate::bots::testing::at(&history, 50, &set, |ctx| {
+            fallback_chain_review_wakeup(ctx, 2, "no alternate AI provider available")
+        });
+        assert!(woke);
+
+        let db = history.db().unwrap();
+        let state: String = db
+            .query_row("SELECT state FROM helper_review_chains WHERE source_launch=2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "skipped");
+        let text: String = db
+            .query_row("SELECT text FROM bot_outbox WHERE bot='owner'", [], |r| r.get(0))
+            .unwrap();
+        assert!(text.contains("Done coding!"), "{text}");
+        assert!(text.contains("Merge when ready"), "{text}");
+        assert!(text.contains("no alternate AI provider available"), "{text}");
     }
 }

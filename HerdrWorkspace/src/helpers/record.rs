@@ -235,6 +235,19 @@ pub(super) fn admit(
     live: &HashSet<&str>,
     wanted: &Wanted<'_>,
 ) -> Result<Result<Admitted, String>, StoreError> {
+    admit_with_options(db, policy, live, wanted, wanted.review_check.is_some(), None)
+}
+
+/// Like `admit`, with explicit `is_review` (used for automatic `--chain-review` helpers that review a
+/// worktree directly) and optional persisted `chain_review_base`.
+pub(super) fn admit_with_options(
+    db: &mut Connection,
+    policy: &Policy,
+    live: &HashSet<&str>,
+    wanted: &Wanted<'_>,
+    is_review: bool,
+    chain_review_base: Option<&str>,
+) -> Result<Result<Admitted, String>, StoreError> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mine: Vec<(String, String, String)> = tx
         .prepare(
@@ -253,7 +266,6 @@ pub(super) fn admit(
     if let Err(refusal) = policy.admit(running.len()) {
         return Ok(Err(refusal));
     }
-    let is_review = wanted.review_check.is_some();
     let name = match wanted.name {
         Some(name) => name.to_owned(),
         None if is_review => format!("review-{}", mine.len() + 1),
@@ -277,7 +289,8 @@ pub(super) fn admit(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     tx.execute(
-        "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model,is_review) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model,is_review,chain_review_base)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
             record,
             wanted.parent_key,
@@ -285,12 +298,13 @@ pub(super) fn admit(
             wanted.difficulty.name(),
             wanted.template,
             wanted.model,
-            i64::from(is_review)
+            i64::from(is_review),
+            chain_review_base
         ],
     )?;
     if let Some((fingerprint, folder)) = wanted.review_check {
         super::save_check(&tx, &key, fingerprint, folder)?;
-    } else {
+    } else if !is_review {
         // Zero-token automatic todo tracking for non-review helpers; never abort helper admission on tracking failure.
         if let Err(err) = crate::bots::todos::on_helper_started(&tx, wanted.parent_key, record, &name, wanted.task, at) {
             eprintln!("swarmhub-herdr: helper todo tracking failed: {err}");
