@@ -781,3 +781,300 @@ private func closedLoopbackPort() -> Int? {
     #expect(keysModel.totp.isEmpty)
     #expect(keysModel.codes.isEmpty)
 }
+
+// MARK: Full-window expand, Escape collapse, and rendering optimizations
+
+@MainActor @Test func expandedBrowserBoxStateTransitionsAndHolderGuards() {
+    let store = AppStore(persistenceEnabled: false)
+    let server = HerdrServer(id: "srv-1", name: "Studio", kind: .local, address: "")
+    let botA = UUID()
+    let botB = UUID()
+    let reqA = BrowserBoxWindowRequest(server: server, bot: botA, botName: "Jarvis")
+    let reqB = BrowserBoxWindowRequest(server: server, bot: botB, botName: "Apex")
+
+    #expect(store.expandedBrowserBox == nil)
+
+    // Expand and collapse cleanly.
+    store.expandBrowserBox(reqA)
+    #expect(store.expandedBrowserBox == reqA)
+    store.collapseBrowserBox()
+    #expect(store.expandedBrowserBox == nil)
+
+    // Toggle expands then collapses.
+    store.toggleExpandedBrowserBox(reqA)
+    #expect(store.expandedBrowserBox == reqA)
+    store.toggleExpandedBrowserBox(reqA)
+    #expect(store.expandedBrowserBox == nil)
+
+    // Ignored when a floating window is already open for that bot.
+    store.browserBoxWindows.insert(botA)
+    store.expandBrowserBox(reqA)
+    #expect(store.expandedBrowserBox == nil)
+    store.browserBoxWindows.remove(botA)
+
+    // Expanding succeeds again once floating window closes, and switching holder auto-collapses.
+    store.expandBrowserBox(reqA)
+    #expect(store.expandedBrowserBox == reqA)
+    store.browserBoxBots[server.id] = .bot(botB.uuidString.lowercased())
+    #expect(store.expandedBrowserBox == nil)
+
+    // Switching to another bot request directly replaces cleanly.
+    store.browserBoxBots[server.id] = .everyBot
+    store.expandBrowserBox(reqA)
+    store.toggleExpandedBrowserBox(reqB)
+    #expect(store.expandedBrowserBox == reqB)
+}
+
+@MainActor @Test func canvasDoubleClickExpandsOnlyWhenWatchingAndNeverInTakeControl() throws {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    var toggles = 0
+    viewer.onCanvasDoubleClick = { toggles += 1 }
+
+    func mouseDown(clicks: Int, flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 40, y: 40),
+            modifierFlags: flags,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: clicks,
+            pressure: 1
+        ))
+    }
+
+    // Watching mode: single click ignored, modified double-click ignored, plain double-click toggles expand.
+    viewer.received(["event": "ready"])
+    viewer.received(["event": "connect", "control": false])
+    #expect(!viewer.handleCanvasMouseDown(try mouseDown(clicks: 1)))
+    #expect(!viewer.handleCanvasMouseDown(try mouseDown(clicks: 2, flags: .command)))
+    #expect(!viewer.handleCanvasMouseDown(try mouseDown(clicks: 2, flags: .shift)))
+    #expect(toggles == 0)
+
+    #expect(viewer.handleCanvasMouseDown(try mouseDown(clicks: 2)))
+    #expect(toggles == 1)
+    // Link remains watching (double-click never switches into Take Control).
+    #expect(viewer.link == .watching)
+
+    // Take Control mode: double-click MUST pass through to remote webpage for word selection.
+    viewer.received(["event": "connect", "control": true])
+    #expect(viewer.link == .controlling)
+    #expect(!viewer.handleCanvasMouseDown(try mouseDown(clicks: 2)))
+    #expect(toggles == 1)
+
+    // Returning to watching re-enables double-click expand/collapse.
+    viewer.received(["event": "connect", "control": false])
+    #expect(viewer.handleCanvasMouseDown(try mouseDown(clicks: 2)))
+    #expect(toggles == 2)
+}
+
+@MainActor @Test func escapeMonitorCollapsesExpandedOverlayAndRestoresFocus() throws {
+    _ = NSApplication.shared
+
+    func keyDown(keyCode: UInt16, chars: String = "", flags: NSEvent.ModifierFlags = [], windowNumber: Int) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: flags,
+            timestamp: 0,
+            windowNumber: windowNumber,
+            context: nil,
+            characters: chars,
+            charactersIgnoringModifiers: chars,
+            isARepeat: false,
+            keyCode: keyCode
+        ))
+    }
+
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+    )
+    let otherWindow = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+    )
+    let container = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+    let composer = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 40))
+    let overlayButton = NSButton(frame: NSRect(x: 0, y: 60, width: 100, height: 30))
+    container.addSubview(composer)
+    container.addSubview(overlayButton)
+    window.contentView = container
+
+    // Focus starts on the chat composer before expanding.
+    #expect(window.makeFirstResponder(composer))
+    #expect(window.firstResponder === composer)
+
+    var collapsed = 0
+    let monitor = BrowserBoxExpandEscapeMonitor()
+    monitor.attach(to: window) { collapsed += 1 }
+
+    // Simulate focus moving inside the overlay.
+    window.makeFirstResponder(overlayButton)
+    #expect(window.firstResponder === overlayButton)
+
+    // Non-Escape key passes through.
+    let letter = try keyDown(keyCode: 0, chars: "a", windowNumber: window.windowNumber)
+    #expect(monitor.handleKeyDown(letter) === letter)
+    #expect(collapsed == 0)
+
+    // Modified Escape (Cmd+Esc) passes through.
+    let cmdEsc = try keyDown(keyCode: BrowserBoxExpandEscapeMonitor.escapeKeyCode, flags: .command, windowNumber: window.windowNumber)
+    #expect(monitor.handleKeyDown(cmdEsc) === cmdEsc)
+    #expect(collapsed == 0)
+
+    // Escape in another window passes through.
+    let otherEsc = try keyDown(keyCode: BrowserBoxExpandEscapeMonitor.escapeKeyCode, windowNumber: otherWindow.windowNumber)
+    #expect(monitor.handleKeyDown(otherEsc) === otherEsc)
+    #expect(collapsed == 0)
+
+    // Plain Escape on the overlay's window is consumed, triggers collapse, and restores composer focus cleanly.
+    let esc = try keyDown(keyCode: BrowserBoxExpandEscapeMonitor.escapeKeyCode, windowNumber: window.windowNumber)
+    #expect(monitor.handleKeyDown(esc) == nil)
+    #expect(collapsed == 1)
+    #expect(window.firstResponder === composer)
+}
+
+@MainActor @Test func reparentingLiveWebViewBetweenInspectorAndOverlayTriggersRefitWithoutReconnect() {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    var scripts: [String] = []
+    viewer.evaluateJS = { scripts.append($0) }
+    viewer.received(["event": "ready"])
+
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+    )
+    let root = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+    let inspectorHost = BrowserBoxScreenHost(frame: NSRect(x: 840, y: 400, width: 340, height: 212))
+    let overlayHost = BrowserBoxScreenHost(frame: NSRect(x: 20, y: 40, width: 1160, height: 725))
+    root.addSubview(inspectorHost)
+    window.contentView = root
+
+    // Initial mount in inspector.
+    inspectorHost.attach(viewer.webView)
+    #expect(viewer.webView.superview === inspectorHost)
+    #expect(viewer.webView.frame == inspectorHost.bounds)
+
+    // Expand into full-window overlay in the same NSWindow: exact same live webView reparents and refits.
+    scripts.removeAll()
+    root.addSubview(overlayHost)
+    overlayHost.attach(viewer.webView)
+    #expect(viewer.webView.superview === overlayHost)
+    #expect(viewer.webView.frame == overlayHost.bounds)
+    #expect(scripts.contains { $0.contains("swarmBox.refit") })
+
+    // Collapse back to inspector: exact same live webView moves back and refits.
+    scripts.removeAll()
+    overlayHost.removeFromSuperview()
+    inspectorHost.attach(viewer.webView)
+    #expect(viewer.webView.superview === inspectorHost)
+    #expect(viewer.webView.frame == inspectorHost.bounds)
+    #expect(scripts.contains { $0.contains("swarmBox.refit") })
+}
+
+@Test func viewerWiresRenderingOptimizationsAndContinuousUpdatesPause() throws {
+    let page = try String(contentsOf: repoRoot.appending(path: "Resources/BrowserBox/viewer.html"), encoding: .utf8)
+    #expect(page.contains("createImageBitmap"))
+    #expect(page.contains("requestAnimationFrame"))
+    #expect(page.contains("enableContinuousUpdates"))
+    #expect(page.contains("function refit()"))
+    #expect(page.contains("current.qualityLevel = 6"))
+}
+
+@MainActor @Test func viewerRuntimeCoalescesFlipsRefitsAndPausesContinuousUpdates() async throws {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    let listener = try #require(closedLoopbackPort())
+    viewer.show(path: goodTicket, control: false, connection: URL(string: "http://127.0.0.1:\(listener)")!)
+    let deadline = Date().addingTimeInterval(10)
+    var ready = false
+    while Date() < deadline {
+        if (try? await viewer.webView.evaluateJavaScript("typeof window.swarmBox === 'object'") as? Bool) == true {
+            ready = true
+            break
+        }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(ready)
+
+    let result = try await viewer.webView.evaluateJavaScript("""
+    (() => {
+      const cuCalls = [];
+      const fbuCalls = [];
+      let rafQueued = [];
+      let flipCount = 0;
+      let scaleCount = 0;
+      const origRAF = window.requestAnimationFrame;
+      window.requestAnimationFrame = (cb) => { rafQueued.push(cb); return rafQueued.length; };
+      try {
+        let createdDisplay = null;
+        window.RFB = function(target) {
+          this._rfbConnectionState = 'connected';
+          this._supportsContinuousUpdates = true;
+          this._enabledContinuousUpdates = true;
+          this._fbWidth = 1280;
+          this._fbHeight = 800;
+          this._sock = {};
+          this._display = {
+            _renderQ: [],
+            _renderQPush(a) { this._renderQ.push(a); },
+            _scanRenderQ() {},
+            imageRect() {},
+            flip() { flipCount++; }
+          };
+          createdDisplay = this._display;
+          this._updateClip = () => {};
+          this._updateScale = () => { scaleCount++; };
+          this._saveExpectedClientSize = () => {};
+          this.addEventListener = () => {};
+          this.disconnect = () => {};
+        };
+        window.RFB.messages = {
+          enableContinuousUpdates(_sock, enabled, x, y, w, h) { cuCalls.push({ enabled, w, h }); },
+          fbUpdateRequest(_sock, inc, x, y, w, h) { fbuCalls.push({ inc, w, h }); }
+        };
+        window.swarmBox.connect('/desktop/session/' + 'B'.repeat(43), false);
+        const refitOk = window.swarmBox.refit();
+        // First flip presents immediately; three subsequent bursts coalesce into a single rAF blit.
+        createdDisplay.flip();
+        const afterFirst = flipCount;
+        createdDisplay.flip();
+        createdDisplay.flip();
+        createdDisplay.flip();
+        const beforeRaf = flipCount;
+        const queuedCount = rafQueued.length;
+        while (rafQueued.length) rafQueued.shift()();
+        const afterRaf = flipCount;
+        window.swarmBox.pause(true);
+        window.swarmBox.pause(false);
+        return { refitOk, scaleCount, afterFirst, beforeRaf, queuedCount, afterRaf, cuCalls, fbuCalls };
+      } finally {
+        window.requestAnimationFrame = origRAF;
+      }
+    })()
+    """) as? [String: Any]
+
+    #expect(result?["refitOk"] as? Bool == true)
+    #expect((result?["scaleCount"] as? Int ?? 0) >= 1)
+    #expect(result?["afterFirst"] as? Int == 1)
+    #expect(result?["beforeRaf"] as? Int == 1)
+    #expect(result?["queuedCount"] as? Int == 1)
+    #expect(result?["afterRaf"] as? Int == 2)
+    let cuCalls = result?["cuCalls"] as? [[String: Any]] ?? []
+    #expect(cuCalls.count == 2)
+    #expect(cuCalls[0]["enabled"] as? Bool == false)
+    #expect(cuCalls[1]["enabled"] as? Bool == true)
+    let fbuCalls = result?["fbuCalls"] as? [[String: Any]] ?? []
+    #expect(fbuCalls.count == 1)
+    #expect(fbuCalls[0]["inc"] as? Bool == true)
+}

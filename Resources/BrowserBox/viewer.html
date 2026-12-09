@@ -3,10 +3,11 @@
 <head>
 <meta charset="utf-8">
 <style>
-html, body { margin: 0; height: 100%; background: #1d1d1f; overflow: hidden; }
+html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
 #screen { position: relative; width: 100%; height: 100%; }
-#screen > div { position: absolute; inset: 0; }
+#screen > div { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
 #screen > div.next { visibility: hidden; }
+#screen canvas { display: block; will-change: transform; transform: translateZ(0); }
 .click-ripple {
   position: fixed;
   top: 0;
@@ -55,9 +56,91 @@ html, body { margin: 0; height: 100%; background: #1d1d1f; overflow: hidden; }
   // connection behind the current picture and swaps only once it has drawn, so the screen never goes blank.
   const SWAP_AFTER_MS = 300;
   let layer = null;
+  let isPaused = false;
+
+  // Off-main-thread JPEG/PNG decoding via createImageBitmap (avoids main-thread base64 encoding + DOM Image
+  // stalls in noVNC Display.imageRect) plus requestAnimationFrame coalescing on Display.flip so rapid dirty-rect
+  // bursts present once per display vsync.
+  function optimizeDisplay(display) {
+    const state = { disposed: false, flipRaf: null, hasFlipped: false };
+    if (!display) return state;
+
+    if (typeof display.imageRect === "function" && typeof createImageBitmap === "function") {
+      display.imageRect = function (x, y, width, height, mime, arr) {
+        if (width === 0 || height === 0 || state.disposed) return;
+        // Copy synchronously from Websock's shared receive buffer into an immutable Blob, then decode off-thread.
+        const blob = new Blob([arr], { type: mime });
+        const frame = { ready: false, frame: null, promise: null };
+        frame.promise = createImageBitmap(blob).then(
+          (bitmap) => {
+            if (state.disposed) {
+              try { bitmap.close(); } catch (_) {}
+              frame.frame = null;
+              frame.ready = true;
+              return;
+            }
+            frame.frame = bitmap;
+            frame.ready = true;
+          },
+          () => {
+            frame.frame = null;
+            frame.ready = true;
+          }
+        );
+        display._renderQPush({ type: "frame", frame, x, y, width, height });
+      };
+
+      if (typeof display._scanRenderQ === "function") {
+        const origScan = display._scanRenderQ.bind(display);
+        display._scanRenderQ = function () {
+          while (display._renderQ && display._renderQ.length > 0) {
+            const head = display._renderQ[0];
+            if (head.type === "frame" && head.frame && head.frame.ready && !head.frame.frame) {
+              display._renderQ.shift();
+              continue;
+            }
+            break;
+          }
+          return origScan();
+        };
+      }
+    }
+
+    if (typeof display.flip === "function" && typeof window.requestAnimationFrame === "function") {
+      const origFlip = display.flip.bind(display);
+      display.flip = function (fromQueue) {
+        if (display._renderQ && display._renderQ.length !== 0 && !fromQueue) {
+          display._renderQPush({ type: "flip" });
+          return;
+        }
+        if (state.disposed) return;
+        // Present the very first frame immediately; coalesce subsequent bursts onto the display vsync.
+        if (!state.hasFlipped) {
+          state.hasFlipped = true;
+          origFlip(true);
+          return;
+        }
+        if (state.flipRaf === null) {
+          state.flipRaf = window.requestAnimationFrame(() => {
+            state.flipRaf = null;
+            if (!state.disposed) origFlip(true);
+          });
+        }
+      };
+    }
+
+    return state;
+  }
 
   function drop(old) {
     if (!old) return;
+    if (old.perf) {
+      old.perf.disposed = true;
+      if (old.perf.flipRaf !== null) {
+        try { window.cancelAnimationFrame(old.perf.flipRaf); } catch (_) {}
+        old.perf.flipRaf = null;
+      }
+    }
     try { old.rfb.disconnect(); } catch (e) {}
     old.element.remove();
   }
@@ -68,6 +151,30 @@ html, body { margin: 0; height: 100%; background: #1d1d1f; overflow: hidden; }
     rfb = null;
     drop(current);
     screen.replaceChildren();
+  }
+
+  function syncContinuousUpdates(target, paused) {
+    if (!target || target._rfbConnectionState !== "connected" || !target._supportsContinuousUpdates) return;
+    if (!window.RFB || !window.RFB.messages || typeof window.RFB.messages.enableContinuousUpdates !== "function") return;
+    const w = target._fbWidth || 0;
+    const h = target._fbHeight || 0;
+    if (w <= 0 || h <= 0) return;
+    try {
+      if (paused) {
+        if (target._enabledContinuousUpdates) {
+          target._enabledContinuousUpdates = false;
+          window.RFB.messages.enableContinuousUpdates(target._sock, false, 0, 0, w, h);
+        }
+      } else {
+        if (!target._enabledContinuousUpdates) {
+          target._enabledContinuousUpdates = true;
+          window.RFB.messages.enableContinuousUpdates(target._sock, true, 0, 0, w, h);
+          if (typeof window.RFB.messages.fbUpdateRequest === "function") {
+            window.RFB.messages.fbUpdateRequest(target._sock, true, 0, 0, w, h);
+          }
+        }
+      }
+    } catch (_) {}
   }
 
   function connect(path, control) {
@@ -89,12 +196,13 @@ html, body { margin: 0; height: 100%; background: #1d1d1f; overflow: hidden; }
       post({event: "error", detail: "The screen could not be opened."});
       return;
     }
-    const next = {rfb: current, element};
+    const perf = optimizeDisplay(current._display);
+    const next = {rfb: current, element, perf};
     current.viewOnly = !control;
     current.scaleViewport = true;
     current.resizeSession = false;
     current.focusOnClick = !!control;
-    current.qualityLevel = 5;
+    current.qualityLevel = 6;
     current.compressionLevel = 1;
     current.addEventListener("connect", () => {
       if (rfb !== current) return;
@@ -102,6 +210,7 @@ html, body { margin: 0; height: 100%; background: #1d1d1f; overflow: hidden; }
         if (rfb !== current) return;
         element.className = "";
         if (layer !== next) { drop(layer); layer = next; }
+        if (isPaused) syncContinuousUpdates(current, true);
         post({event: "connect", control: !!control});
         if (control) current.focus();
       };
@@ -109,7 +218,19 @@ html, body { margin: 0; height: 100%; background: #1d1d1f; overflow: hidden; }
       if (shown) setTimeout(swap, SWAP_AFTER_MS); else { layer = next; swap(); }
     });
     current.addEventListener("disconnect", (e) => {
-      if (rfb !== current) { if (layer === next) layer = null; element.remove(); return; }
+      if (rfb !== current) {
+        if (perf) perf.disposed = true;
+        if (layer === next) layer = null;
+        element.remove();
+        return;
+      }
+      if (perf) {
+        perf.disposed = true;
+        if (perf.flipRaf !== null) {
+          try { window.cancelAnimationFrame(perf.flipRaf); } catch (_) {}
+          perf.flipRaf = null;
+        }
+      }
       rfb = null;
       if (layer === next) layer = null;
       post({event: "disconnect", clean: !!(e.detail && e.detail.clean)});
@@ -122,10 +243,22 @@ html, body { margin: 0; height: 100%; background: #1d1d1f; overflow: hidden; }
     });
   }
 
-  // No view shows the screen (the person reads another chat): stop painting it. The connection stays, so the last
-  // picture is back at once; noVNC asks for the next picture only after it handled the last one.
+  // No view shows the screen (the person reads another chat): stop painting it and pause TigerVNC
+  // ContinuousUpdates so hidden tabs do not burn CPU or bandwidth while keeping the live session open.
   function pause(paused) {
-    screen.style.visibility = paused ? "hidden" : "";
+    isPaused = !!paused;
+    screen.style.visibility = isPaused ? "hidden" : "";
+    syncContinuousUpdates(rfb, isPaused);
+  }
+
+  // Synchronously recalculate noVNC viewport scale & pointer mapping right after Swift reparents the
+  // live WKWebView between the inspector pane and the full-window overlay.
+  function refit() {
+    if (!rfb || typeof rfb._updateScale !== "function") return false;
+    if (typeof rfb._updateClip === "function") rfb._updateClip();
+    rfb._updateScale();
+    if (typeof rfb._saveExpectedClientSize === "function") rfb._saveExpectedClientSize();
+    return true;
   }
 
   function pasteText(text) {
@@ -201,7 +334,7 @@ html, body { margin: 0; height: 100%; background: #1d1d1f; overflow: hidden; }
     setTimeout(() => ring.remove(), 460);
   }, { passive: true });
 
-  window.swarmBox = {connect, disconnect, pause, pasteText, sendCtrlShortcut, pasteAndTrigger};
+  window.swarmBox = {connect, disconnect, pause, refit, pasteText, sendCtrlShortcut, pasteAndTrigger};
   // noVNC finishes loading asynchronously (window.swarmRFB, set by the app's injected copy).
   Promise.resolve(window.swarmRFB).then(
     () => typeof window.RFB === "function" ? post({event: "ready"}) : post({event: "error", detail: "The screen viewer did not load."}),
