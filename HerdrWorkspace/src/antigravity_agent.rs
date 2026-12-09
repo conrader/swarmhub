@@ -1954,6 +1954,198 @@ fn antigravity_conversation_for_launch(
     .flatten()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct HelperBudgetMetrics {
+    pub(crate) llm_calls: u32,
+    pub(crate) context_tokens: i64,
+    pub(crate) consecutive_polls: u32,
+}
+
+fn has_ascii_word(haystack: &str, word: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == word)
+}
+
+fn is_task_log_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains(".system_generated/tasks/")
+        || (lower.contains("task-") && lower.ends_with(".log"))
+}
+
+fn is_polling_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    if has_ascii_word(&lower, "ps") {
+        return true;
+    }
+    if has_ascii_word(&lower, "while") && has_ascii_word(&lower, "sleep") {
+        return true;
+    }
+    let has_log_target = lower.contains(".system_generated/tasks/")
+        || (lower.contains("task-") && lower.contains(".log"));
+    has_log_target
+        && (has_ascii_word(&lower, "grep")
+            || has_ascii_word(&lower, "tail")
+            || has_ascii_word(&lower, "head")
+            || has_ascii_word(&lower, "cat"))
+}
+
+fn is_pure_poll_tool(name: &str, args: &Value, fallback_content: Option<&str>) -> bool {
+    match name {
+        "manage_task" => {
+            let action = args["Action"]
+                .as_str()
+                .or_else(|| args["action"].as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            matches!(action.as_str(), "status" | "list")
+        }
+        "read_file" => {
+            let path = args["Path"]
+                .as_str()
+                .or_else(|| args["path"].as_str())
+                .or_else(|| args["file_path"].as_str())
+                .unwrap_or("");
+            is_task_log_path(path)
+        }
+        "run_command" => {
+            let cmd = args["CommandLine"]
+                .as_str()
+                .or_else(|| args["command_line"].as_str())
+                .or_else(|| args["command"].as_str())
+                .or(fallback_content)
+                .unwrap_or("");
+            is_polling_command(cmd)
+        }
+        _ => false,
+    }
+}
+
+fn parse_budget_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> HelperBudgetMetrics {
+    let mut llm_calls: u32 = 0;
+    let mut context_tokens: i64 = session_usage_ctx.unwrap_or(0).max(0);
+    let mut consecutive_polls: u32 = 0;
+    let mut pending_planner_calls: usize = 0;
+    let mut seen_planner_indices = std::collections::HashSet::new();
+    let mut seen_exec_indices = std::collections::HashSet::new();
+
+    for line in log.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(step) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let step_type = step["type"].as_str().unwrap_or("");
+        match step_type {
+            "USER_INPUT" => {
+                consecutive_polls = 0;
+                pending_planner_calls = 0;
+            }
+            "PLANNER_RESPONSE" => {
+                let is_model = step["source"].as_str().is_none_or(|s| s == "MODEL");
+                let counted = if is_model {
+                    let counted = match step["step_index"].as_u64() {
+                        Some(idx) => seen_planner_indices.insert(idx),
+                        None => true,
+                    };
+                    if counted {
+                        llm_calls = llm_calls.saturating_add(1);
+                    }
+                    if let Some(ctx) = step["context_tokens"].as_i64().filter(|n| *n >= 0) {
+                        context_tokens = context_tokens.max(ctx);
+                    }
+                    let count = |field: &str| step[field].as_i64().filter(|n| *n >= 0);
+                    if let (Some(uncached), Some(output)) =
+                        (count("input_tokens"), count("output_tokens"))
+                    {
+                        let cached = count("cache_read_tokens").unwrap_or(0);
+                        let total = uncached.saturating_add(cached).saturating_add(output);
+                        context_tokens = context_tokens.max(total);
+                    }
+                    counted
+                } else {
+                    true
+                };
+                if counted {
+                    if let Some(calls) = step["tool_calls"].as_array() {
+                        pending_planner_calls = calls.len();
+                        for call in calls {
+                            let name = call["name"]
+                                .as_str()
+                                .or_else(|| call["tool_name"].as_str())
+                                .unwrap_or("");
+                            if is_pure_poll_tool(name, &call["args"], None) {
+                                consecutive_polls = consecutive_polls.saturating_add(1);
+                            } else {
+                                consecutive_polls = 0;
+                            }
+                        }
+                    } else {
+                        pending_planner_calls = 0;
+                    }
+                }
+            }
+            "TOOL_CALL" | "RUN_COMMAND" | "GENERIC" => {
+                let unseen = match step["step_index"].as_u64() {
+                    Some(idx) => seen_exec_indices.insert(idx),
+                    None => true,
+                };
+                if !unseen {
+                    continue;
+                }
+                if pending_planner_calls > 0 {
+                    pending_planner_calls -= 1;
+                    continue;
+                }
+                if let Some(name) = step["name"]
+                    .as_str()
+                    .or_else(|| step["tool_name"].as_str())
+                {
+                    if is_pure_poll_tool(name, &step["args"], step["content"].as_str()) {
+                        consecutive_polls = consecutive_polls.saturating_add(1);
+                    } else {
+                        consecutive_polls = 0;
+                    }
+                } else if step_type == "RUN_COMMAND" {
+                    let cmd = step["content"].as_str().unwrap_or("");
+                    if is_polling_command(cmd) {
+                        consecutive_polls = consecutive_polls.saturating_add(1);
+                    } else {
+                        consecutive_polls = 0;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    HelperBudgetMetrics {
+        llm_calls,
+        context_tokens,
+        consecutive_polls,
+    }
+}
+
+/// Bounded, read-only inspection of an Antigravity helper's `transcript.jsonl` for call count,
+/// context size, and trailing consecutive pure-poll tool calls.
+pub(crate) fn helper_budget_metrics(
+    home: &Path,
+    conversation_id: &str,
+    session_usage_ctx: Option<i64>,
+) -> Option<HelperBudgetMetrics> {
+    let log = compact_path(home, conversation_id)
+        .and_then(|path| Transcript::read(&path, USAGE_LIMIT).ok().flatten());
+    match log {
+        Some(log) => Some(parse_budget_metrics(&log, session_usage_ctx)),
+        None => session_usage_ctx.map(|ctx| HelperBudgetMetrics {
+            llm_calls: 0,
+            context_tokens: ctx.max(0),
+            consecutive_polls: 0,
+        }),
+    }
+}
+
 #[cfg(test)]
 fn sync_live_steps_at(
     history: &history::History,
@@ -3957,5 +4149,59 @@ I started the dev server in the background.\n\
                 "Delayed answer from earlier conversation",
             ]
         );
+    }
+
+    #[test]
+    fn helper_budget_metrics_counts_calls_context_and_consecutive_polls_with_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conv = "11111111-1111-1111-1111-111111111111";
+        let log_dir = tmp
+            .path()
+            .join(".gemini/antigravity-cli/brain")
+            .join(conv)
+            .join(LOGS);
+        fs::create_dir_all(&log_dir).unwrap();
+        let transcript = log_dir.join("transcript.jsonl");
+        let lines = [
+            json!({"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Do task"}),
+            json!({"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":1000,"cache_read_tokens":500,"output_tokens":200,"tool_calls":[
+                {"name":"manage_task","args":{"Action":"status","TaskId":"t1"}},
+                {"name":"read_file","args":{"Path":"/tmp/.system_generated/tasks/t1.log"}},
+                {"name":"run_command","args":{"CommandLine":"tail -n 20 task-123.log"}}
+            ]}),
+            // Non-poll edit_file and normal .log inspection reset consecutive_polls to 0.
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":2000,"output_tokens":300,"tool_calls":[
+                {"name":"edit_file","args":{"Path":"src/lib.rs"}},
+                {"name":"run_command","args":{"CommandLine":"cat build.log && grep err test.log"}}
+            ]}),
+            // Trailing pure polls after the edit, including a matching TOOL_CALL execution step
+            // that must not double-count the PLANNER_RESPONSE tool call.
+            json!({"step_index":4,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":3000,"output_tokens":400,"tool_calls":[
+                {"name":"manage_task","args":{"Action":"list"}},
+                {"name":"run_command","args":{"CommandLine":"ssh host ps aux | grep cargo"}}
+            ]}),
+            json!({"step_index":5,"type":"TOOL_CALL","source":"MODEL","name":"manage_task","args":{"Action":"list"}}),
+            json!({"step_index":6,"type":"RUN_COMMAND","source":"MODEL","status":"RUNNING","content":"ssh host ps aux | grep cargo"}),
+            json!({"step_index":6,"type":"RUN_COMMAND","source":"MODEL","status":"DONE","content":"ssh host ps aux | grep cargo"}),
+            json!({"step_index":7,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":3500,"output_tokens":100,"tool_calls":[
+                {"name":"read_file","args":{"Path":"/var/log/task-99.log"}}
+            ]}),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&transcript, body).unwrap();
+
+        let metrics = helper_budget_metrics(tmp.path(), conv, Some(12_000)).unwrap();
+        assert_eq!(metrics.llm_calls, 4);
+        assert_eq!(metrics.context_tokens, 12_000);
+        assert_eq!(metrics.consecutive_polls, 3);
+
+        // Transcript usage wins when larger than session_usage_ctx.
+        let metrics2 = helper_budget_metrics(tmp.path(), conv, Some(100)).unwrap();
+        assert_eq!(metrics2.context_tokens, 3_600);
     }
 }

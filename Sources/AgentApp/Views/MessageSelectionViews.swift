@@ -94,6 +94,16 @@ import SwiftUI
     func place(_ id: UUID, _ frame: CGRect?) { frames[id] = frame }
     func hoverTranscript(_ inside: Bool) { inTranscript = inside }
 
+    func setPoolActive(_ active: Bool) {
+        cachedWheelTranscriptHit = nil
+        inTranscript = false
+        if active {
+            syncScrollView()
+        } else {
+            characters.cancelTracking()
+        }
+    }
+
     /// Counted: a transcript recreated for another conversation may appear before the old one disappears.
     func install() {
         holders += 1
@@ -160,6 +170,7 @@ import SwiftUI
     /// O(1) bounds check for `.scrollWheel` that avoids calling `NSHostingView.hitTest` at 120 Hz.
     private func isScrollWheelInTranscript(_ event: NSEvent, clip: NSScrollView, in window: NSWindow) -> Bool {
         guard window.attachedSheet == nil,
+              clip.window === window,
               !clip.isHiddenOrHasHiddenAncestor,
               !clip.visibleRect.isEmpty else { return false }
         let isContinuation = (!event.phase.isEmpty && event.phase != .began && event.phase != .mayBegin)

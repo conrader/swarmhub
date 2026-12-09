@@ -206,35 +206,53 @@ impl Workspace {
     }
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Run synchronous CLI commands (especially `update-watch`, which forks via `platform::detach`)
+    // and `service::prepare_run` (which mutates process env) before creating any multi-threaded
+    // Tokio worker pool: calling `fork()` or `setenv()` in a multi-threaded macOS process is UB
+    // and caused detached `update-watch` children to deadlock indefinitely.
+    let mut service_cli = false;
+    let mut async_command: Option<std::ffi::OsString> = None;
     if let Some(command) = std::env::args_os().nth(1) {
         if command == "sign-in" {
             return ai_sign_in::cli();
         }
-        if command == "codex-account" || command == "claude-account" || command == "gemini-account"
+        if command == "codex-account"
+            || command == "claude-account"
+            || command == "gemini-account"
             || command == "antigravity-account"
+            || command == codex_agent::stream::COMMAND
         {
+            async_command = Some(command);
+        } else if command != "service" {
+            return agent::run(&command);
+        } else if std::env::args_os().nth(2).is_none_or(|verb| verb != "run") {
+            service_cli = true;
+        } else {
+            service::prepare_run()?;
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        if let Some(command) = async_command {
+            if command == codex_agent::stream::COMMAND {
+                return codex_agent::stream::run().await;
+            }
             return runtime_account::cli(&command.to_string_lossy()).await;
         }
-        if command == codex_agent::stream::COMMAND {
-            return codex_agent::stream::run().await;
-        }
-        if command != "service" {
-            return agent::run(&command);
-        }
-        // `service run` readies this process and then serves like a server started by hand.
-        if std::env::args_os().nth(2).is_none_or(|verb| verb != "run") {
+        if service_cli {
             return service::cli().await;
         }
-        service::prepare_run()?;
-    }
-    let served = serve().await;
-    // A new version that cannot start gives its place back to the one before it (`update`).
-    if let Err(error) = &served {
-        update::failed_start(&error.to_string());
-    }
-    served
+        let served = serve().await;
+        // A new version that cannot start gives its place back to the one before it (`update`).
+        if let Err(error) = &served {
+            update::failed_start(&error.to_string());
+        }
+        served
+    })
 }
 
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {

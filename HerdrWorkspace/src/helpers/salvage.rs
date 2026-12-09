@@ -59,6 +59,24 @@ pub(crate) fn closed_text(
     text
 }
 
+/// The answer saved for a helper stopped for exceeding its call, context, or polling budget.
+pub(crate) fn budget_text(
+    reason: &str,
+    draft: Option<&str>,
+    screen: Option<&str>,
+    saved: &[String],
+    edited: &[String],
+) -> String {
+    let reason = reason.trim();
+    let mut text = if reason.is_empty() {
+        "Stopped for exceeding helper budget without a final answer — last output:\n\n".to_owned()
+    } else {
+        format!("Stopped for exceeding helper budget ({reason}) — last output:\n\n")
+    };
+    append_body(&mut text, draft, screen, saved, edited);
+    text
+}
+
 fn append_body(
     text: &mut String,
     draft: Option<&str>,
@@ -271,5 +289,23 @@ mod tests {
             .unwrap();
         assert_eq!(saved.0, SOURCE_CLOSED);
         assert!(saved.1.contains("reason: exited, exit code: 1") && saved.1.contains("segfault"));
+    }
+
+    #[test]
+    fn budget_text_formats_reason_and_body() {
+        assert_eq!(
+            budget_text(
+                "hard call limit reached (150/150 calls)",
+                Some("  partial answer  "),
+                Some("ignored screen"),
+                &["OUT.md".into()],
+                &["lib.rs".into()],
+            ),
+            "Stopped for exceeding helper budget (hard call limit reached (150/150 calls)) — last output:\n\npartial answer\n\nFiles it saved: OUT.md\n\nFiles it edited: lib.rs"
+        );
+        assert_eq!(
+            budget_text("   ", None, None, &[], &[]),
+            "Stopped for exceeding helper budget without a final answer — last output:\n\nNothing it wrote could be read."
+        );
     }
 }

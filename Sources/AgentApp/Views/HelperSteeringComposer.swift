@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 struct HelperSteeringComposer: View {
@@ -81,21 +82,94 @@ struct HelperGuidanceCard: View {
     }
 }
 
-/// Observes composer focus requests for one chat without forcing its parent container to subscribe to focus resets.
+/// Observes composer focus requests for one chat via Combine so hidden pooled slots never invalidate
+/// SwiftUI view graphs on unrelated focus changes and revealed slots never miss a focus request if
+/// SwiftUI `.task(id:)` / `.onChange` were skipped across freeze/hide transitions.
 struct ComposerFocusListener: View {
-    private struct Key: Equatable {
-        let chatID: UUID
-        let target: UUID?
+    @MainActor private final class Observer: ObservableObject {
+        private var chatID: UUID?
+        private weak var signal: ComposerFocusSignal?
+        private weak var activeBox: PooledHostActiveBox?
+        private var envHostActive = true
+        private var onMatch: () -> Void = {}
+        private var cancellable: AnyCancellable?
+        private var lastMatchedRevision: UInt64?
+
+        private var isHostActive: Bool { activeBox?.isActive ?? envHostActive }
+
+        func configure(
+            chatID: UUID,
+            signal: ComposerFocusSignal,
+            activeBox: PooledHostActiveBox?,
+            envHostActive: Bool,
+            onMatch: @escaping () -> Void
+        ) {
+            let signalChanged = self.signal !== signal
+            self.chatID = chatID
+            self.signal = signal
+            self.activeBox = activeBox
+            self.envHostActive = envHostActive
+            self.onMatch = onMatch
+
+            if signalChanged {
+                cancellable = signal.requests.sink { [weak self] targetID in
+                    self?.handleRequest(targetID)
+                }
+            }
+            scheduleSyncIfPending()
+        }
+
+        func handleHostActiveChanged(_ active: Bool) {
+            guard active else { return }
+            syncIfPending()
+        }
+
+        private func handleRequest(_ targetID: UUID) {
+            guard targetID == chatID, isHostActive, let signal else { return }
+            lastMatchedRevision = signal.revision
+            onMatch()
+        }
+
+        private func scheduleSyncIfPending() {
+            guard isHostActive,
+                  let signal,
+                  signal.target == chatID,
+                  lastMatchedRevision != signal.revision else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.syncIfPending()
+            }
+        }
+
+        func syncIfPending() {
+            guard isHostActive,
+                  let signal,
+                  signal.target == chatID,
+                  lastMatchedRevision != signal.revision else { return }
+            lastMatchedRevision = signal.revision
+            onMatch()
+        }
     }
+
     let chatID: UUID
-    @ObservedObject var signal: ComposerFocusSignal
+    let signal: ComposerFocusSignal
     let onMatch: () -> Void
+    @Environment(\.pooledHostActive) private var envHostActive
+    @Environment(\.pooledHostActiveBox) private var activeBox
+    @StateObject private var observer = Observer()
 
     var body: some View {
+        let active = activeBox?.isActive ?? envHostActive
+        let _ = observer.configure(
+            chatID: chatID,
+            signal: signal,
+            activeBox: activeBox,
+            envHostActive: envHostActive,
+            onMatch: onMatch
+        )
         Color.clear
-            .task(id: Key(chatID: chatID, target: signal.target)) {
-                guard signal.target == chatID else { return }
-                onMatch()
+            .onAppear { observer.syncIfPending() }
+            .onChange(of: active) { _, next in
+                observer.handleHostActiveChanged(next)
             }
     }
 }

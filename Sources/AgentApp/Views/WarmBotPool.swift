@@ -3,17 +3,31 @@ import Combine
 import SwiftUI
 
 /// Hosting view subclass that skips SwiftUI layout passes while frozen in the warm pool,
-/// avoiding offscreen layout churn and superview invalidation during bot switches.
+/// avoiding offscreen layout churn and superview invalidation during bot switches, and
+/// replays any skipped layout pass once unfrozen.
 @MainActor final class PoolableHostingView: NSHostingView<AnyView> {
     var isSlotFrozen = false
+    private(set) var needsLayoutWhileFrozen = false
 
     override var intrinsicContentSize: CGSize {
         CGSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
     }
 
     override func layout() {
-        guard !isSlotFrozen else { return }
+        guard !isSlotFrozen else {
+            needsLayoutWhileFrozen = true
+            return
+        }
+        needsLayoutWhileFrozen = false
         super.layout()
+    }
+
+    func unfreezeAndRestoreLayout(frameChanged: Bool) {
+        isSlotFrozen = false
+        if needsLayoutWhileFrozen || frameChanged {
+            needsLayoutWhileFrozen = false
+            needsLayout = true
+        }
     }
 }
 
@@ -36,6 +50,16 @@ import SwiftUI
         self.compactWorkspaceHeight = env.compactWorkspaceHeight
         self.grokHistoryExpanded = env.grokHistoryExpanded
         self.workspaceApprovals = env.workspaceApprovals
+    }
+
+    func needsSync(from env: EnvironmentValues) -> Bool {
+        colorScheme != env.colorScheme
+            || timeZone != env.timeZone
+            || compactWorkspace != env.compactWorkspace
+            || visibleWorkspaceDetails != env.visibleWorkspaceDetails
+            || compactWorkspaceHeight != env.compactWorkspaceHeight
+            || grokHistoryExpanded != env.grokHistoryExpanded
+            || workspaceApprovals != env.workspaceApprovals
     }
 
     func sync(from env: EnvironmentValues) {
@@ -97,7 +121,6 @@ import SwiftUI
 
         func setActive(_ active: Bool, containerBounds: CGRect, env: EnvironmentValues?, infoTab: AgentInfoTab? = nil, in container: NSView? = nil) {
             if active {
-                host.isSlotFrozen = false
                 if let env { envBox.sync(from: env) }
                 if let infoTab, activeBox.infoTab != infoTab {
                     activeBox.infoTab = infoTab
@@ -105,14 +128,17 @@ import SwiftUI
                 if let container, host.superview !== container {
                     container.addSubview(host)
                 }
-                if !containerBounds.isEmpty, host.frame != containerBounds {
+                let frameChanged = !containerBounds.isEmpty && host.frame != containerBounds
+                if frameChanged {
                     host.frame = containerBounds
                 }
                 if host.isHidden { host.isHidden = false }
+                host.unfreezeAndRestoreLayout(frameChanged: frameChanged)
                 if pauseSignal.isPaused { pauseSignal.isPaused = false }
                 if !activeBox.isActive { activeBox.isActive = true }
                 relay.setActive(true)
             } else {
+                resignResponderIfInsideHost()
                 if !pauseSignal.isPaused { pauseSignal.isPaused = true }
                 if activeBox.isActive { activeBox.isActive = false }
                 relay.setActive(false)
@@ -122,6 +148,7 @@ import SwiftUI
         }
 
         func tearDown() {
+            resignResponderIfInsideHost()
             host.isSlotFrozen = false
             activeBox.isActive = false
             pauseSignal.isPaused = true
@@ -132,6 +159,17 @@ import SwiftUI
             host.needsLayout = true
             host.layoutSubtreeIfNeeded()
             host.removeFromSuperview()
+        }
+
+        private func resignResponderIfInsideHost() {
+            // Resign any active responder inside this slot before hiding or freezing its hosting view,
+            // so AppKit cleanly tears down text input context and editing state.
+            if let window = host.window,
+               let responder = window.firstResponder as? NSView,
+               responder !== window,
+               responder.isDescendant(of: host) {
+                window.makeFirstResponder(nil)
+            }
         }
     }
 
@@ -150,6 +188,9 @@ import SwiftUI
     private var selectionDetailsVisible = true
     private var drivesChatFromSelection = false
     private var drivesInspectorFromSelection = false
+    private var viewUpdateSyncGeneration = 0
+    private var chatSyncScheduled = false
+    private var inspectorSyncScheduled = false
 
     var hasChatHosts: Bool { !chatSlots.isEmpty }
     var cachedBotIDs: [UUID] { lruOrder }
@@ -266,28 +307,106 @@ import SwiftUI
         lruOrder.removeAll { $0 == botID }
     }
 
-    func driveChatFromSelection(store: AppStore, env: EnvironmentValues) {
+    func canMountInitialChatSynchronously(for bot: Bot?) -> Bool {
+        guard activeChatBotID == nil else { return false }
+        guard let bot else { return true }
+        return chatSlots[bot.id] == nil
+    }
+
+    func canMountInitialInspectorSynchronously(for bot: Bot?, isVisible: Bool) -> Bool {
+        guard activeInspectorBotID == nil else { return false }
+        guard isVisible, let bot else { return true }
+        return inspectorSlots[bot.id] == nil
+    }
+
+    func driveChatFromSelection(store: AppStore, env: EnvironmentValues, deferObservableMutations: Bool = false) {
         bindStoreIfNeeded(store)
         selectionEnv = env
         drivesChatFromSelection = true
         bindSelectionIfNeeded(store)
-        showChat(bot: store.workspaceSelection.untrackedDirectBot, store: store, env: env)
+        let target = store.workspaceSelection.untrackedDirectBot
+        if !deferObservableMutations {
+            showChat(bot: target, store: store, env: env)
+            return
+        }
+        if isChatSynchronized(with: target, env: env) {
+            return
+        }
+        guard !chatSyncScheduled else { return }
+        chatSyncScheduled = true
+        let generation = viewUpdateSyncGeneration
+        DispatchQueue.main.async { [weak self, weak store] in
+            guard let self, let store, self.viewUpdateSyncGeneration == generation else { return }
+            self.chatSyncScheduled = false
+            guard self.drivesChatFromSelection, let env = self.selectionEnv else { return }
+            self.showChat(bot: store.workspaceSelection.untrackedDirectBot, store: store, env: env)
+        }
     }
 
-    func driveInspectorFromSelection(detailsVisible: Bool, store: AppStore, env: EnvironmentValues) {
+    func driveInspectorFromSelection(detailsVisible: Bool, store: AppStore, env: EnvironmentValues, deferObservableMutations: Bool = false) {
         bindStoreIfNeeded(store)
         selectionEnv = env
         selectionDetailsVisible = detailsVisible
         drivesInspectorFromSelection = true
         bindSelectionIfNeeded(store)
         let sel = store.workspaceSelection
-        showInspector(
-            bot: sel.untrackedSelectedBot,
-            infoTab: sel.untrackedInfoTab,
-            isVisible: detailsVisible && sel.untrackedIsBotInspectorActive,
-            store: store,
-            env: env
-        )
+        let target = sel.untrackedSelectedBot
+        let infoTab = sel.untrackedInfoTab
+        let isVisible = detailsVisible && sel.untrackedIsBotInspectorActive
+        if !deferObservableMutations {
+            showInspector(
+                bot: target,
+                infoTab: infoTab,
+                isVisible: isVisible,
+                store: store,
+                env: env
+            )
+            return
+        }
+        if isInspectorSynchronized(with: target, infoTab: infoTab, isVisible: isVisible, env: env) {
+            return
+        }
+        guard !inspectorSyncScheduled else { return }
+        inspectorSyncScheduled = true
+        let generation = viewUpdateSyncGeneration
+        DispatchQueue.main.async { [weak self, weak store] in
+            guard let self, let store, self.viewUpdateSyncGeneration == generation else { return }
+            self.inspectorSyncScheduled = false
+            guard self.drivesInspectorFromSelection, let env = self.selectionEnv else { return }
+            let sel = store.workspaceSelection
+            self.showInspector(
+                bot: sel.untrackedSelectedBot,
+                infoTab: sel.untrackedInfoTab,
+                isVisible: self.selectionDetailsVisible && sel.untrackedIsBotInspectorActive,
+                store: store,
+                env: env
+            )
+        }
+    }
+
+    private func isChatSynchronized(with target: Bot?, env: EnvironmentValues) -> Bool {
+        let targetID = target?.id
+        guard activeChatBotID == targetID, chatContainer.isHidden == (targetID == nil) else { return false }
+        guard let target else { return true }
+        guard let slot = chatSlots[target.id], slot.bot === target else { return false }
+        return !slot.envBox.needsSync(from: env)
+            && slot.activeBox.isActive
+            && !slot.pauseSignal.isPaused
+            && !slot.host.isHidden
+            && slot.host.superview === chatContainer
+    }
+
+    private func isInspectorSynchronized(with target: Bot?, infoTab: AgentInfoTab, isVisible: Bool, env: EnvironmentValues) -> Bool {
+        let targetID = isVisible ? target?.id : nil
+        guard activeInspectorBotID == targetID, inspectorContainer.isHidden == (targetID == nil) else { return false }
+        guard isVisible, let target else { return true }
+        guard let slot = inspectorSlots[target.id], slot.bot === target else { return false }
+        return !slot.envBox.needsSync(from: env)
+            && slot.activeBox.infoTab == infoTab
+            && slot.activeBox.isActive
+            && !slot.pauseSignal.isPaused
+            && !slot.host.isHidden
+            && slot.host.superview === inspectorContainer
     }
 
     private func bindSelectionIfNeeded(_ store: AppStore) {
@@ -318,6 +437,9 @@ import SwiftUI
         selectionEnv = nil
         drivesChatFromSelection = false
         drivesInspectorFromSelection = false
+        viewUpdateSyncGeneration &+= 1
+        chatSyncScheduled = false
+        inspectorSyncScheduled = false
         observedStore = nil
         activeChatBotID = nil
         activeInspectorBotID = nil
@@ -477,12 +599,13 @@ struct SelectionWarmChatPoolRepresentable: NSViewRepresentable {
     let store: AppStore
 
     func makeNSView(context: Context) -> WarmPoolContainerNSView {
-        controller.driveChatFromSelection(store: store, env: context.environment)
+        let deferMutations = !controller.canMountInitialChatSynchronously(for: store.workspaceSelection.untrackedDirectBot)
+        controller.driveChatFromSelection(store: store, env: context.environment, deferObservableMutations: deferMutations)
         return controller.chatContainer
     }
 
     func updateNSView(_ nsView: WarmPoolContainerNSView, context: Context) {
-        controller.driveChatFromSelection(store: store, env: context.environment)
+        controller.driveChatFromSelection(store: store, env: context.environment, deferObservableMutations: true)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: WarmPoolContainerNSView, context: Context) -> CGSize? {
@@ -499,12 +622,15 @@ struct SelectionWarmInspectorPoolRepresentable: NSViewRepresentable {
     let detailsVisible: Bool
 
     func makeNSView(context: Context) -> WarmPoolContainerNSView {
-        controller.driveInspectorFromSelection(detailsVisible: detailsVisible, store: store, env: context.environment)
+        let sel = store.workspaceSelection
+        let isVisible = detailsVisible && sel.untrackedIsBotInspectorActive
+        let deferMutations = !controller.canMountInitialInspectorSynchronously(for: sel.untrackedSelectedBot, isVisible: isVisible)
+        controller.driveInspectorFromSelection(detailsVisible: detailsVisible, store: store, env: context.environment, deferObservableMutations: deferMutations)
         return controller.inspectorContainer
     }
 
     func updateNSView(_ nsView: WarmPoolContainerNSView, context: Context) {
-        controller.driveInspectorFromSelection(detailsVisible: detailsVisible, store: store, env: context.environment)
+        controller.driveInspectorFromSelection(detailsVisible: detailsVisible, store: store, env: context.environment, deferObservableMutations: true)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: WarmPoolContainerNSView, context: Context) -> CGSize? {

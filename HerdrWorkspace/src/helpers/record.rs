@@ -747,6 +747,87 @@ pub(super) fn overdue<'a>(
     Ok(due)
 }
 
+/// A live unanswered Antigravity helper eligible for budget/polling guardrails.
+pub(super) struct LiveUnansweredAntigravity<'a> {
+    pub(super) terminal: &'a Terminal,
+    pub(super) key: &'a str,
+    pub(super) task: i64,
+    pub(super) conversation_id: Option<String>,
+    pub(super) session_usage_ctx: Option<i64>,
+}
+
+/// Returns live unanswered Antigravity helpers among `agents`, along with their bound
+/// conversation ID and last reported `session_usage.context_tokens` (if any).
+pub(super) fn live_unanswered_antigravity<'a>(
+    history: &History,
+    core_id: &str,
+    agents: &'a [Terminal],
+) -> Result<Vec<LiveUnansweredAntigravity<'a>>, StoreError> {
+    let db = history.db()?;
+    let mut helper = db.prepare_cached(
+        "SELECT j.id,
+                coalesce(
+                    coalesce(json_extract(CASE WHEN json_valid(j.launch_runtime) THEN j.launch_runtime END, '$.harness')='Antigravity CLI', 0)
+                        OR lower(h.template) LIKE '%antigravity%',
+                    0
+                ),
+                coalesce(s.conversation, j.usage_thread),
+                json_extract(CASE WHEN json_valid(j.session_usage) THEN j.session_usage END, '$.context_tokens')
+         FROM helpers h
+         JOIN journal j ON j.id=h.launch
+         LEFT JOIN antigravity_sessions s ON s.launch=j.id
+         WHERE j.launch_key=?1 AND j.core_id=?2",
+    )?;
+    let mut latest_task = db.prepare_cached(
+        "SELECT id FROM journal
+         WHERE kind='task' AND (id=?1 OR (core_id=?2 AND address=?3 AND created_ms=?4))
+         ORDER BY id DESC LIMIT 1",
+    )?;
+    let mut has_reply = db.prepare_cached(
+        "SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 LIMIT 1",
+    )?;
+    let mut out = Vec::new();
+    for agent in agents {
+        let Some(key) = agent.launch_key().filter(|_| agent.require_live().is_ok()) else {
+            continue;
+        };
+        let row: Option<(i64, bool, Option<String>, Option<i64>)> = helper
+            .query_row(params![key, core_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let Some((launch, db_antigravity, conversation_id, session_usage_ctx)) = row else {
+            continue;
+        };
+        let antigravity = db_antigravity
+            || agent.status.as_ref().is_some_and(|s| s.app == "antigravity")
+            || agent
+                .template
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("antigravity"));
+        if !antigravity {
+            continue;
+        }
+        let task: i64 = latest_task.query_row(
+            params![launch, core_id, agent.address, agent.created_ms],
+            |r| r.get(0),
+        )?;
+        let answered: Option<i64> = has_reply
+            .query_row(params![key, task], |r| r.get(0))
+            .optional()?;
+        if answered.is_none() {
+            out.push(LiveUnansweredAntigravity {
+                terminal: agent,
+                key,
+                task,
+                conversation_id,
+                session_usage_ctx,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// `helper list` for the agent: the running helpers, then the names of ended ones whose answers it can still read.
 pub(super) fn list_text(helpers: &[View], limit: Option<usize>, stop_after_seconds: u64) -> String {
     if helpers.is_empty() {

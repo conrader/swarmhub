@@ -96,6 +96,10 @@ import SwiftUI
     }
     private func repaint() { for view in views.allObjects { paint(view) } }
 
+    func cancelTracking() {
+        stopTracking()
+    }
+
     private func stopTracking() {
         timer?.invalidate()
         timer = nil

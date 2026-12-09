@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 
@@ -135,6 +136,14 @@ final class AppStoreLookupCaches: @unchecked Sendable {
 /// does not broadcast `AppStore.objectWillChange` across the entire workspace.
 @MainActor final class ComposerFocusSignal: ObservableObject {
     @Published var target: UUID?
+    private(set) var revision: UInt64 = 0
+    let requests = PassthroughSubject<UUID, Never>()
+
+    func request(_ id: UUID) {
+        target = id
+        revision &+= 1
+        requests.send(id)
+    }
 }
 
 extension EnvironmentValues {

@@ -545,7 +545,7 @@ pub(crate) async fn answer(
         .await
 }
 
-const FAST_ANTIGRAVITY_MODEL: &str = "gemini-4-neon-low";
+const FAST_ANTIGRAVITY_MODEL: &str = "gemini-4-hydrogen-low";
 
 fn is_heavy_antigravity_model(model: Option<&str>) -> bool {
     let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) else {
@@ -563,17 +563,7 @@ fn is_heavy_antigravity_model(model: Option<&str>) -> bool {
     lower.ends_with("-high") || lower.ends_with("-medium") || lower.contains("opus")
 }
 
-fn fast_antigravity_model(model: Option<&str>) -> String {
-    if let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) {
-        let lower = raw.to_ascii_lowercase();
-        if lower.starts_with("gemini-") {
-            for suffix in ["-high", "-medium"] {
-                if let Some(prefix) = raw.strip_suffix(suffix) {
-                    return format!("{prefix}-low");
-                }
-            }
-        }
-    }
+fn fast_antigravity_model() -> String {
     FAST_ANTIGRAVITY_MODEL.to_owned()
 }
 
@@ -610,7 +600,7 @@ fn prefer_fast_target(
             return (runner, model, env);
         }
     }
-    (bot_runner, Some(fast_antigravity_model(bot_model.as_deref())), bot_env)
+    (bot_runner, Some(fast_antigravity_model()), bot_env)
 }
 
 fn resolve(
@@ -1153,7 +1143,7 @@ mod tests {
         assert_eq!(model.as_deref(), Some("gpt-5.4-mini"));
         assert_eq!(env.get("CODEX_HOME").map(String::as_str), Some("/c"));
 
-        // Same, but Codex is out of quota -> downgrades on Antigravity to gemini-4-neon-low.
+        // Same, but Codex is out of quota -> downgrades on Antigravity to gemini-4-hydrogen-low.
         let codex_out = vec![("Codex".to_owned(), i64::MAX)];
         let (runner, model, _) = prefer_fast_target(
             Runner::Antigravity,
@@ -1165,7 +1155,7 @@ mod tests {
             &codex_out,
         );
         assert_eq!(runner, Runner::Antigravity);
-        assert_eq!(model.as_deref(), Some("gemini-4-neon-low"));
+        assert_eq!(model.as_deref(), Some("gemini-4-hydrogen-low"));
 
         // Standalone Claude easy tier is NEVER chosen (retired) -> downgrades on Antigravity.
         let claude_easy = crate::helpers::policy::Tier {
@@ -1182,7 +1172,7 @@ mod tests {
             &[],
         );
         assert_eq!(runner, Runner::Antigravity);
-        assert_eq!(model.as_deref(), Some("gemini-4-neon-low"));
+        assert_eq!(model.as_deref(), Some("gemini-4-hydrogen-low"));
 
         // Antigravity low easy tier is preferred when configured and in quota.
         let agy_easy = crate::helpers::policy::Tier {
