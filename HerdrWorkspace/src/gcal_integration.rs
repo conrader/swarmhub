@@ -2272,16 +2272,15 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<GcalCommand, String> {
             let mut limit = None;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--account" => account = Some(next_val(&mut i, "--account")?),
-                    "--calendar" | "--calendar-id" => {
-                        calendar_id = Some(next_val(&mut i, &rest[i])?)
-                    }
-                    "--from" | "--time-min" => time_min = Some(next_val(&mut i, &rest[i])?),
-                    "--to" | "--time-max" => time_max = Some(next_val(&mut i, &rest[i])?),
-                    "--query" | "-q" => query = Some(next_val(&mut i, &rest[i])?),
+                let flag = rest[i].as_str();
+                match flag {
+                    "--account" => account = Some(next_val(&mut i, flag)?),
+                    "--calendar" | "--calendar-id" => calendar_id = Some(next_val(&mut i, flag)?),
+                    "--from" | "--time-min" => time_min = Some(next_val(&mut i, flag)?),
+                    "--to" | "--time-max" => time_max = Some(next_val(&mut i, flag)?),
+                    "--query" | "-q" => query = Some(next_val(&mut i, flag)?),
                     "--limit" => {
-                        let raw = next_val(&mut i, "--limit")?;
+                        let raw = next_val(&mut i, flag)?;
                         let parsed = raw
                             .parse::<u32>()
                             .ok()
@@ -2311,14 +2310,15 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<GcalCommand, String> {
             let mut time_max = None;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--account" => account = Some(next_val(&mut i, "--account")?),
+                let flag = rest[i].as_str();
+                match flag {
+                    "--account" => account = Some(next_val(&mut i, flag)?),
                     "--calendars" | "--calendar" => {
-                        let raw = next_val(&mut i, &rest[i])?;
+                        let raw = next_val(&mut i, flag)?;
                         calendar_ids.extend(split_csv(&raw));
                     }
-                    "--from" | "--time-min" => time_min = Some(next_val(&mut i, &rest[i])?),
-                    "--to" | "--time-max" => time_max = Some(next_val(&mut i, &rest[i])?),
+                    "--from" | "--time-min" => time_min = Some(next_val(&mut i, flag)?),
+                    "--to" | "--time-max" => time_max = Some(next_val(&mut i, flag)?),
                     other => return Err(format!("Unknown flag `{other}` for `gcal freebusy`.")),
                 }
                 i += 1;
@@ -2342,21 +2342,20 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<GcalCommand, String> {
             let mut timezone = None;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--account" => account = Some(next_val(&mut i, "--account")?),
-                    "--calendar" | "--calendar-id" => {
-                        calendar_id = Some(next_val(&mut i, &rest[i])?)
-                    }
-                    "--summary" | "--title" => summary = Some(next_val(&mut i, &rest[i])?),
-                    "--start" => start = Some(next_val(&mut i, "--start")?),
-                    "--end" => end = Some(next_val(&mut i, "--end")?),
-                    "--description" => description = Some(next_val(&mut i, "--description")?),
-                    "--location" => location = Some(next_val(&mut i, "--location")?),
+                let flag = rest[i].as_str();
+                match flag {
+                    "--account" => account = Some(next_val(&mut i, flag)?),
+                    "--calendar" | "--calendar-id" => calendar_id = Some(next_val(&mut i, flag)?),
+                    "--summary" | "--title" => summary = Some(next_val(&mut i, flag)?),
+                    "--start" => start = Some(next_val(&mut i, flag)?),
+                    "--end" => end = Some(next_val(&mut i, flag)?),
+                    "--description" => description = Some(next_val(&mut i, flag)?),
+                    "--location" => location = Some(next_val(&mut i, flag)?),
                     "--attendees" => {
-                        let raw = next_val(&mut i, "--attendees")?;
+                        let raw = next_val(&mut i, flag)?;
                         attendees.extend(split_csv(&raw));
                     }
-                    "--timezone" => timezone = Some(next_val(&mut i, "--timezone")?),
+                    "--timezone" => timezone = Some(next_val(&mut i, flag)?),
                     other => return Err(format!("Unknown flag `{other}` for `gcal create`.")),
                 }
                 i += 1;
@@ -2386,22 +2385,21 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<GcalCommand, String> {
             let mut timezone = None;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--account" => account = Some(next_val(&mut i, "--account")?),
-                    "--calendar" | "--calendar-id" => {
-                        calendar_id = Some(next_val(&mut i, &rest[i])?)
-                    }
-                    "--event-id" | "--id" => event_id = Some(next_val(&mut i, &rest[i])?),
-                    "--summary" | "--title" => summary = Some(next_val(&mut i, &rest[i])?),
-                    "--start" => start = Some(next_val(&mut i, "--start")?),
-                    "--end" => end = Some(next_val(&mut i, "--end")?),
-                    "--description" => description = Some(next_val(&mut i, "--description")?),
-                    "--location" => location = Some(next_val(&mut i, "--location")?),
+                let flag = rest[i].as_str();
+                match flag {
+                    "--account" => account = Some(next_val(&mut i, flag)?),
+                    "--calendar" | "--calendar-id" => calendar_id = Some(next_val(&mut i, flag)?),
+                    "--event-id" | "--id" => event_id = Some(next_val(&mut i, flag)?),
+                    "--summary" | "--title" => summary = Some(next_val(&mut i, flag)?),
+                    "--start" => start = Some(next_val(&mut i, flag)?),
+                    "--end" => end = Some(next_val(&mut i, flag)?),
+                    "--description" => description = Some(next_val(&mut i, flag)?),
+                    "--location" => location = Some(next_val(&mut i, flag)?),
                     "--attendees" => {
-                        let raw = next_val(&mut i, "--attendees")?;
+                        let raw = next_val(&mut i, flag)?;
                         attendees = Some(split_csv(&raw));
                     }
-                    "--timezone" => timezone = Some(next_val(&mut i, "--timezone")?),
+                    "--timezone" => timezone = Some(next_val(&mut i, flag)?),
                     other => return Err(format!("Unknown flag `{other}` for `gcal update`.")),
                 }
                 i += 1;
@@ -2425,12 +2423,11 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<GcalCommand, String> {
             let mut event_id = None;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--account" => account = Some(next_val(&mut i, "--account")?),
-                    "--calendar" | "--calendar-id" => {
-                        calendar_id = Some(next_val(&mut i, &rest[i])?)
-                    }
-                    "--event-id" | "--id" => event_id = Some(next_val(&mut i, &rest[i])?),
+                let flag = rest[i].as_str();
+                match flag {
+                    "--account" => account = Some(next_val(&mut i, flag)?),
+                    "--calendar" | "--calendar-id" => calendar_id = Some(next_val(&mut i, flag)?),
+                    "--event-id" | "--id" => event_id = Some(next_val(&mut i, flag)?),
                     other => return Err(format!("Unknown flag `{other}` for `gcal delete`.")),
                 }
                 i += 1;
