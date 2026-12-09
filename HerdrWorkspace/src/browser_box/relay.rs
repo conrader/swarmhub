@@ -62,6 +62,8 @@ const TAKE_BACK: &str = "browser_take_back";
 const HAND_TO_PERSON: &str = "browser_hand_to_person";
 /// Safe MCP tool returning a current RFC 6238 TOTP code without exposing the underlying seed secret.
 const TOTP_CODE: &str = "browser_totp_code";
+/// Read-only MCP tool listing stored virtual WebAuthn passkeys (non-secret metadata only).
+const PASSKEYS_LIST: &str = "browser_passkeys_list";
 const TOOK_BACK: &str = "You have the browser again; the person's take-over ended and they were told.";
 const WAITING_CLEARED: &str = "You have the browser again; the waiting-for-person hold ended.";
 const NOT_TAKEN: &str = "Nobody has taken over the browser; it is yours.";
@@ -160,8 +162,31 @@ fn totp_code_tool() -> Value {
         "annotations": {"title": "Get 2FA (TOTP) code", "readOnlyHint": true}})
 }
 
+fn passkeys_list_tool() -> Value {
+    json!({
+        "name": PASSKEYS_LIST,
+        "description": "List stored WebAuthn passkeys for this Browser Box (non-secret metadata only: rpId, userName, signCount, createdAtMs, lastUsedAtMs; never privateKey). Browser Box AUTOMATICALLY attaches a persistent CTAP2 virtual WebAuthn authenticator to every tab: passkeys registered on Google, GitHub, Stripe, and other sites are persisted encrypted and automatically replayed on future sign-ins without touching a phone or hardware key.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rp_id": {
+                    "type": "string",
+                    "description": "Optional relying party domain filter (e.g. 'github.com', 'google.com', or 'stripe.com'; case-insensitive match)."
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "List WebAuthn passkeys",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+        }
+    })
+}
+
 /// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back`,
-/// `browser_hand_to_person`, `browser_stage_file`, and `browser_totp_code` (once each).
+/// `browser_hand_to_person`, `browser_stage_file`, `browser_totp_code`, and `browser_passkeys_list` (once each).
 fn with_take_back(mut result: Value) -> Value {
     if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
         tools.retain(|tool| !NOT_OFFERED.iter().any(|name| tool["name"] == *name));
@@ -176,6 +201,9 @@ fn with_take_back(mut result: Value) -> Value {
         }
         if !tools.iter().any(|tool| tool["name"] == TOTP_CODE) {
             tools.push(totp_code_tool());
+        }
+        if !tools.iter().any(|tool| tool["name"] == PASSKEYS_LIST) {
+            tools.push(passkeys_list_tool());
         }
     }
     result
@@ -1639,6 +1667,9 @@ impl Relay {
         if tool == TOTP_CODE {
             return refuse_with("2FA (TOTP) keys are configured per Browser Box.");
         }
+        if tool == PASSKEYS_LIST {
+            return refuse_with("Virtual WebAuthn passkeys are managed per Browser Box (in Chrome mode, Chrome uses its own passkeys).");
+        }
         if !self.boxes.chrome.status().connected {
             return refuse_with(chrome::NOT_CONNECTED);
         }
@@ -1859,6 +1890,20 @@ impl Relay {
                     .to_client(&answer_totp_code(id, &self.data, &self.bot, issuer_or_id))
                     .await;
             }
+            if mode == Mode::Box && tool == PASSKEYS_LIST {
+                let rp_id = match message.pointer("/params/arguments/rp_id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    Some(_) => {
+                        return self
+                            .to_client(&tool_error(id, "Invalid rp_id: expected a string."))
+                            .await;
+                    }
+                };
+                return self
+                    .to_client(&answer_passkeys_list(id, &self.data, &self.bot, rp_id))
+                    .await;
+            }
             if mode == Mode::Box
                 && tool == FILE_UPLOAD
                 && let Err(why) = self.stage_upload_paths(&mut message).await
@@ -1889,7 +1934,10 @@ impl Relay {
             if held || self.upstream.as_ref().is_some_and(|up| up.mode != mode) {
                 return true; // Nobody would hear why it was refused: dropped.
             }
-            if matches!(tool, STAGE_FILE | HAND_TO_PERSON | TAKE_BACK | TOTP_CODE) {
+            if matches!(
+                tool,
+                STAGE_FILE | HAND_TO_PERSON | TAKE_BACK | TOTP_CODE | PASSKEYS_LIST
+            ) {
                 return true;
             }
             if mode == Mode::Box
@@ -2250,6 +2298,41 @@ fn answer_totp_code(id: &Value, data: &Path, bot: &str, issuer_or_id: Option<&st
         }
         Err(why) => return tool_error(id, &why),
     };
+    json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
+}
+
+fn answer_passkeys_list(id: &Value, data: &Path, bot: &str, rp_id: Option<&str>) -> Value {
+    let views = match super::keys::list_views(data, bot) {
+        Ok(v) => v,
+        Err(why) => return tool_error(id, &why),
+    };
+    let filter = rp_id.map(str::trim).filter(|s| !s.is_empty());
+    let filter_lower = filter.map(|s| s.to_ascii_lowercase());
+    let passkeys: Vec<Value> = views
+        .passkeys
+        .into_iter()
+        .filter(|p| match &filter_lower {
+            Some(q) => p.rp_id.to_ascii_lowercase().contains(q),
+            None => true,
+        })
+        .map(|p| {
+            json!({
+                "rpId": p.rp_id,
+                "userName": p.user_name,
+                "signCount": p.sign_count,
+                "createdAtMs": p.created_at_ms,
+                "lastUsedAtMs": p.last_used_at_ms,
+            })
+        })
+        .collect();
+    let payload = json!({
+        "virtualAuthenticatorActive": true,
+        "protocol": "ctap2",
+        "rpIdFilter": filter,
+        "passkeys": passkeys,
+        "note": "Browser Box automatically attaches a persistent CTAP2 virtual WebAuthn authenticator to every tab. Passkeys registered on sites (Google, GitHub, Stripe, etc.) are persisted encrypted and automatically replayed on future sign-ins without touching a phone.",
+    });
+    let text = serde_json::to_string(&payload).unwrap_or_default();
     json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
 }
 

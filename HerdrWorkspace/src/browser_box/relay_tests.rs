@@ -2655,6 +2655,133 @@ async fn browser_totp_code_mcp_tool_and_secret_redaction() {
 }
 
 #[tokio::test]
+async fn browser_passkeys_list_mcp_tool_cold_warm_filter_and_never_leaks_private_key() {
+    let r = rig("passkeys-mcp").await;
+    let mut c = r.open().await;
+    c.start().await;
+
+    // Cold tools/list advertises browser_passkeys_list with virtual WebAuthn description.
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let cold_listed = c.recv().await;
+    let cold_tools = cold_listed["result"]["tools"].as_array().unwrap();
+    let pk_tool = cold_tools
+        .iter()
+        .find(|t| t["name"] == "browser_passkeys_list")
+        .expect("browser_passkeys_list should be advertised in cold tools/list");
+    let desc = pk_tool["description"].as_str().unwrap();
+    assert!(desc.contains("CTAP2") && desc.contains("WebAuthn"), "{desc}");
+    assert_eq!(pk_tool["annotations"]["readOnlyHint"], true);
+
+    // Empty state before any passkeys are stored (does not cold-boot the box).
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "browser_passkeys_list", "arguments": {}}
+    }))
+    .await;
+    let empty_reply = c.recv().await;
+    assert_ne!(empty_reply["result"]["isError"], true);
+    let empty_text = empty_reply["result"]["content"][0]["text"].as_str().unwrap();
+    let empty_json: Value = serde_json::from_str(empty_text).unwrap();
+    assert_eq!(empty_json["virtualAuthenticatorActive"], true);
+    assert_eq!(empty_json["protocol"], "ctap2");
+    assert_eq!(empty_json["passkeys"].as_array().unwrap().len(), 0);
+    assert_eq!(r.runs("passkeys-mcp"), 0);
+
+    // Populate passkeys for multiple RPs.
+    super::super::keys::upsert_passkey(
+        &r.data(),
+        "passkeys-mcp",
+        super::super::keys::StoredPasskey {
+            id: "cred-gh".into(),
+            rp_id: "github.com".into(),
+            user_handle: Some("Z2gtdXNlcg==".into()),
+            user_name: Some("octocat".into()),
+            private_key: "GITHUB_PRIVATE_KEY_TOP_SECRET".into(),
+            is_resident_key: true,
+            sign_count: 4,
+            created_at_ms: 1_700_000_000_000,
+            last_used_at_ms: Some(1_700_000_050_000),
+        },
+    )
+    .unwrap();
+    super::super::keys::upsert_passkey(
+        &r.data(),
+        "passkeys-mcp",
+        super::super::keys::StoredPasskey {
+            id: "cred-stripe".into(),
+            rp_id: "stripe.com".into(),
+            user_handle: Some("c3RyaXBlLXVzZXI=".into()),
+            user_name: Some("billing@acme.io".into()),
+            private_key: "STRIPE_PRIVATE_KEY_TOP_SECRET".into(),
+            is_resident_key: true,
+            sign_count: 1,
+            created_at_ms: 1_700_000_100_000,
+            last_used_at_ms: None,
+        },
+    )
+    .unwrap();
+
+    // Unfiltered list returns all passkeys with ONLY non-secret metadata.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "browser_passkeys_list", "arguments": {}}
+    }))
+    .await;
+    let all_reply = c.recv().await;
+    let all_text = all_reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!all_text.contains("GITHUB_PRIVATE_KEY_TOP_SECRET"), "{all_text}");
+    assert!(!all_text.contains("STRIPE_PRIVATE_KEY_TOP_SECRET"), "{all_text}");
+    assert!(!all_text.contains("privateKey"), "{all_text}");
+    assert!(!all_text.contains("userHandle"), "{all_text}");
+    assert!(!all_text.contains("Z2gtdXNlcg=="), "{all_text}");
+    let all_json: Value = serde_json::from_str(all_text).unwrap();
+    let list = all_json["passkeys"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["rpId"], "github.com");
+    assert_eq!(list[0]["userName"], "octocat");
+    assert_eq!(list[0]["signCount"], 4);
+    assert_eq!(list[0]["createdAtMs"], 1_700_000_000_000i64);
+    assert_eq!(list[0]["lastUsedAtMs"], 1_700_000_050_000i64);
+
+    // Filtered list by rp_id (case-insensitive) returns only matching passkeys.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {"name": "browser_passkeys_list", "arguments": {"rp_id": "STRIPE"}}
+    }))
+    .await;
+    let filtered_reply = c.recv().await;
+    let filtered_text = filtered_reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!filtered_text.contains("STRIPE_PRIVATE_KEY_TOP_SECRET"), "{filtered_text}");
+    let filtered_json: Value = serde_json::from_str(filtered_text).unwrap();
+    assert_eq!(filtered_json["rpIdFilter"], "STRIPE");
+    let filtered = filtered_json["passkeys"].as_array().unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["rpId"], "stripe.com");
+    assert_eq!(filtered[0]["userName"], "billing@acme.io");
+    assert_eq!(filtered[0]["signCount"], 1);
+    assert!(filtered[0]["lastUsedAtMs"].is_null());
+
+    // Warm/live tools/list also advertises browser_passkeys_list exactly once.
+    c.send(call(6, "browser_snapshot", "warm")).await;
+    let _ = c.recv().await;
+    c.send(json!({"jsonrpc":"2.0","id":7,"method":"tools/list"})).await;
+    let warm_listed = c.recv().await;
+    let warm_count = warm_listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["name"] == "browser_passkeys_list")
+        .count();
+    assert_eq!(warm_count, 1);
+}
+
+#[tokio::test]
 async fn client_input_sets_nonblocking_on_os_pipe_and_restores_flags_on_drop() {
     use std::io::Seek as _;
     use std::os::fd::FromRawFd as _;

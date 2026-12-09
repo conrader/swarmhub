@@ -287,6 +287,8 @@ fn cdp_coordinator_lifecycle_replay_cross_tab_sync_and_removal() {
     assert_eq!(replay[0]["params"]["authenticatorId"], "auth-1");
     assert_eq!(replay[0]["params"]["credential"]["credentialId"], "cred-existing");
     assert_eq!(replay[0]["params"]["credential"]["privateKey"], "EXISTING_PKCS8_KEY");
+    assert_eq!(replay[0]["params"]["credential"]["userHandle"], "dXNlcg==");
+    assert_eq!(replay[0]["params"]["credential"]["userName"], "ops@acme.io");
     assert_eq!(replay[0]["params"]["credential"]["signCount"], 3);
 
     // Tab 2 attaches too, testing fallback when ctap2Version is rejected.
@@ -568,4 +570,272 @@ fn add_virtual_auth_response_for_detached_session_does_not_replay_or_leak() {
     }));
     assert!(replay.is_empty());
     assert!(coord.known_replayed.is_empty());
+}
+
+#[test]
+fn encrypted_at_rest_round_trip_fresh_nonce_and_no_plaintext_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+
+    let pk = StoredPasskey {
+        id: "cred-enc-1".into(),
+        rp_id: "github.com".into(),
+        user_handle: Some("dXNlci1oYW5kbGU=".into()),
+        user_name: Some("alice@example.com".into()),
+        private_key: "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSUPERPRIVATEKEY999".into(),
+        is_resident_key: true,
+        sign_count: 2,
+        created_at_ms: 1_700_000_000_000,
+        last_used_at_ms: Some(1_700_000_123_000),
+    };
+    assert!(upsert_passkey(data, "ana", pk.clone()).unwrap());
+    let totp = add_totp(
+        data,
+        "ana",
+        TotpDraft {
+            issuer: "Stripe".into(),
+            account: "ops@example.com".into(),
+            secret: "JBSWY3DPEHPK3PXP".into(),
+            digits: 6,
+            period: 30,
+            algorithm: TotpAlgorithm::Sha1,
+        },
+    )
+    .unwrap();
+
+    // Directory is 0700, .master.key is 0600, bot store file is 0600.
+    let dir_mode = fs::metadata(data.join(DIR)).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    let key_path = master_key_path(data);
+    assert!(key_path.exists());
+    let key_mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(key_mode, 0o600);
+    let store_path = file_path(data, "ana").unwrap();
+    let file_mode = fs::metadata(&store_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(file_mode, 0o600);
+
+    // Raw file on disk is a v1 aes-256-gcm envelope and NEVER contains plaintext secrets or metadata.
+    let raw1 = fs::read_to_string(&store_path).unwrap();
+    assert!(!raw1.contains("SUPERPRIVATEKEY999"), "{raw1}");
+    assert!(!raw1.contains("github.com"), "{raw1}");
+    assert!(!raw1.contains("JBSWY3DPEHPK3PXP"), "{raw1}");
+    assert!(!raw1.contains("alice@example.com"), "{raw1}");
+    assert!(!raw1.contains("Stripe"), "{raw1}");
+    let env1: EncryptedEnvelope = serde_json::from_str(&raw1).unwrap();
+    assert_eq!(env1.v, 1);
+    assert_eq!(env1.alg, "aes-256-gcm");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&env1.nonce)
+            .unwrap()
+            .len(),
+        12
+    );
+
+    // Round-trip decryption recovers both passkey and TOTP intact.
+    let loaded = load_checked(data, "ana").unwrap();
+    assert_eq!(loaded.passkeys, vec![pk]);
+    assert_eq!(loaded.totp.len(), 1);
+    assert_eq!(loaded.totp[0].id, totp.id);
+    assert_eq!(loaded.totp[0].secret, "JBSWY3DPEHPK3PXP");
+
+    // Subsequent write generates a fresh random 96-bit nonce and distinct ciphertext.
+    assert!(record_passkey_assertion(data, "ana", "cred-enc-1", Some(3)).unwrap());
+    let raw2 = fs::read_to_string(&store_path).unwrap();
+    let env2: EncryptedEnvelope = serde_json::from_str(&raw2).unwrap();
+    assert_ne!(env1.nonce, env2.nonce);
+    assert_ne!(env1.ct, env2.ct);
+}
+
+#[test]
+fn legacy_plaintext_json_migrates_transparently_to_encrypted() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let store_path = file_path(data, "legacy-bot").unwrap();
+    fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+
+    let legacy_store = BotKeysStore {
+        passkeys: vec![StoredPasskey {
+            id: "cred-legacy".into(),
+            rp_id: "google.com".into(),
+            user_handle: Some("dXNlcg==".into()),
+            user_name: Some("legacy@example.com".into()),
+            private_key: "LEGACY_PLAINTEXT_PRIVATE_KEY".into(),
+            is_resident_key: true,
+            sign_count: 7,
+            created_at_ms: 1_600_000_000_000,
+            last_used_at_ms: Some(1_600_000_500_000),
+        }],
+        totp: vec![StoredTotp {
+            id: "totp-legacy".into(),
+            issuer: "GitHub".into(),
+            account: "legacy@example.com".into(),
+            secret: "JBSWY3DPEHPK3PXP".into(),
+            digits: 6,
+            period: 30,
+            algorithm: TotpAlgorithm::Sha1,
+            created_at_ms: 1_600_000_000_000,
+        }],
+    };
+    let legacy_bytes = serde_json::to_vec_pretty(&legacy_store).unwrap();
+    fs::write(&store_path, &legacy_bytes).unwrap();
+    assert!(fs::read_to_string(&store_path)
+        .unwrap()
+        .contains("LEGACY_PLAINTEXT_PRIVATE_KEY"));
+
+    // Reading legacy plaintext succeeds without losing any passkeys or TOTP keys and migrates on disk.
+    let loaded = load_checked(data, "legacy-bot").unwrap();
+    assert_eq!(loaded.passkeys.len(), 1);
+    assert_eq!(loaded.passkeys[0].id, "cred-legacy");
+    assert_eq!(loaded.passkeys[0].rp_id, "google.com");
+    assert_eq!(loaded.passkeys[0].private_key, "LEGACY_PLAINTEXT_PRIVATE_KEY");
+    assert_eq!(loaded.totp.len(), 1);
+    assert_eq!(loaded.totp[0].secret, "JBSWY3DPEHPK3PXP");
+
+    // File on disk is now an encrypted v1 envelope with mode 0600 and zero plaintext secrets.
+    let migrated_raw = fs::read_to_string(&store_path).unwrap();
+    assert!(!migrated_raw.contains("LEGACY_PLAINTEXT_PRIVATE_KEY"), "{migrated_raw}");
+    assert!(!migrated_raw.contains("JBSWY3DPEHPK3PXP"), "{migrated_raw}");
+    assert!(!migrated_raw.contains("google.com"), "{migrated_raw}");
+    let env: EncryptedEnvelope = serde_json::from_str(&migrated_raw).unwrap();
+    assert_eq!(env.v, 1);
+    assert_eq!(env.alg, "aes-256-gcm");
+    let file_mode = fs::metadata(&store_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(file_mode, 0o600);
+
+    // Subsequent load still decrypts cleanly.
+    let reloaded = load_checked(data, "legacy-bot").unwrap();
+    assert_eq!(reloaded.passkeys, legacy_store.passkeys);
+    assert_eq!(reloaded.totp, legacy_store.totp);
+}
+
+#[test]
+fn tampered_ciphertext_wrong_key_and_cross_bot_swap_fail_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+
+    let pk = StoredPasskey {
+        id: "cred-secret".into(),
+        rp_id: "stripe.com".into(),
+        user_handle: Some("dXNlcg==".into()),
+        user_name: Some("ops@example.com".into()),
+        private_key: "DO_NOT_LEAK_THIS_KEY_MATERIAL".into(),
+        is_resident_key: true,
+        sign_count: 1,
+        created_at_ms: 1_700_000_000_000,
+        last_used_at_ms: None,
+    };
+    upsert_passkey(data, "bot-a", pk.clone()).unwrap();
+    let bot_a_path = file_path(data, "bot-a").unwrap();
+    let original_bytes = fs::read(&bot_a_path).unwrap();
+
+    // 1) Cross-bot file swap (AAD mismatch: encrypted for bot-a, read as bot-b).
+    let bot_b_path = file_path(data, "bot-b").unwrap();
+    fs::write(&bot_b_path, &original_bytes).unwrap();
+    let swap_err = load_checked(data, "bot-b").unwrap_err();
+    assert!(!swap_err.contains("DO_NOT_LEAK_THIS_KEY_MATERIAL"), "{swap_err}");
+    assert!(list_views(data, "bot-b").is_err());
+    // Refuses to clobber a locked/mismatched store on write.
+    assert!(upsert_passkey(data, "bot-b", pk.clone()).is_err());
+    assert_eq!(fs::read(&bot_b_path).unwrap(), original_bytes);
+
+    // 2) Tampered ciphertext flips a byte in `ct` -> GCM tag check fails cleanly.
+    let mut env: EncryptedEnvelope = serde_json::from_slice(&original_bytes).unwrap();
+    let mut ct = base64::engine::general_purpose::STANDARD
+        .decode(&env.ct)
+        .unwrap();
+    ct[0] ^= 0xff;
+    env.ct = base64::engine::general_purpose::STANDARD.encode(&ct);
+    fs::write(&bot_a_path, serde_json::to_vec(&env).unwrap()).unwrap();
+    let tamper_err = load_checked(data, "bot-a").unwrap_err();
+    assert!(!tamper_err.contains("DO_NOT_LEAK_THIS_KEY_MATERIAL"), "{tamper_err}");
+    assert!(list_views(data, "bot-a").is_err());
+
+    // Restore valid bot-a file and verify it decrypts again.
+    fs::write(&bot_a_path, &original_bytes).unwrap();
+    assert_eq!(load_checked(data, "bot-a").unwrap().passkeys.len(), 1);
+
+    // 3) Dedicated subkey derivation from vault key file + wrong vault key rejection.
+    let key1_path = dir.path().join("vault1.key");
+    let key2_path = dir.path().join("vault2.key");
+    fs::write(&key1_path, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n").unwrap();
+    fs::set_permissions(&key1_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&key2_path, "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n").unwrap();
+    fs::set_permissions(&key2_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    update_store_with_key_file(data, "vault-bot", Some(&key1_path), |store| {
+        store.passkeys.push(pk.clone());
+        Ok((true, ()))
+    })
+    .unwrap();
+    // Subkey differs from raw vault key (domain-separated HMAC-SHA256).
+    let raw_key1 = read_hex_key_file(&key1_path).unwrap();
+    assert_ne!(derive_subkey(&raw_key1), raw_key1);
+
+    let ok_store = load_checked_with_key_file(data, "vault-bot", Some(&key1_path)).unwrap();
+    assert_eq!(ok_store.passkeys.len(), 1);
+    let wrong_key_err = load_checked_with_key_file(data, "vault-bot", Some(&key2_path)).unwrap_err();
+    assert!(!wrong_key_err.contains("DO_NOT_LEAK_THIS_KEY_MATERIAL"), "{wrong_key_err}");
+}
+
+#[test]
+fn cdp_coordinator_falls_back_on_filter_and_add_credential_user_name_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+
+    upsert_passkey(
+        data,
+        "ana",
+        StoredPasskey {
+            id: "cred-fallback".into(),
+            rp_id: "google.com".into(),
+            user_handle: Some("dXNlcg==".into()),
+            user_name: Some("ana@example.com".into()),
+            private_key: "FALLBACK_PKCS8_KEY".into(),
+            is_resident_key: true,
+            sign_count: 1,
+            created_at_ms: 1_000,
+            last_used_at_ms: None,
+        },
+    )
+    .unwrap();
+
+    let mut coord = WebAuthnCoordinator::new(data.to_path_buf(), "ana".into());
+    let init = coord.on_connected();
+    let set_attach_id = init[0]["id"].as_u64().unwrap();
+    assert!(init[0]["params"].get("filter").is_some());
+
+    // Older Chrome rejects `filter` on Target.setAutoAttach -> coordinator retries without `filter`.
+    let retry_attach = coord.on_cdp_message(&json!({
+        "id": set_attach_id,
+        "error": {"code": -32602, "message": "Invalid filter"}
+    }));
+    assert_eq!(retry_attach.len(), 1);
+    assert_eq!(retry_attach[0]["method"], "Target.setAutoAttach");
+    assert!(retry_attach[0]["params"].get("filter").is_none());
+
+    // Attach page + create virtual authenticator -> replays credential with userName first.
+    let attach = coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://accounts.google.com"}}
+    }));
+    let add_auth_id = attach[1]["id"].as_u64().unwrap();
+    let replay = coord.on_cdp_message(&json!({
+        "id": add_auth_id,
+        "result": {"authenticatorId": "auth-1"}
+    }));
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0]["params"]["credential"]["userName"], "ana@example.com");
+    assert_eq!(replay[0]["params"]["credential"]["userHandle"], "dXNlcg==");
+    let add_cred_id = replay[0]["id"].as_u64().unwrap();
+
+    // Older Chrome rejects `userName` on WebAuthn.addCredential -> retries cleanly without `userName`.
+    let retry_cred = coord.on_cdp_message(&json!({
+        "id": add_cred_id,
+        "error": {"code": -32602, "message": "Unknown field userName"}
+    }));
+    assert_eq!(retry_cred.len(), 1);
+    assert_eq!(retry_cred[0]["method"], "WebAuthn.addCredential");
+    assert!(retry_cred[0]["params"]["credential"].get("userName").is_none());
+    assert_eq!(retry_cred[0]["params"]["credential"]["userHandle"], "dXNlcg==");
 }
