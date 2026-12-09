@@ -83,7 +83,7 @@ import Testing
         reopened.defaults.removeObject(forKey: "herdrTeamCursor.\(serverID)")
         await reopened.syncTeam(server)
         #expect(saved.messages.map(\.id) == mergedIDs)
-        let disk = try #require(StoreFile.decode(Data(contentsOf: url)).bots.first { $0.id == bot.id })
+        let disk = try #require(StoreFile.load(from: url).bots.first { $0.id == bot.id })
         #expect(disk.messages.map(\.id) == mergedIDs && disk.messages.map(\.content) == expected)
     }
 
@@ -221,7 +221,7 @@ import Testing
         try await waitUntil { store.isIdle(bot) }
         let expected = ["go", "Revised first paragraph.", "Question B", "Answer B"]
         #expect(bot.messages.map(\.content) == expected)
-        let saved = try #require(StoreFile.decode(Data(contentsOf: url)).bots.first)
+        let saved = try #require(StoreFile.load(from: url).bots.first)
         #expect(saved.messages.map(\.content) == expected && saved.messages[1].metadata["herdrJournal"] == "fixture:10 fixture:11")
     }
 

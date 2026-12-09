@@ -6,9 +6,25 @@ import Foundation
 // encoding: a field that is saved is added here, and its didSet drops `ChatMessage.savedCache`.
 // `@unchecked Sendable`: every field is an immutable value (no mutable class reference is captured).
 
+private final class MessageSnapshotCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var next: UInt64 = 1
+    func take() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = next
+        next &+= 1
+        return value
+    }
+}
+
+private let messageSnapshotCounter = MessageSnapshotCounter()
+
 extension ChatMessage {
     /// A class, so a cached snapshot is shared by reference: the copy before a save costs one retain per row.
     final class Saved: Encodable, @unchecked Sendable {
+        /// Unique monotonic identity for dirty tracking (not encoded in JSON).
+        let snapshotID: UInt64
         let id: UUID; let role: MessageRole; let content: String; let createdAt: Date; let presentation: MessagePresentation
         let continuedAt: Date?; let metadata: [String: String]; let reactions: [String]; let replyToID: UUID?
         let attachments: [ChatAttachment]; let authorID: UUID?; let turnState: TurnState?; let activity: ToolActivity?
@@ -16,6 +32,7 @@ extension ChatMessage {
         let publishedResults: HerdrReplyResults?; let runSummary: RunSummary?
 
         init(_ m: ChatMessage) {
+            snapshotID = messageSnapshotCounter.take()
             id = m.id; role = m.role; content = m.content; createdAt = m.createdAt; presentation = m.presentation
             continuedAt = m.continuedAt; metadata = m.metadata; reactions = m.reactions; replyToID = m.replyToID
             attachments = m.attachments; authorID = m.authorID; turnState = m.turnState; activity = m.activity
@@ -66,6 +83,32 @@ extension Bot {
             goal = b.goal; retiredBackend = b.retiredBackend; offersReleaseNotesExample = b.offersReleaseNotesExample
             sampleRole = b.sampleRole; sampleModel = b.sampleModel; sampleWalkthrough = b.sampleWalkthrough
             sampleDecision = b.sampleDecision?.rawValue; canManageBots = b.canManageBots
+        }
+
+        private init(copying other: Bot.Saved, messages: [ChatMessage.Saved]) {
+            id = other.id; name = other.name; title = other.title; herdrAgentName = other.herdrAgentName; botDescription = other.botDescription
+            persona = other.persona; backend = other.backend; avatarName = other.avatarName; unreadCount = other.unreadCount; createdAt = other.createdAt
+            self.messages = messages; isHidden = other.isHidden; notificationsEnabled = other.notificationsEnabled
+            sessionID = other.sessionID; isDemo = other.isDemo; accentColor = other.accentColor; grokSourceID = other.grokSourceID
+            grokHistoryCount = other.grokHistoryCount; archivedMembers = other.archivedMembers; manualUnread = other.manualUnread
+            avatarMark = other.avatarMark; documentReadOnly = other.documentReadOnly; sessionCapCents = other.sessionCapCents
+            reviewedRole = other.reviewedRole
+            requiresToolReview = other.requiresToolReview; pendingRoleReviews = other.pendingRoleReviews; promotedHelper = other.promotedHelper
+            goal = other.goal; retiredBackend = other.retiredBackend; offersReleaseNotesExample = other.offersReleaseNotesExample
+            sampleRole = other.sampleRole; sampleModel = other.sampleModel; sampleWalkthrough = other.sampleWalkthrough
+            sampleDecision = other.sampleDecision; canManageBots = other.canManageBots
+        }
+
+        /// Copy without inline messages, for lean `store.json` when messages live in `bots/<id>.json`.
+        func withoutMessages() -> Bot.Saved {
+            messages.isEmpty ? self : Bot.Saved(copying: self, messages: [])
+        }
+
+        /// Encoded JSON bytes for this bot's standalone `bots/<id>.json` message file.
+        func encodedMessages() throws -> Data {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            return try encoder.encode(messages)
         }
 
         func encode(to encoder: Encoder) throws {
@@ -136,6 +179,41 @@ struct StoreSnapshot: Encodable, @unchecked Sendable {
         scrollPositions = file.scrollPositions; sidebar = file.sidebar; removedBots = file.removedBots
         deletedGroupIDs = file.deletedGroupIDs; recentInboxDecisions = file.recentInboxDecisions
         pendingHerdrEndings = file.pendingHerdrEndings; dismissedAttention = file.dismissedAttention
+    }
+
+    private init(
+        version: Int,
+        bots: [Bot.Saved],
+        groups: [GroupChat.Saved],
+        scrollPositions: [String: String]?,
+        sidebar: SidebarOrganisation?,
+        removedBots: [String: Set<String>]?,
+        deletedGroupIDs: [UUID]?,
+        recentInboxDecisions: [InboxDecisionReceipt]?,
+        pendingHerdrEndings: [HerdrAgentEnding]?,
+        dismissedAttention: [String: Date]?
+    ) {
+        self.version = version; self.bots = bots; self.groups = groups
+        self.scrollPositions = scrollPositions; self.sidebar = sidebar; self.removedBots = removedBots
+        self.deletedGroupIDs = deletedGroupIDs; self.recentInboxDecisions = recentInboxDecisions
+        self.pendingHerdrEndings = pendingHerdrEndings; self.dismissedAttention = dismissedAttention
+    }
+
+    /// Lean `store.json` bytes with bot messages externalized to `bots/<id>.json`.
+    func encodedLean() throws -> Data {
+        let lean = StoreSnapshot(
+            version: version,
+            bots: bots.map { $0.withoutMessages() },
+            groups: groups,
+            scrollPositions: scrollPositions,
+            sidebar: sidebar,
+            removedBots: removedBots,
+            deletedGroupIDs: deletedGroupIDs,
+            recentInboxDecisions: recentInboxDecisions,
+            pendingHerdrEndings: pendingHerdrEndings,
+            dismissedAttention: dismissedAttention
+        )
+        return try lean.encoded()
     }
 
     func encode(to encoder: Encoder) throws {

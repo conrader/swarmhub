@@ -450,8 +450,9 @@ import AppKit
             do {
                 // The stamp comes from the descriptor that was read (`StoreWriter.read`), not a later stat.
                 let (data, stamp) = try StoreWriter.read(fileURL)
-                storeWriter.adopt(data, stamp: stamp)
-                let file = try StoreFile.decode(data)
+                var file = try StoreFile.decode(data)
+                let botState = try file.hydrateExternalMessages(from: fileURL)
+                storeWriter.adopt(data, stamp: stamp, botState: botState)
                 if !readOnly, file.bots.contains(where: \.needsRetiredBackendMigration) {
                     do { try data.write(to: fileURL.appendingPathExtension("before-herdr-only-\(UUID().uuidString)"), options: .atomic) }
                     catch {
@@ -687,8 +688,26 @@ import AppKit
         }
     }
 
-    /// Writes at once and waits. For terminate, an update relaunch, and a save the caller checks right after
-    /// (`turns.saveFailing`): those order store.json before the runtime ledger or undo a change that did not save.
+    /// Writes at once off the main thread without blocking MainActor, suspending until the write completes.
+    @discardableResult func saveNowAsync() async -> String? {
+        pendingSave?.cancel(); pendingSave = nil
+        guard persistenceEnabled else { return nil }
+        watchForQuitWhileSaving()
+        saveSequence += 1; let sequence = saveSequence
+        let snapshot = storeSnapshot()
+        do {
+            try await storeWriter.writeAsync(snapshot)
+            applySaveOutcome(sequence, failure: nil)
+            return nil
+        } catch {
+            let failure = error.localizedDescription
+            applySaveOutcome(sequence, failure: failure)
+            return failure
+        }
+    }
+
+    /// Writes at once and waits synchronously. Reserved for genuine termination/relaunch/sleep hooks and callers
+    /// that require synchronous disk state before returning.
     @discardableResult func saveNow() -> String? {
         pendingSave?.cancel(); pendingSave = nil
         guard persistenceEnabled else { return nil }

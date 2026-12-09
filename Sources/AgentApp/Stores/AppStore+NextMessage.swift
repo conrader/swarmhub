@@ -296,8 +296,9 @@ extension AppStore {
             turns.nextMessages[follower].predecessor = .independent
             recordNextMessage(turns.nextMessages[follower], .waiting)
         }
-        objectWillChange.send(); saveNow()
-        if !turns.saveFailing { recordNextMessage(next, .removed) }
+        objectWillChange.send()
+        let saveFailure = await saveNowAsync()
+        if saveFailure == nil { recordNextMessage(next, .removed) }
     }
 
     private func startNextMessage(_ next: QueuedNextMessage) -> Bool {
@@ -387,6 +388,7 @@ extension AppStore {
             endWait(user, in: conversation)
             if !keepOnFailure { conversation.messages.removeAll { $0 === user } }
             recordNextMessage(next, .removed)
+            objectWillChange.send()
             return false
         }
         draftReplyIDs[conversation.id] = nil

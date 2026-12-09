@@ -46,7 +46,7 @@ import Testing
         #expect(answer.deliveryReceipt == receipt)
         #expect(await !reopened.checkRecoveredReply(receipt, bot: saved, row: answer))
         #expect(await !reopened.checkRecoveredReply(receipt, bot: saved, row: answer))
-        let disk = try #require(StoreFile.decode(Data(contentsOf: url)).bots.first { $0.id == bot.id })
+        let disk = try #require(StoreFile.load(from: url).bots.first { $0.id == bot.id })
         #expect(disk.unreadCount == 1)
         #expect(disk.messages.map(\.id) == bot.messages.map(\.id))
         let result = try #require(disk.messages.first { $0.id == row.id })
@@ -120,7 +120,7 @@ import Testing
         let saved = try #require(reopened.bots.first { $0.id == bot.id })
         let restored = try #require(saved.messages.first { $0.id == pending.id })
         #expect(await !reopened.checkRecoveredReply(receipt, bot: saved, row: restored))
-        let disk = try #require(StoreFile.decode(Data(contentsOf: url)).bots.first { $0.id == bot.id })
+        let disk = try #require(StoreFile.load(from: url).bots.first { $0.id == bot.id })
         #expect(saved.messages.allSatisfy { !$0.isStreaming })
         let i = try #require(disk.messages.firstIndex { $0.id == latest.id })
         let answer = disk.messages[i + 1]
