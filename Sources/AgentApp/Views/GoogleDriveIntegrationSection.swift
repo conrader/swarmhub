@@ -198,7 +198,7 @@ extension HerdrClient {
 // MARK: - SwiftUI Integration Section
 
 /// Self-contained Settings → Integrations section for Google Drive.
-/// Ready to drop directly into `SettingsIntegrationsPane`.
+/// Rendered inside `SettingsIntegrationsPane`.
 @MainActor
 struct GoogleDriveIntegrationSection: View {
     @EnvironmentObject private var store: AppStore
@@ -338,7 +338,7 @@ struct GoogleDriveIntegrationSection: View {
             StatusCard(
                 kind: .info,
                 title: "Google OAuth client credentials required",
-                detail: "Save `google_oauth_client_id` and `google_oauth_client_secret` in Settings → Vault (or set SWARMHUB_GOOGLE_OAUTH_CLIENT_ID / SWARMHUB_GOOGLE_OAUTH_CLIENT_SECRET on the host). Add the redirect URI below to your Google Cloud OAuth 2.0 Client."
+                detail: "Save `google oauth client` (Google Cloud Console OAuth JSON) in Settings → Vault (or set SWARMHUB_GOOGLE_OAUTH_CLIENT_ID / SWARMHUB_GOOGLE_OAUTH_CLIENT_SECRET on the host). Add the redirect URI below to your Google Cloud OAuth 2.0 Client."
             )
             HStack(spacing: 8) {
                 Text(verbatim: redirectUri)
@@ -367,9 +367,10 @@ struct GoogleDriveIntegrationSection: View {
             HStack(spacing: 10) {
                 TextField("Label (optional, e.g. Work Drive)", text: $connectLabel)
                     .textFieldStyle(.roundedBorder)
-                TextField("Root folder ID (optional)", text: $connectRootFolderId)
+                TextField("Default folder ID (optional)", text: $connectRootFolderId)
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 210)
+                    .help("Default starting folder for gdrive_list and new files (not a hard sandbox; bots with access can still specify another folder ID).")
             }
             HStack(spacing: 12) {
                 Picker("Access scope", selection: $connectWriteScope) {
@@ -700,8 +701,9 @@ private struct GDriveEditAccountSheet: View {
             Text(verbatim: account.email).font(.caption).foregroundStyle(.secondary)
 
             TextField("Label", text: $label).textFieldStyle(.roundedBorder)
-            TextField("Root folder ID (leave blank for My Drive)", text: $rootFolderId)
+            TextField("Default folder ID (leave blank for My Drive)", text: $rootFolderId)
                 .textFieldStyle(.roundedBorder)
+                .help("Default starting folder for gdrive_list and new files (not a hard sandbox).")
 
             if let error {
                 Text(error).font(.caption).foregroundStyle(.red)

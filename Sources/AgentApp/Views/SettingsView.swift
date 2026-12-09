@@ -42,6 +42,12 @@ struct SettingsView: View {
                                     .padding(.horizontal, 28).padding(.vertical, 22)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                        case .integrations:
+                            ScrollView {
+                                SettingsIntegrationsPane()
+                                    .padding(.horizontal, 28).padding(.vertical, 22)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         case .vault: HerdrVaultSettings()
                         case .updates: ScrollView { SoftwareUpdatePane().padding(.horizontal, 28).padding(.vertical, 22).frame(maxWidth: .infinity, alignment: .leading) }
                         case .whatsNew: WhatsNewPane()
@@ -69,6 +75,14 @@ struct SettingsView: View {
     }
 }
 
+private struct SettingsIntegrationsPane: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: AppleMetrics.groupSpacing) {
+            GoogleDriveIntegrationSection()
+        }
+    }
+}
+
 /// Opens the Settings window at an explicit destination. A plain SettingsLink opens wherever Settings last was.
 struct SettingsPaneButton: View {
     @EnvironmentObject private var store: AppStore
@@ -89,6 +103,14 @@ struct SettingsPaneButton: View {
         Button(title) {
             store.settingsDestination = destination
             openSettings()
+        }
+    }
+}
+
+private struct SettingsIntegrationsPane: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: AppleMetrics.groupSpacing) {
+            GoogleDriveIntegrationSection()
         }
     }
 }

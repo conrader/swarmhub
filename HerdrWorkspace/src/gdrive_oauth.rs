@@ -2,7 +2,7 @@
 //!
 //! Mirrors `drive_oauth.rs` (PKCE S256 + CSRF state token + Vault-only secret storage) while
 //! supporting multiple connected Google accounts with per-account scopes (`readonly` or
-//! `read_write`) and optional root folder restriction.
+//! `read_write`) and optional default root folder.
 
 use crate::{
     ApiError, Workspace,
@@ -44,6 +44,7 @@ pub(crate) const SCOPE_READONLY: &str =
 pub(crate) const SCOPE_READ_WRITE: &str =
     "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email";
 
+pub(crate) const VAULT_OAUTH_CLIENT_JSON: &str = "google oauth client";
 pub(crate) const VAULT_CLIENT_ID: &str = "google_oauth_client_id";
 pub(crate) const VAULT_CLIENT_SECRET: &str = "google_oauth_client_secret";
 
@@ -121,10 +122,25 @@ pub(crate) fn oauth_scope_string(write: bool) -> &'static str {
     if write { SCOPE_READ_WRITE } else { SCOPE_READONLY }
 }
 
-#[derive(Deserialize)]
-struct DriveCredentialsFile {
-    client_id: String,
-    client_secret: String,
+/// Parses a Google OAuth client JSON string in Google Cloud Console (`installed` or `web`)
+/// format or flat `{"client_id": ..., "client_secret": ...}` format.
+pub(crate) fn parse_oauth_client_json(raw: &str) -> Option<OAuthClientCredentials> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = val
+        .get("installed")
+        .or_else(|| val.get("web"))
+        .unwrap_or(&val)
+        .as_object()?;
+    let id = obj.get("client_id")?.as_str()?.trim().to_owned();
+    let secret = obj.get("client_secret")?.as_str()?.trim().to_owned();
+    if valid_credential(&id) && valid_credential(&secret) {
+        Some(OAuthClientCredentials {
+            client_id: id,
+            client_secret: secret,
+        })
+    } else {
+        None
+    }
 }
 
 /// Resolves Google OAuth2 client credentials from environment variables, Vault secrets, or
@@ -150,6 +166,11 @@ pub(crate) fn resolve_credentials(
     }
 
     if let Some(vault) = vault {
+        if let Some(raw) = vault.lookup(history, VAULT_OAUTH_CLIENT_JSON)? {
+            if let Some(creds) = parse_oauth_client_json(&raw) {
+                return Ok(Some(creds));
+            }
+        }
         for (id_key, secret_key) in [
             (VAULT_CLIENT_ID, VAULT_CLIENT_SECRET),
             ("gdrive_oauth_client_id", "gdrive_oauth_client_secret"),
@@ -180,14 +201,9 @@ pub(crate) fn resolve_credentials(
                 if meta.is_file() && meta.permissions().mode() & 0o077 == 0 {
                     let mut data = Vec::new();
                     if file.take(16_385).read_to_end(&mut data).is_ok() && data.len() <= 16_384 {
-                        if let Ok(parsed) = serde_json::from_slice::<DriveCredentialsFile>(&data) {
-                            if valid_credential(&parsed.client_id)
-                                && valid_credential(&parsed.client_secret)
-                            {
-                                return Ok(Some(OAuthClientCredentials {
-                                    client_id: parsed.client_id,
-                                    client_secret: parsed.client_secret,
-                                }));
+                        if let Ok(raw) = std::str::from_utf8(&data) {
+                            if let Some(creds) = parse_oauth_client_json(raw) {
+                                return Ok(Some(creds));
                             }
                         }
                     }
@@ -586,7 +602,7 @@ async fn oauth_start(
     ))?;
     // Verify Vault is unlocked before redirecting user to Google consent.
     let creds = resolve_credentials(&w.history, Some(vault))?.ok_or(Failure::Input(
-        "Google OAuth client credentials are not configured. Save `google_oauth_client_id` and `google_oauth_client_secret` in Vault (or set SWARMHUB_GOOGLE_OAUTH_CLIENT_ID / SWARMHUB_GOOGLE_OAUTH_CLIENT_SECRET).",
+        "Google OAuth client credentials are not configured. Save `google oauth client` (Google Cloud Console OAuth JSON) in Vault (or `google_oauth_client_id` / `google_oauth_client_secret`, or set SWARMHUB_GOOGLE_OAUTH_CLIENT_ID / SWARMHUB_GOOGLE_OAUTH_CLIENT_SECRET).",
     ))?;
 
     let label = query.label.unwrap_or_default().trim().to_owned();
@@ -861,5 +877,79 @@ mod tests {
         assert_eq!(db_root.as_deref(), Some("root123"));
 
         server.abort();
+    }
+
+    #[test]
+    fn vault_oauth_keys_are_reserved_from_bots() {
+        for key in [
+            "gdrive_oauth_client_id",
+            "gdrive_oauth_client_secret",
+            "GDRIVE_OAUTH_CLIENT_ID",
+            "google oauth client",
+            "GOOGLE OAUTH client",
+            "google_oauth_client_id",
+            "google_oauth_client_secret",
+            "gdrive oauth client_id",
+            "gdrive token acc_123",
+        ] {
+            assert!(
+                crate::vault::workload::reserved_name(key),
+                "expected `{key}` to be reserved from bot access"
+            );
+        }
+        assert!(!crate::vault::workload::reserved_name("my_api_key"));
+    }
+
+    #[test]
+    fn resolve_credentials_prefers_shared_google_oauth_client_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+
+        // Fallback pair works when shared JSON is absent.
+        vault
+            .put_connector(&history, "gdrive_oauth_client_id", "fallback-id".into())
+            .unwrap();
+        vault
+            .put_connector(&history, "gdrive_oauth_client_secret", "fallback-secret".into())
+            .unwrap();
+        let creds = resolve_credentials(&history, Some(&vault)).unwrap().unwrap();
+        assert_eq!(creds.client_id, "fallback-id");
+        assert_eq!(creds.client_secret, "fallback-secret");
+
+        // Shared "google oauth client" takes precedence (installed format).
+        vault
+            .put_connector(
+                &history,
+                VAULT_OAUTH_CLIENT_JSON,
+                r#"{"installed":{"client_id":"installed-id","client_secret":"installed-secret","redirect_uris":["http://localhost"]}}"#.into(),
+            )
+            .unwrap();
+        let creds = resolve_credentials(&history, Some(&vault)).unwrap().unwrap();
+        assert_eq!(creds.client_id, "installed-id");
+        assert_eq!(creds.client_secret, "installed-secret");
+
+        // Also supports web format and flat format.
+        vault
+            .put_connector(
+                &history,
+                VAULT_OAUTH_CLIENT_JSON,
+                r#"{"web":{"client_id":"web-id","client_secret":"web-secret"}}"#.into(),
+            )
+            .unwrap();
+        let creds = resolve_credentials(&history, Some(&vault)).unwrap().unwrap();
+        assert_eq!(creds.client_id, "web-id");
+        assert_eq!(creds.client_secret, "web-secret");
+
+        vault
+            .put_connector(
+                &history,
+                VAULT_OAUTH_CLIENT_JSON,
+                r#"{"client_id":"flat-id","client_secret":"flat-secret"}"#.into(),
+            )
+            .unwrap();
+        let creds = resolve_credentials(&history, Some(&vault)).unwrap().unwrap();
+        assert_eq!(creds.client_id, "flat-id");
+        assert_eq!(creds.client_secret, "flat-secret");
     }
 }

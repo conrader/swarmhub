@@ -466,7 +466,10 @@ async fn update_grants(
         tx.execute(
             "INSERT INTO gdrive_bot_grants (account_id, bot_name, access, updated_ms)
              VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(account_id, bot_name) DO UPDATE SET access = excluded.access, updated_ms = excluded.updated_ms",
+             ON CONFLICT(account_id, bot_name) DO UPDATE SET
+                 bot_name = excluded.bot_name,
+                 access = excluded.access,
+                 updated_ms = excluded.updated_ms",
             params![id, trimmed, access, ts],
         )
         .map_err(StoreError::from)?;
@@ -1404,7 +1407,7 @@ fn bot_grant_for(db: &Connection, account_id: &str, bot_name: &str) -> Result<St
     let found: Option<String> = db
         .query_row(
             "SELECT access FROM gdrive_bot_grants
-             WHERE account_id = ?1 AND lower(bot_name) = lower(?2)",
+             WHERE account_id = ?1 AND bot_name = ?2 COLLATE NOCASE",
             params![account_id, bot_name],
             |row| row.get(0),
         )
@@ -2677,6 +2680,98 @@ mod tests {
         assert_eq!(deleted["deleted"], true);
         let key = gdrive_oauth::vault_token_key("acc_http_1");
         assert!(load_vault_token(&vault, &history, &key).unwrap().is_none());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn grants_bot_name_is_case_insensitive_single_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        insert_test_account(
+            &history,
+            &vault,
+            "acc_case",
+            "case@example.com",
+            "read_write",
+            None,
+            true,
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "c".repeat(64);
+        let w = Workspace {
+            core: crate::core::Core(temp.path().join("core.sock")),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: Some(vault.clone()),
+            slack: None,
+            browser_boxes: Default::default(),
+            port,
+            token: token.clone(),
+        };
+        let app = crate::workspace_router(w);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // First write with "Planner"
+        client
+            .put(format!("{base}/api/integrations/gdrive/accounts/acc_case/grants"))
+            .bearer_auth(&token)
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({"grants": {"Planner": "read"}}).to_string())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        // Second write with "planner" (differing case) must update the single row, not insert a duplicate.
+        let updated: Value = serde_json::from_slice(
+            &client
+                .put(format!("{base}/api/integrations/gdrive/accounts/acc_case/grants"))
+                .bearer_auth(&token)
+                .header(header::ORIGIN, &base)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(json!({"grants": {"planner": "read_write"}}).to_string())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated["grants"].as_object().unwrap().len(), 1);
+        assert_eq!(updated["grants"]["planner"], "read_write");
+
+        let db = history.db().unwrap();
+        let row_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM gdrive_bot_grants WHERE account_id = 'acc_case'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(row_count, 1);
+        assert_eq!(bot_grant_for(&db, "acc_case", "PLANNER").unwrap(), "read_write");
 
         server.abort();
     }

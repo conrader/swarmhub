@@ -8,6 +8,7 @@ enum SettingsLayout {
     enum Pane: String, CaseIterable, Identifiable {
         case general = "General", servers = "Servers"
         case fleetNotes = "Fleet Notes"
+        case integrations = "Integrations"
         // The app's version and each server's, and the one button when something is behind (`SoftwareUpdatePane`).
         case vault = "Vault"
         case updates = "Software Update"
@@ -19,6 +20,7 @@ enum SettingsLayout {
             case .general: "gearshape.fill"
             case .servers: "server.rack"
             case .fleetNotes: "note.text"
+            case .integrations: "puzzlepiece.extension.fill"
             case .vault: "lock.shield.fill"
             case .updates: "arrow.down.circle.fill"
             case .whatsNew: "newspaper.fill"
@@ -31,6 +33,7 @@ enum SettingsLayout {
             case .general: AppColor.olive
             case .servers: AppColor.sage
             case .fleetNotes: AppColor.clay
+            case .integrations: AppColor.sage
             case .vault: AppColor.sky
             case .updates: AppColor.plum
             case .whatsNew: AppColor.clay
@@ -55,6 +58,7 @@ enum SettingsLayout {
         ("servers.herdr", .servers), ("servers.ais", .servers), ("servers.helpers", .servers), ("servers.skills", .servers), ("servers.projects", .servers), ("servers.grokBot", .servers),
         ("servers.helpers.defaultModels", .servers), ("servers.helpers.fallbackModels", .servers), ("servers.helpers.quietPeriod", .servers),
         ("fleetNotes.notes", .fleetNotes),
+        ("integrations.gdrive", .integrations),
         ("vault.entries", .vault), ("releases.history", .whatsNew),
         ("updates.app", .updates), ("updates.autoCheck", .updates), ("updates.autoInstall", .updates), ("updates.servers", .updates),
         // About names the version and opens Software Update; everything else about updates is there.
