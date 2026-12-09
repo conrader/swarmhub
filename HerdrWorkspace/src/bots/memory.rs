@@ -397,9 +397,18 @@ fn load_history_highlights(
         .query_map(params![bot_id, agent_name], |r| {
             let kind: String = r.get(0)?;
             let text: String = r.get(1)?;
-            let clean = strip_task_envelope(&text);
+            let clean = if kind == "task" {
+                strip_task_envelope(&text)
+            } else {
+                let trimmed = text.trim();
+                if trimmed == super::notes::QUIET {
+                    String::new()
+                } else {
+                    trimmed.to_owned()
+                }
+            };
             let label = if kind == "task" { "user" } else { "bot" };
-            Ok(format!("[{label}] {}", one_line(clean, 140)))
+            Ok(format!("[{label}] {}", one_line(&clean, 140)))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for item in journal_rows {
@@ -410,7 +419,7 @@ fn load_history_highlights(
     Ok(out)
 }
 
-fn strip_task_envelope(text: &str) -> &str {
+fn strip_task_envelope(text: &str) -> String {
     let mut s = text.trim();
     if let Some(rest) = s.strip_prefix("[SwarmHub message #")
         && let Some((_, after)) = rest.split_once("]\n")
@@ -420,7 +429,13 @@ fn strip_task_envelope(text: &str) -> &str {
     if let Some(at) = s.find("\n\nMy first message:\n") {
         s = s[at + "\n\nMy first message:\n".len()..].trim();
     }
-    s
+    let dyn_tail = format!("\n\n{}", super::notes::DYNAMIC_LEAD);
+    for tail in [dyn_tail.as_str(), "\n\n[Bot Memory:"] {
+        if let Some(at) = s.find(tail) {
+            s = s[..at].trim();
+        }
+    }
+    super::rotation::sanitize_task(s, "")
 }
 
 fn render(bot_name: &str, sections: &Sections, cap: usize) -> (String, bool) {

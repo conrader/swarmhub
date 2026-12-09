@@ -183,6 +183,42 @@ pub(crate) fn first_outbox_message(task: &str, instructions: &str, hints: &[&str
     }
 }
 
+/// Composes a first-turn prompt with static `instructions` + `hints` untouched, appending volatile
+/// per-launch context (`[SwarmHub current state]`) cleanly at the tail of Turn 1. If appending
+/// would exceed the task byte budget, falls back to the prompt without the dynamic block.
+pub(crate) fn first_message_with_dynamic(
+    task: &str,
+    instructions: &str,
+    hints: &[&str],
+    dynamic: Option<&str>,
+    outbox: bool,
+) -> Result<String, Failure> {
+    let build = |body: &str| {
+        if outbox {
+            first_outbox_message(body, instructions, hints)
+        } else {
+            first_message(body, instructions, hints)
+        }
+    };
+    let Some(dynamic) = dynamic.filter(|d| !d.is_empty()) else {
+        return build(task);
+    };
+    if instructions.is_empty() {
+        let base = build(task)?;
+        let combined = crate::bots::notes::append_dynamic(&base, dynamic);
+        return Ok(if core::validate_task(&combined).is_ok() {
+            combined
+        } else {
+            base
+        });
+    }
+    let tailed = crate::bots::notes::append_dynamic(task, dynamic);
+    match build(&tailed) {
+        Ok(message) => Ok(message),
+        Err(_) => build(task),
+    }
+}
+
 fn with_hints(task: &str, instructions: &str, hints: &[&str]) -> Result<String, Failure> {
     if hints.is_empty() {
         return crate::profiles::launch_message(task, instructions);
@@ -475,11 +511,16 @@ pub(crate) async fn send(
     };
     core::validate_task(&prompt)?;
     let hints: Vec<&str> = waiting.hints.iter().map(String::as_str).collect();
-    let prompt = if matches!(wait, Wait::Outbox { .. }) {
-        first_outbox_message(&prompt, &waiting.instructions, &hints)?
-    } else {
-        first_message(&prompt, &waiting.instructions, &hints)?
-    };
+    let dynamic = (!prompt.contains(crate::bots::notes::DYNAMIC_LEAD))
+        .then(|| crate::bots::launch_dynamic_note(w, agent.display_name()).ok().flatten())
+        .flatten();
+    let prompt = first_message_with_dynamic(
+        &prompt,
+        &waiting.instructions,
+        &hints,
+        dynamic.as_deref(),
+        matches!(wait, Wait::Outbox { .. }),
+    )?;
     let agent = ready(w, agent, wait).await?;
     // From here on the agent may have been written to, so it is never ended for being idle.
     mark(&w.history, waiting.launch, "tried_ms").map_err(lookup)?;
@@ -606,7 +647,16 @@ pub(crate) async fn send_completion(
     let waiting = waiting(&w.history, key).map_err(lookup)?;
     let prompt = if let Some(waiting) = &waiting {
         let hints: Vec<&str> = waiting.hints.iter().map(String::as_str).collect();
-        let text = first_message(&prompt, &waiting.instructions, &hints)?;
+        let dynamic = (!prompt.contains(crate::bots::notes::DYNAMIC_LEAD))
+            .then(|| crate::bots::launch_dynamic_note(w, agent.display_name()).ok().flatten())
+            .flatten();
+        let text = first_message_with_dynamic(
+            &prompt,
+            &waiting.instructions,
+            &hints,
+            dynamic.as_deref(),
+            false,
+        )?;
         let ended: bool = w.history.db().and_then(|db| Ok(db.query_row(
             "SELECT ended_ms IS NOT NULL FROM warm_launches WHERE launch=?1",
             [waiting.launch], |row| row.get(0),

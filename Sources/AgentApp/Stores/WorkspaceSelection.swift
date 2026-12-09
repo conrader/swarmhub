@@ -256,6 +256,7 @@ import SwiftUI
     var isActive: Bool
     var infoTab: AgentInfoTab
     @ObservationIgnored weak var chatViewport: ChatViewport?
+    @ObservationIgnored weak var messageSelection: MessageSelection?
 
     init(isActive: Bool = true, infoTab: AgentInfoTab = .overview) {
         self.isActive = isActive
