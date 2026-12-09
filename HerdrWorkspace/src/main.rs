@@ -105,6 +105,8 @@ mod update;
 mod vault;
 mod warm;
 mod webdav;
+mod whatsapp_bridge;
+mod whatsapp_integration;
 
 use axum::{
     Json, Router,
@@ -357,6 +359,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     bots::start_serving(workspace.clone());
     triggers::start_serving(workspace.clone());
     warm::start_sweeping(workspace.clone());
+    whatsapp_bridge::manager_for(&workspace.history).start_enabled_accounts();
     service::keep_core_running();
     workspace.history.watch_changes();
     let app = workspace_router(workspace);
@@ -493,6 +496,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .route(gmail_oauth::CALLBACK_PATH, get(google_oauth_callback))
         .merge(github_project::routes())
         .merge(vault::routes())
+        .merge(whatsapp_integration::routes())
         .route("/api/workspace", get(workspace_state))
         .route("/api/remote-hosts", post(add_remote_host))
         .route("/api/server-load", get(server_load))

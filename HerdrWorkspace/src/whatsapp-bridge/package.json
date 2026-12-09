@@ -1,0 +1,14 @@
+{
+  "name": "swarmhub-whatsapp-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "SwarmHub WhatsApp linked-device NDJSON bridge worker powered by Baileys.",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.16",
+    "pino": "^9.6.0"
+  }
+}

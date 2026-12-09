@@ -58,7 +58,7 @@ enum SettingsLayout {
         ("servers.herdr", .servers), ("servers.ais", .servers), ("servers.helpers", .servers), ("servers.skills", .servers), ("servers.projects", .servers), ("servers.grokBot", .servers),
         ("servers.helpers.defaultModels", .servers), ("servers.helpers.fallbackModels", .servers), ("servers.helpers.quietPeriod", .servers),
         ("fleetNotes.notes", .fleetNotes),
-        ("vault.entries", .vault), ("integrations.gmail", .integrations), ("integrations.gdrive", .integrations), ("integrations.gcal", .integrations), ("releases.history", .whatsNew),
+        ("vault.entries", .vault), ("integrations.gmail", .integrations), ("integrations.gdrive", .integrations), ("integrations.gcal", .integrations), ("integrations.whatsapp", .integrations), ("releases.history", .whatsNew),
         ("updates.app", .updates), ("updates.autoCheck", .updates), ("updates.autoInstall", .updates), ("updates.servers", .updates),
         // About names the version and opens Software Update; everything else about updates is there.
         ("about.version", .about), ("about.checkUpdates", .about), ("about.build", .about), ("about.acknowledgements", .about)

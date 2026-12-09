@@ -12,6 +12,9 @@ struct SettingsIntegrationsPane: View {
             Section {
                 GoogleCalendarIntegrationSection()
             }
+            Section {
+                WhatsAppIntegrationSection()
+            }
         }
         .formStyle(.grouped)
     }
