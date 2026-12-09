@@ -208,7 +208,7 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
 
 private struct TranscriptFixtureView: View {
     @ObservedObject var model: TranscriptFixtureModel
-    var body: some View { ChatTranscriptView(chat: model.chat, loadOlder: {}, answer: { _, _ in }) }
+    var body: some View { ChatTranscriptView(chat: model.chat, loadOlder: {}, answer: { _, _, _ in }) }
 }
 
 @MainActor @Test func iPhoneTranscriptLandsAtTheBottomAfterLayoutAndFollowsLongerReplies() async throws {
@@ -1224,4 +1224,171 @@ private struct TranscriptFixtureView: View {
     try await f.next("/api/agents/t1/1/helpers").finish(#"{"helpers":[]}"#)
     await bgRefresh.value
     #expect(f.store.isBotWorking(chatBot, in: f.connection) == false)
+}
+
+@MainActor @Test func rapidChoiceTapsSendStrictlyOneReplyEvenWithBurstHoldEnabled() async throws {
+    let f = ChatFixture()
+    f.store.burstQuiet = .seconds(5)
+    let choicePage = """
+    {"items":[{"id":20,"kind":"reply","state":"sent","text":"Ready to roll out?\\n\\n```choices\\nHow should we roll out Academy?\\n- Build 3 tracks now\\n- Wait for references\\nrecommended: Build 3 tracks now\\n```","at_ms":20}],"before":null}
+    """
+    let open = Task { await f.store.loadChat(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(choicePage)
+    await open.value
+
+    let line = try #require(f.store.chats[chatBot.id]?.lines.first(where: { $0.id == "h20" }))
+    let choices = try #require(line.choices)
+    #expect(choices.prompt == "How should we roll out Academy?")
+    #expect(choices.recommended == "Build 3 tracks now")
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .open(error: nil))
+
+    // Rapid duplicate taps (same option and alternate option) before any network I/O finishes.
+    let firstWrite = try #require(f.store.submitChoice("Build 3 tracks now", to: choices, on: line.id, from: chatBot, in: f.connection))
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .submitting(option: "Build 3 tracks now"))
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20").isInteractive == false)
+    #expect(f.store.heldBursts[chatBot.id] == nil, "choice taps bypass the 5-second burst hold")
+
+    #expect(f.store.submitChoice("Build 3 tracks now", to: choices, on: line.id, from: chatBot, in: f.connection) == nil)
+    #expect(f.store.submitChoice("Build 3 tracks now", to: choices, on: line.id, from: chatBot, in: f.connection) == nil)
+    #expect(f.store.submitChoice("Wait for references", to: choices, on: line.id, from: chatBot, in: f.connection) == nil)
+    #expect(f.store.chats[chatBot.id]?.outbox.count == 1)
+
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(choicePage)
+    let post = try await f.next("/api/agents/t1/1/messages")
+    let sentText = try #require(post.jsonBody()?["text"] as? String)
+    #expect(sentText == "In reply to “Alpha: How should we roll out Academy?”\nBuild 3 tracks now")
+    post.finish(#"{"task_id":21,"started":true}"#)
+    await firstWrite.value
+
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .answered(option: "Build 3 tracks now"))
+    try await ChatRequests.expectNoRequests(to: [f.host]) {
+        #expect(f.store.submitChoice("Build 3 tracks now", to: choices, on: line.id, from: chatBot, in: f.connection) == nil)
+        #expect(f.store.submitChoice("Wait for references", to: choices, on: line.id, from: chatBot, in: f.connection) == nil)
+    }
+}
+
+@MainActor @Test func historyAndNoticeRefreshesNeverReopenAnAnsweredChoiceCard() async throws {
+    let f = ChatFixture()
+    let choicePage = """
+    {"items":[{"id":20,"kind":"reply","state":"sent","text":"```choices\\nShip release?\\n- Ship now\\n- Hold\\n```","at_ms":20}],"before":null}
+    """
+    let open = Task { await f.store.loadChat(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(choicePage)
+    await open.value
+
+    let choices = try #require(f.store.chats[chatBot.id]?.lines.first?.choices)
+    let write = try #require(f.store.submitChoice("Ship now", to: choices, on: "h20", from: chatBot, in: f.connection))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(choicePage)
+    try await f.next("/api/agents/t1/1/messages").finish(#"{"task_id":21,"queued":true}"#, status: 202)
+    await write.value
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .answered(option: "Ship now"))
+
+    // Stale history poll (without task 21 yet) and stale server card feed still saying "open" must NOT re-open the card.
+    let staleHistory = Task { await f.store.loadChat(chatBot, in: f.connection) }
+    try await f.next("/api/history/c/t1/1").finish(choicePage)
+    await staleHistory.value
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .answered(option: "Ship now"))
+
+    let staleNotices = Task { await f.store.loadNotices(chatBot, in: f.connection) }
+    try await f.next("/api/bots/history").finish("""
+    {"items":[],"more":false,"cards":[{"id":99,"bot":"a","journal":20,"card":0,"state":"open","reason":"","asked_ms":20}]}
+    """)
+    await staleNotices.value
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .answered(option: "Ship now"))
+    #expect(f.store.submitChoice("Hold", to: choices, on: "h20", from: chatBot, in: f.connection) == nil)
+
+    // Persists across restart even before the server confirms task 21.
+    let api = try #require(f.store.api)
+    let restored = MobileStore(api: api, journalDirectory: f.directory)
+    #expect(restored.chats[chatBot.id]?.choiceState(for: "h20") == .answered(option: "Ship now"))
+
+    // Separate chat loaded from history with a prior answer (including legacy recommended: quote) also renders closed.
+    var historyChat = MobileStore.Chat()
+    historyChat.select(chatSession)
+    historyChat.apply(HistoryPage(items: [
+        .init(id: 30, kind: "reply", state: "sent", text: "```choices\nRoll out Academy?\n- Build now\n- Wait\nrecommended: Build now\n```", atMs: 30),
+        .init(id: 31, kind: "task", state: "sent", text: "In reply to “Alpha: Roll out Academy? recommended: Build now”\nBuild now", atMs: 31)
+    ], before: nil))
+    #expect(historyChat.choiceState(for: "h30") == .answered(option: "Build now"))
+}
+
+@MainActor @Test func failedChoiceSendRollsBackLockAndAllowsIntentionalRetry() async throws {
+    let f = ChatFixture()
+    let choicePage = """
+    {"items":[{"id":20,"kind":"reply","state":"sent","text":"```choices\\nDeploy build?\\n- Deploy\\n- Cancel\\n```","at_ms":20}],"before":null}
+    """
+    let open = Task { await f.store.loadChat(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(choicePage)
+    await open.value
+
+    let choices = try #require(f.store.chats[chatBot.id]?.lines.first?.choices)
+
+    // 1) Preflight network/server error rolls back the lock and exposes the error.
+    let firstAttempt = try #require(f.store.submitChoice("Deploy", to: choices, on: "h20", from: chatBot, in: f.connection))
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .submitting(option: "Deploy"))
+    #expect(f.store.submitChoice("Deploy", to: choices, on: "h20", from: chatBot, in: f.connection) == nil)
+    try await f.next("/api/workspace").finish(#"{"error":"Server unavailable"}"#, status: 503)
+    await firstAttempt.value
+
+    guard case .open(let preflightError) = f.store.chats[chatBot.id]?.choiceState(for: "h20") else {
+        Issue.record("Expected choice card to unlock after preflight error")
+        return
+    }
+    #expect(preflightError?.isEmpty == false)
+
+    // 2) Server POST refusal (not_sent) also rolls back cleanly for intentional retry.
+    let secondAttempt = try #require(f.store.submitChoice("Deploy", to: choices, on: "h20", from: chatBot, in: f.connection))
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .submitting(option: "Deploy"))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(choicePage)
+    try await f.next("/api/agents/t1/1/messages").finish(#"{"error":"Agent busy","outcome":"not_sent","task_id":22}"#, status: 409)
+    await secondAttempt.value
+
+    guard case .open(let refusalError) = f.store.chats[chatBot.id]?.choiceState(for: "h20") else {
+        Issue.record("Expected choice card to unlock after not_sent refusal")
+        return
+    }
+    #expect(refusalError == "Agent busy")
+
+    // 3) Intentional retry succeeds and permanently locks the card as answered.
+    let retry = try #require(f.store.submitChoice("Cancel", to: choices, on: "h20", from: chatBot, in: f.connection))
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .submitting(option: "Cancel"))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(choicePage)
+    let post = try await f.next("/api/agents/t1/1/messages")
+    #expect(post.jsonBody()?["text"] as? String == "In reply to “Alpha: Deploy build?”\nCancel")
+    post.finish(#"{"task_id":23,"started":true}"#)
+    await retry.value
+    #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .answered(option: "Cancel"))
+}
+
+@MainActor @Test func multiChoiceCardLocksOnSubmitAndLineViewEquatableTracksChoiceState() async throws {
+    let raw = """
+    Pick any:
+    ```choices-multiple
+    Which tracks?
+    - Commercial
+    - Narrative
+    - Cinema
+    recommended: Commercial
+    ```
+    """
+    let (_, parsed) = Transcript.reply(raw)
+    let choices = try #require(parsed)
+    #expect(choices.isMultiple == true)
+    #expect(choices.prompt == "Which tracks?")
+    #expect(choices.recommended == nil)
+    #expect(choices.options == ["Commercial", "Narrative", "Cinema"])
+
+    let line = ChatLine(id: "h40", role: .bot, text: "Pick any:", atMs: 40, choices: choices)
+    let openView = LineView(line: line, time: "07:05", choiceState: .open()) { _, _ in }
+    let submittingView = LineView(line: line, time: "07:05", choiceState: .submitting(option: "Commercial, Cinema")) { _, _ in }
+    let answeredView = LineView(line: line, time: "07:05", choiceState: .answered(option: "Commercial, Cinema")) { _, _ in }
+    #expect(openView != submittingView)
+    #expect(submittingView != answeredView)
 }

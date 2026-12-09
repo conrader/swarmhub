@@ -38,6 +38,31 @@ enum MessageDelivery: Codable, Equatable, Sendable {
 
 extension MobileStore {
     struct Chat: Equatable {
+        enum ChoiceState: Equatable, Sendable {
+            case open(error: String? = nil)
+            case submitting(option: String)
+            case answered(option: String)
+            case unconfirmed(option: String, reason: String)
+            case closed(reason: String)
+
+            var isInteractive: Bool {
+                if case .open = self { return true }
+                return false
+            }
+        }
+
+        struct ChoiceSubmission: Codable, Equatable, Sendable {
+            enum Phase: String, Codable, Equatable, Sendable {
+                case submitting
+                case answered
+                case unconfirmed
+            }
+            var option: String
+            var phase: Phase
+            var outboxID: String? = nil
+            var error: String? = nil
+        }
+
         struct Outgoing: Codable, Equatable, Sendable {
             let id: String
             let text: String
@@ -49,6 +74,7 @@ extension MobileStore {
             var taskID: Int?
             var baseline: Int?
             var reviewed = false
+            var choiceLineID: String? = nil
             var tracksReceipt: Bool {
                 session != nil && taskID != nil && !delivery.isFailure
             }
@@ -58,12 +84,12 @@ extension MobileStore {
             }
 
             enum CodingKeys: String, CodingKey {
-                case id, text, attachments, atMs, draftRevision, delivery, session, taskID, baseline, reviewed
+                case id, text, attachments, atMs, draftRevision, delivery, session, taskID, baseline, reviewed, choiceLineID
             }
 
             init(id: String, text: String, attachments: [TaskAttachment] = [], atMs: Int64, draftRevision: Int,
                  delivery: MessageDelivery = .waiting, session: SessionRef? = nil, taskID: Int? = nil,
-                 baseline: Int? = nil, reviewed: Bool = false) {
+                 baseline: Int? = nil, reviewed: Bool = false, choiceLineID: String? = nil) {
                 self.id = id
                 self.text = text
                 self.attachments = attachments
@@ -74,6 +100,7 @@ extension MobileStore {
                 self.taskID = taskID
                 self.baseline = baseline
                 self.reviewed = reviewed
+                self.choiceLineID = choiceLineID
             }
 
             init(from decoder: Decoder) throws {
@@ -88,6 +115,7 @@ extension MobileStore {
                 taskID = try c.decodeIfPresent(Int.self, forKey: .taskID)
                 baseline = try c.decodeIfPresent(Int.self, forKey: .baseline)
                 reviewed = try c.decodeIfPresent(Bool.self, forKey: .reviewed) ?? false
+                choiceLineID = try c.decodeIfPresent(String.self, forKey: .choiceLineID)
             }
         }
 
@@ -101,7 +129,10 @@ extension MobileStore {
         var draftRevision = 0
         var lastCompletedWrite: String?
         var outbox: [Outgoing] = []
+        var choiceSubmissions: [String: ChoiceSubmission] = [:]
+        var choiceErrors: [String: String] = [:]
         var dismissedSendFailures: Set<String> = []
+        private var serverCardClosures: [Int: String] = [:]
         var sending: Bool { outbox.contains { $0.delivery == .waiting || $0.delivery == .sending } }
         var hasConfirmedSendFailure: Bool { lines.contains { showsSendFailureBadge(for: $0) } }
         var loadingOlder: UUID?
@@ -178,6 +209,9 @@ extension MobileStore {
             history.removeAll()
             taskStates.removeAll()
             notices.removeAll()
+            choiceSubmissions.removeAll()
+            choiceErrors.removeAll()
+            serverCardClosures.removeAll()
             loadingOlder = nil
             rebuild()
         }
@@ -217,7 +251,14 @@ extension MobileStore {
             rebuild()
         }
 
-        mutating func applyNotices(_ items: [BotHistory.Entry]) {
+        mutating func applyNotices(_ items: [BotHistory.Entry], cards: [BotHistory.Card]? = nil, botID: String? = nil) {
+            if let cards {
+                for card in cards where card.kind != "draft" && card.state != "open" {
+                    if let botID, card.bot.caseInsensitiveCompare(botID) != .orderedSame { continue }
+                    let reason = card.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                    serverCardClosures[card.journal] = reason.isEmpty ? "Closed" : reason
+                }
+            }
             let since = history.values.map(\.atMs).min() ?? 0
             let fresh = items.filter { $0.atMs >= since }.compactMap(Transcript.line)
             let ids = Set(fresh.map(\.id))
@@ -225,6 +266,87 @@ extension MobileStore {
             guard merged != notices else { return }
             notices = merged
             rebuild()
+        }
+
+        /// Authoritative interaction state for a choice card on `lineID`.
+        /// Local submissions always take precedence over stale server/history polls so a tapped card never re-opens.
+        func choiceState(for lineID: String) -> ChoiceState {
+            if let submission = choiceSubmissions[lineID] {
+                switch submission.phase {
+                case .submitting:
+                    return .submitting(option: submission.option)
+                case .answered:
+                    return .answered(option: submission.option)
+                case .unconfirmed:
+                    return .unconfirmed(option: submission.option, reason: submission.error ?? "Delivery unconfirmed.")
+                }
+            }
+            if let index = lines.firstIndex(where: { $0.id == lineID }),
+               let choices = lines[index].choices {
+                let reviewedOutboxIDs = Set(outbox.filter(\.reviewed).map(\.id))
+                var wroteInChat = false
+                var replaced = false
+                for later in lines.dropFirst(index + 1) {
+                    if later.role == .person {
+                        if later.delivery?.isFailure == true || reviewedOutboxIDs.contains(later.displayID) {
+                            continue
+                        }
+                        if let answering = later.answering {
+                            let matched = Transcript.matchesChoiceQuote(answering, prompt: choices.prompt)
+                                || (choices.prompt.isEmpty && choices.options.contains(later.text))
+                            if matched {
+                                if later.delivery == .waiting || later.delivery == .sending {
+                                    return .submitting(option: later.text)
+                                }
+                                if case .uncertain(let reason) = later.delivery {
+                                    return .unconfirmed(option: later.text, reason: reason)
+                                }
+                                return .answered(option: later.text)
+                            }
+                        } else {
+                            wroteInChat = true
+                        }
+                    } else if later.role == .bot, let laterChoices = later.choices {
+                        if !choices.prompt.isEmpty,
+                           Transcript.normalizedQuestion(laterChoices.prompt) == Transcript.normalizedQuestion(choices.prompt),
+                           laterChoices.options == choices.options {
+                            replaced = true
+                        }
+                    }
+                }
+                if wroteInChat { return .closed(reason: "Answered in chat") }
+                if replaced { return .closed(reason: "Replaced by a newer question") }
+                if let journalID = lines[index].journalID, let reason = serverCardClosures[journalID] {
+                    return .closed(reason: reason)
+                }
+            }
+            return .open(error: choiceErrors[lineID])
+        }
+
+        mutating func applyChoiceDelivery(_ delivery: MessageDelivery, for lineID: String, outboxID: String, option fallbackOption: String, reviewed: Bool = false) {
+            if let existing = choiceSubmissions[lineID], let existingOutboxID = existing.outboxID, existingOutboxID != outboxID {
+                return
+            }
+            let option = choiceSubmissions[lineID]?.option ?? fallbackOption
+            switch delivery {
+            case .waiting, .sending:
+                choiceSubmissions[lineID] = ChoiceSubmission(option: option, phase: .submitting, outboxID: outboxID, error: nil)
+                choiceErrors.removeValue(forKey: lineID)
+            case .queued, .accepted:
+                choiceSubmissions[lineID] = ChoiceSubmission(option: option, phase: .answered, outboxID: outboxID, error: nil)
+                choiceErrors.removeValue(forKey: lineID)
+            case .failed(let reason):
+                choiceSubmissions.removeValue(forKey: lineID)
+                choiceErrors[lineID] = reason
+            case .uncertain(let reason):
+                if reviewed {
+                    choiceSubmissions.removeValue(forKey: lineID)
+                    choiceErrors.removeValue(forKey: lineID)
+                } else {
+                    choiceSubmissions[lineID] = ChoiceSubmission(option: option, phase: .unconfirmed, outboxID: outboxID, error: reason)
+                    choiceErrors.removeValue(forKey: lineID)
+                }
+            }
         }
 
         func canSend(_ text: String, attachments: [TaskAttachment] = []) -> Bool {
@@ -304,16 +426,29 @@ extension MobileStore {
                     if item.delivery.isFailure && state != "sent" {
                         // A poll started before the refusal may still describe a pending row.
                         hiddenRefusals.insert(match)
+                        if let lineID = item.choiceLineID {
+                            let option = Transcript.splitAnswerQuote(item.text)?.body ?? item.text
+                            applyChoiceDelivery(item.delivery, for: lineID, outboxID: item.id, option: option, reviewed: item.reviewed)
+                        }
                         remaining.append(item)
                         continue
                     }
                     switch state {
                     case "sent":
                         clearAcknowledgedDraft(item)
+                        if let lineID = item.choiceLineID {
+                            let option = choiceSubmissions[lineID]?.option ?? Transcript.splitAnswerQuote(item.text)?.body ?? item.text
+                            choiceSubmissions[lineID] = ChoiceSubmission(option: option, phase: .answered, outboxID: nil, error: nil)
+                            choiceErrors.removeValue(forKey: lineID)
+                        }
                     case "not_sent":
                         var failed = item
                         if let failure = history[match]?.delivery ?? MessageDelivery(journalState: state) {
                             failed.delivery = failure
+                        }
+                        if let lineID = failed.choiceLineID {
+                            let option = Transcript.splitAnswerQuote(failed.text)?.body ?? failed.text
+                            applyChoiceDelivery(failed.delivery, for: lineID, outboxID: failed.id, option: option, reviewed: failed.reviewed)
                         }
                         remaining.append(failed)
                         hiddenRefusals.insert(match)
@@ -321,20 +456,30 @@ extension MobileStore {
                         // Keep the draft and retry interlock until a later refresh settles this row.
                         var tracked = item
                         tracked.delivery = MessageDelivery(journalState: state) ?? item.delivery
+                        if let lineID = tracked.choiceLineID {
+                            let option = Transcript.splitAnswerQuote(tracked.text)?.body ?? tracked.text
+                            applyChoiceDelivery(tracked.delivery, for: lineID, outboxID: tracked.id, option: option, reviewed: tracked.reviewed)
+                        }
                         remaining.append(tracked)
                         if history[match] != nil { hidden.insert(item.id) }
                     }
                 } else {
+                    if let lineID = item.choiceLineID {
+                        let option = Transcript.splitAnswerQuote(item.text)?.body ?? item.text
+                        applyChoiceDelivery(item.delivery, for: lineID, outboxID: item.id, option: option, reviewed: item.reviewed)
+                    }
                     remaining.append(item)
                 }
             }
             outbox = remaining
             var visible = history.filter { !hiddenRefusals.contains($0.key) }.sorted { $0.key < $1.key }.map(\.value) + notices
-            visible += remaining.filter { !hidden.contains($0.id) }.map {
-                ChatLine(id: $0.id, role: .person, text: $0.text, atMs: $0.atMs,
-                         pending: $0.delivery != .accepted, delivery: $0.delivery,
-                         journalID: $0.session == session ? $0.taskID : nil,
-                         attachments: $0.attachments)
+            visible += remaining.filter { !hidden.contains($0.id) }.map { item in
+                let split = Transcript.splitAnswerQuote(item.text)
+                return ChatLine(id: item.id, role: .person, text: split?.body ?? item.text, atMs: item.atMs,
+                                answering: split?.answering,
+                                pending: item.delivery != .accepted, delivery: item.delivery,
+                                journalID: item.session == session ? item.taskID : nil,
+                                attachments: item.attachments)
             }
             visible.sort { $0.atMs < $1.atMs }
             if visible != lines {

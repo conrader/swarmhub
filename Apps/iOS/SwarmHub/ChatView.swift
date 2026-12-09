@@ -179,7 +179,9 @@ struct ChatView: View {
                                        draftIsEmpty: draft.isEmpty && pendingPhotos.isEmpty,
                                        heldBurst: heldBurst,
                                        loadOlder: { Task { await store.loadOlder(bot, in: connection) } },
-                                       answer: { option, choices in Task { await store.answer(option, to: choices, from: bot, in: connection) } },
+                                       answer: { option, choices, lineID in
+                                           _ = store.submitChoice(option, to: choices, on: lineID, from: bot, in: connection)
+                                       },
                                        restore: { restoredText, restoredAttachments in
                                            draftSyncTask?.cancel()
                                            draftSyncTask = nil
@@ -580,6 +582,7 @@ struct LineView: View, Equatable {
     let dismissFailure: ((String) -> Void)?
     let isHighlighted: Bool
     let isAwaitingAnswer: Bool
+    let choiceState: MobileStore.Chat.ChoiceState
     let canJump: Bool
     let onJump: ((Int) -> Void)?
     @State private var showsReview = false
@@ -588,7 +591,9 @@ struct LineView: View, Equatable {
     init(line: ChatLine, time: String = "", restoreText: String? = nil, restoreAttachments: [TaskAttachment] = [],
          restore: ((String, [TaskAttachment]) -> Void)? = nil,
          reviewed: Bool = false, review: (() -> Void)? = nil, dismissFailure: ((String) -> Void)? = nil,
-         isHighlighted: Bool = false, isAwaitingAnswer: Bool = false, onJump: ((Int) -> Void)? = nil,
+         isHighlighted: Bool = false, isAwaitingAnswer: Bool = false,
+         choiceState: MobileStore.Chat.ChoiceState = .open(),
+         onJump: ((Int) -> Void)? = nil,
          choose: @escaping (String, ChatLine.Choices) -> Void) {
         self.line = line
         self.time = time
@@ -603,6 +608,7 @@ struct LineView: View, Equatable {
         self.dismissFailure = dismissFailure
         self.isHighlighted = isHighlighted
         self.isAwaitingAnswer = isAwaitingAnswer
+        self.choiceState = choiceState
         self.canJump = onJump != nil
         self.onJump = onJump
         self.choose = choose
@@ -619,6 +625,7 @@ struct LineView: View, Equatable {
             && lhs.canDismissFailure == rhs.canDismissFailure
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.isAwaitingAnswer == rhs.isAwaitingAnswer
+            && lhs.choiceState == rhs.choiceState
             && lhs.canJump == rhs.canJump
     }
 
@@ -749,14 +756,9 @@ struct LineView: View, Equatable {
                         .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 16))
                     }
                     if let choices = line.choices {
-                        VStack(alignment: .leading, spacing: 6) {
-                            if !choices.prompt.isEmpty { Text(choices.prompt).font(.subheadline.weight(.semibold)) }
-                            ForEach(choices.options, id: \.self) { option in
-                                Button(option) { choose(option, choices) }
-                                    .buttonStyle(.bordered).frame(maxWidth: .infinity, alignment: .leading)
-                            }
+                        ChoiceCardView(choices: choices, state: choiceState) { option in
+                            choose(option, choices)
                         }
-                        .padding(12).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
                     }
                     if !time.isEmpty { stamp.padding(.leading, 4) }
                 }
@@ -771,6 +773,142 @@ struct LineView: View, Equatable {
                     .padding(.vertical, -4)
                     .transition(.opacity)
             }
+        }
+    }
+}
+
+/// Interactive single- or multi-choice card that locks synchronously on first tap and closes once answered.
+struct ChoiceCardView: View {
+    let choices: ChatLine.Choices
+    let state: MobileStore.Chat.ChoiceState
+    let onSelect: (String) -> Void
+
+    @State private var localSubmittingOption: String?
+    @State private var selectedOptions: Set<String> = []
+
+    private var effectiveState: MobileStore.Chat.ChoiceState {
+        if state.isInteractive, let pending = localSubmittingOption {
+            return .submitting(option: pending)
+        }
+        return state
+    }
+
+    private func submit(_ option: String) {
+        guard effectiveState.isInteractive else { return }
+        localSubmittingOption = option
+        onSelect(option)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !choices.prompt.isEmpty {
+                Text(choices.prompt)
+                    .font(.subheadline.weight(.semibold))
+            }
+            switch effectiveState {
+            case .open(let error):
+                if choices.isMultiple {
+                    ForEach(choices.options, id: \.self) { option in
+                        let checked = selectedOptions.contains(option)
+                        Button {
+                            if checked { selectedOptions.remove(option) } else { selectedOptions.insert(option) }
+                        } label: {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                    .foregroundStyle(checked ? Color.accentColor : .secondary)
+                                Text(option)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(checked ? .accentColor : .secondary)
+                    }
+                    Button("Send") {
+                        let ordered = choices.options.filter { selectedOptions.contains($0) }
+                        let reply = ordered.joined(separator: ", ")
+                        guard !reply.isEmpty else { return }
+                        submit(reply)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selectedOptions.isEmpty)
+                    .accessibilityIdentifier("choice.multiSend")
+                } else {
+                    ForEach(choices.options, id: \.self) { option in
+                        let isRecommended = choices.recommended == option
+                        Button {
+                            submit(option)
+                        } label: {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(option)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                if isRecommended {
+                                    Image(systemName: "star.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel(isRecommended ? "\(option), recommended" : option)
+                    }
+                }
+                if let error, !error.isEmpty {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("choice.error")
+                }
+            case .submitting(let option):
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Sending…")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Text(option)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("choice.submitting")
+            case .answered(let option):
+                VStack(alignment: .leading, spacing: 3) {
+                    Label("Answered", systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Text(option)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("choice.answered")
+            case .unconfirmed(let option, let reason):
+                VStack(alignment: .leading, spacing: 3) {
+                    Label(option, systemImage: "exclamationmark.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(.orange)
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("choice.unconfirmed")
+            case .closed(let reason):
+                Label(reason, systemImage: "clock.badge.xmark")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("choice.closed")
+            }
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+        .onChange(of: state) { _, _ in
+            localSubmittingOption = nil
         }
     }
 }

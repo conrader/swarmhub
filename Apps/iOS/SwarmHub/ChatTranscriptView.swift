@@ -5,7 +5,7 @@ struct ChatTranscriptView: View {
     var draftIsEmpty: Bool? = nil
     var heldBurst: MobileStore.HeldBurst? = nil
     let loadOlder: () -> Void
-    let answer: (String, ChatLine.Choices) -> Void
+    let answer: (String, ChatLine.Choices, String) -> Void
     var restore: ((String, [TaskAttachment]) -> Void)? = nil
     var allowAnotherSend: ((String) -> Void)? = nil
     var dismissSendFailure: ((String) -> Void)? = nil
@@ -113,8 +113,9 @@ struct ChatTranscriptView: View {
                                      dismissFailure: chat.showsSendFailureBadge(for: line) ? dismissSendFailure : nil,
                                      isHighlighted: highlightedEntryID == entry.id,
                                      isAwaitingAnswer: awaitingAnswerIDs.contains(entry.id),
+                                     choiceState: line.choices != nil ? chat.choiceState(for: line.id) : .open(),
                                      onJump: { jumpToJournalID($0) },
-                                     choose: answer)
+                                     choose: { option, choices in answer(option, choices, line.id) })
                                 .equatable()
                                 .accessibilityFocused($focusedLine, equals: line.displayID)
                                 .onGeometryChange(for: Anchor?.self) { proxy in

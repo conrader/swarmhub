@@ -148,6 +148,8 @@ import SwiftUI
             let recovered = saved.restored()
             if chat.session == nil { chat.select(recovered.session) }
             chat.outbox = recovered.outbox
+            chat.choiceSubmissions = recovered.choiceSubmissions
+            chat.choiceErrors = recovered.choiceErrors
             chat.draft = recovered.draft
             chat.draftRevision = recovered.draftRevision
             chat.dismissedSendFailures = recovered.dismissedSendFailures
@@ -574,6 +576,11 @@ import SwiftUI
             if !waiting.isEmpty {
                 waitingTexts = waiting.map(\.text)
                 waitingAttachments = waiting.flatMap(\.attachments)
+                for item in waiting {
+                    if let lineID = item.choiceLineID {
+                        chat.choiceSubmissions.removeValue(forKey: lineID)
+                    }
+                }
                 chat.outbox.removeAll { $0.delivery == .waiting }
                 chat.rebuild()
                 chats[botID] = chat
@@ -717,7 +724,7 @@ import SwiftUI
         noticeReads[bot.id] = read
         guard let feed = try? await api.botHistory(bot: bot.id, limit: 40),
               !Task.isCancelled, noticeReads[bot.id] == read, var chat = chats[bot.id] else { return }
-        chat.applyNotices(feed.items)
+        chat.applyNotices(feed.items, cards: feed.cards, botID: bot.id)
         if let newest = feed.items.last?.id { chat.readTarget = max(chat.readTarget ?? 0, newest) }
         if chats[bot.id] != chat { chats[bot.id] = chat }
     }
@@ -814,11 +821,16 @@ import SwiftUI
         guard connection == connectionID, var chat = chats[bot.id], let i = chat.outbox.firstIndex(where: { $0.id == id }),
               chat.outbox[i].needsReview else { return }
         chat.outbox[i].reviewed = true
+        if let lineID = chat.outbox[i].choiceLineID {
+            chat.choiceSubmissions.removeValue(forKey: lineID)
+            chat.choiceErrors.removeValue(forKey: lineID)
+        }
         if chat.draft.isEmpty && chat.draftAttachments.isEmpty {
             chat.draft = chat.outbox[i].text
             chat.draftAttachments = chat.outbox[i].attachments
             chat.draftRevision += 1
         }
+        chat.rebuild()
         chats[bot.id] = chat
         syncFailedSendBots()
         save(chat, for: bot.id, immediately: false)
@@ -1092,7 +1104,8 @@ import SwiftUI
     }
 
     @discardableResult
-    private func dispatchImmediate(_ text: String, attachments: [TaskAttachment] = [], to bot: Bot, in connection: UUID) -> Task<Void, Never>? {
+    private func dispatchImmediate(_ text: String, attachments: [TaskAttachment] = [], to bot: Bot, in connection: UUID,
+                                   choiceLineID: String? = nil) -> Task<Void, Never>? {
         guard let api = api(for: connection) else { return nil }
         let message = text
         retryChatStorage(in: connection)
@@ -1100,7 +1113,13 @@ import SwiftUI
         guard let journal, chat.canSend(message, attachments: attachments) else { return nil }
         chat.clearStopProblem()
         let item = Chat.Outgoing(id: "local" + UUID().uuidString, text: message, attachments: attachments,
-                                 atMs: Int64(Date.now.timeIntervalSince1970 * 1000), draftRevision: chat.draftRevision)
+                                 atMs: Int64(Date.now.timeIntervalSince1970 * 1000), draftRevision: chat.draftRevision,
+                                 choiceLineID: choiceLineID)
+        if let choiceLineID {
+            let option = chat.choiceSubmissions[choiceLineID]?.option ?? Transcript.splitAnswerQuote(message)?.body ?? message
+            chat.choiceSubmissions[choiceLineID] = Chat.ChoiceSubmission(option: option, phase: .submitting, outboxID: item.id, error: nil)
+            chat.choiceErrors.removeValue(forKey: choiceLineID)
+        }
         chat.outbox.append(item)
         chat.rebuild()
         chats[bot.id] = chat
@@ -1260,8 +1279,38 @@ import SwiftUI
         return body
     }
 
-    func answer(_ option: String, to choices: ChatLine.Choices, from bot: Bot, in connection: UUID) async {
-        await send(Transcript.answer(option, to: choices.prompt, from: bot.name), to: bot, in: connection)
+    /// Synchronously locks the choice card on first tap and dispatches its reply immediately (bypassing burst hold).
+    /// Returns nil if the card is already submitting, answered, closed, or unconfirmed, guaranteeing at-most-once send.
+    @discardableResult
+    func submitChoice(_ option: String, to choices: ChatLine.Choices, on lineID: String, from bot: Bot, in connection: UUID) -> Task<Void, Never>? {
+        guard api(for: connection) != nil else { return nil }
+        let trimmedOption = option.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedOption.isEmpty else { return nil }
+        var chat = chats[bot.id] ?? Chat()
+        guard chat.choiceState(for: lineID).isInteractive else { return nil }
+        chat.choiceErrors.removeValue(forKey: lineID)
+        chat.choiceSubmissions[lineID] = Chat.ChoiceSubmission(option: trimmedOption, phase: .submitting)
+        chats[bot.id] = chat
+
+        let replyText = Transcript.answer(trimmedOption, to: choices.prompt, from: bot.name)
+        guard let write = dispatchImmediate(replyText, to: bot, in: connection, choiceLineID: lineID) else {
+            if var rolledBack = chats[bot.id], rolledBack.choiceSubmissions[lineID]?.phase == .submitting {
+                rolledBack.choiceSubmissions.removeValue(forKey: lineID)
+                if rolledBack.choiceErrors[lineID] == nil {
+                    rolledBack.choiceErrors[lineID] = journalProblem ?? "Could not send your answer. Tap to try again."
+                }
+                chats[bot.id] = rolledBack
+            }
+            return nil
+        }
+        return write
+    }
+
+    func answer(_ option: String, to choices: ChatLine.Choices, on lineID: String? = nil, from bot: Bot, in connection: UUID) async {
+        let cardKey = lineID ?? "choice:" + Transcript.normalizedQuestion(choices.prompt)
+        guard let write = submitChoice(option, to: choices, on: cardKey, from: bot, in: connection) else { return }
+        await write.value
+        if connectionID == connection { await loadChat(bot, in: connection) }
     }
 
     // MARK: Approvals and missions

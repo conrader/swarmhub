@@ -380,9 +380,23 @@ struct BotHistory: Decodable, Sendable {
         var code: String? = nil
         var journal: Int? = nil
     }
+    struct Card: Decodable, Sendable, Equatable {
+        let id: Int
+        let bot: String
+        let journal: Int
+        let card: Int
+        let state: String
+        let reason: String
+        var note: String? = nil
+        let askedMs: Int64
+        var question: String? = nil
+        var options: [String]? = nil
+        var kind: String? = nil
+    }
     let items: [Entry]
     let more: Bool
     var missions: [Mission]? = nil
+    var cards: [Card]? = nil
 }
 
 struct Mission: Decodable, Sendable, Equatable, Identifiable {
