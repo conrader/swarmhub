@@ -1982,8 +1982,7 @@ fn is_polling_command(cmd: &str) -> bool {
         return true;
     }
     let has_log_target = lower.contains(".system_generated/tasks/")
-        || (lower.contains("task-") && lower.contains(".log"))
-        || lower.contains(".log");
+        || (lower.contains("task-") && lower.contains(".log"));
     has_log_target
         && (has_ascii_word(&lower, "grep")
             || has_ascii_word(&lower, "tail")
@@ -2026,7 +2025,9 @@ fn parse_budget_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> Hel
     let mut llm_calls: u32 = 0;
     let mut context_tokens: i64 = session_usage_ctx.unwrap_or(0).max(0);
     let mut consecutive_polls: u32 = 0;
+    let mut pending_planner_calls: usize = 0;
     let mut seen_planner_indices = std::collections::HashSet::new();
+    let mut seen_exec_indices = std::collections::HashSet::new();
 
     for line in log.lines() {
         if line.is_empty() {
@@ -2039,10 +2040,11 @@ fn parse_budget_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> Hel
         match step_type {
             "USER_INPUT" => {
                 consecutive_polls = 0;
+                pending_planner_calls = 0;
             }
             "PLANNER_RESPONSE" => {
                 let is_model = step["source"].as_str().is_none_or(|s| s == "MODEL");
-                if is_model {
+                let counted = if is_model {
                     let counted = match step["step_index"].as_u64() {
                         Some(idx) => seen_planner_indices.insert(idx),
                         None => true,
@@ -2061,22 +2063,41 @@ fn parse_budget_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> Hel
                         let total = uncached.saturating_add(cached).saturating_add(output);
                         context_tokens = context_tokens.max(total);
                     }
-                }
-                if let Some(calls) = step["tool_calls"].as_array() {
-                    for call in calls {
-                        let name = call["name"]
-                            .as_str()
-                            .or_else(|| call["tool_name"].as_str())
-                            .unwrap_or("");
-                        if is_pure_poll_tool(name, &call["args"], None) {
-                            consecutive_polls = consecutive_polls.saturating_add(1);
-                        } else {
-                            consecutive_polls = 0;
+                    counted
+                } else {
+                    true
+                };
+                if counted {
+                    if let Some(calls) = step["tool_calls"].as_array() {
+                        pending_planner_calls = calls.len();
+                        for call in calls {
+                            let name = call["name"]
+                                .as_str()
+                                .or_else(|| call["tool_name"].as_str())
+                                .unwrap_or("");
+                            if is_pure_poll_tool(name, &call["args"], None) {
+                                consecutive_polls = consecutive_polls.saturating_add(1);
+                            } else {
+                                consecutive_polls = 0;
+                            }
                         }
+                    } else {
+                        pending_planner_calls = 0;
                     }
                 }
             }
-            "TOOL_CALL" | "RUN_COMMAND" => {
+            "TOOL_CALL" | "RUN_COMMAND" | "GENERIC" => {
+                let unseen = match step["step_index"].as_u64() {
+                    Some(idx) => seen_exec_indices.insert(idx),
+                    None => true,
+                };
+                if !unseen {
+                    continue;
+                }
+                if pending_planner_calls > 0 {
+                    pending_planner_calls -= 1;
+                    continue;
+                }
                 if let Some(name) = step["name"]
                     .as_str()
                     .or_else(|| step["tool_name"].as_str())
@@ -2089,18 +2110,6 @@ fn parse_budget_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> Hel
                 } else if step_type == "RUN_COMMAND" {
                     let cmd = step["content"].as_str().unwrap_or("");
                     if is_polling_command(cmd) {
-                        consecutive_polls = consecutive_polls.saturating_add(1);
-                    } else {
-                        consecutive_polls = 0;
-                    }
-                }
-            }
-            "GENERIC" => {
-                if let Some(name) = step["name"]
-                    .as_str()
-                    .or_else(|| step["tool_name"].as_str())
-                {
-                    if is_pure_poll_tool(name, &step["args"], step["content"].as_str()) {
                         consecutive_polls = consecutive_polls.saturating_add(1);
                     } else {
                         consecutive_polls = 0;
@@ -4160,16 +4169,21 @@ I started the dev server in the background.\n\
                 {"name":"read_file","args":{"Path":"/tmp/.system_generated/tasks/t1.log"}},
                 {"name":"run_command","args":{"CommandLine":"tail -n 20 task-123.log"}}
             ]}),
-            // Non-poll edit_file resets consecutive_polls to 0.
+            // Non-poll edit_file and normal .log inspection reset consecutive_polls to 0.
             json!({"step_index":3,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":2000,"output_tokens":300,"tool_calls":[
-                {"name":"edit_file","args":{"Path":"src/lib.rs"}}
+                {"name":"edit_file","args":{"Path":"src/lib.rs"}},
+                {"name":"run_command","args":{"CommandLine":"cat build.log && grep err test.log"}}
             ]}),
-            // Trailing pure polls after the edit.
+            // Trailing pure polls after the edit, including a matching TOOL_CALL execution step
+            // that must not double-count the PLANNER_RESPONSE tool call.
             json!({"step_index":4,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":3000,"output_tokens":400,"tool_calls":[
                 {"name":"manage_task","args":{"Action":"list"}},
                 {"name":"run_command","args":{"CommandLine":"ssh host ps aux | grep cargo"}}
             ]}),
-            json!({"step_index":5,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":3500,"output_tokens":100,"tool_calls":[
+            json!({"step_index":5,"type":"TOOL_CALL","source":"MODEL","name":"manage_task","args":{"Action":"list"}}),
+            json!({"step_index":6,"type":"RUN_COMMAND","source":"MODEL","status":"RUNNING","content":"ssh host ps aux | grep cargo"}),
+            json!({"step_index":6,"type":"RUN_COMMAND","source":"MODEL","status":"DONE","content":"ssh host ps aux | grep cargo"}),
+            json!({"step_index":7,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":3500,"output_tokens":100,"tool_calls":[
                 {"name":"read_file","args":{"Path":"/var/log/task-99.log"}}
             ]}),
         ];

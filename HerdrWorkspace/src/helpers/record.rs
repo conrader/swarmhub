@@ -766,8 +766,11 @@ pub(super) fn live_unanswered_antigravity<'a>(
     let db = history.db()?;
     let mut helper = db.prepare_cached(
         "SELECT j.id,
-                coalesce(json_extract(CASE WHEN json_valid(j.launch_runtime) THEN j.launch_runtime END, '$.harness')='Antigravity CLI', 0)
-                    OR lower(h.template) LIKE '%antigravity%',
+                coalesce(
+                    coalesce(json_extract(CASE WHEN json_valid(j.launch_runtime) THEN j.launch_runtime END, '$.harness')='Antigravity CLI', 0)
+                        OR lower(h.template) LIKE '%antigravity%',
+                    0
+                ),
                 coalesce(s.conversation, j.usage_thread),
                 json_extract(CASE WHEN json_valid(j.session_usage) THEN j.session_usage END, '$.context_tokens')
          FROM helpers h
