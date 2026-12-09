@@ -6,6 +6,7 @@ use crate::browser_box::{
     save,
 };
 use serde_json::json;
+use std::io::Write as _;
 use std::sync::Mutex as StdMutex;
 use tokio::{
     io::AsyncWriteExt,
@@ -237,6 +238,12 @@ async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>
             let _ = write.lock().await.write_all(line.as_bytes()).await;
             continue;
         }
+        if message["params"]["name"] == "no_lf" {
+            let mut write = write.lock().await;
+            write.write_all(&serde_json::to_vec(&reply).unwrap()).await.unwrap();
+            write.shutdown().await.unwrap();
+            return;
+        }
         let slow = message["params"]["name"] == "slow";
         let (write, release) = (write.clone(), release.clone());
         let answer = async move {
@@ -261,6 +268,7 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
     let port = door.local_addr().unwrap().port();
     let bin = fake_cli(dir.path(), port, before);
     crate::browser_box::lifecycle_tests::fake_cleanup_db(&dir.path().join("data"));
+    crate::browser_box::runtime::initialize_workspace(&dir.path().join("data")).unwrap();
     save(&dir.path().join("data"), &Settings { enabled: true, rootful_ok: true, daemon: crate::browser_box::runtime::fixture_daemon(), ..Settings::default() }).unwrap();
     let seen = Arc::new(StdMutex::new(Vec::new()));
     let asked = Arc::new(StdMutex::new(Vec::new()));
@@ -309,9 +317,9 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
     }
     // The first run of a freshly written script can be slow on a busy Mac; find it up front.
     assert!(boxes.runtime().await.is_some());
-    let socket = dir.path().join("browser.sock");
+    let socket = socket_path(&dir.path().join("journal.sqlite")).unwrap();
     serve_on(
-        UnixListener::bind(&socket).unwrap(),
+        bind_private(&socket).unwrap(),
         lookup,
         boxes.clone(),
         dir.path().join("data"),
@@ -378,21 +386,443 @@ async fn rig(bot: &'static str) -> Rig {
     rig_with(Arc::new(move |_| Ok(bot.to_string())), "").await
 }
 
-/// Stdin that gives its bytes, then stays open a moment before its end, as an agent's would.
-struct SlowEnd(std::io::Cursor<Vec<u8>>);
-impl std::io::Read for SlowEnd {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = std::io::Read::read(&mut self.0, buf)?;
-        if n == 0 {
-            std::thread::sleep(Duration::from_secs(3));
-        }
-        Ok(n)
-    }
+#[test]
+fn the_socket_sits_in_a_dedicated_directory() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    assert_eq!(socket_path(&dir.join("journal.sqlite")).unwrap(), dir.join("browser-relay/browser.sock"));
 }
 
-#[test]
-fn the_socket_sits_next_to_the_journal() {
-    assert_eq!(socket_path(Path::new("/d/journal.sqlite")), PathBuf::from("/d/browser.sock"));
+#[tokio::test]
+async fn the_relay_serves_a_journal_that_previously_fit_the_socket_limit() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let long = (1..=100)
+        .map(|len| dir.join("x".repeat(len)))
+        .find(|path| SocketAddr::from_pathname(path.join("browser.sock")).is_ok()
+            && SocketAddr::from_pathname(path.join("browser-relay/browser.sock")).is_err())
+        .expect("a path where only the old socket layout fits");
+    fs::create_dir(&long).unwrap();
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink(&long, &alias).unwrap();
+    let journal = long.join("journal.sqlite");
+    assert_eq!(socket_path(&journal).unwrap_err().kind(), io::ErrorKind::NotFound);
+    let (listener, endpoint) = Endpoint::bind(&journal).unwrap();
+    let socket = socket_path(&journal).unwrap();
+    assert_eq!(socket_path(&alias.join("journal.sqlite")).unwrap(), socket);
+    let short_dir = socket.parent().unwrap();
+    assert_eq!(short_dir.parent().unwrap(), trusted_tmp().unwrap());
+    assert_eq!(fs::metadata(short_dir).unwrap().mode() & 0o7777, 0o700);
+    assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o7777, 0o600);
+    assert!(Endpoint::bind(&journal).is_err());
+    let path = socket.clone();
+    let client = tokio::spawn(async move { open_bridge(&path, "fixture-key", Instant::now() + WAIT).await.is_ok() });
+    let (mut connection, _) = tokio::time::timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    assert_eq!(connection.peer_cred().unwrap().uid(), service_uid());
+    let mut hello = String::new();
+    tokio::time::timeout(WAIT, BufReader::new(&mut connection).read_line(&mut hello)).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["launch"], "fixture-key");
+    connection.write_all(b"{\"ok\":true}\n").await.unwrap();
+    assert!(client.await.unwrap());
+    drop((listener, endpoint));
+    assert!(!short_dir.exists());
+    assert!(!long.join(DISCOVERY).is_symlink());
+
+    // A restart publishes a fresh endpoint. A file in its private directory
+    // survives teardown and lets the next listener recover the stale endpoint.
+    let (listener, endpoint) = Endpoint::bind(&journal).unwrap();
+    let next = socket_path(&journal).unwrap();
+    assert_ne!(next, socket);
+    let unrelated = next.with_file_name("keep");
+    fs::write(&unrelated, b"preserve").unwrap();
+    drop((listener, endpoint));
+    assert_eq!(fs::read(&unrelated).unwrap(), b"preserve");
+    assert!(!next.exists());
+    drop(bind_private(&next).unwrap()); // Crash left a stale socket.
+    let (listener, endpoint) = Endpoint::bind(&journal).unwrap();
+    assert_eq!(socket_path(&journal).unwrap(), next);
+    fs::remove_file(unrelated).unwrap();
+    drop((listener, endpoint));
+    assert!(!next.parent().unwrap().exists());
+
+    // Discovery treats a symlink outside the trusted short-path layout as invalid.
+    std::os::unix::fs::symlink(&long, long.join(DISCOVERY)).unwrap();
+    assert!(socket_path(&journal).is_err());
+    assert!(Endpoint::bind(&journal).is_err());
+    assert_eq!(fs::read_link(long.join(DISCOVERY)).unwrap(), long);
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_relay_start_acquires_the_endpoint_after_teardown() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let journal = dir.path().join("journal.sqlite");
+    let (active_listener, active_endpoint) = Endpoint::bind(&journal).unwrap();
+    let socket = socket_path(&journal).unwrap();
+    let mut next = std::pin::pin!(Endpoint::acquire(&journal));
+    assert!(next.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    assert_eq!(fs::symlink_metadata(&socket).unwrap().ino(), active_endpoint.socket_id.1);
+    drop((active_listener, active_endpoint));
+    let (_listener, endpoint) = tokio::time::timeout(WAIT, next).await.unwrap().unwrap();
+    assert_eq!(socket, endpoint.socket);
+    assert!(socket.exists());
+}
+
+#[tokio::test]
+async fn the_client_rediscovers_an_endpoint_during_initial_startup() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = root.path().join("x".repeat(100));
+    fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.sqlite");
+    let client_journal = journal.clone();
+    let (resolved, first_attempt) = tokio::sync::oneshot::channel();
+    let (_agent, input) = tokio::io::duplex(64);
+    let client = tokio::spawn(async move {
+        let resolved = std::sync::Mutex::new(Some(resolved));
+        run_client_at(|| {
+            let socket = socket_path(&client_journal);
+            if let Some(resolved) = resolved.lock().unwrap().take() {
+                let _ = resolved.send(socket.as_ref().is_err_and(|why| why.kind() == io::ErrorKind::NotFound));
+            }
+            socket
+        }, "fixture-key", input, io::sink(), RETRY_FOR).await
+    });
+    assert!(tokio::time::timeout(WAIT, first_attempt).await.unwrap().unwrap());
+    let (listener, _endpoint) = Endpoint::bind(&journal).unwrap();
+    let (mut stream, _) = tokio::time::timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    let mut hello = String::new();
+    tokio::time::timeout(WAIT, BufReader::new(&mut stream).read_line(&mut hello)).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["launch"], "fixture-key");
+    stream.write_all(b"{\"refused\":\"fixture refusal\"}\n").await.unwrap();
+    assert_eq!(client.await.unwrap(), Err("fixture refusal".into()));
+}
+
+#[tokio::test]
+async fn the_client_sends_no_launch_key_to_a_peer_with_the_wrong_uid() {
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let uid = service_uid();
+    assert_eq!(server_uid(&stream).unwrap(), uid);
+    assert!(matches!(bridge_hello(stream, uid ^ 1, "fixture-key", Instant::now() + WAIT).await, Err(Opened::Refused(_))));
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_client_stops_initial_discovery_when_stdin_closes() {
+    let attempts = std::cell::Cell::new(0);
+    let (agent, input) = tokio::io::duplex(64);
+    let client = run_client_at(|| {
+        attempts.set(attempts.get() + 1);
+        Err(io::ErrorKind::NotFound.into())
+    }, "fixture-key", input, io::sink(), Duration::from_secs(2));
+    tokio::pin!(client);
+    assert!(timeout(Duration::from_millis(100), &mut client).await.is_err());
+    assert_eq!(attempts.get(), 1);
+    drop(agent);
+    assert_eq!(timeout(Duration::from_millis(20), &mut client).await.unwrap(), Ok(()));
+    assert_eq!(attempts.get(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_client_does_not_attempt_discovery_at_the_deadline() {
+    let attempts = std::cell::Cell::new(0);
+    let (_agent, input) = tokio::io::duplex(64);
+    let budget = RETRY_FIRST;
+    let start = Instant::now();
+    let result = run_client_at(|| {
+        attempts.set(attempts.get() + 1);
+        Err(io::ErrorKind::NotFound.into())
+    }, "fixture-key", input, io::sink(), budget).await;
+    assert_eq!(result, Err(NO_WORKSPACE.into()));
+    assert_eq!(attempts.get(), 1);
+    assert!(start.elapsed() >= budget);
+}
+
+#[tokio::test]
+async fn a_stalled_hello_obeys_the_deadline_and_closes_the_socket() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("relay/browser.sock");
+    let listener = bind_private(&socket).unwrap();
+    let (_agent, input) = tokio::io::duplex(64);
+    let budget = Duration::from_millis(200);
+    let start = Instant::now();
+    let client = run_client_at(|| Ok(socket.clone()), "fixture-key", input, io::sink(), budget);
+    let bridge = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut hello = String::new();
+        stream.read_line(&mut hello).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["launch"], "fixture-key");
+        // Even a partial reply must not acquire another read budget.
+        stream.write_all(b"{").await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    };
+    let (result, ()) = timeout(Duration::from_secs(2), async { tokio::join!(client, bridge) }).await.unwrap();
+    assert_eq!(result, Err(NO_ANSWER.into()));
+    assert!(start.elapsed() >= budget);
+}
+
+#[tokio::test]
+async fn stdin_eof_cancels_a_stalled_reconnect_handshake() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("relay/browser.sock");
+    let listener = bind_private(&socket).unwrap();
+    let (agent, input) = tokio::io::duplex(64);
+    let client = run_client_at(|| Ok(socket.clone()), "fixture-key", input, io::sink(), Duration::from_secs(5));
+    let bridge = async {
+        let (first, _) = listener.accept().await.unwrap();
+        let mut first = BufReader::new(first);
+        let mut hello = Vec::new();
+        first.read_until(b'\n', &mut hello).await.unwrap();
+        first.write_all(b"{\"ok\":true}\n").await.unwrap();
+        drop(first);
+        let (next, _) = listener.accept().await.unwrap();
+        let mut next = BufReader::new(next);
+        hello.clear();
+        next.read_until(b'\n', &mut hello).await.unwrap();
+        assert!(!hello.is_empty());
+        drop(agent);
+        assert_eq!(next.read(&mut [0]).await.unwrap(), 0);
+    };
+    let (result, ()) = timeout(Duration::from_secs(2), async { tokio::join!(client, bridge) }).await.unwrap();
+    assert_eq!(result, Ok(()));
+}
+
+async fn accept_queued_client(listener: &UnixListener) -> BufReader<UnixStream> {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut hello = String::new();
+    stream.read_line(&mut hello).await.unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["launch"], "fixture-key");
+    stream
+}
+
+#[tokio::test]
+async fn fresh_input_survives_the_old_deadline_after_an_idle_reconnect() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("relay/browser.sock");
+    let listener = bind_private(&socket).unwrap();
+    let (mut agent, input) = tokio::io::duplex(128);
+    let mut output = Vec::new();
+    let budget = Duration::from_secs(2);
+    let request = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+    let reply = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n";
+    let client = run_client_at(|| Ok(socket.clone()), "fixture-key", input, &mut output, budget);
+    let bridge = async {
+        let mut first = accept_queued_client(&listener).await;
+        first.write_all(b"{\"ok\":true}\n").await.unwrap();
+        drop(first);
+
+        let mut next = accept_queued_client(&listener).await;
+        next.write_all(b"{\"ok\":true}\n").await.unwrap();
+        tokio::time::sleep(budget).await;
+        agent.write_all(request).await.unwrap();
+        drop(agent);
+        let mut line = Vec::new();
+        next.read_until(b'\n', &mut line).await.unwrap();
+        assert_eq!(line, request);
+        assert_eq!(next.read(&mut [0]).await.unwrap(), 0);
+        next.write_all(reply).await.unwrap();
+    };
+    let (result, ()) = timeout(WAIT, async { tokio::join!(client, bridge) }).await.unwrap();
+    assert_eq!(result, Ok(()));
+    assert_eq!(output, reply);
+}
+
+#[tokio::test]
+async fn queued_eof_survives_two_disconnects_in_order() {
+    struct SignalEof<'a>(&'a [u8], Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl AsyncRead for SignalEof<'_> {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            let at_eof = self.0.is_empty();
+            let result = Pin::new(&mut self.0).poll_read(cx, buf);
+            if at_eof && let Some(signal) = self.1.take() {
+                let _ = signal.send(());
+            }
+            result
+        }
+    }
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("relay/browser.sock");
+    let listener = bind_private(&socket).unwrap();
+    let first = line_of(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}));
+    let second = line_of(&json!({"jsonrpc":"2.0","id":2,"method":"ping"}));
+    let queued = [first.clone(), second.clone()].concat();
+    let mut output = Vec::new();
+    let (signal, eof) = tokio::sync::oneshot::channel();
+    let input = SignalEof(&queued, Some(signal));
+    let client = run_client_at(|| Ok(socket.clone()), "fixture-key", input, &mut output, WAIT);
+    let bridge = async {
+        eof.await.unwrap();
+        for _ in 0..2 {
+            let mut stream = accept_queued_client(&listener).await;
+            stream.write_all(b"{\"ok\":true}\n").await.unwrap();
+            stream.shutdown().await.unwrap();
+            // The read half stays open so any accidental writes are observable.
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        }
+        let mut stream = accept_queued_client(&listener).await;
+        stream.write_all(b"{\"ok\":true}\n").await.unwrap();
+        for expected in [first, second] {
+            let mut line = Vec::new();
+            stream.read_until(b'\n', &mut line).await.unwrap();
+            assert_eq!(line, expected);
+        }
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        stream.write_all(b"{\"id\":1,\"result\":{}}\n{\"id\":2,\"result\":{}}\n").await.unwrap();
+    };
+    let (result, ()) = timeout(WAIT, async { tokio::join!(client, bridge) }).await.unwrap();
+    assert_eq!(result, Ok(()));
+    assert_eq!(output, b"{\"id\":1,\"result\":{}}\n{\"id\":2,\"result\":{}}\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_eof_keeps_the_same_deadline_after_disconnect() {
+    let mut state = ClientState {
+        input_done: true,
+        waiting: VecDeque::from([b"queued\n".to_vec()]),
+        ..ClientState::default()
+    };
+    let mut input = BufReader::new(tokio::io::empty());
+    let deadline = Instant::now() + RETRY_FIRST;
+    let attempts = std::cell::Cell::new(0);
+    let resolved = || {
+        attempts.set(attempts.get() + 1);
+        Err(io::ErrorKind::NotFound.into())
+    };
+    let result = connect_with_retry(
+        &resolved, "fixture-key", &mut input, &mut state, &[], RETRY_FIRST, deadline,
+    ).await;
+    assert!(matches!(result, Err(why) if why == NO_WORKSPACE));
+    let expired = Instant::now();
+    assert!(expired >= deadline);
+    let result = connect_with_retry(
+        &resolved, "fixture-key", &mut input, &mut state, &[], RETRY_FIRST, deadline,
+    ).await;
+    assert!(matches!(result, Err(why) if why == NO_WORKSPACE));
+    assert_eq!(Instant::now(), expired);
+    assert_eq!(attempts.get(), 0);
+    assert_eq!(state.waiting, VecDeque::from([b"queued\n".to_vec()]));
+}
+
+#[tokio::test]
+async fn a_partial_request_is_not_requeued_with_the_untouched_tail() {
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let line = line_of(&call(1, "slow", &"x".repeat(16 * 1024 * 1024)));
+    let next = line_of(&json!({"jsonrpc":"2.0","id":2,"method":"ping"}));
+    let mut state = ClientState {
+        input_done: true,
+        waiting: VecDeque::from([line, next.clone()]),
+        ..ClientState::default()
+    };
+    let mut input = BufReader::new(tokio::io::empty());
+    let mut output = Vec::new();
+    let mut recovery = Some(Instant::now() + WAIT);
+    let client = relay_client(BufReader::new(stream), &mut input, &mut output, &mut state, None, &mut recovery);
+    let bridge = async {
+        assert_eq!(peer.read_u8().await.unwrap(), b'{');
+        peer.shutdown().await.unwrap();
+    };
+    let (result, ()) = timeout(WAIT, async { tokio::join!(client, bridge) }).await.unwrap();
+    assert_eq!(result, Ok(()));
+    assert!(state.incomplete_write);
+    assert!(state.pending.contains_key("1"));
+    assert_eq!(state.waiting, VecDeque::from([next]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reply_drain_forwards_complete_lines_and_expires_with_a_partial_line() {
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let mut bridge = BufReader::new(stream);
+    let complete = b"{\"id\":1,\"result\":{}}\n";
+    peer.write_all(&[complete.as_slice(), b"{\"id\":2"].concat()).await.unwrap();
+    assert!(!bridge.fill_buf().await.unwrap().is_empty());
+    let mut state = ClientState { input_done: true, ..ClientState::default() };
+    state.sending(b"{\"id\":1,\"method\":\"ping\"}");
+    state.sending(b"{\"id\":2,\"method\":\"ping\"}");
+    let mut input = BufReader::new(tokio::io::empty());
+    let mut output = Vec::new();
+    let start = Instant::now();
+    let result = relay_client(bridge, &mut input, &mut output, &mut state, None, &mut None).await;
+    assert_eq!(result, Err(DRAIN_EXPIRED.into()));
+    assert!((REPLY_DRAIN..REPLY_DRAIN + Duration::from_secs(1)).contains(&start.elapsed()));
+    assert_eq!(output, complete);
+    assert!(!state.pending.contains_key("1"));
+    assert!(state.pending.contains_key("2"));
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn the_bridge_finishes_a_slow_reply_after_the_client_half_closes() {
+    let r = rig("relay-half-close").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "slow", "after EOF")).await;
+    r.wait_seen("tools/call", 1).await;
+    c.write.shutdown().await.unwrap();
+    // Poll the read before releasing the fake box so the bridge can consume EOF.
+    assert!(timeout(Duration::from_millis(100), c.line()).await.is_err());
+    r.release.notify_one();
+    assert_eq!(c.recv().await["id"], 2);
+    assert_eq!(c.line().await, None);
+}
+
+#[tokio::test]
+async fn the_bridge_does_not_forward_valid_upstream_json_without_a_newline() {
+    let r = rig("relay-no-lf").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "complete")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "complete");
+    c.send(call(3, "no_lf", "incomplete frame")).await;
+    c.write.shutdown().await.unwrap();
+    assert_eq!(c.recv().await, tool_error(&json!(3), STOPPED));
+    assert_eq!(c.line().await, None);
+}
+
+#[tokio::test]
+async fn the_relay_binds_inside_an_owner_only_directory() {
+    const CHILD: &str = "SWARMHUB_RELAY_TEST_WITH_UMASK";
+    if std::env::var_os(CHILD).is_none() {
+        for mask in ["000", "777"] {
+            let status = std::process::Command::new("sh")
+                .args(["-c", r#"umask "$1"; exec "$2" the_relay_binds_inside_an_owner_only_directory"#, "sh", mask])
+                .arg(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .status().unwrap();
+            assert!(status.success(), "relay bind failed under umask {mask}");
+        }
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = socket_path(&root.path().join("journal.sqlite")).unwrap();
+    let dir = socket.parent().unwrap();
+    let listener = bind_private(&socket).unwrap();
+    let metadata = fs::symlink_metadata(dir).unwrap();
+    assert_eq!(metadata.mode() & 0o7777, 0o700);
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(fs::symlink_metadata(&socket).unwrap().mode() & 0o7777, 0o600);
+    let stream = UnixStream::connect(&socket).await.unwrap();
+    let (peer, _) = listener.accept().await.unwrap();
+    assert_eq!(peer.peer_cred().unwrap().uid(), metadata.uid());
+    drop((stream, peer, listener));
+    bind_private(&socket).unwrap();
+}
+
+#[tokio::test]
+async fn the_relay_refuses_public_and_symlink_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = socket_path(&root.path().join("journal.sqlite")).unwrap();
+    let dir = socket.parent().unwrap();
+    fs::create_dir(dir).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(bind_private(&socket).is_err());
+    assert!(!socket.exists());
+    fs::remove_dir(dir).unwrap();
+    std::os::unix::fs::symlink(root.path(), dir).unwrap();
+    assert!(bind_private(&socket).is_err());
+    assert!(!root.path().join("browser.sock").exists());
 }
 
 #[tokio::test]
@@ -577,13 +1007,8 @@ async fn the_client_swallows_ok_and_prints_only_relayed_lines() {
     let r = rig("relay-client").await;
     let socket = r.socket.clone();
     let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n".to_vec();
-    let output = tokio::task::spawn_blocking(move || {
-        let mut output = Vec::new();
-        run_client(&socket, "00112233445566778899aabbccddeeff", SlowEnd(std::io::Cursor::new(input)), &mut output).map(|()| output)
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let mut output = Vec::new();
+    run_client(&socket, "00112233445566778899aabbccddeeff", input.as_slice(), &mut output).await.unwrap();
     let text = String::from_utf8(output).unwrap();
     let reply: Value = serde_json::from_str(text.trim_end()).unwrap();
     assert_eq!(reply["id"], 1);
@@ -591,15 +1016,11 @@ async fn the_client_swallows_ok_and_prints_only_relayed_lines() {
 
     let r = rig_with(Arc::new(|_| Err(HELPERS.to_string())), "").await;
     let socket = r.socket.clone();
-    let refused = tokio::task::spawn_blocking(move || {
-        let mut output = Vec::new();
-        let result = run_client(&socket, "00112233445566778899aabbccddeeff", std::io::empty(), &mut output);
-        (result, output)
-    })
-    .await
-    .unwrap();
-    assert_eq!(refused.0, Err("Helpers have no browser yet.".to_string()));
-    assert!(refused.1.is_empty());
+    let (_agent, input) = tokio::io::duplex(64);
+    let mut output = Vec::new();
+    let refused = run_client(&socket, "00112233445566778899aabbccddeeff", input, &mut output).await;
+    assert_eq!(refused, Err("Helpers have no browser yet.".to_string()));
+    assert!(output.is_empty());
 }
 
 #[tokio::test]
@@ -887,47 +1308,32 @@ impl FakeBridge {
     }
 }
 
-/// The agent's stdin as a channel: it ends when the sender is dropped. A socket pair would end only
-/// when every copy of its write end is closed, and a program another test starts at that moment can
-/// briefly inherit one (macOS sets close-on-exec after creating the pair), which kept the client's
-/// input open for a long time and made `the_client_survives_a_bridge_restart` flaky.
-struct ChannelInput(std::sync::mpsc::Receiver<Vec<u8>>, std::io::Cursor<Vec<u8>>);
-
-impl std::io::Read for ChannelInput {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            let n = std::io::Read::read(&mut self.1, out)?;
-            if n > 0 {
-                return Ok(n);
-            }
-            match self.0.recv() {
-                Ok(bytes) => self.1 = std::io::Cursor::new(bytes),
-                Err(_) => return Ok(0),
-            }
-        }
-    }
+fn run_client_sync(socket: &Path, input: std::os::unix::net::UnixStream, output: impl io::Write) -> Result<(), String> {
+    input.set_nonblocking(true).unwrap();
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        run_client(socket, "00112233445566778899aabbccddeeff", UnixStream::from_std(input).unwrap(), output).await
+    })
 }
 
 #[test]
 fn the_client_survives_a_bridge_restart() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let first = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let (agent_in, input) = std::sync::mpsc::channel::<Vec<u8>>();
-    let client_in = ChannelInput(input, std::io::Cursor::new(Vec::new()));
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let (mut agent_in, client_in) = std::os::unix::net::UnixStream::pair().unwrap();
     let (client_out, agent_out) = std::os::unix::net::UnixStream::pair().unwrap();
     agent_out.set_read_timeout(Some(WAIT)).unwrap();
     let mut agent_out = std::io::BufReader::new(agent_out);
-    let to_client = move |message: Value| {
-        agent_in.send([serde_json::to_vec(&message).unwrap(), b"\n".to_vec()].concat()).unwrap();
-    };
+    let mut to_client = |message: Value| agent_in.write_all(&line_of(&message)).unwrap();
     let mut from_client = || {
         let mut line = String::new();
         std::io::BufRead::read_line(&mut agent_out, &mut line).unwrap();
         serde_json::from_str::<Value>(&line).unwrap_or_else(|_| panic!("not JSON: {line:?}"))
     };
     let path = socket.clone();
-    let client = std::thread::spawn(move || run_client(&path, "00112233445566778899aabbccddeeff", client_in, client_out));
+    let client = std::thread::spawn(move || run_client_sync(&path, client_in, client_out));
 
     let mut bridge = FakeBridge::accept(&first);
     to_client(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}));
@@ -948,6 +1354,7 @@ fn the_client_survives_a_bridge_restart() {
     to_client(call(3, "browser_navigate", "again"));
     std::thread::sleep(Duration::from_millis(300));
     let second = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
     let mut bridge = FakeBridge::accept(&second);
     let replayed = bridge.recv();
     assert_eq!(replayed["method"], "initialize");
@@ -966,7 +1373,7 @@ fn the_client_survives_a_bridge_restart() {
     assert_eq!(from_client()["id"], 4);
 
     // The agent closes: the session ends normally.
-    drop(to_client);
+    agent_in.shutdown(std::net::Shutdown::Write).unwrap();
     assert!(bridge.recv_end());
     drop(bridge);
     assert_eq!(client.join().unwrap(), Ok(()));
@@ -976,14 +1383,17 @@ fn the_client_survives_a_bridge_restart() {
 fn the_client_gives_up_when_the_restarted_bridge_refuses_it() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let first = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
     let (_agent_in, client_in) = std::os::unix::net::UnixStream::pair().unwrap();
     let path = socket.clone();
-    let client = std::thread::spawn(move || run_client(&path, "00112233445566778899aabbccddeeff", client_in, std::io::sink()));
+    let client = std::thread::spawn(move || run_client_sync(&path, client_in, std::io::sink()));
     drop(FakeBridge::accept(&first));
     drop(first);
     fs::remove_file(&socket).unwrap();
     let second = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
     let (stream, _) = second.accept().unwrap();
     let mut hello = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(stream.try_clone().unwrap()), &mut hello).unwrap();
@@ -2019,6 +2429,7 @@ async fn rig_with_history(
     let port = door.local_addr().unwrap().port();
     let bin = fake_cli(dir.path(), port, "");
     crate::browser_box::lifecycle_tests::fake_cleanup_db(&data);
+    crate::browser_box::runtime::initialize_workspace(&data).unwrap();
     save(
         &data,
         &Settings {
@@ -2237,4 +2648,111 @@ async fn browser_totp_code_mcp_tool_and_secret_redaction() {
     assert!(!text.contains("PRIVATE_KEY_NEVER_LEAKS"), "{text}");
     assert!(!text.contains("JBSWY3DPEHPK3PXP"), "{text}");
     assert!(text.contains("••••"), "{text}");
+}
+
+#[tokio::test]
+async fn client_input_sets_nonblocking_on_os_pipe_and_restores_flags_on_drop() {
+    use std::io::Seek as _;
+    use std::os::fd::FromRawFd as _;
+
+    let mut fds = [-1; 2];
+    // SAFETY: `fds` is a valid 2-element array for pipe(2).
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // Duplicate the read end before wrapping so we can inspect the shared open file
+    // description's status flags both while ClientInput is live and after it drops.
+    // SAFETY: `fds[0]` is an open file descriptor returned by pipe(2).
+    let observer_fd = unsafe { libc::dup(fds[0]) };
+    assert!(observer_fd >= 0);
+    // SAFETY: each file descriptor is exclusively owned by its File wrapper.
+    let read_file = unsafe { fs::File::from_raw_fd(fds[0]) };
+    let mut write_file = unsafe { fs::File::from_raw_fd(fds[1]) };
+    let observer = unsafe { fs::File::from_raw_fd(observer_fd) };
+
+    let initial_flags = fd_flags(observer.as_raw_fd()).unwrap();
+    assert_eq!(initial_flags & libc::O_NONBLOCK, 0, "fresh OS pipe starts blocking");
+
+    let mut input = ClientInput::from_fd(read_file).unwrap();
+    assert_ne!(
+        fd_flags(observer.as_raw_fd()).unwrap() & libc::O_NONBLOCK,
+        0,
+        "ClientInput must set O_NONBLOCK while registered with AsyncFd"
+    );
+
+    // (a) With the write end open and silent, polling ClientInput must return Pending
+    // so tokio::select! timers and run_client_at deadlines complete promptly without
+    // blocking the current-thread Tokio runtime.
+    let mut scratch = [0u8; 16];
+    let timed_out = tokio::select! {
+        biased;
+        read = input.read(&mut scratch) => panic!("silent open pipe must not produce {read:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(30)) => true,
+    };
+    assert!(timed_out);
+
+    let deadline_result = timeout(
+        Duration::from_secs(2),
+        run_client_at(
+            || Err(io::ErrorKind::NotFound.into()),
+            "fixture-key",
+            &mut input,
+            io::sink(),
+            Duration::from_millis(50),
+        ),
+    )
+    .await
+    .expect("run_client_at must honor its deadline while pipe stdin is silent");
+    assert_eq!(deadline_result, Err(NO_WORKSPACE.into()));
+
+    // (b) Subsequent bytes written to the pipe are read cleanly through EOF.
+    write_file.write_all(b"first line\n").unwrap();
+    let mut reader = BufReader::new(&mut input);
+    let mut line = String::new();
+    let n = timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .expect("first line should arrive promptly")
+        .unwrap();
+    assert_eq!(n, "first line\n".len());
+    assert_eq!(line, "first line\n");
+
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        write_file.write_all(b"second chunk").unwrap();
+        drop(write_file);
+    });
+    let mut rest = Vec::new();
+    timeout(Duration::from_secs(2), reader.read_to_end(&mut rest))
+        .await
+        .expect("pipe should read cleanly through EOF")
+        .unwrap();
+    writer.join().unwrap();
+    assert_eq!(rest, b"second chunk");
+
+    // (c) Dropping ClientInput restores the original fd flags before closing the fd.
+    drop(reader);
+    drop(input);
+    assert_eq!(
+        fd_flags(observer.as_raw_fd()).unwrap(),
+        initial_flags,
+        "ClientInput drop must restore original fd status flags"
+    );
+
+    // Regular files fall back on EPERM (Linux) with immediate flag restoration and
+    // restore flags on drop everywhere while reading cleanly through EOF.
+    let mut regular = tempfile::tempfile().unwrap();
+    regular.write_all(b"regular payload\n").unwrap();
+    regular.seek(io::SeekFrom::Start(0)).unwrap();
+    let regular_flags = fd_flags(regular.as_raw_fd()).unwrap();
+    assert_eq!(regular_flags & libc::O_NONBLOCK, 0);
+    let mut regular_input = ClientInput::from_fd(regular.try_clone().unwrap()).unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        fd_flags(regular.as_raw_fd()).unwrap(),
+        regular_flags,
+        "EPERM fallback on regular files must restore original flags immediately"
+    );
+    let mut payload = Vec::new();
+    regular_input.read_to_end(&mut payload).await.unwrap();
+    assert_eq!(payload, b"regular payload\n");
+    drop(regular_input);
+    assert_eq!(fd_flags(regular.as_raw_fd()).unwrap(), regular_flags);
 }

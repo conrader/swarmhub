@@ -2,6 +2,7 @@
 //! This file holds the per-server setting and the shared secrets; `runtime` talks to the container CLI.
 
 mod cleanup;
+mod docker_transport;
 pub(crate) mod chrome;
 pub(crate) mod keys;
 pub(crate) mod relay;
@@ -11,7 +12,7 @@ mod secrets;
 mod setup;
 
 pub(crate) use routes::known;
-pub(crate) use setup::{disable, enable, status as setup_status, stop_all};
+pub(crate) use setup::{RootfulApproval, disable, enable_selected, status as setup_status, stop_all};
 
 use crate::Workspace;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -58,6 +59,7 @@ pub(crate) struct Settings {
     pub runtime: Option<Kind>,
     pub rootful_ok: bool,
     pub daemon: Option<String>,
+    pub docker: Option<runtime::DockerSelection>,
     /// The id of the one bot that has this server's browser; none (or a bot since removed) means the main bot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bot: Option<String>,
@@ -74,10 +76,15 @@ fn zero_revision(revision: &u64) -> bool {
 }
 
 pub(crate) fn settings(data: &Path) -> Settings {
-    fs::read(data.join(SETTINGS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    read_settings(data).unwrap_or_default()
+}
+
+fn read_settings(data: &Path) -> io::Result<Settings> {
+    match fs::read(data.join(SETTINGS_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+        Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(why) => Err(why),
+    }
 }
 
 pub(crate) fn save(data: &Path, settings: &Settings) -> io::Result<()> {
@@ -104,16 +111,23 @@ fn settings_lock(data: &Path) -> io::Result<fs::File> {
 }
 
 /// Serializes whole-file settings updates, including across CLI and bridge processes.
-fn update_settings(data: &Path, update: impl FnOnce(&mut Settings) -> bool) -> io::Result<Settings> {
-    // Holder changes already hold the history DB. Starts and setup hold the lifecycle lock.
-    // This lock is innermost: no DB access, lifecycle acquisition, or await while holding it.
+/// Keep this lock separate from the lifecycle guard: holder changes already hold the history DB,
+/// while starts and setup hold the lifecycle lock and may await Docker.
+fn try_update_settings(
+    data: &Path,
+    update: impl FnOnce(&mut Settings) -> io::Result<bool>,
+) -> io::Result<Settings> {
     let lock = settings_lock(data)?;
     lock.lock()?;
-    let mut set = settings(data);
-    if update(&mut set) {
+    let mut set = read_settings(data)?;
+    if update(&mut set)? {
         save(data, &set)?;
     }
     Ok(set)
+}
+
+fn update_settings(data: &Path, update: impl FnOnce(&mut Settings) -> bool) -> io::Result<Settings> {
+    try_update_settings(data, |set| Ok(update(set)))
 }
 
 pub(crate) fn enabled(data: &Path) -> bool {
@@ -341,7 +355,7 @@ pub(crate) struct Boxes {
     #[cfg(test)]
     pub(crate) workspace_of: std::sync::OnceLock<WorkspaceOf>,
     /// Which start each bot's current Chrome-mode tool is (`ChromeTool`); changed under the bot's start lock.
-    chrome_tools: Mutex<HashMap<String, u64>>,
+    chrome_tools: Mutex<HashMap<String, (u64, Option<String>)>>,
     /// Launch keys whose `mcp-browser` relay session has answered `tools/list`.
     mcp_tools_listed: Mutex<std::collections::HashSet<String>>,
     /// Live CDP WebAuthn authenticator supervisors per running Browser Box (`bot` -> handle).
@@ -528,18 +542,71 @@ async fn knock(port: u16, secret: &str) -> Result<TcpStream, String> {
 /// Verify the current selection on every start and cleanup. Legacy settings which only
 /// recorded a rootful boolean cannot establish consent for the daemon selected today.
 async fn configured_runtime(folders: &[PathBuf], set: &Settings) -> Result<Runtime, String> {
-    let runtime = runtime::find_kind(folders, set.runtime).await.ok_or_else(|| match set.runtime {
-        Some(kind) => format!("The browser box was turned on for {}, which is no longer on this server. Run `swarmhub-herdr service browser enable` again.", setup::name(kind)),
-        None => NO_RUNTIME.to_string(),
-    })?;
-    runtime.can_isolate().await?;
-    if !runtime.rootless && (!set.rootful_ok || set.daemon.is_none() || set.daemon != runtime.daemon) {
-        return Err("The selected Docker daemon runs as root. Run `swarmhub-herdr service browser enable --allow-rootful` to allow this daemon and endpoint.".into());
-    }
-    if set.daemon.is_some() && set.daemon != runtime.daemon {
-        return Err("The selected Docker daemon, endpoint or security mode has changed. Run `swarmhub-herdr service browser enable` again.".into());
+    let runtime = runtime::find_kind(folders, set.runtime, set.docker.as_ref(), None)
+        .await
+        .ok_or_else(|| runtime_unavailable(set))?;
+    verify_runtime(&runtime, set).await?;
+    Ok(runtime)
+}
+
+async fn cleanup_runtime(folders: &[PathBuf], set: &Settings) -> Result<Runtime, String> {
+    let runtime = runtime::find_bound(folders, set.runtime, set.docker.as_ref(), None, true)
+        .await
+        .ok_or_else(|| runtime_unavailable(set))?;
+    verify_runtime(&runtime, set).await.map_err(|why| setup::legacy_hint(set, why))?;
+    if set.daemon.is_none() {
+        return Err(setup::LEGACY_MIGRATION.into());
     }
     Ok(runtime)
+}
+
+fn runtime_unavailable(set: &Settings) -> String {
+    if set.docker.is_some() {
+        return "The saved Docker CLI is unavailable. Restore it at its original path to access the workspace’s browser resources.".into();
+    }
+    if let Some(kind) = set.runtime
+        && kind != Kind::Docker
+    {
+        return format!(
+            "The browser box was turned on for {}, which is no longer on this server. Run `swarmhub-herdr service browser enable` again.",
+            setup::name(kind)
+        );
+    }
+    if setup::needs_legacy_recovery(set) {
+        return setup::LEGACY_MIGRATION.into();
+    }
+    NO_RUNTIME.to_string()
+}
+
+async fn verify_runtime(runtime: &Runtime, set: &Settings) -> Result<(), String> {
+    runtime.can_isolate().await?;
+    if set.daemon.is_some() && set.daemon != runtime.daemon {
+        return Err("The selected Docker daemon, endpoint or security mode has changed. Reconnect the original daemon to access existing browser resources.".into());
+    }
+    if !runtime.rootless && (!set.rootful_ok || set.daemon.is_none()) {
+        return Err("The selected Docker daemon runs as root. Run `swarmhub-herdr service browser enable --allow-rootful` to allow this daemon and endpoint.".into());
+    }
+    if set.docker.is_some() && set.daemon.is_none() {
+        return Err("The saved Docker selection has no verified daemon identity. Run `swarmhub-herdr service browser enable` again.".into());
+    }
+    Ok(())
+}
+
+fn remember_runtime(data: &Path, set: &Settings, runtime: &Runtime) -> Result<(), String> {
+    if set.daemon.is_none() {
+        return Err(setup::LEGACY_MIGRATION.into());
+    }
+    if set.runtime.is_none() || set.docker.is_none() {
+        try_update_settings(data, |latest| {
+            if latest.daemon != runtime.daemon || latest.docker.as_ref().is_some_and(|saved| Some(saved) != runtime.selection.as_ref()) {
+                return Err(io::Error::other("The browser Docker binding changed during startup."));
+            }
+            latest.runtime = Some(runtime.kind);
+            latest.docker = runtime.selection.clone();
+            Ok(true)
+        }).map_err(|why| format!("Could not record the browser box daemon: {why}"))?;
+    }
+    Ok(())
 }
 
 impl Boxes {
@@ -639,11 +706,20 @@ impl Boxes {
     }
 
     async fn runtime_for_cleanup(&self, data: &Path) -> Result<Option<Runtime>, String> {
-        let set = settings(data);
-        if !set.enabled && set.runtime.is_none() {
-            return Ok(None);
+        let set = read_settings(data).map_err(|why| why.to_string())?;
+        let marker = runtime::workspace_marker(data)?;
+        if !setup::has_binding(&set) {
+            return if marker.is_none() && cleanup::daemons(data)?.is_empty() {
+                Ok(None)
+            } else {
+                Err(setup::LEGACY_MIGRATION.into())
+            };
         }
-        configured_runtime(&self.folders(), &set).await.map(Some)
+        let runtime = cleanup_runtime(&self.folders(), &set).await?;
+        if marker.is_none() {
+            return Err(format!("{} Restore the original workspace ID from backup.", setup::LEGACY_MIGRATION));
+        }
+        Ok(Some(runtime))
     }
 
     /// The box's door port and secrets, starting the box first when it is not running.
@@ -671,28 +747,15 @@ impl Boxes {
     /// The start itself; the caller holds the bot's lock.
     async fn start_locked(&self, data: &Path, bot: &str) -> Result<(u16, Secrets), String> {
         let _setup = setup::lifecycle_guard(data, false).await?;
-        let set = settings(data);
+        let set = read_settings(data).map_err(|why| why.to_string())?;
         if !set.enabled {
             return Err(OFF.into());
         }
         // Checked again under the bot's lock: the removal's stop holds it while clearing the box away.
         self.check_present(bot)?;
-        let mut runtime = configured_runtime(&self.folders(), &set).await?;
-        if set.runtime.is_none() || set.daemon.is_none() {
-            let saved = update_settings(data, |latest| {
-                if latest.runtime.is_some() && latest.daemon.is_some() {
-                    return false;
-                }
-                latest.runtime = Some(runtime.kind);
-                latest.daemon = runtime.daemon.clone();
-                true
-            })
-            .map_err(|why| format!("Could not record the browser box daemon: {why}"))?;
-            if saved.runtime != Some(runtime.kind) || saved.daemon != runtime.daemon {
-                runtime = configured_runtime(&self.folders(), &saved).await?;
-            }
-        }
-        let owner = runtime::Owner::new(data, bot)?;
+        let runtime = configured_runtime(&self.folders(), &set).await?;
+        remember_runtime(data, &set, &runtime)?;
+        let owner = runtime::Owner::existing(data, bot)?;
         let prior = cleanup::record(data, bot)?;
         if prior
             .as_ref()
@@ -971,41 +1034,53 @@ impl Boxes {
         data: &Path,
         bot: &str,
     ) -> Result<ChromeSession, String> {
-        let (child, runtime) = match self.chrome_spawn.get() {
-            Some(spawn) => (
-                spawn(&chrome::endpoint::socket_path(data))
-                    .map_err(|e| could_not_start(e.to_string()))?,
-                None,
-            ),
+        let mut session = None;
+        let child = match self.chrome_spawn.get() {
+            Some(spawn) => spawn(&chrome::endpoint::socket_path(data))
+                .map_err(|e| could_not_start(e.to_string()))?.into(),
             None => {
                 let _setup = setup::lifecycle_guard(data, false).await?;
-                let set = settings(data);
+                let set = read_settings(data).map_err(|why| why.to_string())?;
                 if !set.enabled {
                     return Err(OFF.into());
                 }
                 self.check_present(bot)?;
                 let runtime = configured_runtime(&self.folders(), &set).await?;
+                remember_runtime(data, &set, &runtime)?;
+                let owner = runtime::Owner::existing(data, bot)?;
+                let daemon = runtime.daemon.as_deref().ok_or(runtime::DAEMON_HINT)?;
+                cleanup::remember_binding(data, bot, daemon)?;
                 self.image_ready(&runtime).await?;
-                let owner = runtime::Owner::new(data, bot)?;
-                runtime.remove_chrome_tool(&owner).await.map_err(|why| {
+                cleanup::remove_chrome_tool(data, bot, &owner, &runtime).await.map_err(|why| {
                     could_not_start(format!("removing the earlier Chrome tool: {why}"))
                 })?;
-                let args = runtime.run_chrome_tool(
+                let launch = Secrets::generate()?.tool;
+                cleanup::begin_chrome(data, bot, &launch, daemon)?;
+                let mut args = runtime.run_chrome_tool(
                     &owner,
                     &self.image,
                     &chrome::endpoint::socket_dir(data),
                 );
-                let child = runtime
-                    .spawn(args)
-                    .map_err(|e| could_not_start(e.to_string()))?;
-                (child, Some(runtime))
+                args.splice(args.len() - 1..args.len() - 1, [
+                    "--label".into(), format!("{}={launch}", runtime::CHROME_SESSION).into(),
+                ]);
+                let child = match runtime.spawn(args).await {
+                    Ok(child) => child,
+                    Err(error) => {
+                        // spawn can fail before the CLI starts, so no create was submitted.
+                        cleanup::chrome_create_finished(data, bot, &launch)?;
+                        return Err(could_not_start(error.to_string()));
+                    }
+                };
+                session = Some(launch);
+                child
             }
         };
         let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
         self.chrome_tools
             .lock()
             .unwrap()
-            .insert(bot.to_string(), generation);
+            .insert(bot.to_string(), (generation, session.clone()));
         // From here on an error drops the tool, which ends its session and removes its container.
         let mut tool = ChromeTool {
             secret: chrome::endpoint::mint(&self.chrome),
@@ -1014,10 +1089,10 @@ impl Boxes {
             data: data.to_path_buf(),
             bot: bot.to_string(),
             generation,
-            runtime,
+            session,
         };
         let child = tool.child.as_mut().expect("just set");
-        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(mut stdin), Some(stdout)) = (child.child.stdin.take(), child.child.stdout.take()) else {
             return Err(could_not_start("the tool has no stdin or stdout.".into()));
         };
         let first = format!("{}\n", tool.secret);
@@ -1053,9 +1128,9 @@ impl Boxes {
                     return Err(OFF.into());
                 }
                 self.check_present(bot)?;
-                self.stop_locked(data, bot, false).await?;
+                self.stop_on_binding(data, bot, false).await?;
                 let runtime = configured_runtime(&self.folders(), &settings(data)).await?;
-                let owner = runtime::Owner::new(data, bot)?;
+                let owner = runtime::Owner::existing(data, bot)?;
                 if runtime.volume_exists(&owner).await? {
                     self.image_ready(&runtime).await?;
                     match runtime
@@ -1094,29 +1169,14 @@ impl Boxes {
             return Err(FilesError::Unavailable(OFF.into()));
         }
         self.check_present(bot).map_err(FilesError::Unavailable)?;
-        let set = settings(data);
-        let mut runtime = configured_runtime(&self.folders(), &set)
+        let set = read_settings(data).map_err(|why| FilesError::Unavailable(why.to_string()))?;
+        let runtime = configured_runtime(&self.folders(), &set)
             .await
             .map_err(FilesError::Unavailable)?;
-        if record_daemon && (set.runtime.is_none() || set.daemon.is_none()) {
-            let saved = update_settings(data, |latest| {
-                if latest.runtime.is_some() && latest.daemon.is_some() {
-                    return false;
-                }
-                latest.runtime = Some(runtime.kind);
-                latest.daemon = runtime.daemon.clone();
-                true
-            })
-            .map_err(|why| {
-                FilesError::Unavailable(format!("Could not record the browser box daemon: {why}"))
-            })?;
-            if saved.runtime != Some(runtime.kind) || saved.daemon != runtime.daemon {
-                runtime = configured_runtime(&self.folders(), &saved)
-                    .await
-                    .map_err(FilesError::Unavailable)?;
-            }
+        if record_daemon {
+            remember_runtime(data, &set, &runtime).map_err(FilesError::Unavailable)?;
         }
-        let owner = runtime::Owner::new(data, bot).map_err(FilesError::Unavailable)?;
+        let owner = runtime::Owner::existing(data, bot).map_err(FilesError::Unavailable)?;
         Ok((runtime, owner))
     }
 
@@ -1258,15 +1318,18 @@ impl Boxes {
     }
 
     async fn stop_locked(&self, data: &Path, bot: &str, remove_volume: bool) -> Result<(), String> {
+        let _setup = setup::lifecycle_guard(data, false).await?;
+        self.stop_on_binding(data, bot, remove_volume).await
+    }
+
+    async fn stop_on_binding(&self, data: &Path, bot: &str, remove_volume: bool) -> Result<(), String> {
         let row = cleanup::record(data, bot)?;
-        let set = settings(data);
-        if row.is_none() && !set.enabled && set.runtime.is_none() {
-            return Ok(());
-        }
-        if row.is_none() {
-            // An explicit stop can be the first call for this workspace. Establish
-            // identity before its first durable cleanup record is written.
-            runtime::Owner::new(data, bot)?;
+        let set = read_settings(data).map_err(|why| why.to_string())?;
+        if row.is_none() && !setup::has_binding(&set) {
+            return match self.runtime_for_cleanup(data).await? {
+                None => Ok(()),
+                Some(_) => Err("The browser Docker binding changed during cleanup.".into()),
+            };
         }
         // Persist intent even if the CLI has disappeared or the daemon is offline.
         let prior_daemon = row.as_ref().map(|r| &r.daemon).or(set.daemon.as_ref());
@@ -1315,11 +1378,73 @@ impl Boxes {
         }
     }
 
+    async fn retry_chrome(&self, data: &Path, only_bot: Option<&str>) {
+        let jobs = match cleanup::chrome_jobs(data) {
+            Ok(jobs) => jobs,
+            Err(why) => {
+                eprintln!("Chrome tool cleanup: {why}");
+                return;
+            }
+        };
+        for job in jobs.into_iter().filter(|job| only_bot.is_none_or(|bot| bot == job.bot.as_str())) {
+            let lock = self.start_lock(&job.bot);
+            let _guard = lock.lock().await;
+            if self.chrome_tools.lock().unwrap().get(&job.bot)
+                .is_some_and(|(_, session)| session.as_ref() == Some(&job.session))
+            {
+                continue;
+            }
+            let result = async {
+                let _setup = setup::lifecycle_guard(data, false).await?;
+                let runtime = self.runtime_for_cleanup(data).await?.ok_or(runtime::DAEMON_HINT)?;
+                cleanup::reconcile_chrome(data, &runtime, &job).await
+            }.await;
+            if let Err(why) = result {
+                eprintln!("Chrome tool cleanup for {} is pending: {why}", job.bot);
+            }
+        }
+    }
+
+    /// Legacy Chrome creates were never journaled. Even a successful empty
+    /// listing can precede a delayed create, so keep looking on the saved daemon.
+    async fn retry_legacy_chrome(&self, data: &Path) -> Result<(), String> {
+        let (runtime, bots) = {
+            let _setup = setup::lifecycle_guard(data, false).await?;
+            let Some(runtime) = self.runtime_for_cleanup(data).await? else {
+                return Ok(());
+            };
+            let bots = runtime.owned_chrome_bots(data).await?;
+            (runtime, bots)
+        };
+        for bot in bots {
+            let lock = self.start_lock(&bot);
+            let _guard = lock.lock().await;
+            let result = async {
+                let _setup = setup::lifecycle_guard(data, false).await?;
+                let set = read_settings(data).map_err(|why| why.to_string())?;
+                if set.daemon != runtime.daemon
+                    || cleanup::record(data, &bot)?.is_some_and(|row| Some(row.daemon.as_str()) != runtime.daemon.as_deref())
+                {
+                    return Err("The browser Docker binding changed during recovery.".to_string());
+                }
+                let owner = runtime::Owner::existing(data, &bot)?;
+                // Removal re-inspects the exact owner and only accepts a tool
+                // without a session label. Current tools have journaled sessions.
+                runtime.remove_chrome_tool(&owner).await
+            }.await;
+            if let Err(why) = result {
+                eprintln!("Legacy Chrome tool cleanup for {bot} is pending: {why}");
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn adopt_or_stop(&self, data: &Path) {
         if let Err(e) = cleanup::recover_active(data) {
             eprintln!("Browser box recovery: {e}");
         }
         self.retry_pending(data).await;
+        self.retry_chrome(data, None).await;
         let result = async {
             let Some(runtime) = self.runtime_for_cleanup(data).await? else {
                 return Ok(());
@@ -1327,12 +1452,18 @@ impl Boxes {
             for bot in runtime.owned_bots(data).await? {
                 let lock = self.start_lock(&bot);
                 let _guard = lock.lock().await;
+                let _setup = setup::lifecycle_guard(data, false).await?;
+                let set = read_settings(data).map_err(|why| why.to_string())?;
+                if set.daemon != runtime.daemon
+                    || cleanup::record(data, &bot)?.is_some_and(|row| Some(row.daemon.as_str()) != runtime.daemon.as_deref())
+                {
+                    return Err("The browser Docker binding changed during recovery.".into());
+                }
                 // An earlier run's Chrome-mode tool has no session any more. A failure to remove it does not
                 // skip the box's cleanup below.
                 let chrome = async {
-                    runtime
-                        .remove_chrome_tool(&runtime::Owner::new(data, &bot)?)
-                        .await
+                    let owner = runtime::Owner::existing(data, &bot)?;
+                    cleanup::remove_chrome_tool(data, &bot, &owner, &runtime).await
                 }
                 .await;
                 if let Err(why) = chrome {
@@ -1376,6 +1507,10 @@ impl Boxes {
     pub(crate) async fn sweep(&self, data: &Path) {
         // Turned off elsewhere: every record goes, whatever its viewers (the containers were stopped).
         self.retry_pending(data).await;
+        self.retry_chrome(data, None).await;
+        if let Err(why) = self.retry_legacy_chrome(data).await {
+            eprintln!("Legacy Chrome tool cleanup is pending: {why}");
+        }
         let off = !enabled(data);
         let quiet = |r: &Running| off || (r.viewers == 0 && Instant::now().duration_since(r.last_use) > IDLE);
         // A bot that lost the browser (given to another bot, or the main role moved) has its box stopped too.
@@ -1391,7 +1526,7 @@ impl Boxes {
             .lock()
             .unwrap()
             .iter()
-            .max_by_key(|(_, generation)| **generation)
+            .max_by_key(|(_, (generation, _))| *generation)
             .map(|(bot, _)| bot.clone());
         if newest.is_some_and(|bot| lost(&bot)) {
             chrome::endpoint::revoke_all(&self.chrome);
@@ -1471,17 +1606,16 @@ impl Drop for Held {
 
 /// A running Chrome-mode tool session (`Boxes::start_chrome_tool`). Dropping it ends the session's endpoint
 /// secret (unless a newer session's replaced it), gives the container 5 s to end on its own after its stdin
-/// closed, then removes it, unless the bot has a newer tool by then: the CLI's death alone does not stop a
-/// `run -i` container.
+/// closed, then reconciles its durable cleanup obligation.
 pub(crate) struct ChromeTool {
-    child: Option<tokio::process::Child>,
+    child: Option<runtime::RuntimeChild>,
     secret: String,
     boxes: Arc<Boxes>,
     data: PathBuf,
     bot: String,
     generation: u64,
     /// None for a test's `ChromeSpawn`.
-    runtime: Option<Runtime>,
+    session: Option<String>,
 }
 
 /// Never prints the secret.
@@ -1509,36 +1643,32 @@ impl Drop for ChromeTool {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let (boxes, data, bot, generation, runtime) = (
+        let (boxes, data, bot, generation, session) = (
             self.boxes.clone(),
             self.data.clone(),
             self.bot.clone(),
             self.generation,
-            self.runtime.take(),
+            self.session.take(),
         );
         handle.spawn(async move {
-            let _ = tokio::time::timeout(CHROME_TOOL_EXIT, child.wait()).await;
+            let finished = matches!(
+                tokio::time::timeout(CHROME_TOOL_EXIT, child.child.wait()).await,
+                Ok(Ok(status)) if status.success()
+            );
             drop(child);
-            // Under the bot's start lock: a newer tool's start (which takes the same name) is never removed.
-            let lock = boxes.start_lock(&bot);
-            let _held = lock.lock().await;
             {
+                let lock = boxes.start_lock(&bot);
+                let _held = lock.lock().await;
                 let mut tools = boxes.chrome_tools.lock().unwrap();
-                if tools.get(&bot) != Some(&generation) {
-                    return;
+                if tools.get(&bot).is_some_and(|(current, _)| *current == generation) {
+                    tools.remove(&bot);
                 }
-                tools.remove(&bot);
             }
-            let Some(runtime) = runtime else {
-                return;
-            };
-            let removed = async {
-                let owner = runtime::Owner::new(&data, &bot)?;
-                runtime.remove_chrome_tool(&owner).await
-            }
-            .await;
-            if let Err(why) = removed {
-                eprintln!("The Chrome tool of {bot} could not be removed: {why}");
+            if let Some(session) = session {
+                if finished && let Err(why) = cleanup::chrome_create_finished(&data, &bot, &session) {
+                    eprintln!("Could not record Chrome tool completion for {bot}: {why}");
+                }
+                boxes.retry_chrome(&data, Some(&bot)).await;
             }
         });
     }
@@ -1809,9 +1939,12 @@ pub(crate) fn start_serving(w: Workspace) {
     let _ = w.browser_boxes.mode_of.set(mode_of(w.history.clone()));
     // Taken before the socket opens: no start can run until the leftovers are gone.
     let cleanup = w.browser_boxes.cleanup_at_start(data(&w).to_path_buf());
-    if let Err(error) = relay::listen(w.clone()) {
-        eprintln!("SwarmHub agents have no browser tool: {error}");
-    }
+    let relay_workspace = w.clone();
+    tokio::spawn(async move {
+        if let Err(error) = relay::listen(relay_workspace).await {
+            eprintln!("SwarmHub agents have no browser tool: {error}");
+        }
+    });
     if let Err(error) = chrome::endpoint::listen(data(&w), w.browser_boxes.chrome.clone()) {
         eprintln!("Konrad's Chrome cannot be a bot's browser: {error}");
     }
@@ -1839,6 +1972,7 @@ mod tests {
             runtime: Some(Kind::Podman),
             rootful_ok: true,
             daemon: None,
+            docker: None,
             bot: Some("ana".into()),
             bot_by: Some("the person".into()),
             bot_at_ms: Some(5),
@@ -2051,6 +2185,7 @@ pub(crate) mod lifecycle_tests {
         let bin = fake_cli(dir.path(), port, before);
         fake_cleanup_db(&dir.path().join("data"));
         if enabled {
+            runtime::initialize_workspace(&dir.path().join("data")).unwrap();
             save(
                 &dir.path().join("data"),
                 &Settings {
@@ -2114,6 +2249,8 @@ exec python3 -S '{fixture}' "$@"
         let conn = rusqlite::Connection::open(data.join("workspace.sqlite3")).unwrap();
         conn.execute_batch(include_str!("migrate-browser-box-cleanup.sql"))
             .unwrap();
+        conn.execute_batch(include_str!("migrate-browser-chrome-cleanup.sql"))
+            .unwrap();
     }
 
     fn position(log: &[String], start: &str) -> usize {
@@ -2150,6 +2287,7 @@ exec python3 -S '{fixture}' "$@"
         let secret = next_line(&mut out).await;
         assert_eq!(secret.len(), 64);
         assert!(chrome::endpoint::admits(&f.boxes.chrome, &secret));
+        assert_eq!(cleanup::chrome_jobs(&f.data()).unwrap().len(), 1);
         // The MCP traffic follows on the same stdin.
         stdin
             .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1}\n")
@@ -2161,10 +2299,10 @@ exec python3 -S '{fixture}' "$@"
         let run = &log[position(&log, &format!("run -i --rm --name {name} "))];
         assert!(run.contains(" -e SWARMHUB_MODE=remote-chrome "), "{run}");
         assert!(
-            run.ends_with(&format!(
-                " {}:/run/swarmhub:ro local/swarmhub-browser:dev",
+            run.contains(&format!(
+                " {}:/run/swarmhub:ro --label io.swarmhub.browser.chrome-session=",
                 chrome::endpoint::socket_dir(&f.data()).display()
-            )),
+            )) && run.ends_with(" local/swarmhub-browser:dev"),
             "{run}"
         );
         // A leftover tool of the bot is looked for (and removed) before the run.
@@ -2172,6 +2310,108 @@ exec python3 -S '{fixture}' "$@"
         // The secret is in no command line.
         assert!(!log.iter().any(|l| l.contains(&secret)), "{log:#?}");
         drop((stdin, out, tool));
+    }
+
+    #[tokio::test]
+    async fn uncertain_chrome_create_survives_restart_and_daemon_outage() {
+        let f = fake(true, r#"if [ -f "$(dirname "$0")/offline" ]; then
+            echo 'Cannot connect to the Docker daemon' >&2; exit 1
+        fi"#).await;
+        let data = f.data();
+        let owner = f.owner("ana");
+        let runtime = f.boxes.runtime().await.unwrap();
+        let daemon = runtime.daemon.as_deref().unwrap();
+        let old = "old-session";
+        let newer = "newer-session";
+        let name = owner.chrome_name();
+        // The journal write precedes submission. A lost CLI leaves no evidence
+        // about whether Docker will materialize the create.
+        cleanup::remember_binding(&data, "ana", daemon).unwrap();
+        cleanup::begin_chrome(&data, "ana", old, daemon).unwrap();
+        f.boxes.retry_chrome(&data, None).await;
+        assert_eq!(cleanup::chrome_jobs(&data).unwrap().len(), 1);
+        assert!(setup::stop_all(&data, &f.boxes.folders()).await.is_err());
+
+        let offline = f.dir.path().join("bin/offline");
+        fs::write(&offline, "").unwrap();
+        let restarted = Boxes::with_folders(f.boxes.folders());
+        restarted.adopt_or_stop(&data).await;
+        assert_eq!(cleanup::chrome_jobs(&data).unwrap().len(), 1);
+        fs::remove_file(&offline).unwrap();
+        restarted.sweep(&data).await;
+        assert_eq!(cleanup::chrome_jobs(&data).unwrap().len(), 1);
+
+        let create = |session: &str| {
+            let mut args = runtime.run_chrome_tool(&owner, "fixture", &data.join("browser-chrome"));
+            args.splice(args.len() - 1..args.len() - 1, [
+                "--label".into(), format!("{}={session}", runtime::CHROME_SESSION).into(),
+            ]);
+            args
+        };
+        runtime.exec(create(newer)).await.unwrap();
+        restarted.sweep(&data).await;
+        assert_eq!(runtime.chrome_session(&owner).await.unwrap().flatten().as_deref(), Some(newer));
+        assert_eq!(cleanup::chrome_jobs(&data).unwrap().len(), 1);
+        assert!(runtime.remove_chrome_session(&owner, newer).await.unwrap());
+
+        runtime.exec(create(old)).await.unwrap();
+        restarted.sweep(&data).await;
+        assert!(!f.present("container", &name));
+        assert!(cleanup::chrome_jobs(&data).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_chrome_cleanup_recovers_after_outage_and_empty_discovery() {
+        let f = fake(true, r#"if [ -f "$(dirname "$0")/offline" ]; then
+            echo 'Cannot connect to the Docker daemon' >&2; exit 1
+        fi"#).await;
+        let data = f.data();
+        let owner = f.owner("ana");
+        let runtime = f.boxes.runtime().await.unwrap();
+        let foreign_data = f.dir.path().join("foreign");
+        fs::create_dir(&foreign_data).unwrap();
+        let foreign = runtime::Owner::new(&foreign_data, "ana").unwrap();
+        runtime.exec(runtime.run_chrome_tool(&foreign, "fixture", &foreign_data)).await.unwrap();
+
+        let offline = f.dir.path().join("bin/offline");
+        fs::write(&offline, "").unwrap();
+        let restarted = Boxes::with_folders(f.boxes.folders());
+        restarted.adopt_or_stop(&data).await;
+        restarted.sweep(&data).await;
+        fs::remove_file(&offline).unwrap();
+        restarted.sweep(&data).await;
+        assert!(!f.present("container", &owner.chrome_name()));
+        assert!(cleanup::chrome_jobs(&data).unwrap().is_empty());
+
+        // The pre-upgrade create only becomes visible after the first healthy sweep.
+        runtime.exec(runtime.run_chrome_tool(&owner, "fixture", &data.join("browser-chrome"))).await.unwrap();
+        fs::write(&offline, "").unwrap();
+        restarted.sweep(&data).await;
+        assert!(f.present("container", &owner.chrome_name()));
+        fs::remove_file(&offline).unwrap();
+        restarted.sweep(&data).await;
+        assert!(!f.present("container", &owner.chrome_name()));
+        assert!(f.present("container", &foreign.chrome_name()));
+    }
+
+    #[tokio::test]
+    async fn daemon_replacement_preserves_discovery_for_an_empty_legacy_workspace() {
+        let f = fake(true, r#"if [ "$1" = info ] && [ "$DOCKER_HOST" = unix:///replacement.sock ]; then
+            printf 'replacement\n[]\n'; exit 0
+        fi"#).await;
+        let data = f.data();
+        let _owner = f.owner("ana");
+        let folders = f.boxes.folders();
+        setup::disable(&data, &folders, f.boxes.image()).await.unwrap();
+        let original = settings(&data);
+        assert!(cleanup::daemons(&data).unwrap().is_empty());
+        let target = runtime::DockerTarget::Host("unix:///replacement.sock".into());
+        let why = setup::enable_selected(
+            &data, &folders, f.boxes.image(), setup::RootfulApproval::LocalCli,
+            Some(&target), &mut |_| {},
+        ).await.unwrap_err();
+        assert!(why.contains("delayed Chrome tools"), "{why}");
+        assert_eq!(settings(&data), original);
     }
 
     #[tokio::test]
@@ -2295,7 +2535,11 @@ exec python3 -S '{fixture}' "$@"
         let f = fake(true, "").await;
         let boxes = Arc::new(Boxes::with_folders(vec![f.dir.path().join("nothing-here")]));
         let err = boxes.ensure(&f.data(), "ana").await.unwrap_err();
-        assert_eq!(err, "The browser box needs Docker or OrbStack on this server.");
+        assert_eq!(err, setup::LEGACY_MIGRATION);
+        assert_eq!(
+            runtime_unavailable(&Settings::default()),
+            "The browser box needs Docker or OrbStack on this server."
+        );
     }
 
     #[tokio::test]
@@ -2579,6 +2823,7 @@ exec python3 -S '{fixture}' "$@"
         let bin = fake_cli(dir.path(), port, "");
         let data = dir.path().join("data");
         fake_cleanup_db(&data);
+        runtime::initialize_workspace(&data).unwrap();
         save(
             &data,
             &Settings {
@@ -2721,7 +2966,14 @@ exec python3 -S '{fixture}' "$@"
         tokio::time::advance(Duration::from_secs(10 * 60)).await;
         tokio::time::resume();
         f.boxes.sweep(&f.data()).await;
-        assert!(f.log().is_empty());
+        assert!(f.boxes.running("ana").is_some());
+        assert!(
+            !f.log()
+                .iter()
+                .any(|l| l.starts_with("stop ") || l.starts_with("rm ")),
+            "{:#?}",
+            f.log()
+        );
     }
 
     #[tokio::test]
@@ -2875,6 +3127,7 @@ exec python3 -S '{fixture}' "$@"
                 runtime: Some(Kind::Podman),
                 rootful_ok: false,
                 daemon: None,
+                docker: None,
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
@@ -2907,6 +3160,7 @@ exec python3 -S '{fixture}' "$@"
                 runtime: Some(Kind::Docker),
                 rootful_ok: false,
                 daemon: None,
+                docker: None,
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
@@ -2920,6 +3174,144 @@ exec python3 -S '{fixture}' "$@"
     }
 
     #[tokio::test]
+    async fn stopped_profiles_and_journal_keep_the_original_selection() {
+        let f = fake(true, "").await;
+        let (data, folders) = (f.data(), f.boxes.folders());
+        f.boxes.ensure(&data, "ana").await.unwrap();
+        setup::disable(&data, &folders, f.boxes.image()).await.unwrap();
+        let original = settings(&data);
+        assert!(f.present("volume", &f.owner("ana").volume_name()));
+        let target = runtime::DockerTarget::Host("unix:///replacement.sock".into());
+        for recorded in [true, false] {
+            if !recorded {
+                crate::history::connection(&data.join("workspace.sqlite3")).unwrap()
+                    .execute("DELETE FROM browser_box_cleanup", []).unwrap();
+            }
+            setup::enable_selected(&data, &folders, f.boxes.image(), setup::RootfulApproval::LocalCli,
+                Some(&target), &mut |_| {}).await.unwrap_err();
+            assert_eq!(settings(&data), original);
+        }
+    }
+
+    #[tokio::test]
+    async fn first_enable_recovers_its_interrupted_workspace_id() {
+        for marker_published in [false, true] {
+            let f = fake(false, "").await;
+            let data = f.data();
+            runtime::prepare_first_enable(&data).unwrap();
+            let id = runtime::workspace_marker(&data).unwrap().unwrap();
+            assert!(!setup::has_binding(&settings(&data)));
+            if !marker_published {
+                fs::remove_file(data.join(runtime::ID_FILE)).unwrap();
+            }
+            setup::enable(&data, &f.boxes.folders(), f.boxes.image(), true, &mut |_| {})
+                .await.unwrap();
+            assert!(settings(&data).enabled);
+            assert_eq!(runtime::workspace_marker(&data).unwrap(), Some(id));
+            assert_eq!(runtime::first_enable_intent(&data).unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn first_enable_refuses_legacy_ownership_even_with_an_intent() {
+        let f = fake(false, "").await;
+        let data = f.data();
+        let marker = data.join(runtime::ID_FILE);
+        let id = runtime::initialize_workspace(&data).unwrap();
+        let intent = data.join(runtime::FIRST_ENABLE);
+        let enable = || async {
+            setup::enable(&data, &f.boxes.folders(), f.boxes.image(), true, &mut |_| {}).await
+        };
+        assert_eq!(enable().await.unwrap_err(), setup::LEGACY_MIGRATION);
+
+        let other = if id.starts_with('f') { "0" } else { "f" };
+        fs::write(&intent, other.repeat(64)).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&intent, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(enable().await.unwrap_err(), setup::LEGACY_MIGRATION);
+
+        fs::write(&intent, &id).unwrap();
+        save(&data, &Settings { runtime: Some(Kind::Docker), ..Settings::default() }).unwrap();
+        assert_eq!(enable().await.unwrap_err(), setup::LEGACY_MIGRATION);
+        assert_eq!(fs::read_to_string(marker).unwrap(), id);
+        assert!(!settings(&data).enabled);
+    }
+
+    #[tokio::test]
+    async fn missing_or_invalid_marker_blocks_daemon_replacement_and_recovery() {
+        let f = fake(false, "").await;
+        let (data, folders) = (f.data(), f.boxes.folders());
+        let image = f.boxes.image();
+        setup::enable(&data, &folders, image, true, &mut |_| {}).await.unwrap();
+        setup::disable(&data, &folders, image).await.unwrap();
+        let original = settings(&data);
+        assert!(cleanup::daemons(&data).unwrap().is_empty());
+        let marker = data.join(runtime::ID_FILE);
+        let id = fs::read(&marker).unwrap();
+        fs::remove_file(&marker).unwrap();
+        let missing = data.join("missing");
+        let replacement = runtime::DockerTarget::Host("unix:///replacement.sock".into());
+        for invalid in [false, true] {
+            if invalid {
+                std::os::unix::fs::symlink(&missing, &marker).unwrap();
+            }
+            let before = f.log().len();
+            let replace = setup::enable_selected(
+                &data, &folders, image, setup::RootfulApproval::LocalCli,
+                Some(&replacement), &mut |_| {},
+            ).await.unwrap_err();
+            let recover = setup::stop_all(&data, &folders).await.unwrap_err();
+            let legacy = f.boxes.retry_legacy_chrome(&data).await.unwrap_err();
+            for why in [replace, recover, legacy] {
+                assert!(why.contains("workspace ID"), "{why}");
+            }
+            assert_eq!(settings(&data), original);
+            assert!(f.log()[before..].iter().all(|line| {
+                !line.starts_with("ps ") && !line.starts_with("network ls") && !line.starts_with("volume ls")
+            }));
+            if invalid {
+                assert_eq!(fs::read_link(&marker).unwrap(), missing);
+            } else {
+                assert_eq!(fs::symlink_metadata(&marker).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+            }
+        }
+        fs::remove_file(&marker).unwrap();
+        fs::write(&marker, &id).unwrap();
+        assert_eq!(setup::stop_all(&data, &folders).await.unwrap(), 0);
+        assert_eq!(fs::read(&marker).unwrap(), id);
+    }
+
+    #[tokio::test]
+    async fn setup_merges_holder_updates_made_while_preparing_the_image() {
+        let f = fake(false, "").await;
+        let (data, folders) = (f.data(), f.boxes.folders());
+        setup::enable(&data, &folders, f.boxes.image(), true, &mut |line| {
+            if line == "The image is ready." {
+                set_holder(&data, Some("bea"), "fixture").unwrap();
+            }
+        }).await.unwrap();
+        let saved = settings(&data);
+        assert!(saved.enabled && saved.docker.is_some());
+        assert_eq!(saved.bot.as_deref(), Some("bea"));
+    }
+
+    #[tokio::test]
+    async fn a_captured_runtime_refuses_cleanup_on_a_replacement_daemon() {
+        let f = fake(true, "").await;
+        let data = f.data();
+        f.boxes.ensure(&data, "ana").await.unwrap();
+        let runtime = f.boxes.runtime_for_cleanup(&data).await.unwrap().unwrap();
+        let cli = f.boxes.folders()[0].join("docker");
+        let script = fs::read_to_string(&cli).unwrap();
+        fs::write(&cli, script.replace(r"fixture\n[]", r"replacement\n[]")).unwrap();
+        let before = f.log();
+        let why = runtime.cleanup(&f.owner("ana"), true, true, true).await.unwrap_err();
+        assert!(why.contains("daemon or security mode has changed"), "{why}");
+        assert_eq!(f.log(), before);
+        assert!(f.present("container", &f.owner("ana").box_name()));
+    }
+
+    #[tokio::test]
     async fn disable_retains_cleanup_when_the_daemon_is_temporarily_unavailable() {
         let f = fake(true, "").await;
         let folders = f.boxes.folders();
@@ -2929,7 +3321,7 @@ exec python3 -S '{fixture}' "$@"
         let original = fs::read(&cli).unwrap();
         fs::write(&cli, "#!/bin/sh\nexit 1\n").unwrap();
         let why = setup::disable(&data, &folders, f.boxes.image()).await.unwrap_err();
-        assert_eq!(why, runtime::DAEMON_HINT);
+        assert!(why.starts_with("Docker daemon info probe exited unsuccessfully."), "{why}");
         assert!(cleanup::record(&data, "ana").unwrap().unwrap().pending);
         fs::write(&cli, original).unwrap();
         assert_eq!(setup::stop_all(&data, &folders).await.unwrap(), 2);
@@ -2948,28 +3340,18 @@ exec python3 -S '{fixture}' "$@"
             .await
             .unwrap();
         f.boxes.ensure(&data, "ana").await.unwrap();
-        for changed in [
-            original.replace("fixture.sock", "new.sock"),
-            original.replace("fixture\\n[]", "other-daemon\\n[]"),
-        ] {
-            fs::write(&cli, changed).unwrap();
-            let before = f.log().len();
-            assert!(
-                f.boxes
-                    .ensure(&data, "ana")
-                    .await
-                    .unwrap_err()
-                    .contains("enable --allow-rootful")
-            );
-            let refusal = f.boxes.ensure(&data, "bea").await.unwrap_err();
-            assert!(refusal.contains("enable --allow-rootful"), "{refusal}");
-            assert!(f.boxes.runtime_for_cleanup(&data).await.is_err());
-            assert_eq!(
-                f.log().len(),
-                before,
-                "no mutating or image commands reached the unapproved daemon"
-            );
+        let changed = original.replace(r"fixture\n[]", r"other-daemon\n[]");
+        fs::write(&cli, changed).unwrap();
+        let before = f.log().len();
+        for bot in ["ana", "bea"] {
+            let refusal = f.boxes.ensure(&data, bot).await.unwrap_err();
+            assert!(refusal.contains("Reconnect the original daemon"), "{refusal}");
         }
+        assert!(f.boxes.runtime_for_cleanup(&data).await.is_err());
+        assert_eq!(f.log().len(), before);
+        let refused = setup::enable(&data, &folders, f.boxes.image(), true, &mut |_| {})
+            .await.unwrap_err();
+        assert!(refused.contains("cleanup journal"), "{refused}");
         // Consent from an older release had no daemon identity attached to it.
         fs::write(&cli, original).unwrap();
         let mut legacy = settings(&data);
@@ -3006,8 +3388,35 @@ exec python3 -S '{fixture}' "$@"
                 .ensure(&data, "bea")
                 .await
                 .unwrap_err()
-                .contains("enable --allow-rootful")
+                .contains("Reconnect the original daemon")
         );
+    }
+
+    #[tokio::test]
+    async fn status_and_restarted_box_refuse_the_same_saved_daemon_mismatch() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join("data");
+        let bin = fake_cli(home.path(), 1234, r#"
+            if [ "$1" = info ] && [ -f "$(dirname "$0")/replacement" ]; then
+                printf 'other-daemon\n[]\n'
+                exit 0
+            fi
+        "#);
+        let folders = [bin.clone()];
+        let socket = runtime::DockerTarget::Host("unix:///fixture.sock".into());
+        setup::enable_selected(&data, &folders, "local/swarmhub-browser:dev", setup::RootfulApproval::LocalCli, Some(&socket), &mut |_| {})
+            .await
+            .unwrap();
+        let restarted = Boxes::with_folders(Vec::new());
+        assert_eq!(setup::status(&data, &[], restarted.image()).await["isolates"], true);
+
+        fs::write(bin.join("replacement"), "").unwrap();
+        let status = setup::status(&data, &[], restarted.image()).await;
+        let why = Arc::new(restarted).ensure(&data, "ana").await.err().unwrap();
+        assert!(why.contains(status["isolates"].as_str().unwrap()), "{why}");
+        assert!(!why.contains("other-daemon"));
+        let log = fs::read_to_string(home.path().join("log")).unwrap();
+        assert!(!log.lines().any(|line| line.starts_with("create ")));
     }
 
     #[tokio::test]
@@ -3021,6 +3430,7 @@ exec python3 -S '{fixture}' "$@"
                 runtime: Some(Kind::Docker),
                 rootful_ok: false,
                 daemon: None,
+                docker: None,
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
@@ -3029,10 +3439,12 @@ exec python3 -S '{fixture}' "$@"
         )
         .unwrap();
         let why = fake.boxes.ensure(&data, "ab").await.err().unwrap();
-        assert_eq!(why, runtime::DAEMON_HINT);
-        // The daemon answers now: the same Boxes starts a box without a restart.
+        assert!(why.starts_with("Docker daemon info probe exited unsuccessfully."), "{why}");
+        // A newly available daemon cannot establish affinity for unverified legacy state.
         fs::write(fake.dir.path().join("bin/FLAG"), "").unwrap();
-        assert!(fake.boxes.ensure(&data, "ab").await.is_ok());
+        let why = fake.boxes.ensure(&data, "ab").await.unwrap_err();
+        assert_eq!(why, setup::LEGACY_MIGRATION);
+        assert!(settings(&data).daemon.is_none());
     }
 
     #[tokio::test]
@@ -3043,20 +3455,8 @@ exec python3 -S '{fixture}' "$@"
         )
         .await;
         let data = fake.data();
-        save(
-            &data,
-            &Settings {
-                enabled: true,
-                runtime: Some(Kind::Docker),
-                rootful_ok: false,
-                daemon: None,
-                bot: None,
-                bot_by: None,
-                bot_at_ms: None,
-                pairing_revision: 0,
-            },
-        )
-        .unwrap();
+        setup::enable(&data, &fake.boxes.folders(), fake.boxes.image(), false, &mut |_| {})
+            .await.unwrap();
         assert!(fake.boxes.ensure(&data, "ab").await.is_ok());
         assert!(fake.log().iter().any(|l| l.starts_with("create ")));
     }
@@ -3177,7 +3577,7 @@ exec python3 -S '{fixture}' "$@"
         assert!(cleanup::record(&f.data(), "ana").unwrap().unwrap().pending);
         assert!(f.present("container", &owner.box_name()));
         let restarted = Boxes::with_folders(f.boxes.folders());
-        fs::remove_file(offline).unwrap();
+        fs::remove_file(&offline).unwrap();
         restarted.sweep(&f.data()).await;
         assert_eq!(restarted.state(&f.data(), "ana"), "stopped");
         assert!(!f.present("container", &owner.box_name()));

@@ -8,22 +8,28 @@ use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     time::Duration,
 };
 
 const WORKSPACE: &str = "io.swarmhub.browser.workspace";
 const BOT: &str = "io.swarmhub.browser.bot";
+pub(in crate::browser_box) const CHROME_SESSION: &str = "io.swarmhub.browser.chrome-session";
 const ROLE: &str = "io.swarmhub.browser.role";
-const ID_FILE: &str = ".browser-box-workspace-id";
+pub(in crate::browser_box) const ID_FILE: &str = ".browser-box-workspace-id";
+pub(in crate::browser_box) const FIRST_ENABLE: &str = ".browser-box-first-enable";
 
-fn read_workspace_id(path: &Path) -> io::Result<String> {
+fn read_workspace_id(path: &Path, private: bool) -> io::Result<String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
+    // SAFETY: geteuid has no memory preconditions.
+    if private && (metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0) {
+        return Err(io::Error::other("expected an owner-only first-enable intent"));
+    }
     if metadata.permissions().mode() & 0o444 == 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -47,49 +53,73 @@ fn read_workspace_id(path: &Path) -> io::Result<String> {
     String::from_utf8(bytes).map_err(io::Error::other)
 }
 
-fn workspace(data: &Path) -> Result<String, String> {
-    let path = data.join(ID_FILE);
-    let error = |why: io::Error| {
-        format!(
-            "Could not use browser workspace ID {}: {why}",
-            path.display()
-        )
+fn marker_error(path: &Path, why: io::Error) -> String {
+    format!("Could not use browser workspace ID {}: {why}", path.display())
+}
+
+/// Only ENOENT is absence. A dangling symlink or an unreadable or malformed
+/// marker is evidence that ownership cannot be established.
+pub(in crate::browser_box) fn workspace_marker(data: &Path) -> Result<Option<String>, String> {
+    read_marker(&data.join(ID_FILE), false)
+}
+
+pub(in crate::browser_box) fn first_enable_intent(data: &Path) -> Result<Option<String>, String> {
+    read_marker(&data.join(FIRST_ENABLE), true)
+}
+
+fn read_marker(path: &Path, private: bool) -> Result<Option<String>, String> {
+    match read_workspace_id(path, private) {
+        Ok(id) => Ok(Some(id)),
+        Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(why) => Err(marker_error(path, why)),
+    }
+}
+
+fn existing_workspace(data: &Path) -> Result<String, String> {
+    workspace_marker(data)?.ok_or_else(|| {
+        format!("The original browser workspace ID is missing. Restore the original {ID_FILE} from backup before continuing.")
+    })
+}
+
+#[cfg(test)]
+pub(in crate::browser_box) fn initialize_workspace(data: &Path) -> Result<String, String> {
+    if let Some(id) = workspace_marker(data)? {
+        return Ok(id);
+    }
+    if !super::super::cleanup::daemons(data)?.is_empty() {
+        return existing_workspace(data);
+    }
+    publish_id(&data.join(ID_FILE))
+}
+
+/// Called under the exclusive lifecycle guard after checking settings and the cleanup journal.
+pub(in crate::browser_box) fn prepare_first_enable(data: &Path) -> Result<(), String> {
+    let intent = data.join(FIRST_ENABLE);
+    let marker = data.join(ID_FILE);
+    let id = match first_enable_intent(data)? {
+        Some(id) => id,
+        None if workspace_marker(data)?.is_none() => publish_id(&intent)?,
+        None => return Err(super::super::setup::LEGACY_MIGRATION.into()),
     };
-    match read_workspace_id(&path) {
-        Ok(id) => return Ok(id),
-        Err(why) if why.kind() == io::ErrorKind::NotFound => {}
-        Err(why) => return Err(error(why)),
-    }
-
-    // Existing journal rows refer to Docker objects under the original ID. A new
-    // identity here could make their cleanup appear to succeed simply by finding nothing.
-    if super::super::cleanup::initialized(data)? {
-        let recorded: bool = crate::history::connection(&data.join("workspace.sqlite3"))
-            .and_then(|db| {
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM browser_box_cleanup)",
-                    [],
-                    |r| r.get(0),
-                )
-            })
-            .map_err(|why| {
-                format!(
-                    "Could not check the browser cleanup journal before creating {ID_FILE}: {why}"
-                )
-            })?;
-        if recorded {
-            // Another initializer might have published the marker and begun a launch
-            // since our first read. Use its ID when present.
-            return read_workspace_id(&path).map_err(|why| {
-                if why.kind() == io::ErrorKind::NotFound {
-                    format!("The browser cleanup journal contains existing resources. Restore the original {ID_FILE} from backup before continuing.")
-                } else {
-                    error(why)
-                }
-            });
+    // Persist the intent before publishing the marker, and the marker before enabling.
+    let sync = |path: &Path| File::open(data).and_then(|dir| dir.sync_all())
+        .map_err(|why| marker_error(path, why));
+    sync(&intent)?;
+    match std::fs::hard_link(&intent, &marker) {
+        Ok(()) => {}
+        Err(why) if why.kind() == io::ErrorKind::AlreadyExists => {
+            if workspace_marker(data)?.as_deref() != Some(id.as_str()) {
+                return Err(super::super::setup::LEGACY_MIGRATION.into());
+            }
         }
+        Err(why) => return Err(marker_error(&marker, why)),
     }
+    sync(&marker)
+}
 
+fn publish_id(path: &Path) -> Result<String, String> {
+    let error = |why| marker_error(path, why);
+    let data = path.parent().expect("workspace ID has a directory");
     let mut bytes = [0u8; 32];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -99,7 +129,7 @@ fn workspace(data: &Path) -> Result<String, String> {
     draft.write_all(id.as_bytes()).map_err(error)?;
     draft.as_file().sync_all().map_err(error)?;
     // Publish a complete, private file in one operation. All racing processes read the winner.
-    match draft.persist_noclobber(&path) {
+    match draft.persist_noclobber(path) {
         Ok(_) => {
             File::open(data)
                 .and_then(|dir| dir.sync_all())
@@ -107,7 +137,7 @@ fn workspace(data: &Path) -> Result<String, String> {
             Ok(id)
         }
         Err(why) if why.error.kind() == io::ErrorKind::AlreadyExists => {
-            read_workspace_id(&path).map_err(error)
+            read_workspace_id(path, path.ends_with(FIRST_ENABLE)).map_err(error)
         }
         Err(why) => Err(error(why.error)),
     }
@@ -119,10 +149,19 @@ pub(crate) struct Owner {
 }
 
 impl Owner {
+    #[cfg(test)]
     pub(crate) fn new(data: &Path, bot: &str) -> Result<Self, String> {
         valid_bot(bot)?;
         Ok(Self {
-            workspace: workspace(data)?,
+            workspace: initialize_workspace(data)?,
+            bot: bot.to_owned(),
+        })
+    }
+
+    pub(in crate::browser_box) fn existing(data: &Path, bot: &str) -> Result<Self, String> {
+        valid_bot(bot)?;
+        Ok(Self {
+            workspace: existing_workspace(data)?,
             bot: bot.to_owned(),
         })
     }
@@ -350,11 +389,21 @@ impl Runtime {
     }
 
     pub(crate) async fn owned_bots(&self, data: &Path) -> Result<Vec<String>, String> {
-        let filter = format!("label={WORKSPACE}={}", workspace(data)?);
+        self.owned_container_bots(data, None).await
+    }
+
+    pub(in crate::browser_box) async fn owned_chrome_bots(&self, data: &Path) -> Result<Vec<String>, String> {
+        self.owned_container_bots(data, Some("chrome")).await
+    }
+
+    async fn owned_container_bots(&self, data: &Path, role: Option<&str>) -> Result<Vec<String>, String> {
+        let filter = format!("label={WORKSPACE}={}", existing_workspace(data)?);
         let format = format!("{{{{.Label \"{BOT}\"}}}}");
-        let listed = self
-            .exec(os(&["ps", "-a", "--filter", &filter, "--format", &format]))
-            .await?;
+        let mut args = os(&["ps", "-a", "--filter", &filter, "--format", &format]);
+        if let Some(role) = role {
+            args.extend(os(&["--filter", &format!("label={ROLE}={role}")]));
+        }
+        let listed = self.exec(args).await?;
         let mut bots = BTreeSet::new();
         for bot in listed.lines().filter(|s| !s.is_empty()) {
             valid_bot(bot)?;
@@ -363,13 +412,33 @@ impl Runtime {
         Ok(bots.into_iter().collect())
     }
 
+    pub(in crate::browser_box) async fn has_workspace_resources(&self, data: &Path) -> Result<bool, String> {
+        let filter = format!("label={WORKSPACE}={}", existing_workspace(data)?);
+        for args in [
+            &["ps", "-aq", "--filter", &filter][..],
+            &["network", "ls", "-q", "--filter", &filter],
+            &["volume", "ls", "-q", "--filter", &filter],
+        ] {
+            let args = os(args);
+            if !self.exec(args).await?.trim().is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Use the inspected immutable ID whenever Docker supplies one. Always re-inspect after
     /// mutation, including on error (e.g. concurrent auto-removal). An unavailable daemon is
     /// never mistaken for a stopped container.
-    async fn remove_owned(&self, owner: &Owner, role: &str, force: bool) -> Result<bool, String> {
+    async fn remove_owned(&self, owner: &Owner, role: &str, force: bool, session: Option<&str>) -> Result<bool, String> {
         let Some((id, object)) = self.inspect_owned(owner, role).await? else {
             return Ok(false);
         };
+        if let Some(expected) = session
+            && object["Config"]["Labels"][CHROME_SESSION].as_str().unwrap_or("") != expected
+        {
+            return Ok(false);
+        }
         let args = match role {
             "net" => {
                 check_network(&object)?;
@@ -414,10 +483,20 @@ impl Runtime {
         Ok(true)
     }
 
+    pub(in crate::browser_box) async fn chrome_session(&self, owner: &Owner) -> Result<Option<Option<String>>, String> {
+        Ok(self.inspect_owned(owner, "chrome").await?.map(|(_, object)| {
+            object["Config"]["Labels"][CHROME_SESSION].as_str().map(str::to_owned)
+        }))
+    }
+
     /// Removes the bot's Chrome-mode tool container, if any. Not part of `cleanup`: the box's own stops (idle,
     /// a new start) leave a Chrome session alone.
     pub(crate) async fn remove_chrome_tool(&self, owner: &Owner) -> Result<bool, String> {
-        self.remove_owned(owner, "chrome", true).await
+        self.remove_owned(owner, "chrome", true, Some("")).await
+    }
+
+    pub(in crate::browser_box) async fn remove_chrome_session(&self, owner: &Owner, session: &str) -> Result<bool, String> {
+        self.remove_owned(owner, "chrome", true, Some(session)).await
     }
 
     pub(crate) async fn cleanup(
@@ -430,14 +509,14 @@ impl Runtime {
         // Stop the browser first so it can flush the profile before its door goes away.
         let mut removed = 0;
         for role in ["box", "door"] {
-            removed += usize::from(self.remove_owned(owner, role, force).await?);
+            removed += usize::from(self.remove_owned(owner, role, force, None).await?);
         }
         if remove_network {
-            self.remove_owned(owner, "net", true).await?;
+            self.remove_owned(owner, "net", true, None).await?;
         }
         if remove_volume {
-            self.remove_owned(owner, "profile", true).await?;
-            self.remove_owned(owner, "files", true).await?;
+            self.remove_owned(owner, "profile", true, None).await?;
+            self.remove_owned(owner, "files", true, None).await?;
         }
         Ok(removed)
     }
@@ -459,7 +538,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         gate.wait();
-                        workspace(data).unwrap()
+                        initialize_workspace(data).unwrap()
                     })
                 })
                 .collect();
@@ -508,7 +587,7 @@ mod tests {
         let data = dir.path();
         let db = rusqlite::Connection::open(data.join("workspace.sqlite3")).unwrap();
         // A pre-feature workspace database has no cleanup table.
-        let id = workspace(data).unwrap();
+        let id = initialize_workspace(data).unwrap();
         db.execute_batch(include_str!("../migrate-browser-box-cleanup.sql"))
             .unwrap();
         db.execute(
@@ -519,13 +598,13 @@ mod tests {
         let file = data.join(ID_FILE);
         fs::remove_file(&file).unwrap();
         assert!(
-            workspace(data)
+            initialize_workspace(data)
                 .unwrap_err()
                 .contains("Restore the original")
         );
         assert!(!file.exists());
         fs::write(file, &id).unwrap();
-        assert_eq!(workspace(data).unwrap(), id);
+        assert_eq!(initialize_workspace(data).unwrap(), id);
     }
 
     #[test]
@@ -540,21 +619,21 @@ mod tests {
             vec![0xff; 64],
         ] {
             fs::write(&file, &bad).unwrap();
-            assert!(workspace(dir.path()).is_err());
+            assert!(initialize_workspace(dir.path()).is_err());
             assert_eq!(fs::read(&file).unwrap(), bad);
         }
         fs::write(&file, "a".repeat(64)).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(workspace(dir.path()).is_err());
+        assert!(initialize_workspace(dir.path()).is_err());
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "a".repeat(64));
         fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink(dir.path().join("missing"), &file).unwrap();
-        assert!(workspace(dir.path()).is_err());
+        assert!(initialize_workspace(dir.path()).is_err());
         assert!(file.is_symlink());
         fs::remove_file(&file).unwrap();
         fs::create_dir(&file).unwrap();
-        assert!(workspace(dir.path()).is_err());
+        assert!(initialize_workspace(dir.path()).is_err());
         assert!(file.is_dir());
     }
 
@@ -616,7 +695,7 @@ mod tests {
             labels[BOT] = json!("foreign");
             fs::write(&path, foreign.to_string()).unwrap();
             assert!(
-                rt.remove_owned(&owner, role, true)
+                rt.remove_owned(&owner, role, true, None)
                     .await
                     .unwrap_err()
                     .contains("owner")

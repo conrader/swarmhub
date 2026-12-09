@@ -62,6 +62,137 @@ pub(super) fn pending(data: &Path) -> Result<Vec<String>, String> {
         .map_err(error)
 }
 
+pub(super) fn daemons(data: &Path) -> Result<Vec<String>, String> {
+    if !initialized(data)? {
+        return Ok(Vec::new());
+    }
+    let conn = db(data)?;
+    let sql = if chrome_initialized(&conn)? {
+        "SELECT daemon FROM browser_box_cleanup UNION SELECT daemon FROM browser_chrome_cleanup"
+    } else {
+        "SELECT DISTINCT daemon FROM browser_box_cleanup"
+    };
+    let mut list = conn.prepare(sql).map_err(error)?;
+    list.query_map([], |row| row.get(0))
+        .map_err(error)?
+        .collect::<Result<_, _>>()
+        .map_err(error)
+}
+
+fn chrome_initialized(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='browser_chrome_cleanup' AND type='table')",
+        [], |row| row.get(0),
+    ).map_err(error)
+}
+
+pub(super) struct ChromeJob {
+    pub bot: String,
+    pub session: String,
+    daemon: String,
+    create_finished: bool,
+}
+
+pub(super) fn chrome_jobs(data: &Path) -> Result<Vec<ChromeJob>, String> {
+    if !initialized(data)? {
+        return Ok(Vec::new());
+    }
+    let conn = db(data)?;
+    if !chrome_initialized(&conn)? {
+        return Ok(Vec::new());
+    }
+    let mut list = conn.prepare(
+        "SELECT bot, session, daemon, create_finished FROM browser_chrome_cleanup ORDER BY bot, session",
+    ).map_err(error)?;
+    list.query_map([], |row| Ok(ChromeJob {
+        bot: row.get(0)?,
+        session: row.get(1)?,
+        daemon: row.get(2)?,
+        create_finished: row.get(3)?,
+    })).map_err(error)?.collect::<Result<_, _>>().map_err(error)
+}
+
+pub(super) fn begin_chrome(data: &Path, bot: &str, session: &str, daemon: &str) -> Result<(), String> {
+    db(data)?.execute(
+        "INSERT INTO browser_chrome_cleanup(bot, session, daemon) VALUES(?1,?2,?3)",
+        params![bot, session, daemon],
+    ).map_err(error)?;
+    Ok(())
+}
+
+pub(super) fn chrome_create_finished(data: &Path, bot: &str, session: &str) -> Result<(), String> {
+    db(data)?.execute(
+        "UPDATE browser_chrome_cleanup SET create_finished=1 WHERE bot=?1 AND session=?2",
+        params![bot, session],
+    ).map_err(error)?;
+    Ok(())
+}
+
+async fn inspect_and_clean_chrome(data: &Path, owner: &runtime::Owner, runtime: &Runtime, job: &ChromeJob) -> Result<Option<bool>, String> {
+    if runtime.daemon.as_deref() != Some(&job.daemon) {
+        return Err("Reconnect the original Docker daemon to finish the Chrome tool cleanup.".into());
+    }
+    let observed = runtime.chrome_session(owner).await?.flatten().as_deref() == Some(job.session.as_str());
+    if observed && !job.create_finished {
+        // Persist positive evidence before removal in case its reply is lost.
+        chrome_create_finished(data, &job.bot, &job.session)?;
+    }
+    let removed = if observed {
+        runtime.remove_chrome_session(owner, &job.session).await?
+    } else {
+        false
+    };
+    if !observed && !job.create_finished {
+        // Absence, including a different session at the same name, can precede
+        // a delayed create. Keep checking without a deadline.
+        return Ok(None);
+    }
+    db(data)?.execute(
+        "DELETE FROM browser_chrome_cleanup WHERE bot=?1 AND session=?2 AND daemon=?3",
+        params![job.bot, job.session, job.daemon],
+    ).map_err(error)?;
+    Ok(Some(removed))
+}
+
+pub(super) async fn reconcile_chrome(data: &Path, runtime: &Runtime, job: &ChromeJob) -> Result<Option<bool>, String> {
+    let owner = runtime::Owner::existing(data, &job.bot)?;
+    inspect_and_clean_chrome(data, &owner, runtime, job).await
+}
+
+/// Explicit replacement, shutdown or startup may also remove a pre-journal tool.
+pub(super) async fn remove_chrome_tool(data: &Path, bot: &str, owner: &runtime::Owner, runtime: &Runtime) -> Result<bool, String> {
+    let Some(session) = runtime.chrome_session(owner).await? else {
+        return Ok(false);
+    };
+    let Some(session) = session else {
+        return runtime.remove_chrome_tool(owner).await;
+    };
+    if let Some(job) = chrome_jobs(data)?.into_iter().find(|job| job.bot == bot && job.session == session) {
+        if runtime.daemon.as_deref() != Some(&job.daemon) {
+            return Err("Reconnect the original Docker daemon to finish the Chrome tool cleanup.".into());
+        }
+        chrome_create_finished(data, bot, &session)?;
+        return inspect_and_clean_chrome(data, owner, runtime, &ChromeJob { create_finished: true, ..job })
+            .await
+            .map(|removed| removed.unwrap_or(false));
+    }
+    runtime.remove_chrome_session(owner, &session).await
+}
+
+/// Keep the daemon binding even if a spawned Chrome CLI creates its container after
+/// the bridge or CLI exits. An existing box cleanup obligation takes precedence.
+pub(super) fn remember_binding(data: &Path, bot: &str, daemon: &str) -> Result<(), String> {
+    db(data)?.execute(
+        "INSERT INTO browser_box_cleanup(bot,daemon,pending) VALUES(?1,?2,0) ON CONFLICT(bot) DO NOTHING",
+        params![bot, daemon],
+    ).map_err(error)?;
+    if record(data, bot)?.is_some_and(|row| row.daemon == daemon && !row.deleted) {
+        Ok(())
+    } else {
+        Err("The browser cleanup journal cannot use this Docker binding for the bot.".into())
+    }
+}
+
 /// Record the compensating action before issuing the first Docker mutation.
 pub(super) fn begin(
     data: &Path,
@@ -176,7 +307,6 @@ pub(super) async fn reconcile(
     runtime: &Runtime,
     force: bool,
 ) -> Result<Option<usize>, String> {
-    let owner = runtime::Owner::new(data, bot)?;
     let Some(row) = record(data, bot)? else {
         return Ok(None);
     };
@@ -185,6 +315,7 @@ pub(super) async fn reconcile(
             "Reconnect the original Docker daemon to finish this bot's pending cleanup.".into(),
         );
     }
+    let owner = runtime::Owner::existing(data, bot)?;
     let count = runtime
         .cleanup(&owner, force || row.network, row.network, row.profile)
         .await?;

@@ -111,6 +111,7 @@ struct Turn {
     enabled: bool,
     #[serde(default)]
     allow_rootful: bool,
+    daemon: Option<String>,
 }
 
 /// Whether the browser box is on for this server, and what it would run on (`service browser status`).
@@ -123,7 +124,14 @@ async fn server_status(State(w): State<Workspace>) -> Json<serde_json::Value> {
 async fn server_set(State(w): State<Workspace>, Json(turn): Json<Turn>) -> Response {
     let (data, folders, image) = (super::data(&w), w.browser_boxes.folders(), w.browser_boxes.image());
     let done = if turn.enabled {
-        super::setup::enable(data, &folders, image, turn.allow_rootful, &mut |_| {}).await
+        let approval = match (turn.allow_rootful, turn.daemon.as_deref()) {
+            (true, Some(daemon)) => super::setup::RootfulApproval::Status(daemon),
+            (false, None) => super::setup::RootfulApproval::None,
+            _ => return (StatusCode::CONFLICT, Json(json!({
+                "error": "Refresh Browser Box settings and confirm the current Docker daemon."
+            }))).into_response(),
+        };
+        super::setup::enable_selected(data, &folders, image, approval, None, &mut |_| {}).await
     } else {
         let done = super::setup::disable_with(data, &folders, image, || {
             w.browser_boxes.chrome.invalidate_pairing();

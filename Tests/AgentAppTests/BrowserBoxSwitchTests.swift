@@ -19,7 +19,8 @@ private func json(_ request: URLRequest) -> [String: Any] {
 
 /// The status as `swarmhub-herdr service browser status` prints it on a server with rootful Docker (DMT, 0.2.60).
 private func rootfulDocker(enabled: Bool = false) -> [String: Any] {
-    ["enabled": enabled, "image": image, "install": NSNull(), "isolates": true, "rootless": false, "runtime": "docker"]
+    ["enabled": enabled, "image": image, "install": NSNull(), "isolates": true, "rootless": false, "runtime": "docker",
+     "daemon": "approved-daemon", "docker_target": "work (unix:///work.sock)"]
 }
 private func rootlessDocker(enabled: Bool = false) -> [String: Any] {
     ["enabled": enabled, "image": image, "install": NSNull(), "isolates": true, "rootless": true, "runtime": "docker"]
@@ -121,6 +122,7 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
     await switcher.turn(on: true)
     #expect(switcher.confirmingRootful)
     #expect(posts(host).isEmpty)
+    #expect(switcher.rootfulMessage.contains("work (unix:///work.sock)"))
 
     // Cancelling sends nothing.
     switcher.cancelRootful()
@@ -131,6 +133,7 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
     let sent = try #require(posts(host).first)
     #expect(posts(host).count == 1)
     #expect(json(sent)["enabled"] as? Bool == true && json(sent)["allow_rootful"] as? Bool == true)
+    #expect(json(sent)["daemon"] as? String == "approved-daemon")
     #expect(sent.timeoutInterval >= 400)
     #expect(switcher.status?.enabled == true && switcher.problem == nil && !switcher.confirmingRootful)
     #expect(switcher.note == BrowserBoxSwitch.turnedOn)
@@ -183,7 +186,8 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
             if json(request)["allow_rootful"] as? Bool == true { return (200, rootfulDocker(enabled: true)) }
             return (409, ["error": refusal])
         }
-        return (200, rootlessDocker())
+        let attempts = MockHTTPProtocol.recorded(request.url?.host ?? "").filter { $0.httpMethod == "POST" }
+        return (200, attempts.isEmpty ? rootlessDocker() : rootfulDocker())
     }
     let switcher = model(c)
     await switcher.turn(on: true)

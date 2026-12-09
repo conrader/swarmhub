@@ -3,9 +3,9 @@
 //! container runtime directly.
 
 use super::{
-    PULL_NOTE, cleanup, configured_runtime, prepare_image, runtime,
-    runtime::{Kind, ProbeIssue},
-    settings, update_settings,
+    PULL_NOTE, cleanup, cleanup_runtime, prepare_image, read_settings, runtime,
+    runtime::{DockerTarget, Kind, ProbeIssue},
+    runtime_unavailable, update_settings, verify_runtime,
 };
 use serde_json::{Value, json};
 use std::{
@@ -26,6 +26,27 @@ pub(super) fn name(kind: Kind) -> &'static str {
         Kind::Docker => "docker",
         Kind::Podman => "podman",
     }
+}
+
+pub(super) const LEGACY_MIGRATION: &str = "The original browser Docker binding cannot be verified. Stop the workspace service and keep the settings and cleanup journal. For TCP, SSH, or Docker TLS recovery, use the exact last server binary that worked with this daemon, its original Docker environment, and a compatible workspace backup. See the workspace README for recovery steps.";
+
+pub(super) fn needs_legacy_recovery(set: &super::Settings) -> bool {
+    set.docker.is_none()
+        && matches!(set.runtime, None | Some(Kind::Docker))
+        && (set.runtime.is_some() || set.enabled || set.daemon.is_some())
+}
+
+pub(super) fn has_binding(set: &super::Settings) -> bool {
+    set.enabled || set.runtime.is_some() || set.daemon.is_some() || set.docker.is_some()
+}
+
+const SELECTION_IN_USE: &str = "The existing Docker selection is needed by this workspace's browser resources or cleanup journal. Keep the original daemon connected to stop boxes and access their profiles.";
+
+#[derive(Clone, Copy)]
+pub(crate) enum RootfulApproval<'a> {
+    None,
+    LocalCli,
+    Status(&'a str),
 }
 
 fn install_hint() -> &'static str {
@@ -84,18 +105,45 @@ fn prep_command_for(diagnosis: &str, host: Option<&str>, user: Option<&str>) -> 
 
 /// `{"enabled","runtime","rootless","isolates","image","install","diagnosis","user","socket","prep_command"}`.
 pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Value {
-    let set = settings(data);
     let user = runtime::current_user();
-    let Some(found) = runtime::find(folders).await else {
-        let diagnosis = "not_installed";
+    let set = match read_settings(data) {
+        Ok(set) => set,
+        Err(why) => {
+            return json!({
+                "runtime": null,
+                "isolates": format!("Could not read the browser settings: {why}"),
+                "diagnosis": "unavailable",
+                "user": user,
+                "socket": null,
+                "prep_command": null,
+            });
+        }
+    };
+    let Some(found) = runtime::find_kind(folders, set.runtime, set.docker.as_ref(), None).await else {
+        let has_saved = set.runtime.is_some() || set.docker.is_some();
+        let diagnosis = if has_saved { "unavailable" } else { "not_installed" };
         let prep_command = prep_command_for(diagnosis, None, user.as_deref());
         return json!({
             "enabled": set.enabled, "runtime": null, "rootless": null,
-            "isolates": "No container runtime is installed.", "image": image, "install": install_hint(),
+            "isolates": if has_saved {
+                runtime_unavailable(&set)
+            } else {
+                "No container runtime is installed.".into()
+            },
+            "image": image, "install": (!needs_legacy_recovery(&set) && set.docker.is_none()).then(install_hint),
+            "workspace_data": data, "legacy_recovery": needs_legacy_recovery(&set),
             "diagnosis": diagnosis, "user": user, "socket": null, "prep_command": prep_command,
         });
     };
-    let isolates = match found.can_isolate().await {
+    let readiness = if set.runtime.is_some() && set.daemon.is_none() {
+        Err(LEGACY_MIGRATION.into())
+    } else if set.enabled || set.daemon.is_some() || set.docker.is_some() {
+        verify_runtime(&found, &set).await.map_err(|why| legacy_hint(&set, why))
+    } else {
+        found.can_isolate().await
+    };
+    let legacy_recovery = readiness.is_err() && needs_legacy_recovery(&set);
+    let isolates = match readiness {
         Ok(()) => json!(true),
         Err(why) => json!(why),
     };
@@ -122,9 +170,18 @@ pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Val
     let prep_command = prep_command_for(diagnosis, host, user.as_deref());
     json!({
         "enabled": set.enabled, "runtime": name(found.kind), "rootless": found.known.then_some(found.rootless),
-        "isolates": isolates, "image": image, "install": null,
+        "isolates": isolates, "image": image, "install": null, "workspace_data": data, "legacy_recovery": legacy_recovery,
+        "daemon": found.daemon, "docker_target": found.selection.as_ref().map(|selection| selection.description()),
         "diagnosis": diagnosis, "user": user, "socket": socket, "prep_command": prep_command,
     })
+}
+
+pub(super) fn legacy_hint(set: &super::Settings, why: String) -> String {
+    if needs_legacy_recovery(set) {
+        format!("{why} {LEGACY_MIGRATION}")
+    } else {
+        why
+    }
 }
 
 /// A CLI setup change and a bridge start may execute in different processes. Hold the
@@ -162,6 +219,7 @@ pub(super) async fn lifecycle_guard(data: &Path, exclusive: bool) -> Result<fs::
 }
 
 /// Checks the runtime, makes the image ready (progress goes to `say`), then saves `enabled`.
+#[cfg(test)]
 pub(crate) async fn enable(
     data: &Path,
     folders: &[PathBuf],
@@ -169,13 +227,67 @@ pub(crate) async fn enable(
     allow_rootful: bool,
     say: &mut (dyn FnMut(&str) + Send),
 ) -> Result<Value, String> {
+    enable_selected(data, folders, image, if allow_rootful { RootfulApproval::LocalCli } else { RootfulApproval::None }, None, say).await
+}
+
+pub(crate) async fn enable_selected(
+    data: &Path,
+    folders: &[PathBuf],
+    image: &str,
+    approval: RootfulApproval<'_>,
+    requested: Option<&DockerTarget>,
+    say: &mut (dyn FnMut(&str) + Send),
+) -> Result<Value, String> {
     let _setup = lifecycle_guard(data, true).await?;
-    let Some(found) = runtime::find(folders).await else {
-        return Err(install_hint().into());
+    let set = read_settings(data).map_err(|why| format!("Could not read the browser settings: {why}"))?;
+    let saved = set.docker.as_ref().filter(|_| requested.is_none());
+    let Some(found) = runtime::find_kind(folders, None, saved, requested).await else {
+        let why = if saved.is_some() { runtime_unavailable(&set) } else { install_hint().into() };
+        return Err(legacy_hint(&set, why));
     };
-    found.can_isolate().await?;
-    if !found.rootless && !allow_rootful {
+    found.can_isolate().await.map_err(|why| legacy_hint(&set, why))?;
+    if let RootfulApproval::Status(expected) = approval
+        && (found.rootless || found.daemon.as_deref() != Some(expected))
+    {
+        return Err("The Docker daemon changed since you opened the confirmation. Refresh Browser Box settings and review the current daemon.".into());
+    }
+    if !found.rootless && matches!(approval, RootfulApproval::None) {
         return Err(rootful_refusal());
+    }
+    let daemons = cleanup::daemons(data)?;
+    let inherited_daemon = set.daemon.as_deref().or_else(|| {
+        (daemons.len() == 1).then(|| daemons[0].as_str())
+    });
+    let changes_binding = inherited_daemon != found.daemon.as_deref()
+        || set.docker.as_ref().is_some_and(|saved| Some(saved) != found.selection.as_ref());
+    if daemons.iter().any(|id| Some(id.as_str()) != found.daemon.as_deref())
+        || changes_binding && !daemons.is_empty()
+    {
+        return Err(SELECTION_IN_USE.into());
+    }
+    let marker = runtime::workspace_marker(data)?;
+    let intent = runtime::first_enable_intent(data)?;
+    let first_enable = inherited_daemon.is_none();
+    if first_enable && (has_binding(&set) || marker.is_some() && marker != intent) {
+        return Err(LEGACY_MIGRATION.into());
+    }
+    if inherited_daemon.is_some() && marker.is_none() {
+        return Err(format!("{SELECTION_IN_USE} {LEGACY_MIGRATION} Restore the original workspace ID from backup."));
+    }
+    if changes_binding && inherited_daemon.is_some() {
+        if set.enabled {
+            return Err(SELECTION_IN_USE.into());
+        }
+        if inherited_daemon != found.daemon.as_deref() {
+            // An empty listing cannot rule out a pre-journal Chrome create
+            // that the original daemon has yet to materialize.
+            return Err("Keep the original Docker daemon selected. This workspace may have delayed Chrome tools from before cleanup was journaled.".into());
+        }
+        let original = cleanup_runtime(folders, &set).await
+            .map_err(|why| format!("{SELECTION_IN_USE} {why}"))?;
+        if original.has_workspace_resources(data).await? {
+            return Err(SELECTION_IN_USE.into());
+        }
     }
     say(&format!("Using {}.", name(found.kind)));
     if image.starts_with("local/") {
@@ -187,14 +299,29 @@ pub(crate) async fn enable(
     }
     prepare_image(&found, image, true, PULL_NOTE, Some(say)).await?;
     say("The image is ready.");
-    update_settings(data, |set| {
-        set.enabled = true;
-        set.runtime = Some(found.kind);
-        set.rootful_ok = !found.rootless;
-        set.daemon = found.daemon.clone();
+    found.verify_binding().await?;
+    if first_enable {
+        runtime::prepare_first_enable(data)?;
+    }
+    update_settings(data, |latest| {
+        latest.enabled = true;
+        latest.runtime = Some(found.kind);
+        latest.rootful_ok = !found.rootless;
+        latest.daemon = found.daemon.clone();
+        latest.docker = found.selection.clone();
         true
     })
     .map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
+    if first_enable || intent.is_some() && intent == marker {
+        // Keep the intent until the settings rename is durable, then retire it.
+        (|| -> std::io::Result<()> {
+            let dir = fs::File::open(data)?;
+            dir.sync_all()?;
+            fs::remove_file(data.join(runtime::FIRST_ENABLE))?;
+            dir.sync_all()
+        })()
+        .map_err(|e| format!("SwarmHub could not finish saving the setting: {e}"))?;
+    }
     say("The browser box is on.");
     Ok(status(data, folders, image).await)
 }
@@ -244,23 +371,35 @@ pub(crate) async fn stop_all(data: &Path, folders: &[PathBuf]) -> Result<usize, 
 }
 
 async fn stop_all_locked(data: &Path, folders: &[PathBuf]) -> Result<usize, String> {
-    let set = settings(data);
+    let set = read_settings(data).map_err(|why| format!("Could not read the browser settings: {why}"))?;
     let journal = cleanup::initialized(data)?;
+    let daemons = cleanup::daemons(data)?;
     let mut bots = std::collections::BTreeSet::new();
     if journal {
         cleanup::recover_active(data)?;
         bots.extend(cleanup::pending(data)?);
     }
-    if !set.enabled && set.runtime.is_none() && bots.is_empty() {
-        return Ok(0);
+    let marker = runtime::workspace_marker(data)?;
+    if !has_binding(&set) {
+        return if daemons.is_empty() && marker.is_none() {
+            Ok(0)
+        } else {
+            Err(LEGACY_MIGRATION.into())
+        };
     }
-    let runtime = configured_runtime(folders, &set).await?;
+    if marker.is_none() {
+        return Err(format!("{LEGACY_MIGRATION} Restore the original workspace ID from backup."));
+    }
+    let runtime = cleanup_runtime(folders, &set).await?;
     let daemon = runtime.daemon.as_deref().ok_or(runtime::DAEMON_HINT)?;
+    if daemons.iter().any(|id| id != daemon) {
+        return Err(SELECTION_IN_USE.into());
+    }
     bots.extend(runtime.owned_bots(data).await?);
     let mut count = 0;
     let mut errors = Vec::new();
     for bot in bots {
-        let owner = match runtime::Owner::new(data, &bot) {
+        let owner = match runtime::Owner::existing(data, &bot) {
             Ok(owner) => owner,
             Err(why) => {
                 errors.push(format!("{bot}: {why}"));
@@ -269,7 +408,7 @@ async fn stop_all_locked(data: &Path, folders: &[PathBuf]) -> Result<usize, Stri
         };
         // A Chrome-mode tool session goes too (`Runtime::remove_chrome_tool`); its failure does not keep the
         // box running: both are tried and both errors reported.
-        match runtime.remove_chrome_tool(&owner).await {
+        match cleanup::remove_chrome_tool(data, &bot, &owner, &runtime).await {
             Ok(removed) => count += usize::from(removed),
             Err(why) => errors.push(format!("{bot}: {why}")),
         }
@@ -289,6 +428,13 @@ async fn stop_all_locked(data: &Path, folders: &[PathBuf]) -> Result<usize, Stri
         match boxes {
             Ok(removed) => count += removed,
             Err(why) => errors.push(format!("{bot}: {why}")),
+        }
+    }
+    for job in cleanup::chrome_jobs(data)? {
+        match cleanup::reconcile_chrome(data, &runtime, &job).await {
+            Ok(Some(removed)) => count += usize::from(removed),
+            Ok(None) => errors.push(format!("{}: Chrome tool creation is still unconfirmed", job.bot)),
+            Err(why) => errors.push(format!("{}: {why}", job.bot)),
         }
     }
     if errors.is_empty() {

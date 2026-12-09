@@ -76,6 +76,7 @@ async fn rig(name: &str, enabled: bool) -> Rig {
     let bin = fake_cli(cli.path(), door_port, "");
     let data = history.file().parent().unwrap().to_path_buf();
     if enabled {
+        crate::browser_box::runtime::initialize_workspace(&data).unwrap();
         save(&data, &Settings { enabled: true, rootful_ok: true, daemon: crate::browser_box::runtime::fixture_daemon(), ..Settings::default() }).unwrap();
     }
     let boxes = Arc::new(Boxes::with_folders(vec![bin]));
@@ -177,6 +178,7 @@ async fn status_says_off_until_enabled() {
         r.post(&path, json!({"control":false})).await,
         (409, json!({"error":"The browser box is off on this server."}))
     );
+    crate::browser_box::runtime::initialize_workspace(r.w.history.file().parent().unwrap()).unwrap();
     save(r.w.history.file().parent().unwrap(), &Settings { enabled: true, rootful_ok: true, daemon: crate::browser_box::runtime::fixture_daemon(), ..Settings::default() }).unwrap();
     assert_eq!(r.get(&path).await, (200, json!({"state":"stopped","runtime":null})));
     // Opening the desktop is a first use: it starts the box.
@@ -333,7 +335,14 @@ async fn the_server_setting_turns_on_and_off() {
     assert_eq!(code, 409);
     assert!(refused["error"].as_str().unwrap().contains("root-equivalent access to this server."));
     assert_eq!(rig.get(&format!("/api/browser-boxes/{}", rig.bot)).await.1["state"], "off");
-    let (code, on) = rig.post("/api/browser-box", json!({"enabled":true,"allow_rootful":true})).await;
+    for stale in [json!({"enabled":true,"allow_rootful":true}),
+                  json!({"enabled":true,"allow_rootful":true,"daemon":"replacement"})] {
+        assert_eq!(rig.post("/api/browser-box", stale).await.0, 409);
+        assert_eq!(rig.get("/api/browser-box").await.1["enabled"], false);
+    }
+    let (code, on) = rig.post("/api/browser-box", json!({
+        "enabled":true, "allow_rootful":true, "daemon":status["daemon"]
+    })).await;
     assert_eq!((code, on["enabled"].clone()), (200, json!(true)));
     assert_eq!(rig.get(&format!("/api/browser-boxes/{}", rig.bot)).await.1["state"], "stopped");
     let (code, off) = rig.post("/api/browser-box", json!({"enabled":false})).await;

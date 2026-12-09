@@ -9,21 +9,28 @@ use crate::Workspace;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     fs,
-    io::{self, BufRead as _, Read as _, Write as _},
-    os::unix::fs::FileTypeExt,
+    future::Future,
+    io::{self, Read as _},
+    os::fd::{AsRawFd, RawFd},
+    os::unix::{
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        net::SocketAddr,
+    },
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Interest, ReadBuf, unix::AsyncFd},
     net::{UnixListener, UnixStream, unix},
     sync::{Semaphore, mpsc},
     task::JoinHandle,
-    time::{Instant, timeout},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 
 /// The longest JSON-RPC line either way (screenshots travel inline).
@@ -149,41 +156,272 @@ const KNOWN_TOOLS: &str = include_str!("tools.json");
 /// Who a launch key belongs to: the bot's id, or the refusal to send.
 pub(super) type Lookup = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
-pub(crate) fn socket_path(journal: &Path) -> PathBuf {
-    journal.with_file_name("browser.sock")
+const DISCOVERY: &str = "browser-relay-endpoint";
+const SHORT_PREFIX: &str = "swarmhub-relay-";
+const SHORT_RANDOM_LEN: usize = 16;
+
+fn journal_dir(journal: &Path) -> io::Result<PathBuf> {
+    let dir = journal.parent().ok_or_else(|| io::Error::other("Journal has no parent directory"))?.canonicalize()?;
+    let metadata = fs::metadata(&dir)?;
+    if !metadata.is_dir() || metadata.uid() != service_uid() || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::other("Browser relay requires a service-owned journal directory without group or other write access"));
+    }
+    Ok(dir)
+}
+
+fn local_socket(dir: &Path) -> Option<PathBuf> {
+    let path = dir.join("browser-relay/browser.sock");
+    SocketAddr::from_pathname(&path).ok().map(|_| path)
+}
+
+fn trusted_tmp() -> io::Result<PathBuf> {
+    let tmp = Path::new("/tmp").canonicalize()?;
+    let metadata = fs::metadata(&tmp)?;
+    if !metadata.is_dir() || metadata.uid() != 0 || (metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0) {
+        return Err(io::Error::other("Browser relay requires a trusted system temporary directory"));
+    }
+    Ok(tmp)
+}
+
+fn short_dir(pointer: &Path, tmp: &Path) -> io::Result<PathBuf> {
+    let metadata = fs::symlink_metadata(pointer)?;
+    if !metadata.is_symlink() || metadata.uid() != service_uid() {
+        return Err(io::Error::other("Invalid browser relay discovery entry"));
+    }
+    // Read the entry as data. Only an immediate child of the trusted temp directory is eligible.
+    let dir = fs::read_link(pointer)?;
+    if dir.parent() != Some(tmp) || !dir.file_name().and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(SHORT_PREFIX))
+        .is_some_and(|suffix| suffix.len() == SHORT_RANDOM_LEN && suffix.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return Err(io::Error::other("Invalid browser relay endpoint"));
+    }
+    Ok(dir)
+}
+
+fn socket_path(journal: &Path) -> io::Result<PathBuf> {
+    let dir = journal_dir(journal)?;
+    if let Some(socket) = local_socket(&dir) {
+        return Ok(socket);
+    }
+    let socket = short_dir(&dir.join(DISCOVERY), &trusted_tmp()?)?.join("s");
+    SocketAddr::from_pathname(&socket)?;
+    Ok(socket)
+}
+
+fn service_uid() -> u32 {
+    // SAFETY: geteuid returns the service account's effective UID.
+    unsafe { libc::geteuid() }
+}
+
+fn private_dir(dir: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(dir)?;
+    if !metadata.is_dir() || metadata.uid() != service_uid() || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::other("Browser relay directory must be owned by the service account with no group or other access"));
+    }
+    Ok(metadata)
 }
 
 // MARK: The agent's side (`swarmhub-herdr mcp-browser`)
 
 /// The MCP server agents start for the browser: pipes stdin and stdout through `browser.sock`.
 /// Prints nothing of its own on stdout; a refusal goes to stderr and the exit code is 1.
-pub(crate) fn client() -> Result<(), Box<dyn Error>> {
+/// Async deadlines bound socket waits. Filesystem discovery, peer credential syscalls, direct
+/// stdin reads and synchronous stdout writes/flushes cannot be preempted by a Tokio timer.
+/// A stalled filesystem or a blocked stdio consumer can therefore exceed the wall-clock budget.
+pub(crate) async fn client() -> Result<(), Box<dyn Error>> {
     let (journal, key) = crate::agent::session()?;
-    if let Err(why) = run_client(&socket_path(&journal), &key, io::stdin(), io::stdout()) {
+    let input = ClientInput::new()?;
+    let result = run_client_at(|| socket_path(&journal), &key, input, io::stdout(), RETRY_FOR).await;
+    if let Err(why) = result {
         eprintln!("{why}");
         std::process::exit(1);
     }
     Ok(())
 }
 
-/// How long the client keeps trying to reach a bridge that went away (a restart), and how often.
+fn fd_flags(raw: RawFd) -> io::Result<libc::c_int> {
+    loop {
+        // SAFETY: `raw` is a live file descriptor owned or borrowed by the caller.
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        if flags < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(flags);
+    }
+}
+
+fn set_fd_flags(raw: RawFd, flags: libc::c_int) -> io::Result<()> {
+    loop {
+        // SAFETY: `raw` is a live file descriptor owned or borrowed by the caller.
+        if unsafe { libc::fcntl(raw, libc::F_SETFL, flags) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(());
+    }
+}
+
+fn read_fd(raw: RawFd, buf: &mut ReadBuf<'_>) -> io::Result<usize> {
+    let bytes = buf.initialize_unfilled();
+    loop {
+        // SAFETY: `raw` is owned or borrowed by `ClientInput` for this call, and `bytes`
+        // is a valid writable buffer of length `bytes.len()`.
+        let n = unsafe { libc::read(raw, bytes.as_mut_ptr().cast(), bytes.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(n as usize);
+    }
+}
+
+enum ClientInputState<F: AsRawFd> {
+    Async {
+        fd: AsyncFd<F>,
+        restore_flags: Option<libc::c_int>,
+    },
+    Blocking(F),
+}
+
+/// Stdin has one reader. Read directly after readiness with `O_NONBLOCK` so there is no
+/// blocking stdin worker left behind when the relay refuses the session or the retry budget expires.
+struct ClientInput<F: AsRawFd = io::Stdin>(Option<ClientInputState<F>>);
+
+impl ClientInput<io::Stdin> {
+    fn new() -> io::Result<Self> {
+        Self::from_fd(io::stdin())
+    }
+}
+
+impl<F: AsRawFd> ClientInput<F> {
+    fn from_fd(fd: F) -> io::Result<Self> {
+        let raw = fd.as_raw_fd();
+        let flags = fd_flags(raw)?;
+        let restore_flags = if flags & libc::O_NONBLOCK == 0 {
+            set_fd_flags(raw, flags | libc::O_NONBLOCK)?;
+            Some(flags)
+        } else {
+            None
+        };
+        // SAFETY: `fd` stays open and exclusively owned inside `AsyncFd` until `into_inner()`
+        // deregisters it in `Drop` before `fd` is dropped.
+        match unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) } {
+            Ok(fd) => Ok(Self(Some(ClientInputState::Async { fd, restore_flags }))),
+            Err(err) => {
+                let (fd, why) = err.into_parts();
+                if let Some(original) = restore_flags {
+                    let _ = set_fd_flags(fd.as_raw_fd(), original);
+                }
+                // Regular files and /dev/null can be read directly when the poller rejects them.
+                if why.raw_os_error() == Some(libc::EPERM) {
+                    Ok(Self(Some(ClientInputState::Blocking(fd))))
+                } else {
+                    Err(why)
+                }
+            }
+        }
+    }
+}
+
+impl<F: AsRawFd> Drop for ClientInput<F> {
+    fn drop(&mut self) {
+        if let Some(ClientInputState::Async { fd, restore_flags }) = self.0.take() {
+            // Deregister from the reactor before restoring flags and closing `inner`.
+            let inner = fd.into_inner();
+            if let Some(original) = restore_flags {
+                let _ = set_fd_flags(inner.as_raw_fd(), original);
+            }
+        }
+    }
+}
+
+impl<F: AsRawFd> AsyncRead for ClientInput<F> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let n = match self.0.as_ref().expect("ClientInput state present until Drop") {
+            ClientInputState::Async { fd, .. } => {
+                let raw = fd.as_raw_fd();
+                loop {
+                    let mut ready = std::task::ready!(fd.poll_read_ready(cx))?;
+                    match ready.try_io(|_| read_fd(raw, buf)) {
+                        Ok(result) => break result?,
+                        Err(_would_block) => continue,
+                    }
+                }
+            }
+            ClientInputState::Blocking(fd) => read_fd(fd.as_raw_fd(), buf)?,
+        };
+        buf.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Discovery and consecutive reconnects share a budget until queued writes make progress.
 const RETRY_FIRST: Duration = Duration::from_millis(500);
 const RETRY_MOST: Duration = Duration::from_secs(5);
 const RETRY_FOR: Duration = Duration::from_secs(120);
+// A fixed window leaves time for an in-flight call after stdin closes.
+const REPLY_DRAIN: Duration = Duration::from_secs(30);
+const DRAIN_EXPIRED: &str = "The browser relay timed out draining replies after stdin closed.";
+const UNSENT: &str = "The browser relay timed out sending queued input.";
 const RESTARTED: &str = "The bridge restarted during this call; try again.";
 
-/// What the client's two threads share: the bridge connection of the moment, the session's
-/// opening (replayed to a new bridge), and the requests the bridge has not answered yet.
 #[derive(Default)]
 struct ClientState {
-    upstream: Option<std::os::unix::net::UnixStream>,
-    /// Lines the agent sent while no bridge was connected; they go to the next one.
-    waiting: Vec<Vec<u8>>,
+    waiting: VecDeque<Vec<u8>>,
+    input_line: Vec<u8>,
     initialize: Option<Value>,
     initialized: Option<Value>,
-    /// Requests sent to the current bridge, by their id as JSON text.
     pending: HashMap<String, (Value, String)>,
     input_done: bool,
+    incomplete_write: bool,
+}
+
+impl ClientState {
+    fn receive(&mut self, read: usize) {
+        if !self.input_line.is_empty() {
+            self.waiting.push_back(std::mem::take(&mut self.input_line));
+        }
+        if read == 0 {
+            self.input_done = true;
+        }
+    }
+
+    fn sending(&mut self, line: &[u8]) {
+        let message: Value = serde_json::from_slice(line).unwrap_or(Value::Null);
+        if let Some(method) = message.get("method").and_then(Value::as_str) {
+            if let Some(id) = message.get("id").filter(|id| !id.is_null()) {
+                self.pending.insert(id.to_string(), (id.clone(), method.to_string()));
+            }
+        }
+    }
+
+    fn sent(&mut self, line: &[u8]) {
+        if let Ok(message) = serde_json::from_slice::<Value>(line) {
+            match message["method"].as_str() {
+                Some("initialize") => self.initialize = Some(message),
+                Some("notifications/initialized") => self.initialized = Some(message),
+                _ => {}
+            }
+        }
+    }
 }
 
 enum Opened {
@@ -191,16 +429,77 @@ enum Opened {
     Unreachable(String),
 }
 
+#[cfg(target_os = "linux")]
+fn server_uid(stream: &UnixStream) -> io::Result<u32> {
+    let mut credentials = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of_val(&credentials) as libc::socklen_t;
+    // SAFETY: the connected socket is borrowed and both output buffers are valid.
+    let result = unsafe {
+        libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut credentials).cast(), &mut len)
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of_val(&credentials) {
+        return Err(io::Error::other("Incomplete browser relay peer credentials"));
+    }
+    Ok(credentials.uid)
+}
+
+#[cfg(target_os = "macos")]
+fn server_uid(stream: &UnixStream) -> io::Result<u32> {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: the connected socket is borrowed and both output pointers are valid.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0 {
+        Ok(uid)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+type ClientBridge = BufReader<UnixStream>;
+
+fn before_deadline(deadline: Instant, why: &str) -> Result<(), Opened> {
+    if Instant::now() >= deadline {
+        return Err(Opened::Unreachable(why.into()));
+    }
+    Ok(())
+}
+
 /// Connects to `browser.sock` and passes the hello; the reader is positioned after the `ok` line.
-fn open_bridge(socket: &Path, key: &str) -> Result<(std::os::unix::net::UnixStream, io::BufReader<std::os::unix::net::UnixStream>), Opened> {
-    let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
-    let mut hello = serde_json::to_vec(&json!({ "launch": key })).map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
-    hello.push(b'\n');
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    (&stream).write_all(&hello).map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
-    let mut reader = io::BufReader::new(stream.try_clone().map_err(|e| Opened::Unreachable(e.to_string()))?);
+async fn open_bridge(socket: &Path, key: &str, deadline: Instant) -> Result<ClientBridge, Opened> {
+    let dir = socket.parent().expect("relay socket has a directory");
+    private_dir(dir).map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
+    if !fs::symlink_metadata(socket).is_ok_and(|meta| {
+        meta.file_type().is_socket() && meta.uid() == service_uid() && meta.mode() & 0o077 == 0
+    }) {
+        return Err(Opened::Unreachable(NO_WORKSPACE.into()));
+    }
+    before_deadline(deadline, NO_WORKSPACE)?;
+    let stream = UnixStream::connect(socket).await.map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
+    bridge_hello(stream, service_uid(), key, deadline).await
+}
+
+async fn bridge_hello(stream: UnixStream, expected_uid: u32, key: &str, deadline: Instant) -> Result<ClientBridge, Opened> {
+    before_deadline(deadline, NO_ANSWER)?;
+    let verified = server_uid(&stream).is_ok_and(|uid| uid == expected_uid);
+    before_deadline(deadline, NO_ANSWER)?;
+    if !verified {
+        return Err(Opened::Refused("Could not verify the browser relay's service account.".into()));
+    }
+    let hello = line_of(&json!({ "launch": key }));
+    let mut reader = BufReader::new(stream);
+    before_deadline(deadline, NO_ANSWER)?;
+    reader.write_all(&hello).await.map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
+    before_deadline(deadline, NO_ANSWER)?;
     let mut first = Vec::new();
-    (&mut reader).take(4096).read_until(b'\n', &mut first).map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
+    (&mut reader).take(4096).read_until(b'\n', &mut first).await
+        .map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
+    before_deadline(deadline, NO_ANSWER)?;
+    if first.last() != Some(&b'\n') {
+        return Err(Opened::Unreachable(NO_ANSWER.into()));
+    }
     let first: Value = serde_json::from_slice(&first).map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
     if let Some(refused) = first["refused"].as_str() {
         return Err(Opened::Refused(refused.to_string()));
@@ -208,8 +507,7 @@ fn open_bridge(socket: &Path, key: &str) -> Result<(std::os::unix::net::UnixStre
     if first["ok"] != true {
         return Err(Opened::Unreachable(NO_ANSWER.into()));
     }
-    let _ = stream.set_read_timeout(None);
-    Ok((stream, reader))
+    Ok(reader)
 }
 
 fn line_of(message: &Value) -> Vec<u8> {
@@ -218,131 +516,206 @@ fn line_of(message: &Value) -> Vec<u8> {
     bytes
 }
 
-/// Pipes the agent's lines to the bridge and the bridge's lines back. When the bridge goes away
-/// (a restart), the requests it owed are answered with an error and the client connects again,
-/// replaying the session's `initialize` (its answer is not passed on) and `initialized`.
-fn run_client(socket: &Path, key: &str, input: impl io::Read + Send + 'static, mut output: impl io::Write) -> Result<(), String> {
-    let (stream, mut reader) = open_bridge(socket, key).map_err(|(Opened::Refused(why) | Opened::Unreachable(why))| why)?;
-    let state = Arc::new(std::sync::Mutex::new(ClientState { upstream: Some(stream), ..ClientState::default() }));
-    let feeding = state.clone();
-    std::thread::spawn(move || feed(input, &feeding));
-    let mut replays: u64 = 0;
-    let mut replay_id: Option<Value> = None;
+/// Read stdin during both backoff and handshake. Unsent lines stay in order through a
+/// reconnect. An EOF with no queued input ends discovery immediately.
+async fn connect_with_retry(
+    resolve: &impl Fn() -> io::Result<PathBuf>,
+    key: &str,
+    input: &mut (impl AsyncBufRead + Unpin),
+    state: &mut ClientState,
+    opening: &[u8],
+    mut pause: Duration,
+    deadline: Instant,
+) -> Result<Option<ClientBridge>, String> {
+    let retry = async {
+        let mut why = NO_WORKSPACE.to_string();
+        loop {
+            let next = Instant::now() + pause;
+            if next >= deadline {
+                sleep_until(deadline).await;
+                return Err(why);
+            }
+            sleep_until(next).await;
+            if Instant::now() >= deadline {
+                return Err(why);
+            }
+            let attempt = async {
+                let socket = resolve().map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
+                before_deadline(deadline, NO_WORKSPACE)?;
+                let mut bridge = open_bridge(&socket, key, deadline).await?;
+                before_deadline(deadline, NO_ANSWER)?;
+                bridge.write_all(opening).await.map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
+                before_deadline(deadline, NO_ANSWER)?;
+                Ok(bridge)
+            };
+            let result = tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => return Err(NO_ANSWER.into()),
+                result = attempt => result,
+            };
+            match result {
+                Ok(bridge) => return Ok(Some(bridge)),
+                Err(Opened::Refused(refused)) => return Err(refused),
+                Err(Opened::Unreachable(unreachable)) => why = unreachable,
+            }
+            pause = (pause * 2).clamp(RETRY_FIRST, RETRY_MOST);
+        }
+    };
+    tokio::pin!(retry);
     loop {
-        let mut line = Vec::new();
-        let read = reader.read_until(b'\n', &mut line);
-        if matches!(read, Ok(n) if n > 0) {
-            let message: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
-            if message.get("method").is_none()
-                && let Some(id) = message.get("id")
-            {
-                if replay_id.as_ref() == Some(id) {
-                    replay_id = None;
-                    continue; // The answer to the replayed initialize: the agent already has one.
+        if state.input_done && state.waiting.is_empty() {
+            return Ok(None);
+        }
+        tokio::select! {
+            read = input.read_until(b'\n', &mut state.input_line), if !state.input_done => state.receive(read.map_err(|why| why.to_string())?),
+            result = &mut retry => return result,
+        }
+    }
+}
+
+/// Pipe the accepted connection until it closes. Keep partly read lines across polls and
+/// reconnects, and report a request whose write was attempted as lost if the bridge closes.
+async fn relay_client(
+    bridge: ClientBridge,
+    input: &mut (impl AsyncBufRead + Unpin),
+    output: &mut impl io::Write,
+    state: &mut ClientState,
+    mut replay_id: Option<Value>,
+    recovery: &mut Option<Instant>,
+) -> Result<(), String> {
+    let (read, mut write) = tokio::io::split(bridge);
+    let mut reader = BufReader::new(read);
+    let mut reply = Vec::new();
+    let mut sending = Vec::new();
+    let mut offset = 0;
+    let mut drain = None;
+    // Only the backlog present at connection time is subject to the recovery
+    // deadline. Keep the retry budget separately for a connection that closes
+    // again without making progress.
+    let mut write_recovery = (*recovery).filter(|_| !state.waiting.is_empty());
+    loop {
+        if offset == sending.len() && let Some(next) = state.waiting.pop_front() {
+            sending = next;
+            offset = 0;
+        }
+        if offset == sending.len() && state.input_done && drain.is_none() {
+            let deadline = Instant::now() + REPLY_DRAIN;
+            timeout_at(deadline, write.shutdown()).await.map_err(|_| DRAIN_EXPIRED.to_string())?
+                .map_err(|why| why.to_string())?;
+            drain = Some(deadline);
+        }
+        let write_deadline = write_recovery.filter(|_| offset < sending.len());
+        tokio::select! {
+            biased;
+            () = until(drain) => return Err(DRAIN_EXPIRED.into()),
+            () = until(write_deadline) => return Err(UNSENT.into()),
+            received = reader.read_until(b'\n', &mut reply) => {
+                if received.is_err() || reply.last() != Some(&b'\n') {
+                    if offset == 0 && !sending.is_empty() {
+                        state.waiting.push_front(sending);
+                    } else if offset < sending.len() {
+                        state.incomplete_write = true;
+                    }
+                    return Ok(());
                 }
-                state.lock().unwrap().pending.remove(&id.to_string());
+                let message: Value = serde_json::from_slice(&reply).unwrap_or(Value::Null);
+                if message.get("method").is_none() && let Some(id) = message.get("id") {
+                    if replay_id.as_ref() == Some(id) {
+                        replay_id = None;
+                        reply.clear();
+                        continue;
+                    }
+                    state.pending.remove(&id.to_string());
+                }
+                output.write_all(&reply).and_then(|()| output.flush()).map_err(|why| why.to_string())?;
+                reply.clear();
             }
-            if output.write_all(&line).and_then(|()| output.flush()).is_err() {
-                return Ok(());
+            written = write.write(&sending[offset..]), if offset < sending.len() => {
+                if offset == 0 {
+                    state.sending(&sending);
+                }
+                match written {
+                    Ok(n) if n > 0 => {
+                        offset += n;
+                        if offset == sending.len() {
+                            state.sent(&sending);
+                            if state.waiting.is_empty() {
+                                write_recovery = None;
+                                *recovery = None;
+                            }
+                        }
+                    }
+                    // A completed write attempt is ambiguous on failure. Never put it back.
+                    _ => {
+                        state.incomplete_write = true;
+                        return Ok(());
+                    }
+                }
             }
-            continue;
+            read = input.read_until(b'\n', &mut state.input_line), if offset == sending.len() && !state.input_done => {
+                state.receive(read.map_err(|why| why.to_string())?);
+            }
         }
-        // The bridge went away. Without more input from the agent, the session is simply over.
-        let owed: Vec<(Value, String)> = {
-            let mut s = state.lock().unwrap();
-            if s.input_done {
-                return Ok(());
-            }
-            s.upstream = None;
-            s.waiting.clear();
-            s.pending.drain().map(|(_, request)| request).collect()
-        };
-        for (id, method) in owed {
-            if output.write_all(&line_of(&failed(&id, &method, RESTARTED))).and_then(|()| output.flush()).is_err() {
-                return Ok(());
-            }
-        }
-        let (stream, next) = reconnect(socket, key)?;
-        reader = next;
-        let mut s = state.lock().unwrap();
-        let mut stream = stream;
+    }
+}
+
+#[cfg(test)]
+async fn run_client(socket: &Path, key: &str, input: impl AsyncRead + Unpin, output: impl io::Write) -> Result<(), String> {
+    run_client_at(|| Ok(socket.to_path_buf()), key, input, output, RETRY_FOR).await
+}
+
+async fn run_client_at(
+    resolve: impl Fn() -> io::Result<PathBuf>,
+    key: &str,
+    input: impl AsyncRead + Unpin,
+    mut output: impl io::Write,
+    budget: Duration,
+) -> Result<(), String> {
+    let mut input = BufReader::new(input);
+    let mut state = ClientState::default();
+    let mut replays = 0;
+    let mut pause = Duration::ZERO;
+    let mut recovery = None;
+    loop {
+        let mut replay_id = None;
         let mut opening = Vec::new();
-        if let Some(mut initialize) = s.initialize.clone() {
+        if let Some(mut initialize) = state.initialize.clone() {
             replays += 1;
             let id = Value::String(format!("swarmhub-client-replay-{replays}"));
             initialize["id"] = id.clone();
             replay_id = Some(id);
             opening.extend(line_of(&initialize));
         }
-        if let Some(initialized) = &s.initialized {
+        if let Some(initialized) = &state.initialized {
             opening.extend(line_of(initialized));
         }
-        // What the agent sent meanwhile follows the opening.
-        for waiting in s.waiting.drain(..) {
-            opening.extend(waiting);
-        }
-        if stream.write_all(&opening).is_err() {
-            continue; // Gone again: the next read sees it.
-        }
-        if s.input_done {
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-        }
-        s.upstream = Some(stream);
-    }
-}
-
-/// Tries to reach the bridge again, with growing pauses, for up to `RETRY_FOR`.
-fn reconnect(socket: &Path, key: &str) -> Result<(std::os::unix::net::UnixStream, io::BufReader<std::os::unix::net::UnixStream>), String> {
-    let deadline = std::time::Instant::now() + RETRY_FOR;
-    let mut pause = RETRY_FIRST;
-    loop {
-        std::thread::sleep(pause);
-        match open_bridge(socket, key) {
-            Ok(opened) => return Ok(opened),
-            Err(Opened::Refused(why)) => return Err(why),
-            Err(Opened::Unreachable(why)) if std::time::Instant::now() >= deadline => return Err(why),
-            Err(Opened::Unreachable(_)) => pause = (pause * 2).min(RETRY_MOST),
-        }
-    }
-}
-
-/// The agent's side: each line is noted (opening, requests) and sent to the bridge of the moment,
-/// or kept for the next one while there is none. Only this thread writes to a published bridge
-/// connection; the reconnecting thread writes the opening and kept lines before publishing it.
-fn feed(input: impl io::Read, state: &std::sync::Mutex<ClientState>) {
-    let mut input = io::BufReader::new(input);
-    loop {
-        let mut line = Vec::new();
-        match input.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let message: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
-        let mut s = state.lock().unwrap();
-        if let Some(method) = message.get("method").and_then(Value::as_str) {
-            match method {
-                "initialize" => s.initialize = Some(message.clone()),
-                "notifications/initialized" => s.initialized = Some(message.clone()),
-                _ => {}
-            }
-            if let Some(id) = message.get("id").filter(|id| !id.is_null()) {
-                s.pending.insert(id.to_string(), (id.clone(), method.to_string()));
-            }
-        }
-        // Written outside the lock: a bridge slow to read must not stop answers from being noted.
-        let Some(mut up) = s.upstream.as_ref().and_then(|up| up.try_clone().ok()) else {
-            s.waiting.push(line);
-            continue;
+        let deadline = recovery.unwrap_or_else(|| Instant::now() + budget);
+        let Some(bridge) = connect_with_retry(&resolve, key, &mut input, &mut state, &opening, pause, deadline).await? else {
+            break;
         };
-        drop(s);
-        // A failed write is a bridge that went away: the request is answered when that is noticed.
-        let _ = up.write_all(&line);
+        if !state.waiting.is_empty() {
+            recovery = Some(deadline);
+        }
+        let connected = Instant::now();
+        relay_client(bridge, &mut input, &mut output, &mut state, replay_id, &mut recovery).await?;
+        for (_, (id, method)) in state.pending.drain() {
+            output.write_all(&line_of(&failed(&id, &method, RESTARTED)))
+                .and_then(|()| output.flush()).map_err(|why| why.to_string())?;
+        }
+        if state.input_done && state.waiting.is_empty() {
+            break;
+        }
+        // A connection that simply closes after hello cannot renew the retry budget.
+        // An established idle connection can recover again after a later disconnect.
+        if recovery.is_none() || (state.waiting.is_empty() && connected.elapsed() >= budget) {
+            recovery = Some(Instant::now() + budget);
+        }
+        pause = RETRY_FIRST;
     }
-    let mut s = state.lock().unwrap();
-    s.input_done = true;
-    if let Some(up) = &s.upstream {
-        let _ = up.shutdown(std::net::Shutdown::Write);
+    if state.incomplete_write {
+        return Err("The browser relay disconnected during an input write.".into());
     }
+    Ok(())
 }
 
 // MARK: The bridge's side
@@ -354,28 +727,181 @@ pub(super) fn lookup_for(history: crate::history::History, data: PathBuf) -> Loo
     })
 }
 
-/// Opens `browser.sock` next to the journal for the agents' `mcp-browser`.
-pub(crate) fn listen(w: Workspace) -> io::Result<()> {
-    let path = socket_path(w.history.file());
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,
-        Ok(_) => return Err(io::Error::other("Browser socket path is not a socket")),
+fn bind_private(path: &Path) -> io::Result<UnixListener> {
+    let dir = path.parent().expect("relay socket has a directory");
+    // A restrictive umask can subtract owner bits. The initial mode already
+    // excludes every group and other bit before the directory is published.
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = private_dir(dir)?;
+    if metadata.mode() & 0o7777 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() && meta.uid() == service_uid() => {
+            let mut probe = std::pin::pin!(UnixStream::connect(path));
+            match probe.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    fs::remove_file(path)?;
+                }
+                _ => return Err(io::Error::new(io::ErrorKind::AddrInUse, "Browser relay socket may still be active")),
+            }
+        }
+        Ok(_) => return Err(io::Error::other("Browser relay path is not a service-owned socket")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    // The journal directory is private and held by the workspace's exclusive lock.
     let listener = UnixListener::bind(path)?;
+    if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(listener)
+}
+
+/// Serialize publication, stale-socket reuse and teardown across bridge processes.
+struct Endpoint {
+    _lock: fs::File,
+    socket: PathBuf,
+    socket_id: (u64, u64),
+    dir_id: (u64, u64),
+    short: Option<(PathBuf, PathBuf)>,
+}
+
+impl Endpoint {
+    async fn acquire(journal: &Path) -> io::Result<(UnixListener, Self)> {
+        let deadline = Instant::now() + RETRY_FOR;
+        let mut pause = RETRY_FIRST;
+        loop {
+            match Self::bind(journal) {
+                Err(why) if why.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    tokio::time::sleep_until((Instant::now() + pause).min(deadline)).await;
+                    pause = (pause * 2).min(RETRY_MOST);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn bind(journal: &Path) -> io::Result<(UnixListener, Self)> {
+        let dir = journal_dir(journal)?;
+        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join("browser-relay.lock"))?;
+        let meta = lock.metadata()?;
+        if !meta.is_file() || meta.uid() != service_uid() || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::other("Invalid browser relay lock"));
+        }
+        lock.try_lock().map_err(|why| match why {
+            fs::TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, "Another bridge owns the browser relay"),
+            fs::TryLockError::Error(why) => why,
+        })?;
+        if meta.mode() & 0o7777 != 0o600 {
+            lock.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+
+        let mut temporary = None;
+        let (socket, short) = if let Some(socket) = local_socket(&dir) {
+            (socket, None)
+        } else {
+            let tmp = trusted_tmp()?;
+            let pointer = dir.join(DISCOVERY);
+            let existing = match short_dir(&pointer, &tmp) {
+                Ok(path) => match private_dir(&path) {
+                    Ok(_) => Some(path),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        fs::remove_file(&pointer)?;
+                        None
+                    }
+                    Err(error) => return Err(error),
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            let path = match existing {
+                Some(path) => path,
+                None => {
+                    let created = tempfile::Builder::new()
+                        .prefix(SHORT_PREFIX)
+                        .rand_bytes(SHORT_RANDOM_LEN)
+                        .permissions(fs::Permissions::from_mode(0o700))
+                        .tempdir_in(&tmp)?;
+                    let path = created.path().to_path_buf();
+                    temporary = Some(created);
+                    path
+                }
+            };
+            (path.join("s"), Some((pointer, path)))
+        };
+        let listener = bind_private(&socket)?;
+        let meta = fs::symlink_metadata(&socket)?;
+        let dir_meta = private_dir(socket.parent().unwrap())?;
+        let endpoint = Self {
+            _lock: lock,
+            socket,
+            socket_id: (meta.dev(), meta.ino()),
+            dir_id: (dir_meta.dev(), dir_meta.ino()),
+            short,
+        };
+        if let Some(temporary) = temporary {
+            let (pointer, path) = endpoint.short.as_ref().unwrap();
+            std::os::unix::fs::symlink(path, pointer)?;
+            let _ = temporary.keep();
+        }
+        Ok((listener, endpoint))
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        if !private_dir(self.socket.parent().unwrap())
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.dir_id)
+        {
+            return;
+        }
+        if fs::symlink_metadata(&self.socket).is_ok_and(|meta| {
+            meta.file_type().is_socket() && meta.uid() == service_uid()
+                && (meta.dev(), meta.ino()) == self.socket_id
+        }) {
+            let _ = fs::remove_file(&self.socket);
+        }
+        if let Some((pointer, dir)) = &self.short
+            && fs::remove_dir(dir).is_ok()
+            && fs::read_link(pointer).is_ok_and(|path| path == *dir)
+        {
+            let _ = fs::remove_file(pointer);
+        }
+    }
+}
+
+/// Opens the owner-only relay for the agents' `mcp-browser`.
+pub(crate) async fn listen(w: Workspace) -> io::Result<()> {
+    let (listener, endpoint) = Endpoint::acquire(w.history.file()).await?;
     let data = super::data(&w).to_path_buf();
     let boxes = w.browser_boxes.clone();
     let lookup = lookup_for(w.history.clone(), data.clone());
-    serve_on(listener, lookup, boxes, data);
+    serve_owned(listener, lookup, boxes, data, Some(endpoint));
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn serve_on(listener: UnixListener, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf) {
+    serve_owned(listener, lookup, boxes, data, None);
+}
+
+fn serve_owned(listener: UnixListener, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf, endpoint: Option<Endpoint>) {
+    let uid = service_uid();
     let slots = Arc::new(Semaphore::new(SESSIONS));
     tokio::spawn(async move {
+        let _endpoint = endpoint;
+        let listener = listener;
         while let Ok((stream, _)) = listener.accept().await {
+            if !stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) {
+                continue;
+            }
             let Ok(slot) = slots.clone().try_acquire_owned() else {
                 continue;
             };
@@ -437,25 +963,42 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
         pending: HashMap::new(),
     };
     let mut take_overs = crate::desktop::take_overs();
+    let mut drain = None;
     loop {
+        if drain.is_some() && relay.pending.is_empty() {
+            return;
+        }
         let idle = relay.idle_at();
         tokio::select! {
             biased;
+            () = until(drain) => return,
             line = box_lines.recv() => {
                 let Some(line) = line else { return };
-                if !relay.from_box(line).await {
+                let forward = relay.from_box(line);
+                let sent = match drain {
+                    Some(deadline) => timeout_at(deadline, forward).await.unwrap_or(false),
+                    None => forward.await,
+                };
+                if !sent {
                     return;
                 }
             }
-            Ok(()) = take_overs.changed() => {
+            Ok(()) = take_overs.changed(), if drain.is_none() => {
                 if !relay.let_go_while_taken().await {
                     return;
                 }
             }
             () = until(idle) => relay.drop_if_idle(),
-            line = client_lines.recv() => {
-                // The agent closed, or sent a line over 4 MiB: the session ends.
-                let Some((_, Line::Data(line))) = line else { return };
+            line = client_lines.recv(), if drain.is_none() => {
+                let line = match line {
+                    Some((_, Line::Data(line))) => line,
+                    Some((_, Line::Closed)) => {
+                        // EOF ends requests. The peer can still read outstanding replies.
+                        drain = Some(Instant::now() + REPLY_DRAIN);
+                        continue;
+                    }
+                    _ => return,
+                };
                 relay.drop_if_idle();
                 // A box that closed meanwhile is noticed before the message goes out.
                 while let Ok(line) = box_lines.try_recv() {
@@ -515,8 +1058,8 @@ async fn read_line(read: &mut (impl AsyncBufRead + Unpin), buf: &mut Vec<u8>) ->
             buf.clear();
             Line::TooLong { head, tail }
         }
-        // The last line, cut off by the end of the stream.
-        Ok(_) => Line::Data(std::mem::take(buf)),
+        // EOF without a newline does not complete a frame.
+        Ok(_) => Line::Closed,
     }
 }
 

@@ -102,6 +102,92 @@ The bridge runs on macOS, on Apple silicon and Intel, with the same routes, jour
 
 `--label NAME` gives the job another name (checks use one). `SWARMHUB_SERVICE_PATH` names the folders to look for programs in, in place of asking the shell. The job keeps the settings the install was run with (`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `SWARMHUB_DATA_DIR`, `SWARMHUB_AGENT_CWD`, `SWARMHUB_UPDATE_FEED`, `HC_SESSION`, `HC_SOCKET`). The job's output is `service.log` in the data folder.
 
+### Browser Docker selection
+
+On the bridge machine, as the account that runs the bridge, run one of these commands:
+
+```sh
+swarmhub-herdr service browser enable --docker-context desktop-linux
+swarmhub-herdr service browser enable --docker-host unix:///run/user/1000/docker.sock
+swarmhub-herdr service browser status
+```
+
+Add `--allow-rootful` if you intend to grant SwarmHub root-equivalent Docker access.
+Enabling saves the Docker CLI, config directory, socket, and daemon fingerprint in the
+workspace's private `browser-box.json`. The bridge reads that selection under launchd,
+systemd-user or a manual `service run`, including after it restarts. Use the same
+workspace data directory when running the CLI. This directory defaults to
+`~/.local/state/swarmhub-herdr`; if the service uses `SWARMHUB_DATA_DIR` or
+`XDG_STATE_HOME`, match that setting in the terminal.
+
+`enable` without a selection flag reuses the saved selection or detects Docker
+on first use. To change it, first disable Browser Box. The workspace permits the
+change only when it can verify the original daemon and finds no workspace
+containers, networks, profiles, or cleanup journal entries that still use it.
+Disabling preserves profiles. Restore the original daemon to use those profiles
+or finish cleanup. If a named context was retargeted, restore its original socket
+for normal use. Cleanup uses the saved socket. Each Docker CLI connection verifies the daemon’s
+identity and security mode on the same stream before sending commands. A socket
+that cannot keep that verified HTTP connection open is refused.
+
+Settings → Servers → Browser Box shows the workspace data directory and the
+command for choosing a Docker context on the server. For rootful Docker, the
+confirmation identifies the Docker target and the server checks that exact daemon
+when applying the approval. Docker retains its usual registry authentication
+through the saved config directory. Credential helpers must be available to the
+service account.
+
+**Recovering a TCP, SSH, or Docker TLS binding.** Use the exact last
+`swarmhub-herdr` executable known to work with that workspace and daemon.
+Preserve its path and SHA-256 digest before upgrading. An executable with the
+same reported version may contain different code. Preserve the service account,
+effective data and config roots, Docker context or host, Docker config and TLS or
+SSH material, and any credential-helper paths.
+
+1. Stop the workspace service and keep it stopped during recovery. Confirm there
+   is no other bridge using the data directory. Back up the entire workspace data
+   directory, including SQLite sidecar files, Browser Box settings, the cleanup
+   journal, and workspace ownership files. Back up the service configuration and
+   any browser profile data on the original daemon before making changes.
+2. Before upgrading, run the exact compatible executable under that service
+   account with the original Docker environment and the same workspace roots.
+   Run `service browser disable` and verify that cleanup completes on the
+   original daemon. Disabling preserves browser profiles.
+3. If an upgrade has already modified the workspace, keep a stopped backup of
+   the current state and restore the matching pre-upgrade backup before opening
+   it with the older executable. Rolling back just the binary can expose it to
+   a newer database schema. If the exact binary or matching backup is missing,
+   keep the deployment stopped and preserve the evidence for recovery.
+4. Keep ownership files, daemon fingerprints, and cleanup records intact.
+   A TCP, SSH, or TLS binding cannot be cut over to a Unix socket in the same
+   workspace by this release. Use the compatible deployment for continued
+   access to those profiles.
+5. Before resuming on the compatible deployment, account for work created after
+   the restored backup. Keep the newer stopped backup and reconcile its cleanup
+   obligations separately against the original daemon. Record which containers,
+   networks, and profiles were verified and which operations remain pending.
+   An absent container alone does not close an uncertain Chrome create. Resume
+   the compatible service with Browser Box disabled after completing this
+   accounting. Re-enable it only after cleanup has been verified.
+
+**Finding the effective service roots.** On Linux, use the data path shown in
+**Settings → Servers → Browser Box** or read the running service's configuration
+as its user. For a systemd user unit, inspect the actual unit and drop-ins with
+`systemctl --user cat UNIT`. Confirm the effective environment of its running
+main process if the manager supplies variables or the unit uses environment files.
+Inspect only `SWARMHUB_DATA_DIR`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, and `HOME`
+when resolving workspace roots. The data root is `SWARMHUB_DATA_DIR`, else
+`$XDG_STATE_HOME/swarmhub-herdr`, else `$HOME/.local/state/swarmhub-herdr`.
+The config root is the absolute `XDG_CONFIG_HOME` or `$HOME/.config`.
+Record both before stopping the unit. Use the service's roots and account when
+running the recovery CLI.
+
+New launchd and Linux user services pin the workspace data and config roots.
+macOS `service remove` gets those roots from the installed job and preserves the
+installed files if browser cleanup fails. Before removing a Linux unit, run
+`swarmhub-herdr service browser disable` against its effective data root and wait
+for cleanup to succeed.
+
 ### First-time questions
 
 Claude Code asks once per folder whether the folder is trusted, and Codex asks a person to review hooks it has not seen. Both ask in the agent's terminal, where no chat shows the question, and a first message waits there until it is given up. `service prepare` answers them for this bridge, with the consent of whoever runs it (the Mac app asks in its setup window):

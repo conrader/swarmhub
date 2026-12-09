@@ -222,6 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             || command == "gemini-account"
             || command == "antigravity-account"
             || command == codex_agent::stream::COMMAND
+            || command == "mcp-browser"
         {
             async_command = Some(command);
         } else if command != "service" {
@@ -240,6 +241,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(command) = async_command {
             if command == codex_agent::stream::COMMAND {
                 return codex_agent::stream::run().await;
+            }
+            if command == "mcp-browser" {
+                return browser_box::relay::client().await;
             }
             return runtime_account::cli(&command.to_string_lossy()).await;
         }

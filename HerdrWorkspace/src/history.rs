@@ -1222,6 +1222,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-helper-review-kind.sql"),
         include_str!("migrate-note-chunk-trim.sql"),
         include_str!("migrate-card-life-drafts.sql"),
+        include_str!("migrate-browser-chrome-cleanup.sql"),
     ]
 }
 

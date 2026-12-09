@@ -491,6 +491,10 @@ extension HerdrClient {
         let runtime: String?
         /// nil when the runtime's daemon did not answer (or there is none).
         let rootless: Bool?
+        let daemon: String?
+        let dockerTarget: String?
+        let workspaceData: String?
+        let legacyRecovery: Bool
         /// nil when boxes are isolated; otherwise the server's reason they can't be.
         let isolationProblem: String?
         let image: String?
@@ -509,13 +513,23 @@ extension HerdrClient {
         /// Who has the browser; an older server, without `bot`, gives every bot a box.
         let holder: BrowserBoxHolder
 
-        private enum Keys: String, CodingKey { case enabled, runtime, rootless, isolates, image, install, diagnosis, user, socket, prepCommand = "prep_command", bot }
+        private enum Keys: String, CodingKey {
+            case enabled, runtime, rootless, isolates, image, install, diagnosis, user, socket, bot, daemon
+            case prepCommand = "prep_command"
+            case dockerTarget = "docker_target"
+            case workspaceData = "workspace_data"
+            case legacyRecovery = "legacy_recovery"
+        }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: Keys.self)
             enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
             runtime = try c.decodeIfPresent(String.self, forKey: .runtime)
             rootless = try c.decodeIfPresent(Bool.self, forKey: .rootless)
+            daemon = try c.decodeIfPresent(String.self, forKey: .daemon)
+            dockerTarget = try c.decodeIfPresent(String.self, forKey: .dockerTarget)
+            workspaceData = try c.decodeIfPresent(String.self, forKey: .workspaceData)
+            legacyRecovery = try c.decodeIfPresent(Bool.self, forKey: .legacyRecovery) ?? false
             image = try c.decodeIfPresent(String.self, forKey: .image)
             install = try c.decodeIfPresent(String.self, forKey: .install)
             user = try c.decodeIfPresent(String.self, forKey: .user)
@@ -608,8 +622,10 @@ extension HerdrClient {
 
     /// Turns the box on (pulling its image can take minutes) or off (stops every running box). A refusal is a 409
     /// carrying the server's reason (`HerdrClient.Failure.http`).
-    func setBrowserBox(enabled: Bool, allowRootful: Bool) async throws -> BrowserBoxServer {
-        let body = try JSONSerialization.data(withJSONObject: ["enabled": enabled, "allow_rootful": allowRootful])
+    func setBrowserBox(enabled: Bool, approvedDaemon: String?) async throws -> BrowserBoxServer {
+        var fields: [String: Any] = ["enabled": enabled, "allow_rootful": approvedDaemon != nil]
+        if let approvedDaemon { fields["daemon"] = approvedDaemon }
+        let body = try JSONSerialization.data(withJSONObject: fields)
         let (data, status) = try await raw(request("/api/browser-box", method: "POST", body: body, timeout: BrowserBox.startSeconds))
         if status == 404 { throw BrowserBox.Failure.notOnServer }
         guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }

@@ -1318,11 +1318,11 @@ pub(crate) type CdpConnect = Arc<
         + Sync,
 >;
 
-struct ChildGuard(Option<tokio::process::Child>);
+struct ChildGuard(Option<super::runtime::RuntimeChild>);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.start_kill();
+        if let Some(mut runtime_child) = self.0.take() {
+            let _ = runtime_child.child.start_kill();
         }
     }
 }
@@ -1330,21 +1330,25 @@ impl Drop for ChildGuard {
 /// Connects to Chrome's CDP inside a running Browser Box container via `docker exec -i <box> node -e <CDP_BRIDGE>`.
 #[allow(dead_code)]
 async fn connect_via_docker(runtime: &Runtime, box_name: &str) -> Result<CdpStream, String> {
-    let mut cmd = runtime.exec_interactive_command(&[
-        "exec".into(),
-        "-i".into(),
-        box_name.into(),
-        "node".into(),
-        "--no-warnings".into(),
-        "-e".into(),
-        CDP_BRIDGE.into(),
-    ]);
-    let mut child = cmd.spawn().map_err(|e| format!("spawn CDP bridge: {e}"))?;
-    let mut stdin = child
+    let mut runtime_child = runtime
+        .spawn(vec![
+            "exec".into(),
+            "-i".into(),
+            box_name.into(),
+            "node".into(),
+            "--no-warnings".into(),
+            "-e".into(),
+            CDP_BRIDGE.into(),
+        ])
+        .await
+        .map_err(|e| format!("spawn CDP bridge: {e}"))?;
+    let mut stdin = runtime_child
+        .child
         .stdin
         .take()
         .ok_or_else(|| "CDP bridge has no stdin".to_string())?;
-    let stdout = child
+    let stdout = runtime_child
+        .child
         .stdout
         .take()
         .ok_or_else(|| "CDP bridge has no stdout".to_string())?;
@@ -1390,7 +1394,7 @@ async fn connect_via_docker(runtime: &Runtime, box_name: &str) -> Result<CdpStre
     Ok(CdpStream {
         tx: out_tx,
         rx: in_rx,
-        _guard: Box::new(ChildGuard(Some(child))),
+        _guard: Box::new(ChildGuard(Some(runtime_child))),
     })
 }
 

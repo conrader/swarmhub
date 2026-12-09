@@ -235,8 +235,15 @@ enum HerdrRemoteSetup {
         url="http://127.0.0.1:\#(port)/"
         unit_name=swarmhub-herdr.service
         systemd_user=no
-        if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+        unit_config="$HOME/.config"
+        if command -v systemctl >/dev/null 2>&1 && manager_env=$(systemctl --user show-environment 2>/dev/null); then
             systemd_user=yes
+            manager_config=$(printf '%s\n' "$manager_env" | sed -n 's/^XDG_CONFIG_HOME=//p')
+            case "$manager_config" in
+                /*) unit_config="$manager_config" ;;
+                "") ;;
+                *) echo "Could not read the systemd user manager's XDG_CONFIG_HOME. Install the user unit from that manager's environment." >&2; exit 1 ;;
+            esac
         fi
         if curl -s --max-time 2 "$url" >/dev/null; then
             own_service=no
@@ -262,18 +269,46 @@ enum HerdrRemoteSetup {
             command -v hc >/dev/null 2>&1 || { echo "Herdr Core was not found on the server after setup." >&2; exit 1; }
         fi
 
-        config="${XDG_CONFIG_HOME:-$HOME/.config}/swarmhub-herdr"
+        case "${XDG_CONFIG_HOME:-}" in
+            /*) ;;
+            *) XDG_CONFIG_HOME="$HOME/.config" ;;
+        esac
+        if [ "${SWARMHUB_DATA_DIR+x}" != x ]; then
+            state_root="${XDG_STATE_HOME:-$HOME/.local/state}"
+            case "$state_root" in
+                /*) SWARMHUB_DATA_DIR="$state_root/swarmhub-herdr" ;;
+                *) echo "XDG_STATE_HOME must be an absolute workspace state path." >&2; exit 1 ;;
+            esac
+        fi
+        case "$SWARMHUB_DATA_DIR" in
+            /*) ;;
+            *) echo "SWARMHUB_DATA_DIR must be an absolute workspace path." >&2; exit 1 ;;
+        esac
+        export XDG_CONFIG_HOME SWARMHUB_DATA_DIR
+        config="$XDG_CONFIG_HOME/swarmhub-herdr"
         mkdir -p "$config"
         # Register only installed programs. The service preserves existing templates.
         for ai in claude codex opencode gemini antigravity; do
             "$HOME/.local/bin/swarmhub-herdr" service add-ai "$ai" > /dev/null 2>&1 || :
         done
 
-        unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit_name"
+        unit="$unit_config/systemd/user/$unit_name"
         service_pid=
         if [ "$systemd_user" = yes ]; then
             service_path='Environment="PATH=%h/.local/bin:%h/.npm-global/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin"'
             if [ ! -e "$unit" ]; then
+                systemd_env_value() {
+                    printf '%s' "$1" | LC_ALL=C sed 's/[\\"]/\\&/g; s/%/%%/g'
+                }
+                for workspace_path in "$XDG_CONFIG_HOME" "$SWARMHUB_DATA_DIR"; do
+                    if printf '%s' "$workspace_path" | LC_ALL=C grep -q '[[:cntrl:]]' ||
+                       [ "$(printf '%s' "$workspace_path" | wc -l)" -ne 0 ]; then
+                        echo "Workspace paths in the systemd service cannot contain control characters." >&2
+                        exit 1
+                    fi
+                done
+                service_config=$(systemd_env_value "$XDG_CONFIG_HOME")
+                service_data=$(systemd_env_value "$SWARMHUB_DATA_DIR")
                 mkdir -p "$(dirname "$unit")"
                 (set -C; cat > "$unit" <<SERVICE
         [Unit]
@@ -282,6 +317,8 @@ enum HerdrRemoteSetup {
         [Service]
         ExecStart=%h/.local/bin/swarmhub-herdr service run
         Environment=SWARMHUB_PORT=\#(port)
+        Environment="XDG_CONFIG_HOME=$service_config"
+        Environment="SWARMHUB_DATA_DIR=$service_data"
         $service_path
         Restart=on-failure
 
