@@ -23,6 +23,8 @@ public final class BotAvatarClock {
     @ObservationIgnored private var link: CADisplayLink?
     // TORVLI: (c) whether the display link is running (a live avatar exists).
     public var isRunning: Bool { link != nil }
+    // TORVLI: (i) number of active avatar clock subscribers (exposed for headless tests).
+    public var subscriberCount: Int { subs.count }
     @ObservationIgnored private var last: CFTimeInterval = 0
     @ObservationIgnored private var subs: [ObjectIdentifier: (Double) -> Void] = [:]
     @ObservationIgnored private var fpsCount = 0
@@ -46,12 +48,13 @@ public final class BotAvatarClock {
         let proxy = LinkProxy { [weak self] link in self?.step(link) }
         #if canImport(UIKit)
         let l = CADisplayLink(target: proxy, selector: #selector(LinkProxy.fire(_:)))
-        // TORVLI: (e) the Mac's rate on iPhone too: a 120 Hz screen does not redraw every mark 120 times a second.
-        l.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 30)
+        // TORVLI: (e) cap iPhone ProMotion display link to 20–30 Hz (preferred 30) so scrolling/UI animations do not promote list avatars to 60 Hz.
+        l.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
         #else
         // TORVLI: (a) macOS has no CADisplayLink(target:selector:); take the screen's link (macOS 14), none → do not start.
         guard let l = (NSScreen.main ?? NSScreen.screens.first)?.displayLink(target: proxy, selector: #selector(LinkProxy.fire(_:))) else { return }
-        l.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 30)
+        // TORVLI: (i) cap macOS display link at 20–30 Hz (preferred 24) to keep ProMotion displays from driving 60–120 Hz canvas redraws.
+        l.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 24)
         #endif
         self.proxy = proxy
         l.add(to: .main, forMode: .common)
@@ -80,9 +83,34 @@ public final class BotAvatarClock {
         frame &+= 1
     }
 
+    // TORVLI: (i) advance one animation frame deterministically in tests without waiting on a display link.
+    public func advanceFrameForTesting(dt: Double = 1.0 / 24.0) {
+        self.dt = dt
+        for tick in subs.values { tick(dt) }
+        frame &+= 1
+    }
+
     /// Frame-cost bookkeeping for the demo: CPU seconds spent in the rigs
     /// and in canvas recording this frame, and how many avatars drew.
-    @ObservationIgnored public var stats = BotAvatarStats()
+    // TORVLI: (h) lock-protected so async Canvas draws can safely record stats alongside main-thread ticks.
+    @ObservationIgnored private let statsLock = NSLock()
+    @ObservationIgnored private var _stats = BotAvatarStats()
+    public var stats: BotAvatarStats {
+        get { statsLock.lock(); defer { statsLock.unlock() }; return _stats }
+        set { statsLock.lock(); defer { statsLock.unlock() }; _stats = newValue }
+    }
+    func recordTick(_ cost: Double) {
+        statsLock.lock()
+        _stats.tickSeconds += cost
+        _stats.ticks += 1
+        statsLock.unlock()
+    }
+    func recordDraw(_ cost: Double) {
+        statsLock.lock()
+        _stats.drawSeconds += cost
+        _stats.draws += 1
+        statsLock.unlock()
+    }
 }
 
 /// CPU time the avatars took, accumulated by the views; read and reset by whoever measures.

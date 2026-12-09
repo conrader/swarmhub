@@ -48,18 +48,20 @@ extension Bot {
         let isDemo: Bool; let accentColor: String?; let grokSourceID: String?; let grokHistoryCount: Int
         let archivedMembers: [String]?; let manualUnread: Bool; let avatarMark: AvatarMark?; let documentReadOnly: Bool
         let sessionCapCents: Int?; let requiresToolReview: Bool?; let pendingRoleReviews: [HerdrCreationProposal]
+        let reviewedRole: HerdrClient.BotAgentSettings.ReviewedRole?
         let promotedHelper: PromotedHelper?; let goal: ChatGoal?; let retiredBackend: String?
         let offersReleaseNotesExample: Bool; let sampleRole: SampleWorkspace.Role?; let sampleModel: String?
         let sampleWalkthrough: SampleWalkthrough.Position?; let sampleDecision: String?; let canManageBots: Bool
 
         /// `fresh`: ignore the messages' cached snapshots (tests compare the two).
         init(_ b: Bot, fresh: Bool = false) {
-            id = b.id; name = b.name; title = b.title; herdrAgentName = b.herdrAgentName; botDescription = b.botDescription
+            id = b.id; name = b.name; title = Bot.cleanedTitle(b.title); herdrAgentName = b.herdrAgentName; botDescription = b.botDescription
             persona = b.persona; backend = b.backend; avatarName = b.avatarName; unreadCount = b.unreadCount; createdAt = b.createdAt
             messages = fresh ? b.messages.map(ChatMessage.Saved.init) : b.messages.map(\.saved); isHidden = b.isHidden; notificationsEnabled = b.notificationsEnabled
             sessionID = b.sessionID; isDemo = b.isDemo; accentColor = b.accentColor; grokSourceID = b.grokSourceID
             grokHistoryCount = b.grokHistoryCount; archivedMembers = b.archivedMembers; manualUnread = b.manualUnread
             avatarMark = b.avatarMark; documentReadOnly = b.documentReadOnly; sessionCapCents = b.sessionCapCents
+            reviewedRole = b.reviewedRole
             requiresToolReview = b.requiresToolReview; pendingRoleReviews = b.pendingRoleReviews; promotedHelper = b.promotedHelper
             goal = b.goal; retiredBackend = b.retiredBackend; offersReleaseNotesExample = b.offersReleaseNotesExample
             sampleRole = b.sampleRole; sampleModel = b.sampleModel; sampleWalkthrough = b.sampleWalkthrough
@@ -80,6 +82,7 @@ extension Bot {
             if documentReadOnly { try c.encode(true, forKey: .documentReadOnly) }
             try c.encodeIfPresent(sessionCapCents, forKey: .sessionCapCents)
             try c.encodeIfPresent(requiresToolReview, forKey: .requiresToolReview)
+            try c.encodeIfPresent(reviewedRole, forKey: .reviewedRole)
             if !pendingRoleReviews.isEmpty { try c.encode(pendingRoleReviews, forKey: .pendingRoleReviews) }
             try c.encodeIfPresent(promotedHelper, forKey: .promotedHelper)
             try c.encodeIfPresent(goal, forKey: .goal)

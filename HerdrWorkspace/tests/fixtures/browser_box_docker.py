@@ -37,6 +37,54 @@ def labels():
     return dict(item.split("=", 1) for item in values("--label"))
 
 
+if args[0] == "run" and any(v.endswith(":/files") for v in values("-v")):
+    vol = [v[:-len(":/files")] for v in values("-v") if v.endswith(":/files")][0]
+    load("volume", vol)
+    vol_dir = objects / ("vol-" + vol)
+    vol_dir.mkdir(exist_ok=True)
+    tail = args[args.index("--") + 1:]
+    op = tail[0] if tail else ""
+    name = tail[1] if len(tail) > 1 else ""
+    max_file = 50 * 1024 * 1024
+    max_total = 512 * 1024 * 1024
+    if op == "list":
+        files = []
+        total = 0
+        for p in vol_dir.iterdir():
+            if p.name.startswith(".swarmhub-tmp-") or p.is_symlink() or not p.is_file():
+                continue
+            st = p.lstat()
+            total += st.st_size
+            files.append({"name": p.name, "size": st.st_size, "modified_ms": int(st.st_mtime * 1000)})
+        files.sort(key=lambda f: (-f["modified_ms"], f["name"]))
+        print(json.dumps({"files": files, "total_bytes": total, "max_file_bytes": max_file, "max_total_bytes": max_total}))
+        sys.exit(0)
+    target = vol_dir / name
+    if op == "get":
+        if not target.exists():
+            print("NOT_FOUND", file=sys.stderr)
+            sys.exit(3)
+        sys.stdout.buffer.write(target.read_bytes())
+        sys.stdout.buffer.flush()
+        sys.exit(0)
+    if op == "put":
+        data = sys.stdin.buffer.read()
+        if len(data) > max_file:
+            print("TOO_LARGE", file=sys.stderr)
+            sys.exit(4)
+        target.write_bytes(data)
+        st = target.lstat()
+        print(json.dumps({"name": name, "size": st.st_size, "modified_ms": int(st.st_mtime * 1000)}))
+        sys.exit(0)
+    if op == "delete":
+        if not target.exists():
+            print("NOT_FOUND", file=sys.stderr)
+            sys.exit(3)
+        target.unlink()
+        print(json.dumps({"deleted": True}))
+        sys.exit(0)
+    fail("unexpected files op: " + op)
+
 if args[0] == "run" and "--name" in args:
     # `run -i --rm --name ...` (Chrome mode's tool): records a running container, then echoes stdin.
     name = values("--name")[0]
@@ -111,5 +159,8 @@ elif args[0] in ("stop", "rm"):
 elif len(args) > 2 and args[0] in ("network", "volume") and args[1] == "rm":
     path, obj = load(args[0], args[-1])
     path.unlink()
+    if args[0] == "volume":
+        import shutil
+        shutil.rmtree(objects / ("vol-" + obj["Name"]), ignore_errors=True)
 else:
     fail("unexpected Docker invocation: " + " ".join(args))

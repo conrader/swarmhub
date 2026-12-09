@@ -53,9 +53,10 @@ extension AppStore {
         let activeBackend: any AgentBackend
         do { activeBackend = try backend(for: bot) } catch { group.messages.append(ChatMessage(role: .system, content: "\(bot.name) was skipped: \(error.localizedDescription)")); return nil }
         let assistant: ChatMessage
-        if let row {
-            assistant = row; row.isStreaming = true; row.turnState = .incomplete
-            [TurnKey.why, TurnKey.ambiguous, TurnKey.retry, TurnKey.end].forEach { row.metadata[$0] = nil }
+        let priorReply = row.map(ReplySnapshot.init)
+        if let row, let priorReply {
+            assistant = row
+            priorReply.prepareForRetry(row)
         } else {
             assistant = ChatMessage(role: .assistant, content: "", isStreaming: true, metadata: [TurnKey.forUser: trigger.id.uuidString], authorID: bot.id, turnState: .incomplete)
             group.messages.append(assistant)
@@ -65,7 +66,23 @@ extension AppStore {
             turn.botID = bot.id; turn.assistant = assistant; turn.backend = activeBackend
             turn.awaitingSteerCapability = (activeBackend as? HerdrBackend)?.steers == true
         }
-        objectWillChange.send(); save()
+        objectWillChange.send()
+        let saveFailure = saveNow()
+        if turns.saveFailing {
+            if let row, let priorReply {
+                let error = BackendError.unavailable("Could not save this message in chat history. \(saveFailure ?? "Could not save chat.")")
+                restoreRefusedGroupRetry(row, snapshot: priorReply, failure: error, bot: bot, in: group, token: token)
+                return nil
+            }
+            assistant.isStreaming = false
+            assistant.turnState = .notSent
+            assistant.metadata[TurnKey.why] = "could not save chat"
+            if runningTurns[group.id]?.token == token { group.activeMemberID = nil }
+            if let turn = turn(token: token) { turn.botID = nil; turn.backend = nil }
+            setSteerAvailable(false, token: token)
+            objectWillChange.send()
+            return TurnOutcome(state: .notSent, why: "could not save chat", round: .stopsRest(why: "could not save chat"))
+        }
         let sessionID = turnSessionID(in: group, bot: bot)
         let isReview = trigger.metadata[Self.groupHandoffResultKey] != nil
         let configuredHandoffs = isReview ? [] : (group.workflows[bot.id]?.handoffs ?? [])
@@ -103,6 +120,13 @@ extension AppStore {
                 context = workflow + GroupRouting.context(for: member, groupName: group.name, members: members,
                     messages: messages, current: trigger.id, userName: userName)
             }
+            if let failure = saveBeforeSending() {
+                if let row, let priorReply {
+                    restoreRefusedGroupRetry(row, snapshot: priorReply, failure: failure, bot: bot, in: group, token: token)
+                    return nil
+                }
+                throw failure
+            }
             let stream = try await activeBackend.send(.init(sessionID: sessionID, systemPrompt: bot.outboundPersona,
                 messages: [(role: "user", content: context)], images: herdr == nil ? images : [], files: files))
             if herdr == nil, isCurrent(token) { setSteerAvailable((try? await activeBackend.features())?.contains("run_steer") == true, token: token) }
@@ -125,13 +149,28 @@ extension AppStore {
         return outcome
     }
 
+    private func restoreRefusedGroupRetry(_ row: ChatMessage, snapshot: ReplySnapshot, failure: BackendError, bot: Bot, in group: GroupChat, token: UUID) {
+        restoreRefusedRetry(row, snapshot: snapshot, failure: failure, bot: bot, in: group)
+        if runningTurns[group.id]?.token == token { group.activeMemberID = nil }
+        if let turn = turn(token: token) { turn.botID = nil; turn.backend = nil }
+        setSteerAvailable(false, token: token)
+        objectWillChange.send()
+    }
+
     func groupReplyArrived(_ reply: ChatMessage, state: TurnState, from bot: Bot, in group: GroupChat) {
         let text = reply.content.trimmingCharacters(in: .whitespacesAndNewlines)
         if reply.countsAsUnreadReply && (state == .finished || state == .incomplete) && !showsGroupChat(group) { group.unreadCount += 1 }
         if state == .finished && !text.isEmpty {
             AvatarReactions.shared.completed(bot)
-            if ChoiceFallback.blocksWork(reply.content) { notifyBlockingCard(bot: bot, group: group, reply: reply) }
-            else { notifyIfNeeded(group: group, bot: bot, message: reply.finalText.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            if ChoiceFallback.blocksWork(reply.content) {
+                notifyBlockingCard(bot: bot, group: group, reply: reply)
+            } else {
+                let kind = NotificationClassifier.classifyReply(reply.content)
+                let body = kind == .decision
+                    ? NotificationClassifier.decisionBody(from: reply.content)
+                    : reply.finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                notify(bot: bot, group: group, kind: kind, body: body)
+            }
         }
     }
 }

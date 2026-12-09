@@ -5,15 +5,15 @@ use super::{
     Boxes, ChromeTool, Service,
     chrome::{self, Mode},
 };
-use crate::{Workspace, bots::Who};
+use crate::Workspace;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     fs,
     future::Future,
-    io::{self, Write as _},
+    io::{self, Read as _},
     os::fd::AsRawFd,
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -52,11 +52,14 @@ const PROTOCOLS: [&str; 4] = ["2025-06-18", "2025-03-26", "2024-11-05", "2025-11
 
 const STOPPED: &str = "The browser box stopped during this call; try again.";
 const TOO_LARGE: &str = "The browser's answer was too large (over 4 MiB); ask for a smaller screenshot or a snapshot instead.";
-const HELPERS: &str = "Helpers have no browser yet.";
-const NOT_A_BOT: &str = "This session does not belong to a SwarmHub bot.";
+pub(super) const HELPERS: &str = "Helpers have no browser yet.";
+pub(super) const REVIEW_HELPER: &str = "Review helpers do not have browser access.";
+pub(super) const NOT_A_BOT: &str = "This session does not belong to a SwarmHub bot.";
 const PAUSED: &str = "The person has taken over the browser. Wait, or ask them to hand it back.";
 /// The tool a bot ends the person's take-over with, added to the box's own tools.
 const TAKE_BACK: &str = "browser_take_back";
+/// Safe MCP tool returning a current RFC 6238 TOTP code without exposing the underlying seed secret.
+const TOTP_CODE: &str = "browser_totp_code";
 const TOOK_BACK: &str = "You have the browser again; the person's take-over ended and they were told.";
 const NOT_TAKEN: &str = "Nobody has taken over the browser; it is yours.";
 /// An answer that could not be checked for imported passwords (`secrets::Redacted::Unreadable`).
@@ -64,6 +67,10 @@ const HIDDEN: &str = "[answer hidden: could not check it for passwords]";
 /// Tools the box has but the agent is not offered: raw Playwright code could read and pass on anything.
 const NOT_OFFERED: [&str; 1] = ["browser_run_code_unsafe"];
 const REFUSED_TOOL: &str = "This browser tool is not offered here.";
+const FILE_UPLOAD: &str = "browser_file_upload";
+const STAGE_FILE: &str = "browser_stage_file";
+const NO_STAGE_CHROME: &str =
+    "browser_stage_file is only available in Browser Box (staging into /files does not apply to the person's Chrome).";
 
 /// The extra tool every tool list carries: ending the person's take-over when they ask the bot to go on.
 fn take_back_tool() -> Value {
@@ -73,12 +80,65 @@ fn take_back_tool() -> Value {
         "annotations": {"title": "Take the browser back", "readOnlyHint": false}})
 }
 
-/// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back` (once).
+/// The extra relay-local tool for copying a file from the bot's workspace into persistent Browser Box `/files`.
+fn stage_file_tool() -> Value {
+    json!({
+        "name": STAGE_FILE,
+        "description": "Copy a regular file from your own workspace folder into persistent Browser Box storage (/files/<name>) with proper ownership and quota enforcement (overwrites any existing /files/<name>). Returns JSON with name, /files/<name> path, size in bytes, and modified_ms so the file can be reused by browser_file_upload, browser_drop, or across multiple forms without raw docker cp.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to a regular file inside your own workspace folder (absolute or relative to your workspace root)."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Optional destination filename inside /files (defaults to the source file's basename; must be a plain filename with no path separators)."
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Stage file into Browser Box",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "openWorldHint": false
+        }
+    })
+}
+
+fn totp_code_tool() -> Value {
+    json!({"name": TOTP_CODE,
+        "description": "Get the current time-based 2FA (TOTP) verification code for a configured site/account in this Browser Box without revealing the secret seed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "issuer_or_id": {
+                    "type": "string",
+                    "description": "Issuer, account, or TOTP entry id to match (optional if only one 2FA key is configured, or omit to list available labels)."
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {"title": "Get 2FA (TOTP) code", "readOnlyHint": true}})
+}
+
+/// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back`,
+/// `browser_stage_file`, and `browser_totp_code` (once each).
 fn with_take_back(mut result: Value) -> Value {
     if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
         tools.retain(|tool| !NOT_OFFERED.iter().any(|name| tool["name"] == *name));
         if !tools.iter().any(|tool| tool["name"] == TAKE_BACK) {
             tools.push(take_back_tool());
+        }
+        if !tools.iter().any(|tool| tool["name"] == STAGE_FILE) {
+            tools.push(stage_file_tool());
+        }
+        if !tools.iter().any(|tool| tool["name"] == TOTP_CODE) {
+            tools.push(totp_code_tool());
         }
     }
     result
@@ -90,11 +150,11 @@ const NO_ANSWER: &str = "The SwarmHub workspace did not answer the browser tool.
 pub(crate) const TOOL_OFF: &str =
     "Browser Box is off on this server. Turn it on in the SwarmHub app: Settings → Servers → Browser Box.";
 /// The tools of the box's Playwright MCP (the version in `browser-box/Dockerfile`), listed while no box has
-/// answered `tools/list` yet and the switch is off, so the agent sees its browser before it is turned on.
+/// answered `tools/list` yet, so the agent sees its browser immediately without cold-booting a box.
 const KNOWN_TOOLS: &str = include_str!("tools.json");
 
 /// Who a launch key belongs to: the bot's id, or the refusal to send.
-pub(super) type Lookup = Arc<dyn Fn(&str) -> Result<String, &'static str> + Send + Sync>;
+pub(super) type Lookup = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
 const DISCOVERY: &str = "browser-relay-endpoint";
 const SHORT_PREFIX: &str = "swarmhub-relay-";
@@ -565,12 +625,11 @@ async fn run_client_at(
 
 // MARK: The bridge's side
 
-fn bot_of(who: Option<Who>) -> Result<String, &'static str> {
-    match who {
-        Some(Who::Bot(bot)) => Ok(bot.id),
-        Some(Who::Helper) => Err(HELPERS),
-        _ => Err(NOT_A_BOT),
-    }
+pub(super) fn lookup_for(history: crate::history::History, data: PathBuf) -> Lookup {
+    Arc::new(move |key| {
+        let db = history.db().map_err(|_| super::UNREADABLE.to_string())?;
+        super::browser_bot_for_launch(&db, &data, key)
+    })
 }
 
 fn bind_private(path: &Path) -> io::Result<UnixListener> {
@@ -728,10 +787,7 @@ pub(crate) async fn listen(w: Workspace) -> io::Result<()> {
     let (listener, endpoint) = Endpoint::acquire(w.history.file()).await?;
     let data = super::data(&w).to_path_buf();
     let boxes = w.browser_boxes.clone();
-    let lookup: Lookup = Arc::new(move |key| {
-        let who = w.history.db().ok().and_then(|db| crate::bots::of_launch(&db, key).ok());
-        bot_of(who)
-    });
+    let lookup = lookup_for(w.history.clone(), data.clone());
     serve_owned(listener, lookup, boxes, data, Some(endpoint));
     Ok(())
 }
@@ -776,9 +832,12 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
     if !matches!(hello, Ok(Ok(_))) {
         return;
     }
-    let bot = match serde_json::from_slice::<Hello>(&first) {
-        Ok(hello) => lookup(&hello.launch),
-        Err(_) => Err(NOT_A_BOT),
+    let (launch_key, bot) = match serde_json::from_slice::<Hello>(&first) {
+        Ok(hello) => {
+            let res = lookup(&hello.launch);
+            (hello.launch, res)
+        }
+        Err(_) => (String::new(), Err(NOT_A_BOT.to_string())),
     };
     let bot = match bot {
         Ok(bot) => bot,
@@ -796,6 +855,7 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
     let key = crate::desktop::Screen::Box { bot: bot.clone() }.key();
     let mut relay = Relay {
         bot,
+        launch: launch_key,
         key,
         boxes,
         data,
@@ -1018,6 +1078,7 @@ struct Pending {
 
 struct Relay {
     bot: String,
+    launch: String,
     /// The box's screen key, held while a person has control.
     key: String,
     boxes: Arc<Boxes>,
@@ -1172,8 +1233,11 @@ impl Relay {
         }
         match line {
             Line::Data(line) => {
-                // Checked before anything is read from it: a password never passes, nor a line that cannot be checked.
-                let line = match super::secrets::redact(&line, &super::secrets::load(&self.data, &self.bot)) {
+                // Checked before anything is read from it: a password, passkey privateKey, or TOTP seed never passes,
+                // nor a line that cannot be checked.
+                let mut redact_secrets = super::secrets::load(&self.data, &self.bot);
+                redact_secrets.extend(super::keys::sensitive_strings(&self.data, &self.bot));
+                let line = match super::secrets::redact(&line, &redact_secrets) {
                     super::secrets::Redacted::Clean => line,
                     super::secrets::Redacted::Masked(masked) => masked,
                     super::secrets::Redacted::Unreadable => {
@@ -1204,6 +1268,7 @@ impl Relay {
                     {
                         let tools = tools.clone();
                         self.remember(|o| o.tools = Some(tools.clone()));
+                        self.boxes.mark_mcp_tools_listed(&self.launch);
                         let mut reply = reply.clone();
                         reply["result"] = with_take_back(tools);
                         let sent = self.to_client(&reply).await;
@@ -1277,16 +1342,123 @@ impl Relay {
         }
     }
 
-    /// The answer to a call that does not reach Chrome: no uploads, no fallback to the box while Chrome is
-    /// offline, and Konrad's Pause.
+    /// The answer to a call that does not reach Chrome: no uploads, no `/files` staging, no fallback to the box
+    /// while Chrome is offline, and Konrad's Pause.
     fn chrome_gate(&self, tool: &str) -> Option<Answer> {
-        if tool == "browser_file_upload" {
+        if tool == FILE_UPLOAD {
             return refuse_with(chrome::NO_UPLOAD);
+        }
+        if tool == STAGE_FILE {
+            return refuse_with(NO_STAGE_CHROME);
+        }
+        if tool == TOTP_CODE {
+            return refuse_with("2FA (TOTP) keys are configured per Browser Box.");
         }
         if !self.boxes.chrome.status().connected {
             return refuse_with(chrome::NOT_CONNECTED);
         }
         self.take_over_chrome(tool)
+    }
+
+    /// Copies one regular file from the bot's own host workspace into persistent Browser Box `/files`
+    /// with proper `10001:10001` ownership and quota enforcement via `Boxes::write_file`.
+    async fn stage_workspace_file(&self, message: &Value) -> Result<Value, String> {
+        let args = message
+            .get("params")
+            .and_then(|p| p.get("arguments"))
+            .and_then(Value::as_object)
+            .ok_or_else(|| "Cannot stage file: missing arguments object.".to_string())?;
+        let raw_path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Cannot stage file: 'path' must be a string.".to_string())?;
+        let custom_name = match args.get("name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => {
+                if !super::valid_box_filename(name) {
+                    return Err(format!(
+                        "Cannot stage file: destination file name '{name}' is not valid for the Browser Box."
+                    ));
+                }
+                Some(name.clone())
+            }
+            Some(_) => {
+                return Err("Cannot stage file: 'name' must be a string.".to_string());
+            }
+        };
+        let root = self.boxes.bot_workspace(&self.bot).ok_or_else(|| {
+            "Cannot stage file from host workspace: bot workspace folder could not be resolved."
+                .to_string()
+        })?;
+        let (dest_name, bytes) = read_workspace_upload(&root, raw_path, custom_name).await?;
+        let stored = self
+            .boxes
+            .write_file(&self.data, &self.bot, &dest_name, bytes)
+            .await
+            .map_err(files_error_message)?;
+        let path = format!("/files/{}", stored.name);
+        Ok(json!({
+            "name": stored.name,
+            "path": path,
+            "size": stored.size,
+            "modified_ms": stored.modified_ms,
+        }))
+    }
+
+    /// Stages any host-workspace paths in a `browser_file_upload` call into the bot's isolated
+    /// `/files` volume and rewrites them to `/files/<name>` before forwarding to the Browser Box.
+    async fn stage_upload_paths(&self, message: &mut Value) -> Result<(), String> {
+        let Some(paths) = message
+            .get_mut("params")
+            .and_then(|p| p.get_mut("arguments"))
+            .and_then(|a| a.get_mut("paths"))
+            .and_then(Value::as_array_mut)
+        else {
+            return Ok(());
+        };
+        let mut staged: Vec<(usize, String, Vec<u8>)> = Vec::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut workspace_root: Option<PathBuf> = None;
+        for (idx, entry) in paths.iter().enumerate() {
+            let Some(raw) = entry.as_str() else {
+                return Err("Cannot upload file: each path must be a string.".into());
+            };
+            if let Some(rest) = raw.strip_prefix("/files/") {
+                if !super::valid_box_filename(rest) {
+                    return Err(format!("Cannot upload '{raw}': invalid /files/ path."));
+                }
+                if !seen_names.insert(rest.to_owned()) {
+                    return Err(format!(
+                        "Cannot upload multiple files with the same file name '{rest}' in one call."
+                    ));
+                }
+                continue;
+            }
+            let root = match &workspace_root {
+                Some(root) => root,
+                None => {
+                    let resolved = self.boxes.bot_workspace(&self.bot).ok_or_else(|| {
+                        "Cannot upload from host workspace: bot workspace folder could not be resolved.".to_string()
+                    })?;
+                    workspace_root.insert(resolved)
+                }
+            };
+            let (name, bytes) = read_workspace_upload(root, raw, None).await?;
+            if !seen_names.insert(name.clone()) {
+                return Err(format!(
+                    "Cannot upload multiple files with the same file name '{name}' in one call."
+                ));
+            }
+            staged.push((idx, name, bytes));
+        }
+        for (idx, name, bytes) in staged {
+            self.boxes
+                .write_file(&self.data, &self.bot, &name, bytes)
+                .await
+                .map_err(files_error_message)?;
+            paths[idx] = Value::String(format!("/files/{name}"));
+        }
+        Ok(())
     }
 
     /// Whether the upstream is a Chrome session that no longer holds the endpoint (`ChromeTool::current`).
@@ -1299,7 +1471,7 @@ impl Relay {
     /// Handles one line from the agent; false ends the session. Only a single JSON object is
     /// relayed, and it goes out re-serialized, so the box sees exactly what was checked here.
     async fn from_client(&mut self, line: &[u8], box_lines: &mut mpsc::Receiver<(u64, Line)>) -> bool {
-        let message: Value = match serde_json::from_slice(line) {
+        let mut message: Value = match serde_json::from_slice(line) {
             Ok(Value::Object(object)) => Value::Object(object),
             Ok(Value::Array(_)) => return self.to_client(&rpc_error(&Value::Null, -32600, "Batches are not supported")).await,
             Ok(_) => return self.to_client(&rpc_error(&Value::Null, -32600, "Invalid Request")).await,
@@ -1379,6 +1551,31 @@ impl Relay {
             if let Some(answer) = answer {
                 return self.to_client(&answer(id)).await;
             }
+            if mode == Mode::Box && tool == STAGE_FILE {
+                let reply = match self.stage_workspace_file(&message).await {
+                    Ok(staged) => {
+                        self.boxes.touch(&self.bot);
+                        let text = serde_json::to_string(&staged).unwrap_or_default();
+                        json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
+                    }
+                    Err(why) => tool_error(id, &why),
+                };
+                return self.to_client(&reply).await;
+            }
+            if mode == Mode::Box
+                && tool == TOTP_CODE
+            {
+                let issuer_or_id = message["params"]["arguments"]["issuer_or_id"].as_str();
+                return self
+                    .to_client(&answer_totp_code(id, &self.data, &self.bot, issuer_or_id))
+                    .await;
+            }
+            if mode == Mode::Box
+                && tool == FILE_UPLOAD
+                && let Err(why) = self.stage_upload_paths(&mut message).await
+            {
+                return self.to_client(&tool_error(id, &why)).await;
+            }
             // Its session was ended from outside (a switch away and back, an unpair, a new holder): a new one.
             if self.chrome_session_ended() && !self.drop_upstream(chrome::DISCONNECTED, None).await
             {
@@ -1398,6 +1595,15 @@ impl Relay {
             if held || self.upstream.as_ref().is_some_and(|up| up.mode != mode) {
                 return true; // Nobody would hear why it was refused: dropped.
             }
+            if message["params"]["name"] == STAGE_FILE {
+                return true;
+            }
+            if mode == Mode::Box
+                && message["params"]["name"] == FILE_UPLOAD
+                && self.stage_upload_paths(&mut message).await.is_err()
+            {
+                return true;
+            }
         }
         match method.as_str() {
             "initialize" => {
@@ -1415,13 +1621,26 @@ impl Relay {
                 let Some(id) = &id else { return true };
                 return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
             }
+            "logging/setLevel" if self.upstream.is_none() => {
+                let Some(id) = &id else { return true };
+                return self.to_client(&rpc_error(id, -32601, "Method not found")).await;
+            }
             "tools/list" if self.upstream.is_none() => {
-                let tools = self.opening().tools.or_else(|| {
-                    (!super::enabled(&self.data)).then(|| serde_json::from_str(KNOWN_TOOLS).expect("tools.json"))
+                let Some(id) = &id else { return true };
+                let tools = self.opening().tools.unwrap_or_else(|| {
+                    serde_json::from_str(KNOWN_TOOLS).expect("tools.json")
                 });
-                if let (Some(id), Some(tools)) = (&id, tools) {
-                    return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":with_take_back(tools)})).await;
-                }
+                self.boxes.mark_mcp_tools_listed(&self.launch);
+                return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":with_take_back(tools)})).await;
+            }
+            "resources/list" | "resources/templates/list" | "prompts/list" if self.upstream.is_none() => {
+                let Some(id) = &id else { return true };
+                let result = match method.as_str() {
+                    "resources/list" => json!({"resources": []}),
+                    "resources/templates/list" => json!({"resourceTemplates": []}),
+                    _ => json!({"prompts": []}),
+                };
+                return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":result})).await;
             }
             _ => {}
         }
@@ -1568,6 +1787,176 @@ impl Relay {
         }
         Ok(())
     }
+}
+
+fn files_error_message(err: super::FilesError) -> String {
+    match err {
+        super::FilesError::NotFound => "That file is not in the Browser Box.".into(),
+        super::FilesError::TooLarge => format!(
+            "Files in the Browser Box can be at most {} MB.",
+            super::MAX_FILE_BYTES / (1024 * 1024)
+        ),
+        super::FilesError::QuotaExceeded => format!(
+            "The Browser Box files folder is full (limit {} MB). Delete old files and try again.",
+            super::MAX_TOTAL_FILES_BYTES / (1024 * 1024)
+        ),
+        super::FilesError::InvalidFile => {
+            "That file name cannot be stored in the Browser Box.".into()
+        }
+        super::FilesError::Unavailable(why) => why,
+    }
+}
+
+/// Validates and reads a host file inside `workspace_root` for staging into Browser Box `/files`.
+/// Returns `(safe_filename, bytes)` on success, or a clear user-facing error message.
+async fn read_workspace_upload(
+    workspace_root: &Path,
+    raw_path: &str,
+    dest_name: Option<String>,
+) -> Result<(String, Vec<u8>), String> {
+    let workspace_root = workspace_root.to_path_buf();
+    let raw_path = raw_path.to_string();
+    tokio::task::spawn_blocking(move || {
+        read_workspace_upload_blocking(&workspace_root, &raw_path, dest_name.as_deref())
+    })
+    .await
+    .map_err(|_| "Cannot upload file: host file reader task failed.".to_string())?
+}
+
+fn read_workspace_upload_blocking(
+    workspace_root: &Path,
+    raw_path: &str,
+    dest_name: Option<&str>,
+) -> Result<(String, Vec<u8>), String> {
+    if raw_path.is_empty() || raw_path.as_bytes().contains(&0) {
+        return Err("Cannot upload file: path is empty or invalid.".into());
+    }
+    let canonical_root = fs::canonicalize(workspace_root).map_err(|_| {
+        "Cannot upload from host workspace: your workspace folder does not exist.".to_string()
+    })?;
+    let root_meta = fs::metadata(&canonical_root).map_err(|_| {
+        "Cannot upload from host workspace: your workspace folder is not accessible.".to_string()
+    })?;
+    if !root_meta.is_dir() {
+        return Err("Cannot upload from host workspace: your workspace path is not a directory.".into());
+    }
+
+    let candidate = Path::new(raw_path);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canonical_root.join(candidate)
+    };
+    let canonical_file = fs::canonicalize(&resolved).map_err(|_| {
+        format!("Cannot upload '{raw_path}': file not found in your workspace.")
+    })?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return Err(format!(
+            "Cannot upload '{raw_path}': path must be inside your own workspace folder or /files/."
+        ));
+    }
+    let meta = fs::metadata(&canonical_file).map_err(|_| {
+        format!("Cannot upload '{raw_path}': could not read file metadata.")
+    })?;
+    if !meta.is_file() {
+        return Err(format!("Cannot upload '{raw_path}': path is not a regular file."));
+    }
+    if meta.len() > super::MAX_FILE_BYTES as u64 {
+        return Err(format!(
+            "Cannot upload '{raw_path}': file exceeds the {} MB Browser Box limit.",
+            super::MAX_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let name = match dest_name {
+        Some(custom) => {
+            if !super::valid_box_filename(custom) {
+                return Err(format!(
+                    "Cannot stage '{raw_path}': destination file name '{custom}' is not valid for the Browser Box."
+                ));
+            }
+            custom.to_owned()
+        }
+        None => canonical_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| super::valid_box_filename(n))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                format!("Cannot upload '{raw_path}': file name is not valid for the Browser Box.")
+            })?,
+    };
+
+    let mut file = fs::File::open(&canonical_file).map_err(|_| {
+        format!("Cannot upload '{raw_path}': could not open file.")
+    })?;
+    let opened_meta = file.metadata().map_err(|_| {
+        format!("Cannot upload '{raw_path}': could not read file metadata.")
+    })?;
+    if !opened_meta.is_file() {
+        return Err(format!("Cannot upload '{raw_path}': path is not a regular file."));
+    }
+    if opened_meta.len() > super::MAX_FILE_BYTES as u64 {
+        return Err(format!(
+            "Cannot upload '{raw_path}': file exceeds the {} MB Browser Box limit.",
+            super::MAX_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let limit = super::MAX_FILE_BYTES as u64 + 1;
+    let mut bytes = Vec::with_capacity((opened_meta.len() as usize).min(super::MAX_FILE_BYTES));
+    (&mut file)
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|_| format!("Cannot upload '{raw_path}': could not read file."))?;
+    if bytes.len() > super::MAX_FILE_BYTES {
+        return Err(format!(
+            "Cannot upload '{raw_path}': file exceeds the {} MB Browser Box limit.",
+            super::MAX_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok((name, bytes))
+}
+
+fn answer_totp_code(id: &Value, data: &Path, bot: &str, issuer_or_id: Option<&str>) -> Value {
+    let format_labels = |items: &[super::keys::TotpView]| -> String {
+        items
+            .iter()
+            .map(|t| {
+                if t.account.is_empty() {
+                    format!("{} (id: {})", t.issuer, t.id)
+                } else {
+                    format!("{} — {} (id: {})", t.issuer, t.account, t.id)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let text = match super::keys::lookup_totp_code_for_bot(data, bot, issuer_or_id) {
+        Ok(super::keys::TotpLookup::NoneConfigured) => {
+            "No 2FA (TOTP) keys are configured in this Browser Box. Add one in the SwarmHub app under Desktop → Passkeys & 2FA.".to_string()
+        }
+        Ok(super::keys::TotpLookup::Single(c)) => {
+            let who = if c.account.is_empty() {
+                c.issuer
+            } else {
+                format!("{} ({})", c.issuer, c.account)
+            };
+            format!("2FA code for {who}: {} (valid for {}s)", c.code, c.seconds_remaining)
+        }
+        Ok(super::keys::TotpLookup::Multiple(items)) => {
+            format!(
+                "Multiple 2FA keys matched. Call browser_totp_code with issuer_or_id set to one of: {}",
+                format_labels(&items)
+            )
+        }
+        Ok(super::keys::TotpLookup::NotFound(items)) => {
+            format!(
+                "No 2FA key matched that query. Available 2FA keys: {}",
+                format_labels(&items)
+            )
+        }
+        Err(why) => return tool_error(id, &why),
+    };
+    json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
 }
 
 #[cfg(test)]

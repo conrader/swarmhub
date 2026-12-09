@@ -6,6 +6,7 @@ use crate::browser_box::{
     save,
 };
 use serde_json::json;
+use std::io::Write as _;
 use std::sync::Mutex as StdMutex;
 use tokio::{
     io::AsyncWriteExt,
@@ -109,7 +110,8 @@ impl Rig {
     }
     /// Konrad's Chrome connects (a fake extension); keep the receiver for as long as it stays connected.
     fn chrome_connects(&self) -> (u64, tokio::sync::mpsc::UnboundedReceiver<String>) {
-        self.boxes.chrome.connect(None)
+        let (generation, out, _canceled) = self.boxes.chrome.connect(None);
+        (generation, out)
     }
     fn chrome_pauses(&self, generation: u64, paused: bool) {
         self.boxes.chrome.receive(
@@ -210,6 +212,12 @@ async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>
                 json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"x".repeat(LINE_LIMIT + 10)}]}})
             }
             "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"fake_tool"}]}}),
+            "tools/call"
+                if message["params"]["name"] == "browser_file_upload"
+                    && message["params"]["arguments"].get("paths").is_some() =>
+            {
+                json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":message["params"]["arguments"]["paths"].to_string()}]}})
+            }
             "tools/call" => json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":message["params"]["arguments"]["text"]}]}}),
             _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
         };
@@ -469,10 +477,10 @@ async fn the_client_rediscovers_an_endpoint_during_initial_startup() {
     let (resolved, first_attempt) = tokio::sync::oneshot::channel();
     let (_agent, input) = tokio::io::duplex(64);
     let client = tokio::spawn(async move {
-        let resolved = std::cell::Cell::new(Some(resolved));
+        let resolved = std::sync::Mutex::new(Some(resolved));
         run_client_at(|| {
             let socket = socket_path(&client_journal);
-            if let Some(resolved) = resolved.take() {
+            if let Some(resolved) = resolved.lock().unwrap().take() {
                 let _ = resolved.send(socket.as_ref().is_err_and(|why| why.kind() == io::ErrorKind::NotFound));
             }
             socket
@@ -929,7 +937,7 @@ async fn after_the_box_stops_the_next_call_starts_it_and_replays_initialize() {
 
 #[tokio::test]
 async fn a_helper_is_refused() {
-    let r = rig_with(Arc::new(|_| bot_of(Some(crate::bots::Who::Helper))), "").await;
+    let r = rig_with(Arc::new(|_| Err(HELPERS.to_string())), "").await;
     let mut c = r.open().await;
     assert_eq!(c.line().await.as_deref(), Some("{\"refused\":\"Helpers have no browser yet.\"}"));
     assert_eq!(c.line().await, None);
@@ -937,13 +945,10 @@ async fn a_helper_is_refused() {
 
 #[tokio::test]
 async fn an_unknown_launch_is_refused() {
-    let r = rig_with(Arc::new(|_| bot_of(Some(crate::bots::Who::Nobody))), "").await;
+    let r = rig_with(Arc::new(|_| Err(NOT_A_BOT.to_string())), "").await;
     let mut c = r.open().await;
     assert_eq!(c.line().await.as_deref(), Some("{\"refused\":\"This session does not belong to a SwarmHub bot.\"}"));
     assert_eq!(c.line().await, None);
-    let r = rig_with(Arc::new(|_| bot_of(None)), "").await;
-    let mut c = r.open().await;
-    assert_eq!(c.line().await.as_deref(), Some("{\"refused\":\"This session does not belong to a SwarmHub bot.\"}"));
 }
 
 #[tokio::test]
@@ -959,15 +964,20 @@ async fn a_box_that_cannot_start_answers_the_call_with_why() {
     assert_eq!(opened["result"]["capabilities"], json!({"tools":{}}));
     assert_eq!(opened["result"]["serverInfo"]["name"], "browser");
     c.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
-    // With no tool list kept yet, the list needs the box.
+    // Cold tools/list returns KNOWN_TOOLS (+ browser_take_back) immediately without starting the box.
     c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
-    let answer = c.recv().await;
-    let why = answer["error"]["message"].as_str().unwrap();
-    assert!(why.contains("Cannot connect to the Docker daemon"), "{answer}");
-    assert_eq!(answer, json!({"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":why}}));
+    let listed = c.recv().await;
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"browser_navigate"), "{names:?}");
+    assert!(names.contains(&"browser_take_back"), "{names:?}");
+    assert_eq!(r.runs("relay-broken"), 0);
+    // The first tools/call starts the box and surfaces Docker errors when Docker is unavailable.
     c.send(call(3, "browser_navigate", "x")).await;
+    let answer = c.recv().await;
+    let why = answer["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(why.contains("Cannot connect to the Docker daemon"), "{answer}");
     assert_eq!(
-        c.recv().await,
+        answer,
         json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":why}],"isError":true}})
     );
 }
@@ -1004,7 +1014,7 @@ async fn the_client_swallows_ok_and_prints_only_relayed_lines() {
     assert_eq!(reply["id"], 1);
     assert_eq!(text.lines().count(), 1, "{text}");
 
-    let r = rig_with(Arc::new(|_| bot_of(Some(crate::bots::Who::Helper))), "").await;
+    let r = rig_with(Arc::new(|_| Err(HELPERS.to_string())), "").await;
     let socket = r.socket.clone();
     let (_agent, input) = tokio::io::duplex(64);
     let mut output = Vec::new();
@@ -1049,13 +1059,23 @@ async fn opening_a_session_starts_no_box_until_the_first_call() {
 }
 
 #[tokio::test]
-async fn the_first_tool_list_starts_the_box_and_is_kept_for_later_sessions() {
+async fn cold_tool_list_skips_box_and_live_tool_list_is_kept_for_later_sessions() {
     let r = rig("relay-keep").await;
     let mut c = r.open().await;
     c.start().await;
+    // Cold tools/list returns KNOWN_TOOLS immediately without starting the box.
     c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
-    assert_eq!(c.recv().await["result"]["tools"][0]["name"], "fake_tool");
+    let listed = c.recv().await;
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"browser_navigate"), "{names:?}");
+    assert!(names.contains(&"browser_take_back"), "{names:?}");
+    assert_eq!(r.runs("relay-keep"), 0);
+    // The first tools/call starts the box; a tools/list on the live box caches its result.
+    c.send(call(3, "browser_navigate", "go")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "go");
     assert_eq!(r.runs("relay-keep"), 1);
+    c.send(json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})).await;
+    assert_eq!(c.recv().await["result"]["tools"][0]["name"], "fake_tool");
     let mut later = r.open().await;
     later.start().await;
     later.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
@@ -1066,6 +1086,45 @@ async fn the_first_tool_list_starts_the_box_and_is_kept_for_later_sessions() {
     assert_eq!(opened["result"]["serverInfo"]["name"], "fake");
     assert_eq!(opened["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(r.seen().iter().filter(|m| *m == "tools/list").count(), 1);
+}
+
+#[tokio::test]
+async fn cold_mcp_discovery_requests_return_empty_without_starting_box_or_chrome() {
+    let r = rig("relay-cold-discovery").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let tools = c.recv().await;
+    assert_eq!(tools["id"], 2);
+    assert!(tools["result"]["tools"].as_array().is_some_and(|a| !a.is_empty()));
+
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"resources/list"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":3,"result":{"resources":[]}}));
+
+    c.send(json!({"jsonrpc":"2.0","id":4,"method":"resources/templates/list"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":4,"result":{"resourceTemplates":[]}}));
+
+    c.send(json!({"jsonrpc":"2.0","id":5,"method":"prompts/list"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":5,"result":{"prompts":[]}}));
+
+    c.send(json!({"jsonrpc":"2.0","id":6,"method":"logging/setLevel","params":{"level":"info"}})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":6,"error":{"code":-32601,"message":"Method not found"}}));
+
+    c.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":6}})).await;
+    c.send(json!({"jsonrpc":"2.0","id":7,"method":"ping"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":7,"result":{}}));
+
+    assert_eq!(r.runs("relay-cold-discovery"), 0);
+    assert_eq!(r.chrome_spawns(), 0);
+    assert_eq!(r.boxes.state(&r.data(), "relay-cold-discovery"), "stopped");
+
+    // Subsequent tools/call still boots the box and connects normally.
+    c.send(call(8, "browser_navigate", "go")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "go");
+    assert_eq!(r.runs("relay-cold-discovery"), 1);
+    assert_eq!(r.chrome_spawns(), 0);
+    assert_eq!(r.boxes.state(&r.data(), "relay-cold-discovery"), "running");
+    assert_eq!(r.seen(), vec!["initialize", "notifications/initialized", "tools/call"]);
 }
 
 #[tokio::test]
@@ -1126,16 +1185,24 @@ async fn one_bots_kept_opening_never_reaches_another_bot() {
     let r = rig_with(lookup, "").await;
     let mut a = r.open_as(&"a".repeat(32)).await;
     a.start().await;
+    a.send(call(1, "browser_navigate", "a")).await;
+    assert_eq!(a.recv().await["result"]["content"][0]["text"], "a");
     a.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
     assert_eq!(a.recv().await["result"]["tools"][0]["name"], "fake_tool");
     assert_eq!(r.runs("relay-bot-a"), 1);
-    // Bot B opens with the plain local answer, and its first list starts its own box.
+    // Bot B opens with the plain local answer, cold tools/list does not start its box, and its first call starts its own box.
     let mut b = r.open_as(&"b".repeat(32)).await;
     b.start().await;
     b.send(json!({"jsonrpc":"2.0","id":5,"method":"initialize","params":{}})).await;
     assert_eq!(b.recv().await["result"]["serverInfo"]["name"], "browser");
     assert_eq!(r.runs("relay-bot-b"), 0);
     b.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let b_listed = b.recv().await;
+    assert!(b_listed["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "browser_navigate"));
+    assert_eq!(r.runs("relay-bot-b"), 0);
+    b.send(call(3, "browser_navigate", "b")).await;
+    assert_eq!(b.recv().await["result"]["content"][0]["text"], "b");
+    b.send(json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})).await;
     assert_eq!(b.recv().await["result"]["tools"][0]["name"], "fake_tool");
     assert_eq!(r.runs("relay-bot-b"), 1);
     assert_eq!(r.seen().iter().filter(|m| *m == "tools/list").count(), 2);
@@ -1208,7 +1275,7 @@ async fn a_call_after_the_bot_was_removed_starts_nothing() {
     assert_eq!(c.recv().await, tool_error(&json!(3), "This bot was removed."));
     assert_eq!(r.runs("relay-removed"), 1);
     let log = fs::read_to_string(r.dir.path().join("log")).unwrap();
-    assert_eq!(log.lines().filter(|l| l.starts_with("volume create")).count(), 1, "{log}");
+    assert_eq!(log.lines().filter(|l| l.starts_with("volume create")).count(), 2, "{log}");
 }
 
 /// One side of a hand-made bridge connection for the client tests.
@@ -1813,16 +1880,8 @@ async fn tools_list_is_the_same_in_both_modes() {
             "{mode:?}: {names:?}"
         );
         assert!(names.contains(&"browser_take_back"), "{mode:?}: {names:?}");
-        assert_eq!(
-            r.chrome_spawns(),
-            usize::from(mode == Mode::Chrome),
-            "{mode:?}"
-        );
-        assert_eq!(
-            r.runs("chrome-tools"),
-            usize::from(mode == Mode::Box),
-            "{mode:?}"
-        );
+        assert_eq!(r.chrome_spawns(), 0, "{mode:?}");
+        assert_eq!(r.runs("chrome-tools"), 0, "{mode:?}");
     }
 }
 
@@ -1861,4 +1920,732 @@ fn only_a_session_path_is_masked() {
     ] {
         assert_eq!(mask_session(line.as_bytes()), line.as_bytes());
     }
+}
+
+fn upload_call(id: u64, paths: &[&str]) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_file_upload",
+            "arguments": { "paths": paths }
+        }
+    })
+}
+
+fn set_test_workspace(r: &Rig, bot: &str) -> PathBuf {
+    let ws_root = r.dir.path().join("workspaces");
+    let bot_ws = ws_root.join(bot);
+    fs::create_dir_all(&bot_ws).unwrap();
+    assert!(
+        r.boxes
+            .workspace_of
+            .set(Arc::new(move |id: &str| Some(ws_root.join(id))))
+            .is_ok()
+    );
+    bot_ws
+}
+
+#[tokio::test]
+async fn upload_files_volume_path_passes_through_without_staging() {
+    let r = rig("relay-upload-vol").await;
+    let _bot_ws = set_test_workspace(&r, "relay-upload-vol");
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(upload_call(2, &["/files/report.pdf"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 2);
+    assert!(reply["result"].get("isError").is_none(), "{reply}");
+    assert_eq!(text_of(&reply), r#"["/files/report.pdf"]"#);
+    let log = fs::read_to_string(r.dir.path().join("log")).unwrap_or_default();
+    assert!(
+        !log.lines().any(|l| l.contains(" -- put ")),
+        "expected no files_op put when path is already in /files/: {log}"
+    );
+}
+
+#[tokio::test]
+async fn upload_stages_workspace_files_for_absolute_and_relative_paths() {
+    let r = rig("relay-upload-ws").await;
+    let bot_ws = set_test_workspace(&r, "relay-upload-ws");
+    let abs_file = bot_ws.join("ceidg.pdf");
+    fs::write(&abs_file, b"%PDF-1.7-abs").unwrap();
+    let sub_dir = bot_ws.join("docs");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(sub_dir.join("invoice.txt"), b"invoice-body").unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+    let abs_str = abs_file.to_str().unwrap();
+    c.send(upload_call(2, &[abs_str, "docs/invoice.txt", "/files/already.png"]))
+        .await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 2);
+    assert!(reply["result"].get("isError").is_none(), "{reply}");
+    assert_eq!(
+        text_of(&reply),
+        r#"["/files/ceidg.pdf","/files/invoice.txt","/files/already.png"]"#
+    );
+
+    assert_eq!(
+        r.boxes
+            .read_file(&r.data(), "relay-upload-ws", "ceidg.pdf")
+            .await
+            .unwrap(),
+        b"%PDF-1.7-abs"
+    );
+    assert_eq!(
+        r.boxes
+            .read_file(&r.data(), "relay-upload-ws", "invoice.txt")
+            .await
+            .unwrap(),
+        b"invoice-body"
+    );
+}
+
+#[tokio::test]
+async fn upload_rejects_paths_outside_bot_workspace() {
+    let r = rig("relay-upload-outside").await;
+    let bot_ws = set_test_workspace(&r, "relay-upload-outside");
+    let other_ws = r.dir.path().join("workspaces").join("other-bot");
+    fs::create_dir_all(&other_ws).unwrap();
+    let other_file = other_ws.join("secret.txt");
+    fs::write(&other_file, b"other-bot-secret").unwrap();
+    // Valid file in own workspace to confirm mixed call stages nothing on failure.
+    fs::write(bot_ws.join("good.txt"), b"ok").unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    let cases = vec![
+        other_file.to_str().unwrap().to_string(),
+        "../other-bot/secret.txt".to_string(),
+        "/etc/passwd".to_string(),
+    ];
+    for (idx, bad_path) in cases.iter().enumerate() {
+        let id = 10 + idx as u64;
+        c.send(upload_call(id, &["good.txt", bad_path])).await;
+        let reply = c.recv().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["isError"], true, "{bad_path}: {reply}");
+    }
+    assert!(
+        !r.seen().contains(&"tools/call".to_string()),
+        "rejected upload must never reach the box: {:?}",
+        r.seen()
+    );
+    let log = fs::read_to_string(r.dir.path().join("log")).unwrap_or_default();
+    assert!(
+        !log.lines().any(|l| l.contains(" -- put ")),
+        "rejected upload must never stage any file: {log}"
+    );
+}
+
+#[tokio::test]
+async fn upload_rejects_symlink_escaping_bot_workspace() {
+    let r = rig("relay-upload-symlink").await;
+    let bot_ws = set_test_workspace(&r, "relay-upload-symlink");
+    let outside = r.dir.path().join("outside-secret.txt");
+    fs::write(&outside, b"top-secret").unwrap();
+    let link = bot_ws.join("escape.txt");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(upload_call(2, &["escape.txt"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("inside your own workspace"), "{reply}");
+
+    c.send(upload_call(3, &[link.to_str().unwrap()])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 3);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+}
+
+#[tokio::test]
+async fn upload_rejects_oversized_file_directory_and_invalid_name() {
+    let r = rig("relay-upload-limits").await;
+    let bot_ws = set_test_workspace(&r, "relay-upload-limits");
+
+    let big = bot_ws.join("huge.bin");
+    let big_file = fs::File::create(&big).unwrap();
+    big_file
+        .set_len(crate::browser_box::MAX_FILE_BYTES as u64 + 1)
+        .unwrap();
+
+    let subdir = bot_ws.join("folder");
+    fs::create_dir_all(&subdir).unwrap();
+
+    let bad_name = bot_ws.join(".swarmhub-tmp-123");
+    fs::write(&bad_name, b"tmp").unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    c.send(upload_call(2, &["huge.bin"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("50 MB"), "{reply}");
+
+    c.send(upload_call(3, &["folder"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("regular file"), "{reply}");
+
+    c.send(upload_call(4, &["."])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("regular file"), "{reply}");
+
+    c.send(upload_call(5, &[".swarmhub-tmp-123"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("not valid"), "{reply}");
+
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+}
+
+#[tokio::test]
+async fn upload_rejects_traversal_in_files_path_non_strings_and_duplicate_basenames() {
+    let r = rig("relay-upload-strict").await;
+    let bot_ws = set_test_workspace(&r, "relay-upload-strict");
+    let dir_a = bot_ws.join("a");
+    let dir_b = bot_ws.join("b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(dir_a.join("dup.pdf"), b"first").unwrap();
+    fs::write(dir_b.join("dup.pdf"), b"second").unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    // Traversal under /files/ is rejected on the host before reaching the box.
+    for (idx, bad) in [
+        "/files/../etc/passwd",
+        "/files/sub/file.pdf",
+        "/files/",
+        "/files/.swarmhub-tmp-1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = 10 + idx as u64;
+        c.send(upload_call(id, &[bad])).await;
+        let reply = c.recv().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["isError"], true, "{bad}: {reply}");
+        assert!(text_of(&reply).contains("invalid /files/ path"), "{reply}");
+    }
+
+    // Non-string entries in paths are rejected rather than forwarded verbatim.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_file_upload",
+            "arguments": { "paths": [123] }
+        }
+    }))
+    .await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 20);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("must be a string"), "{reply}");
+
+    // Two host files with the same basename in one call are rejected rather than overwriting each other.
+    c.send(upload_call(21, &["a/dup.pdf", "b/dup.pdf"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 21);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("same file name"), "{reply}");
+
+    // Collision between a /files/ path and a staged host file with the same basename is also rejected.
+    c.send(upload_call(22, &["/files/dup.pdf", "a/dup.pdf"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 22);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("same file name"), "{reply}");
+
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+    let log = fs::read_to_string(r.dir.path().join("log")).unwrap_or_default();
+    assert!(
+        !log.lines().any(|l| l.contains(" -- put ")),
+        "rejected uploads must not stage anything: {log}"
+    );
+}
+
+fn stage_call(id: u64, path: &str, name: Option<&str>) -> Value {
+    let mut args = json!({ "path": path });
+    if let Some(name) = name {
+        args["name"] = json!(name);
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_stage_file",
+            "arguments": args
+        }
+    })
+}
+
+#[tokio::test]
+async fn stage_file_copies_workspace_file_with_default_and_custom_name() {
+    let r = rig("relay-stage-ok").await;
+    let bot_ws = set_test_workspace(&r, "relay-stage-ok");
+    let sub_dir = bot_ws.join("exports");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let default_src = sub_dir.join("report.pdf");
+    fs::write(&default_src, b"%PDF-1.7-stage-default").unwrap();
+    let custom_src = bot_ws.join("raw-data.txt");
+    fs::write(&custom_src, b"custom-payload-bytes").unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    // Default destination filename (relative path).
+    c.send(stage_call(2, "exports/report.pdf", None)).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 2);
+    assert!(reply["result"].get("isError").is_none(), "{reply}");
+    let body: Value = serde_json::from_str(text_of(&reply)).unwrap();
+    assert_eq!(body["name"], "report.pdf");
+    assert_eq!(body["path"], "/files/report.pdf");
+    assert_eq!(body["size"].as_u64(), Some(b"%PDF-1.7-stage-default".len() as u64));
+    assert!(body["modified_ms"].as_i64().is_some(), "{body}");
+    assert_eq!(
+        r.boxes
+            .read_file(&r.data(), "relay-stage-ok", "report.pdf")
+            .await
+            .unwrap(),
+        b"%PDF-1.7-stage-default"
+    );
+
+    // Custom destination filename (absolute path inside bot workspace).
+    c.send(stage_call(
+        3,
+        custom_src.to_str().unwrap(),
+        Some("invoice-2026.txt"),
+    ))
+    .await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 3);
+    assert!(reply["result"].get("isError").is_none(), "{reply}");
+    let body: Value = serde_json::from_str(text_of(&reply)).unwrap();
+    assert_eq!(body["name"], "invoice-2026.txt");
+    assert_eq!(body["path"], "/files/invoice-2026.txt");
+    assert_eq!(body["size"].as_u64(), Some(b"custom-payload-bytes".len() as u64));
+    assert!(body["modified_ms"].as_i64().is_some(), "{body}");
+    assert_eq!(
+        r.boxes
+            .read_file(&r.data(), "relay-stage-ok", "invoice-2026.txt")
+            .await
+            .unwrap(),
+        b"custom-payload-bytes"
+    );
+
+    // Handled locally in the relay: never forwards tools/call or starts the browser container.
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+    assert_eq!(r.runs("relay-stage-ok"), 0);
+}
+
+#[tokio::test]
+async fn stage_file_rejects_paths_outside_workspace_and_escaping_symlinks() {
+    let r = rig("relay-stage-outside").await;
+    let bot_ws = set_test_workspace(&r, "relay-stage-outside");
+    let other_ws = r.dir.path().join("workspaces").join("other-bot");
+    fs::create_dir_all(&other_ws).unwrap();
+    let other_file = other_ws.join("escape.txt");
+    fs::write(&other_file, b"other-secret").unwrap();
+
+    let outside = r.dir.path().join("outside-secret.txt");
+    fs::write(&outside, b"top-secret").unwrap();
+    let symlink_escape = bot_ws.join("escape-link.txt");
+    std::os::unix::fs::symlink(&outside, &symlink_escape).unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    let cases = vec![
+        "../other-bot/escape.txt".to_string(),
+        other_file.to_str().unwrap().to_string(),
+        "/etc/passwd".to_string(),
+        "escape-link.txt".to_string(),
+        symlink_escape.to_str().unwrap().to_string(),
+    ];
+    for (idx, bad_path) in cases.iter().enumerate() {
+        let id = 10 + idx as u64;
+        c.send(stage_call(id, bad_path, None)).await;
+        let reply = c.recv().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["isError"], true, "{bad_path}: {reply}");
+        assert!(
+            text_of(&reply).contains("inside your own workspace"),
+            "{bad_path}: {reply}"
+        );
+    }
+
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+    let log = fs::read_to_string(r.dir.path().join("log")).unwrap_or_default();
+    assert!(
+        !log.lines().any(|l| l.contains(" -- put ")),
+        "rejected stage calls must never write to /files: {log}"
+    );
+}
+
+#[tokio::test]
+async fn stage_file_rejects_invalid_destination_filenames() {
+    let r = rig("relay-stage-badname").await;
+    let bot_ws = set_test_workspace(&r, "relay-stage-badname");
+    fs::write(bot_ws.join("good.txt"), b"ok").unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    for (idx, bad_name) in [
+        "../bad",
+        "",
+        "   ",
+        "sub/file.txt",
+        r"sub\file.txt",
+        ".",
+        "..",
+        ".swarmhub-tmp-123",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = 20 + idx as u64;
+        c.send(stage_call(id, "good.txt", Some(bad_name))).await;
+        let reply = c.recv().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["isError"], true, "{bad_name:?}: {reply}");
+        assert!(text_of(&reply).contains("not valid"), "{bad_name:?}: {reply}");
+    }
+
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+    let log = fs::read_to_string(r.dir.path().join("log")).unwrap_or_default();
+    assert!(
+        !log.lines().any(|l| l.contains(" -- put ")),
+        "rejected destination names must never write to /files: {log}"
+    );
+}
+
+#[tokio::test]
+async fn stage_file_is_refused_in_chrome_mode_and_listed_in_tools() {
+    let r = rig("relay-stage-chrome").await;
+    let bot_ws = set_test_workspace(&r, "relay-stage-chrome");
+    fs::write(bot_ws.join("doc.txt"), b"hello").unwrap();
+
+    r.set_mode(Mode::Chrome);
+    let _chrome = r.chrome_connects();
+    let mut c = r.open().await;
+    c.start().await;
+
+    c.send(stage_call(2, "doc.txt", None)).await;
+    assert_eq!(c.recv().await, tool_error(&json!(2), NO_STAGE_CHROME));
+    assert_eq!(r.chrome_spawns(), 0);
+    assert_eq!(r.runs("relay-stage-chrome"), 0);
+
+    // Confirm browser_stage_file appears in tools/list from both KNOWN_TOOLS and live responses.
+    let known = with_take_back(serde_json::from_str(KNOWN_TOOLS).unwrap());
+    let known_names: Vec<&str> = known["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        known_names.iter().filter(|&&n| n == STAGE_FILE).count(),
+        1,
+        "{known_names:?}"
+    );
+    let live = with_take_back(json!({"tools":[{"name":"fake_tool"}]}));
+    assert!(
+        live["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == STAGE_FILE),
+        "{live}"
+    );
+}
+
+/// Inserts a helper launch row linked to `parent_key`, optionally marking it as a `--review` helper.
+fn insert_helper(
+    history: &crate::history::History,
+    parent_key: &str,
+    helper_key: &str,
+    name: &str,
+    review: bool,
+) {
+    let db = history.db().unwrap();
+    db.execute(
+        "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms)
+         VALUES (?1,'core',?2,'task','sent','Do browser work',1)",
+        rusqlite::params![helper_key, format!("{name}-helper")],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+         SELECT id,?1,?2,'easy','fixture','small' FROM journal WHERE launch_key=?3",
+        rusqlite::params![parent_key, name, helper_key],
+    )
+    .unwrap();
+    if review {
+        db.execute(
+            "INSERT INTO bot_state (key,value) VALUES (?1,'1')",
+            [format!("review_helper:{helper_key}")],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_state (key,value) VALUES (?1,'fp')",
+            [format!("review_check:{helper_key}")],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_state (key,value) VALUES (?1,'/tmp/review')",
+            [format!("review_dir:{helper_key}")],
+        )
+        .unwrap();
+    }
+}
+
+/// A relay rig wired to a real `testing::journal` with live `lookup_for` and `present` checks.
+async fn rig_with_history(
+    names: &[&str],
+    holder_name: &str,
+) -> (Rig, tempfile::TempDir, crate::history::History, PathBuf) {
+    let (scratch, history) = crate::bots::testing::journal(names);
+    let data = history.file().parent().unwrap().to_path_buf();
+    let dir = tempfile::tempdir().unwrap();
+    let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = door.local_addr().unwrap().port();
+    let bin = fake_cli(dir.path(), port, "");
+    crate::browser_box::lifecycle_tests::fake_cleanup_db(&data);
+    crate::browser_box::runtime::initialize_workspace(&data).unwrap();
+    save(
+        &data,
+        &Settings {
+            enabled: true,
+            rootful_ok: true,
+            daemon: crate::browser_box::runtime::fixture_daemon(),
+            bot: Some(crate::bots::testing::id_of(holder_name)),
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let (kill, killed) = watch::channel(0u64);
+    let release = Arc::new(Notify::new());
+    let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let (seen, asked, release, closed) = (seen.clone(), asked.clone(), release.clone(), closed.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = door.accept().await {
+                tokio::spawn(fake_box(stream, seen.clone(), asked.clone(), killed.clone(), release.clone(), closed.clone()));
+            }
+        });
+    }
+    let boxes = Arc::new(Boxes::with_folders(vec![bin]));
+    let mode = Arc::new(StdMutex::new(Ok(Mode::Box)));
+    let mode_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    boxes.set_present(crate::browser_box::present(history.clone(), data.clone()));
+    assert!(boxes.runtime().await.is_some());
+    let socket = dir.path().join("browser.sock");
+    serve_on(
+        UnixListener::bind(&socket).unwrap(),
+        lookup_for(history.clone(), data.clone()),
+        boxes.clone(),
+        data.clone(),
+    );
+    let rig = Rig {
+        dir,
+        boxes,
+        socket,
+        seen,
+        asked,
+        kill,
+        release,
+        closed,
+        mode,
+        mode_reads,
+    };
+    (rig, scratch, history, data)
+}
+
+#[tokio::test]
+async fn holder_helper_gets_browser_access_routed_to_parent_box() {
+    let (r, _scratch, history, data) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let op_key = crate::bots::testing::session(&history, "Operator", "op-term");
+    let op_id = crate::bots::testing::id_of("Operator");
+    insert_helper(&history, &op_key, "op-helper-key", "browser-task", false);
+
+    assert!(crate::browser_box::browser_for(history.file(), "op-helper-key"));
+
+    let mut c = r.open_as("op-helper-key").await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "via-operator-helper")).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["result"]["content"][0]["text"], "via-operator-helper");
+    assert_eq!(r.boxes.state(&data, &op_id), "running");
+}
+
+#[tokio::test]
+async fn non_holder_helper_is_refused() {
+    let (r, _scratch, history, _data) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let jarvis_key = crate::bots::testing::session(&history, "Jarvis", "jarvis-term");
+    insert_helper(&history, &jarvis_key, "jarvis-helper-key", "other-task", false);
+
+    assert!(!crate::browser_box::browser_for(history.file(), "jarvis-helper-key"));
+
+    let mut c = r.open_as("jarvis-helper-key").await;
+    assert_eq!(
+        c.line().await.as_deref(),
+        Some("{\"refused\":\"Operator holds the Browser Box; hand browser work to Operator.\"}")
+    );
+    assert_eq!(c.line().await, None);
+}
+
+#[tokio::test]
+async fn review_helper_of_holder_is_refused() {
+    let (r, _scratch, history, _data) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let op_key = crate::bots::testing::session(&history, "Operator", "op-term");
+    insert_helper(&history, &op_key, "op-review-key", "review-1", true);
+
+    assert!(!crate::browser_box::browser_for(history.file(), "op-review-key"));
+
+    let mut c = r.open_as("op-review-key").await;
+    assert_eq!(
+        c.line().await.as_deref(),
+        Some("{\"refused\":\"Review helpers do not have browser access.\"}")
+    );
+    assert_eq!(c.line().await, None);
+}
+
+#[tokio::test]
+async fn switching_holder_immediately_revokes_previous_holders_helper() {
+    let (r, _scratch, history, data) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let op_key = crate::bots::testing::session(&history, "Operator", "op-term");
+    insert_helper(&history, &op_key, "op-helper-key", "browser-task", false);
+
+    let mut c = r.open_as("op-helper-key").await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "before-switch")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "before-switch");
+
+    // Switch Browser Box holder away from Operator to Jarvis.
+    crate::browser_box::set_holder(&data, Some(&crate::bots::testing::id_of("Jarvis")), "test").unwrap();
+    assert!(!crate::browser_box::browser_for(history.file(), "op-helper-key"));
+
+    // In-flight helper session is immediately refused on its next tool call.
+    c.send(call(3, "browser_navigate", "after-switch")).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(
+        reply["result"]["content"][0]["text"],
+        "Jarvis holds the Browser Box; hand browser work to Jarvis."
+    );
+    assert_eq!(r.seen().iter().filter(|m| *m == "tools/call").count(), 1);
+
+    // A new relay connection from Operator's helper is refused at handshake.
+    let mut fresh = r.open_as("op-helper-key").await;
+    assert_eq!(
+        fresh.line().await.as_deref(),
+        Some("{\"refused\":\"Jarvis holds the Browser Box; hand browser work to Jarvis.\"}")
+    );
+    assert_eq!(fresh.line().await, None);
+}
+
+#[tokio::test]
+async fn browser_totp_code_mcp_tool_and_secret_redaction() {
+    let r = rig("totp-mcp").await;
+    let mut c = r.open().await;
+    c.start().await;
+
+    // Cold tools/list advertises browser_totp_code alongside browser_take_back.
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let listed = c.recv().await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"browser_totp_code"), "{names:?}");
+
+    // None configured yet.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "browser_totp_code", "arguments": {}}
+    }))
+    .await;
+    let empty = c.recv().await;
+    assert!(empty["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("No 2FA (TOTP) keys are configured"));
+
+    // Add a TOTP key and passkey directly to the workspace store.
+    let totp = super::super::keys::add_totp(
+        &r.data(),
+        "totp-mcp",
+        super::super::keys::TotpDraft {
+            issuer: "GitHub".into(),
+            account: "alice@example.com".into(),
+            secret: "JBSWY3DPEHPK3PXP".into(),
+            digits: 6,
+            period: 30,
+            algorithm: super::super::keys::TotpAlgorithm::Sha1,
+        },
+    )
+    .unwrap();
+    super::super::keys::upsert_passkey(
+        &r.data(),
+        "totp-mcp",
+        super::super::keys::StoredPasskey {
+            id: "cred-1".into(),
+            rp_id: "github.com".into(),
+            user_handle: None,
+            user_name: Some("alice".into()),
+            private_key: "PRIVATE_KEY_NEVER_LEAKS".into(),
+            is_resident_key: true,
+            sign_count: 1,
+            created_at_ms: 1_000,
+            last_used_at_ms: None,
+        },
+    )
+    .unwrap();
+
+    // Bot gets current 6-digit code without seeing raw Base32 secret.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "browser_totp_code", "arguments": {"issuer_or_id": "github"}}
+    }))
+    .await;
+    let code_reply = c.recv().await;
+    let code_text = code_reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(code_text.contains("2FA code for GitHub (alice@example.com): "), "{code_text}");
+    assert!(!code_text.contains("JBSWY3DPEHPK3PXP"), "{code_text}");
+    assert!(!code_text.contains(&totp.id) || code_text.contains("valid for"));
+
+    // Relay also redacts passkey privateKey and TOTP Base32 secret if echoed by a box tool!
+    c.send(call(5, "browser_evaluate", "leak: PRIVATE_KEY_NEVER_LEAKS and JBSWY3DPEHPK3PXP")).await;
+    let redacted = c.recv().await;
+    let text = redacted["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("PRIVATE_KEY_NEVER_LEAKS"), "{text}");
+    assert!(!text.contains("JBSWY3DPEHPK3PXP"), "{text}");
+    assert!(text.contains("••••"), "{text}");
 }

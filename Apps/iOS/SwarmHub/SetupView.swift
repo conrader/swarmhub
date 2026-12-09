@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Where the workspace server is and its access token. The token is kept in this iPhone's Keychain.
 struct SetupView: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
     @State private var address = ""
     @State private var token = ""
     @State private var problem: String?

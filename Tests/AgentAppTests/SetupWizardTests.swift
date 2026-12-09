@@ -18,6 +18,10 @@ private let programOne = HerdrProgram(template: "one", name: "Program One", take
 private let programTwo = HerdrProgram(template: "two", name: "Program Two", takesModel: true, models: [model("other-model")])
 private let serverOffer = HerdrOffer(programs: [programOne, programTwo], running: ["someone-abc123"])
 
+private let readyWizardAIs = serverOffer.programs.map {
+    HerdrAIRow(id: $0.template, name: $0.name, template: $0.template, state: .signedIn)
+}
+
 /// Continue on Connect, then on "Your AIs" with every program the server offers signed in.
 private func throughAIs(_ flow: inout SetupFlow) {
     flow.apply(.advance)
@@ -47,6 +51,8 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(flow.step == .mainBot && flow.readsSavedServer && flow.canGoBack && !flow.mainBotReady && flow.herdr == HerdrServerDraft(server: boxServer))
     let jarvis = HerdrSetupBot(id: UUID(), name: "Jarvis", isMain: true, template: "one"), research = HerdrSetupBot(id: UUID(), name: "Research", isMain: false)
     flow.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: serverOffer), bots: [jarvis, research]))
+    #expect(!flow.mainBotReady)
+    flow.apply(.aiRows(serverOffer.programs.map { HerdrAIRow(id: $0.template, name: $0.name, template: $0.template, state: .signedIn) }))
     #expect(flow.step == .mainBot && !flow.readsSavedServer && flow.keptMainBot == jarvis && flow.mainBotName == "Jarvis" && flow.mainBotReady, "its main bot stays unless the person says otherwise")
     #expect(flow.moreChoices == [programTwo], "the kept bot's program needs no second bot")
     flow.mainBot.keep = research.id; #expect(flow.keptMainBot == research && flow.moreChoices == [programTwo], "a bot with no program of its own starts from the server's first")
@@ -79,12 +85,12 @@ private func throughAIs(_ flow: inout SetupFlow) {
     let server = try #require(draft.server(id: store.setupHerdrID(for: draft)))
     var main = HerdrMainBotDraft(); main.begin(offer: serverOffer, bots: [])
     main.name = " Ada "; main.instructions = "You run my projects."; main.avatar = .mark(shape: "star", colour: "blue"); main.model = "second-model"
-    #expect(throws: AppStore.SetupCommitError.notTested) { try store.commitSetupWizard(server: nil, key: nil, main: main, more: [], offer: serverOffer) }
+    #expect(throws: AppStore.SetupCommitError.notTested) { try store.commitSetupWizard(server: nil, key: nil, main: main, more: [], offer: serverOffer, aiRows: readyWizardAIs) }
     var unnamed = main; unnamed.name = " "
-    #expect(throws: AppStore.SetupCommitError.nothingChosen) { try store.commitSetupWizard(server: server, key: nil, main: unnamed, more: [], offer: serverOffer) }
+    #expect(throws: AppStore.SetupCommitError.nothingChosen) { try store.commitSetupWizard(server: server, key: nil, main: unnamed, more: [], offer: serverOffer, aiRows: readyWizardAIs) }
     #expect(store.bots.count == 1 && store.defaults.string(forKey: HerdrServer.listKey) == nil, "a refused commit leaves nothing behind")
 
-    let ada = try store.commitSetupWizard(server: server, key: "read-from-server", main: main, more: [programTwo], offer: serverOffer)
+    let ada = try store.commitSetupWizard(server: server, key: "read-from-server", main: main, more: [programTwo], offer: serverOffer, aiRows: readyWizardAIs)
     #expect(ada.name == "Ada" && ada.persona == "You run my projects." && ada.backend == .herdr && ada.avatarMark == AvatarMark(shape: "star", colour: "blue"))
     #expect(store.createsHerdrBots(ada) && store.herdrMainBot(on: server) === ada && store.herdrSteers(ada), "it is the server's main bot, and steers like every Herdr bot")
     #expect(store.herdrTemplate(for: ada) == "one" && store.herdrModel(for: ada) == "second-model")
@@ -94,7 +100,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(store.herdrServers == [server] && keys.key(for: "herdr") == "read-from-server" && FirstRun.state(store.defaults) == .done)
     #expect(store.herdrLanding?.bot == ada.id && store.herdrFirstReplyHint(for: ada) == WizardCopy.firstReply("Ada"), "no agent runs for it yet, so the first reply takes longer")
     #expect(!FirstRun.needsWizard(defaults: store.defaults, bots: store.bots) && store.wizardStart().step == .mainBot && !store.setupAddsServer, "set up: one server, so the wizard opens on it and never adds another")
-    #expect(throws: AppStore.SetupCommitError.nothingChosen) { try store.commitSetupWizard(server: server, key: nil, main: main, more: [], offer: serverOffer) }
+    #expect(throws: AppStore.SetupCommitError.nothingChosen) { try store.commitSetupWizard(server: server, key: nil, main: main, more: [], offer: serverOffer, aiRows: readyWizardAIs) }
     #expect(store.bots.count == 2, "the same button twice makes no second main bot")
     ada.messages.append(ChatMessage(role: .user, content: "hi")); #expect(store.herdrFirstReplyHint(for: ada) == nil, "the line is gone with the first message")
     #expect(store.setupHerdrID(for: draft) == "default", "the same place again updates its server")
@@ -104,15 +110,15 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(bots.map(\.name) == ["Ada", "Program Two"] && bots.map(\.isMain) == [true, false] && bots.map(\.template) == ["one", "two"])
     var again = HerdrMainBotDraft(); again.begin(offer: serverOffer, bots: bots)
     #expect(again.keep == ada.id)
-    #expect(try store.commitSetupWizard(server: server, key: nil, main: again, more: [], offer: serverOffer) === ada && store.bots.count == 2 && store.createsHerdrBots(ada))
+    #expect(try store.commitSetupWizard(server: server, key: nil, main: again, more: [], offer: serverOffer, aiRows: readyWizardAIs) === ada && store.bots.count == 2 && store.createsHerdrBots(ada))
     // Another bot of the server takes the role; the main bot before it loses it, so there is one per server.
     again.keep = two.id
     let running = HerdrOffer(programs: serverOffer.programs, running: [HerdrBackend.agentName(botName: two.name, botID: two.id)])
-    #expect(try store.commitSetupWizard(server: server, key: nil, main: again, more: [], offer: running) === two && store.createsHerdrBots(two) && !store.createsHerdrBots(ada))
+    #expect(try store.commitSetupWizard(server: server, key: nil, main: again, more: [], offer: running, aiRows: readyWizardAIs) === two && store.createsHerdrBots(two) && !store.createsHerdrBots(ada))
     #expect(store.herdrLanding == nil, "its agent already runs, so the chat is not marked for the line about a slower first reply")
     // A new main bot beside them.
     var third = HerdrMainBotDraft(); third.begin(offer: serverOffer, bots: store.setupHerdrBots(on: server)); third.keep = nil; third.name = "Grace"
-    let grace = try store.commitSetupWizard(server: server, key: nil, main: third, more: [], offer: serverOffer)
+    let grace = try store.commitSetupWizard(server: server, key: nil, main: third, more: [], offer: serverOffer, aiRows: readyWizardAIs)
     #expect(store.bots.first === grace && store.herdrMainBot(on: server) === grace && !store.createsHerdrBots(two) && grace.persona == Bot.defaultPersona && store.herdrModel(for: grace) == HerdrModelChoice.recommended)
 }
 
@@ -253,6 +259,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
     flow.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: offer)))
     #expect(flow.herdrReady && flow.moreChosen.isEmpty)
     #expect(flow.mainBot.template == "cc" && flow.mainBot.model == HerdrModelChoice.recommended)
+    throughAIs(&flow)
     flow.selectMainProgram(codex)
     #expect(flow.mainBot.template == "cx" && flow.moreChosen.isEmpty)
     flow.selectMainProgram(claude)
@@ -260,7 +267,8 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(HerdrModelChoice.suggested(program: "Codex", offered: codex.models)?.id == "gpt-sol")
     #expect(HerdrModelChoice.suggested(program: "OpenCode", offered: [model("openrouter/qwen/example")]) == nil)
     flow.mainBot.model = "opus"
-    throughAIs(&flow)
+    flow.apply(.back)
+    flow.apply(.advance)
     #expect(flow.step == .mainBot && flow.mainBot.model == "opus", "a signed-in AI the person chose keeps its model")
 }
 
@@ -270,4 +278,43 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(HerdrModelChoice.apiModelID("custom/qwen-coder") == "custom/qwen-coder")
     #expect(HerdrModelChoice.apiModelID("model without provider") == nil)
     #expect(HerdrModelChoice.apiModelID("openrouter/") == nil)
+}
+
+@Test @MainActor func theWizardSaveRejectsUnavailableAssignmentsBeforeWriting() throws {
+    let store = wizardStore()
+    let server = boxServer
+    var main = HerdrMainBotDraft()
+    main.begin(offer: serverOffer, bots: [])
+    main.name = "Ada"
+    var signedOut = readyWizardAIs[0]
+    signedOut.state = .signedOut(canSignIn: true)
+    var failed = readyWizardAIs[1]
+    failed.state = .failed("Account lookup failed.")
+
+    #expect(throws: AppStore.SetupCommitError.nothingChosen) {
+        try store.commitSetupWizard(server: server, key: "key", main: main, more: [],
+                                    offer: serverOffer, aiRows: [signedOut, readyWizardAIs[1]])
+    }
+    #expect(throws: AppStore.SetupCommitError.nothingChosen) {
+        try store.commitSetupWizard(server: server, key: "key", main: main, more: [programTwo],
+                                    offer: serverOffer, aiRows: [readyWizardAIs[0], failed])
+    }
+    #expect(store.bots.isEmpty && store.defaults.string(forKey: HerdrServer.listKey) == nil)
+
+    let imported = Bot(name: "Imported", backend: .herdr)
+    imported.grokSourceID = "source"
+    store.bots = [imported]
+    main.keep = imported.id
+    #expect(throws: AppStore.SetupCommitError.nothingChosen) {
+        try store.commitSetupWizard(server: server, key: "key", main: main, more: [],
+                                    offer: serverOffer, aiRows: [signedOut, readyWizardAIs[1]])
+    }
+    #expect(store.defaults.string(forKey: HerdrServer.listKey) == nil)
+
+    let retained = try store.commitSetupWizard(server: server, key: nil, main: main, more: [],
+                                               offer: serverOffer, aiRows: readyWizardAIs)
+    #expect(retained === imported && store.herdrTemplate(for: retained) == programOne.template)
+    let kept = try store.commitSetupWizard(server: server, key: nil, main: main, more: [],
+                                           offer: serverOffer, aiRows: [signedOut, readyWizardAIs[1]])
+    #expect(kept === imported && store.bots.count == 1)
 }

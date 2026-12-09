@@ -44,6 +44,8 @@ pub(super) struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) model_label: Option<String>,
     difficulty: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) is_review: bool,
     task: String,
     /// A follow-up assignment. The original task stays available to existing clients.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,8 +62,10 @@ pub(super) struct View {
     state: String,
     status: Option<core::Status>,
     reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
     /// Whether a reply was saved after its latest task.
-    answered: bool,
+    pub(super) answered: bool,
     /// The latest saved reply; `/api/history/{core}/{address}/{created_ms}` has every reply in full.
     reply: Option<SavedReply>,
     #[serde(skip)]
@@ -142,12 +146,27 @@ impl View {
             } else {
                 "ended"
             };
-            return if self.answered {
-                format!("{ended}, answered")
-            } else if self.reply.is_some() {
-                format!("{ended} without an answer to its latest task")
+            if self.answered {
+                return format!("{ended}, answered");
+            }
+            let mut details = Vec::new();
+            if ended == "ended"
+                && let Some(reason) = self.reason.as_deref().map(str::trim).filter(|r| !r.is_empty())
+            {
+                details.push(format!("reason: {reason}"));
+            }
+            if let Some(code) = self.exit_code {
+                details.push(format!("exit code: {code}"));
+            }
+            let why = if details.is_empty() {
+                String::new()
             } else {
-                format!("{ended} without an answer")
+                format!(" ({})", details.join(", "))
+            };
+            return if self.reply.is_some() {
+                format!("{ended}{why} without an answer to its latest task")
+            } else {
+                format!("{ended}{why} without an answer")
             };
         }
         match self.status_word() {
@@ -205,6 +224,7 @@ pub(super) struct Wanted<'a> {
     pub(super) model: &'a str,
     pub(super) runtime: &'a str,
     pub(super) task: &'a str,
+    pub(super) review_check: Option<(&'a str, &'a str)>,
 }
 
 /// Counts this agent's running helpers and records one more, in one transaction. `live` holds the launch keys of
@@ -233,8 +253,10 @@ pub(super) fn admit(
     if let Err(refusal) = policy.admit(running.len()) {
         return Ok(Err(refusal));
     }
+    let is_review = wanted.review_check.is_some();
     let name = match wanted.name {
         Some(name) => name.to_owned(),
+        None if is_review => format!("review-{}", mine.len() + 1),
         None => format!("{}-{}", wanted.difficulty.name(), mine.len() + 1),
     };
     if running.contains(&name.as_str()) {
@@ -247,23 +269,33 @@ pub(super) fn admit(
     if !core::valid_name(&terminal) {
         return Ok(Err("Choose a shorter helper name.".into()));
     }
+    let at = now();
     let (record, key): (i64, String) = tx.query_row(
         "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms,launch_runtime,launch_template,launch_tool_review)
          VALUES (lower(hex(randomblob(16))),?1,?2,'task','pending',?3,?4,?5,?6,?7) RETURNING id,launch_key",
-        params![wanted.core, terminal, wanted.task, now(), wanted.runtime, wanted.template, wanted.review_every_tool],
+        params![wanted.core, terminal, wanted.task, at, wanted.runtime, wanted.template, wanted.review_every_tool],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     tx.execute(
-        "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model) VALUES (?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model,is_review) VALUES (?1,?2,?3,?4,?5,?6,?7)",
         params![
             record,
             wanted.parent_key,
             name,
             wanted.difficulty.name(),
             wanted.template,
-            wanted.model
+            wanted.model,
+            i64::from(is_review)
         ],
     )?;
+    if let Some((fingerprint, folder)) = wanted.review_check {
+        super::save_check(&tx, &key, fingerprint, folder)?;
+    } else {
+        // Zero-token automatic todo tracking for non-review helpers; never abort helper admission on tracking failure.
+        if let Err(err) = crate::bots::todos::on_helper_started(&tx, wanted.parent_key, record, &name, wanted.task, at) {
+            eprintln!("swarmhub-herdr: helper todo tracking failed: {err}");
+        }
+    }
     tx.commit()?;
     Ok(Ok(Admitted {
         record,
@@ -282,6 +314,40 @@ pub(super) fn views(
     reply_chars: usize,
     recent_launches: usize,
 ) -> Result<Vec<View>, StoreError> {
+    views_scoped(history, core_id, parent_key, None, agents, reply_chars, recent_launches)
+}
+
+/// Like `views`, plus recent helpers started by any session of the same bot (`bot_agent`) on this Core,
+/// ordered newest first so a rotated bot can still list and read helpers from its earlier sessions.
+pub(super) fn views_for_bot(
+    history: &History,
+    core_id: &str,
+    parent_key: &str,
+    bot_agent: &str,
+    agents: &[Terminal],
+    reply_chars: usize,
+    recent_launches: usize,
+) -> Result<Vec<View>, StoreError> {
+    views_scoped(
+        history,
+        core_id,
+        parent_key,
+        Some(bot_agent),
+        agents,
+        reply_chars,
+        recent_launches,
+    )
+}
+
+fn views_scoped(
+    history: &History,
+    core_id: &str,
+    parent_key: &str,
+    bot_agent: Option<&str>,
+    agents: &[Terminal],
+    reply_chars: usize,
+    recent_launches: usize,
+) -> Result<Vec<View>, StoreError> {
     let db = history.db()?;
     let live_keys: Vec<_> = agents
         .iter()
@@ -290,24 +356,33 @@ pub(super) fn views(
         .collect();
     let live_keys = serde_json::to_string(&live_keys).map_err(|_| StoreError)?;
     let mut rows = db.prepare(
-        "WITH recent AS (
+        "WITH owners AS (
              SELECT h.launch FROM helpers h JOIN journal j ON j.id=h.launch
-             WHERE h.parent_key=?1 AND j.core_id=?2 AND
+             WHERE j.core_id=?2 AND (
+                 h.parent_key=?1
+                 OR (?6 IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM journal p
+                     WHERE p.launch_key=h.parent_key AND p.agent=?6 AND p.core_id=?2
+                 ))
+             )
+         ), recent AS (
+             SELECT h.launch FROM helpers h JOIN journal j ON j.id=h.launch
+             WHERE h.launch IN (SELECT launch FROM owners) AND
                  (?3!=0 OR (j.address IS NOT NULL AND j.created_ms IS NOT NULL
                      AND j.launch_key NOT IN (SELECT value FROM json_each(?4))))
              ORDER BY h.launch DESC LIMIT CASE WHEN ?3=0 THEN ?5 ELSE ?3 END
          ), last_answer AS (
              SELECT h.launch FROM helpers h JOIN journal j ON j.id=h.launch
              JOIN journal r ON r.id=(SELECT max(id) FROM journal WHERE reply_for=j.launch_key AND kind='reply')
-             WHERE ?3=0 AND h.parent_key=?1 AND j.core_id=?2 AND r.id>coalesce((
+             WHERE ?3=0 AND h.launch IN (SELECT launch FROM owners) AND r.id>coalesce((
                  SELECT max(t.id) FROM journal t WHERE t.kind='task' AND t.core_id=j.core_id
                  AND t.address=j.address AND t.created_ms=j.created_ms),j.id)
              ORDER BY r.id DESC LIMIT 1
          )
          SELECT j.id,j.launch_key,j.address,j.created_ms,j.agent,j.text,j.at_ms,j.state,
-                h.name,h.difficulty,h.template,h.model,j.detail
+                h.name,h.difficulty,h.template,h.model,j.detail,h.is_review
          FROM helpers h JOIN journal j ON j.id=h.launch
-         WHERE h.parent_key=?1 AND j.core_id=?2 AND h.launch IN (
+         WHERE h.launch IN (SELECT launch FROM owners) AND h.launch IN (
              SELECT launch FROM recent UNION SELECT launch FROM last_answer
              UNION SELECT id FROM journal WHERE launch_key IN (SELECT value FROM json_each(?4))
          ) ORDER BY h.launch DESC",
@@ -328,7 +403,14 @@ pub(super) fn views(
          FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id DESC LIMIT 1",
     )?;
     let mut helpers = Vec::new();
-    let mut found = rows.query(params![parent_key, core_id, recent_launches as i64, live_keys, RECENT_LAUNCHES as i64])?;
+    let mut found = rows.query(params![
+        parent_key,
+        core_id,
+        recent_launches as i64,
+        live_keys,
+        RECENT_LAUNCHES as i64,
+        bot_agent,
+    ])?;
     while let Some(row) = found.next()? {
         let launch: i64 = row.get(0)?;
         let key: String = row.get(1)?;
@@ -383,6 +465,7 @@ pub(super) fn views(
             model: row.get(11)?,
             model_label: None,
             difficulty: row.get(9)?,
+            is_review: row.get::<_, i64>(13)? != 0,
             task: row.get(5)?,
             current_task,
             open_task: None,
@@ -392,6 +475,7 @@ pub(super) fn views(
             state,
             status: terminal.and_then(|terminal| terminal.status.clone()),
             reason: terminal.and_then(|terminal| terminal.reason.clone()),
+            exit_code: terminal.and_then(|terminal| terminal.exit_code),
             answered,
             reply: reply.map(|(reply, _)| reply),
             delivered: task_state != "not_sent",
@@ -504,21 +588,91 @@ pub(super) fn any(history: &History) -> Result<bool, StoreError> {
         .query_row("SELECT EXISTS(SELECT 1 FROM helpers)", [], |row| row.get(0))?)
 }
 
+/// Ended helpers in `agents` whose latest task has no saved reply after it, with that task's id.
+pub(super) fn ended_unanswered<'a>(
+    history: &History,
+    core_id: &str,
+    agents: &'a [Terminal],
+) -> Result<Vec<(&'a Terminal, i64)>, StoreError> {
+    let db = history.db()?;
+    let mut helper = db.prepare_cached(
+        "SELECT j.id FROM helpers h JOIN journal j ON j.id=h.launch
+         WHERE j.launch_key=?1 AND j.core_id=?2",
+    )?;
+    let mut latest_task = db.prepare_cached(
+        "SELECT id FROM journal
+         WHERE kind='task' AND (id=?1 OR (core_id=?2 AND address=?3 AND created_ms=?4))
+         ORDER BY id DESC LIMIT 1",
+    )?;
+    let mut answered = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2)",
+    )?;
+    let mut ended = Vec::new();
+    for agent in agents {
+        if agent.state == "live" {
+            continue;
+        }
+        let Some(key) = agent.launch_key() else {
+            continue;
+        };
+        let Some(launch): Option<i64> = helper
+            .query_row(params![key, core_id], |row| row.get(0))
+            .optional()?
+        else {
+            continue;
+        };
+        let Some(task): Option<i64> = latest_task
+            .query_row(
+                params![launch, core_id, agent.address, agent.created_ms],
+                |row| row.get(0),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        let has_reply: bool = answered
+            .query_row(params![key, task], |row| row.get(0))
+            .optional()?
+            .unwrap_or(false);
+        if !has_reply {
+            ended.push((agent, task));
+        }
+    }
+    Ok(ended)
+}
+
+/// A live helper selected by `overdue` as ready to stop.
+pub(super) struct Overdue<'a> {
+    pub(super) terminal: &'a Terminal,
+    /// When the helper went unanswered past its limit: `(task_id, is_hard)`.
+    /// `None` when it answered past `stop_after_seconds`.
+    pub(super) unanswered_task: Option<(i64, bool)>,
+    /// Whether this helper is an Antigravity CLI launch.
+    pub(super) antigravity: bool,
+    /// Whether the latest task has already exceeded the unanswered time limit
+    /// (`stop_unanswered_after_seconds` / `stop_unanswered_hard_after_seconds`).
+    pub(super) past_unanswered_limit: bool,
+}
+
 /// The running helpers among `agents` whose time is up: the ones to stop. One that answered its latest task
-/// before `answered_before_ms` and is not working again; or one that was given its latest task before
-/// `asked_before_ms` (the second time for a hard helper) and has not answered it, whether it is stuck at a prompt or still working. A follow-up is a
-/// new task, so both times count again from it. With each, the task it went unanswered on and whether it is a hard
-/// helper, if that is why.
+/// before `answered_before_ms` and is not working again (including active tool activity in `drafts`); or one that
+/// was given its latest task before `asked_before_ms` (the second time for a hard helper) and has not answered it,
+/// whether it is stuck at a prompt or still working. A follow-up is a new task, so both times count again from it.
 pub(super) fn overdue<'a>(
     history: &History,
     core_id: &str,
     agents: &'a [Terminal],
+    drafts: &crate::live_reply::Drafts,
     answered_before_ms: i64,
     asked_before_ms: (i64, i64),
-) -> Result<Vec<(&'a Terminal, Option<(i64, bool)>)>, StoreError> {
+) -> Result<Vec<Overdue<'a>>, StoreError> {
     let db = history.db()?;
     let mut helper = db.prepare_cached(
-        "SELECT j.id,h.difficulty='hard' FROM helpers h JOIN journal j ON j.id=h.launch
+        "SELECT j.id,
+                h.difficulty='hard',
+                coalesce(json_extract(CASE WHEN json_valid(j.launch_runtime) THEN j.launch_runtime END, '$.harness')='Antigravity CLI', 0)
+                    OR lower(h.template) LIKE '%antigravity%'
+         FROM helpers h JOIN journal j ON j.id=h.launch
          WHERE j.launch_key=?1 AND j.core_id=?2",
     )?;
     let mut latest_task = db.prepare_cached(
@@ -535,12 +689,18 @@ pub(super) fn overdue<'a>(
         let Some(key) = agent.launch_key().filter(|_| agent.require_live().is_ok()) else {
             continue;
         };
-        let launch: Option<(i64, bool)> = helper
-            .query_row(params![key, core_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        let launch: Option<(i64, bool, bool)> = helper
+            .query_row(params![key, core_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .optional()?;
-        let Some((launch, hard)) = launch else {
+        let Some((launch, hard, db_antigravity)) = launch else {
             continue;
         };
+        let antigravity = db_antigravity
+            || agent.status.as_ref().is_some_and(|s| s.app == "antigravity")
+            || agent
+                .template
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("antigravity"));
         let asked_before_ms = if hard { asked_before_ms.1 } else { asked_before_ms.0 };
         let (task, asked_ms): (i64, i64) = latest_task.query_row(
             params![launch, core_id, agent.address, agent.created_ms],
@@ -549,17 +709,123 @@ pub(super) fn overdue<'a>(
         let answered_ms: Option<i64> = answer
             .query_row(params![key, task], |row| row.get(0))
             .optional()?;
+        let past_unanswered_limit = asked_ms <= asked_before_ms;
+        let active_tool = match drafts.helper_activity(key, asked_ms) {
+            Ok(activity) => activity.is_some_and(|activity| activity.running),
+            Err(error) => {
+                eprintln!("Could not check helper draft activity for {key}: {error:?}");
+                false
+            }
+        };
         let working = agent
             .status
             .as_ref()
-            .is_some_and(|status| status.state == "working");
+            .is_some_and(|status| status.state == "working")
+            || active_tool;
         match answered_ms {
-            Some(answered_ms) if !working && answered_ms <= answered_before_ms => due.push((agent, None)),
-            None if asked_ms <= asked_before_ms => due.push((agent, Some((task, hard)))),
+            Some(answered_ms) if !working && answered_ms <= answered_before_ms => due.push(Overdue {
+                terminal: agent,
+                unanswered_task: None,
+                antigravity,
+                past_unanswered_limit,
+            }),
+            Some(_) if active_tool && past_unanswered_limit => due.push(Overdue {
+                terminal: agent,
+                unanswered_task: None,
+                antigravity,
+                past_unanswered_limit,
+            }),
+            None if past_unanswered_limit => due.push(Overdue {
+                terminal: agent,
+                unanswered_task: Some((task, hard)),
+                antigravity,
+                past_unanswered_limit,
+            }),
             _ => {}
         }
     }
     Ok(due)
+}
+
+/// A live unanswered Antigravity helper eligible for budget/polling guardrails.
+pub(super) struct LiveUnansweredAntigravity<'a> {
+    pub(super) terminal: &'a Terminal,
+    pub(super) key: &'a str,
+    pub(super) task: i64,
+    pub(super) conversation_id: Option<String>,
+    pub(super) session_usage_ctx: Option<i64>,
+}
+
+/// Returns live unanswered Antigravity helpers among `agents`, along with their bound
+/// conversation ID and last reported `session_usage.context_tokens` (if any).
+pub(super) fn live_unanswered_antigravity<'a>(
+    history: &History,
+    core_id: &str,
+    agents: &'a [Terminal],
+) -> Result<Vec<LiveUnansweredAntigravity<'a>>, StoreError> {
+    let db = history.db()?;
+    let mut helper = db.prepare_cached(
+        "SELECT j.id,
+                coalesce(
+                    coalesce(json_extract(CASE WHEN json_valid(j.launch_runtime) THEN j.launch_runtime END, '$.harness')='Antigravity CLI', 0)
+                        OR lower(h.template) LIKE '%antigravity%',
+                    0
+                ),
+                coalesce(s.conversation, j.usage_thread),
+                json_extract(CASE WHEN json_valid(j.session_usage) THEN j.session_usage END, '$.context_tokens')
+         FROM helpers h
+         JOIN journal j ON j.id=h.launch
+         LEFT JOIN antigravity_sessions s ON s.launch=j.id
+         WHERE j.launch_key=?1 AND j.core_id=?2",
+    )?;
+    let mut latest_task = db.prepare_cached(
+        "SELECT id FROM journal
+         WHERE kind='task' AND (id=?1 OR (core_id=?2 AND address=?3 AND created_ms=?4))
+         ORDER BY id DESC LIMIT 1",
+    )?;
+    let mut has_reply = db.prepare_cached(
+        "SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 LIMIT 1",
+    )?;
+    let mut out = Vec::new();
+    for agent in agents {
+        let Some(key) = agent.launch_key().filter(|_| agent.require_live().is_ok()) else {
+            continue;
+        };
+        let row: Option<(i64, bool, Option<String>, Option<i64>)> = helper
+            .query_row(params![key, core_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let Some((launch, db_antigravity, conversation_id, session_usage_ctx)) = row else {
+            continue;
+        };
+        let antigravity = db_antigravity
+            || agent.status.as_ref().is_some_and(|s| s.app == "antigravity")
+            || agent
+                .template
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("antigravity"));
+        if !antigravity {
+            continue;
+        }
+        let task: i64 = latest_task.query_row(
+            params![launch, core_id, agent.address, agent.created_ms],
+            |r| r.get(0),
+        )?;
+        let answered: Option<i64> = has_reply
+            .query_row(params![key, task], |r| r.get(0))
+            .optional()?;
+        if answered.is_none() {
+            out.push(LiveUnansweredAntigravity {
+                terminal: agent,
+                key,
+                task,
+                conversation_id,
+                session_usage_ctx,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// `helper list` for the agent: the running helpers, then the names of ended ones whose answers it can still read.
@@ -578,10 +844,11 @@ pub(super) fn list_text(helpers: &[View], limit: Option<usize>, stop_after_secon
         running.len()
     );
     for helper in running {
+        let tier_label = if helper.is_review { "review" } else { &helper.difficulty };
         text.push_str(&format!(
             "\n{} · {} · {} · {} · {} · {}",
             helper.name,
-            helper.difficulty,
+            tier_label,
             helper.model,
             helper.address,
             helper.phase(),
@@ -702,6 +969,7 @@ mod tests {
             model: "small",
             runtime: "{}",
             task: "Count the files",
+            review_check: None,
         }
     }
 
@@ -906,11 +1174,12 @@ mod tests {
         // An answered, idle helper is due once its answer is old enough. The parent and an ended helper never are.
         assert!(any(&history).unwrap());
         let answered_at = listed[0].reply.as_ref().unwrap().at_ms;
+        let drafts = crate::live_reply::Drafts::default();
         let due = |agents: &[Terminal], answered_before: i64, asked_before: i64| -> Vec<String> {
-            overdue(&history, "core", agents, answered_before, (asked_before, asked_before))
+            overdue(&history, "core", agents, &drafts, answered_before, (asked_before, asked_before))
                 .unwrap()
                 .iter()
-                .map(|(agent, _)| agent.address.clone())
+                .map(|item| item.terminal.address.clone())
                 .collect()
         };
         const NEVER: i64 = i64::MIN;
@@ -991,8 +1260,9 @@ mod tests {
         let live = terminal("t8", &admitted.key, "live", Some("working"));
         history.finish(admitted.record, DeliveryState::Sent, None, Some(&live)).unwrap();
         let agents = [live];
+        let drafts = crate::live_reply::Drafts::default();
         let due = |others: i64, hard: i64| {
-            overdue(&history, "core", &agents, i64::MIN, (others, hard)).unwrap().len()
+            overdue(&history, "core", &agents, &drafts, i64::MIN, (others, hard)).unwrap().len()
         };
         let later = now() + 1_000;
         assert_eq!(due(later, i64::MIN), 0);
@@ -1027,5 +1297,261 @@ mod tests {
         // "done" just after a follow-up was sent is the previous turn's word.
         assert!(!settled(true, Some("done"), false, true, 1_000));
         assert!(settled(true, Some("done"), false, true, QUIET_MS + 1));
+    }
+
+    #[test]
+    fn ended_unanswered_and_phase_report_exit_reason_and_code() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let policy = Policy::parse(POLICY.as_bytes()).unwrap();
+        let (_, parent) = history
+            .start_launch("core", "lead", "Lead", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let crashed = admit(
+            &mut history.db().unwrap(),
+            &policy,
+            &HashSet::new(),
+            &wanted(&parent, Some("crash")),
+        )
+        .unwrap()
+        .unwrap();
+        let answered = admit(
+            &mut history.db().unwrap(),
+            &policy,
+            &HashSet::new(),
+            &wanted(&parent, Some("done")),
+        )
+        .unwrap()
+        .unwrap();
+        let crashed_term: Terminal = serde_json::from_value(serde_json::json!({
+            "address": "t8", "name": null, "state": "finished", "status": null,
+            "template": "fixture", "created_ms": 42, "exit_code": 1, "reason": "exited",
+            "first_message": null, "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": crashed.key}
+        }))
+        .unwrap();
+        let answered_term: Terminal = serde_json::from_value(serde_json::json!({
+            "address": "t9", "name": null, "state": "finished", "status": null,
+            "template": "fixture", "created_ms": 43, "exit_code": 0, "reason": "exited",
+            "first_message": null, "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": answered.key}
+        }))
+        .unwrap();
+        let parent_term = terminal("t7", &parent, "finished", None);
+        history
+            .finish(crashed.record, DeliveryState::Sent, None, Some(&crashed_term))
+            .unwrap();
+        history
+            .finish(answered.record, DeliveryState::Sent, None, Some(&answered_term))
+            .unwrap();
+        assert!(
+            crate::history::publish_reply(history.file(), &answered.key, "Codex", "Finished", None)
+                .unwrap()
+        );
+
+        let agents = [parent_term, crashed_term, answered_term];
+        let unanswered = ended_unanswered(&history, "core", &agents).unwrap();
+        assert_eq!(unanswered.len(), 1);
+        assert_eq!(unanswered[0].0.address, "t8");
+        assert_eq!(unanswered[0].1, crashed.record);
+
+        let listed = views(&history, "core", &parent, &agents, 50, RECENT_LAUNCHES).unwrap();
+        let crash_view = listed.iter().find(|h| h.name == "crash").unwrap();
+        assert_eq!(crash_view.exit_code, Some(1));
+        assert_eq!(crash_view.phase(), "ended (reason: exited, exit code: 1) without an answer");
+        let done_view = listed.iter().find(|h| h.name == "done").unwrap();
+        assert_eq!(done_view.exit_code, Some(0));
+        assert_eq!(done_view.phase(), "ended, answered");
+    }
+
+    #[test]
+    fn bot_scoped_views_keep_ended_helpers_visible_across_context_rotations() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let policy = Policy::parse(POLICY.as_bytes()).unwrap();
+        // Bot rotates from session key1 (t13j) to session key2 (t143), both under agent "infra-111111".
+        let (_, key1) = history
+            .start_launch("core", "infra-111111", "Session 1", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let (_, key2) = history
+            .start_launch("core", "infra-111111", "Session 2", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let (_, other_bot) = history
+            .start_launch("core", "other-222222", "Other bot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+
+        let h_old = admit(
+            &mut history.db().unwrap(),
+            &policy,
+            &HashSet::new(),
+            &wanted(&key1, Some("easy-3")),
+        )
+        .unwrap()
+        .unwrap();
+        let h_old_same = admit(
+            &mut history.db().unwrap(),
+            &policy,
+            &HashSet::new(),
+            &wanted(&key1, Some("shared")),
+        )
+        .unwrap()
+        .unwrap();
+        let h_new_same = admit(
+            &mut history.db().unwrap(),
+            &policy,
+            &HashSet::new(),
+            &wanted(&key2, Some("shared")),
+        )
+        .unwrap()
+        .unwrap();
+        let h_other = admit(
+            &mut history.db().unwrap(),
+            &policy,
+            &HashSet::new(),
+            &wanted(&other_bot, Some("other-1")),
+        )
+        .unwrap()
+        .unwrap();
+
+        let t_old = terminal("t8", &h_old.key, "finished", None);
+        let t_old_same = terminal("t9", &h_old_same.key, "finished", None);
+        let t_new_same = terminal("t10", &h_new_same.key, "live", Some("working"));
+        let t_other = terminal("t11", &h_other.key, "finished", None);
+        for (admitted, term) in [
+            (&h_old, &t_old),
+            (&h_old_same, &t_old_same),
+            (&h_new_same, &t_new_same),
+            (&h_other, &t_other),
+        ] {
+            history
+                .finish(admitted.record, DeliveryState::Sent, None, Some(term))
+                .unwrap();
+        }
+        assert!(
+            crate::history::publish_reply(history.file(), &h_old.key, "Codex", "Old helper result", None)
+                .unwrap()
+        );
+
+        let agents = [t_old, t_old_same, t_new_same, t_other];
+        // Session-scoped HTTP views for key2 stay scoped strictly to key2.
+        let http_views = views(&history, "core", &key2, &agents, 50, 0).unwrap();
+        assert_eq!(http_views.len(), 1);
+        assert_eq!(http_views[0].launch_key, h_new_same.key);
+
+        // Bot-scoped views for key2 include ended helpers from key1, newest first, excluding other bots.
+        let cli_views = views_for_bot(
+            &history,
+            "core",
+            &key2,
+            "infra-111111",
+            &agents,
+            50,
+            RECENT_LAUNCHES,
+        )
+        .unwrap();
+        let keys: Vec<&str> = cli_views.iter().map(|v| v.launch_key.as_str()).collect();
+        assert_eq!(keys, [h_new_same.key.as_str(), h_old_same.key.as_str(), h_old.key.as_str()]);
+        // Same-name lookup picks the newer helper from key2 first.
+        let found_shared = cli_views.iter().find(|v| v.name == "shared").unwrap();
+        assert_eq!(found_shared.launch_key, h_new_same.key);
+        // `easy-3` from key1 is visible in list_text and readable via read_text.
+        let listed = list_text(&cli_views, Some(2), 60);
+        assert!(listed.contains("easy-3") && !listed.contains("other-1"), "{listed}");
+        let easy3 = cli_views.iter().find(|v| v.name == "easy-3").unwrap();
+        let read = read_text(easy3, None, 1800);
+        assert!(read.contains("Old helper result"), "{read}");
+    }
+
+    #[test]
+    fn overdue_defers_answered_helper_with_running_draft_activity_until_finished_or_unanswered_limit() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let policy = Policy::parse(POLICY.as_bytes()).unwrap();
+        let (_, parent) = history.start_launch("core", "lead", "Lead", None, "{}", "").unwrap().unwrap();
+        let admitted = admit(&mut history.db().unwrap(), &policy, &HashSet::new(), &wanted(&parent, Some("bg")))
+            .unwrap()
+            .unwrap();
+        let idle = terminal("t8", &admitted.key, "live", Some("done"));
+        history.finish(admitted.record, DeliveryState::Sent, None, Some(&idle)).unwrap();
+        assert!(crate::history::publish_reply(history.file(), &admitted.key, "Agent", "Waiting...", None).unwrap());
+
+        let drafts = crate::live_reply::Drafts::default();
+        let running_frame = crate::tool_activity::Frame::codex_command(
+            &admitted.key,
+            &serde_json::json!({"type": "commandExecution", "id": "cmd-1", "command": "cargo test"}),
+            false,
+        )
+        .unwrap();
+        drafts.apply_tool(running_frame);
+
+        let agents = [idle];
+        let future = now() + 1_000;
+        // Answered + Core status "done", but draft activity is running: NOT killed by stop_after_seconds.
+        assert!(
+            overdue(&history, "core", &agents, &drafts, future, (i64::MIN, i64::MIN))
+                .unwrap()
+                .is_empty()
+        );
+        // Still bounded by stop_unanswered_after_seconds.
+        let bounded = overdue(&history, "core", &agents, &drafts, future, (future, future)).unwrap();
+        assert_eq!(bounded.len(), 1);
+        assert!(bounded[0].unanswered_task.is_none());
+        assert!(bounded[0].past_unanswered_limit);
+
+        // Once draft activity finishes, the normal stop_after_seconds timer applies again.
+        let finished_frame = crate::tool_activity::Frame::codex_command(
+            &admitted.key,
+            &serde_json::json!({"type": "commandExecution", "id": "cmd-1", "command": "cargo test", "status": "completed", "exitCode": 0}),
+            true,
+        )
+        .unwrap();
+        drafts.apply_tool(finished_frame);
+        let due = overdue(&history, "core", &agents, &drafts, future, (i64::MIN, i64::MIN)).unwrap();
+        assert_eq!(due.len(), 1);
+        assert!(due[0].unanswered_task.is_none());
+        assert!(!due[0].past_unanswered_limit);
+    }
+
+    #[test]
+    fn overdue_marks_antigravity_helpers_and_unanswered_limit_for_footer_deferral() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let policy = Policy::parse(POLICY.as_bytes()).unwrap();
+        let (_, parent) = history.start_launch("core", "lead", "Lead", None, "{}", "").unwrap().unwrap();
+
+        let mut agy_wanted = wanted(&parent, Some("agy-1"));
+        agy_wanted.template = "swarmhub-antigravity";
+        agy_wanted.runtime = r#"{"harness":"Antigravity CLI"}"#;
+        let agy = admit(&mut history.db().unwrap(), &policy, &HashSet::new(), &agy_wanted)
+            .unwrap()
+            .unwrap();
+        let other = admit(&mut history.db().unwrap(), &policy, &HashSet::new(), &wanted(&parent, Some("other-1")))
+            .unwrap()
+            .unwrap();
+
+        let agy_term = terminal("t8", &agy.key, "live", Some("done"));
+        let other_term = terminal("t9", &other.key, "live", Some("done"));
+        history.finish(agy.record, DeliveryState::Sent, None, Some(&agy_term)).unwrap();
+        history.finish(other.record, DeliveryState::Sent, None, Some(&other_term)).unwrap();
+        assert!(crate::history::publish_reply(history.file(), &agy.key, "Antigravity CLI", "Waiting", None).unwrap());
+        assert!(crate::history::publish_reply(history.file(), &other.key, "Codex", "Done", None).unwrap());
+
+        let drafts = crate::live_reply::Drafts::default();
+        let agents = [agy_term, other_term];
+        let future = now() + 1_000;
+
+        let due = overdue(&history, "core", &agents, &drafts, future, (i64::MIN, i64::MIN)).unwrap();
+        assert_eq!(due.len(), 2);
+        let agy_due = due.iter().find(|item| item.terminal.address == "t8").unwrap();
+        let other_due = due.iter().find(|item| item.terminal.address == "t9").unwrap();
+        assert!(agy_due.antigravity && agy_due.unanswered_task.is_none() && !agy_due.past_unanswered_limit);
+        assert!(!other_due.antigravity && other_due.unanswered_task.is_none() && !other_due.past_unanswered_limit);
+
+        // Past the unanswered limit, past_unanswered_limit is true so footer deferral stops.
+        let bounded = overdue(&history, "core", &agents, &drafts, future, (future, future)).unwrap();
+        let agy_bounded = bounded.iter().find(|item| item.terminal.address == "t8").unwrap();
+        assert!(agy_bounded.antigravity && agy_bounded.past_unanswered_limit);
     }
 }

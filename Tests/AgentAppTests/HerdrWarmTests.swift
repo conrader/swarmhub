@@ -71,6 +71,7 @@ private final class WarmBridge: @unchecked Sendable {
                 return (200, ["core": "c", "version": "1", "agents": agent.map { [$0] } ?? [], "templates": [template]])
             }
         case "GET /api/profiles": return (200, [Any]())
+        case "GET /api/projects": return (200, ["projects": [["id": 1, "name": "shop", "machine": "box", "folder": "/shop", "note": "", "created_ms": 1]]])
         case "POST /api/agents":
             lock.withLock { arrived += 1 }
             while lock.withLock({ held }) { Thread.sleep(forTimeInterval: 0.002) }
@@ -119,12 +120,23 @@ private final class WarmBridge: @unchecked Sendable {
 /// What a turn is waiting for travels as a code and is said in plain words, where "Thinking…" used to stand for all of it.
 @Test func theChatSaysWhatATurnIsWaitingFor() {
     let all: [HerdrTurnStatus] = [.sending, .starting(program: "Agent One"), .starting(program: nil), .delivered(program: "Agent One"), .working(program: "Agent One"),
-                                  .blocked(program: "Agent One"), .finishing, .failing(program: nil)]
+                                  .blocked(program: "Agent One"), .finishing, .failing(program: nil),
+                                  .failing(program: "Antigravity", detail: "Network issue connecting to server")]
     for status in all { #expect(HerdrTurnStatus(code: status.code) == status, "\(status.code)") }
     #expect(HerdrTurnStatus(code: "Planning") == nil && HerdrTurnStatus(code: "herdr.unknown") == nil && HerdrTurnStatus.starting(program: "Agent One").code == "herdr.starting|Agent One")
     #expect(all.map(\.line) == ["Sending…", "Starting Agent One…", "Starting the agent…", "Delivered to Agent One…", "Agent One is working…",
-                                "Agent One needs a terminal status check", "Finishing…", "The agent reported an error"])
+                                "Agent One needs a terminal status check", "Finishing…", "The agent reported an error",
+                                "Antigravity reported an error"])
     #expect(HerdrTurnStatus.starting(program: nil).note == "the first reply takes longer" && HerdrTurnStatus.working(program: nil).note == nil)
+    #expect(HerdrTurnStatus.failing(program: "Antigravity", detail: "Network issue").note == "Network issue")
+    #expect(HerdrTurnStatus.of(agentState: "error", program: "Antigravity", detail: "There was a network issue\nplease try again.", began: true, starting: false)
+            == .failing(program: "Antigravity", detail: "There was a network issue please try again."))
+    #expect(ActivityCopy.liveLine(nil, since: Date(timeIntervalSinceReferenceDate: 1_000), now: Date(timeIntervalSinceReferenceDate: 1_014),
+                                  status: .failing(program: "Antigravity", detail: "Network issue"))
+            == "Antigravity reported an error · Network issue · 14 s")
+    #expect(ActivityCopy.sidebarLine(nil, lastText: nil, now: Date(timeIntervalSinceReferenceDate: 1_014),
+                                     status: .failing(program: "Antigravity", detail: "Network issue"))
+            == "Antigravity reported an error · Network issue")
 
     // What the agent reports, read for the turn it is in.
     func of(_ state: String, began: Bool = false, starting: Bool = false) -> HerdrTurnStatus { .of(agentState: state, program: "Agent One", began: began, starting: starting) }
@@ -176,7 +188,7 @@ private final class WarmBridge: @unchecked Sendable {
 /// one; and the first message to such an agent carries what a first task carries, once.
 @Test func anAgentIsStartedAheadOfItsFirstMessageAndReadsItsInstructionsOnce() async throws {
     let bridge = WarmBridge(), client = bridge.client()
-    let shop = HerdrBotProject(id: 1, name: "shop", machine: "box")
+    let shop = HerdrBotProject(id: 1, name: "shop", machine: "box", createdMs: 1)
     let started = try await client.warm(name: "ada-abc123", template: nil, projects: [shop])
     guard case .started(let agent, let program) = started else { Issue.record("no agent was running, so one is started"); return }
     #expect(program == "Agent One" && agent.warm == true && agent.ready == true && !agent.isStarting)

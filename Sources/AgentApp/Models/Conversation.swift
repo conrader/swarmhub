@@ -92,9 +92,15 @@ extension ChatMessage {
 
     var displayedChoiceQuote: String? {
         guard let quote = metadata[ChoiceReply.quoteKey] else { return nil }
-        guard metadata[ChoiceReply.cardKey]?.hasPrefix("pageReview.") == true,
-              let draft = try? JSONDecoder().decode(PageDraft.self, from: Data(quote.utf8)) else { return quote }
-        return draft.quotedText
+        if metadata[ChoiceReply.cardKey]?.hasPrefix("pageReview.") == true,
+           let draft = try? JSONDecoder().decode(PageDraft.self, from: Data(quote.utf8)) {
+            return draft.quotedText
+        }
+        if metadata[ChoiceReply.cardKey]?.hasPrefix("draftSent.") == true,
+           let draft = try? JSONDecoder().decode(DraftCard.self, from: Data(quote.utf8)) {
+            return draft.copyText
+        }
+        return quote
     }
 
     /// A historical card keeps its quote on the user row so queue recovery and retries

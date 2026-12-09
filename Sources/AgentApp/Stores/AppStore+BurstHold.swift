@@ -4,9 +4,11 @@ import OSLog
 /// Lines sent to a bot in a quick burst, not yet sent: they are in the chat (marked `burstHeld`) until the person
 /// pauses, then go to the bot as one message.
 struct HeldBurst {
+    var id: UUID = UUID()
     var rows: [ChatMessage]
     var deadline: Date
     var timer: Task<Void, Never>?
+    var isComposingFollowUp: Bool = false
 }
 
 /// How a flushed burst went; the status line under it and the acknowledgement follow from it.
@@ -47,26 +49,66 @@ extension AppStore {
                 flushBurst(for: bot, settle: true)
             }
         }
-        let row = ChatMessage(role: .user, content: text, createdAt: now(), metadata: [QuickAckKey.held: "1"], replyToID: replyToID, attachments: attachments)
-        bot.messages.append(row)
         var burst = turns.bursts[bot.id] ?? HeldBurst(rows: [], deadline: .now, timer: nil)
+        let row = ChatMessage(role: .user, content: text, createdAt: now(), metadata: [QuickAckKey.held: burst.id.uuidString], replyToID: replyToID, attachments: attachments)
+        bot.messages.append(row)
         burst.rows.append(row)
+        burst.isComposingFollowUp = false
         turns.bursts[bot.id] = burst
         objectWillChange.send(); save()
         restartBurstTimer(for: bot)
         return true
     }
 
-    /// The person is still typing: the burst waits another `burstQuiet`.
-    func noteComposerTyping(_ bot: Bot) {
-        guard turns.bursts[bot.id] != nil else { return }
+    /// The person's composer changed while a burst is held: while they have text or attachments in progress the burst
+    /// waits `max(burstTypingQuiet, burstQuiet)`; once cleared back to empty it returns to the normal `burstQuiet`.
+    func noteComposerTyping(_ bot: Bot, hasDraft: Bool = true) {
+        guard var burst = turns.bursts[bot.id] else { return }
+        let changed = burst.isComposingFollowUp != hasDraft
+        burst.isComposingFollowUp = hasDraft
+        turns.bursts[bot.id] = burst
+        if changed { objectWillChange.send() }
         restartBurstTimer(for: bot)
+    }
+
+    /// Cancels the currently held burst before it is sent to the bot, removing its held bubbles from the transcript
+    /// and optionally restoring its text (and attachments) into the composer so the person can edit or discard it.
+    @discardableResult
+    func cancelHeldBurst(for bot: Bot, restoreDraft: Bool = true) -> String? {
+        guard let burst = turns.bursts.removeValue(forKey: bot.id) else { return nil }
+        burst.timer?.cancel()
+        let heldIDs = Set(burst.rows.map(\.id))
+        bot.messages.removeAll { heldIDs.contains($0.id) }
+        let cancelledText = burst.rows.map(\.content).filter { !$0.isEmpty }.joined(separator: "\n")
+        let attachments = burst.rows.flatMap(\.attachments)
+        if restoreDraft {
+            if !cancelledText.isEmpty {
+                let existing = drafts.text(for: bot.id)
+                let merged = existing.isEmpty ? cancelledText : cancelledText + "\n" + existing
+                drafts.set(merged, for: bot.id)
+                composerFocus = bot.id
+            }
+            if !attachments.isEmpty {
+                attachmentIntake(for: bot.id).items.insert(contentsOf: attachments, at: 0)
+            }
+        } else if !attachments.isEmpty {
+            discardAttachments(attachments)
+        }
+        objectWillChange.send(); save()
+        return cancelledText
+    }
+
+    /// The bot whose active held burst ends with `message`, when inline Send now / Cancel controls should show on it.
+    func heldBurstBot(forLastRow message: ChatMessage) -> Bot? {
+        guard message.isHeldForBurst, let bot = recentBot(holding: message),
+              turns.bursts[bot.id]?.rows.last === message else { return nil }
+        return bot
     }
 
     private func restartBurstTimer(for bot: Bot) {
         guard var burst = turns.bursts[bot.id] else { return }
         burst.timer?.cancel()
-        let quiet = burstQuiet
+        let quiet = burst.isComposingFollowUp ? max(burstTypingQuiet, burstQuiet) : burstQuiet
         burst.deadline = now().addingTimeInterval(Double(quiet.components.seconds) + Double(quiet.components.attoseconds) / 1e18)
         burst.timer = Task { [weak self, weak bot] in
             try? await Task.sleep(for: quiet)
@@ -97,9 +139,10 @@ extension AppStore {
               claim.bubble.metadata[TurnWaitCopy.key] == "waiting", tracksPredecessor(of: claim.bubble, in: bot),
               !claim.bubble.isDraftSend, !turns.inFlightSteers.contains(claim.bubble.id), !turns.checkingPromptQueues.contains(claim.id),
               bot.messages.contains(where: { $0 === claim.bubble }) else { return nil }
-        let preview = ChatMessage(role: .user, content: mergedContent(claim.bubble, rows), metadata: claim.bubble.metadata, replyToID: claim.bubble.replyToID)
         let files = claim.bubble.attachments + rows.flatMap(\.attachments)
-        guard (try? checkHerdrDraft(preview.modelText, attachments: files, bot: bot)) != nil else { return nil }
+        let preview = ChatMessage(role: .user, content: mergedContent(claim.bubble, rows), metadata: claim.bubble.metadata, replyToID: claim.bubble.replyToID, attachments: files)
+        guard (try? validateArtifactAccess(preview, botID: bot.id)) != nil,
+              (try? checkHerdrDraft(preview.modelText, attachments: files, bot: bot)) != nil else { return nil }
         return claim
     }
 
@@ -110,28 +153,66 @@ extension AppStore {
     /// The held lines join the waiting message instead of queueing one of their own.
     private func fold(_ rows: [ChatMessage], into claim: QueuedNextMessage, bot: Bot) {
         let held = Set(rows.map(\.id))
+        let heldOrder = rows.map(\.id)
         let bubble = claim.bubble
         let before = (bubble.content, bubble.attachments)
         bubble.content = mergedContent(bubble, rows)
         bubble.attachments += rows.flatMap(\.attachments)
-        guard recordNextMessage(claim, .waiting) else {
+        guard recordNextMessage(claim, .waiting, foldedBaseText: before.0, foldedHeldIDs: heldOrder) else {
             // The ledger refused: the waiting message stays as it was and the lines go their own way.
             (bubble.content, bubble.attachments) = before
             sendHeldRows(rows, bot: bot); return
         }
+        let addedAttachments = rows.flatMap(\.attachments)
+        if !addedAttachments.isEmpty {
+            let staged = ChatMessage(role: .user, content: "", attachments: addedAttachments)
+            captureAttachments(staged, readers: [bot.id])
+            bubble.attachments = before.1 + staged.attachments
+        }
         bot.messages.removeAll { held.contains($0.id) }
-        objectWillChange.send(); save()
+        objectWillChange.send(); saveNow()
+        if turns.saveFailing {
+            (bubble.content, bubble.attachments) = before
+            recordNextMessage(claim, .waiting)
+            keepUnsent(rows, bot: bot)
+            saveNow()
+            return
+        }
+        // Clear recovery fold metadata once store.json durably holds the merged text.
+        recordNextMessage(claim, .waiting)
         didFlushBurst(bubble, rows: rows.count, bot: bot, outcome: .folded)
         acknowledgeFold(rows, into: claim, bot: bot, contextAnchor: bubble)
     }
 
-    /// Lines held when the app quit were never sent: they go out once, as one message, when it starts again.
+    /// Splits persisted held rows into their original burst batches in chronological order.
+    static func heldBatches(in messages: [ChatMessage]) -> [[ChatMessage]] {
+        var batches: [[ChatMessage]] = []
+        var lastToken: String?
+        var lastReplyTo: UUID?
+        for row in messages where row.isHeldForBurst {
+            let token = row.metadata[QuickAckKey.held] ?? "1"
+            let legacySameToken = token == "1" && lastToken == "1" && lastReplyTo == row.replyToID
+            let explicitSameToken = token != "1" && token == lastToken
+            if !batches.isEmpty && (explicitSameToken || legacySameToken) {
+                batches[batches.count - 1].append(row)
+            } else {
+                batches.append([row])
+            }
+            lastToken = token
+            lastReplyTo = row.replyToID
+        }
+        return batches
+    }
+
+    /// Lines held when the app quit were never sent: each persisted burst goes out once, in order, when it starts again.
     func flushHeldRowsFromLastRun() {
         for bot in bots {
-            let rows = bot.messages.filter(\.isHeldForBurst)
-            guard !rows.isEmpty else { continue }
+            let batches = Self.heldBatches(in: bot.messages)
+            guard !batches.isEmpty else { continue }
             turns.bursts.removeValue(forKey: bot.id)?.timer?.cancel()
-            sendHeldRows(rows, bot: bot)
+            for rows in batches {
+                sendHeldRows(rows, bot: bot)
+            }
         }
     }
 
@@ -145,7 +226,7 @@ extension AppStore {
         first.attachments = rows.flatMap(\.attachments)
         first.metadata[QuickAckKey.held] = nil
         if rows.count > 1 { first.metadata[QuickAckKey.burstCount] = String(rows.count) }
-        first.metadata[SteerKey.steer] = "failed"
+        markSteerFailure(first, recipient: nil)
         bot.messages.insert(first, at: min(index, bot.messages.endIndex))
         addWarning(TurnWaitCopy.notSent, in: bot, after: first)
         objectWillChange.send(); save()
@@ -153,10 +234,36 @@ extension AppStore {
 
     /// Held lines in a restored backup were not sent by this run: they come back as unsent messages, never re-sent.
     func keepHeldRowsUnsentAfterRestore() {
+        var changed = false
         for bot in bots {
-            let rows = bot.messages.filter(\.isHeldForBurst)
-            if !rows.isEmpty { keepUnsent(rows, bot: bot) }
+            for rows in Self.heldBatches(in: bot.messages) {
+                convertHeldRowsToUnsent(rows, in: bot)
+                changed = true
+            }
         }
+        if changed { objectWillChange.send(); save() }
+    }
+
+    /// Converts held burst rows inside `bots` to unsent messages in place (without saving), so restored snapshots
+    /// can be sanitized before being published to disk.
+    func convertHeldRowsToUnsent(in bots: [Bot]) {
+        for bot in bots {
+            for rows in Self.heldBatches(in: bot.messages) { convertHeldRowsToUnsent(rows, in: bot) }
+        }
+    }
+
+    private func convertHeldRowsToUnsent(_ rows: [ChatMessage], in bot: Bot) {
+        let first = rows[0]
+        let held = Set(rows.map(\.id))
+        let index = bot.messages.firstIndex { $0 === first } ?? bot.messages.endIndex
+        bot.messages.removeAll { held.contains($0.id) }
+        first.content = rows.map(\.content).filter { !$0.isEmpty }.joined(separator: "\n")
+        first.attachments = rows.flatMap(\.attachments)
+        first.metadata[QuickAckKey.held] = nil
+        if rows.count > 1 { first.metadata[QuickAckKey.burstCount] = String(rows.count) }
+        first.metadata[SteerKey.steer] = "failed"
+        bot.messages.insert(first, at: min(index, bot.messages.endIndex))
+        addWarning(TurnWaitCopy.notSent, in: bot, after: first)
     }
 
     @discardableResult func sendHeldRows(_ rows: [ChatMessage], bot: Bot, sentence: String? = nil, ack: AckNote = .skipped, ackMs: Int = 0) -> ChatMessage {
@@ -164,26 +271,25 @@ extension AppStore {
         let held = Set(rows.map(\.id))
         let index = bot.messages.firstIndex { $0 === first } ?? bot.messages.endIndex
         bot.messages.removeAll { held.contains($0.id) }
-        // The merged row replaces the held ones and is saved as an ordinary message before it is dispatched, so a
-        // quit in between never sends the lines again.
+        // Transition the held rows and their delivery owner together inside `dispatch` (which commits synchronously
+        // before network I/O), never saving an intermediate ownerless user bubble on disk.
         first.content = rows.map(\.content).filter { !$0.isEmpty }.joined(separator: "\n")
         first.attachments = rows.flatMap(\.attachments)
         first.metadata[QuickAckKey.held] = nil
         if let sentence { first.metadata[QuickAckKey.sentence] = sentence; first.metadata[QuickAckKey.forwarded] = "1" }
         if rows.count > 1 { first.metadata[QuickAckKey.burstCount] = String(rows.count) }
-        bot.messages.insert(first, at: min(index, bot.messages.endIndex))
-        objectWillChange.send(); save()
         let accepted = dispatch(first, bot: bot, conversation: bot, waitWhenFull: true)
         let outcome: BurstOutcome
         if !accepted {
-            first.metadata[SteerKey.steer] = "failed"
+            markSteerFailure(first, recipient: nil)
             if !bot.messages.contains(where: { $0 === first }) { bot.messages.insert(first, at: min(index, bot.messages.endIndex)) }
             addWarning(TurnWaitCopy.notSent, in: bot, after: first)
             outcome = .refused
+            objectWillChange.send(); saveNow()
         } else {
             outcome = dispatchedOutcome(of: first)
+            objectWillChange.send(); save()
         }
-        objectWillChange.send(); save()
         didFlushBurst(first, rows: rows.count, bot: bot, outcome: outcome, ack: ack, ackMs: ackMs)
         return first
     }
@@ -228,33 +334,25 @@ extension AppStore {
     }
 
     func deliveryStatusLine(for message: ChatMessage, now: Date) -> String? {
-        guard message.role == .user else { return nil }
-        let held = message.metadata[QuickAckKey.held] != nil
-        let steer = message.metadata[SteerKey.steer].flatMap { ["sent", "delivered", "server"].contains($0) ? $0 : nil }
-        let waiting = message.metadata[TurnWaitCopy.key] == "waiting"
+        // Steers and corrections have their own receipt on the bubble.
+        guard message.role == .user, !message.isSteer, !message.isCorrection else { return nil }
+        if let busy = busyWaitLine(for: message, now: now) { return busy }
+        let held = message.isHeldForBurst
+        let waiting = message.isQueuedUserMessage
         // A plain row has a line only while a turn runs for it; check the cheap facts before any lookup.
-        guard held || steer != nil || waiting || !runningTurns.isEmpty,
+        guard held || waiting || !runningTurns.isEmpty,
               !message.isDraftApproval, message.metadata[GoalKey.attempt] == nil, message.metadata[HerdrBotRelay.Key.kind] == nil,
-              let bot = recentBot(holding: message), bot.backend == .herdr, bot.sampleProfile == nil,
-              busyWaitLine(for: message, now: now) == nil else { return nil }
+              let bot = recentBot(holding: message), bot.backend == .herdr, bot.sampleProfile == nil else { return nil }
         let elapsed = " · " + ActivityCopy.duration(now.timeIntervalSince(message.createdAt))
-        if held { return QuickAckCopy.received + elapsed }
-        if let steer {
-            // A steer has no reply of its own: its line stays while the answer it joined is still streaming, that is
-            // while the row sits after that answer's start.
-            guard let streaming = bot.messages.lastIndex(where: { $0.role == .assistant && $0.isStreaming }),
-                  let index = bot.messages.lastIndex(where: { $0 === message }), index > streaming else { return nil }
-            return QuickAckCopy.steered(bot.name) + (steer == "sent" ? elapsed : "")
+        if held {
+            let label = turns.bursts[bot.id]?.isComposingFollowUp == true ? "Waiting while you type…" : "Preparing to send"
+            return label + elapsed
         }
-        if waiting { return QuickAckCopy.queued + elapsed }
-        // Its own reply, found from the end: a finished reply after the row means the exchange is over.
-        for reply in bot.messages.reversed() {
-            if reply === message { break }
-            guard reply.role == .assistant else { continue }
-            if reply.metadata[TurnKey.forUser] == message.id.uuidString {
-                return reply.isStreaming && reply.content.isEmpty ? QuickAckCopy.starting(bot.name) + elapsed : nil
-            }
-        }
-        return nil
+        if waiting { return "Queued · starts after its current step" + elapsed }
+        guard let reply = turn(in: bot)?.assistant, reply.metadata[TurnKey.forUser] == message.id.uuidString,
+              reply.isStreaming, reply.content.isEmpty else { return nil }
+        if reply.deliveryReceipt != nil { return "Accepted by workspace" + elapsed }
+        if reply.metadata[TurnKey.reconnecting] == "1" { return TurnErrorCopy.reconnecting + elapsed }
+        return "Sending" + elapsed
     }
 }

@@ -26,6 +26,10 @@ struct NextMessageRecord: Codable, Equatable, Sendable {
     var predecessor: QueuePredecessor?
     /// Reapply the local give-back if the app quit between the journal commit and the chat save.
     var returnWarning: String?
+    /// Recoverable fold metadata: if the app quits after updating the ledger for a fold and before saving store.json,
+    /// recovery verifies the original text and held row IDs and completes the fold instead of splitting them.
+    var foldedBaseText: String? = nil
+    var foldedHeldIDs: [UUID]? = nil
 }
 
 /// P38 E (Codex's queued turns that survive a restart, on main's design): what waited as the next message resumes in
@@ -36,10 +40,13 @@ extension AppStore {
 
     /// Writes one entry's state; false (and the reason shown) when the ledger refused it. A window that does not save keeps
     /// the queue in memory only.
-    @discardableResult func recordNextMessage(_ next: QueuedNextMessage, _ state: NextMessageRecord.State) -> Bool {
+    @discardableResult func recordNextMessage(_ next: QueuedNextMessage, _ state: NextMessageRecord.State,
+                                              foldedBaseText: String? = nil, foldedHeldIDs: [UUID]? = nil) -> Bool {
         guard persistenceEnabled else { return true }
         do {
-            try journal().put(NextMessageRecord(id: next.id, anchorID: next.anchorID, kind: next.kind, text: next.bubble.content, state: state, predecessor: next.predecessor),
+            try journal().put(NextMessageRecord(id: next.id, anchorID: next.anchorID, kind: next.kind,
+                                                text: next.bubble.content, state: state, predecessor: next.predecessor,
+                                                foldedBaseText: foldedBaseText, foldedHeldIDs: foldedHeldIDs),
                               kind: Self.nextMessageKind, id: next.id.uuidString)
             return true
         } catch { errorMessage = "Could not save the message queue: \(error.localizedDescription)"; return false }
@@ -87,17 +94,29 @@ extension AppStore {
                     try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString); continue
                 }
                 if record.state == .submitting || record.state == .uncertain {
-                    let ownsReply = conversation.messages.contains { $0.role == .assistant && $0.metadata[TurnKey.forUser] == anchor.id.uuidString }
                     var changed = anchor.metadata[TurnWaitCopy.key] == "waiting"
                     if changed { endWait(anchor, in: conversation) }
+                    if ["delivered", "server"].contains(anchor.metadata[SteerKey.steer] ?? "") {
+                        if changed { saveNow() }
+                        try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString)
+                        continue
+                    }
+                    let ownsReply = conversation.messages.contains { $0.role == .assistant && $0.metadata[TurnKey.forUser] == anchor.id.uuidString }
                     // A saved reply owns its Retry or receipt. A submitted queue record alone proves neither outcome.
                     if !ownsReply, !["delivered", "server", "failed", "uncertain"].contains(anchor.metadata[SteerKey.steer] ?? "") {
                         anchor.metadata[SteerKey.steer] = "uncertain"
                         changed = true
                     }
                     let warning = ReconcileNote.uncertainQueuePrefix + record.text
-                    if !conversation.messages.contains(where: { $0.role == .system && $0.content == warning }) {
-                        conversation.messages.append(ReconcileNote.line(warning))
+                    let alreadyWarned = conversation.messages.contains {
+                        $0.role == .system
+                            && ($0.metadata[TurnKey.deliveryWarningFor] == anchor.id.uuidString
+                                || ($0.metadata[TurnKey.deliveryWarningFor] == nil && $0.content == warning))
+                    }
+                    if !alreadyWarned {
+                        let line = ReconcileNote.line(warning)
+                        line.metadata[TurnKey.deliveryWarningFor] = anchor.id.uuidString
+                        conversation.messages.append(line)
                         changed = true
                     }
                     if changed { saveNow() }
@@ -127,6 +146,30 @@ extension AppStore {
                 case .reviewNotes:
                     try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString); continue
                 case .turn:
+                    if anchor.metadata[TurnWaitCopy.key] == "waiting",
+                       let baseText = record.foldedBaseText, let heldIDs = record.foldedHeldIDs, !heldIDs.isEmpty,
+                       anchor.content == baseText {
+                        let heldRows = heldIDs.compactMap { id in conversation.messages.first { $0.id == id && $0.isHeldForBurst } }
+                        let merged = ([anchor.content] + heldRows.map(\.content)).filter { !$0.isEmpty }.joined(separator: "\n")
+                        let exactHeldMatch = heldRows.count == heldIDs.count && merged == record.text
+                        let unsavedHeldTextOnly = heldRows.isEmpty && record.text != baseText
+                        if exactHeldMatch || unsavedHeldTextOnly {
+                            let heldSet = Set(heldIDs)
+                            anchor.content = record.text
+                            let addedAttachments = heldRows.flatMap(\.attachments)
+                            if !addedAttachments.isEmpty {
+                                let staged = ChatMessage(role: .user, content: "", attachments: addedAttachments)
+                                if let bot = conversation as? Bot { captureAttachments(staged, readers: [bot.id]) }
+                                anchor.attachments += staged.attachments
+                            }
+                            conversation.messages.removeAll { heldSet.contains($0.id) }
+                            saveNow()
+                            if !turns.saveFailing {
+                                var cleaned = record; cleaned.foldedBaseText = nil; cleaned.foldedHeldIDs = nil
+                                try? journal().put(cleaned, kind: Self.nextMessageKind, id: record.id.uuidString)
+                            }
+                        }
+                    }
                     guard anchor.metadata[TurnWaitCopy.key] == "waiting", anchor.content == record.text else {
                         if anchor.metadata[TurnWaitCopy.key] == "waiting" {
                             giveBackBubble(QueuedNextMessage(id: record.id, conversation: conversation, bubble: anchor, kind: .turn),
@@ -150,6 +193,18 @@ extension AppStore {
         var copy = record; copy.state = state; return copy
     }
 
+    func retireUncertainNextMessages(for anchorIDs: Set<UUID>) {
+        guard persistenceEnabled, hasLedger, !anchorIDs.isEmpty else { return }
+        do {
+            let records = try journal().records(NextMessageRecord.self, kind: Self.nextMessageKind)
+            for record in records where (record.state == .uncertain || record.state == .submitting) && anchorIDs.contains(record.anchorID) {
+                try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString)
+            }
+        } catch {
+            errorMessage = "Could not update the message queue: \(error.localizedDescription)"
+        }
+    }
+
     /// Older stores can retain steer bubbles after their turn disappears. The assistant row is inserted
     /// before the steers, and a split reply can continue below them, so consider the final part of that turn.
     func reconcileOrphanedSteers() {
@@ -161,6 +216,7 @@ extension AppStore {
                 row.metadata[SteerKey.steer] = "uncertain"
                 changed = true
             }
+            if reconcileUncertainSteers(in: conversation) { changed = true }
         }
         guard changed else { return }
         storeWriter.drain()   // the loaded store's digest
@@ -231,12 +287,12 @@ extension AppStore {
             if !last.isStreaming, last.turnState == .finished || (last.turnState == .stopped && last.metadata[TurnKey.why] == "stopped") {
                 return .ready
             }
-            if canRetry(last, in: next.conversation) {
+            if let bot = next.conversation as? Bot, canRecoverSavedReply(last, in: bot) { return .waiting }
+            if last.turnState == .notSent, canRetry(last, in: next.conversation) {
                 // A Retry in flight owns `last` as its turn's assistant (above). Without one, a reply that certainly
                 // never reached the bot cannot hold the chat; one the server may have (`ambiguous`) still does.
                 return last.metadata[TurnKey.ambiguous] == "1" || last.isStreaming ? .waiting : .failed
             }
-            if let bot = next.conversation as? Bot, canRecoverSavedReply(last, in: bot) { return .waiting }
             return .giveBack
         }
     }

@@ -5,6 +5,65 @@ import WebKit
 
 // MARK: Screen
 
+/// `WKWebView` configured for live VNC control: accepts first-mouse clicks in the floating window without
+/// swallowing them on window activation, never drags the window by its background, and bridges macOS
+/// Cmd+C/V/X/A + Edit menu actions to the remote Linux browser while controlling.
+final class BrowserBoxWebView: WKWebView {
+    weak var viewer: BrowserBoxViewer?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        viewer?.windowDidChange(window)
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { viewer?.syncClipboardToRemote() }
+        return accepted
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard let responder = window?.firstResponder as? NSView, responder.isDescendant(of: self) else {
+            return super.performKeyEquivalent(with: event)
+        }
+        if viewer?.handleCommandShortcut(event) == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @objc func copy(_ sender: Any?) {
+        if viewer?.handleEditAction(.copy) == true { return }
+        nextResponder?.tryToPerform(#selector(copy(_:)), with: sender)
+    }
+
+    @objc func paste(_ sender: Any?) {
+        if viewer?.handleEditAction(.paste) == true { return }
+        nextResponder?.tryToPerform(#selector(paste(_:)), with: sender)
+    }
+
+    @objc func cut(_ sender: Any?) {
+        if viewer?.handleEditAction(.cut) == true { return }
+        nextResponder?.tryToPerform(#selector(cut(_:)), with: sender)
+    }
+
+    @objc override func selectAll(_ sender: Any?) {
+        if viewer?.handleEditAction(.selectAll) == true { return }
+        super.selectAll(sender)
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if viewer?.link == .controlling,
+           let action = item.action,
+           action == #selector(copy(_:)) || action == #selector(paste(_:)) ||
+           action == #selector(cut(_:)) || action == #selector(selectAll(_:)) {
+            return true
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+}
+
 /// The box's screen in a web view inside the app: a bundled page (`Resources/BrowserBox/viewer.html`) with the bundled
 /// noVNC, loaded at the origin of the app's connection to the server so that the screen's WebSocket carries a matching
 /// Host and Origin. The page only ever receives a single-use ticket path; it fetches nothing else from the server.
@@ -14,13 +73,37 @@ import WebKit
         case ended(String?)
     }
 
+    enum EditAction: String {
+        case copy = "c"
+        case paste = "v"
+        case cut = "x"
+        case selectAll = "a"
+    }
+
+    static let maxClipboardCharacters = 512_000
+
     @Published private(set) var link = Link.idle
-    let webView: WKWebView
+    let webView: BrowserBoxWebView
     private var base: URL?
     private var ready = false
     private var expectingLoad = false
     private var pending: (path: String, control: Bool)?
     private let page: String?
+    private var lastMacChangeCount: Int?
+    private var lastSyncedClipboardText: String?
+    nonisolated(unsafe) private var keyWindowObserver: NSObjectProtocol?
+
+    var evaluateJS: ((String) -> Void)?
+    var readPasteboard: () -> (text: String?, changeCount: Int) = {
+        let pb = NSPasteboard.general
+        return (pb.string(forType: .string), pb.changeCount)
+    }
+    var writePasteboard: (String) -> Int = { text in
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        return pb.changeCount
+    }
 
     override init() {
         let configuration = WKWebViewConfiguration()
@@ -30,11 +113,16 @@ import WebKit
             configuration.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
         page = BrowserBox.resource("viewer.html").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
-        webView = WKWebView(frame: .zero, configuration: configuration)
+        webView = BrowserBoxWebView(frame: .zero, configuration: configuration)
         super.init()
+        webView.viewer = self
         configuration.userContentController.add(Messages(self), name: "box")
         webView.navigationDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
+    }
+
+    deinit {
+        if let keyWindowObserver { NotificationCenter.default.removeObserver(keyWindowObserver) }
     }
 
     /// Opens the screen through `path` on the connection at `connection` (the page is reloaded when that changed).
@@ -62,15 +150,19 @@ import WebKit
     /// Whether painting is paused; applied once the page is ready if asked before.
     private(set) var paused = false
 
+    private func runJS(_ js: String) {
+        if let evaluateJS { evaluateJS(js) } else { webView.evaluateJavaScript(js) }
+    }
+
     private func applyPause() {
         guard ready else { return }
-        webView.evaluateJavaScript("window.swarmBox && window.swarmBox.pause && window.swarmBox.pause(\(paused))")
+        runJS("window.swarmBox && window.swarmBox.pause && window.swarmBox.pause(\(paused))")
     }
     func failed(_ message: String) { link = .ended(message) }
 
     func disconnect() {
         pending = nil
-        if ready { webView.evaluateJavaScript("window.swarmBox && window.swarmBox.disconnect()") }
+        if ready { runJS("window.swarmBox && window.swarmBox.disconnect()") }
         link = .idle
     }
 
@@ -79,14 +171,109 @@ import WebKit
               let arguments = try? JSONSerialization.data(withJSONObject: [path, control]),
               let list = String(data: arguments, encoding: .utf8) else { return }
         pending = nil
-        webView.evaluateJavaScript("window.swarmBox.connect.apply(null, \(list))")
+        runJS("window.swarmBox.connect.apply(null, \(list))")
     }
 
-    fileprivate func received(_ body: Any) {
+    func windowDidChange(_ window: NSWindow?) {
+        if let keyWindowObserver {
+            NotificationCenter.default.removeObserver(keyWindowObserver)
+            self.keyWindowObserver = nil
+        }
+        guard let window else { return }
+        keyWindowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncClipboardToRemote() }
+        }
+    }
+
+    func handleCommandShortcut(_ event: NSEvent) -> Bool {
+        guard link == .controlling, event.type == .keyDown else { return false }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
+        guard flags == .command,
+              let key = event.charactersIgnoringModifiers?.lowercased(),
+              let action = EditAction(rawValue: key) else { return false }
+        return handleEditAction(action)
+    }
+
+    @discardableResult
+    func handleEditAction(_ action: EditAction) -> Bool {
+        guard link == .controlling else { return false }
+        switch action {
+        case .paste: pasteFromMacClipboard()
+        case .copy, .cut, .selectAll: sendRemoteShortcut(action.rawValue)
+        }
+        return true
+    }
+
+    func syncClipboardToRemote(force: Bool = false) {
+        guard ready, link == .controlling else { return }
+        let (raw, changeCount) = readPasteboard()
+        if !force, changeCount == lastMacChangeCount { return }
+        lastMacChangeCount = changeCount
+        guard let raw, !raw.isEmpty else {
+            lastSyncedClipboardText = nil
+            return
+        }
+        let capped = Self.capClipboard(raw)
+        if !force, capped == lastSyncedClipboardText { return }
+        lastSyncedClipboardText = capped
+        guard let literal = Self.jsonStringLiteral(capped) else { return }
+        runJS("window.swarmBox && window.swarmBox.pasteText && window.swarmBox.pasteText(\(literal))")
+    }
+
+    func pasteFromMacClipboard() {
+        guard ready, link == .controlling else { return }
+        let (raw, changeCount) = readPasteboard()
+        if let raw, !raw.isEmpty {
+            let capped = Self.capClipboard(raw)
+            let changed = capped != lastSyncedClipboardText || changeCount != lastMacChangeCount
+            lastMacChangeCount = changeCount
+            lastSyncedClipboardText = capped
+            let delayMs = changed ? 80 : 20
+            if let literal = Self.jsonStringLiteral(capped) {
+                runJS("window.swarmBox && window.swarmBox.pasteAndTrigger && window.swarmBox.pasteAndTrigger(\(literal), \(delayMs))")
+                return
+            }
+        }
+        sendRemoteShortcut(EditAction.paste.rawValue)
+    }
+
+    func sendRemoteShortcut(_ letter: String) {
+        guard ready, link == .controlling, let literal = Self.jsonStringLiteral(letter) else { return }
+        runJS("window.swarmBox && window.swarmBox.sendCtrlShortcut && window.swarmBox.sendCtrlShortcut(\(literal))")
+    }
+
+    private static func capClipboard(_ text: String) -> String {
+        text.count > maxClipboardCharacters ? String(text.prefix(maxClipboardCharacters)) : text
+    }
+
+    private static func jsonStringLiteral(_ text: String) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: [text]),
+              let array = String(data: data, encoding: .utf8),
+              array.count >= 2 else { return nil }
+        return String(array.dropFirst().dropLast())
+    }
+
+    func received(_ body: Any) {
         guard let message = body as? [String: Any], let event = message["event"] as? String else { return }
         switch event {
         case "ready": ready = true; applyPause(); flush()
-        case "connect": link = (message["control"] as? Bool) == true ? .controlling : .watching
+        case "connect":
+            let controlling = (message["control"] as? Bool) == true
+            link = controlling ? .controlling : .watching
+            if controlling {
+                syncClipboardToRemote(force: true)
+                if webView.window?.isKeyWindow == true { webView.window?.makeFirstResponder(webView) }
+            }
+        case "clipboard":
+            guard link == .controlling, let raw = message["text"] as? String, !raw.isEmpty else { return }
+            let capped = Self.capClipboard(raw)
+            guard capped != lastSyncedClipboardText else { return }
+            lastSyncedClipboardText = capped
+            lastMacChangeCount = writePasteboard(capped)
         case "disconnect": if link != .idle { link = .ended(nil) }
         case "error": link = .ended(message["detail"] as? String)
         default: break
@@ -117,24 +304,74 @@ import WebKit
 }
 
 /// The session's one web view, drawn in the Desktop tab or the box's window. Each place gets its own host view and
-/// the web view moves into it, so the place being torn down (a closed window) removes only its host, never the screen
-/// the other place shows now.
+/// the web view moves into it once the host is in a window with real bounds, so enlarging into the floating window
+/// reparents the live WKWebView without a 0×0 resize or VNC reconnect.
 struct BrowserBoxScreen: NSViewRepresentable {
     let viewer: BrowserBoxViewer
-    func makeNSView(context: Context) -> NSView {
-        let host = NSView()
-        Self.show(viewer.webView, in: host)
+    func makeNSView(context: Context) -> BrowserBoxScreenHost {
+        let host = BrowserBoxScreenHost()
+        host.attach(viewer.webView)
         return host
     }
-    func updateNSView(_ host: NSView, context: Context) {
-        if viewer.webView.superview !== host { Self.show(viewer.webView, in: host) }
+    func updateNSView(_ host: BrowserBoxScreenHost, context: Context) {
+        host.attach(viewer.webView)
     }
 
     static func show(_ screen: NSView, in host: NSView) {
-        screen.removeFromSuperview()
-        screen.frame = host.bounds
-        screen.autoresizingMask = [.width, .height]
-        host.addSubview(screen)
+        if screen.superview !== host {
+            screen.removeFromSuperview()
+            screen.autoresizingMask = [.width, .height]
+            host.addSubview(screen)
+        }
+        if screen.frame != host.bounds {
+            screen.frame = host.bounds
+        }
+    }
+}
+
+final class BrowserBoxScreenHost: NSView {
+    private weak var screen: NSView?
+
+    func attach(_ view: NSView) {
+        screen = view
+        mountIfReady()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        mountIfReady()
+    }
+
+    override func layout() {
+        super.layout()
+        mountIfReady()
+    }
+
+    private func mountIfReady() {
+        guard let screen else { return }
+        // Wait until the host is attached to a window (or already owns the view) so we never
+        // bounce WKWebView into an unattached 0×0 host between the inspector and floating window.
+        if window == nil && screen.superview != nil && screen.superview !== self { return }
+        BrowserBoxScreen.show(screen, in: self)
+    }
+}
+
+/// Applies floating window level (`NSWindow.Level.floating`) to the Browser Box window so enlarging
+/// keeps Chrome visible over the main SwarmHub window while you chat with the bot.
+private struct BrowserBoxWindowStyle: NSViewRepresentable {
+    let floating: Bool
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { Self.apply(floating: floating, to: view.window) }
+        return view
+    }
+    func updateNSView(_ view: NSView, context: Context) {
+        DispatchQueue.main.async { Self.apply(floating: floating, to: view.window) }
+    }
+    private static func apply(floating: Bool, to window: NSWindow?) {
+        guard let window else { return }
+        window.level = floating ? .floating : .normal
+        window.collectionBehavior.insert(.moveToActiveSpace)
     }
 }
 
@@ -178,6 +415,18 @@ struct BrowserBoxScreen: NSViewRepresentable {
     @Published private(set) var inWindow = false
     /// "Jarvis took the browser back.": the bot ended the person's take-over (`desktop::take_back` on the server).
     @Published private(set) var note: String?
+    /// Persistent files stored in the box's `/files` volume (uploads and Chrome downloads).
+    @Published private(set) var files: [HerdrClient.BrowserBoxFile] = []
+    @Published private(set) var filesTotalBytes: Int64 = 0
+    @Published private(set) var filesMaxFileBytes: Int64 = 50 * 1024 * 1024
+    @Published private(set) var filesMaxTotalBytes: Int64 = 512 * 1024 * 1024
+    @Published private(set) var filesSupported = true
+    @Published private(set) var filesLoading = false
+    @Published private(set) var filesBusy: String?
+    @Published var filesProblem: String?
+    @Published var filesNotice: String?
+    private var filesLoadedOnce = false
+    private var filesRefreshQueued = false
     /// The holder bot's browser mode and Konrad's Chrome (`BrowserChromeSection`), read with the box's state.
     let chrome = BrowserChromeModel()
     /// Chrome mode: this bot holds the browser and works in Konrad's Chrome, so the box's screen is not opened.
@@ -330,6 +579,105 @@ struct BrowserBoxScreen: NSViewRepresentable {
         defer { Task { await refreshQuietly() } }
         return try await client().importBrowserPasswords(bot: bot, logins: rows)
     }
+
+    func refreshFilesIfNeeded() async {
+        guard !filesLoadedOnce else { return }
+        await refreshFiles()
+    }
+
+    func refreshFiles() async {
+        if filesLoading {
+            filesRefreshQueued = true
+            return
+        }
+        filesLoading = true
+        defer { filesLoading = false }
+        repeat {
+            filesRefreshQueued = false
+            do {
+                let list = try await client().browserBoxFiles(bot: bot)
+                files = list.files
+                filesTotalBytes = list.totalBytes
+                filesMaxFileBytes = list.maxFileBytes
+                filesMaxTotalBytes = list.maxTotalBytes
+                filesSupported = true
+                filesProblem = nil
+                filesLoadedOnce = true
+            } catch BrowserBox.Failure.filesUnsupported {
+                filesSupported = false
+                filesProblem = nil
+                filesLoadedOnce = true
+                filesRefreshQueued = false
+            } catch {
+                filesProblem = error.localizedDescription
+            }
+        } while filesRefreshQueued
+    }
+
+    func uploadFiles(_ urls: [URL]) async {
+        guard !urls.isEmpty else { return }
+        filesProblem = nil
+        filesNotice = nil
+        var uploaded = 0
+        defer { filesBusy = nil }
+        do {
+            let c = try client()
+            for url in urls {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard values.isRegularFile != false else {
+                    filesProblem = "Folders cannot be uploaded directly; choose individual files."
+                    continue
+                }
+                if let size = values.fileSize, Int64(size) > filesMaxFileBytes {
+                    let mb = max(1, filesMaxFileBytes / (1024 * 1024))
+                    filesProblem = "\(url.lastPathComponent) is over the \(mb) MB per-file limit."
+                    continue
+                }
+                let name = url.lastPathComponent
+                filesBusy = "Uploading \(name)…"
+                let data = try Data(contentsOf: url)
+                _ = try await c.uploadBrowserBoxFile(bot: bot, name: name, data: data)
+                uploaded += 1
+            }
+            if uploaded > 0 {
+                filesNotice = uploaded == 1 ? "Uploaded 1 file to /files." : "Uploaded \(uploaded) files to /files."
+            }
+        } catch {
+            filesProblem = error.localizedDescription
+        }
+        await refreshFiles()
+    }
+
+    func downloadFile(_ file: HerdrClient.BrowserBoxFile, to destination: URL) async {
+        filesProblem = nil
+        filesNotice = nil
+        filesBusy = "Downloading \(file.name)…"
+        defer { filesBusy = nil }
+        do {
+            let data = try await client().downloadBrowserBoxFile(bot: bot, name: file.name)
+            try data.write(to: destination, options: .atomic)
+            filesNotice = "Saved \(file.name)."
+        } catch {
+            filesProblem = error.localizedDescription
+        }
+    }
+
+    func deleteFile(_ file: HerdrClient.BrowserBoxFile) async {
+        filesProblem = nil
+        filesNotice = nil
+        filesBusy = "Deleting \(file.name)…"
+        defer { filesBusy = nil }
+        do {
+            try await client().deleteBrowserBoxFile(bot: bot, name: file.name)
+            files.removeAll { $0.name == file.name }
+            filesNotice = "Deleted \(file.name)."
+        } catch {
+            filesProblem = error.localizedDescription
+        }
+        await refreshFiles()
+    }
 }
 
 // MARK: Desktop tab and window
@@ -362,14 +710,31 @@ enum BrowserBoxSection: Equatable {
 /// Details → Desktop. All the box's controls live on the holder; every other bot points to it.
 struct BrowserBoxPanel: View {
     let bot: Bot
-    @EnvironmentObject private var store: AppStore
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            BrowserBoxPanelBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct BrowserBoxPanelBody: View {
+    let bot: Bot
+    let store: AppStore
     @Environment(\.openWindow) private var openWindow
+
+    init(store: AppStore, bot: Bot) {
+        self.store = store
+        self.bot = bot
+    }
 
     var body: some View {
         switch store.browserBoxSection(for: bot) {
         case .controls:
             let server = store.herdrServer(for: bot)
-            BrowserBoxContent(model: store.browserBoxSession(bot: bot.id, server: server), botName: bot.name, server: server, compact: true) {
+            let session = store.browserBoxSession(bot: bot.id, server: server)
+            BrowserBoxContent(model: session, botName: bot.name, server: server, compact: true) {
+                store.browserBoxWindows.insert(bot.id)
+                session.setInWindow(true)
                 openWindow(value: BrowserBoxWindowRequest(server: server, bot: bot.id, botName: bot.name))
             }
             .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
@@ -388,10 +753,11 @@ struct BrowserBoxPanel: View {
     }
 }
 
-/// The box in its own window.
+/// The box in its own floating window.
 struct BrowserBoxWindow: View {
     let request: BrowserBoxWindowRequest
     @EnvironmentObject private var store: AppStore
+    @State private var floating = true
 
     /// A window restored for a bot that no longer holds the browser shows only where it is now.
     static func showsControls(for bot: UUID, in store: AppStore) -> Bool {
@@ -402,8 +768,9 @@ struct BrowserBoxWindow: View {
     var body: some View {
         Group {
             if Self.showsControls(for: request.bot, in: store) {
-                BrowserBoxContent(model: store.browserBoxSession(bot: request.bot, server: request.server), botName: request.botName,
-                                  server: request.server, compact: false, openWindow: nil)
+                let server = store.bots.first(where: { $0.id == request.bot }).map { store.herdrServer(for: $0) } ?? request.server
+                BrowserBoxContent(model: store.browserBoxSession(bot: request.bot, server: server), botName: request.botName,
+                                  server: server, compact: false, floating: $floating, openWindow: nil)
                     .onAppear { store.browserBoxWindows.insert(request.bot) }
                     .onDisappear { store.browserBoxWindows.remove(request.bot) }
             } else if let bot = store.bots.first(where: { $0.id == request.bot }), let holder = store.browserBot(for: bot) {
@@ -419,49 +786,104 @@ struct BrowserBoxWindow: View {
             .padding(12)
             .navigationTitle("\(request.botName) · Browser Box")
             .frame(minWidth: 640, minHeight: 480)
+            .background(BrowserBoxWindowStyle(floating: floating))
     }
 }
 
 struct BrowserBoxContent: View {
+    let model: BrowserBoxModel
     let botName: String
     let server: HerdrServer
     let compact: Bool
+    let floating: Binding<Bool>?
     let openWindow: (() -> Void)?
-    @EnvironmentObject private var store: AppStore
-    /// The store's session: it outlives this view, so leaving the chat keeps the connection.
+
+    init(model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, floating: Binding<Bool>? = nil, openWindow: (() -> Void)?) {
+        self.model = model; self.botName = botName; self.server = server; self.compact = compact; self.floating = floating; self.openWindow = openWindow
+    }
+
+    var body: some View {
+        StoreAware { relay in
+            BrowserBoxContentBody(store: relay.store, model: model, botName: botName, server: server, compact: compact, floating: floating, openWindow: openWindow)
+        }
+    }
+
+    static func statusLabel(state: BrowserBoxState?, problem: String?) -> String {
+        if let state { return state.label }
+        return problem == nil ? "Checking…" : "Disconnected"
+    }
+
+    static func showsDisconnectedCard(state: BrowserBoxState?, problem: String?, shownInWindow: Bool, chromeMode: Bool) -> Bool {
+        !chromeMode && !shownInWindow && state == nil && problem != nil
+    }
+
+    static func statusDotColor(state: BrowserBoxState?, problem: String?, link: BrowserBoxViewer.Link) -> Color {
+        if link == .controlling { return .orange }
+        switch state {
+        case .running: return AppColor.good
+        case .starting, .stopping: return AppColor.sky
+        case .none: return problem == nil ? .secondary : AppColor.caution
+        case .stopped, .off, .unknown: return .secondary
+        case .unavailable, .unknownBot: return AppColor.caution
+        }
+    }
+}
+
+private struct BrowserBoxContentBody: View {
+    let store: AppStore
+    let botName: String
+    let server: HerdrServer
+    let compact: Bool
+    let floating: Binding<Bool>?
+    let openWindow: (() -> Void)?
     @ObservedObject private var model: BrowserBoxModel
-    /// The holder's browser mode: in Chrome mode the box's screen and its Watch / Take over are hidden.
+    @ObservedObject private var viewer: BrowserBoxViewer
     @ObservedObject private var chrome: BrowserChromeModel
     private var bot: UUID { model.bot }
-    /// The Desktop tab while the box's window draws the screen (the one web view is in the window then).
     private var shownInWindow: Bool { compact && model.inWindow }
     private var chromeMode: Bool { model.chromeMode }
-    /// The server's On/Off, offered while the box is off there.
     @StateObject private var serverSwitch = BrowserBoxSwitch()
     @State private var importing: PasswordImport?
+    @State private var showKeysSheet = false
     @State private var importProblem: String?
+    @State private var retrying = false
 
-    init(model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, openWindow: (() -> Void)?) {
-        self.botName = botName; self.server = server; self.compact = compact; self.openWindow = openWindow
+    init(store: AppStore, model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, floating: Binding<Bool>? = nil, openWindow: (() -> Void)?) {
+        self.store = store
+        self.botName = botName; self.server = server; self.compact = compact; self.floating = floating; self.openWindow = openWindow
         _model = ObservedObject(wrappedValue: model)
+        _viewer = ObservedObject(wrappedValue: model.viewer)
         _chrome = ObservedObject(wrappedValue: model.chrome)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             header
             if model.state == .off {
                 BrowserBoxTurnOn(model: serverSwitch)
             } else if let state = model.state, state == .unavailable || state == .unknownBot {
-                Text(state.label).font(.callout).foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppColor.caution)
+                    Text(state.label).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }.appleCard(padding: 12)
             } else {
                 if model.holdsBrowser { BrowserChromeSection(model: chrome) }
-                controls
                 if !chromeMode { screen }
-                if let importProblem { Text(importProblem).font(.caption).foregroundStyle(.red) }
+                controls
+                if !chromeMode, model.filesSupported {
+                    BrowserBoxFilesCard(model: model, compact: compact)
+                }
+                if let importProblem {
+                    Label(importProblem, systemImage: "exclamationmark.circle.fill")
+                        .font(.caption).foregroundStyle(.red)
+                }
             }
             BrowserBoxSwitchNotes(model: serverSwitch)
-            if let problem = model.problem { Text(problem).font(.caption).foregroundStyle(.red) }
+            if let problem = model.problem, !showsDisconnectedCard {
+                Label(problem, systemImage: "exclamationmark.circle.fill")
+                    .font(.caption).foregroundStyle(.red)
+            }
         }
         .browserBoxRootfulQuestion(serverSwitch)
         // Read the bot's box at once when the server's box was just turned on, instead of at the next poll.
@@ -477,83 +899,307 @@ struct BrowserBoxContent: View {
         .sheet(item: $importing) { job in
             PasswordImportSheet(job: job, botName: botName, model: model) { importing = nil }
         }
+        .sheet(isPresented: $showKeysSheet) {
+            BrowserBoxKeysSheet(botName: botName, model: model) { showKeysSheet = false }
+        }
+    }
+
+    private var showsDisconnectedCard: Bool {
+        BrowserBoxContent.showsDisconnectedCard(state: model.state, problem: model.problem, shownInWindow: shownInWindow, chromeMode: chromeMode)
+    }
+
+    private var statusDotColor: Color {
+        BrowserBoxContent.statusDotColor(state: model.state, problem: model.problem, link: viewer.link)
     }
 
     private var header: some View {
-        HStack {
-            Label("Browser Box", systemImage: "macwindow").font(.headline)
-            Spacer()
-            Text(model.state?.label ?? "Checking…").font(.caption).foregroundStyle(.secondary)
-                .accessibilityIdentifier("browserBox.state")
+        HStack(spacing: 10) {
+            SymbolTile(symbol: "globe", colour: AppColor.sky, size: 28)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Browser Box").font(.headline)
+                if !compact {
+                    Text(botName).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 5) {
+                Circle().fill(statusDotColor).frame(width: 7, height: 7)
+                Text(BrowserBoxContent.statusLabel(state: model.state, problem: model.problem))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .accessibilityIdentifier("browserBox.state")
+            }
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(AppColor.raised, in: Capsule())
+            .overlay { Capsule().strokeBorder(AppColor.outline.opacity(0.45), lineWidth: 0.75) }
+
+            if let floating {
+                Button {
+                    floating.wrappedValue.toggle()
+                } label: {
+                    Label(floating.wrappedValue ? "Pinned" : "Pin", systemImage: floating.wrappedValue ? "pin.fill" : "pin")
+                }
+                .buttonStyle(.appleGhost)
+                .controlSize(.small)
+                .help(floating.wrappedValue ? "Floating above other windows (click to unpin)" : "Keep floating above other windows")
+                .accessibilityLabel(floating.wrappedValue ? "Unpin floating window" : "Pin floating window")
+            }
         }
     }
 
     @ViewBuilder private var controls: some View {
         let state = model.state
-        let link = model.viewer.link
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) { buttons(state: state, link: link) }
-            VStack(alignment: .leading, spacing: 6) { buttons(state: state, link: link) }
-        }.controlSize(.small)
+        let link = viewer.link
+        let opening = if case .opening = link { true } else { false }
+        VStack(alignment: .leading, spacing: 8) {
+            if compact {
+                HStack(spacing: 8) {
+                    primaryActionButton(state: state, link: link, opening: opening)
+                    if !chromeMode, let openWindow {
+                        Button {
+                            openWindow()
+                        } label: {
+                            Label("Open Browser Box", systemImage: "arrow.up.forward.app")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
+                        .disabled(state == nil)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        choosePasswordsFile()
+                    } label: {
+                        Label("Import passwords…", systemImage: "key")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .disabled(state == nil || model.busy != nil)
+                    .help("Import passwords from Chrome export…")
+                    .accessibilityLabel("Import passwords from Chrome export…")
+
+                    Button {
+                        showKeysSheet = true
+                    } label: {
+                        Label("Passkeys & 2FA…", systemImage: "person.badge.key")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .disabled(state == nil)
+                    .help("Manage persistent passkeys and 2FA (TOTP) keys")
+                    .accessibilityLabel("Passkeys & 2FA…")
+
+                    if state == .running || state == .starting {
+                        Button {
+                            Task { await model.stop() }
+                        } label: {
+                            Label("Stop", systemImage: "stop.fill")
+                        }
+                        .buttonStyle(.appleDestructive)
+                        .controlSize(.small)
+                        .disabled(model.busy != nil)
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    primaryActionButton(state: state, link: link, opening: opening)
+                    if state == .running || state == .starting {
+                        Button {
+                            Task { await model.stop() }
+                        } label: {
+                            Label("Stop", systemImage: "stop.fill")
+                        }
+                        .buttonStyle(.appleDestructive)
+                        .controlSize(.small)
+                        .disabled(model.busy != nil)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        choosePasswordsFile()
+                    } label: {
+                        Label("Import passwords from Chrome export…", systemImage: "key")
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .disabled(state == nil || model.busy != nil)
+
+                    Button {
+                        showKeysSheet = true
+                    } label: {
+                        Label("Passkeys & 2FA…", systemImage: "person.badge.key")
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .disabled(state == nil)
+                }
+            }
+        }
         if !model.screenReachable, !chromeMode {
-            Text("The screen is shown only when this server is on this Mac or reached over SSH. Start, Stop and passwords still work.")
+            Text("The screen is shown only when this server is on this Mac or reached over SSH. Start, Stop, files and passwords still work.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
 
-    @ViewBuilder private func buttons(state: BrowserBoxState?, link: BrowserBoxViewer.Link) -> some View {
-        let opening = if case .opening = link { true } else { false }
+    @ViewBuilder private func primaryActionButton(state: BrowserBoxState?, link: BrowserBoxViewer.Link, opening: Bool) -> some View {
         if !chromeMode, state == .stopped || state == .stopping {
-            Button("Start") { Task { await model.open(control: false) } }.disabled(opening || state == .stopping)
-        }
-        if !chromeMode, model.screenReachable, !shownInWindow, state == .running || state == .starting {
+            Button {
+                Task { await model.open(control: false) }
+            } label: {
+                Label("Start", systemImage: "play.fill").frame(maxWidth: compact ? .infinity : nil)
+            }
+            .buttonStyle(.appleProminent)
+            .controlSize(.small)
+            .disabled(opening || state == .stopping)
+        } else if !chromeMode, model.screenReachable, !shownInWindow, state == .running || state == .starting {
             switch link {
             case .controlling:
-                Button("Return to watching") { Task { await model.open(control: false) } }
+                HStack(spacing: 6) {
+                    Button {
+                        Task { await model.open(control: false) }
+                    } label: {
+                        Label("Return to watching", systemImage: "eye").frame(maxWidth: compact ? .infinity : nil)
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+
+                    Button {
+                        model.viewer.pasteFromMacClipboard()
+                    } label: {
+                        Label("Paste", systemImage: "doc.on.clipboard")
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .help("Paste Mac clipboard into Browser Box (⌘V)")
+                    .accessibilityLabel("Paste Mac clipboard into Browser Box")
+                }
             case .watching:
-                Button("Take over") { Task { await model.open(control: true) } }
-                    .help("Use the box’s keyboard and mouse, for example to solve a captcha. The bot’s browser waits until you return.")
+                Button {
+                    Task { await model.open(control: true) }
+                } label: {
+                    Label("Take over", systemImage: "cursorarrow.click.2").frame(maxWidth: compact ? .infinity : nil)
+                }
+                .buttonStyle(.appleProminent)
+                .controlSize(.small)
+                .help("Use the box’s keyboard and mouse, for example to solve a captcha. The bot’s browser waits until you return.")
             case .idle, .ended:
-                Button("Watch") { Task { await model.open(control: false) } }
+                Button {
+                    Task { await model.open(control: false) }
+                } label: {
+                    Label("Watch", systemImage: "eye").frame(maxWidth: compact ? .infinity : nil)
+                }
+                .buttonStyle(.appleProminent)
+                .controlSize(.small)
             case .opening:
                 EmptyView()
             }
         }
-        if state == .running || state == .starting {
-            Button("Stop") { Task { await model.stop() } }.disabled(model.busy != nil)
-        }
-        Button("Import passwords from Chrome export…") { choosePasswordsFile() }
-            .disabled(state == nil || model.busy != nil)
-        if !chromeMode, let openWindow { Button("Open Browser Box", systemImage: "arrow.up.forward.app") { openWindow() } }
     }
 
     @ViewBuilder private var screen: some View {
-        let link = model.viewer.link
-        if let note = model.note { Text(note).font(.caption).foregroundStyle(.secondary) }
-        if shownInWindow {
-            HStack {
-                Text("Shown in its window.").font(.callout).foregroundStyle(.secondary)
-                if let openWindow { Button("Open in its window") { openWindow() }.controlSize(.small) }
-            }
-        } else {
-        VStack(alignment: .leading, spacing: 4) {
-            switch link {
-            case .opening(let control):
-                ProgressView(control ? "Taking over…" : (model.state == .running ? "Opening the screen…" : "Starting the box…")).controlSize(.small)
-            case .watching: Text("Watching. Take over when the bot needs you, for example for a captcha.").font(.caption).foregroundStyle(.secondary)
-            case .controlling: Text("You have control. The bot’s browser waits until you return to watching; while it is paused, captchas pass more easily.").font(.caption).foregroundStyle(.secondary)
-            case .ended(let why): Text(why ?? "The screen connection ended.").font(.caption).foregroundStyle(.secondary)
-            case .idle: EmptyView()
-            }
-            if model.screenReachable {
-                BrowserBoxScreen(viewer: model.viewer)
-                    .aspectRatio(1280.0 / 800.0, contentMode: .fit)
-                    .frame(maxWidth: .infinity, minHeight: compact ? 160 : 300)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(link == .controlling ? Color.accentColor : AppColor.separator, lineWidth: link == .controlling ? 2 : 1) }
-                    .accessibilityLabel("Browser Box screen")
-            }
+        let link = viewer.link
+        if let note = model.note {
+            Label(note, systemImage: "info.circle")
+                .font(.caption).foregroundStyle(.secondary)
         }
+        if shownInWindow {
+            VStack(spacing: 10) {
+                Image(systemName: "macwindow.on.rectangle")
+                    .font(.system(size: 24)).foregroundStyle(.secondary)
+                Text("Shown in its floating window.")
+                    .font(.callout.weight(.medium))
+                if let openWindow {
+                    Button("Focus Window") { openWindow() }
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+            .appleCard(padding: 12)
+        } else if model.state == .stopped {
+            VStack(spacing: 8) {
+                Image(systemName: "globe")
+                    .font(.system(size: 26)).foregroundStyle(.secondary)
+                Text("Browser Box is stopped")
+                    .font(.callout.weight(.medium))
+                Text("Start the box or let \(botName) open a page to see Chrome live here.")
+                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 22)
+            .appleCard(padding: 12)
+        } else if model.state == nil, let problem = model.problem {
+            VStack(spacing: 8) {
+                Image(systemName: "wifi.slash")
+                    .font(.system(size: 26)).foregroundStyle(AppColor.caution)
+                Text("Can’t reach Browser Box")
+                    .font(.callout.weight(.medium))
+                Text(problem)
+                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    guard !retrying else { return }
+                    retrying = true
+                    Task {
+                        defer { retrying = false }
+                        await model.poll()
+                    }
+                } label: {
+                    Label(retrying ? "Retrying…" : "Retry", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.appleSecondary)
+                .controlSize(.small)
+                .disabled(retrying)
+                .padding(.top, 2)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 22)
+            .appleCard(padding: 12)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                if model.screenReachable {
+                    let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    ZStack {
+                        Color(red: 0.08, green: 0.08, blue: 0.09)
+                        BrowserBoxScreen(viewer: model.viewer)
+                        if case .opening(let control) = link {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(control ? "Taking over…" : (model.state == .running ? "Opening the screen…" : "Starting the box…"))
+                                    .font(.callout.weight(.medium))
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(.ultraThinMaterial, in: Capsule())
+                        }
+                    }
+                    .aspectRatio(1280.0 / 800.0, contentMode: .fit)
+                    .frame(maxWidth: .infinity, minHeight: compact ? 168 : 340)
+                    .clipShape(shape)
+                    .overlay {
+                        shape.strokeBorder(
+                            link == .controlling ? Color.accentColor : AppColor.outline.opacity(0.6),
+                            lineWidth: link == .controlling ? 2 : 1
+                        )
+                    }
+                    .accessibilityLabel("Browser Box screen")
+                }
+                switch link {
+                case .watching:
+                    Label("Watching live · Take over when the bot needs you (e.g. a captcha).", systemImage: "eye")
+                        .font(.caption).foregroundStyle(.secondary)
+                case .controlling:
+                    Label("You have control · Bot waits until you return to watching.", systemImage: "cursorarrow.click.2")
+                        .font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
+                case .ended(let why):
+                    Label(why ?? "The screen connection ended.", systemImage: "wifi.slash")
+                        .font(.caption).foregroundStyle(.secondary)
+                case .opening, .idle:
+                    EmptyView()
+                }
+            }
         }
     }
 
@@ -574,6 +1220,226 @@ struct BrowserBoxContent: View {
             importing = PasswordImport(file: url, rows: rows)
         } catch {
             importProblem = error.localizedDescription
+        }
+    }
+}
+
+// MARK: Browser Box files
+
+struct BrowserBoxFilesCard: View {
+    @ObservedObject var model: BrowserBoxModel
+    let compact: Bool
+    @State private var expanded: Bool
+    @State private var dropTargeted = false
+
+    init(model: BrowserBoxModel, compact: Bool) {
+        self.model = model
+        self.compact = compact
+        _expanded = State(initialValue: !compact)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                    if expanded { Task { await model.refreshFiles() } }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Label("Files", systemImage: "folder")
+                            .font(.callout.weight(.medium))
+                        if !model.files.isEmpty {
+                            Text("\(model.files.count)")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(AppColor.raised, in: Capsule())
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    chooseFilesToUpload()
+                } label: {
+                    Label("Upload…", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(.appleSecondary)
+                .controlSize(.small)
+                .disabled(model.state == nil || model.filesBusy != nil)
+
+                Button {
+                    Task { await model.refreshFiles() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.appleGhost)
+                .controlSize(.small)
+                .disabled(model.filesLoading || model.filesBusy != nil)
+                .help("Refresh Browser Box files")
+                .accessibilityLabel("Refresh Browser Box files")
+            }
+
+            if expanded {
+                if let busy = model.filesBusy {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(busy).font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if model.filesLoading && model.files.isEmpty {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading files…").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if model.files.isEmpty {
+                    Text("No files yet. Upload files here (or drop them on this box) to use them in Chrome, and Chrome downloads will appear here automatically.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 6) {
+                            ForEach(model.files) { file in
+                                HStack(spacing: 8) {
+                                    Image(systemName: Self.icon(for: file.name))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 16)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(file.name)
+                                            .font(.callout)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Text("\(Self.formatBytes(file.size)) · \(file.modifiedAt.formatted(date: .abbreviated, time: .shortened))")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        saveFile(file)
+                                    } label: {
+                                        Image(systemName: "arrow.down.circle")
+                                    }
+                                    .buttonStyle(.appleGhost)
+                                    .controlSize(.small)
+                                    .disabled(model.filesBusy != nil)
+                                    .help("Download \(file.name)")
+                                    .accessibilityLabel("Download \(file.name)")
+
+                                    Button {
+                                        Task { await model.deleteFile(file) }
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.appleGhost)
+                                    .controlSize(.small)
+                                    .disabled(model.filesBusy != nil)
+                                    .help("Delete \(file.name)")
+                                    .accessibilityLabel("Delete \(file.name)")
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: compact ? 180 : 150)
+                    Text("Stored in /files (\(Self.formatBytes(model.filesTotalBytes)) of \(Self.formatBytes(model.filesMaxTotalBytes))).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let notice = model.filesNotice {
+                    Text(notice).font(.caption).foregroundStyle(.secondary)
+                }
+                if let problem = model.filesProblem {
+                    Label(problem, systemImage: "exclamationmark.circle.fill")
+                        .font(.caption).foregroundStyle(.red)
+                }
+            }
+        }
+        .appleCard(padding: 10)
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
+            handleDrop(providers)
+        }
+        .task(id: model.state) {
+            guard let state = model.state, state != .off, state != .unavailable, state != .unknownBot else { return }
+            await model.refreshFilesIfNeeded()
+        }
+    }
+
+    private func chooseFilesToUpload() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.message = "Choose files to store in this Browser Box (/files)."
+        panel.prompt = "Upload"
+        guard panel.runModal() == .OK else { return }
+        let urls = panel.urls
+        expanded = true
+        Task { await model.uploadFiles(urls) }
+    }
+
+    private func saveFile(_ file: HerdrClient.BrowserBoxFile) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = file.name
+        panel.prompt = "Save"
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        Task { await model.downloadFile(file, to: destination) }
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !matching.isEmpty else { return false }
+        expanded = true
+        Task {
+            var urls: [URL] = []
+            for provider in matching {
+                if let url = await Self.loadFileURL(from: provider) {
+                    urls.append(url)
+                }
+            }
+            if !urls.isEmpty {
+                await model.uploadFiles(urls)
+            }
+        }
+        return true
+    }
+
+    private static func loadFileURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    continuation.resume(returning: url)
+                } else if let url = item as? URL {
+                    continuation.resume(returning: url)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private static func formatBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private static func icon(for name: String) -> String {
+        switch URL(fileURLWithPath: name).pathExtension.lowercased() {
+        case "pdf": return "doc.richtext"
+        case "png", "jpg", "jpeg", "gif", "webp", "heic", "svg": return "photo"
+        case "csv", "xls", "xlsx": return "tablecells"
+        case "zip", "gz", "tar", "tgz": return "doc.zipper"
+        case "txt", "md", "json", "xml", "log": return "doc.text"
+        default: return "doc"
         }
     }
 }
@@ -625,8 +1491,8 @@ struct PasswordImportSheet: View {
             .font(.callout).fixedSize(horizontal: false, vertical: true)
         HStack {
             TextField("Search sites", text: $search).textFieldStyle(.roundedBorder)
-            Button("Select shown") { ticked.formUnion(shown.map(\.host)) }.disabled(running)
-            Button("None") { ticked = [] }.disabled(running)
+            Button("Select shown") { ticked.formUnion(shown.map(\.host)) }.buttonStyle(.appleSecondary).disabled(running)
+            Button("None") { ticked = [] }.buttonStyle(.appleSecondary).disabled(running)
         }.controlSize(.small)
         List(shown) { site in
             Toggle(isOn: Binding(get: { ticked.contains(site.host) }, set: { on in if on { ticked.insert(site.host) } else { ticked.remove(site.host) } })) {
@@ -644,8 +1510,9 @@ struct PasswordImportSheet: View {
                 Text("Writing passwords into the box… This can take a few minutes.").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            Button("Cancel", role: .cancel) { close() }.keyboardShortcut(.cancelAction).disabled(running)
+            Button("Cancel", role: .cancel) { close() }.buttonStyle(.appleSecondary).keyboardShortcut(.cancelAction).disabled(running)
             Button("Import \(ticked.count) \(ticked.count == 1 ? "site" : "sites")…") { confirming = true }
+                .buttonStyle(.appleProminent)
                 .keyboardShortcut(.defaultAction).disabled(ticked.isEmpty || running || chosenRows.isEmpty)
         }
         .confirmationDialog("Import passwords for \(ticked.count) \(ticked.count == 1 ? "site" : "sites")?", isPresented: $confirming) {
@@ -668,8 +1535,8 @@ struct PasswordImportSheet: View {
                 Button("Move CSV to Trash") {
                     do { try FileManager.default.trashItem(at: job.file, resultingItemURL: nil); trashed = true; failure = nil }
                     catch { failure = "Could not move the file to the Trash. Delete it in Finder." }
-                }.disabled(trashed)
-                Button("Done") { close() }.keyboardShortcut(.defaultAction)
+                }.buttonStyle(.appleSecondary).disabled(trashed)
+                Button("Done") { close() }.buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
             }
         }
     }

@@ -4,6 +4,7 @@
 mod cleanup;
 mod docker_transport;
 pub(crate) mod chrome;
+pub(crate) mod keys;
 pub(crate) mod relay;
 mod routes;
 pub(crate) mod runtime;
@@ -52,6 +53,9 @@ pub(crate) struct Secrets {
 #[serde(default)]
 pub(crate) struct Settings {
     pub enabled: bool,
+    /// A disable invalidates outstanding Chrome invitations, including across CLI and bridge processes.
+    #[serde(skip_serializing_if = "zero_revision")]
+    pub(crate) pairing_revision: u64,
     pub runtime: Option<Kind>,
     pub rootful_ok: bool,
     pub daemon: Option<String>,
@@ -67,6 +71,10 @@ pub(crate) struct Settings {
     pub bot_at_ms: Option<i64>,
 }
 
+fn zero_revision(revision: &u64) -> bool {
+    *revision == 0
+}
+
 pub(crate) fn settings(data: &Path) -> Settings {
     read_settings(data).unwrap_or_default()
 }
@@ -79,24 +87,6 @@ fn read_settings(data: &Path) -> io::Result<Settings> {
     }
 }
 
-/// Keep this lock separate from the lifecycle guard. Holder changes can run inside
-/// a database write, while setup and cleanup can await Docker and read the journal.
-fn update_settings(data: &Path, change: impl FnOnce(&mut Settings) -> io::Result<()>) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(data.join("browser-box-settings.lock"))?;
-    lock.lock()?;
-    let mut latest = read_settings(data)?;
-    change(&mut latest)?;
-    save(data, &latest)
-}
-
 pub(crate) fn save(data: &Path, settings: &Settings) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
     // A temporary file is created 0600; renaming it keeps the mode and the swap is atomic.
@@ -107,23 +97,53 @@ pub(crate) fn save(data: &Path, settings: &Settings) -> io::Result<()> {
     Ok(())
 }
 
+fn settings_lock(data: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(data.join("browser-box-settings.lock"))
+}
+
+/// Serializes whole-file settings updates, including across CLI and bridge processes.
+/// Keep this lock separate from the lifecycle guard: holder changes already hold the history DB,
+/// while starts and setup hold the lifecycle lock and may await Docker.
+fn try_update_settings(
+    data: &Path,
+    update: impl FnOnce(&mut Settings) -> io::Result<bool>,
+) -> io::Result<Settings> {
+    let lock = settings_lock(data)?;
+    lock.lock()?;
+    let mut set = read_settings(data)?;
+    if update(&mut set)? {
+        save(data, &set)?;
+    }
+    Ok(set)
+}
+
+fn update_settings(data: &Path, update: impl FnOnce(&mut Settings) -> bool) -> io::Result<Settings> {
+    try_update_settings(data, |set| Ok(update(set)))
+}
+
 pub(crate) fn enabled(data: &Path) -> bool {
     settings(data).enabled
 }
 
-/// The name SwarmHub registers the browser's MCP server under in every agent program. It is reserved:
-/// a person's own server named `browser` must never share the browser's exemption from review.
+/// The reserved name of SwarmHub's browser MCP server.
 pub(crate) const SERVER: &str = "swarmhub_browser";
-/// Set to `1` on the agent's environment when its launch registered `SERVER` (`approvals::browser_exempt`).
-pub(crate) const TOOL_ENV: &str = "SWARMHUB_BROWSER_TOOL";
 
 /// The box's routes and Chrome mode's (`chrome::routes`).
 pub(crate) fn routes() -> axum::Router<Workspace> {
     routes::routes().merge(chrome::routes::routes())
 }
 
-/// The one bot on this server that has the browser: the bot the person chose in the app, while it
-/// is registered, else the main bot. Every other bot hands browser work to it.
+/// The one bot on this server that has the browser: the bot chosen by the person or the main bot on the person's
+/// demand, while it is registered, else the main bot. Every other bot hands browser work to it.
 pub(crate) fn holder(db: &rusqlite::Connection, data: &Path) -> rusqlite::Result<Option<crate::bots::Bot>> {
     if let Some(id) = settings(data).bot
         && let Some(bot) = crate::bots::one(db, &id)?
@@ -136,13 +156,25 @@ pub(crate) fn holder(db: &rusqlite::Connection, data: &Path) -> rusqlite::Result
 /// Gives the browser to `bot` (`None`: back to the main bot), recording `by` (who changed it) and when. The previous
 /// holder's calls are refused from now on and its box stops at the next sweep (its profile stays).
 pub(crate) fn set_holder(data: &Path, bot: Option<&str>, by: &str) -> io::Result<()> {
+    update_holder(data, bot, by, None)
+}
+
+/// Clears the explicit choice only if it still names the bot being removed.
+pub(crate) fn clear_removed_holder(data: &Path, removed: &str, by: &str) -> io::Result<()> {
+    update_holder(data, None, by, Some(removed))
+}
+
+fn update_holder(data: &Path, bot: Option<&str>, by: &str, removed: Option<&str>) -> io::Result<()> {
     update_settings(data, |set| {
+        if removed.is_some_and(|id| set.bot.as_deref() != Some(id)) {
+            return false;
+        }
         set.bot = bot.map(str::to_owned);
         set.bot_by = Some(by.to_owned());
-        set.bot_at_ms = Some(crate::history::now());
-        Ok(())
+        set.bot_at_ms = Some(crate::history::now().max(set.bot_at_ms.unwrap_or(0).saturating_add(1)));
+        eprintln!("Browser Box: browser bot set to {} by {by}", bot.unwrap_or("the main bot"));
+        true
     })?;
-    eprintln!("Browser Box: browser bot set to {} by {by}", bot.unwrap_or("the main bot"));
     Ok(())
 }
 
@@ -154,18 +186,53 @@ pub(crate) fn not_holder(holder: Option<&crate::bots::Bot>) -> String {
     }
 }
 
-/// Whether a launch gets the browser tool: the launch has MCP tools and is the agent of the bot that has the
-/// browser (helpers and agents of no bot never get one; `relay` refuses them too). The server's switch does
-/// not matter here: with the box off, every call is answered with how to turn it on (`relay::TOOL_OFF`).
+/// Resolves the bot whose Browser Box `launch_key` may use:
+/// - A direct bot launch (`Who::Bot(bot)`) is allowed iff `bot` is the current holder.
+/// - A non-review helper (`Who::Helper`) is allowed iff its owning parent bot is the current holder,
+///   routing the helper to its parent bot's Browser Box.
+/// - `--review` helpers, helpers of non-holder bots, and unknown launches are refused.
+pub(crate) fn browser_bot_for_launch(
+    db: &rusqlite::Connection,
+    data: &Path,
+    launch_key: &str,
+) -> Result<String, String> {
+    let current_holder = holder(db, data).map_err(|_| UNREADABLE.to_string())?;
+    match crate::bots::of_launch(db, launch_key) {
+        Ok(crate::bots::Who::Bot(bot)) => {
+            if current_holder.as_ref().is_some_and(|h| h.id == bot.id) {
+                Ok(bot.id)
+            } else {
+                Err(not_holder(current_holder.as_ref()))
+            }
+        }
+        Ok(crate::bots::Who::Helper) => {
+            if crate::helpers::is_review(db, launch_key) {
+                return Err(relay::REVIEW_HELPER.to_string());
+            }
+            let parent = crate::bots::helper_parent_bot(db, launch_key)
+                .map_err(|_| UNREADABLE.to_string())?;
+            match (parent, &current_holder) {
+                (Some(parent), Some(holder)) if parent.id == holder.id => Ok(parent.id),
+                (Some(_), _) => Err(not_holder(current_holder.as_ref())),
+                (None, _) => Err(relay::HELPERS.to_string()),
+            }
+        }
+        Ok(crate::bots::Who::Nobody) => Err(relay::NOT_A_BOT.to_string()),
+        Err(_) => Err(UNREADABLE.to_string()),
+    }
+}
+
+/// Whether a launch gets the browser tool: the launch has MCP tools and is either the agent of the bot
+/// that holds the browser or a non-review helper spawned by that holder bot (`relay` enforces the same
+/// check live on every connection and call). The server's switch does not matter here: with the box off,
+/// every call is answered with how to turn it on (`relay::TOOL_OFF`).
 pub(crate) fn browser_for(journal: &Path, launch_key: &str) -> bool {
     if std::env::var("SWARMHUB_DISABLE_MCP").as_deref() == Ok("1") {
         return false;
     }
     let data = journal.parent().unwrap_or(Path::new("."));
-    crate::history::connection(journal).is_ok_and(|db| {
-        matches!(crate::bots::of_launch(&db, launch_key), Ok(crate::bots::Who::Bot(bot))
-            if holder(&db, data).is_ok_and(|holder| holder.is_some_and(|h| h.id == bot.id)))
-    })
+    crate::history::connection(journal)
+        .is_ok_and(|db| browser_bot_for_launch(&db, data, launch_key).is_ok())
 }
 
 // MARK: Lifecycle
@@ -193,6 +260,9 @@ pub(crate) type Asked = Arc<dyn Fn(&str, i64) -> (String, bool) + Send + Sync>;
 pub(crate) type Zone = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 /// Starts a Chrome-mode tool given the path of `cdp.sock`, with its stdin and stdout piped (tests).
 pub(crate) type ChromeSpawn = Arc<dyn Fn(&Path) -> io::Result<tokio::process::Child> + Send + Sync>;
+/// Resolves a bot's host workspace folder (tests).
+#[cfg(test)]
+pub(crate) type WorkspaceOf = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 /// A Chrome-mode tool session: its stdin (the secret already written), its stdout, and the tool.
 pub(crate) type ChromeSession = (
     tokio::process::ChildStdin,
@@ -281,8 +351,18 @@ pub(crate) struct Boxes {
     pub(crate) mode_of: std::sync::OnceLock<chrome::ModeOf>,
     /// Starts a Chrome-mode tool in place of the container runtime (tests).
     pub(crate) chrome_spawn: std::sync::OnceLock<ChromeSpawn>,
+    /// Resolves a bot's host workspace folder in tests; unset uses `core::bot_workspace_root()/<bot>`.
+    #[cfg(test)]
+    pub(crate) workspace_of: std::sync::OnceLock<WorkspaceOf>,
     /// Which start each bot's current Chrome-mode tool is (`ChromeTool`); changed under the bot's start lock.
     chrome_tools: Mutex<HashMap<String, (u64, Option<String>)>>,
+    /// Launch keys whose `mcp-browser` relay session has answered `tools/list`.
+    mcp_tools_listed: Mutex<std::collections::HashSet<String>>,
+    /// Live CDP WebAuthn authenticator supervisors per running Browser Box (`bot` -> handle).
+    webauthn: Mutex<HashMap<String, keys::AuthenticatorHandle>>,
+    /// Optional CDP connector override for tests (`keys::CdpConnect`).
+    #[cfg(test)]
+    pub(crate) webauthn_connect: std::sync::OnceLock<keys::CdpConnect>,
 }
 
 impl Default for Boxes {
@@ -302,7 +382,13 @@ impl Default for Boxes {
             chrome: Arc::default(),
             mode_of: std::sync::OnceLock::new(),
             chrome_spawn: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            workspace_of: std::sync::OnceLock::new(),
             chrome_tools: Mutex::default(),
+            mcp_tools_listed: Mutex::default(),
+            webauthn: Mutex::default(),
+            #[cfg(test)]
+            webauthn_connect: std::sync::OnceLock::new(),
         }
     }
 }
@@ -478,6 +564,14 @@ fn runtime_unavailable(set: &Settings) -> String {
     if set.docker.is_some() {
         return "The saved Docker CLI is unavailable. Restore it at its original path to access the workspace’s browser resources.".into();
     }
+    if let Some(kind) = set.runtime
+        && kind != Kind::Docker
+    {
+        return format!(
+            "The browser box was turned on for {}, which is no longer on this server. Run `swarmhub-herdr service browser enable` again.",
+            setup::name(kind)
+        );
+    }
     if setup::needs_legacy_recovery(set) {
         return setup::LEGACY_MIGRATION.into();
     }
@@ -503,13 +597,13 @@ fn remember_runtime(data: &Path, set: &Settings, runtime: &Runtime) -> Result<()
         return Err(setup::LEGACY_MIGRATION.into());
     }
     if set.runtime.is_none() || set.docker.is_none() {
-        update_settings(data, |latest| {
+        try_update_settings(data, |latest| {
             if latest.daemon != runtime.daemon || latest.docker.as_ref().is_some_and(|saved| Some(saved) != runtime.selection.as_ref()) {
                 return Err(io::Error::other("The browser Docker binding changed during startup."));
             }
             latest.runtime = Some(runtime.kind);
             latest.docker = runtime.selection.clone();
-            Ok(())
+            Ok(true)
         }).map_err(|why| format!("Could not record the browser box daemon: {why}"))?;
     }
     Ok(())
@@ -537,6 +631,21 @@ impl Boxes {
         let _ = self.zone.set(zone);
     }
 
+    pub(crate) fn mark_mcp_tools_listed(&self, launch_key: &str) {
+        let mut listed = self.mcp_tools_listed.lock().unwrap_or_else(|e| e.into_inner());
+        if listed.len() >= 256 {
+            listed.clear();
+        }
+        listed.insert(launch_key.to_owned());
+    }
+
+    pub(crate) fn mcp_tools_listed(&self, launch_key: &str) -> bool {
+        self.mcp_tools_listed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(launch_key)
+    }
+
     /// The box's zone and languages: the server's (unset or unreadable: UTC).
     fn locale(&self) -> runtime::Locale {
         let zone = self.zone.get().and_then(|zone| zone());
@@ -554,6 +663,17 @@ impl Boxes {
         self.mode_of
             .get()
             .map_or(Ok(chrome::Mode::Box), |mode_of| mode_of(bot))
+    }
+
+    /// The bot's workspace folder on the host (`core::bot_workspace_root()/<bot_id>`), if known.
+    pub(crate) fn bot_workspace(&self, bot: &str) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(workspace_of) = self.workspace_of.get() {
+            return workspace_of(bot);
+        }
+        let folder = crate::core::bot_folder_name(bot)?;
+        let root = crate::core::bot_workspace_root().ok().flatten()?;
+        Some(root.join(folder))
     }
 
     fn check_present(&self, bot: &str) -> Result<(), String> {
@@ -683,7 +803,49 @@ impl Boxes {
                 generation,
             },
         );
+        self.start_webauthn(data, bot, &runtime, &owner);
         Ok((port, secrets))
+    }
+
+    fn start_webauthn(&self, data: &Path, bot: &str, runtime: &Runtime, owner: &runtime::Owner) {
+        #[cfg(test)]
+        let handle = self
+            .webauthn_connect
+            .get()
+            .map(|connect| keys::spawn_authenticator(data.to_path_buf(), bot.to_string(), connect.clone()));
+        #[cfg(not(test))]
+        let handle = Some(keys::spawn_docker_authenticator(
+            data.to_path_buf(),
+            bot.to_string(),
+            runtime.clone(),
+            owner,
+        ));
+        #[cfg(test)]
+        let _ = (runtime, owner);
+        if let Some(handle) = handle {
+            self.webauthn.lock().unwrap().insert(bot.to_string(), handle);
+        }
+    }
+
+    pub(crate) fn stop_webauthn(&self, bot: &str) {
+        self.webauthn.lock().unwrap().remove(bot);
+    }
+
+    pub(crate) fn remove_live_passkey(&self, bot: &str, cred_id: &str) {
+        if let Some(handle) = self.webauthn.lock().unwrap().get(bot) {
+            handle.remove_passkey(cred_id.to_string());
+        }
+    }
+
+    pub(crate) async fn type_totp(&self, bot: &str, code: String) -> Result<(), String> {
+        let rx = {
+            let guard = self.webauthn.lock().unwrap();
+            let Some(handle) = guard.get(bot) else {
+                return Err("Browser Box is not running or its Chrome CDP session is not connected.".into());
+            };
+            handle.request_type_totp(code)?
+        };
+        keys::await_type_totp(rx).await
     }
 
     async fn image_ready(&self, runtime: &Runtime) -> Result<(), String> {
@@ -962,6 +1124,9 @@ impl Boxes {
                 let lock = self.start_lock(bot);
                 let _held = lock.lock().await;
                 let _setup = setup::lifecycle_guard(data, false).await?;
+                if !enabled(data) {
+                    return Err(OFF.into());
+                }
                 self.check_present(bot)?;
                 self.stop_on_binding(data, bot, false).await?;
                 let runtime = configured_runtime(&self.folders(), &settings(data)).await?;
@@ -991,6 +1156,158 @@ impl Boxes {
             self.ensure(data, bot).await?;
         }
         Err("Chrome has not made its password database yet. Open the bot's Desktop once, then import again.".into())
+    }
+
+    async fn files_context(
+        &self,
+        data: &Path,
+        bot: &str,
+        record_daemon: bool,
+    ) -> Result<(Runtime, runtime::Owner), FilesError> {
+        runtime::valid_bot(bot).map_err(FilesError::Unavailable)?;
+        if !enabled(data) {
+            return Err(FilesError::Unavailable(OFF.into()));
+        }
+        self.check_present(bot).map_err(FilesError::Unavailable)?;
+        let set = read_settings(data).map_err(|why| FilesError::Unavailable(why.to_string()))?;
+        let runtime = configured_runtime(&self.folders(), &set)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        if record_daemon {
+            remember_runtime(data, &set, &runtime).map_err(FilesError::Unavailable)?;
+        }
+        let owner = runtime::Owner::existing(data, bot).map_err(FilesError::Unavailable)?;
+        Ok((runtime, owner))
+    }
+
+    /// Lists regular files stored in the bot's Browser Box `/files` volume.
+    pub(crate) async fn list_files(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+    ) -> Result<BoxFileList, FilesError> {
+        let _setup = setup::lifecycle_guard(data, false)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        let (runtime, owner) = self.files_context(data, bot, false).await?;
+        if !runtime
+            .files_volume_exists(&owner)
+            .await
+            .map_err(FilesError::Unavailable)?
+        {
+            return Ok(BoxFileList::empty());
+        }
+        self.image_ready(&runtime)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        let out = runtime
+            .exec(runtime.files_op(&owner, &self.image, "list", None))
+            .await
+            .map_err(FilesError::from_helper)?;
+        serde_json::from_str(out.trim())
+            .map_err(|_| FilesError::Unavailable("Could not read the Browser Box file list.".into()))
+    }
+
+    /// Reads one file from the bot's Browser Box `/files` volume as raw bytes.
+    pub(crate) async fn read_file(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+        name: &str,
+    ) -> Result<Vec<u8>, FilesError> {
+        if !valid_box_filename(name) {
+            return Err(FilesError::InvalidFile);
+        }
+        let _setup = setup::lifecycle_guard(data, false)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        let (runtime, owner) = self.files_context(data, bot, false).await?;
+        if !runtime
+            .files_volume_exists(&owner)
+            .await
+            .map_err(FilesError::Unavailable)?
+        {
+            return Err(FilesError::NotFound);
+        }
+        self.image_ready(&runtime)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        runtime
+            .exec_bytes(runtime.files_op(&owner, &self.image, "get", Some(name)), None)
+            .await
+            .map_err(FilesError::from_helper)
+    }
+
+    /// Uploads (creates or replaces) one file inside the bot's Browser Box `/files` volume.
+    pub(crate) async fn write_file(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<BoxFile, FilesError> {
+        if !valid_box_filename(name) {
+            return Err(FilesError::InvalidFile);
+        }
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(FilesError::TooLarge);
+        }
+        let _setup = setup::lifecycle_guard(data, false)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        let (runtime, owner) = self.files_context(data, bot, true).await?;
+        let daemon = runtime
+            .daemon
+            .as_deref()
+            .ok_or_else(|| FilesError::Unavailable(runtime::DAEMON_HINT.into()))?;
+        cleanup::record_volume_daemon(data, bot, daemon).map_err(FilesError::Unavailable)?;
+        self.image_ready(&runtime)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        runtime
+            .ensure_files_volume(&owner)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        let out = runtime
+            .exec_with_input(
+                runtime.files_op(&owner, &self.image, "put", Some(name)),
+                bytes,
+            )
+            .await
+            .map_err(FilesError::from_helper)?;
+        serde_json::from_str(out.trim())
+            .map_err(|_| FilesError::Unavailable("Could not save the file in the Browser Box.".into()))
+    }
+
+    /// Deletes one file from the bot's Browser Box `/files` volume.
+    pub(crate) async fn delete_file(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+        name: &str,
+    ) -> Result<(), FilesError> {
+        if !valid_box_filename(name) {
+            return Err(FilesError::InvalidFile);
+        }
+        let _setup = setup::lifecycle_guard(data, false)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        let (runtime, owner) = self.files_context(data, bot, false).await?;
+        if !runtime
+            .files_volume_exists(&owner)
+            .await
+            .map_err(FilesError::Unavailable)?
+        {
+            return Err(FilesError::NotFound);
+        }
+        self.image_ready(&runtime)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        runtime
+            .exec(runtime.files_op(&owner, &self.image, "delete", Some(name)))
+            .await
+            .map_err(FilesError::from_helper)?;
+        Ok(())
     }
 
     pub(crate) async fn stop(&self, data: &Path, bot: &str, remove_volume: bool) -> Result<(), String> {
@@ -1034,6 +1351,7 @@ impl Boxes {
 
     /// The caller holds the bot lock. Verify against the original daemon before releasing state.
     async fn reconcile(&self, data: &Path, bot: &str, runtime: &Runtime, force: bool) -> Result<(), String> {
+        self.stop_webauthn(bot);
         if cleanup::reconcile(data, bot, runtime, force).await?.is_some() {
             self.running.lock().unwrap().remove(bot);
         }
@@ -1379,6 +1697,65 @@ pub(crate) struct Imported {
     pub updated: usize,
 }
 
+pub(crate) const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_FILES_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) fn valid_box_filename(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with(".swarmhub-tmp-")
+        && name.len() <= 255
+        && !name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoxFile {
+    pub name: String,
+    pub size: u64,
+    pub modified_ms: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoxFileList {
+    pub files: Vec<BoxFile>,
+    pub total_bytes: u64,
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+impl BoxFileList {
+    pub(crate) fn empty() -> Self {
+        Self {
+            files: Vec::new(),
+            total_bytes: 0,
+            max_file_bytes: MAX_FILE_BYTES as u64,
+            max_total_bytes: MAX_TOTAL_FILES_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FilesError {
+    NotFound,
+    TooLarge,
+    QuotaExceeded,
+    InvalidFile,
+    Unavailable(String),
+}
+
+impl FilesError {
+    fn from_helper(why: String) -> Self {
+        match why.trim() {
+            "NOT_FOUND" => Self::NotFound,
+            "TOO_LARGE" => Self::TooLarge,
+            "QUOTA_EXCEEDED" => Self::QuotaExceeded,
+            "INVALID_FILE" => Self::InvalidFile,
+            _ => Self::Unavailable(why),
+        }
+    }
+}
+
 /// Kept only for its `Drop`, which counts the watcher down.
 pub(crate) struct ViewerHeld(#[allow(dead_code)] Held);
 /// Kept only for its `Drop`, which counts the connection down.
@@ -1386,8 +1763,54 @@ pub(crate) struct ToolHeld(#[allow(dead_code)] Held);
 
 // MARK: For the bridge
 
-fn data(w: &Workspace) -> &Path {
+pub(crate) fn data(w: &Workspace) -> &Path {
     w.history.file().parent().unwrap_or(Path::new("."))
+}
+
+/// Queues a wake notice in `bot_outbox` for the current Browser Box holder bot (if it exists, matches
+/// `expected_bot` when given, is not sleeping, and has no identical pending notice yet), then wakes `desk`.
+pub(crate) fn notify_holder(
+    history: &crate::history::History,
+    data: &Path,
+    expected_bot: Option<&str>,
+    text: &str,
+) -> bool {
+    let queued = crate::bots::write(history, |ctx| {
+        let Some(holder) = holder(ctx.db, data)? else {
+            return Ok(false);
+        };
+        if expected_bot.is_some_and(|expected| holder.id != expected) || holder.sleeping {
+            return Ok(false);
+        }
+        let duplicate: bool = ctx.db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM bot_outbox
+                WHERE bot=?1 AND cause='note' AND state='pending' AND text=?2
+            )",
+            rusqlite::params![holder.id, text],
+            |row| row.get(0),
+        )?;
+        if duplicate {
+            return Ok(false);
+        }
+        crate::bots::rules::post(
+            ctx,
+            crate::bots::rules::Post {
+                bot: &holder.id,
+                text,
+                cause: "note",
+                ..crate::bots::rules::Post::default()
+            },
+        )?;
+        Ok(true)
+    });
+    match queued {
+        Ok(true) => {
+            crate::bots::desk::kick();
+            true
+        }
+        _ => false,
+    }
 }
 
 pub(crate) async fn ensure(w: &Workspace, bot: &str) -> Result<(u16, Secrets), String> {
@@ -1402,6 +1825,27 @@ pub(crate) async fn import_logins(w: &Workspace, bot: &str, logins: &[Login]) ->
     w.browser_boxes.import_logins(data(w), bot, logins).await
 }
 
+pub(crate) async fn list_files(w: &Workspace, bot: &str) -> Result<BoxFileList, FilesError> {
+    w.browser_boxes.list_files(data(w), bot).await
+}
+
+pub(crate) async fn read_file(w: &Workspace, bot: &str, name: &str) -> Result<Vec<u8>, FilesError> {
+    w.browser_boxes.read_file(data(w), bot, name).await
+}
+
+pub(crate) async fn write_file(
+    w: &Workspace,
+    bot: &str,
+    name: &str,
+    bytes: Vec<u8>,
+) -> Result<BoxFile, FilesError> {
+    w.browser_boxes.write_file(data(w), bot, name, bytes).await
+}
+
+pub(crate) async fn delete_file(w: &Workspace, bot: &str, name: &str) -> Result<(), FilesError> {
+    w.browser_boxes.delete_file(data(w), bot, name).await
+}
+
 pub(crate) async fn stop(w: &Workspace, bot: &str, remove_volume: bool) -> Result<(), String> {
     w.browser_boxes.stop(data(w), bot, remove_volume).await
 }
@@ -1414,6 +1858,8 @@ pub(crate) fn finish_bot_removal(w: Workspace, bot: String) {
         let _guard = lock.lock().await;
         let data = data(&w);
         secrets::forget(data, &bot);
+        keys::forget(data, &bot);
+        boxes.stop_webauthn(&bot);
         // A re-registered bot may already have drained this exact obligation and started afresh.
         if matches!(cleanup::record(data, &bot), Ok(Some(r)) if r.pending && r.deleted)
             && let Err(why) = boxes.stop_locked(data, &bot, true).await
@@ -1530,6 +1976,7 @@ mod tests {
             bot: Some("ana".into()),
             bot_by: Some("the person".into()),
             bot_at_ms: Some(5),
+            pairing_revision: 0,
         };
         save(dir.path(), &saved).unwrap();
         assert!(enabled(dir.path()));
@@ -1629,6 +2076,40 @@ mod tests {
     fn image_constant_is_set() {
         assert!(!IMAGE.is_empty());
     }
+
+    #[test]
+    fn holder_write_waits_for_the_settings_read_modify_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        save(data, &Settings { enabled: true, ..Settings::default() }).unwrap();
+
+        std::thread::scope(|scope| {
+            let (entered, starting) = std::sync::mpsc::channel();
+            let (done, finished) = std::sync::mpsc::channel();
+            update_settings(data, |set| {
+                scope.spawn(move || {
+                    entered.send(()).unwrap();
+                    done.send(set_holder(data, Some("ana"), "test")).unwrap();
+                });
+                starting.recv().unwrap();
+                assert_eq!(
+                    finished.recv_timeout(Duration::from_millis(100)).unwrap_err(),
+                    std::sync::mpsc::RecvTimeoutError::Timeout,
+                );
+                set.enabled = false;
+                set.pairing_revision += 1;
+                true
+            })
+            .unwrap();
+            finished.recv().unwrap().unwrap();
+        });
+
+        let set = settings(data);
+        assert!(!set.enabled);
+        assert_eq!(set.pairing_revision, 1);
+        assert_eq!(set.bot.as_deref(), Some("ana"));
+    }
+
 }
 
 #[cfg(test)]
@@ -1856,7 +2337,7 @@ exec python3 -S '{fixture}' "$@"
         let restarted = Boxes::with_folders(f.boxes.folders());
         restarted.adopt_or_stop(&data).await;
         assert_eq!(cleanup::chrome_jobs(&data).unwrap().len(), 1);
-        fs::remove_file(offline).unwrap();
+        fs::remove_file(&offline).unwrap();
         restarted.sweep(&data).await;
         assert_eq!(cleanup::chrome_jobs(&data).unwrap().len(), 1);
 
@@ -1897,7 +2378,7 @@ exec python3 -S '{fixture}' "$@"
         let restarted = Boxes::with_folders(f.boxes.folders());
         restarted.adopt_or_stop(&data).await;
         restarted.sweep(&data).await;
-        fs::remove_file(offline).unwrap();
+        fs::remove_file(&offline).unwrap();
         restarted.sweep(&data).await;
         assert!(!f.present("container", &owner.chrome_name()));
         assert!(cleanup::chrome_jobs(&data).unwrap().is_empty());
@@ -1907,7 +2388,7 @@ exec python3 -S '{fixture}' "$@"
         fs::write(&offline, "").unwrap();
         restarted.sweep(&data).await;
         assert!(f.present("container", &owner.chrome_name()));
-        fs::remove_file(offline).unwrap();
+        fs::remove_file(&offline).unwrap();
         restarted.sweep(&data).await;
         assert!(!f.present("container", &owner.chrome_name()));
         assert!(f.present("container", &foreign.chrome_name()));
@@ -2054,7 +2535,11 @@ exec python3 -S '{fixture}' "$@"
         let f = fake(true, "").await;
         let boxes = Arc::new(Boxes::with_folders(vec![f.dir.path().join("nothing-here")]));
         let err = boxes.ensure(&f.data(), "ana").await.unwrap_err();
-        assert_eq!(err, "The browser box needs Docker or OrbStack on this server.");
+        assert_eq!(err, setup::LEGACY_MIGRATION);
+        assert_eq!(
+            runtime_unavailable(&Settings::default()),
+            "The browser box needs Docker or OrbStack on this server."
+        );
     }
 
     #[tokio::test]
@@ -2177,8 +2662,9 @@ exec python3 -S '{fixture}' "$@"
         f.boxes.ensure(&f.data(), "ana").await.unwrap();
         f.boxes.stop(&f.data(), "ana", false).await.unwrap();
         f.boxes.ensure(&f.data(), "ana").await.unwrap();
-        assert_eq!(f.log().iter().filter(|l| l.starts_with("volume create ")).count(), 1);
+        assert_eq!(f.log().iter().filter(|l| l.starts_with("volume create ")).count(), 2);
         assert!(f.present("volume", &f.owner("ana").volume_name()));
+        assert!(f.present("volume", &f.owner("ana").files_volume_name()));
     }
 
     #[tokio::test]
@@ -2480,7 +2966,14 @@ exec python3 -S '{fixture}' "$@"
         tokio::time::advance(Duration::from_secs(10 * 60)).await;
         tokio::time::resume();
         f.boxes.sweep(&f.data()).await;
-        assert!(f.log().is_empty());
+        assert!(f.boxes.running("ana").is_some());
+        assert!(
+            !f.log()
+                .iter()
+                .any(|l| l.starts_with("stop ") || l.starts_with("rm ")),
+            "{:#?}",
+            f.log()
+        );
     }
 
     #[tokio::test]
@@ -2638,6 +3131,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                pairing_revision: 0,
             },
         )
         .unwrap();
@@ -2670,6 +3164,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                pairing_revision: 0,
             },
         )
         .unwrap();
@@ -2917,7 +3412,7 @@ exec python3 -S '{fixture}' "$@"
 
         fs::write(bin.join("replacement"), "").unwrap();
         let status = setup::status(&data, &[], restarted.image()).await;
-        let why = restarted.ensure(&data, "ana").await.err().unwrap();
+        let why = Arc::new(restarted).ensure(&data, "ana").await.err().unwrap();
         assert!(why.contains(status["isolates"].as_str().unwrap()), "{why}");
         assert!(!why.contains("other-daemon"));
         let log = fs::read_to_string(home.path().join("log")).unwrap();
@@ -2939,6 +3434,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                pairing_revision: 0,
             },
         )
         .unwrap();
@@ -3081,7 +3577,7 @@ exec python3 -S '{fixture}' "$@"
         assert!(cleanup::record(&f.data(), "ana").unwrap().unwrap().pending);
         assert!(f.present("container", &owner.box_name()));
         let restarted = Boxes::with_folders(f.boxes.folders());
-        fs::remove_file(offline).unwrap();
+        fs::remove_file(&offline).unwrap();
         restarted.sweep(&f.data()).await;
         assert_eq!(restarted.state(&f.data(), "ana"), "stopped");
         assert!(!f.present("container", &owner.box_name()));
@@ -3126,5 +3622,63 @@ exec python3 -S '{fixture}' "$@"
             assert!(!ip.is_loopback() && !ip.is_unspecified(), "{address}");
             assert!(seen.insert(address.clone()), "duplicate {address}");
         }
+    }
+
+    #[tokio::test]
+    async fn status_distinguishes_docker_permission_denied_stopped_missing_and_rootful() {
+        let empty = tempfile::tempdir().unwrap();
+        let data = empty.path().join("data");
+        let missing = setup::status(&data, &[empty.path().to_path_buf()], "local/test").await;
+        assert_eq!(missing["diagnosis"], "not_installed");
+        assert_eq!(missing["runtime"], serde_json::Value::Null);
+
+        let perm = fake(
+            false,
+            "case \"$*\" in *SecurityOptions*) echo 'permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock' >&2; exit 1 ;; esac",
+        )
+        .await;
+        let perm_status = setup::status(&perm.data(), &perm.boxes.folders(), perm.boxes.image()).await;
+        assert_eq!(perm_status["runtime"], "docker");
+        assert_eq!(perm_status["diagnosis"], "permission_denied");
+        assert!(
+            perm_status["isolates"]
+                .as_str()
+                .is_some_and(|s| s.contains("permission") && s.contains("usermod -aG docker")),
+            "{perm_status}"
+        );
+
+        let stopped = fake(
+            false,
+            "case \"$*\" in *SecurityOptions*) echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2; exit 1 ;; esac",
+        )
+        .await;
+        let stopped_status =
+            setup::status(&stopped.data(), &stopped.boxes.folders(), stopped.boxes.image()).await;
+        assert_eq!(stopped_status["runtime"], "docker");
+        assert_eq!(stopped_status["diagnosis"], "daemon_not_running");
+        assert!(
+            stopped_status["isolates"]
+                .as_str()
+                .is_some_and(|s| s.contains("not running")),
+            "{stopped_status}"
+        );
+
+        let rootful = fake(false, "").await;
+        let rootful_status =
+            setup::status(&rootful.data(), &rootful.boxes.folders(), rootful.boxes.image()).await;
+        assert_eq!(rootful_status["diagnosis"], "rootful_consent_required");
+        assert_eq!(rootful_status["isolates"], true);
+        assert_eq!(rootful_status["rootless"], false);
+
+        let rootless = fake(
+            false,
+            "case \"$*\" in *SecurityOptions*) printf 'fixture\\n[\"name=rootless\"]\\n'; exit 0 ;; esac",
+        )
+        .await;
+        let rootless_status =
+            setup::status(&rootless.data(), &rootless.boxes.folders(), rootless.boxes.image()).await;
+        assert_eq!(rootless_status["diagnosis"], "ready");
+        assert_eq!(rootless_status["isolates"], true);
+        assert_eq!(rootless_status["rootless"], true);
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import AgentApp
 
@@ -146,5 +147,103 @@ import Testing
         var threaded = reply
         threaded.answerTo = .init(id: second.id)
         guard case .waiting = receipt.resolve([first, threaded]) else { Issue.record("Adopted a thread reply"); return }
+    }
+
+    @Test func coreRestartedClearsDeadReceiptAndUnblocksQueue() async throws {
+        let url = temporaryStore()
+        let backend = ScriptedTurnBackend()
+        let (store, bot) = steerStore(backend, url: url)
+        let http = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/history/core/terminal/50":
+                return (200, ["items": [["id": 7, "kind": "task", "text": "first"]]])
+            case "/api/workspace":
+                return (200, ["core": "restarted-core", "agents": [], "templates": []])
+            default:
+                return (400, [:])
+            }
+        }
+        store.saveHerdrServer(HerdrServer(id: receipt.server, name: "Fixture", kind: .address, address: "http://\(http.host)"), token: "test")
+        store.herdrClientSetup = { $0.session = http.session }
+        let question = ChatMessage(role: .user, content: "first")
+        let row = ChatMessage(role: .assistant, content: "", metadata: [TurnKey.forUser: question.id.uuidString], turnState: .incomplete)
+        row.deliveryReceipt = receipt
+        let followUp = ChatMessage(role: .user, content: "follow-up", metadata: [TurnWaitCopy.key: "waiting"])
+        bot.messages = [question, row, followUp]
+        store.turns.nextMessages = [QueuedNextMessage(conversation: bot, bubble: followUp, kind: .turn, predecessor: .message(question.id))]
+
+        #expect(await !store.checkRecoveredReply(receipt, bot: bot, row: row))
+        #expect(row.deliveryReceipt == nil)
+        #expect(store.turns.nextMessages.isEmpty)
+
+        let paths = MockHTTPProtocol.recorded(http.host).compactMap { $0.url?.path }
+        #expect(paths.filter { $0 == "/api/history/core/terminal/50" }.count == 2)
+        #expect(paths.filter { $0 == "/api/workspace" }.count == 1)
+    }
+
+    @Test func deadSessionOnSameCoreClearsReceiptAfterFinalHistoryRead() async throws {
+        let url = temporaryStore()
+        let (store, bot) = steerStore(ScriptedTurnBackend(), url: url)
+        let http = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/history/core/terminal/50":
+                return (200, ["items": [["id": 7, "kind": "task", "text": "first"]]])
+            case "/api/workspace":
+                let agents = [["name": "bot", "address": "terminal", "created_ms": 50, "state": "exited"]] as [[String: Any]]
+                return (200, ["core": "core", "agents": agents, "templates": []])
+            default:
+                return (400, [:])
+            }
+        }
+        store.saveHerdrServer(HerdrServer(id: receipt.server, name: "Fixture", kind: .address, address: "http://\(http.host)"), token: "test")
+        store.herdrClientSetup = { $0.session = http.session }
+        let question = ChatMessage(role: .user, content: "first")
+        let row = ChatMessage(role: .assistant, content: "", metadata: [TurnKey.forUser: question.id.uuidString], turnState: .incomplete)
+        row.deliveryReceipt = receipt
+        bot.messages = [question, row]
+
+        #expect(await !store.checkRecoveredReply(receipt, bot: bot, row: row))
+        #expect(row.deliveryReceipt == nil)
+
+        let paths = MockHTTPProtocol.recorded(http.host).compactMap { $0.url?.path }
+        #expect(paths.filter { $0 == "/api/history/core/terminal/50" }.count == 2)
+        #expect(paths.filter { $0 == "/api/workspace" }.count == 1)
+    }
+
+    @Test func liveSessionOnSameCoreKeepsPollingAndRecoversReply() async throws {
+        let url = temporaryStore()
+        let (store, bot) = steerStore(ScriptedTurnBackend(), url: url)
+        let ready = OSAllocatedUnfairLock(initialState: false)
+        let http = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/history/core/terminal/50":
+                let isReady = ready.withLock { $0 }
+                if isReady {
+                    return (200, ["items": [["id": 7, "kind": "task", "text": "first"], ["id": 8, "kind": "reply", "text": "Recovered!"]]])
+                }
+                return (200, ["items": [["id": 7, "kind": "task", "text": "first"]]])
+            case "/api/workspace":
+                let agents = [["name": "bot", "address": "terminal", "created_ms": 50, "state": "live"]] as [[String: Any]]
+                return (200, ["core": "core", "agents": agents, "templates": []])
+            default:
+                return (400, [:])
+            }
+        }
+        store.saveHerdrServer(HerdrServer(id: receipt.server, name: "Fixture", kind: .address, address: "http://\(http.host)"), token: "test")
+        store.herdrClientSetup = { $0.session = http.session }
+        let question = ChatMessage(role: .user, content: "first")
+        let row = ChatMessage(role: .assistant, content: "", metadata: [TurnKey.forUser: question.id.uuidString], turnState: .incomplete)
+        row.deliveryReceipt = receipt
+        bot.messages = [question, row]
+
+        #expect(await store.checkRecoveredReply(receipt, bot: bot, row: row))
+        #expect(row.deliveryReceipt == receipt)
+        #expect(row.turnState == .incomplete)
+
+        ready.withLock { $0 = true }
+        #expect(await !store.checkRecoveredReply(receipt, bot: bot, row: row))
+        #expect(row.deliveryReceipt == nil)
+        #expect(row.turnState == .finished)
+        #expect(row.content == "Recovered!")
     }
 }

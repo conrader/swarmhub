@@ -267,8 +267,8 @@ struct SetupMainBotStep: View {
     /// lists no models picks its own; the first model the server lists is the default and is selected.
     @ViewBuilder private func runsOn(_ offer: HerdrOffer) -> some View {
         SettingBlock(title: WizardCopy.program) {
-            TileGallery(items: offer.programs, isSelected: { $0.template == flow.mainBot.template }, name: { offer.label($0) },
-                        select: { if flow.mainBot.template != $0.template { flow.selectMainProgram($0) } }) { NameTile(name: offer.label($0)) }
+            TileGallery(items: flow.mainPrograms, isSelected: { $0.template == flow.mainBot.template }, name: { offer.label($0) },
+                        select: { flow.selectMainProgram($0) }) { NameTile(name: offer.label($0)) }
         }
         HerdrProgramNote(note: offer.program(flow.mainBot.template)?.note)
         if let program = offer.program(flow.mainBot.template), program.takesModel {

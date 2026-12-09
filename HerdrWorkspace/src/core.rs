@@ -22,6 +22,10 @@ const SIGN_IN_TEMPLATE_LABEL: &str = "swarmhub.sign-in-template";
 pub(crate) const COMPLETION_START: &str = "fixture.terminal.run";
 #[cfg(any(test, feature = "fleet-test-fixture"))]
 pub(crate) const COMPLETION_SEND: &str = "fixture.terminal.send_idle";
+// Core must compare the instance and loaded command before running or accepting input.
+pub(crate) const REVIEWED_RUN: &str = "terminal.run_reviewed_v1";
+pub(crate) const REVIEWED_SEND: &str = "terminal.send_reviewed_v1";
+pub(crate) const REVIEWED_LABEL: &str = "swarmhub.reviewed-command-sha256";
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
 pub const MAX_FILE: usize = 8 * 1024 * 1024;
 
@@ -56,6 +60,10 @@ impl Hello {
         self.methods.iter().any(|name| name == method)
     }
 
+    pub(crate) fn supports_reviewed_role(&self) -> bool {
+        self.supports(REVIEWED_RUN) && self.supports(REVIEWED_SEND)
+    }
+
     pub(crate) fn supports_completion_start(&self) -> bool {
         #[cfg(any(test, feature = "fleet-test-fixture"))]
         return self.supports(COMPLETION_START);
@@ -71,15 +79,49 @@ impl Hello {
     }
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct Status {
     pub state: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     pub app: String,
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     pub msg: String,
+}
+
+impl Status {
+    fn exposed_error_msg(&self) -> Option<String> {
+        if self.state != "error" {
+            return None;
+        }
+        let masked = crate::secret_mask::mask(&self.msg);
+        let single_line = masked.split_whitespace().collect::<Vec<_>>().join(" ");
+        if single_line.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        for ch in single_line.chars().take(200) {
+            out.push(ch);
+        }
+        Some(out)
+    }
+}
+
+impl Serialize for Status {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let msg = self.exposed_error_msg();
+        let len = 1 + usize::from(self.kind.is_some()) + usize::from(msg.is_some());
+        let mut s = serializer.serialize_struct("Status", len)?;
+        s.serialize_field("state", &self.state)?;
+        if let Some(kind) = &self.kind {
+            s.serialize_field("kind", kind)?;
+        }
+        if let Some(msg) = &msg {
+            s.serialize_field("msg", msg)?;
+        }
+        s.end()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -152,6 +194,7 @@ pub enum LaunchSource {
     Warm(String),
     FixtureWarm { template: String, core: String },
     DirectOpenCode(String, String),
+    Reviewed { role: crate::bot_agent_settings::ReviewedRole, task: Option<String> },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -159,6 +202,12 @@ pub struct Output {
     pub text: String,
     #[serde(skip_serializing)]
     complete: Option<bool>,
+}
+
+impl Output {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.complete != Some(false)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -265,7 +314,7 @@ impl Core {
     async fn connect(&self) -> Result<UnixStream, Failure> {
         #[cfg(test)]
         if let Some(socket) = tests::connection() {
-            return Ok(socket);
+            return socket;
         }
         timeout(Duration::from_secs(2), UnixStream::connect(&self.0))
             .await
@@ -352,6 +401,7 @@ impl Core {
     pub(crate) async fn runtime_models(
         &self,
         agent: crate::runtimes::ModelAgent,
+        template: &str,
         helper: &str,
         env: &BTreeMap<&str, &str>,
     ) -> Result<ModelProbeOutput, Failure> {
@@ -365,11 +415,12 @@ impl Core {
                 ));
             }
         };
-        self.runtime_probe(helper, command, env).await
+        self.runtime_probe(template, helper, command, env).await
     }
 
     pub(crate) async fn runtime_probe(
         &self,
+        template: &str,
         helper: &str,
         command: &str,
         env: &BTreeMap<&str, &str>,
@@ -378,8 +429,12 @@ impl Core {
             .iter()
             .map(|(name, value)| (*name, (*value).to_owned()))
             .collect();
-        // The agent program is found through the person's PATH, as when an agent is started (`launch`).
-        if let Some(path) = agent_path() {
+        // Literal template assignments take precedence, as they do in a terminal launch.
+        if let Some((path, override_name, executable)) = crate::service::stock_ai_environment(template) {
+            env.entry("PATH").or_insert_with(|| path.clone());
+            env.entry(crate::service::AGENT_PATH_ENV).or_insert(path);
+            env.entry(override_name).or_insert(executable);
+        } else if let Some(path) = agent_path() {
             env.entry("PATH").or_insert(path);
         }
         self.rpc(
@@ -594,7 +649,11 @@ impl Core {
             "labels":{(LABEL):SIGN_IN_VALUE,(SIGN_IN_LABEL):program,(SIGN_IN_TEMPLATE_LABEL):template},"size":{"cols":200,"rows":40},
             "env":{(crate::vault::KEY_FILE):""}
         });
-        if let Some(path) = agent_path() {
+        if let Some((path, override_name, executable)) = crate::service::stock_ai_environment(&template) {
+            params["env"]["PATH"] = path.clone().into();
+            params["env"][crate::service::AGENT_PATH_ENV] = path.into();
+            params["env"][override_name] = executable.into();
+        } else if let Some(path) = agent_path() {
             params["env"]["PATH"] = path.into();
         }
         if let Some(cwd) = agent_cwd().map_err(|_| Failure::Input(AGENT_CWD_ERROR))? {
@@ -634,11 +693,17 @@ impl Core {
         source: LaunchSource,
         env: LaunchEnv<'_>,
     ) -> Result<Terminal, Failure> {
+        let mut reviewed = None;
         let (template, task, line, fixture_core) = match source {
             LaunchSource::Template(template, task) => (template, Some(task), None, None),
             LaunchSource::Warm(template) => (template, None, None, None),
             LaunchSource::FixtureWarm { template, core } => (template, None, None, Some(core)),
             LaunchSource::DirectOpenCode(template, command) => (template, None, Some(command), None),
+            LaunchSource::Reviewed { role, task } => {
+                let template = role.template.clone();
+                reviewed = Some(role);
+                (template, task, None, None)
+            }
         };
         if !valid_name(&name) || !valid_name(&template) {
             return Err(Failure::Input(
@@ -685,7 +750,11 @@ impl Core {
         }
         // Started by `service run`, the server knows the PATH the person's own shell has. Core may have been
         // started with a shorter one (by launchd, at login), and an agent program is found through it.
-        if let Some(path) = agent_path() {
+        if let Some((path, override_name, executable)) = crate::service::stock_ai_environment(&template) {
+            params["env"]["PATH"] = path.clone().into();
+            params["env"][crate::service::AGENT_PATH_ENV] = path.into();
+            params["env"][override_name] = executable.into();
+        } else if let Some(path) = agent_path() {
             params["env"]["PATH"] = path.into();
         }
         if let Some(helper) = &env.helper {
@@ -706,7 +775,14 @@ impl Core {
         } else if let Some(cwd) = agent_cwd().map_err(|_| Failure::Input(AGENT_CWD_ERROR))? {
             params["cwd"] = cwd.into();
         }
-        let method = match fixture_core {
+        let method = if let Some(role) = &reviewed {
+            if !env.review_every_tool || env.auto_mode {
+                return Err(Failure::Input(crate::bot_agent_settings::ROLE_UNAVAILABLE));
+            }
+            params["expected_core"] = json!(role.core);
+            params["expected_command_sha256"] = json!(role.command_sha256);
+            REVIEWED_RUN
+        } else { match fixture_core {
             #[cfg(any(test, feature = "fleet-test-fixture"))]
             Some(core) => {
                 params["core"] = core.into();
@@ -715,9 +791,16 @@ impl Core {
             #[cfg(not(any(test, feature = "fleet-test-fixture")))]
             Some(_) => return Err(Failure::Input("Fixture launches are disabled.")),
             None => "terminal.run",
-        };
+        }};
         let mut terminal: Terminal = self.rpc(method, params, 85, true).await?;
         terminal.hydrate_template();
+        if let Some(role) = &reviewed
+            && (terminal.launch_key() != Some(env.key)
+                || terminal.template.as_deref() != Some(role.template.as_str())
+                || terminal.labels.get(REVIEWED_LABEL) != Some(&role.command_sha256))
+        {
+            return Err(Failure::Uncertain);
+        }
         // Core returns the initial terminal snapshot with its first-message receipt. If it
         // withheld the task at a dialog, include the current status that explains why.
         if terminal.first_message.as_ref().is_some_and(|receipt| !receipt.sent)
@@ -784,7 +867,31 @@ impl Core {
     }
 
     pub(crate) async fn send(&self, agent: &Terminal, task: &str) -> Result<TerminalSend, Failure> {
-        self.send_terminal(agent, task, false).await
+        self.send_terminal(agent, task, None).await
+    }
+
+    pub(crate) async fn send_reviewed(
+        &self, role: &crate::bot_agent_settings::ReviewedRole, agent: &Terminal, task: &str,
+        state: Option<&str>,
+    ) -> Result<Delivery, Failure> {
+        crate::person_profile::validate_prompt(task)?;
+        agent.require_live()?;
+        let key = agent.launch_key().ok_or(Failure::Missing)?;
+        let params = json!({
+            "expected_core": role.core, "terminal": agent.address, "created_ms": agent.created_ms,
+            "launch_key": key, "expected_command_sha256": role.command_sha256, "text": task, "if": state,
+        });
+        #[derive(Deserialize)]
+        struct Accepted {
+            accepted: bool,
+            #[serde(flatten)]
+            delivery: Delivery,
+        }
+        let reply: Accepted = self.rpc(REVIEWED_SEND, params, 135, true).await?;
+        if !reply.accepted {
+            return Err(Failure::Input(crate::bot_agent_settings::ROLE_UNAVAILABLE));
+        }
+        Ok(reply.delivery)
     }
 
     /// Type into a live terminal only while it is actively working (mid-turn steer).
@@ -803,13 +910,13 @@ impl Core {
         &self,
         agent: &Terminal,
         task: &str,
-        idle_only: bool,
+        if_state: Option<&str>,
     ) -> Result<TerminalSend, Failure> {
         crate::person_profile::validate_prompt(task)?;
         agent.require_live()?;
         let mut params = json!({"terminal":agent.address,"text":task});
-        if idle_only {
-            params["if"] = json!("idle");
+        if let Some(state) = if_state {
+            params["if"] = json!(state);
         }
         self.rpc("terminal.send", params, 135, true).await
     }
@@ -825,7 +932,19 @@ impl Core {
         allow_write: impl Fn(bool) -> bool,
     ) -> Result<Delivery, Failure> {
         let TerminalSend { mut delivery, turn } = sent;
-        if delivery.started != Some(false) || agent.uses_opencode_api() {
+        if agent.uses_opencode_api() {
+            return Ok(delivery);
+        }
+        let was_working = agent
+            .status
+            .as_ref()
+            .is_some_and(|s| matches!(s.state.as_str(), "working" | "running"));
+        if was_working {
+            return self
+                .recover_working_send(agent, prompt, probe, delivery, turn, observed, allow_write)
+                .await;
+        }
+        if delivery.started != Some(false) {
             return Ok(delivery);
         }
         if observed() {
@@ -848,7 +967,8 @@ impl Core {
         let Some(has_input) = composer_input(&screen.text, probe) else {
             return Ok(delivery);
         };
-        if !has_input && !current.is_idle() {
+        let initial_state = current.retry_state().map(str::to_owned);
+        if !has_input && initial_state.is_none() {
             return Ok(delivery);
         }
         if has_input
@@ -877,33 +997,222 @@ impl Core {
                 5,
                 true,
             );
-            match timeout_at(until, enter).await {
-                Ok(Ok(_)) => {
-                    let _ = timeout_at(until, async {
-                        sleep(Duration::from_millis(1200)).await;
-                        self.still_waiting(agent, turn, &mut delivery).await;
-                    })
-                    .await;
-                }
-                Ok(Err(Failure::Uncertain)) | Err(_) => return Err(Failure::Uncertain),
-                Ok(Err(_)) => {}
+            if matches!(timeout_at(until, enter).await, Ok(Ok(_))) {
+                let _ = timeout_at(until, async {
+                    sleep(Duration::from_millis(1200)).await;
+                    self.still_waiting(agent, turn, &mut delivery).await;
+                })
+                .await;
             }
             return Ok(delivery);
         }
 
-        if !current.is_idle() {
+        let Some(state) = current.retry_state() else {
+            return Ok(delivery);
+        };
+        if initial_state.as_deref() != Some(state) {
             return Ok(delivery);
         }
         // Core guards the retry at the write boundary. The send keeps its own RPC deadline.
-        match self.send_terminal(&current, prompt, true).await {
-            Ok(retry) => Ok(retry.delivery),
+        match self.send_terminal(&current, prompt, Some(state)).await {
+            Ok(retry) if retry.delivery.started == Some(true) => Ok(retry.delivery),
             // A status change can refuse the retry after the first send went through.
             Err(Failure::Rejected(kind, _)) if matches!(kind.as_str(), "blocked" | "status_mismatch") => {
                 self.still_waiting(agent, turn, &mut delivery).await;
                 Ok(delivery)
             }
-            Err(error) => Err(error),
+            // The first paste was accepted. A failed retry or a receipt without a start
+            // cannot establish that the original task was never delivered.
+            _ => Ok(delivery),
         }
+    }
+
+    /// Verifies and recovers a send made while Core already reported the terminal `"working"`
+    /// (for example a mid-turn steer, or an outbox delivery unblocked on an idle composer with a
+    /// hanging background command). Never passes `if: "idle"` when Core still reports `"working"`.
+    async fn recover_working_send(
+        &self,
+        agent: &Terminal,
+        prompt: &str,
+        probe: &str,
+        mut delivery: Delivery,
+        turn: Option<u64>,
+        observed: impl Fn() -> bool,
+        allow_write: impl Fn(bool) -> bool,
+    ) -> Result<Delivery, Failure> {
+        if observed() {
+            delivery.started = Some(true);
+            return Ok(delivery);
+        }
+        let turn = turn.unwrap_or(agent.turn());
+        // When Core already saw status == "working", it can return started=true even if pasted text
+        // stayed unsubmitted in `>` or was swallowed on an idle-with-bg-task screen. Do a quick
+        // screen read first so genuinely active turns incur no settle sleep.
+        if delivery.started != Some(false) {
+            let Ok(Ok(screen)) =
+                timeout(Duration::from_millis(400), self.read_screen(agent)).await
+            else {
+                return Ok(delivery);
+            };
+            if !screen.is_complete() {
+                return Ok(delivery);
+            }
+            let stuck_input = composer_input(&screen.text, probe) == Some(true);
+            let bg_idle = crate::antigravity_agent::idle_with_background_tasks(&screen.text);
+            if !stuck_input && !bg_idle {
+                return Ok(delivery);
+            }
+        }
+        let until = Instant::now() + Duration::from_secs(3);
+        sleep(Duration::from_millis(350)).await;
+        if observed() {
+            delivery.started = Some(true);
+            return Ok(delivery);
+        }
+        let Some(current) = self.live_same_launch(agent).await else {
+            return Ok(delivery);
+        };
+        if current.turn() > turn {
+            delivery.started = Some(true);
+            return Ok(delivery);
+        }
+        let Ok(Ok(screen)) = timeout(Duration::from_millis(400), self.read_screen(&current)).await
+        else {
+            return Ok(delivery);
+        };
+        if !screen.is_complete() {
+            return Ok(delivery);
+        }
+        let Some(has_input) = composer_input(&screen.text, probe) else {
+            return Ok(delivery);
+        };
+        if has_input {
+            if !matches!(
+                timeout(Duration::from_millis(400), self.identify()).await,
+                Ok(Ok(hello)) if hello.supports("terminal.keys")
+            ) {
+                delivery.started = Some(false);
+                return Ok(delivery);
+            }
+            let Some(current) = self.live_same_launch(agent).await else {
+                return Ok(delivery);
+            };
+            if current.turn() > turn || observed() {
+                delivery.started = Some(true);
+                return Ok(delivery);
+            }
+            if !allow_write(true) {
+                delivery.started = Some(false);
+                return Ok(delivery);
+            }
+            let enter = self.rpc::<serde::de::IgnoredAny>(
+                "terminal.keys",
+                json!({"terminal":current.address,"keys":["enter"]}),
+                5,
+                true,
+            );
+            if matches!(timeout_at(until, enter).await, Ok(Ok(_))) {
+                let _ = timeout_at(until, async {
+                    sleep(Duration::from_millis(1200)).await;
+                    if observed() {
+                        delivery.started = Some(true);
+                        return;
+                    }
+                    if let Some(after) = self.live_same_launch(agent).await {
+                        if after.turn() > turn {
+                            delivery.started = Some(true);
+                            return;
+                        }
+                        if let Ok(Ok(after_screen)) =
+                            timeout(Duration::from_millis(400), self.read_screen(&after)).await
+                            && after_screen.is_complete()
+                        {
+                            let still_stuck =
+                                composer_input(&after_screen.text, probe) == Some(true);
+                            let still_bg_idle =
+                                crate::antigravity_agent::idle_with_background_tasks(
+                                    &after_screen.text,
+                                );
+                            delivery.started = Some(!still_stuck && !still_bg_idle);
+                        }
+                    }
+                })
+                .await;
+            } else {
+                delivery.started = Some(false);
+            }
+            return Ok(delivery);
+        }
+
+        // Bare composer prompt (`has_input == false`).
+        let still_bg_idle = crate::antigravity_agent::idle_with_background_tasks(&screen.text);
+        let initial_state = current.status.as_ref().map(|s| s.state.as_str()).unwrap_or("");
+        let is_idle_now = initial_state == "idle";
+        if !still_bg_idle && !is_idle_now {
+            if matches!(initial_state, "working" | "running") {
+                delivery.started = Some(true);
+            }
+            return Ok(delivery);
+        }
+        let Some(current) = self.live_same_launch(agent).await else {
+            return Ok(delivery);
+        };
+        if current.turn() > turn || observed() {
+            delivery.started = Some(true);
+            return Ok(delivery);
+        }
+        let cur_state = current.status.as_ref().map(|s| s.state.as_str());
+        if matches!(cur_state, Some("blocked" | "error")) {
+            delivery.started = Some(false);
+            return Ok(delivery);
+        }
+        if !still_bg_idle && cur_state != Some("idle") {
+            return Ok(delivery);
+        }
+        if !allow_write(false) {
+            delivery.started = Some(false);
+            return Ok(delivery);
+        }
+        // Only guard with `if: "idle"` when Core actually reports "idle"; when Core still reports
+        // "working"/"running" due to a hanging background task, omit `if` so Core accepts the retry.
+        let if_guard = current.retry_state();
+        match self.send_terminal(&current, prompt, if_guard).await {
+            Ok(mut retry) => {
+                if retry.delivery.started == Some(false) && observed() {
+                    retry.delivery.started = Some(true);
+                }
+                Ok(retry.delivery)
+            }
+            Err(Failure::Rejected(kind, _))
+                if matches!(kind.as_str(), "blocked" | "status_mismatch") =>
+            {
+                if observed()
+                    || self
+                        .live_same_launch(agent)
+                        .await
+                        .is_some_and(|after| after.turn() > turn)
+                {
+                    delivery.started = Some(true);
+                }
+                Ok(delivery)
+            }
+            _ => {
+                delivery.started = Some(false);
+                Ok(delivery)
+            }
+        }
+    }
+
+    async fn live_same_launch(&self, agent: &Terminal) -> Option<Terminal> {
+        let current = timeout(
+            Duration::from_millis(400),
+            self.agent(&agent.address, agent.created_ms),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        current.require_live().ok()?;
+        (current.launch_key() == agent.launch_key()).then_some(current)
     }
 
     async fn still_waiting(
@@ -923,12 +1232,13 @@ impl Core {
         if current.launch_key() != agent.launch_key() {
             return None;
         }
-        let status = &current.status.as_ref()?.state;
-        if current.turn() > turn || !matches!(status.as_str(), "idle" | "done") {
+        let status = current.status.as_ref().map(|status| status.state.as_str());
+        // Match Core's start check. A terminal can get stuck without ever entering a turn.
+        if current.turn() > turn || status == Some("working") {
             delivery.started = Some(true);
             return None;
         }
-        Some(current)
+        matches!(status, Some("idle" | "done")).then_some(current)
     }
 
     /// Fixture protocol: Core compares identity, launch and idle turn at the write boundary.
@@ -1002,45 +1312,172 @@ fn prompt_probe(line: &str) -> String {
     probe.trim_end().to_owned()
 }
 
-/// `Some(true)` means the composer shows input, `Some(false)` means a bare prompt, and `None` means unknown.
-fn composer_input(screen: &str, prompt: &str) -> Option<bool> {
-    let mut tail: Vec<_> = screen.trim_end().lines().rev().take(30).collect();
-    tail.reverse();
-    let mut lines = prompt.lines().filter(|line| !line.trim().is_empty());
-    let first = lines.next()?;
-    let last = lines.next_back().unwrap_or(first);
-    let words: Vec<_> = tail
+pub(crate) fn is_horizontal_rule(line: &str) -> bool {
+    let mut count = 0usize;
+    for ch in line.chars().filter(|c| !c.is_whitespace()) {
+        if !matches!(
+            ch,
+            '─' | '━' | '═' | '┄' | '┅' | '┈' | '┉' | '╌' | '╍'
+                | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘'
+                | '-' | '—' | '–' | '_' | '⎯'
+        ) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+/// Matches Antigravity CLI's running background-task status row, e.g.
+/// `● [18:29:09] cargo test ... running` or `● [09:14:02] npm run dev (running)`.
+pub(crate) fn is_background_task_banner(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix(['●', '•', '⏺', '▸', '⏵', '◦']) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let bytes = rest.as_bytes();
+    if bytes.len() < 10
+        || bytes[0] != b'['
+        || !bytes[1].is_ascii_digit()
+        || !bytes[2].is_ascii_digit()
+        || bytes[3] != b':'
+        || !bytes[4].is_ascii_digit()
+        || !bytes[5].is_ascii_digit()
+        || bytes[6] != b':'
+        || !bytes[7].is_ascii_digit()
+        || !bytes[8].is_ascii_digit()
+        || bytes[9] != b']'
+    {
+        return false;
+    }
+    let after_ts = rest[10..].trim();
+    if after_ts.is_empty() {
+        return false;
+    }
+    let lower = after_ts.to_ascii_lowercase();
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| matches!(word, "running" | "background"))
+}
+
+pub(crate) fn is_composer_footer(line: &str) -> bool {
+    if line.starts_with(['>', '❯', '$']) {
+        return false;
+    }
+    if is_horizontal_rule(line) || is_background_task_banner(line) {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower.contains("? for shortcuts")
+        || lower.contains("shift+tab")
+        || lower.contains("ctrl+")
+        || lower.contains("esc to cancel")
+        || lower.contains("esc to interrupt")
+        || lower.contains("press up to edit queued messages")
+        || lower.contains("/tasks")
+        || (line.contains(" · ")
+            && (lower.contains("auto · ")
+                || lower.contains("task(s)")
+                || lower
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| matches!(word, "gemini" | "claude" | "codex"))))
+}
+
+pub(crate) fn is_composer_placeholder(rest: &str) -> bool {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("(shift+tab to cycle)")
+        || lower.starts_with("auto mode: edits & safe commands auto-approved")
+        || lower.starts_with("ask mode:")
+        || lower.starts_with("plan mode:")
+}
+
+fn composer_slice_matches_prompt(lines: &[&str], prompt: &str) -> bool {
+    if lines.is_empty() {
+        return false;
+    }
+    let mut prompt_lines = prompt.lines().filter(|line| !line.trim().is_empty());
+    let Some(first) = prompt_lines.next() else {
+        return false;
+    };
+    let last = prompt_lines.next_back().unwrap_or(first);
+    let words: Vec<_> = lines
         .iter()
         .flat_map(|line| line.split_whitespace())
         .collect();
     let spaced = words.join(" ");
     let compact = words.concat();
     // A full-width terminal line can wrap in the middle of a word.
-    if [first, last].into_iter().map(prompt_probe).any(|probe| {
+    [first, last].into_iter().map(prompt_probe).any(|probe| {
         spaced.contains(&probe) || compact.contains(&probe.replace(' ', ""))
     }) || spaced.to_ascii_lowercase().contains("[pasted")
-    {
-        return Some(true);
+}
+
+/// `Some(true)` means the composer shows input, `Some(false)` means a bare prompt, and `None` means unknown.
+pub(crate) fn composer_input(screen: &str, prompt: &str) -> Option<bool> {
+    let mut tail: Vec<_> = screen.trim_end().lines().rev().take(30).collect();
+    tail.reverse();
+
+    let mut bottom = tail.len();
+    while bottom > 0 {
+        let line = tail[bottom - 1].trim();
+        if line.is_empty() || is_composer_footer(line) {
+            bottom -= 1;
+        } else {
+            break;
+        }
+    }
+    let slice = &tail[..bottom];
+
+    // Locate the bottom-most composer prompt line, stopping at a horizontal rule so chat
+    // scrollback or queued-steer banners above the composer box never register as unsubmitted input.
+    let mut box_start = 0usize;
+    let mut prompt_index = None;
+    for (idx, raw) in slice.iter().enumerate().rev() {
+        let line = raw.trim();
+        if is_horizontal_rule(line) {
+            box_start = idx + 1;
+            break;
+        }
+        if line.strip_prefix(['>', '❯', '$']).is_some() {
+            prompt_index = Some(idx);
+            break;
+        }
     }
 
-    for (index, line) in tail.iter().rev().enumerate() {
-        let line = line.trim();
+    if let Some(idx) = prompt_index {
+        let line = slice[idx].trim();
         if let Some(rest) = line.strip_prefix(['>', '❯', '$']) {
-            if rest.starts_with(char::is_whitespace) {
+            if composer_slice_matches_prompt(&slice[idx..], prompt) {
                 return Some(true);
             }
-            if rest.is_empty() {
-                // Require the bare composer to be the last nonblank line before retrying a paste.
-                return (index == 0).then_some(false);
+            if is_composer_placeholder(rest) {
+                if idx + 1 == slice.len() {
+                    return Some(false);
+                }
+                return None;
             }
+            if idx + 1 == slice.len() && rest.starts_with(char::is_whitespace) {
+                return Some(true);
+            }
+            return None;
         }
+    }
+
+    if composer_slice_matches_prompt(&slice[box_start..], prompt) {
+        return Some(true);
     }
     None
 }
 
 impl Terminal {
-    fn is_idle(&self) -> bool {
-        self.status.as_ref().is_some_and(|status| status.state == "idle")
+    fn retry_state(&self) -> Option<&str> {
+        let state = self.status.as_ref()?.state.as_str();
+        (state == "idle").then_some(state)
     }
 
     pub(crate) fn uses_opencode_api(&self) -> bool {
@@ -1063,6 +1500,10 @@ impl Terminal {
 
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.address)
+    }
+
+    pub(crate) fn reviewed_command(&self) -> Option<&str> {
+        self.labels.get(REVIEWED_LABEL).map(String::as_str)
     }
 
     pub fn launch_key(&self) -> Option<&str> {
@@ -1264,12 +1705,12 @@ mod tests {
         static CONNECTIONS: mpsc::UnboundedSender<UnixStream>;
     }
 
-    pub(super) fn connection() -> Option<UnixStream> {
+    pub(super) fn connection() -> Option<Result<UnixStream, Failure>> {
         CONNECTIONS
             .try_with(|connections| {
                 let (client, server) = UnixStream::pair().unwrap();
-                connections.send(server).unwrap();
-                client
+                connections.send(server).map_err(|_| Failure::Unreachable)?;
+                Ok(client)
             })
             .ok()
     }
@@ -1290,6 +1731,45 @@ mod tests {
         json!({"generation":1,"version":"fixture","core":{"id":"core"},"methods":methods})
     }
 
+    #[tokio::test]
+    async fn reviewed_launch_pins_core_and_command_and_requires_receipt_proof() {
+        let role = crate::bot_agent_settings::ReviewedRole {
+            bot: "approved".into(), core: "approved-core".into(), template: "reviewed".into(),
+            program: "claude".into(), command_sha256: "a".repeat(64),
+        };
+        let base: Hello = serde_json::from_value(hello(false)).unwrap();
+        assert!(!base.supports_reviewed_role());
+        for (proof, accepted) in [("a".repeat(64), true), ("b".repeat(64), false)] {
+            let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+            let server = tokio::spawn(async move {
+                let mut stream = BufReader::new(connections.recv().await.unwrap());
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let call: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(call["method"], REVIEWED_RUN);
+                assert_eq!(call["params"]["expected_core"], "approved-core");
+                assert_eq!(call["params"]["expected_command_sha256"], "a".repeat(64));
+                assert_eq!(call["params"]["env"][crate::agent::TOOL_REVIEW_ENV], "1");
+                assert_eq!(call["params"]["env"][crate::bot_agent_settings::AUTO_ENV], "");
+                let mut agent = terminal("idle", 1);
+                agent["template"] = json!("reviewed");
+                agent["labels"][LAUNCH_LABEL] = json!("fixture");
+                agent["labels"][REVIEWED_LABEL] = json!(proof);
+                let reply = json!({"jsonrpc":"2.0","id":1,"result":agent});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            });
+            let core = Core(PathBuf::new());
+            let result = CONNECTIONS.scope(connect, core.launch("approved".into(),
+                LaunchSource::Reviewed { role: role.clone(), task: None }, LaunchEnv {
+                    auto_mode: false, review_every_tool: true, key: "fixture", journal: "/fixture/journal",
+                    approval_socket: "/fixture/socket", vault_session: None, model: None, results: None,
+                    opencode_first_task: None, helper: None, workspace: Some("/fixture"),
+                })).await;
+            assert_eq!(result.is_ok(), accepted);
+            server.await.unwrap();
+        }
+    }
+
     async fn terminal_send(
         started: Option<bool>,
         steps: Vec<(&'static str, Value)>,
@@ -1303,26 +1783,44 @@ mod tests {
         retry_delay: Duration,
         allow_write: impl Fn(bool) -> bool,
     ) -> (Delivery, Vec<Value>) {
-        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
-        let mut script = vec![(
-            "terminal.send",
-            json!({"status":"idle","started":started,"turn":3}),
-        )];
+        let mut script = vec![("terminal.send", json!({"status":"idle","started":started,"turn":3}))];
         script.extend(steps);
-        let methods: Vec<_> = script.iter().map(|(method, _)| *method).collect();
+        let (delivery, calls) = scripted_send(script, retry_delay, allow_write).await;
+        (delivery.unwrap(), calls)
+    }
+
+    async fn scripted_send(
+        script: Vec<(&'static str, Value)>,
+        retry_delay: Duration,
+        allow_write: impl Fn(bool) -> bool,
+    ) -> (Result<Delivery, Failure>, Vec<Value>) {
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let methods: Vec<_> = script.iter().map(|(method, _)| *method)
+            .filter(|method| *method != "disconnect").collect();
+        if script.first().is_some_and(|(method, _)| *method == "disconnect") {
+            connections.close();
+        }
         let server = tokio::spawn(async move {
-            let mut script = script.into_iter();
+            let mut script = script.into_iter().peekable();
             let mut calls = Vec::new();
             while let Some(stream) = connections.recv().await {
                 let mut stream = BufReader::new(stream);
                 let mut line = String::new();
                 stream.read_line(&mut line).await.unwrap();
                 let request: Value = serde_json::from_str(&line).unwrap();
-                if request["method"] == "terminal.send" && request["params"]["if"] == "idle" {
+                if request["method"] == "terminal.send" && request["params"]["if"].is_string() {
                     sleep(retry_delay).await;
                 }
                 let result = script.next().map_or(Value::Null, |(_, reply)| reply);
-                let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                let reply = if let Some(error) = result.get("error") {
+                    json!({"jsonrpc":"2.0","id":request["id"],"error":error})
+                } else {
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+                };
+                // Model a listener going away between two RPCs.
+                if script.peek().is_some_and(|(method, _)| *method == "disconnect") {
+                    connections.close();
+                }
                 stream
                     .get_mut()
                     .write_all(format!("{reply}\n").as_bytes())
@@ -1337,8 +1835,8 @@ mod tests {
         let typed = format!("{PROMPT}\n\n[SwarmHub person profile] The user's time zone is Asia/Bangkok.");
         let delivery = CONNECTIONS
             .scope(connect, async {
-                let sent = core.send(&agent, &typed).await.unwrap();
-                core.recover_send(&agent, &typed, PROMPT, sent, || false, allow_write).await.unwrap()
+                let sent = core.send(&agent, &typed).await?;
+                core.recover_send(&agent, &typed, PROMPT, sent, || false, allow_write).await
             })
             .await;
         let calls = server.await.unwrap();
@@ -1350,6 +1848,55 @@ mod tests {
             assert_eq!(call["params"]["text"], typed);
         }
         (delivery, calls)
+    }
+
+    #[tokio::test]
+    async fn retry_failure_preserves_the_first_send_in_the_journal_and_phone_receipt() {
+        let refused = json!({"error":{"message":"Invalid parameters","data":{"kind":"invalid_params"}}});
+        let first = ("terminal.send", json!({"status":"idle","started":false,"turn":3}));
+        let idle = ("terminal.get", terminal("idle", 3));
+        let bare = ("terminal.read", json!({"text":">"}));
+        let retry = ("terminal.send", refused.clone());
+        let mismatch = ("terminal.send", json!({"error":{"message":"Busy","data":{"kind":"status_mismatch"}}}));
+        let agent = serde_json::from_value(terminal("idle", 3)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::History::open_at(&dir.path().join("history")).unwrap();
+        use axum::http::StatusCode;
+        for (steps, expected_state, expected_status) in [
+            (vec![("disconnect", Value::Null)], "not_sent", StatusCode::SERVICE_UNAVAILABLE),
+            (vec![retry.clone()], "not_sent", StatusCode::UNPROCESSABLE_ENTITY),
+            // Same refusal, this time after an accepted paste.
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), retry], "start_not_observed", StatusCode::OK),
+            // The RPC listener disappears just before the recovery write.
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), ("disconnect", Value::Null)], "start_not_observed", StatusCode::OK),
+            (vec![first.clone(), idle.clone(), ("terminal.read", json!({"text":PROMPT})), ("hello", hello(true)),
+                  idle.clone(), ("terminal.keys", refused)], "start_not_observed", StatusCode::OK),
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), mismatch.clone(),
+                  ("terminal.get", terminal("error", 3))], "start_not_observed", StatusCode::OK),
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(),
+                  ("terminal.send", json!({"error":{"message":"Needs input","data":{"kind":"blocked"}}})),
+                  ("terminal.get", terminal("blocked", 3))], "start_not_observed", StatusCode::OK),
+            (vec![first, idle.clone(), bare, idle, mismatch, ("terminal.get", terminal("working", 3))], "sent", StatusCode::OK),
+        ] {
+            let (id, _) = db.start_task("core", &agent, PROMPT, None, false, &[]).unwrap();
+            let (result, _) = scripted_send(steps, Duration::ZERO, |_| true).await;
+            let outcome = crate::finish_task(&db, id, result);
+            let state: String = db.db().unwrap().query_row(
+                "SELECT state FROM journal WHERE id=?", [id], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(state, expected_state);
+            let response = crate::message_receipt(id, outcome).unwrap_or_else(crate::ApiError::task_response);
+            assert_eq!(response.status(), expected_status);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["task_id"], id);
+            if state == "not_sent" {
+                assert_eq!(body["outcome"], "not_sent");
+            } else {
+                assert_eq!(body["started"], state == "sent");
+                assert!(body.get("outcome").is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1375,26 +1922,355 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_composer_is_only_retried_when_the_agent_stays_idle() {
-        for state in ["idle", "done"] {
-            let mut steps = vec![
-                ("terminal.get", terminal(state, 3)),
-                ("terminal.read", json!({"text":"❯"})),
-            ];
-            if state == "idle" {
-                steps.push(("terminal.get", terminal("done", 3)));
-            }
-            let (delivery, _) = terminal_send(Some(false), steps).await;
-            assert_eq!(delivery.started, Some(false));
-        }
+    async fn an_empty_composer_is_retried_only_when_the_agent_stays_idle() {
+        // A state change from idle to done mid-recovery aborts the retry.
+        let (delivery, calls) = terminal_send(Some(false), vec![
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text":"❯"})),
+            ("terminal.get", terminal("done", 3)),
+        ]).await;
+        assert_eq!(delivery.started, Some(false));
+        assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 1);
+
+        // Staying in done is NOT blindly re-pasted; only idle is retried.
+        let (delivery, calls) = terminal_send(Some(false), vec![
+            ("terminal.get", terminal("done", 3)),
+            ("terminal.read", json!({"text":"❯"})),
+        ]).await;
+        assert_eq!(delivery.started, Some(false));
+        assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 1);
+    }
+
+    #[test]
+    fn composer_input_handles_live_agy_tui_chrome_and_placeholders() {
+        let agy_bare = "\
+Completed the previous turn.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_bare, PROMPT), Some(false));
+
+        let agy_placeholder = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_placeholder, PROMPT), Some(false));
+
+        let agy_fresh_launch_1_5_25 = "\
+┃ Auto is now the default agent mode\n\
+┃ esc to dismiss\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_fresh_launch_1_5_25, PROMPT), Some(false));
+
+        let agy_typed = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> hello\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_typed, PROMPT), Some(true));
+
+        // User-typed generic phrases must NOT be treated as empty placeholders.
+        assert_eq!(composer_input("> ask anything about the build\n", PROMPT), Some(true));
+        assert_eq!(composer_input("> type a message to the user\n", PROMPT), Some(true));
+
+        // Prose containing words like "below" or "follow" with middle dots must NOT be treated as footer.
+        assert_eq!(composer_input(">\nSee details below · follow the steps\n", PROMPT), None);
+
+        // Unrecognized text below a bare prompt still yields None.
+        assert_eq!(composer_input(">\nUnrecognized content below the prompt\n", PROMPT), None);
+
+        // Live `agy` mid-turn queued-steer banner above an empty composer must return Some(false),
+        // never matching the queued banner or echoed scrollback as stuck unsubmitted input.
+        let agy_queued_steer = "\
+⢿  Running command... 5s\n\
+▸ Compare the two receipts and summarize the differ... (alt+m to send immediately)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  Press up to edit queued messages                  auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_queued_steer, PROMPT), Some(false));
+
+        // Echoed prompt in scrollback above the composer box must not trigger when `>` is bare.
+        let agy_echoed_in_scrollback = "\
+> Compare the two receipts and summarize the differences.\n\
+⠋ Thinking...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  esc to cancel                                     auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_echoed_in_scrollback, PROMPT), Some(false));
+
+        // Multi-line prompt genuinely stuck inside the composer box still returns Some(true).
+        let agy_multiline_stuck = "\
+Earlier reply\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Compare the two receipts and summarize the differences.\n\
+  Thanks.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_multiline_stuck, PROMPT), Some(true));
+
+        // Stranded prompt beginning with Plan mode: or Ask mode: still matches the sent probe before placeholder check.
+        let plan_prompt = "Plan mode: refactor auth middleware";
+        let plan_stuck = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Plan mode: refactor auth middleware\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(plan_stuck, plan_prompt), Some(true));
+
+        let ask_prompt = "Ask mode: explain the retry queue";
+        let ask_stuck = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Ask mode: explain the retry queue\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(ask_stuck, ask_prompt), Some(true));
     }
 
     #[tokio::test]
-    async fn observed_work_ends_recovery_before_another_write() {
-        for (state, turn) in [("working", 3), ("blocked", 3), ("done", 4)] {
+    async fn recover_send_on_working_terminal_accepts_agy_queued_steer_without_enter_or_false_unconfirmed() {
+        let queued_screen = "\
+⢿  Running command... 5s\n\
+▸ Compare the two receipts and summarize the differ... (alt+m to send immediately)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  Press up to edit queued messages                  auto · Gemini 4 Neon · high\n";
+        let (delivery, calls) = {
+            let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+            let script = vec![
+                ("terminal.send", json!({"status":"working","started":true,"turn":3})),
+                ("terminal.read", json!({"text":queued_screen,"complete":true})),
+            ];
+            let expected_methods: Vec<_> = script.iter().map(|(m, _)| *m).collect();
+            let server = tokio::spawn(async move {
+                let mut script = script.into_iter();
+                let mut calls = Vec::new();
+                while let Some(stream) = connections.recv().await {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let result = script.next().map_or(Value::Null, |(_, r)| r);
+                    let reply = json!({"jsonrpc":"2.0","id":req["id"],"result":result});
+                    stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    calls.push(req);
+                }
+                calls
+            });
+            let core = Core(PathBuf::new());
+            let agent: Terminal = serde_json::from_value(terminal("working", 3)).unwrap();
+            let delivery = CONNECTIONS
+                .scope(connect, async {
+                    let sent = core.send(&agent, PROMPT).await?;
+                    core.recover_send(&agent, PROMPT, PROMPT, sent, || false, |_| true).await
+                })
+                .await
+                .unwrap();
+            let calls = server.await.unwrap();
+            assert_eq!(
+                calls.iter().map(|c| c["method"].as_str().unwrap()).collect::<Vec<_>>(),
+                expected_methods
+            );
+            (delivery, calls)
+        };
+        assert_eq!(calls.len(), 2);
+        assert_eq!(delivery.started, Some(true));
+    }
+
+    #[test]
+    fn composer_input_handles_hanging_background_task_banner_below_composer() {
+        let bare_with_bg = "\
+Started background server.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(bare_with_bg, PROMPT), Some(false));
+
+        let placeholder_with_bg = "\
+Started background server.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] cargo test ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(placeholder_with_bg, PROMPT), Some(false));
+
+        let unsubmitted_with_bg = "\
+Started background server.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> check the server logs\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(unsubmitted_with_bg, "check the server logs"), Some(true));
+        // Even if the probe doesn't match, non-placeholder text in `>` above the bg banner is detected.
+        assert_eq!(composer_input(unsubmitted_with_bg, PROMPT), Some(true));
+
+        // A bulleted timestamp line without a running/background status word is not treated as footer.
+        assert!(!is_background_task_banner("● [18:29:09] finished step"));
+        assert!(is_background_task_banner("● [18:29:09] sleep 300 ... running"));
+        assert_eq!(
+            composer_input(">\n● [18:29:09] random log line\n", PROMPT),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_send_on_working_terminal_recovers_stranded_input_and_swallowed_bg_idle_paste() {
+        let stuck_screen = "\
+Started background server.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Compare the two receipts and summarize the differences.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        let active_screen = "\
+⠋ Thinking...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        let bg_idle_screen = "\
+Started background server.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+
+        // Case 1: Text sits unsubmitted in `>` while Core reported status="working" / started=true -> presses Enter once.
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let script = vec![
+            ("terminal.send", json!({"status":"working","started":true,"turn":3})),
+            ("terminal.read", json!({"text":stuck_screen,"complete":true})),
+            ("terminal.get", terminal("working", 3)),
+            ("terminal.read", json!({"text":stuck_screen,"complete":true})),
+            ("hello", hello(true)),
+            ("terminal.get", terminal("working", 3)),
+            ("terminal.keys", json!({"status":"working","turn":3})),
+            ("terminal.get", terminal("working", 3)),
+            ("terminal.read", json!({"text":active_screen,"complete":true})),
+        ];
+        let expected_methods: Vec<_> = script.iter().map(|(m, _)| *m).collect();
+        let server = tokio::spawn(async move {
+            let mut script = script.into_iter();
+            let mut calls = Vec::new();
+            while let Some(stream) = connections.recv().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let result = script.next().map_or(Value::Null, |(_, r)| r);
+                let reply = json!({"jsonrpc":"2.0","id":req["id"],"result":result});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                calls.push(req);
+            }
+            calls
+        });
+        let core = Core(PathBuf::new());
+        let agent: Terminal = serde_json::from_value(terminal("working", 3)).unwrap();
+        let delivery = CONNECTIONS
+            .scope(connect, async {
+                let sent = core.send(&agent, PROMPT).await?;
+                core.recover_send(&agent, PROMPT, PROMPT, sent, || false, |_| true).await
+            })
+            .await
+            .unwrap();
+        let calls = server.await.unwrap();
+        assert_eq!(
+            calls.iter().map(|c| c["method"].as_str().unwrap()).collect::<Vec<_>>(),
+            expected_methods
+        );
+        assert_eq!(calls[6]["params"]["keys"], json!(["enter"]));
+        assert_eq!(delivery.started, Some(true));
+
+        // Case 2: Swallowed paste on an idle-with-background-tasks screen retries ONCE without `if: "idle"`.
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let script = vec![
+            ("terminal.send", json!({"status":"working","started":true,"turn":3})),
+            ("terminal.read", json!({"text":bg_idle_screen,"complete":true})),
+            ("terminal.get", terminal("working", 3)),
+            ("terminal.read", json!({"text":bg_idle_screen,"complete":true})),
+            ("terminal.get", terminal("working", 3)),
+            ("terminal.send", json!({"status":"working","started":true,"turn":3})),
+        ];
+        let expected_methods: Vec<_> = script.iter().map(|(m, _)| *m).collect();
+        let server = tokio::spawn(async move {
+            let mut script = script.into_iter();
+            let mut calls = Vec::new();
+            while let Some(stream) = connections.recv().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let result = script.next().map_or(Value::Null, |(_, r)| r);
+                let reply = json!({"jsonrpc":"2.0","id":req["id"],"result":result});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                calls.push(req);
+            }
+            calls
+        });
+        let delivery = CONNECTIONS
+            .scope(connect, async {
+                let sent = core.send(&agent, PROMPT).await?;
+                core.recover_send(&agent, PROMPT, PROMPT, sent, || false, |_| true).await
+            })
+            .await
+            .unwrap();
+        let calls = server.await.unwrap();
+        assert_eq!(
+            calls.iter().map(|c| c["method"].as_str().unwrap()).collect::<Vec<_>>(),
+            expected_methods
+        );
+        assert!(
+            calls[5]["params"].get("if").is_none(),
+            "retry on working-with-bg-tasks terminal must NOT pass `if: \"idle\"`: {:?}",
+            calls[5]["params"]
+        );
+        assert_eq!(delivery.started, Some(true));
+    }
+
+    #[tokio::test]
+    async fn swallowed_agy_paste_in_idle_placeholder_state_retries_once() {
+        let agy_placeholder = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        let (delivery, calls) = terminal_send(Some(false), vec![
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text":agy_placeholder})),
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.send", json!({"status":"working","started":true,"turn":3})),
+        ]).await;
+        assert_eq!(calls[4]["params"]["if"], "idle");
+        assert_eq!(delivery.started, Some(true));
+    }
+
+    #[tokio::test]
+    async fn recovery_confirms_only_working_or_an_advanced_turn_on_the_same_launch() {
+        for (state, turn, started) in [
+            ("working", 3, true), ("blocked", 3, false), ("error", 3, false),
+            ("blocked", 4, true), ("done", 4, true),
+        ] {
             let (delivery, _) = terminal_send(Some(false), vec![("terminal.get", terminal(state, turn))]).await;
-            assert_eq!(delivery.started, Some(true));
+            assert_eq!(delivery.started, Some(started), "{state} at turn {turn}");
         }
+        let mut replacement = terminal("working", 4);
+        replacement["labels"][LAUNCH_LABEL] = json!("replacement-launch");
+        let (delivery, _) = terminal_send(Some(false), vec![("terminal.get", replacement)]).await;
+        assert_eq!(delivery.started, Some(false));
+
         let (delivery, _) = terminal_send(Some(false), vec![
             ("terminal.get", terminal("idle", 3)),
             ("terminal.read", json!({"text":">"})),
@@ -1542,5 +2418,25 @@ mod workspace_tests {
             let folder = bot_workspace_at(root.path(), None, name).unwrap();
             assert!(!folder.join(".swarmhub-workspace").exists());
         }
+    }
+
+    #[test]
+    fn status_serializes_sanitized_msg_only_for_errors() {
+        let err = Status {
+            state: "error".into(),
+            kind: None,
+            app: "antigravity".into(),
+            msg: "  Network\tissue\nconnecting to server  ".into(),
+        };
+        let encoded = serde_json::to_value(&err).unwrap();
+        assert_eq!(encoded, json!({"state": "error", "msg": "Network issue connecting to server"}));
+
+        let working = Status {
+            state: "working".into(),
+            kind: None,
+            app: "antigravity".into(),
+            msg: "Approve plan".into(),
+        };
+        assert_eq!(serde_json::to_value(&working).unwrap(), json!({"state": "working"}));
     }
 }

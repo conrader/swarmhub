@@ -103,13 +103,17 @@ extension AppStore {
     /// of its own unless one was chosen, so it starts on the first model the server offers. Restores everything if
     /// saving fails. Returns the main bot.
     /// `projects`: the projects on other servers chosen for the main bot on the wizard's last step; its first agent starts with them.
-    @discardableResult func commitSetupWizard(server: HerdrServer?, key: String?, main: HerdrMainBotDraft, more: [HerdrProgram], offer: HerdrOffer?, projects: [HerdrBotProject] = []) throws -> Bot {
+    @discardableResult func commitSetupWizard(server: HerdrServer?, key: String?, main: HerdrMainBotDraft, more: [HerdrProgram], offer: HerdrOffer?, aiRows: [HerdrAIRow], projects: [HerdrBotProject] = []) throws -> Bot {
         guard persistenceEnabled, storeRestoreOffer == nil, let server, let offer else { throw SetupCommitError.notTested }
         let kept = main.keep.flatMap { id in bots.first { $0.id == id && $0.backend == .herdr && !$0.isReadOnlyArchive } }
         let connectingImport = kept?.grokSourceID != nil && !herdrConfigured
-        if connectingImport, offer.program(main.template) == nil { throw SetupCommitError.nothingChosen }
         if main.keep != nil, kept == nil { throw SetupCommitError.notTested }
-        if kept == nil, main.trimmedName.isEmpty || offer.program(main.template) == nil { throw SetupCommitError.nothingChosen }
+        let usableTemplates = Set(aiRows.filter(\.usable).compactMap(\.template))
+        let assignments = (kept == nil || connectingImport ? [main.template] : []) + more.map(\.template)
+        guard assignments.allSatisfy({ usableTemplates.contains($0) && offer.program($0) != nil }) else {
+            throw SetupCommitError.nothingChosen
+        }
+        if kept == nil, main.trimmedName.isEmpty { throw SetupCommitError.nothingChosen }
         // A name already on the server is refused here too, so a button pressed twice never makes a second main bot.
         if kept == nil, herdrBots(on: server).contains(where: { $0.name.lowercased() == main.trimmedName.lowercased() }) { throw SetupCommitError.nothingChosen }
         let transaction = SetupTransaction(self), defaults = defaults
@@ -153,7 +157,7 @@ extension AppStore {
             // One main bot per server.
             for other in herdrBots(on: server) where other.id != mainBot.id { other.canManageBots = false }
             mainBot.canManageBots = true
-            for program in more where offer.program(program.template) != nil {
+            for program in more {
                 add(Bot(name: HerdrProgramName.botName(program.name), title: "", persona: Bot.defaultPersona, backend: .herdr), program.template, HerdrModelChoice.recommended, nil)
             }
             removeSampleBots()

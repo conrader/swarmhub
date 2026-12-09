@@ -20,9 +20,10 @@ struct MissionStrip: View {
 }
 
 struct MissionView: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     let bot: Bot
+    let connection: UUID
     @State private var page: MissionPage?
     @State private var loaded = false
     @State private var problem: String?
@@ -75,15 +76,15 @@ struct MissionView: View {
             .navigationTitle("\(bot.name)’s mission")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .task { page = await store.missionPage(bot); loaded = true }
-            .refreshable { page = await store.missionPage(bot) }
+            .task { page = await store.missionPage(bot, in: connection); loaded = true }
+            .refreshable { page = await store.missionPage(bot, in: connection) }
         }
     }
 
     private func act(_ action: String) {
         Task {
-            problem = await store.changeMission(bot, action)
-            page = await store.missionPage(bot)
+            problem = await store.changeMission(bot, action, in: connection)
+            page = await store.missionPage(bot, in: connection)
         }
     }
 }

@@ -87,7 +87,8 @@ async fn follow(
     let (queue, events) = mpsc::channel(QUEUE);
     let stream = Stream {
         core_events: hello.supports("events.subscribe"),
-        core_id: hello.core.id,
+        core_id: hello.core.id.clone(),
+        hello,
         address,
         created,
         key: None,
@@ -140,6 +141,7 @@ struct Snapshot<'a> {
 
 struct Stream {
     w: Workspace,
+    hello: core::Hello,
     core_events: bool,
     core_id: String,
     address: String,
@@ -330,7 +332,7 @@ impl Stream {
             .into_values()
             .next()
             .flatten();
-        serde_json::to_value(AgentView::new(&self.w, agent, parent)).map_err(|_| StoreError)
+        serde_json::to_value(AgentView::new(&self.w, &self.hello, agent, parent)).map_err(|_| StoreError)
     }
 
     async fn listing(&self) -> Option<Value> {

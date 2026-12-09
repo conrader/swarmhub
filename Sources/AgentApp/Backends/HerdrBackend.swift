@@ -37,7 +37,13 @@ struct HerdrBackend: AgentBackend {
         let turn: HerdrClient.Turn
         var target: StopTarget { .serverRun("\(turn.core)/\(turn.address)/\(turn.createdMs)") }
     }
+    struct ReplyCorrelation: Sendable, Equatable {
+        let serverID: String
+        let replyToId: Int?
+        let replyToExcerpt: String?
+    }
     private let accepted = LockedValue<AcceptedRun?>(nil)
+    private let replyCorrelations = ReplyCorrelationBox()
     /// While a new send is reading the roster, Stop must leave an earlier workspace task alone.
     private let preparingSession = LockedValue<String?>(nil)
     private let groupSends = GroupSendTasks()
@@ -124,7 +130,7 @@ struct HerdrBackend: AgentBackend {
     """
     static let draftMarker = "Drafts for approval"
     static let draftNote = """
-    \(draftMarker): For an email or outbound message the user must approve before sending, use a `draft` fence. Put optional `channel:` (e.g. Email, WhatsApp, Slack), `to:`, and `subject:` (email) headers on separate lines, then a blank line and the exact body. SwarmHub shows a card with Edit, Copy, and Send. On “Send this edited draft”, send the JSON fields and body verbatim.
+    \(draftMarker): For email, publish a workspace email draft with `swarmhub-herdr propose-email` for signed review. An email fence is only a preview. Chat replies such as “Send it” or “Send this edited draft” do not authorize email. For other outbound messages use a `draft` fence with optional `channel:`, `from:`, and `to:` headers, a blank line, then the exact body. On “Send this edited draft”, send the approved fields and body verbatim. If you cancel or replace an outbound `draft` card, withdraw the old card with `swarmhub-herdr bot card withdraw ID WHY` (check IDs with `swarmhub-herdr bot card list`).
 
     ```draft
     channel: Email
@@ -162,15 +168,11 @@ struct HerdrBackend: AgentBackend {
 
     static let documentReviewNote = "Your workspace role is read-only document review. Use the read tool to inspect documents and reply with your findings. When answering a request from another bot, send its named requester a tell block with the answer."
 
-    /// Said with a message that asks to merge or release (the standing notes have no room left for it): 0.8.150 lost
-    /// nine hours to a merge that broke the release build and seven to a release question nobody saw overnight.
-    /// `defaults`: the bot's server sends a card's default at its deadline (API level 4). An older one never does,
-    /// so its bot is not told to wait for one.
-    static func releaseNote(defaults: Bool) -> String {
+    /// Said with a message that asks to merge or release (the standing notes have no room left for it).
+    /// SwarmHub never auto-answers `choices` cards for the person; `defaults` is kept for signature compatibility.
+    static func releaseNote(defaults: Bool = false) -> String {
         let lead = "Merging and releasing: before merging into main, run `scripts/release-preflight.sh` on the PR branch when the repository has it; if it fails, do not merge: report the failing line and offer to fix it. "
-        let card = defaults
-            ? "A question that blocks the release or other requested work must offer a safe option that needs no consent (hold, revert, skip) as its default, with a deadline: add `default: OPTION` and `deadline: 45m` lines to the `choices` fence. If nobody answers by then, SwarmHub sends that default for the person, once; it is not their consent. "
-            : "A question that blocks the release or other requested work must name a safe option that needs no consent (hold, revert, skip) and what you will do if nobody answers; this workspace does not answer for the person, so plan a check-in for that time. "
+        let card = "When a question blocks the release or other requested work, ask with a `choices` card (`recommended: OPTION`) and wait for the person's answer — SwarmHub never clicks or sends a default for them. "
         return lead + card + "At each check-in, re-raise an unanswered blocking card with one line, \"Still waiting: …\", not a new card."
     }
     var serverSendsChoiceDefaults = false
@@ -252,6 +254,7 @@ struct HerdrBackend: AgentBackend {
         try HerdrClient.TaskFile.validate(files)
         _ = preparingSession.swap(sessionID)
         _ = accepted.swap(nil)
+        replyCorrelations.clear(sessionID: sessionID)
         var configured = self
         if name == agentName, try await coordinate?() == true {
             configured.roster = nil
@@ -345,12 +348,19 @@ struct HerdrBackend: AgentBackend {
                                                                partial: { continuation.yield(.replace($0)) }, live: { backend.onLive?($0, name == backend.agentName ? nil : name) },
                                                                published: { result in
                                                                    if let serverID = backend.serverID { continuation.yield(.published(serverID, result)) }
-                                                               })
+                                                               },
+                                                               steps: { continuation.yield(.steps($0)) })
                     for (source, handoff, attached) in context.included {
                         source.delivered?(HerdrHandoffReceipt(launch: backend.launch(of: turn), handoff: handoff, withFiles: attached))
                     }
                     if let server = backend.serverID, !reply.ids.isEmpty {
                         continuation.yield(.journal(server, reply.ids))
+                    }
+                    if let server = backend.serverID, reply.replyToId != nil || reply.replyToExcerpt != nil {
+                        backend.replyCorrelations.set(
+                            ReplyCorrelation(serverID: server, replyToId: reply.replyToId, replyToExcerpt: reply.replyToExcerpt),
+                            sessionID: sessionID
+                        )
                     }
                     if let (model, source) = reply.model { continuation.yield(.sessionModel(model, source)) }
                     continuation.yield(.replace(reply.text))
@@ -427,6 +437,10 @@ struct HerdrBackend: AgentBackend {
         try await client.steer(accepted.turn, text: text, files: files)
     }
 
+    func takeReplyCorrelation(sessionID: String) -> ReplyCorrelation? {
+        replyCorrelations.take(sessionID: sessionID)
+    }
+
     func cancelGroupSend(sessionID: String) { groupSends.cancel(sessionID: sessionID) }
 
     func cancel(sessionID: String) async throws -> StopOutcome {
@@ -452,6 +466,15 @@ struct HerdrBackend: AgentBackend {
         let workspace = try await client.workspace()
         guard let core = workspace.core,
               let agent = workspace.agents.first(where: { "\(core)/\($0.address)/\($0.createdMs)" == id && $0.isLive }) else { return .noActiveRun }
+        return try await client.interrupt(agent)
+    }
+
+    /// Interrupts the specific live agent session captured when Stop was pressed.
+    func interrupt(agentRef: HerdrClient.AgentRef) async throws -> StopOutcome {
+        let workspace = try await client.workspace()
+        guard let agent = workspace.agents.first(where: {
+            $0.address == agentRef.address && $0.createdMs == agentRef.createdMs && $0.isLive
+        }) else { return .noActiveRun }
         return try await client.interrupt(agent)
     }
 
@@ -490,5 +513,22 @@ private final class GroupSendTasks: @unchecked Sendable {
         lock.withLock {
             if tasks[sessionID] == task { tasks[sessionID] = nil }
         }
+    }
+}
+
+private final class ReplyCorrelationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: HerdrBackend.ReplyCorrelation] = [:]
+
+    func set(_ value: HerdrBackend.ReplyCorrelation, sessionID: String) {
+        lock.withLock { values[sessionID] = value }
+    }
+
+    func take(sessionID: String) -> HerdrBackend.ReplyCorrelation? {
+        lock.withLock { values.removeValue(forKey: sessionID) }
+    }
+
+    func clear(sessionID: String) {
+        lock.withLock { values[sessionID] = nil }
     }
 }

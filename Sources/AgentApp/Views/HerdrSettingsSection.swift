@@ -1,14 +1,14 @@
 import SwiftUI
 
 /// Settings → Server: THE server (one server, 0.8.154) and its parts, one at a time: its connection (name, access key
-/// in the Keychain, Test, starter bots), its helper settings (`HerdrHelperPolicySection`), its skill library
+/// in the Keychain, Test, starter bots), its AIs, its helper settings (`HerdrHelperPolicySection`), its skill library
 /// (`HerdrSkillsSection`) and its project servers (`HerdrProjectsSection`). "Change server…" replaces it with another
 /// machine, over SSH or by address; nothing adds a second one. This Mac's own service, when it is not THE server, can
 /// be removed here too.
 struct HerdrSettingsSection: View {
     /// What of a server is showing.
     enum Part: String, CaseIterable, Identifiable {
-        case connection = "Connection", helpers = "Helpers", skills = "Skills", projects = "Projects"
+        case connection = "Connection", ais = "AIs", helpers = "Helpers", skills = "Skills", projects = "Projects"
         var id: String { rawValue }
     }
     private static let addID = "+"
@@ -16,16 +16,22 @@ struct HerdrSettingsSection: View {
     @EnvironmentObject private var store: AppStore
     @AppStorage(HerdrBackend.templateKey) private var template = ""
     @State private var templates: [HerdrClient.Template] = []
+    @State private var templatesServer: HerdrServer?
     @State private var draft = HerdrServerDraft(kind: .ssh); @State private var adding = false; @State private var addResult = ""; @State private var addFailed = false
     /// The server whose parts show (nil: the first), or `addID` for the form that adds one.
     @State private var setupOffer: (draft: HerdrServerDraft, server: HerdrServer)?
     @State private var chosen: String?
     @State private var loginServer: HerdrServer?
     @State private var part: Part
+    @Binding private var serverAIsRequest: HerdrServer?
     @State private var localRemoval = false
 
     /// `chosen` and `part` (renders) open the section on one server's part, or on adding (`"+"`).
-    init(chosen: String? = nil, part: Part = .connection) { _chosen = State(initialValue: chosen); _part = State(initialValue: part) }
+    init(chosen: String? = nil, part: Part = .connection, serverAIsRequest: Binding<HerdrServer?> = .constant(nil)) {
+        _chosen = State(initialValue: chosen)
+        _part = State(initialValue: part)
+        _serverAIsRequest = serverAIsRequest
+    }
 
     var body: some View {
         // One server (0.8.154): THE server only. "Change server…" opens the form that replaces it; nothing adds a second.
@@ -52,13 +58,19 @@ struct HerdrSettingsSection: View {
                     switch part {
                     case .connection:
                         VStack(alignment: .leading, spacing: 0) {
-                            HerdrServerSection(server: current, canRemove: false) { templates = $0 }
+                            HerdrServerSection(server: current, canRemove: false) { loaded in
+                                guard store.theHerdrServer == current else { return }
+                                templates = loaded
+                                templatesServer = current
+                            }
                             PhonePairingBlock(server: current)
                         }.id(current.id)
+                    case .ais:
+                        HerdrServerAIsBlock(server: current, openConnection: { part = .connection }).id(current)
                     case .helpers:
                         VStack(alignment: .leading, spacing: 22) {
                             HerdrHelperPolicySection(server: current, named: false)
-                            HerdrFleetNotesSection(server: current, named: false)
+                            HerdrHelperDefaultsSection(server: current)
                         }.id(current.id)
                     case .skills: HerdrSkillsSection(server: current, named: false).id(current.id)
                     case .projects: HerdrProjectsSection(server: current, named: false).id(current.id)
@@ -66,14 +78,13 @@ struct HerdrSettingsSection: View {
                 }
             } else { addForm }
             // Known once a server was read (its Connection part does that when it shows, and on "Check connection").
-            if !templates.isEmpty {
+            if let current, current == templatesServer, !templates.isEmpty {
                 SettingBlock(title: "New bots run on") {
                     HerdrTemplatePicker(selection: $template, templates: templates, defaultName: templates.first?.name, defaultNote: "Default")
                 }
                 .padding(.top, AppleMetrics.groupSpacing)
             }
             if let current { HerdrAllBotsModelBlock(server: current).id(current.id) }
-            if let current { HerdrServerAIsBlock(server: current).id(current.id) }
             if let current { BrowserBoxServerBlock(server: current).id(current.id) }
             if let current { HerdrAlertAddressBlock(server: current).id(current.id) }
             // This Mac's own service is no longer used once THE server is elsewhere; it is never removed by itself.
@@ -81,12 +92,21 @@ struct HerdrSettingsSection: View {
                 LocalServiceRemoval(shown: $localRemoval).padding(.top, AppleMetrics.groupSpacing)
             }
         }
+        .onChange(of: serverAIsRequest, initial: true) { showRequestedAIs() }
         .sheet(item: $loginServer) { server in
             SSHLoginSheet(server: server) { signedIn in
                 draft.sshDestination = signedIn.sshUser + "@" + signedIn.sshHost
                 add()
             }
         }
+    }
+
+    private func showRequestedAIs() {
+        guard let server = serverAIsRequest else { return }
+        serverAIsRequest = nil
+        guard store.theHerdrServer == server else { return }
+        if !adding, loginServer == nil { chosen = nil }
+        part = .ais
     }
 
     private func mainBotPicker(on server: HerdrServer) -> some View {
@@ -251,7 +271,11 @@ struct HerdrServerSection: View {
         }
         .onAppear { name = server.name }
         // The real app reads what the server can run when its connection shows, so "New bots run on" needs no Check first.
-        .task(id: server.id) { if store.launchWorkEnabled, let read = try? await store.herdrTemplates(on: server) { loaded(read) } }
+        .task(id: server) {
+            if store.launchWorkEnabled, let read = try? await store.herdrTemplates(on: server), !Task.isCancelled {
+                loaded(read)
+            }
+        }
         .sheet(item: $loginServer) { target in
             SSHLoginSheet(server: target) { signedIn in
                 if signedIn.sshUser != server.sshUser { store.saveHerdrServer(signedIn, token: nil) }
@@ -358,14 +382,38 @@ struct LocalServiceRemoval: View {
 /// a placeholder: "no choice" reads as the agent program new bots use and the first model the server offers for it
 /// (which is what the bot's next agent is started on), and the running agent's own model is named beside it.
 struct HerdrAgentControls: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    struct Preset {
+        let templates: [HerdrClient.Template]
+        let models: [HerdrClient.Template.Model]
+        let helper: HerdrClient.BotAgentSettings
+    }
+    let bot: Bot
+    private let preset: Preset?
+
+    init(bot: Bot, preset: Preset? = nil) {
+        self.bot = bot
+        self.preset = preset
+    }
+
+    nonisolated static func restartNote(closed: Bool, starting: Bool) -> String {
+        HerdrAgentControlsBody.restartNote(closed: closed, starting: starting)
+    }
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrAgentControlsBody(store: relay.store, bot: bot, preset: preset)
+        }
+    }
+}
+
+private struct HerdrAgentControlsBody: View {
+    let store: AppStore
+    let bot: Bot
     @State private var template = ""; @State private var model = ""
     @State private var templates: [HerdrClient.Template]; @State private var models: [HerdrClient.Template.Model]
     @State private var note = ""; @State private var loaded = false; @State private var restarting = false
     @State private var showAdvanced = false
     @Environment(\.inspectorStartsAdvanced) private var renderOpen
-    /// The server's lists were read (a render passes them in); until then the default entries cannot be named.
     @State private var modelListError: String?
     @State private var modelListRequest: UUID?
     @State private var templateError: String?
@@ -373,14 +421,16 @@ struct HerdrAgentControls: View {
     @State private var switchTarget: HerdrPickerTarget?
     @State private var switching = false
     @State private var confirmFresh = false
-    struct Preset {
-        let templates: [HerdrClient.Template]
-        let models: [HerdrClient.Template.Model]
-        let helper: HerdrClient.BotAgentSettings
+    private let preset: HerdrAgentControls.Preset?
+    private struct CatalogRequest: Equatable {
+        let botID: UUID
+        let server: HerdrServer
+        let revision: Int
     }
-    private let preset: Preset?
+    @State private var catalogServer: HerdrServer?
 
-    init(bot: Bot, preset: Preset? = nil) {
+    init(store: AppStore, bot: Bot, preset: HerdrAgentControls.Preset? = nil) {
+        self.store = store
         self.bot = bot
         self.preset = preset
         _templates = State(initialValue: preset?.templates ?? [])
@@ -402,11 +452,11 @@ struct HerdrAgentControls: View {
                 GroupHeading(title: "Bot model", detail: templateError ?? (listed ? (templates.isEmpty ? "This server has no AI set up yet." : nil) : "Checking…"))
                 HerdrTemplatePicker(selection: Binding(get: { template }, set: chooseTemplate),
                                     templates: templates.filter { bot.canSwitch(to: $0) },
-                                    defaultName: bot.documentReadOnly || bot.sessionCapCents != nil ? nil : defaultTemplate?.name, defaultNote: "Default", inInspector: true)
+                                    defaultName: bot.requiresToolReview == true || bot.documentReadOnly || bot.sessionCapCents != nil ? nil : defaultTemplate?.name, defaultNote: "Default", inInspector: true)
                     .disabled(!loaded)
                     .accessibilityElement(children: .contain).accessibilityLabel("AI program")
-                if server.kind == .local {
-                    SettingsPaneButton(title: "Manage AIs on this Mac…", pane: .ais)
+                if server == store.theHerdrServer {
+                    SettingsPaneButton(title: "Manage AIs…", destination: .serverAIs(server))
                 }
                 if let effective, effective.takesModel {
                     HerdrModelPicker(model: Binding(get: { model }, set: chooseModel),
@@ -447,19 +497,7 @@ struct HerdrAgentControls: View {
                 }
             }
             if !note.isEmpty { Text(note).font(.callout).textSelection(.enabled) }
-            if let usage = store.herdrPresence(for: bot)?.usage {
-                SettingBlock(title: "Session usage", detail: usage.opencodeCostUsd == nil ? "Reported by Codex after each model call." : "OpenCode uses the endpoint’s price when available and can estimate from model rates.") {
-                    if let context = usage.contextTokens, let percent = usage.contextPercent, let window = usage.windowTokens {
-                        LabeledContent("Context", value: "\(context.formatted()) of \(window.formatted()) tokens (\(percent)%)")
-                    } else if let context = usage.contextTokens {
-                        LabeledContent("Last model call", value: "\(context.formatted()) tokens")
-                    }
-                    if usage.opencodeCostUsd != nil {
-                        LabeledContent("Estimated session cost", value: usage.estimatedCost ?? "No priced usage reported")
-                    }
-                    LabeledContent("Conversation total", value: "\(usage.totalTokens.formatted()) tokens")
-                }
-            }
+            HerdrSessionUsageBlock(usageEntry: store.usageEntry(for: bot))
             SummarizeBotButton(bot: bot, disabled: restarting || switching) { note = $0 }
             if !bot.documentReadOnly {
                 Divider()
@@ -503,31 +541,37 @@ struct HerdrAgentControls: View {
             Task { await loadModels() }
         }
         .onChange(of: store.herdrModel(for: bot)) { _, saved in model = saved }
-        .task(id: "\(bot.id)-\(server.id)-\(server.kind == .local ? store.localAIRevision : 0)") {
+        .task(id: CatalogRequest(botID: bot.id, server: server, revision: store.serverAIRevision)) {
             template = store.defaults.string(forKey: HerdrBackend.botTemplateKey(bot.id)) ?? ""; model = store.herdrModel(for: bot)
             loaded = true
-            if preset == nil { await loadTemplates(); await loadModels(); await store.refreshHerdrAgentReading(for: bot) }
+            guard preset == nil else { return }
+            if catalogServer != server {
+                catalogServer = server
+                templates = []; models = []
+                listed = false; templateError = nil; modelListError = nil
+            }
+            await loadTemplates(on: server)
+            guard !Task.isCancelled, store.herdrServer(for: bot) == server else { return }
+            await loadModels()
+            guard !Task.isCancelled, store.herdrServer(for: bot) == server else { return }
+            await store.refreshHerdrAgentReading(for: bot)
         }
     }
 
     private func chooseTemplate(_ value: String) {
         guard loaded, template != value else { return }
+        if bot.requiresToolReview == true {
+            guard let target = templates.first(where: { $0.name == value }), bot.canSwitch(to: target) else {
+                note = "Choose a runtime that supports this bot’s per-tool approval."
+                return
+            }
+        }
         template = value
         models = []
         model = HerdrModelChoice.recommended
         store.setHerdrTemplate(value, for: bot)
         store.setHerdrModel(model, for: bot)
-        let nextSupportsToolReview = effective?.supportsToolReview == true
         Task {
-            if bot.requiresToolReview == true, !nextSupportsToolReview {
-                let server = store.herdrServer(for: bot)
-                if let client = try? store.herdrClient(for: server),
-                   let saved = try? await client.setToolReview(false, for: bot.id, existingAgents: store.herdrExistingAgentNames(for: bot)),
-                   saved.reviewEveryTool == false {
-                    bot.requiresToolReview = false
-                    store.save()
-                }
-            }
             await loadModels()
             await applyChoice()
         }
@@ -540,13 +584,14 @@ struct HerdrAgentControls: View {
         Task { await applyChoice() }
     }
 
-    private func loadTemplates() async {
+    private func loadTemplates(on server: HerdrServer) async {
+        guard !Task.isCancelled, store.herdrServer(for: bot) == server else { return }
         do {
-            let available = try await store.herdrTemplates(on: store.herdrServer(for: bot))
-            try Task.checkCancellation()
+            let available = try await store.herdrTemplates(on: server)
+            guard !Task.isCancelled, store.herdrServer(for: bot) == server else { return }
             templates = available; templateError = nil; listed = true
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, store.herdrServer(for: bot) == server else { return }
             templates = []; templateError = error.localizedDescription; listed = false
         }
     }
@@ -617,11 +662,11 @@ struct HerdrAgentControls: View {
         restarting = true; note = ""
         Task {
             do {
+                let closed = try await store.restartHerdrAgent(for: bot)
                 // "Empty context" is what was asked for: a chat noted for the bot's next agent is not handed over.
                 store.setHerdrCarryOver(nil, for: bot)
                 store.clearModelSwitch(bot.id)
                 store.clearAutoSwitch(bot.id)
-                let closed = try await store.restartHerdrAgent(for: bot)
                 // With "Keep its agent ready" on, the fresh agent starts now instead of with the next message.
                 let starting = store.launchWorkEnabled && store.warmHerdrAgent(for: bot) != nil
                 note = Self.restartNote(closed: closed, starting: starting)
@@ -644,8 +689,18 @@ struct HerdrAgentControls: View {
 /// Overview's cards for a Herdr bot: the server its agent runs on, the role of a main bot, and the agent program and
 /// model by the server's names for them (a press opens the Model tab, where both are chosen).
 struct HerdrOverviewSection: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrOverviewSectionBody(store: relay.store, bot: bot)
+        }
+    }
+}
+
+private struct HerdrOverviewSectionBody: View {
+    let store: AppStore
+    let bot: Bot
     var body: some View {
         let server = store.herdrServer(for: bot)
         VStack(alignment: .leading, spacing: 8) {
@@ -811,6 +866,28 @@ struct HerdrModelPicker: View {
                         }.disabled(HerdrModelChoice.apiModelID(typedID) == nil)
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Isolated leaf view subscribed to `BotUsageEntry` so live token/cost poll ticks update
+/// the bot settings Session usage readout without `AppStore.objectWillChange`.
+private struct HerdrSessionUsageBlock: View {
+    @ObservedObject var usageEntry: BotUsageEntry
+
+    var body: some View {
+        if let usage = usageEntry.usage {
+            SettingBlock(title: "Session usage", detail: usage.opencodeCostUsd == nil ? "Reported by Codex after each model call." : "OpenCode uses the endpoint’s price when available and can estimate from model rates.") {
+                if let context = usage.contextTokens, let percent = usage.contextPercent, let window = usage.windowTokens {
+                    LabeledContent("Context", value: "\(context.formatted()) of \(window.formatted()) tokens (\(percent)%)")
+                } else if let context = usage.contextTokens {
+                    LabeledContent("Last model call", value: "\(context.formatted()) tokens")
+                }
+                if usage.opencodeCostUsd != nil {
+                    LabeledContent("Estimated session cost", value: usage.estimatedCost ?? "No priced usage reported")
+                }
+                LabeledContent("Conversation total", value: "\(usage.totalTokens.formatted()) tokens")
             }
         }
     }

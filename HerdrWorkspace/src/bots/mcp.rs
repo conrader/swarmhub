@@ -14,7 +14,7 @@ use std::io::{self, BufRead, Write};
 
 const PROTOCOL_LATEST: &str = "2025-03-26";
 const PROTOCOL_LEGACY: &str = "2024-11-05";
-const MAX_LINE_BYTES: usize = 256 * 1024;
+const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -194,10 +194,22 @@ pub(super) fn handle_message(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match parse_tool_call(name, &args) {
-                Ok(ask) => match exec(ask) {
-                    Ok(text) => rpc_result(id, tool_ok(text)),
-                    Err(error) => rpc_result(id, tool_err(error)),
-                },
+                Ok(ask) => {
+                    let advisory = match &ask {
+                        Action::Bot(bot_ask) => cli::payload_advisory_for_ask(bot_ask),
+                        _ => None,
+                    };
+                    match exec(ask) {
+                        Ok(mut text) => {
+                            if let Some(hint) = advisory {
+                                text.push('\n');
+                                text.push_str(&hint);
+                            }
+                            rpc_result(id, tool_ok(text))
+                        }
+                        Err(error) => rpc_result(id, tool_err(error)),
+                    }
+                }
                 Err(error) => rpc_result(id, tool_err(error)),
             }
         }
@@ -244,6 +256,16 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             }
             let helper_name = optional_str(args, "name");
             let here = args.get("here").and_then(Value::as_bool).unwrap_or(false);
+            let dir = match args.get("dir") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(path)) if !path.trim().is_empty() => Some(path.trim().to_owned()),
+                Some(_) => return Err("Argument `dir` must be a non-empty folder path.".into()),
+            };
+            let after = match args.get("after") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(step)) if !step.trim().is_empty() => Some(step.trim().to_owned()),
+                Some(_) => return Err("Argument `after` must be a non-empty string.".into()),
+            };
             let worktree = match args.get("worktree") {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => None,
                 Some(Value::Bool(true)) => Some(crate::helpers::worktree::Wanted { branch: None }),
@@ -252,7 +274,25 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 }
                 Some(_) => return Err("Argument `worktree` must be true or a new branch name.".into()),
             };
-            let cwd = if here || worktree.is_some() {
+            let cwd = if let Some(dir) = dir {
+                if here {
+                    return Err("Specify either `dir` or `here: true`, not both.".into());
+                }
+                let path = std::path::Path::new(&dir);
+                if path.is_absolute() {
+                    Some(dir)
+                } else {
+                    let base = std::env::current_dir()
+                        .ok()
+                        .ok_or("Current folder cannot be used to resolve relative `dir`.")?;
+                    Some(
+                        base.join(path)
+                            .into_os_string()
+                            .into_string()
+                            .map_err(|_| "Folder path is not UTF-8.")?,
+                    )
+                }
+            } else if here || worktree.is_some() {
                 Some(
                     std::env::current_dir()
                         .ok()
@@ -271,6 +311,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 diff: None,
                 fingerprint: None,
                 worktree,
+                after,
             });
         }
         "helper_list" => return Ok(Action::List),
@@ -311,6 +352,10 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         _ => {}
     }
     let ask = match name {
+        "note_search" | "note_get" | "note_propose" | "note_list" | "note_delta"
+        | "note_context_pack" => cli::Ask::ProjectNote {
+            command: crate::project_notes::Command::parse(name, args)?,
+        },
         "bot_list" => cli::Ask::List,
         "bot_delivery_read" => cli::Ask::DeliveryRead { id: required_id(args, "id")? },
         "bot_ask" => cli::Ask::Send {
@@ -323,9 +368,13 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             options: {
                 let flag = |name| args.get(name).map(|v: &Value| v.as_bool()
                     .ok_or_else(|| format!("Argument `{name}` must be a boolean."))).transpose();
+                let alert_flag = flag("alert")?.unwrap_or(false);
+                let wake_flag = flag("wake")?.unwrap_or(false);
+                let urgent_flag = flag("urgent")?.unwrap_or(false);
+                let alert = alert_flag || wake_flag || urgent_flag;
                 let options = cli::TellOptions {
                     informational: flag("informational")?.unwrap_or(false),
-                    alert: flag("alert")?.unwrap_or(false),
+                    alert,
                     event_id: args.get("event_id").map(|v| v.as_str().map(str::to_owned)
                         .ok_or("Argument `event_id` must be a string.")).transpose()?,
                 };
@@ -616,7 +665,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
 }
 
 fn tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "bot_list",
             "description": "List peers on this server with their live (sleeping) state, open asks and hand-offs.",
@@ -658,6 +707,8 @@ fn tool_definitions() -> Value {
                     "text": { "type": "string", "description": "Information to share." },
                     "informational": { "type": "boolean", "default": false, "description": "Kept for compatibility: every tell without alert already waits for the recipient's next turn. Incompatible with alert." },
                     "alert": { "type": "boolean", "default": false, "description": "Wake the recipient and request a notification." },
+                    "wake": { "type": "boolean", "default": false, "description": "Alias for alert: explicitly cold-wake the recipient." },
+                    "urgent": { "type": "boolean", "default": false, "description": "Alias for alert: explicitly cold-wake the recipient." },
                     "event_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$", "description": "Idempotency key for an informational tell to any recipient. Reuse only with the same text." }
                 },
                 "required": ["to", "text"],
@@ -903,12 +954,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "card_list",
-            "description": "List your `choices` cards that are still open, with their numbers.",
+            "description": "List your `choices` and `draft` cards that are still open, with their numbers.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "card_withdraw",
-            "description": "Close your own `choices` card that no longer applies (a new version, a decision made elsewhere). The person sees it greyed out with your reason.",
+            "description": "Close your own `choices` or `draft` card that no longer applies (a new version, cancelled/replaced draft, or decision made elsewhere). The person sees it greyed out with your reason.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -921,7 +972,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "card_keep",
-            "description": "Keep your `choices` card open past 24 hours (cards close as out of date after a day).",
+            "description": "Keep your `choices` or `draft` card open past 24 hours (cards close as out of date after a day).",
             "inputSchema": {
                 "type": "object",
                 "properties": { "id": { "type": "integer", "description": "The card's number from card_list." } },
@@ -972,7 +1023,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "helper_start",
-            "description": "Spawn a visible SwarmHub helper agent for parallel or background work (coding, research, fixes) instead of detached background scripts so live steps, terminal peek, and user steering appear under your bot in the sidebar. Split independent work into tasks and start them together; for code changes give each `worktree: true` so it works in its own git worktree and branch (never use `git stash`). Pair with `helper_after` so you are woken automatically with its answer when done.",
+            "description": "Spawn a visible SwarmHub helper agent for parallel or background work (coding, research, fixes) instead of detached background scripts so live steps, terminal peek, and user steering appear under your bot in the sidebar. Split independent work into tasks and start them together; for code changes give each `worktree: true` so it works in its own git worktree and branch (never use `git stash`). Pass `after` to register your follow-up atomically in one call and end your turn immediately so main chat stays responsive.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -984,10 +1035,12 @@ fn tool_definitions() -> Value {
                     },
                     "name": { "type": "string", "description": "Optional short lowercase helper name (1-20 chars, e.g. 'log-probe')." },
                     "here": { "type": "boolean", "description": "If true, start the helper in your current working folder." },
+                    "dir": { "type": "string", "description": "Optional folder path to run the helper in (or the git repository folder for `worktree`). Do not combine with `here: true`." },
                     "worktree": {
                         "type": ["boolean", "string"],
-                        "description": "true, or a new branch name: start the helper in its own git worktree of your current folder's repository, on a new branch. The helper makes the worktree itself and removes it when it finishes cleanly without commits; after a stop or timeout, or when it kept commits, you remove it once you have checked the branch."
-                    }
+                        "description": "true, or a new branch name: start the helper in its own git worktree of your current folder's (or `dir`'s) repository, on a new branch. The helper makes the worktree itself and removes it when it finishes cleanly without commits; after a stop or timeout, or when it kept commits, you remove it once you have checked the branch."
+                    },
+                    "after": { "type": "string", "description": "Optional next step registered atomically on helper admission so you are woken automatically when done and can end your turn immediately." }
                 },
                 "required": ["task"],
                 "additionalProperties": false
@@ -1173,7 +1226,7 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "enum": ["github", "health_probe", "routine_escalation", "webhook", "page_watch", "email"]
                     },
-                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path}). page_watch takes {watch, url, ...}: {watch:'page_change', url} fires when the page's visible text changes; {watch:'text_appears', url, text}; {watch:'json_value', url, field:'data.price'}; {watch:'new_items', url, items:'data.issues' (or '' for a top-level array), id_field:'id'}; {watch:'feed', url} for new RSS/Atom entries. page_watch polls every 600s by default (minimum 60); to watch a private page or API add auth_entry:'watch <host> [label]' (a Vault entry the person saved, whose value is '<https URL prefix> <token>'; the token is only sent to URLs under that prefix on that exact host and port, https only, redirects not followed; the token is sent as a bearer token, or as written if it is 'Header-Name: value'). github watch may be 'ci_failure', 'ci_success' (all checks on the PR head or git_ref finished green, reported once per commit), 'pr_review_comments', 'merge_conflict' or 'labeled_issues'. webhook takes {} or {filters: [{field:'data.team.key', equals:'PAY'}]} (all must match; dotted paths into the delivery body, array indexes allowed) and optionally accept_sources: ['sb-codejob','diskwatch'] (only events whose top-level `source` field, or first summary line `source: X`, names one of these wake the owner; others are answered 202 and recorded as ignored, with no turn) and verifies GitHub, Sentry, Linear, PagerDuty and Microsoft Teams outgoing-webhook signatures; paste the provider's signing secret (Teams: its security token) as webhook_secret. email reads an IMAP mailbox read-only over TLS and records one event per new message: {host:'imap.gmail.com', port:993, username, password_entry:'imap <host> [label]' (the person saves the app password directly in the Vault under exactly that name, e.g. 'imap imap.gmail.com work'; bots cannot request, fill or read such entries, and it is only ever sent to that host), mailbox:'INBOX', from:['*@customer.com','ana@example.com'] (empty = anyone), subject_contains?, require_authenticated:true (skips mail unless the receiving server's topmost Authentication-Results show dmarc=pass, or dkim/spf passing for the From domain; set false only for servers that add no such header)}; mail already there at setup counts as seen, polls every 120s by default, and a refused sign-in pauses the trigger. Any source may also take only_if: a plain-language condition (up to 300 characters, e.g. 'only customer complaints'); the owner checks each event against it and closes non-matching ones as not relevant, which costs a short model turn per event. Events reach the owner in batches: everything that arrives while a wake waits or the owner is in a turn joins that wake, so the owner gets one message per turn listing them (up to 30, the rest with trigger_events); daily_action_cap counts those turns, not events, and events past it wait for the next turn. Events for a sleeping owner wait (7 days or 500 per trigger) and arrive as one batch when it wakes. A webhook delivery whose body has a top-level \"quiet\": true (chat lines) waits for the fleet's quiet period (see `trigger_quiet`): the owner gets the burst as one batch once the trigger has been quiet; everything else, and anything urgent, goes at once." },
+                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path}). page_watch takes {watch, url, ...}: {watch:'page_change', url} fires when the page's visible text changes; {watch:'text_appears', url, text}; {watch:'json_value', url, field:'data.price'}; {watch:'new_items', url, items:'data.issues' (or '' for a top-level array), id_field:'id'}; {watch:'feed', url} for new RSS/Atom entries. page_watch polls every 600s by default (minimum 60); to watch a private page or API add auth_entry:'watch <host> [label]' (a Vault entry the person saved, whose value is '<https URL prefix> <token>'; the token is only sent to URLs under that prefix on that exact host and port, https only, redirects not followed; the token is sent as a bearer token, or as written if it is 'Header-Name: value'). github watch may be 'ci_failure', 'ci_success' (all checks on the PR head or git_ref finished green, reported once per commit), 'pr_review_comments', 'merge_conflict' or 'labeled_issues'. webhook takes {} or {filters: [{field:'data.team.key', equals:'PAY'}]} (all must match; dotted paths into the delivery body, array indexes allowed) and optionally accept_sources: ['sb-codejob','diskwatch'] (only events whose top-level `source` field, or first summary or message line `source: X`, names one of these wake the owner; others are answered 202 and recorded as ignored, with no turn) and verifies GitHub, Sentry, Linear, PagerDuty and Microsoft Teams outgoing-webhook signatures; paste the provider's signing secret (Teams: its security token) as webhook_secret. email reads an IMAP mailbox read-only over TLS and records one event per new message: {host:'imap.gmail.com', port:993, username, password_entry:'imap <host> [label]' (the person saves the app password directly in the Vault under exactly that name, e.g. 'imap imap.gmail.com work'; bots cannot request, fill or read such entries, and it is only ever sent to that host), mailbox:'INBOX', from:['*@customer.com','ana@example.com'] (empty = anyone), subject_contains?, require_authenticated:true (skips mail unless the receiving server's topmost Authentication-Results show dmarc=pass, or dkim/spf passing for the From domain; set false only for servers that add no such header)}; mail already there at setup counts as seen, polls every 120s by default, and a refused sign-in pauses the trigger. Any source may also take only_if: a plain-language condition (up to 300 characters, e.g. 'only customer complaints'); the owner checks each event against it and closes non-matching ones as not relevant, which costs a short model turn per event. Events reach the owner in batches: everything that arrives while a wake waits or the owner is in a turn joins that wake, so the owner gets one message per turn listing them (up to 30, the rest with trigger_events); daily_action_cap counts those turns, not events, and events past it wait for the next turn. Ordinary events for a sleeping owner wait (7 days or 500 per trigger) and arrive as one batch when it wakes. A webhook delivery whose body has a top-level \"quiet\": true (chat lines) waits for the fleet's quiet period (see `trigger_quiet`): the owner gets the burst as one batch once the trigger has been quiet; urgent events bypass that quiet period. For sb-codejob* webhook sources, an ended timestamp over two hours old is recorded as suppressed. The first accepted completion opens a fixed 60-second window per trigger. Further completions wait until it closes. Up to five total use normal batching, and six or more send the followers together in a separate digest. Digest members are retained while they wait for delivery, and the full batch is available through trigger_events." },
                     "webhook_secret": { "type": "string", "description": "webhook only: the provider's signing secret (12+ characters). Omit to have SwarmHub generate one for senders that let you choose it." },
                     "remediation_scope": {
                         "type": "string",
@@ -1218,7 +1271,9 @@ fn tool_definitions() -> Value {
                 "additionalProperties": false
             }
         }
-    ])
+    ]);
+    tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
+    tools
 }
 
 #[cfg(test)]
@@ -1231,6 +1286,8 @@ mod tests {
         let tools = tool_definitions();
         let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == "helper_start").unwrap();
         assert!(tool["inputSchema"]["properties"]["worktree"].is_object());
+        assert!(tool["inputSchema"]["properties"]["dir"].is_object());
+        assert!(tool["inputSchema"]["properties"]["after"].is_object());
         assert!(tool["description"].as_str().unwrap().contains("worktree"));
         let cwd = std::env::current_dir().unwrap().into_os_string().into_string().unwrap();
         let wanted = |branch: Option<&str>| Action::Start {
@@ -1242,12 +1299,34 @@ mod tests {
             diff: None,
             fingerprint: None,
             worktree: Some(crate::helpers::worktree::Wanted { branch: branch.map(str::to_owned) }),
+            after: None,
         };
         assert_eq!(parse_tool_call("helper_start", &json!({"task":"x","worktree":true})).unwrap(), wanted(None));
         assert_eq!(
             parse_tool_call("helper_start", &json!({"task":"x","worktree":"fix/a"})).unwrap(),
             wanted(Some("fix/a"))
         );
+        assert_eq!(
+            parse_tool_call(
+                "helper_start",
+                &json!({"task":"x","dir":"/repos/app","worktree":true,"after":"verify and merge"})
+            )
+            .unwrap(),
+            Action::Start {
+                difficulty: "medium".into(),
+                name: None,
+                task: "x".into(),
+                cwd: Some("/repos/app".into()),
+                review: false,
+                diff: None,
+                fingerprint: None,
+                worktree: Some(crate::helpers::worktree::Wanted { branch: None }),
+                after: Some("verify and merge".into()),
+            }
+        );
+        assert!(parse_tool_call("helper_start", &json!({"task":"x","dir":"/repos/app","here":true})).is_err());
+        assert!(parse_tool_call("helper_start", &json!({"task":"x","after":""})).is_err());
+        assert!(parse_tool_call("helper_start", &json!({"task":"x","dir":""})).is_err());
         assert!(matches!(
             parse_tool_call("helper_start", &json!({"task":"x","worktree":false})).unwrap(),
             Action::Start { worktree: None, cwd: None, .. }
@@ -1322,9 +1401,15 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 44);
+        assert_eq!(tools.len(), 50);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
+            "note_search",
+            "note_get",
+            "note_propose",
+            "note_list",
+            "note_delta",
+            "note_context_pack",
             "bot_list",
             "bot_delivery_read",
             "bot_ask",
@@ -1372,6 +1457,24 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
+    }
+
+    #[test]
+    fn project_notes_dispatch_only_scoped_commands() {
+        for (name, args) in [
+            ("note_search", json!({"project":1,"query":"gasket","limit":5,"expand_links":false})),
+            ("note_get", json!({"project":1,"note":2,"revision":3})),
+            ("note_propose", json!({"project":1,"key":"repair","title":"Repair","body":"Record","source":"Manual"})),
+            ("note_list", json!({"project":1,"prefix":"wiki/","limit":20,"offset":0})),
+            ("note_delta", json!({"project":1,"since_ms":1000,"limit":10})),
+            ("note_context_pack", json!({"project":1,"query":"gasket","max_chars":4000,"expand_links":true})),
+        ] {
+            assert!(matches!(parse_tool_call(name,&args), Ok(Action::Bot(cli::Ask::ProjectNote { .. }))));
+            let mut forged = args;
+            forged["author"] = json!("operator");
+            assert!(parse_tool_call(name,&forged).is_err());
+        }
+        assert!(parse_tool_call("note_approve",&json!({"project":1,"proposal":1})).is_err());
     }
 
     #[test]
@@ -1501,6 +1604,7 @@ mod tests {
                 diff: None,
                 fingerprint: None,
                 worktree: None,
+                after: None,
             }
         );
         assert_eq!(
@@ -1524,5 +1628,53 @@ mod tests {
             json!({"task": "x", "difficulty": "extreme"}),
         );
         assert_eq!(bad_helper["result"]["isError"], true);
+    }
+
+    #[test]
+    fn mcp_bot_tell_supports_wake_urgent_and_appends_payload_advisory() {
+        let large = "x".repeat(cli::LARGE_PAYLOAD_ADVISORY_CHARS + 10);
+        let reply = handle_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "bot_tell",
+                    "arguments": { "to": "Infra", "text": large, "wake": true }
+                }
+            }),
+            &|action| {
+                assert!(matches!(
+                    action,
+                    Action::Bot(cli::Ask::Send { options, kind, .. })
+                        if kind == "tell" && options.alert
+                ));
+                Ok("Sent tell #7 to \"Infra\". No answer will come.".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Sent tell #7") && text.contains("file paths"), "{text}");
+
+        // Malformed wake/urgent is still rejected even when alert is true.
+        for bad_field in ["wake", "urgent"] {
+            let err_reply = handle_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "bot_tell",
+                        "arguments": { "to": "Infra", "text": "hi", "alert": true, bad_field: "yes" }
+                    }
+                }),
+                &|_| unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(err_reply["result"]["isError"], true);
+            let msg = err_reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains(bad_field) && msg.contains("boolean"), "{msg}");
+        }
     }
 }

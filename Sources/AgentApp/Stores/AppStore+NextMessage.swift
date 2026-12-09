@@ -77,18 +77,20 @@ extension AppStore {
     }
 
     /// Shown under a failed steer bubble that is not already waiting (a "next" left over from a quit counts as failed).
-    func canSendAsNextMessage(_ bubble: ChatMessage) -> Bool {
+    func canSendAsNextMessage(_ bubble: ChatMessage, in knownConversation: Conversation? = nil) -> Bool {
         guard bubble.role == .user, let state = bubble.metadata[SteerKey.steer] else { return false }
         let waiting = turns.nextMessages.contains { $0.bubble === bubble }
-        return (state == "failed" || state == "next" && !waiting) && conversation(containing: bubble.id) != nil
+        return (state == "failed" || state == "next" && !waiting) && (knownConversation ?? conversation(containing: bubble.id)) != nil
     }
 
     /// "Send as next message" pressed. False when the bubble is not a failed steer or its chat can't send.
     @discardableResult func sendAsNextMessage(_ bubble: ChatMessage) -> Bool {
         guard canSendAsNextMessage(bubble), let conversation = conversation(containing: bubble.id) else { return false }
+        bubble.discardQuickAcknowledgement()
         bubble.metadata[SteerKey.explicitNext] = "1"
         bubble.metadata[SteerKey.steer] = "next"
         guard enqueueNextMessage(QueuedNextMessage(conversation: conversation, bubble: bubble)) else { bubble.metadata[SteerKey.steer] = "failed"; return false }
+        chatScroll.personSent(conversation.id)
         objectWillChange.send(); save()
         sendQueuedNextMessage()
         return true
@@ -128,6 +130,17 @@ extension AppStore {
                     continue
                 }
             }
+            if !DraftCard.permitsLegacyDelivery(next.bubble, in: next.conversation) {
+                let closureWarning = next.bubble.metadata[ChoiceReply.cardKey].flatMap { key in
+                    next.conversation.messages.first(where: { $0.id == next.bubble.replyToID && $0.role == .assistant })
+                        .flatMap { ChoiceLifecycle.draftClosure(for: $0, key: key) }
+                }?.reason(now: now())
+                giveBackBubble(next, warning: closureWarning ?? "Email draft held. Review it in the workspace for signed approval.")
+                saveNow()
+                guard !turns.saveFailing, recordNextMessage(next, .removed) else { return }
+                turns.nextMessages.remove(at: index)
+                continue
+            }
             switch resolvePredecessor(for: next) {
             case .ready: break
             case .waiting:
@@ -163,6 +176,12 @@ extension AppStore {
                 guard !turns.saveFailing, recordNextMessage(next, .removed) else { continue }
                 held.insert(key); continue
             }
+            if turns.saveFailing {
+                // Disk commit failed before delivery began: restore the waiting ledger entry rather than retiring it.
+                turns.nextMessages.insert(next, at: min(index, turns.nextMessages.count))
+                recordNextMessage(next, .waiting)
+                break
+            }
             recordNextMessage(next, .removed)
             if next.kind == .turn { giveBackBubble(next) } else { next.bubble.metadata[SteerKey.steer] = "failed" }
             objectWillChange.send(); save()
@@ -171,11 +190,20 @@ extension AppStore {
 
     private func checkPromptQueue(_ next: QueuedNextMessage, bot: Bot, serverID: String) {
         guard turns.checkingPromptQueues.insert(next.id).inserted else { return }
+        let isRetry = !promptQueueChecked.insert(next.id).inserted
         Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
+            if isRetry {
+                try? await Task.sleep(for: .seconds(2))
+            }
             guard let self else { return }
             // Re-enter the normal drain, which only dispatches claims still in the queue.
-            defer { turns.checkingPromptQueues.remove(next.id); sendQueuedNextMessage() }
+            defer {
+                turns.checkingPromptQueues.remove(next.id)
+                if !turns.nextMessages.contains(where: { $0.id == next.id }) {
+                    promptQueueChecked.remove(next.id)
+                }
+                sendQueuedNextMessage()
+            }
             guard turns.nextMessages.contains(where: { $0.id == next.id }) else { return }
             guard bots.contains(bot) else {
                 turns.nextMessages.removeAll { $0.id == next.id }
@@ -189,7 +217,7 @@ extension AppStore {
                 save()
                 return
             }
-            guard let client = try? herdrClient(for: server), let workspace = try? await client.workspace(),
+            guard let client = try? herdrBackend(for: bot).client, let workspace = try? await client.workspace(),
                   workspace.core != nil, herdrServer(for: bot) == server,
                   turns.nextMessages.contains(where: { $0.id == next.id }) else { return }
             let name = bot.herdrAgentName
@@ -215,6 +243,7 @@ extension AppStore {
                 guard agent.status?.state == "idle" || agent.status?.state == "done" else { return }
             }
             TurnWaitCopy.clearDestination(of: next.bubble)
+            promptQueueChecked.remove(next.id)
         }
     }
 
@@ -227,6 +256,7 @@ extension AppStore {
         let files: [HerdrClient.TaskFile]
         do {
             guard user.attachments.isEmpty || takesFiles else { return }
+            try client.checkLaunchRestrictions(of: agent)
             try validateArtifactAccess(user, botID: bot.id)
             files = try user.attachments.map(attachmentEncoder.taskFile(for:))
             try HerdrClient.TaskFile.validate(files)
@@ -257,6 +287,9 @@ extension AppStore {
         endWait(user, in: bot)
         TurnWaitCopy.clearDestination(of: user)
         user.metadata[SteerKey.steer] = outcome
+        if outcome == "uncertain" {
+            reconcileUncertainSteers(in: bot)
+        }
         // Only a confirmed steer lets the next message join the same server work.
         if outcome == "server", let follower = turns.nextMessages.firstIndex(where: { $0.conversation === bot }),
            turns.nextMessages[follower].predecessor == .message(user.id) {
@@ -297,6 +330,7 @@ extension AppStore {
         }
         // Keep the ID, quote, recipients and attachments when a failed steer becomes a normal turn.
         // Older sentNext receipts have a separate user row and still stay out of model history.
+        row.discardQuickAcknowledgement()
         row.metadata[SteerKey.steer] = nil
         conversation.messages.removeAll { $0 === row }
         let index = conversation.messages.firstIndex { $0.metadata[TurnWaitCopy.key] == "waiting" }

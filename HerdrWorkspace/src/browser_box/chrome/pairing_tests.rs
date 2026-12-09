@@ -44,39 +44,47 @@ fn mode_is_not_in_settings() {
     assert!(!s.path().join("workspace").join("browser-box.json").exists());
 }
 
-#[test]
-fn a_code_is_used_once() {
-    let c = Codes::default();
-    let (code, _) = c.issue(0);
-    assert!(c.take(&code, 1));
-    assert!(!c.take(&code, 2));
+fn scope(revision: i64) -> Scope {
+    Scope {
+        bot: "ana".into(),
+        holder_revision: (None, revision),
+        mode: Mode::Chrome,
+        pairing_revision: 0,
+    }
 }
 
 #[test]
-fn a_code_expires_after_ten_minutes() {
+fn a_code_is_used_once_and_is_scoped_to_its_server() {
     let c = Codes::default();
-    let (c1, expiry) = c.issue(0);
-    assert_eq!(expiry, 600_000);
-    assert!(c.take(&c1, 599_999));
-    let (c2, _) = c.issue(0);
-    assert!(!c.take(&c2, 600_000));
+    let (code, _) = c.issue(0, scope(1));
+    assert_eq!(code.len(), 64);
+    assert!(Codes::default().take(&code, 1, &scope(1)).is_none());
+    let (receipt, _) = c.take(&code, 1, &scope(1)).unwrap();
+    assert!(c.take(&code, 2, &scope(1)).is_none());
+    assert_eq!(c.finish(&receipt, 2, &scope(1), || ()), Some(()));
+    assert_eq!(c.finish(&receipt, 2, &scope(1), || ()), None);
 }
 
 #[test]
-fn a_new_code_replaces_the_old() {
+fn a_code_expires_after_two_minutes_even_after_chrome_confirms() {
     let c = Codes::default();
-    let (c1, _) = c.issue(0);
-    let (c2, _) = c.issue(1);
-    assert!(!c.take(&c1, 2));
-    assert!(c.take(&c2, 2));
+    let (code, expiry) = c.issue(0, scope(1));
+    assert_eq!(expiry, 120_000);
+    let (receipt, _) = c.take(&code, expiry - 1, &scope(1)).unwrap();
+    assert_eq!(c.finish(&receipt, expiry, &scope(1), || ()), None);
+    let (code, expiry) = c.issue(0, scope(1));
+    assert!(c.take(&code, expiry, &scope(1)).is_none());
 }
 
 #[test]
-fn codes_ignore_case_and_dash() {
+fn replacement_and_holder_revision_invalidate_a_waiting_approval() {
     let c = Codes::default();
-    let (code, _) = c.issue(0);
-    assert_eq!(code.len(), 9);
-    assert!(c.take(&code.to_lowercase().replace('-', ""), 1));
+    let (first, _) = c.issue(0, scope(1));
+    let (receipt, _) = c.take(&first, 1, &scope(1)).unwrap();
+    let (second, _) = c.issue(2, scope(1));
+    assert_eq!(c.finish(&receipt, 3, &scope(1), || ()), None);
+    let (receipt, _) = c.take(&second, 3, &scope(1)).unwrap();
+    assert_eq!(c.finish(&receipt, 4, &scope(2), || ()), None);
 }
 
 #[test]

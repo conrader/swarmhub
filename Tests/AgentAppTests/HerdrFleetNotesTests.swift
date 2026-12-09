@@ -43,6 +43,8 @@ struct HerdrFleetNotesTests {
         #expect(HerdrFleetNotesSection.validationMessage(key: "ok", text: "two\nlines") == text)
         #expect(HerdrFleetNotesSection.validationMessage(key: "ok", text: "[SwarmHub x") == text)
         #expect(HerdrFleetNotesSection.validationMessage(key: "models", text: "x") == reserved)
+        let workspaceNote = FleetNote(key: "browser", text: "Held by Jarvis.", author: "workspace", updatedMs: 42)
+        #expect(HerdrFleetNotesSection.validationMessage(key: "browser", text: "x", notes: [workspaceNote]) == reserved)
         #expect(HerdrFleetNotesSection.validationMessage(key: "ok-1", text: String(repeating: "a", count: 300)) == nil)
     }
 
@@ -65,9 +67,9 @@ struct HerdrFleetNotesTests {
         #expect(newer.triggerQuietChanged == nil && older.triggerQuietChanged == nil)
         let changed = try decoder.decode(HerdrBotSettings.self, from: Data(#"{"settings":{"trigger_quiet_seconds":300},"bounds":{},"trigger_quiet_changed":{"by":"Comms","bot":"comms-id","at_ms":1700000000000,"seconds":300,"max_seconds":600}}"#.utf8))
         #expect(changed.triggerQuietChanged == HerdrBotSettings.QuietChange(by: "Comms", atMs: 1_700_000_000_000))
-        #expect(HerdrFleetNotesSection.quietChangedLine(changed.triggerQuietChanged)?.hasPrefix("Last changed by Comms, ") == true)
-        #expect(HerdrFleetNotesSection.quietChangedLine(.init(by: "person", atMs: 0))?.hasPrefix("Last changed by you, ") == true)
-        #expect(HerdrFleetNotesSection.quietChangedLine(nil) == nil)
+        #expect(HerdrHelperDefaultsSection.quietChangedLine(changed.triggerQuietChanged)?.hasPrefix("Last changed by Comms, ") == true)
+        #expect(HerdrHelperDefaultsSection.quietChangedLine(.init(by: "person", atMs: 0))?.hasPrefix("Last changed by you, ") == true)
+        #expect(HerdrHelperDefaultsSection.quietChangedLine(nil) == nil)
         let body = HerdrClient.triggerQuietBody(seconds: 90)
         #expect(body.keys.sorted() == ["trigger_quiet_seconds"])
         #expect(body["trigger_quiet_seconds"] as? Int == 90)
@@ -75,14 +77,14 @@ struct HerdrFleetNotesTests {
 
     @Test func theQuietPeriodGetsTheServersSentence() {
         let sentence = "trigger_quiet_seconds must be between 0 and 600."
-        #expect(HerdrFleetNotesSection.quietSeconds("120") == 120)
-        #expect(HerdrFleetNotesSection.quietSeconds(" 0 ") == 0)
-        #expect(HerdrFleetNotesSection.quietSeconds("601") == nil)
-        #expect(HerdrFleetNotesSection.quietSeconds("-1") == nil)
-        #expect(HerdrFleetNotesSection.quietSeconds("two") == nil)
-        #expect(HerdrFleetNotesSection.quietValidationMessage("601") == sentence)
-        #expect(HerdrFleetNotesSection.quietValidationMessage("") == sentence)
-        #expect(HerdrFleetNotesSection.quietValidationMessage("600") == nil)
+        #expect(HerdrHelperDefaultsSection.quietSeconds("120") == 120)
+        #expect(HerdrHelperDefaultsSection.quietSeconds(" 0 ") == 0)
+        #expect(HerdrHelperDefaultsSection.quietSeconds("601") == nil)
+        #expect(HerdrHelperDefaultsSection.quietSeconds("-1") == nil)
+        #expect(HerdrHelperDefaultsSection.quietSeconds("two") == nil)
+        #expect(HerdrHelperDefaultsSection.quietValidationMessage("601") == sentence)
+        #expect(HerdrHelperDefaultsSection.quietValidationMessage("") == sentence)
+        #expect(HerdrHelperDefaultsSection.quietValidationMessage("600") == nil)
     }
 
     @Test func defaultModelsDraftKeepsUnknownProgramsAndDropsBlanks() {

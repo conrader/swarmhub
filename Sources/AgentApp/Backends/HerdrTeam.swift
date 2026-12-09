@@ -7,6 +7,7 @@ extension HerdrClient {
         var projects: [Int]
         var main, takesMessages, takesInitiative, notifications: Bool
         // Ordinary registration omits this field, preserving the workspace's state on every device.
+        var expectedToolReview: Bool? = nil
         private(set) var sleepState: Bool? = nil
         var sleeping: Bool { sleepState ?? false }
         /// The bot's revision as the server last answered it (`TeamSync`); nil on the app's own copy and from a server
@@ -16,7 +17,7 @@ extension HerdrClient {
         enum CodingKeys: String, CodingKey {
             case id, name, agentName, template, model, instructions, projects, main, takesMessages, takesInitiative, notifications
             case sleepState = "sleeping"
-            case revision
+            case revision, expectedToolReview
         }
     }
 
@@ -26,7 +27,24 @@ extension HerdrClient {
             let id: Int
             let from, to: Party
             let kind, state, text: String
+            var wakes: Bool? = nil
             var title: String { "\(from.name) → \(to.name) · \(kind.capitalized)" }
+
+            /// Whether this inter-bot message wakes the receiving bot vs is passive/informational.
+            /// Uses the server's `wakes` field when present and falls back cleanly for older servers.
+            func resolvedWakes(notify: Bool = false) -> Bool {
+                if let wakes { return wakes }
+                return Self.inferredWakes(kind: kind, notify: notify)
+            }
+
+            static func inferredWakes(kind: String, notify: Bool = false) -> Bool {
+                switch kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "ask", "handoff", "hand-off", "reply", "decline": true
+                case "tell": notify
+                case "accept": false
+                default: false
+                }
+            }
         }
         struct Entry: Decodable {
             let id: Int
@@ -37,6 +55,8 @@ extension HerdrClient {
             var page: RoutinePage? = nil
             let journal: Int?
             let message: Exchange?
+            var replyToId: Int? = nil
+            var replyToExcerpt: String? = nil
         }
         let items: [Entry]
         let more: Bool

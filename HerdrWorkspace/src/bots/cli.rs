@@ -10,16 +10,18 @@ use std::time::Duration;
 pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server; the person can read them in both chats):
   swarmhub-herdr bot list                     who you can write to, and what is open
   swarmhub-herdr bot ask NAME TEXT            you need an answer; it comes later as a message to you
-  swarmhub-herdr bot tell [--fyi | --alert] [--event-id KEY] NAME TEXT
-  swarmhub-herdr bot tell --all [--alert] [--event-id KEY] TEXT   every other bot that takes messages and is awake
-      A tell waits for the recipient's next turn (--fyi is the default); --alert wakes it now.
+  swarmhub-herdr bot tell [--fyi | --wake | --urgent | --alert] [--event-id KEY] NAME TEXT
+  swarmhub-herdr bot tell --all [--wake | --urgent | --alert] [--event-id KEY] TEXT   every other bot that takes messages and is awake
+      A tell rides the recipient's next natural turn with zero cold wake by default; --wake / --urgent / --alert wakes it now.
       An event ID deduplicates FYI retries for any recipient.
   swarmhub-herdr bot handoff NAME TEXT        it takes the work over and reports back when done
+  swarmhub-herdr bot browser give NAME        main bot only (on the person's demand): NAME gets this server's one browser
+  swarmhub-herdr bot browser take             main bot only (on the person's demand): the browser comes back to you
   swarmhub-herdr bot reply ID TEXT            answer an ask, or report the result of a hand-off you accepted
   swarmhub-herdr bot final-status ID TEXT     record one final status for the work of a capped exchange
   swarmhub-herdr bot accept ID                take over the work of a hand-off
   swarmhub-herdr bot decline ID REASON        refuse an ask or a hand-off
-  swarmhub-herdr bot card list                your `choices` cards that are still open
+  swarmhub-herdr bot card list                your `choices` and `draft` cards that are still open
   swarmhub-herdr bot card withdraw ID REASON  close your card that no longer applies (the person sees why)
   swarmhub-herdr bot card keep ID             keep your card open past 24 hours
   swarmhub-herdr bot job submit KEY -         queue a managed fixture job from JSON on stdin
@@ -40,6 +42,12 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot park status ID         inspect your park and its receipt
   swarmhub-herdr bot park judge -           submit a delegated execute signature as JSON
   swarmhub-herdr bot park backstop -        submit a delegated auto_execute signature as JSON
+  swarmhub-herdr bot todo add [--eta 10m] [--active] TITLE   add a queued (or --active) todo
+  swarmhub-herdr bot todo start ID          mark a todo in_progress
+  swarmhub-herdr bot todo done ID           mark a todo done
+  swarmhub-herdr bot todo fail ID REASON    mark a todo failed with a reason
+  swarmhub-herdr bot todo dismiss ID        dismiss a todo
+  swarmhub-herdr bot todo list              list your open todos
       TEXT `-` reads standard input. Quote a NAME of several words.
 Check-ins (the server brings you back to something, also with the app closed):
   swarmhub-herdr checkin in 30m WHAT          once; also: at 17:30 [--timezone=Europe/Warsaw]
@@ -60,6 +68,26 @@ pub(crate) const NOT_A_BOT: &str = "This terminal is not the agent of one of the
 pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 const TEXT_BYTES: usize = 32 * 1024;
 
+pub(crate) const LARGE_PAYLOAD_ADVISORY_CHARS: usize = 2_500;
+
+/// Returns a concise advisory when an inter-bot message (`tell`/`ask`/`handoff`/`reply`) exceeds
+/// `LARGE_PAYLOAD_ADVISORY_CHARS` characters, recommending file paths instead of inline large bodies.
+pub(crate) fn large_payload_advisory(text: &str) -> Option<String> {
+    let chars = text.chars().count();
+    (chars > LARGE_PAYLOAD_ADVISORY_CHARS).then(|| {
+        format!(
+            "Advisory: message body is {chars} chars (>{LARGE_PAYLOAD_ADVISORY_CHARS}). Pass file paths instead of pasting large bodies inline to save tokens."
+        )
+    })
+}
+
+pub(crate) fn payload_advisory_for_ask(ask: &Ask) -> Option<String> {
+    match ask {
+        Ask::Send { text, .. } | Ask::Reply { text, .. } => large_payload_advisory(text),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct TellOptions {
@@ -75,7 +103,7 @@ impl TellOptions {
 
     pub(super) fn validate(&self) -> Result<(), String> {
         if self.informational && self.alert {
-            return Err("Choose either --fyi or --alert.".into());
+            return Err("Choose either --fyi or --wake/--urgent/--alert.".into());
         }
         if let Some(key) = &self.event_id {
             if !self.informational {
@@ -95,6 +123,7 @@ impl TellOptions {
 pub(crate) enum Ask {
     List,
     DeliveryRead { id: i64 },
+    ProjectNote { command: crate::project_notes::Command },
     CompletionInbox { id: Option<String> },
     CompletionAck { id: String },
     Park { command: Box<crate::parks::Command> },
@@ -109,7 +138,7 @@ pub(crate) enum Ask {
         text: String,
     },
     FinalStatus { id: i64, text: String },
-    /// `bot browser give NAME` / `take` from an older command line: always refused (`browser::PERSON_ONLY`).
+    /// `bot browser give NAME` (`Some`) or `bot browser take` (`None`): main bot only, on the person's demand.
     Browser { to: Option<String> },
     Reply {
         id: i64,
@@ -159,7 +188,7 @@ pub(crate) enum Ask {
     FleetNoteList,
     /// `bot trigger-quiet [SECONDS [MAX]]`: show or set the chat quiet period of trigger events.
     TriggerQuiet { seconds: Option<u64>, max_seconds: Option<u64> },
-    /// `bot card list|withdraw ID REASON|keep ID`: the bot's own `choices` cards (`card_life`).
+    /// `bot card list|withdraw ID REASON|keep ID`: the bot's own `choices` and `draft` cards (`card_life`).
     CardList,
     CardWithdraw { id: i64, reason: String },
     CardKeep { id: i64 },
@@ -202,6 +231,18 @@ pub(crate) enum Ask {
         status: String,
         summary: String,
     },
+    TodoAdd {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eta: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        active: bool,
+    },
+    TodoStart { id: i64 },
+    TodoDone { id: i64 },
+    TodoFail { id: i64, reason: String },
+    TodoDismiss { id: i64 },
+    TodoList,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -355,6 +396,20 @@ fn id(word: Option<&&str>) -> Result<i64, String> {
         .ok_or_else(|| "Give the number of the message, as in `bot reply 12 TEXT`.".to_owned())
 }
 
+fn todo_id(word: Option<&&str>) -> Result<i64, String> {
+    word.and_then(|word| {
+        let stripped = word.trim_start_matches('#');
+        let number = if stripped.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("todo-")) {
+            &stripped[5..]
+        } else {
+            stripped
+        };
+        number.parse::<i64>().ok()
+    })
+    .filter(|id| *id > 0)
+    .ok_or_else(|| "Give the todo id, as in `bot todo done 12` or `bot todo done #todo-12`.".to_owned())
+}
+
 /// The arguments after `bot`, `checkin` or `promise`. `stdin` supplies a text given as `-`.
 pub(crate) fn job_submit(key: &str, input: &str) -> Result<Ask, String> {
     let input = serde_json::from_str(input).map_err(|_| "Use a managed fixture job JSON document.")?;
@@ -450,6 +505,56 @@ fn parse(
                 _ => return Err(CARD.into()),
             }
         }
+        ("bot", "todo") => {
+            const TODO_USAGE: &str = "Use bot todo add [--eta \"10m\"] [--active] TITLE, start ID, done ID, fail ID REASON, dismiss ID, or list.";
+            match rest {
+                ["list"] => Ask::TodoList,
+                ["start", number] => Ask::TodoStart { id: todo_id(Some(number))? },
+                ["done", number] => Ask::TodoDone { id: todo_id(Some(number))? },
+                ["dismiss", number] => Ask::TodoDismiss { id: todo_id(Some(number))? },
+                ["fail", number, words @ ..] => Ask::TodoFail {
+                    id: todo_id(Some(number))?,
+                    reason: text(words, "Say why the todo failed.")?,
+                },
+                ["add", tail @ ..] => {
+                    let mut eta: Option<String> = None;
+                    let mut active = false;
+                    let mut tail = tail;
+                    while let Some(first) = tail.first().copied() {
+                        if first == "--" {
+                            tail = &tail[1..];
+                            break;
+                        } else if first == "--active" {
+                            active = true;
+                            tail = &tail[1..];
+                        } else if first == "--eta" {
+                            let value = *tail.get(1).ok_or(TODO_USAGE)?;
+                            if eta.is_some() {
+                                return Err(TODO_USAGE.into());
+                            }
+                            eta = Some(value.to_owned());
+                            tail = &tail[2..];
+                        } else if let Some(value) = first.strip_prefix("--eta=") {
+                            if eta.is_some() {
+                                return Err(TODO_USAGE.into());
+                            }
+                            eta = Some(value.to_owned());
+                            tail = &tail[1..];
+                        } else if first.starts_with("--") {
+                            return Err(TODO_USAGE.into());
+                        } else {
+                            break;
+                        }
+                    }
+                    Ask::TodoAdd {
+                        title: text(tail, "Give the todo title.")?,
+                        eta,
+                        active,
+                    }
+                }
+                _ => return Err(TODO_USAGE.into()),
+            }
+        }
         ("bot", "completion") => {
             let event_id = |id: &str| {
                 super::completions::valid_id(id)
@@ -491,7 +596,7 @@ fn parse(
             while kind == "tell" && rest.first().is_some_and(|s| s.starts_with("--")) {
                 match rest {
                     ["--fyi", tail @ ..] => { options.informational = true; rest = tail; }
-                    ["--alert", tail @ ..] => { options.alert = true; rest = tail; }
+                    ["--alert" | "--wake" | "--urgent", tail @ ..] => { options.alert = true; rest = tail; }
                     ["--all", tail @ ..] => { everyone = true; rest = tail; }
                     ["--event-id", key, tail @ ..] if options.event_id.is_none() => {
                         options.event_id = Some((*key).into());
@@ -515,8 +620,11 @@ fn parse(
                 text: text(words, "Write what to send.")?,
             }
         }
-        // Only the person chooses which bot holds the browser; a bot hands browser work to it instead.
-        ("bot", "browser") => return Err(super::browser::PERSON_ONLY.into()),
+        ("bot", "browser") => match rest {
+            ["give", name] => Ask::Browser { to: Some((*name).to_owned()) },
+            ["take"] => Ask::Browser { to: None },
+            _ => return Err("Use bot browser give NAME or bot browser take. Quote a NAME of several words.".into()),
+        },
         ("bot", "reply" | "report" | "answer") => Ask::Reply {
             id: id(rest.first())?,
             text: text(&rest[1..], "Write the answer.")?,
@@ -648,8 +756,12 @@ pub(crate) fn run(family: &str) -> ! {
             std::process::exit(2)
         }
     };
+    let advisory = payload_advisory_for_ask(&ask);
     match road::ask(Action::Bot(ask), PATIENCE) {
         Ok(said) => {
+            if let Some(hint) = advisory {
+                eprintln!("{hint}");
+            }
             println!("{}", said.text);
             std::process::exit(0)
         }
@@ -729,12 +841,13 @@ mod tests {
     }
 
     #[test]
-    fn bots_cannot_move_the_browser() {
-        // Only the person chooses the browser bot (the app's route); the command only says so.
-        for line in ["browser", "browser give Shop", "browser take", "browser give A B"] {
-            assert_eq!(parsed("bot", line).unwrap_err(), crate::bots::browser::PERSON_ONLY, "{line}");
+    fn reads_who_gets_the_browser() {
+        assert_eq!(ask("bot", "browser give Shop"), Ask::Browser { to: Some("Shop".into()) });
+        assert_eq!(ask("bot", "browser take"), Ask::Browser { to: None });
+        for line in ["browser", "browser give", "browser take Shop", "browser give A B"] {
+            assert!(parsed("bot", line).is_err(), "{line}");
         }
-        assert!(!USAGE.contains("bot browser"));
+        assert!(USAGE.contains("bot browser give NAME") && USAGE.contains("bot browser take"));
     }
 
     #[test]
@@ -994,6 +1107,60 @@ mod tests {
     }
 
     #[test]
+    fn reads_bot_todo_commands() {
+        assert_eq!(
+            ask("bot", "todo add Ship zero-token queue"),
+            Ask::TodoAdd {
+                title: "Ship zero-token queue".into(),
+                eta: None,
+                active: false,
+            }
+        );
+        assert_eq!(
+            ask("bot", "todo add --eta 10m --active Run mini-m4 build"),
+            Ask::TodoAdd {
+                title: "Run mini-m4 build".into(),
+                eta: Some("10m".into()),
+                active: true,
+            }
+        );
+        assert_eq!(
+            ask("bot", "todo add --eta=~20m -"),
+            Ask::TodoAdd {
+                title: "from stdin".into(),
+                eta: Some("~20m".into()),
+                active: false,
+            }
+        );
+        assert_eq!(ask("bot", "todo start 4"), Ask::TodoStart { id: 4 });
+        assert_eq!(ask("bot", "todo done #todo-4"), Ask::TodoDone { id: 4 });
+        assert_eq!(ask("bot", "todo dismiss #4"), Ask::TodoDismiss { id: 4 });
+        assert_eq!(
+            ask("bot", "todo fail todo-9 Timed out after 30m"),
+            Ask::TodoFail {
+                id: 9,
+                reason: "Timed out after 30m".into(),
+            }
+        );
+        assert_eq!(ask("bot", "todo list"), Ask::TodoList);
+        for refused in [
+            "todo",
+            "todo add",
+            "todo add --eta",
+            "todo add --unknown title",
+            "todo start",
+            "todo start 0",
+            "todo done abc",
+            "todo fail 3",
+            "todo dismiss 1 extra",
+            "todo list extra",
+        ] {
+            assert!(parsed("bot", refused).is_err(), "{refused}");
+        }
+        assert!(USAGE.contains("bot todo add") && USAGE.contains("bot todo list"));
+    }
+
+    #[test]
     fn says_what_went_wrong_in_its_own_words() {
         assert_eq!(worded(road::OFFLINE.into()), OFFLINE);
         assert_eq!(worded(crate::helpers::UNREGISTERED.into()), NOT_A_BOT);
@@ -1001,5 +1168,36 @@ mod tests {
             worded("A refusal of the workspace.".into()),
             "A refusal of the workspace."
         );
+    }
+
+    #[test]
+    fn tell_supports_wake_and_urgent_flags_and_payload_advisory_above_2500_chars() {
+        let Ask::Send { options: plain, .. } = ask("bot", "tell B hello") else { panic!() };
+        assert!(!plain.alert && !plain.informational);
+
+        let Ask::Send { options: wake, .. } = ask("bot", "tell --wake B wakeup") else { panic!() };
+        assert!(wake.alert && !wake.informational);
+
+        let Ask::Send { options: urgent, .. } = ask("bot", "tell --urgent B urgent") else { panic!() };
+        assert!(urgent.alert && !urgent.informational);
+
+        assert!(parsed("bot", "tell --fyi --wake B x").is_err());
+        assert!(parsed("bot", "tell --fyi --urgent B x").is_err());
+
+        // <= 2,500 chars: no advisory.
+        let at_limit = "a".repeat(LARGE_PAYLOAD_ADVISORY_CHARS);
+        assert!(large_payload_advisory(&at_limit).is_none());
+        // > 2,500 chars: concise advisory recommending file paths on tell/ask/handoff/reply.
+        let over_limit = "a".repeat(LARGE_PAYLOAD_ADVISORY_CHARS + 1);
+        for msg in [
+            Ask::Send { options: Default::default(), kind: "tell".into(), to: "B".into(), text: over_limit.clone() },
+            Ask::Send { options: Default::default(), kind: "ask".into(), to: "B".into(), text: over_limit.clone() },
+            Ask::Send { options: Default::default(), kind: "handoff".into(), to: "B".into(), text: over_limit.clone() },
+            Ask::Reply { id: 42, text: over_limit },
+        ] {
+            let hint = payload_advisory_for_ask(&msg).expect("expected payload advisory");
+            assert!(hint.contains("file paths") && hint.contains("2500"), "{hint}");
+        }
+        assert!(payload_advisory_for_ask(&Ask::List).is_none());
     }
 }

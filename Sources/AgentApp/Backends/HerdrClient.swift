@@ -24,6 +24,8 @@ struct HerdrClient: Sendable {
         let name: String; let description: String?; let error: String?; let runtime: Runtime?
         /// Set when the template can start its agent on a chosen model; `discoverModels` when the agent program can list them.
         var supportsToolReview: Bool? = nil
+        var toolReviewProgram: String? = nil
+        var toolReviewCommandSha256: String? = nil
         var supportsDocumentReview: Bool? = nil
         var supportsSessionCap: Bool? = nil
         var modelAgent: String? = nil; var models: [Model]? = nil; var discoverModels: Bool? = nil
@@ -68,7 +70,7 @@ struct HerdrClient: Sendable {
     }
 
     struct Agent: Decodable, Sendable, Equatable {
-        struct Status: Decodable, Sendable, Equatable { let state: String?; var kind: String? = nil }
+        struct Status: Decodable, Sendable, Equatable { let state: String?; var kind: String? = nil; var msg: String? = nil }
         /// Core types the first task only once the agent reports that it is ready; a start-up prompt leaves it unsent.
         struct FirstMessage: Decodable, Sendable, Equatable { let sent: Bool? }
         let address: String; let name: String; let state: String; let createdMs: UInt64; let template: String?; let status: Status?
@@ -76,6 +78,8 @@ struct HerdrClient: Sendable {
         var vaultSessionStale: Bool?
         var autoRestartPending: Bool?
         var documentReadOnly: Bool? = nil
+        var launchToolReview: Bool? = nil
+        var reviewedRole: BotAgentSettings.ReviewedRole? = nil
         var sessionCapCents: Int? = nil, spendRefusals: Int? = nil, spendRefusalReason: String? = nil
         var sessionUsage: SessionUsage? = nil
         var codexSessionModel: String? = nil
@@ -108,6 +112,7 @@ struct HerdrClient: Sendable {
         /// has. `warm` stays true until a task has reached the agent, and until then the bridge ends it at
         /// `warmEndsMs` for being idle. An older bridge sends none of them.
         var ready: Bool? = nil, warm: Bool? = nil, warmEndsMs: UInt64? = nil
+        var taskId: Int? = nil
         var isLive: Bool { state == "live" }
         var ref: AgentRef { AgentRef(address: address, createdMs: createdMs) }
         /// Running, but its program is not ready for a task yet.
@@ -136,9 +141,21 @@ struct HerdrClient: Sendable {
         var attachments: Bool? = nil
         var botSleep: Bool? = nil
         var botWorkspaces: Bool? = nil
+        var reviewedRolesV1: Bool? = nil
         var routineTransfers: Bool? = nil
         var workspaceRoot: String? = nil
         var endIfIdle: Bool? = nil
+        var relaunchPreservesHandoffs: Bool? = nil
+        /// Whether this workspace bridge honours `relaunch: true` without ending accepted hand-offs.
+        /// Accepts explicit capability advertisement or bridge version 0.2.64+ (which shipped the behaviour before the flag).
+        var supportsRelaunchPreservingHandoffs: Bool {
+            if let explicit = relaunchPreservesHandoffs { return explicit }
+            guard let version = bridge?.version else { return false }
+            let core = version.split(separator: "-", maxSplits: 1).first.map(String.init) ?? version
+            let parts = core.split(separator: ".").compactMap { Int($0) }
+            guard parts.count >= 3 else { return false }
+            return (parts[0], parts[1], parts[2]) >= (0, 2, 64)
+        }
         var helperResults: Bool? = nil
         var helperParentsQuery: Bool? = nil
         var helperSessionParents: [AgentRef]? = nil
@@ -181,13 +198,19 @@ struct HerdrClient: Sendable {
         var state: String? = nil, detail: String? = nil
         struct Quote: Decodable, Sendable, Equatable { let id: Int }
         var answerTo: Quote?, replyTo: Quote?
+        var replyToId: Int? = nil
+        var replyToExcerpt: String? = nil
+        var replyToIds: [Int]? = nil
+        var answerId: Int? = nil
         var atMs: Int64?
         var codexModel: String?, codexRerouted: Bool?
         var pageId: Int?, pageRevision: Int?
         var memoryProposal: String?
-        enum CodingKeys: CodingKey { case id, kind, text, state, detail, pageId, pageRevision, memoryProposal, answerTo, replyTo, atMs, codexModel, codexRerouted }
-        init(id: Int, kind: String, text: String, state: String? = nil, detail: String? = nil, memoryProposal: String? = nil) {
+        enum CodingKeys: CodingKey { case id, kind, text, state, detail, pageId, pageRevision, memoryProposal, answerTo, replyTo, replyToId, replyToExcerpt, replyToIds, answerId, atMs, codexModel, codexRerouted }
+        init(id: Int, kind: String, text: String, state: String? = nil, detail: String? = nil, memoryProposal: String? = nil,
+             replyToId: Int? = nil, replyToExcerpt: String? = nil, replyToIds: [Int]? = nil, answerId: Int? = nil) {
             self.id = id; self.kind = kind; self.text = text; self.state = state; self.detail = detail; self.memoryProposal = memoryProposal
+            self.replyToId = replyToId; self.replyToExcerpt = replyToExcerpt; self.replyToIds = replyToIds; self.answerId = answerId
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -195,6 +218,10 @@ struct HerdrClient: Sendable {
             text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
             answerTo = try c.decodeIfPresent(Quote.self, forKey: .answerTo)
             replyTo = try c.decodeIfPresent(Quote.self, forKey: .replyTo)
+            replyToId = try? c.decodeIfPresent(Int.self, forKey: .replyToId)
+            replyToExcerpt = try? c.decodeIfPresent(String.self, forKey: .replyToExcerpt)
+            replyToIds = try? c.decodeIfPresent([Int].self, forKey: .replyToIds)
+            answerId = try? c.decodeIfPresent(Int.self, forKey: .answerId)
             atMs = try c.decodeIfPresent(Int64.self, forKey: .atMs)
             codexModel = try c.decodeIfPresent(String.self, forKey: .codexModel)
             codexRerouted = try c.decodeIfPresent(Bool.self, forKey: .codexRerouted)
@@ -237,12 +264,14 @@ struct HerdrClient: Sendable {
         var program: String? = nil
         /// The bridge keeps the message for an agent that is still starting, and types it when the agent is ready.
         var queued = false
+        /// The server's journal task id for the user message that started this turn, when reported.
+        var taskID: Int? = nil
         /// The agent program is still starting when the turn begins: it was launched for it, or is not ready yet.
         var starting: Bool { launched || queued }
     }
 
     enum Failure: LocalizedError, Equatable {
-        case invalidURL, unauthorized, refusedHost, http(Int, String), noTemplate, ended, silent, waitingAtPrompt, unconfirmedDelivery, startNotObserved, notDelivered(String?)
+        case invalidURL, unauthorized, refusedHost, http(Int, String), noTemplate, ended, silent, waitingAtPrompt, unconfirmedDelivery, startNotObserved, notDelivered(String?), agentError(String)
         case signInRequired(AgentRef, String?)
         var errorDescription: String? {
             switch self {
@@ -256,6 +285,7 @@ struct HerdrClient: Sendable {
             case .silent: "The bot finished without a reply. If its chat shows a terminal prompt, choose Answer here to inspect it."
             // The server's own sentence says why and what to look at; without one, the same in the app's words.
             case .notDelivered(let why): why.map { "\($0) Choose Retry in chat once the bot is ready." } ?? "The bot did not get ready. Answer any terminal prompt in this chat, then choose Retry."
+            case .agentError(let detail): detail
             case .unconfirmedDelivery: "The workspace could not confirm delivery. Check the conversation before sending the message again."
             case .startNotObserved: "The bot may not have received your message. Check its terminal or chat before retrying."
             case .waitingAtPrompt: "The bot is waiting at a terminal prompt."
@@ -266,6 +296,8 @@ struct HerdrClient: Sendable {
     let baseURL: URL
     let token: String
     var expectsDocumentReview = false
+    var expectsToolReview = false
+    var expectedReviewedRole: BotAgentSettings.ReviewedRole? = nil
     var expectedSessionCapCents: Int? = nil
     var forwardedHost: String? = nil
     var session: URLSession = .shared
@@ -291,6 +323,10 @@ struct HerdrClient: Sendable {
     /// Runs before every request. A server reached over SSH opens its port forward here when it is not up
     /// (`HerdrTunnels.ensure`) and returns its current loopback port.
     var prepare: (@Sendable () async throws -> Int)? = nil
+    /// Recovers a dropped connection (such as a half-dead SSH port forward) before retrying an idempotent request once.
+    var recover: (@Sendable () async throws -> Int)? = nil
+    /// Optional selection check for mutations initiated from a workspace-specific view.
+    var beforeMutation: (@MainActor @Sendable () throws -> Void)? = nil
     /// How a turn is followed: on the bridge's event stream (`HerdrEvents.swift`), with the polling routes as the
     /// fallback when the stream cannot be opened or keeps breaking; or by polling alone.
     enum Following: Sendable { case stream, polling }
@@ -328,6 +364,15 @@ struct HerdrClient: Sendable {
     // MARK: Requests
 
     func workspace() async throws -> Workspace { Self.offered(try await get("/api/workspace")) }
+
+    private struct ServerLoad: Decodable {
+        let oneMinuteLoadAverage: Double?
+    }
+
+    func serverLoadAverage() async throws -> Double? {
+        let reading: ServerLoad = try await get("/api/server-load", timeout: 10)
+        return reading.oneMinuteLoadAverage
+    }
 
     /// The workspace as the app uses it: an older server still lists the retired Gemini CLI (`HerdrRetiredProgram`).
     static func offered(_ workspace: Workspace) -> Workspace {
@@ -369,12 +414,61 @@ struct HerdrClient: Sendable {
         try await historyPage(core: core, address: address, createdMs: createdMs).items
     }
 
-    /// What a running turn shows before its reply is saved: the reply so far, when the template publishes one, and
-    /// the launch's newest tool calls. An older bridge sends no `tools`.
-    func preview(core: String, address: String, createdMs: UInt64) async throws -> (draft: String?, tools: [ToolCall]) {
-        struct Preview: Decodable { struct Draft: Decodable { let text: String }; let draft: Draft?; let tools: [ToolCall]? }
+    struct Preview: Decodable, Sendable, Equatable {
+        struct Draft: Decodable, Sendable, Equatable { let text: String }
+        let draft: Draft?
+        let tools: [ToolCall]?
+        let steps: [HerdrTodoStep]?
+    }
+
+    /// What a running turn shows before its reply is saved: the reply so far, when the template publishes one,
+    /// the launch's newest tool calls, and the live checklist steps. Older bridges omit `tools` and `steps`.
+    func preview(core: String, address: String, createdMs: UInt64) async throws -> (draft: String?, tools: [ToolCall], steps: [HerdrTodoStep]) {
         let preview: Preview = try await get("/api/history/\(core)/\(address)/\(createdMs)/draft")
-        return (preview.draft?.text, preview.tools ?? [])
+        return (preview.draft?.text, preview.tools ?? [], preview.steps ?? [])
+    }
+
+    /// Global fleet todos across all bots on this workspace server (`GET /api/fleet/todos`).
+    func fleetTodos() async throws -> FleetTodosResponse {
+        let (data, status) = try await raw(request("/api/fleet/todos", method: "GET", body: nil))
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return try JSONDecoder().decode(FleetTodosResponse.self, from: data.isEmpty ? Data("{}".utf8) : data)
+    }
+
+    /// Closes an open promise for a bot (`POST /api/bots/{bot_id}/promises/{id}/close`).
+    func closePromise(botID: String, promiseID: Int, state: String = "done") async throws {
+        let _: TeamOK = try await post("/api/bots/\(botID)/promises/\(promiseID)/close", ["state": state])
+    }
+
+    private struct BotTodoEnvelope: Decodable {
+        let todo: FleetBotTodo
+    }
+
+    /// Creates a user-added todo for a bot (`POST /api/bots/{bot_id}/todos`).
+    func createTodo(botID: String, title: String, status: String = "queued", eta: String? = nil) async throws -> FleetBotTodo {
+        var body: [String: Any] = ["title": title, "status": status]
+        if let eta = eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty {
+            body["eta"] = eta
+        }
+        let encoded = try JSONSerialization.data(withJSONObject: body)
+        let (data, statusCode) = try await raw(request("/api/bots/\(botID)/todos", method: "POST", body: encoded))
+        guard (200..<300).contains(statusCode) else { throw Self.failure(status: statusCode, body: data) }
+        return try JSONDecoder().decode(BotTodoEnvelope.self, from: data).todo
+    }
+
+    /// Transitions a bot todo (`PATCH /api/bots/{bot_id}/todos/{id}`).
+    func updateTodo(botID: String, todoID: Int, status: String, detail: String? = nil, eta: String? = nil) async throws -> FleetBotTodo {
+        var body: [String: Any] = ["status": status]
+        if let detail = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+            body["detail"] = detail
+        }
+        if let eta = eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty {
+            body["eta"] = eta
+        }
+        let encoded = try JSONSerialization.data(withJSONObject: body)
+        let (data, statusCode) = try await raw(request("/api/bots/\(botID)/todos/\(todoID)", method: "PATCH", body: encoded))
+        guard (200..<300).contains(statusCode) else { throw Self.failure(status: statusCode, body: data) }
+        return try JSONDecoder().decode(BotTodoEnvelope.self, from: data).todo
     }
 
     /// `projects`: the ids of the projects on other servers the new agent may use (`HerdrProjects.swift`). The bridge
@@ -384,6 +478,13 @@ struct HerdrClient: Sendable {
     func launch(name: String, template: String, task: String?, profileID: Int?, modelID: String? = nil, projects: [Int] = [], workspaceID: UUID? = nil, files: [TaskFile] = [], expectedCore: String? = nil, turnReference: String? = nil) async throws -> Agent {
         var body: [String: Any] = ["name": name, "template": template]
         if let turnReference { body["turn_reference"] = turnReference }
+        if expectsToolReview || expectedReviewedRole != nil { body["expected_tool_review"] = true }
+        if let role = expectedReviewedRole {
+            guard role.core == expectedCore, role.bot == workspaceID?.uuidString.lowercased(), role.template == template else {
+                throw Failure.http(409, "The approved review workspace or template changed.")
+            }
+            body["expected_reviewed_role"] = true
+        }
         if expectsDocumentReview { body["expected_document_read_only"] = true }
         if let expectedSessionCapCents { body["expected_session_cap_cents"] = expectedSessionCapCents }
         if let task { body["task"] = task } else { body["warm"] = true }
@@ -391,11 +492,15 @@ struct HerdrClient: Sendable {
         if let modelID { body["model_id"] = modelID }
         if !projects.isEmpty { body["projects"] = projects }
         if let workspaceID { body["workspace_id"] = workspaceID.uuidString.lowercased() }
+        if expectedReviewedRole != nil || !files.isEmpty { body["expected_core"] = expectedCore }
+        let agent: Agent
         if !files.isEmpty {
-            body["expected_core"] = expectedCore
-            return try await postFileTask("/api/agents/with-files", body, files: files)
+            agent = try await postFileTask("/api/agents/with-files", body, files: files, sendingTask: task != nil)
+        } else {
+            agent = try await post("/api/agents", body, sendingTask: task != nil)
         }
-        return try await post("/api/agents", body)
+        if expectedReviewedRole != nil { try checkLaunchRestrictions(of: agent) }
+        return agent
     }
 
     /// The models a template can start on: its named ones, and what the agent program lists when it can.
@@ -509,12 +614,16 @@ struct HerdrClient: Sendable {
     /// Types `text` into the agent. True when the bridge kept it instead, for an agent that was started ahead of
     /// time and is not ready yet: it is saved there, typed as soon as the agent is ready, and never typed twice.
     @discardableResult func message(_ text: String, to agent: Agent, expectedCore: String? = nil, turnReference: String? = nil) async throws -> Bool {
-        struct Delivery: Decodable { let status: String?; let queued: Bool? }
+        try await sendMessage(text, to: agent, expectedCore: expectedCore, turnReference: turnReference).queued
+    }
+
+    func sendMessage(_ text: String, to agent: Agent, expectedCore: String? = nil, turnReference: String? = nil) async throws -> (queued: Bool, taskID: Int?) {
+        struct Delivery: Decodable { let status: String?; let queued: Bool?; let taskId: Int? }
         var body = ["text": text]
         body["expected_core"] = expectedCore
         body["turn_reference"] = turnReference
-        let delivery: Delivery = try await post("/api/agents/\(agent.address)/\(agent.createdMs)/messages", body)
-        return delivery.queued == true
+        let delivery: Delivery = try await post("/api/agents/\(agent.address)/\(agent.createdMs)/messages", body, sendingTask: true)
+        return (delivery.queued == true, delivery.taskId)
     }
 
     func interrupt(_ agent: Agent) async throws -> StopOutcome {
@@ -578,7 +687,13 @@ struct HerdrClient: Sendable {
     /// Starts this bot's agent ahead of time when none is running, exactly as its first message would (the same name,
     /// template, model and projects), but with no task: the first message then finds it running (`deliver`).
     /// Never a second agent: a running one is returned as it is.
-    private func checkLaunchRestrictions(of agent: Agent) throws {
+    func checkLaunchRestrictions(of agent: Agent) throws {
+        if let role = expectedReviewedRole, agent.reviewedRole != role {
+            throw Failure.http(409, "This session is not the bot’s approved reviewed launch.")
+        }
+        if (expectsToolReview || expectedReviewedRole != nil) && agent.launchToolReview != true {
+            throw Failure.http(409, "This session has no confirmed per-tool approval.")
+        }
         if expectsDocumentReview && agent.documentReadOnly != true {
             throw Failure.http(409, "This session does not have read-only document access.")
         }
@@ -595,7 +710,7 @@ struct HerdrClient: Sendable {
             return .running(agent, program: current.program(of: agent))
         }
         do {
-            let agent = try await start(name: name, template: template, model: model, task: nil, projects: projects.map(\.id), workspaceID: workspaceID, in: current)
+            let agent = try await start(name: name, template: template, model: model, task: nil, projects: projects, workspaceID: workspaceID, in: current)
             return .started(agent, program: current.program(of: agent))
         }
         // A bridge from before this route knew `warm` refuses the body itself (422), as a newer one refuses a
@@ -616,7 +731,7 @@ struct HerdrClient: Sendable {
 
     /// A first message must fit alongside the bot’s instructions and the app’s notes. Validate the byte budget
     /// before sending so the complete message reaches the agent.
-    static let messageBytes = 8_000, instructionsBytes = 7_000, notesBytes = 7_600, taskBytes = 16_000
+    static let messageBytes = 8_000, instructionsBytes = 7_000, notesBytes = 8_000, taskBytes = 16_000
 
     struct TaskFile: Sendable {
         static let maxBytes = 8 * 1024 * 1024
@@ -652,13 +767,17 @@ struct HerdrClient: Sendable {
     }
 
     func message(_ text: String, files: [TaskFile], to agent: Agent, core: String, turnReference: String? = nil) async throws -> Bool {
-        guard !files.isEmpty else { return try await message(text, to: agent, expectedCore: core, turnReference: turnReference) }
-        struct Delivery: Decodable { let queued: Bool? }
+        try await sendMessage(text, files: files, to: agent, core: core, turnReference: turnReference).queued
+    }
+
+    func sendMessage(_ text: String, files: [TaskFile], to agent: Agent, core: String, turnReference: String? = nil) async throws -> (queued: Bool, taskID: Int?) {
+        guard !files.isEmpty else { return try await sendMessage(text, to: agent, expectedCore: core, turnReference: turnReference) }
+        struct Delivery: Decodable { let queued: Bool?; let taskId: Int? }
         let path = "/api/agents/\(agent.address)/\(agent.createdMs)/messages/with-files"
         var body = ["text": text, "expected_core": core]
         body["turn_reference"] = turnReference
-        let delivery: Delivery = try await postFileTask(path, body, files: files)
-        return delivery.queued == true
+        let delivery: Delivery = try await postFileTask(path, body, files: files, sendingTask: true)
+        return (delivery.queued == true, delivery.taskId)
     }
 
     func steer(_ turn: Turn, text: String, files: [TaskFile]) async throws {
@@ -694,7 +813,7 @@ struct HerdrClient: Sendable {
         } catch Failure.http(let code, _) where code >= 500 { throw Failure.unconfirmedDelivery }
     }
 
-    private func postFileTask<T: Decodable>(_ path: String, _ payload: [String: Any], files: [TaskFile]) async throws -> T {
+    private func postFileTask<T: Decodable>(_ path: String, _ payload: [String: Any], files: [TaskFile], sendingTask: Bool = false) async throws -> T {
         let boundary = UUID().uuidString
         var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\n".utf8)
         body.append(try JSONSerialization.data(withJSONObject: payload))
@@ -707,7 +826,7 @@ struct HerdrClient: Sendable {
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         var upload = try request(path, method: "POST", body: body)
         upload.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        return try await send(upload)
+        return try await send(upload, sendingTask: sendingTask)
     }
 
     /// Plain text as the bridge accepts it: no control characters except new lines and tabs, cut to `bytes` of UTF-8
@@ -801,7 +920,7 @@ struct HerdrClient: Sendable {
         }
         if active == nil, !files.isEmpty, current.launchAttachments != true {
             try Self.validateMessage(text, limit: Self.firstMessageBudget(instructions: instructions, hasFiles: true))
-            let started = try await start(name: name, template: template, model: model, task: nil, projects: projects.map(\.id), workspaceID: workspaceID, in: current)
+            let started = try await start(name: name, template: template, model: model, task: nil, projects: projects, workspaceID: workspaceID, in: current)
             if started.status?.state == "working" {
                 active = try await waitForIdle(started, name: name, core: core, status: status).agent
             } else {
@@ -818,7 +937,7 @@ struct HerdrClient: Sendable {
             let afterTool = (try? await preview(core: core, address: agent.address, createdMs: agent.createdMs))?.tools.map(\.seq).max() ?? 0
             var applied = true
             if resync {
-                do { try await setAgentProjects(projects.map(\.id), for: agent); synced() } catch { applied = false }
+                do { try await setAgentProjects(projects, for: agent); synced() } catch { applied = false }
             }
             let tasks = saved.filter(\.reachedAgent).map(\.text)
             let notes = Self.notes(reminder: reminder, once: once, tasks: tasks, changing: changing,
@@ -842,33 +961,41 @@ struct HerdrClient: Sendable {
             if !files.isEmpty { try Self.validateMessage(body, limit: 12 * 1024) }
             try Task.checkCancellation()
             willSubmit()
-            let queued = try await message(body, files: files, to: agent, core: core, turnReference: wireReference)
-            return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: after, launched: false, steerReference: steerReference, submittedText: body, priorSpendRefusals: agent.spendRefusals ?? 0, afterTool: afterTool, program: current.program(of: agent), queued: queued)
+            let sent = try await sendMessage(body, files: files, to: agent, core: core, turnReference: wireReference)
+            return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: after, launched: false, steerReference: steerReference, submittedText: body, priorSpendRefusals: agent.spendRefusals ?? 0, afterTool: afterTool, program: current.program(of: agent), queued: sent.queued, taskID: sent.taskID)
         }
         status(.starting(program: Self.program(template: template, in: current)))
         try Self.validateMessage(text, limit: Self.firstMessageBudget(instructions: instructions, hasFiles: !files.isEmpty))
         let first = Self.firstTask(text, instructions: instructions)
         willSubmit()
-        let agent = try await start(name: name, template: template, model: model, task: first, projects: projects.map(\.id), workspaceID: workspaceID, files: files, turnReference: wireReference, in: current)
+        let agent = try await start(name: name, template: template, model: model, task: first, projects: projects, workspaceID: workspaceID, files: files, turnReference: wireReference, in: current)
         if resync { synced() }
         if agent.openCodeFirstTask == "uncertain" { throw Failure.unconfirmedDelivery }
         if agent.openCodeFirstTask == "not_sent" { throw Failure.notDelivered("OpenCode did not accept the first task.") }
         if agent.firstMessage?.sent == false { throw agent.promptFailure(program: current.program(of: agent)) }
-        return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: 0, launched: true, steerReference: steerReference, submittedText: first, program: current.program(of: agent))
+        return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: 0, launched: true, steerReference: steerReference, submittedText: first, program: current.program(of: agent), taskID: agent.taskId)
     }
 
     /// Starts this bot's agent from `template` (nil: the first the server can start), on `model` when the template
     /// takes one, with `task` as its first task, or with none (ahead of time, `launch`).
     /// A bot that ran before keeps its saved profile, so its earlier sessions stay together in the workspace.
-    func start(name: String, template: String?, model: String?, task: String?, projects: [Int], workspaceID: UUID? = nil, files: [TaskFile] = [], turnReference: String? = nil, in current: Workspace) async throws -> Agent {
+    func start(name: String, template: String?, model: String?, task: String?, projects: [HerdrBotProject], workspaceID: UUID? = nil, files: [TaskFile] = [], turnReference: String? = nil, in current: Workspace) async throws -> Agent {
         guard let chosen = current.launchTemplate(named: template) else { throw HerdrRetiredProgram.missing(template, else: Failure.noTemplate) }
+        if let role = expectedReviewedRole,
+           current.reviewedRolesV1 != true || current.core != role.core || chosen.name != role.template
+               || chosen.toolReviewProgram != role.program || chosen.toolReviewCommandSha256 != role.commandSha256 {
+            throw Failure.http(409, "The approved review workspace or template changed.")
+        }
+        if expectsToolReview && (chosen.supportsToolReview != true || current.botWorkspaces != true || workspaceID == nil) {
+            throw Failure.http(409, "This workspace cannot confirm per-tool approval for the selected runtime.")
+        }
         if expectsDocumentReview && (chosen.supportsDocumentReview != true || current.botWorkspaces != true || workspaceID == nil) {
             throw Failure.http(409, "Choose an OpenCode workspace that supports read-only document review.")
         }
         if expectedSessionCapCents != nil && (chosen.supportsSessionCap != true || current.botWorkspaces != true || workspaceID == nil) {
             throw Failure.http(409, "Choose an OpenCode workspace that supports this bot’s spending limit.")
         }
-        let known = try await profiles().first { $0.runtimeName == name || Self.suffix(of: $0.runtimeName) == Self.suffix(of: name) }
+        let known = try await profiles().first { $0.runtimeName == name || (expectedReviewedRole == nil && Self.suffix(of: $0.runtimeName) == Self.suffix(of: name)) }
         // A bot with no model of its own starts on the first one the server offers for the template (`defaultModel`):
         // the model the app shows for it. Only a template with no list leaves the choice to the agent program.
         var modelID = chosen.takesModel ? model.flatMap { $0.isEmpty ? nil : $0 } : nil
@@ -878,7 +1005,8 @@ struct HerdrClient: Sendable {
                 ? HerdrModelChoice.suggested(program: chosen.modelAgent ?? chosen.programName, offered: offered)?.id
                 : Self.defaultModel(offered: offered)
         }
-        return try await launch(name: known?.runtimeName ?? name, template: chosen.name, task: task, profileID: known?.id, modelID: modelID, projects: projects, workspaceID: current.botWorkspaces == true ? workspaceID : nil, files: files, expectedCore: current.core, turnReference: turnReference)
+        let projectIDs = try await validateProjectAssignments(projects, agentName: name)
+        return try await launch(name: known?.runtimeName ?? name, template: chosen.name, task: task, profileID: known?.id, modelID: modelID, projects: projectIDs, workspaceID: current.botWorkspaces == true ? workspaceID : nil, files: files, expectedCore: current.core, turnReference: turnReference)
     }
 
     /// The server's name for the agent program a bot's next agent starts ("Codex"); nil when the server names none.
@@ -922,24 +1050,35 @@ struct HerdrClient: Sendable {
 
     func replyWithActivity(to turn: Turn, quietLimit: Duration = .seconds(45), status: @Sendable (HerdrTurnStatus) -> Void,
                            tool: @Sendable (ToolCall, Bool) -> Void, partial: @Sendable (String) -> Void,
-                           live: @Sendable (LiveNote) -> Void, published: @Sendable (HerdrPublishedResult) -> Void = { _ in }) async throws -> (text: String, tools: Int, ids: [Int], model: (String, RunSummary.ModelSource)?) {
-        var follower = HerdrTurnFollower(after: turn.after, afterTool: turn.afterTool, quietLimit: quietLimit, program: turn.program, starting: turn.starting)
+                           live: @Sendable (LiveNote) -> Void, published: @Sendable (HerdrPublishedResult) -> Void = { _ in },
+                           steps onSteps: @Sendable ([HerdrTodoStep]) -> Void = { _ in }) async throws -> (text: String, tools: Int, ids: [Int], model: (String, RunSummary.ModelSource)?, replyToId: Int?, replyToExcerpt: String?) {
+        var follower = HerdrTurnFollower(after: turn.after, afterTool: turn.afterTool, quietLimit: quietLimit,
+                                        program: turn.program, starting: turn.starting, submittedText: turn.submittedText)
         follower.priorSpendRefusals = turn.priorSpendRefusals
         func emit(_ steps: [HerdrTurnFollower.Step]) {
             for step in steps {
                 switch step {
                 case .status(let now): status(now)
                 case .tool(let call, let isNew): tool(call, isNew)
+                case .checklist(let items): onSteps(items)
                 case .partial(let text): partial(text)
                 case .published(let result): published(result)
                 }
             }
         }
         defer { live(.following(false)) }
-        if following == .stream, let reply = try await streamedReply(to: turn, follower: &follower, emit: emit, live: live) { return (reply, follower.toolCount, follower.replyIDs, follower.replyModel) }
+        if following == .stream, let reply = try await streamedReply(to: turn, follower: &follower, emit: emit, live: live) {
+            return (reply, follower.toolCount, follower.replyIDs, follower.replyModel, turn.taskID, nil)
+        }
         live(.following(false))
-        let reply = try await polledReply(to: turn, follower: &follower, emit: emit)
-        return (reply, follower.toolCount, follower.replyIDs, follower.replyModel)
+        var seenByID: [Int: Item] = [:]
+        let reply = try await polledReply(to: turn, follower: &follower, emit: emit) { rows in
+            for row in rows where row.id > turn.after { seenByID[row.id] = row }
+        }
+        let matched = follower.replyIDs.compactMap { seenByID[$0] }.first { $0.replyToId != nil || $0.replyToExcerpt != nil || $0.answerTo != nil || $0.replyTo != nil }
+        let replyToId = matched?.replyToId ?? matched?.answerTo?.id ?? matched?.replyTo?.id ?? turn.taskID
+        let replyToExcerpt = matched?.replyToExcerpt
+        return (reply, follower.toolCount, follower.replyIDs, follower.replyModel, replyToId, replyToExcerpt)
     }
 
     /// What a turn tells its bot beside the reply: the agent's helpers as the stream reports them, and whether the
@@ -947,7 +1086,7 @@ struct HerdrClient: Sendable {
     enum LiveNote: Sendable, Equatable { case helpers(Helpers?), following(Bool) }
 
     /// The turn by polling: the saved rows and the reply so far every `pollInterval`, the agent every `agentCheckInterval`.
-    func polledReply(to turn: Turn, follower: inout HerdrTurnFollower, emit: ([HerdrTurnFollower.Step]) -> Void) async throws -> String {
+    func polledReply(to turn: Turn, follower: inout HerdrTurnFollower, emit: ([HerdrTurnFollower.Step]) -> Void, onRows: ([Item]) -> Void = { _ in }) async throws -> String {
         let clock = ContinuousClock()
         var nextAgentCheck = clock.now
         var retryUntil: ContinuousClock.Instant?
@@ -957,9 +1096,11 @@ struct HerdrClient: Sendable {
         while true {
             do {
                 try Task.checkCancellation()
-                follower.take(rows: try await history(core: turn.core, address: turn.address, createdMs: turn.createdMs))
+                let polledRows = try await history(core: turn.core, address: turn.address, createdMs: turn.createdMs)
+                onRows(polledRows)
+                follower.take(rows: polledRows)
                 // The preview is a convenience: a failed read never ends the turn.
-                if let seen = try? await preview(core: turn.core, address: turn.address, createdMs: turn.createdMs) { follower.take(tools: seen.tools); follower.take(draftText: seen.draft) }
+                if let seen = try? await preview(core: turn.core, address: turn.address, createdMs: turn.createdMs) { follower.take(tools: seen.tools); follower.take(draftText: seen.draft); follower.take(steps: seen.steps) }
                 // A message steered into the turn is one more task. The agent may answer it within the same reply, or queue
                 // it and answer it right after: then a second reply follows, and the turn's text is both.
                 let saved = follower.judgeSaved(now: clock.now)
@@ -974,7 +1115,9 @@ struct HerdrClient: Sendable {
                     let agent = try await workspace().agents.first { $0.address == turn.address && $0.createdMs == turn.createdMs }
                     guard let agent, agent.isLive else {
                         // One more read: the hook may have saved the reply as the session closed.
-                        follower.take(rows: try await history(core: turn.core, address: turn.address, createdMs: turn.createdMs))
+                        let finalRows = try await history(core: turn.core, address: turn.address, createdMs: turn.createdMs)
+                        onRows(finalRows)
+                        follower.take(rows: finalRows)
                         emit(follower.drain())
                         return try follower.ended()
                     }
@@ -1023,8 +1166,8 @@ struct HerdrClient: Sendable {
     /// server (`HerdrSkills.swift`) says how long that may take, and the client waits a little longer.
     func get<T: Decodable>(_ path: String, timeout: TimeInterval = Self.requestSeconds) async throws -> T { try await send(request(path, method: "GET", body: nil, timeout: timeout)) }
 
-    func post<T: Decodable>(_ path: String, _ body: [String: Any], timeout: TimeInterval = Self.requestSeconds) async throws -> T {
-        try await send(request(path, method: "POST", body: try JSONSerialization.data(withJSONObject: body), timeout: timeout))
+    func post<T: Decodable>(_ path: String, _ body: [String: Any], timeout: TimeInterval = Self.requestSeconds, sendingTask: Bool = false) async throws -> T {
+        try await send(request(path, method: "POST", body: try JSONSerialization.data(withJSONObject: body), timeout: timeout), sendingTask: sendingTask)
     }
 
     static let requestSeconds: TimeInterval = 100
@@ -1060,9 +1203,13 @@ struct HerdrClient: Sendable {
     }
 
     func prepared(_ request: URLRequest) async throws -> URLRequest {
-        guard let prepare, let originalURL = request.url else { return request }
+        guard let prepare, request.url != nil else { return request }
         let port = try await prepare()
-        guard originalURL.port != port else { return request }
+        return try retargeted(request, toPort: port)
+    }
+
+    private func retargeted(_ request: URLRequest, toPort port: Int) throws -> URLRequest {
+        guard let originalURL = request.url, originalURL.port != port else { return request }
         var next = request
         next.url = try url(originalURL, onPort: port)
         if let forwardedHost {
@@ -1079,26 +1226,64 @@ struct HerdrClient: Sendable {
         return connected
     }
 
+    private static func isIdempotent(_ request: URLRequest) -> Bool {
+        let method = (request.httpMethod ?? "GET").uppercased()
+        return method == "GET" || method == "HEAD"
+    }
+
+    private static func isRetryableConnectionDrop(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            return urlError.code == .networkConnectionLost || urlError.code == .cannotConnectToHost
+        }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain
+            && (nsError.code == URLError.networkConnectionLost.rawValue || nsError.code == URLError.cannotConnectToHost.rawValue)
+    }
+
     /// A request's body and status as they came, for routes whose refusals carry more than a sentence (`HerdrProjects.swift`).
     func raw(_ request: URLRequest) async throws -> (data: Data, status: Int) {
         let preparedRequest = try await prepared(request)
         try Task.checkCancellation()
-        let (data, response) = try await session.data(for: preparedRequest)
-        return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+        if preparedRequest.httpMethod == "POST" || preparedRequest.httpMethod == "PATCH", let beforeMutation { try await beforeMutation() }
+        do {
+            let (data, response) = try await session.data(for: preparedRequest)
+            return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+        } catch where recover != nil && Self.isIdempotent(preparedRequest) && Self.isRetryableConnectionDrop(error) {
+            try Task.checkCancellation()
+            var retryRequest = preparedRequest
+            if let recover {
+                let port = try await recover()
+                retryRequest = try retargeted(retryRequest, toPort: port)
+            }
+            retryRequest.setValue("close", forHTTPHeaderField: "Connection")
+            try Task.checkCancellation()
+            let (data, response) = try await session.data(for: retryRequest)
+            return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
     }
 
-    private struct Problem: Decodable { let error: String }
+    private struct Problem: Decodable { let error: String; let outcome: String? }
 
     /// What a status other than 2xx means, with the bridge's own sentence when its body carries one.
-    static func failure(status code: Int, body: Data) -> Failure {
+    static func failure(status code: Int, body: Data, sendingTask: Bool = false) -> Failure {
         if code == 401 { return .unauthorized }
         if code == 403 { return .refusedHost }
-        return .http(code, (try? JSONDecoder().decode(Problem.self, from: body))?.error ?? "The Herdr workspace answered HTTP \(code).")
+        let problem = try? JSONDecoder().decode(Problem.self, from: body)
+        if sendingTask, let problem {
+            if problem.outcome == "not_sent" { return .notDelivered(problem.error) }
+            if problem.outcome == "unconfirmed" { return .unconfirmedDelivery }
+            // These task routes return StoreError only before delivery. A failure to
+            // record the outcome after delivery is reported separately as uncertain.
+            if code == 500, problem.error == "The workspace could not access its saved history. Check the workspace server." {
+                return .notDelivered(problem.error)
+            }
+        }
+        return .http(code, problem?.error ?? "The Herdr workspace answered HTTP \(code).")
     }
 
-    func send<T: Decodable>(_ request: URLRequest) async throws -> T {
+    func send<T: Decodable>(_ request: URLRequest, sendingTask: Bool = false) async throws -> T {
         let (data, status) = try await raw(request)
-        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data, sendingTask: sendingTask) }
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
     }

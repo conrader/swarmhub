@@ -594,20 +594,25 @@ private struct PlainSurfaceShadow: ViewModifier {
     }
 }
 
-/// Controls at the top or the bottom edge of something that scrolls. With the material they float: what scrolls
-/// passes beneath them and softens at that edge, as under the system's own bars (`safeAreaBar`, a soft scroll edge
-/// effect). Without it they stand on `backing`, where nothing shows through, exactly as before.
+/// Controls docked at the top or the bottom edge of something that scrolls, laid out in a plain `VStack`
+/// rather than `safeAreaBar`/`safeAreaInset` so `InsetViewLayout` never measures a `LazyVStack` on layout passes.
 private struct FloatingBar<Bar: View>: ViewModifier {
     let edge: VerticalEdge
     let backing: Color
     @ViewBuilder let bar: () -> Bar
-    private let glass = GlassState()
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), glass.isOn {
-            content.safeAreaBar(edge: edge, spacing: 0) { bar() }.scrollEdgeEffectStyle(.soft, for: edge == .top ? .top : .bottom)
-        } else {
-            content.safeAreaInset(edge: edge, spacing: 0) { bar().background(backing) }
+        VStack(spacing: 0) {
+            if edge == .top {
+                bar().background(backing).layoutPriority(1)
+                Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
+            }
+            // Isolate the scrollable content from VStack's sizeThatFits probes so StackLayout never measures a LazyVStack.
+            Color.clear.overlay { content }
+            if edge == .bottom {
+                Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
+                bar().background(backing).layoutPriority(1)
+            }
         }
     }
 }
@@ -742,31 +747,167 @@ extension ToggleStyle where Self == AppleSwitchStyle {
     static var appleSwitchLabelled: AppleSwitchStyle { AppleSwitchStyle(labelled: true) }
 }
 
+/// Shared sizing metrics for SwarmHub's native button styles so prominent, secondary, destructive, and ghost
+/// buttons align cleanly on the same baseline at every control size without falling back to legacy grey bezels.
+private enum AppleButtonMetrics {
+    static func forSize(_ size: ControlSize) -> (font: CGFloat, padX: CGFloat, height: CGFloat, corner: CGFloat) {
+        switch size {
+        case .mini: (11, 8, 20, 6)
+        case .small: (12, 10, 24, 7)
+        case .large, .extraLarge: (13, 18, 34, 9)
+        default: (13, 12, 28, 8)
+        }
+    }
+}
+
+/// Interactive hover wrapper for custom button styles so pointer feedback feels crisp and native.
+private struct HoverButtonSurface<Content: View>: View {
+    @ViewBuilder let content: (_ hovered: Bool) -> Content
+    @State private var hovered = false
+    var body: some View {
+        content(hovered).onHover { hovered = $0 }
+    }
+}
+
 /// The default button of a place, drawn by the app: filled with the accent, its label in the colour that reads on
 /// it (4.5:1 with Clay, Sage and Graphite, light and dark). The system's prominent button writes white on every
 /// accent, which on Graphite in a dark window is white on white, and it turns grey in a window that is not in front.
 struct AppleProminentButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.controlSize) private var controlSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        let metrics: (font: CGFloat, pad: CGFloat, height: CGFloat, corner: CGFloat) = switch controlSize {
-        // As tall as the system's own buttons of each size, so the two stand level in one row.
-        case .mini, .small: (11, 8, 17, 5)
-        case .large, .extraLarge: (13, 16, 28, 7)
-        default: (13, 11, 20, 6)
+        let m = AppleButtonMetrics.forSize(controlSize)
+        let shape = RoundedRectangle(cornerRadius: m.corner, style: .continuous)
+        HoverButtonSurface { hovered in
+            configuration.label
+                .font(.system(size: m.font, weight: .semibold))
+                .foregroundStyle(AppColor.onAccent)
+                .lineLimit(1)
+                .padding(.horizontal, m.padX)
+                .frame(minHeight: m.height)
+                .background(TintShapeStyle(), in: shape)
+                .overlay {
+                    shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                }
+                .overlay {
+                    if configuration.isPressed {
+                        shape.fill(Color.black.opacity(0.16))
+                    } else if hovered && isEnabled {
+                        shape.fill(Color.white.opacity(0.08))
+                    }
+                }
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)
+                .opacity(isEnabled ? 1 : 0.42)
+                .contentShape(shape)
         }
-        configuration.label.font(.system(size: metrics.font, weight: .semibold)).foregroundStyle(AppColor.onAccent).lineLimit(1)
-            .padding(.horizontal, metrics.pad).frame(minHeight: metrics.height)
-            .background(TintShapeStyle(), in: RoundedRectangle(cornerRadius: metrics.corner, style: .continuous))
-            .overlay { if configuration.isPressed { RoundedRectangle(cornerRadius: metrics.corner, style: .continuous).fill(Color.black.opacity(0.14)) } }
-            .opacity(isEnabled ? 1 : 0.4)
-            .contentShape(RoundedRectangle(cornerRadius: metrics.corner, style: .continuous))
+    }
+}
+
+/// Modern secondary action button matching `AppleProminentButtonStyle`: subtle raised surface, crisp hairline border,
+/// and smooth hover feedback instead of macOS's dated default grey bezel.
+struct AppleSecondaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlSize) private var controlSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let m = AppleButtonMetrics.forSize(controlSize)
+        let shape = RoundedRectangle(cornerRadius: m.corner, style: .continuous)
+        HoverButtonSurface { hovered in
+            configuration.label
+                .font(.system(size: m.font, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .padding(.horizontal, m.padX)
+                .frame(minHeight: m.height)
+                .background(AppColor.raised, in: shape)
+                .overlay {
+                    if configuration.isPressed {
+                        shape.fill(Color.primary.opacity(0.10))
+                    } else if hovered && isEnabled {
+                        shape.fill(Color.primary.opacity(0.055))
+                    }
+                }
+                .overlay {
+                    shape.strokeBorder(hovered && isEnabled ? AppColor.outline : AppColor.outline.opacity(0.65), lineWidth: 1)
+                }
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)
+                .opacity(isEnabled ? 1 : 0.45)
+                .contentShape(shape)
+        }
+    }
+}
+
+/// Subtle destructive button (Stop, Deny, Unpair): tinted coral surface with red text and crisp hairline border.
+struct AppleDestructiveButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlSize) private var controlSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let m = AppleButtonMetrics.forSize(controlSize)
+        let shape = RoundedRectangle(cornerRadius: m.corner, style: .continuous)
+        HoverButtonSurface { hovered in
+            configuration.label
+                .font(.system(size: m.font, weight: .medium))
+                .foregroundStyle(Color.red)
+                .lineLimit(1)
+                .padding(.horizontal, m.padX)
+                .frame(minHeight: m.height)
+                .background(Color.red.opacity(configuration.isPressed ? 0.24 : (hovered && isEnabled ? 0.18 : 0.11)), in: shape)
+                .overlay {
+                    shape.strokeBorder(Color.red.opacity(hovered && isEnabled ? 0.42 : 0.26), lineWidth: 1)
+                }
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)
+                .opacity(isEnabled ? 1 : 0.45)
+                .contentShape(shape)
+        }
+    }
+}
+
+/// Lightweight borderless action button with a soft pill hover highlight for headers and card chrome.
+struct AppleGhostButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlSize) private var controlSize
+
+    func makeBody(configuration: Configuration) -> some View {
+        let m = AppleButtonMetrics.forSize(controlSize)
+        let shape = RoundedRectangle(cornerRadius: m.corner, style: .continuous)
+        HoverButtonSurface { hovered in
+            configuration.label
+                .font(.system(size: m.font, weight: .medium))
+                .foregroundStyle(hovered && isEnabled ? Color.primary : Color.secondary)
+                .lineLimit(1)
+                .padding(.horizontal, max(6, m.padX - 2))
+                .frame(minHeight: m.height)
+                .background(
+                    configuration.isPressed
+                        ? Color.primary.opacity(0.11)
+                        : (hovered && isEnabled ? Color.primary.opacity(0.065) : Color.clear),
+                    in: shape
+                )
+                .opacity(isEnabled ? 1 : 0.45)
+                .contentShape(shape)
+        }
     }
 }
 
 extension ButtonStyle where Self == AppleProminentButtonStyle {
     static var appleProminent: AppleProminentButtonStyle { AppleProminentButtonStyle() }
+}
+
+extension ButtonStyle where Self == AppleSecondaryButtonStyle {
+    static var appleSecondary: AppleSecondaryButtonStyle { AppleSecondaryButtonStyle() }
+}
+
+extension ButtonStyle where Self == AppleDestructiveButtonStyle {
+    static var appleDestructive: AppleDestructiveButtonStyle { AppleDestructiveButtonStyle() }
+}
+
+extension ButtonStyle where Self == AppleGhostButtonStyle {
+    static var appleGhost: AppleGhostButtonStyle { AppleGhostButtonStyle() }
 }
 
 /// A choice between a few words in a row, drawn by the app: the chosen one is filled with the accent and ticked.

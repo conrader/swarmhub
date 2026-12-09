@@ -35,6 +35,8 @@ import Foundation
     var bursts: [UUID: HeldBurst] = [:]
     /// Flushed bursts waiting for their acknowledgement sentence, by bot.
     var pendingFlushes: [UUID: PendingFlush] = [:]
+    /// Monotonic revision per queued user row for overlapping `acknowledgeFold` tasks (`AppStore+QuickAck.swift`).
+    var quickAckRevisions: [UUID: Int] = [:]
 }
 
 /// One stream consumer and one `finishTurn` for both send paths (a bot's chat and a group).
@@ -60,15 +62,23 @@ extension AppStore {
         // What the agent's server says the turn is waiting for; it goes with the reply into each new part.
         var agentStatus: String?
         let bufferID = group == nil ? bot.id : assistant.id
+        if group == nil, liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
         // A token, tool or status event redraws the chat it changed (and, in a group, the member's sidebar row), not
         // every view of the store; the reply row publishes its own properties.
         func chatChanged() {
             group?.objectWillChange.send()
             bot.objectWillChange.send()
         }
-        let buffer = TurnTextBuffer { orderChanged in
+        let targetConversation: any Conversation = group as (any Conversation)? ?? bot
+        var invalidateCardsOnFlush = false
+        let buffer = TurnTextBuffer { [weak self] orderChanged in
+            if orderChanged { _ = self?.reconcileUncertainSteers(in: targetConversation) }
             if let group { group.objectWillChange.send() } else { bot.objectWillChange.send() }
-            if orderChanged { self.objectWillChange.send() }
+            if orderChanged { self?.objectWillChange.send() }
+            if invalidateCardsOnFlush {
+                invalidateCardsOnFlush = false
+                self?.lookupCaches.invalidateServerCards()
+            }
         }
         turns.textBuffers[bufferID] = buffer
         defer { buffer.flush(); turns.textBuffers.removeValue(forKey: bufferID) }
@@ -79,8 +89,10 @@ extension AppStore {
             // Herdr emits the journal IDs just before its final snapshot. An intervening save
             // must not mark a draft as already containing the final journal text.
             let savedSnapshot = finalJournal != nil
+            var pendingJournalCardInvalidation = false
             if case .replace = event, let ids = finalJournal {
                 assistant.metadata["herdrJournal"] = ids
+                pendingJournalCardInvalidation = true
                 finalJournal = nil
             }
             var continued = false
@@ -97,6 +109,7 @@ extension AppStore {
                     autosaveIfDue()
                     continue
                 case .replace(let text) where earlierParts.isEmpty:
+                    if pendingJournalCardInvalidation { invalidateCardsOnFlush = true }
                     buffer.receive(text, replacing: true, row: row, at: now())
                     autosaveIfDue()
                     continue
@@ -171,6 +184,7 @@ extension AppStore {
                     TurnReplyText.keepProseTogether(previous, row)
                 }
                 row.lastTextAt = row.content.isEmpty ? nil : now()
+                if pendingJournalCardInvalidation { lookupCaches.invalidateServerCards() }
                 chatChanged(); autosaveIfDue()
                 // Like the buffer: a row that starts or stops counting for the sidebar's date may reorder it.
                 if !continued, dated.row === row, dated.was != row.contributesToSidebarDate { objectWillChange.send() }
@@ -200,7 +214,21 @@ extension AppStore {
                 activity.apply(tool, at: now(), textOffset: owner.content.utf16.count)
                 if owner !== row, activity.current == nil { activity.finish(at: now()) }
                 if activity.total > 0 { owner.activity = activity; chatChanged() }
+            case .steps(let steps):
+                if group == nil {
+                    if steps.isEmpty {
+                        if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
+                    } else {
+                        liveSteps[bot.id] = steps
+                    }
+                    chatChanged()
+                }
             case .accepted(let receipt):
+                if let taskID = receipt.taskID,
+                   let userID = assistant.metadata[TurnKey.forUser],
+                   let user = (group as (any Conversation)? ?? bot).messages.first(where: { $0.id.uuidString == userID }) {
+                    user.metadata[Self.herdrTaskIDKey] = Self.herdrTaskIDValue(serverID: receipt.server, taskID: taskID)
+                }
                 if assistant.metadata[GoalKey.attempt] == nil {
                     assistant.deliveryReceipt = receipt
                     saveNow()   // the receipt is what recovers this reply after a crash
@@ -218,7 +246,10 @@ extension AppStore {
                 }
             case .runActivity(let seconds, let tools): activitySummary = (seconds, tools)
             case .completed:
-                if let finalJournal { assistant.metadata["herdrJournal"] = finalJournal }
+                if let finalJournal {
+                    assistant.metadata["herdrJournal"] = finalJournal
+                    lookupCaches.invalidateServerCards()
+                }
                 completed = true
             case .failed(let value): failure = value
             }
@@ -244,8 +275,12 @@ extension AppStore {
         assistant.metadata["status"] = nil; assistant.metadata[TurnKey.reconnecting] = nil; assistant.metadata[TurnKey.agent] = nil
         herdrTurnStatus(nil, for: bot, in: conversation as? GroupChat)
         if var activity = assistant.activity { activity.finish(at: now()); assistant.activity = activity }
-        if assistant.turnState == .stopped { return TurnOutcome.classify(.stoppedByUser) }
+        if assistant.turnState == .stopped {
+            if conversation === bot { liveSteps.removeValue(forKey: bot.id) }
+            return TurnOutcome.classify(.stoppedByUser)
+        }
         let outcome = TurnOutcome.classify(end)
+        if conversation === bot, outcome.state == .finished { liveSteps.removeValue(forKey: bot.id) }
         if outcome.state != .incomplete || outcome.why == "error" { assistant.deliveryReceipt = nil }
         assistant.turnState = outcome.state
         assistant.metadata[TurnKey.why] = outcome.state == .finished ? nil : outcome.why
@@ -255,8 +290,12 @@ extension AppStore {
             showSignIn(for: bot, in: conversation as? GroupChat, agent: agent, program: program)
         // A turn's failure belongs to its row: the footer (with Retry when it never left the Mac) and the warning line
         // below say it. It is kept in the recent errors list, never shown as an alert.
-        case .failedByAgent where alert: recordError(reason: .agent, bot: bot)
-        case .error(let error) where alert && !TransientNetwork.isTransient(error): recordError(reason: .send, bot: bot)
+        case .failedByAgent where alert:
+            recordError(reason: .agent, bot: bot)
+            notify(bot: bot, group: conversation as? GroupChat, kind: .failure, body: outcome.reason ?? "The agent reported a failure.")
+        case .error(let error) where alert && !TransientNetwork.isTransient(error):
+            recordError(reason: .send, bot: bot)
+            notify(bot: bot, group: conversation as? GroupChat, kind: .failure, body: error.localizedDescription)
         default: break
         }
         if warn, let reason = outcome.reason {
@@ -265,16 +304,19 @@ extension AppStore {
             addWarning("\(bot.name): \(text)", in: conversation, after: assistant)
         }
         if case .stopsRest = outcome.round { turns.failureStreak += 1 } else if outcome.state == .finished { noteTurnSuccess() }
+        if outcome.state != .notSent { reconcileUncertainSteers(in: conversation) }
         return outcome
     }
 
     /// A `.system` warning row after `row` and the system lines already below it (or at the end); an identical line is not
     /// repeated back to back. P52: after those lines, so a failure never reads as earlier than the approval before it.
-    func addWarning(_ text: String, in conversation: any Conversation, after row: ChatMessage?) {
+    func addWarning(_ text: String, in conversation: any Conversation, after row: ChatMessage?, metadata extra: [String: String] = [:]) {
         let index = systemIndex(after: row, in: conversation)
         if index > 0, conversation.messages[index - 1].role == .system, conversation.messages[index - 1].content == text { return }
         if index < conversation.messages.endIndex, conversation.messages[index].role == .system, conversation.messages[index].content == text { return }
-        conversation.messages.insert(ChatMessage(role: .system, content: text, metadata: [TurnKey.tone: "warning"]), at: index)
+        var metadata = extra
+        metadata[TurnKey.tone] = "warning"
+        conversation.messages.insert(ChatMessage(role: .system, content: text, metadata: metadata), at: index)
         objectWillChange.send()
     }
 
@@ -326,6 +368,7 @@ extension AppStore {
             if Task.isCancelled { end = .stoppedByUser; break }
         }
         setSteerAvailable(false, token: token)
+        let firstAssistant = assistant
         let assistant = endTurnParts(assistant, end: end)
         // Acknowledgement can cross the final stream event. Keep the next goal
         // iteration from taking an older snapshot of the objective.
@@ -373,6 +416,18 @@ extension AppStore {
         }
         let waitingForPerson = slot.goalAttempt != nil && herdrWaits(bot).waits
         let outcome = finishTurn(end, assistant: assistant, bot: bot, in: conversation)
+        if outcome.state == .finished, let herdr = activeBackend as? HerdrBackend,
+           let correlation = herdr.takeReplyCorrelation(sessionID: turnSessionID(in: conversation, bot: bot)) {
+            if Self.applyHerdrReplyCorrelation(
+                to: firstAssistant,
+                replyToId: correlation.replyToId,
+                replyToExcerpt: correlation.replyToExcerpt,
+                serverID: correlation.serverID,
+                in: conversation.messages
+            ) {
+                reconcileUncertainSteers(in: conversation)
+            }
+        }
         if conversation === bot, isCurrent(token), let attempt = slot.goalAttempt {
             settleGoalTurn(in: bot, attempt: attempt, row: assistant, outcome: outcome, waitingForPerson: waitingForPerson)
         }
@@ -395,8 +450,13 @@ extension AppStore {
         // A new browser bot (the person chose it, or a new main bot holds it by default) comes with a notice the bot answers.
         if bot.backend == .herdr { Task { await refreshBrowserBoxBot(for: bot) } }
         // A question that blocks work alerts the person even where this bot's notifications are off.
-        if ChoiceFallback.blocksWork(reply.content) { notifyBlockingCard(bot: bot, reply: reply) }
-        else { notifyIfNeeded(bot: bot, message: displayLine(reply)) }
+        if ChoiceFallback.blocksWork(reply.content) {
+            notifyBlockingCard(bot: bot, reply: reply)
+        } else {
+            let kind = NotificationClassifier.classifyReply(reply.content, isHelper: bot.promotedHelper != nil)
+            let body = kind == .decision ? NotificationClassifier.decisionBody(from: reply.content) : displayLine(reply)
+            notify(bot: bot, kind: kind, body: body)
+        }
     }
 
     /// One attempt of a turn: the stream, and how it ended.
@@ -427,7 +487,8 @@ extension AppStore {
 
     /// How long to wait before a turn that provably never started is sent again; nil when it is not sent again.
     func sendRetryDelay(after end: TurnEnd, failures: Int) -> Duration? {
-        guard failures < sendRetryDelays.count, case .error(let error) = end, Self.isTransient(error) else { return nil }
+        guard failures < sendRetryDelays.count, case .error(let error) = end,
+              Self.isTransient(error), !TurnOutcome.classify(end).ambiguous else { return nil }
         return sendRetryDelays[failures]
     }
 
@@ -475,5 +536,50 @@ extension AppStore {
     func noteTurnSuccess() {
         clearConnectionNotice()
         turns.failureStreak = 0
+    }
+
+    // MARK: Herdr reply_to correlation
+
+    static let herdrTaskIDKey = "herdrTaskID"
+    static let herdrReplyToExcerptKey = "herdrReplyToExcerpt"
+
+    static func herdrTaskIDValue(serverID: String, taskID: Int) -> String {
+        "\(serverID):\(taskID)"
+    }
+
+    /// Resolves a server `reply_to_id` against `messages` matching `metadata["herdrTaskID"]`
+    /// and links `assistant.replyToID = userMessage.id`, storing `metadata["herdrReplyToExcerpt"]`
+    /// as fallback text when the original question isn't loaded locally.
+    @discardableResult
+    static func applyHerdrReplyCorrelation(
+        to assistant: ChatMessage,
+        replyToId: Int?,
+        replyToExcerpt: String?,
+        serverID: String,
+        in messages: [ChatMessage]
+    ) -> Bool {
+        var changed = false
+        if let replyToId {
+            let key = herdrTaskIDValue(serverID: serverID, taskID: replyToId)
+            if let userMessage = messages.last(where: { $0.role == .user && $0.metadata[herdrTaskIDKey] == key }) {
+                if assistant.replyToID != userMessage.id {
+                    assistant.replyToID = userMessage.id
+                    changed = true
+                }
+                if assistant.metadata[herdrReplyToExcerptKey] != nil {
+                    assistant.metadata[herdrReplyToExcerptKey] = nil
+                    changed = true
+                }
+                return changed
+            }
+        }
+        if assistant.replyToID == nil,
+           let excerpt = replyToExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !excerpt.isEmpty,
+           assistant.metadata[herdrReplyToExcerptKey] != excerpt {
+            assistant.metadata[herdrReplyToExcerptKey] = excerpt
+            changed = true
+        }
+        return changed
     }
 }

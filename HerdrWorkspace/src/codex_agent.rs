@@ -9,7 +9,9 @@ use std::{env, os::unix::process::CommandExt, path::Path, process::Command};
 mod assignments;
 mod models;
 mod prefetch;
+mod quota_probe;
 mod recovery;
+pub(crate) use quota_probe::start as start_quota_probe;
 pub(crate) use recovery::recover_sessions;
 pub(crate) mod stream;
 pub(crate) mod trust;
@@ -57,32 +59,39 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     // (a resumed session, a fixed sandbox) starts exactly as the template says.
     let plain = args.is_empty();
     let auto_enabled = plain && crate::bot_agent_settings::project_auto();
+    let review_helper = plain && is_review_launch(&journal, &key);
     crate::runtimes::ModelAgent::Codex.add_model_arg(&mut args)?;
-    // In Auto mode, Codex's own `auto_review` guardian reviews escalated requests; registering
-    // `PermissionRequest` here would intercept them first and stall for 45 s waiting in chat.
-    let (mut hooks, commands) = hook_values(path, approvals && !auto_enabled);
+    let cwd = env::current_dir().ok();
+    let reviews_dir = review_helper.then(|| crate::helpers::cli::reviews_dir(&journal));
+    let writable = if auto_enabled && !review_helper {
+        crate::bot_agent_settings::auto_writable_dirs()
+    } else {
+        Vec::new()
+    };
+    let (mut hooks, commands, remote_configs, server_only_configs, trusted_dir) = session_configs(
+        path,
+        approvals,
+        auto_enabled,
+        review_helper,
+        &writable,
+        cwd.as_deref(),
+        reviews_dir.as_deref(),
+    );
     // Where the person agreed to it at setup, Codex is told at launch that these hooks, and no others, are
     // trusted, so it does not stop to ask in a terminal nobody is looking at (`trust`).
     if let Some(trusted) = trust::flag(&journal, executable(), &hooks, &commands) {
         hooks.push(trusted);
     }
-    let (remote_auto, server_only_auto) = if auto_enabled {
-        auto_configs(true, &crate::bot_agent_settings::auto_writable_dirs())
-    } else {
-        (Vec::new(), Vec::new())
-    };
     let mut server_configs = hooks;
-    server_configs.extend(remote_auto.iter().cloned());
-    server_configs.extend(server_only_auto);
+    server_configs.extend(remote_configs.iter().cloned());
+    server_configs.extend(server_only_configs);
     if env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
         server_configs.push(mcp_config(path));
         if crate::browser_box::browser_for(&journal, &key) {
             server_configs.push(browser_mcp_config(path));
         }
     }
-    if let Ok(cwd) = env::current_dir()
-        && let Some(trusted_dir) = subfolder_trust_config(&cwd)
-    {
+    if let Some(trusted_dir) = trusted_dir {
         server_configs.push(trusted_dir);
     }
     let mut cmd = executable();
@@ -105,7 +114,7 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
         // The hooks and writable roots run in the session's app server (`--remote` rejects
         // `writable_roots` on the client); policy and reviewer overrides go to both.
         Some(server) => cmd
-            .args(remote_auto.iter().flat_map(|cfg| ["-c", cfg.as_str()]))
+            .args(remote_configs.iter().flat_map(|cfg| ["-c", cfg.as_str()]))
             .args(["--remote", &server]),
         None => cmd.args(server_configs.iter().flat_map(|hook| ["-c", hook.as_str()])),
     };
@@ -127,6 +136,13 @@ pub(crate) fn browser_mcp_config(path: &str) -> String {
     )
 }
 
+fn trust_project_config(cwd: &Path) -> Option<String> {
+    let path = cwd
+        .to_str()
+        .filter(|path| !path.is_empty() && !path.chars().any(char::is_control))?;
+    Some(format!("projects.{}.trust_level=\"trusted\"", json!(path)))
+}
+
 /// Trusts the session's working directory for Codex's app server when it is a SwarmHub-managed
 /// bot folder or lies inside `SWARMHUB_AGENT_CWD`, preventing read-only sandbox stalls in
 /// subfolders under `codex --remote`.
@@ -139,10 +155,67 @@ pub(crate) fn subfolder_trust_config(cwd: &Path) -> Option<String> {
     if !managed {
         return None;
     }
-    let path = cwd
-        .to_str()
-        .filter(|path| !path.is_empty() && !path.chars().any(char::is_control))?;
-    Some(format!("projects.{}.trust_level=\"trusted\"", json!(path)))
+    trust_project_config(cwd)
+}
+
+/// Trusts an isolated review directory inside the workspace's `reviews` folder so Codex does not
+/// pause for directory-trust approval while inspecting the sanitized diff.
+pub(crate) fn review_trust_config(cwd: &Path, reviews_dir: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(cwd).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let canon_reviews = std::fs::canonicalize(reviews_dir).ok()?;
+    let canon_cwd = std::fs::canonicalize(cwd).ok()?;
+    if !canon_cwd.starts_with(&canon_reviews) || canon_cwd == canon_reviews {
+        return None;
+    }
+    trust_project_config(cwd)
+}
+
+/// Whether this Codex session is a SwarmHub `--review` helper.
+pub(crate) fn is_review_launch(journal: &Path, key: &str) -> bool {
+    crate::history::connection(journal).is_ok_and(|db| crate::helpers::is_review(&db, key))
+}
+
+/// Read-only, non-interactive Codex sandbox overrides for `--review` helpers: they inspect only
+/// the isolated sanitized diff and must never modify files or stall on approval prompts.
+pub(crate) fn review_configs() -> Vec<String> {
+    vec![
+        r#"sandbox_mode="read-only""#.to_owned(),
+        r#"approval_policy="never""#.to_owned(),
+    ]
+}
+
+fn session_configs(
+    path: &str,
+    approvals: bool,
+    auto_enabled: bool,
+    review_helper: bool,
+    writable: &[std::path::PathBuf],
+    cwd: Option<&Path>,
+    reviews_dir: Option<&Path>,
+) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>, Option<String>) {
+    // In Auto mode, Codex's own `auto_review` guardian reviews escalated requests; registering
+    // `PermissionRequest` here would intercept them first and stall for 45 s waiting in chat.
+    // Review helpers run read-only in an isolated diff folder with `approval_policy="never"`, so
+    // registering `PermissionRequest` would stall on terminal approval prompts.
+    let (hooks, commands) = hook_values(path, approvals && !auto_enabled && !review_helper);
+    let (remote, server_only) = if review_helper {
+        (review_configs(), Vec::new())
+    } else if auto_enabled {
+        auto_configs(true, writable)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let trusted_dir = cwd.and_then(|cwd| {
+        subfolder_trust_config(cwd).or_else(|| {
+            review_helper
+                .then(|| reviews_dir.and_then(|dir| review_trust_config(cwd, dir)))
+                .flatten()
+        })
+    });
+    (hooks, commands, remote, server_only, trusted_dir)
 }
 
 pub(crate) fn auto_configs(
@@ -334,5 +407,99 @@ mod tests {
         assert!(flag.starts_with("projects."));
         assert!(flag.ends_with(".trust_level=\"trusted\""));
         assert!(flag.contains(managed.to_str().unwrap()));
+    }
+
+    #[test]
+    fn review_helper_uses_read_only_never_approval_no_permission_hook_and_trusted_review_cwd() {
+        let scratch = tempfile::tempdir().unwrap();
+        let ws = scratch.path().join("workspace");
+        let history = crate::history::History::open_at(&ws).unwrap();
+        let reviews_dir = crate::helpers::cli::reviews_dir(history.file());
+        let review_cwd = reviews_dir.join("review-deadbeef");
+        let outside_dir = scratch.path().join("outside");
+        std::fs::create_dir_all(&review_cwd).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let symlink_cwd = reviews_dir.join("review-link");
+        std::os::unix::fs::symlink(&outside_dir, &symlink_cwd).unwrap();
+
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "INSERT INTO bot_state(key,value) VALUES
+                  ('review_helper:review-key','1'),
+                  ('review_check:review-key','head=abc'),
+                  ('review_dir:review-key','/work/repo');",
+            )
+            .unwrap();
+        }
+        assert!(super::is_review_launch(history.file(), "review-key"));
+        assert!(!super::is_review_launch(history.file(), "normal-key"));
+
+        // Review helper launch: read-only sandbox, approval_policy=never, no PermissionRequest hook, trusted review cwd.
+        let (hooks, commands, remote, server_only, trusted_dir) = super::session_configs(
+            "/opt/bin/swarmhub-herdr",
+            true,
+            false,
+            true,
+            &[],
+            Some(&review_cwd),
+            Some(&reviews_dir),
+        );
+        assert!(hooks.iter().all(|h| !h.starts_with("hooks.PermissionRequest=")), "{hooks:?}");
+        assert!(commands.iter().all(|c| !c.contains("review-codex-permission")), "{commands:?}");
+        assert_eq!(
+            remote,
+            vec![
+                r#"sandbox_mode="read-only""#.to_owned(),
+                r#"approval_policy="never""#.to_owned(),
+            ]
+        );
+        assert!(server_only.is_empty());
+        let trusted = trusted_dir.unwrap();
+        assert!(trusted.starts_with("projects.") && trusted.ends_with(".trust_level=\"trusted\""));
+        assert!(trusted.contains(review_cwd.to_str().unwrap()));
+
+        // Review trust refuses the reviews root itself, outside directories, and symlinks escaping reviews_dir.
+        assert_eq!(super::review_trust_config(&reviews_dir, &reviews_dir), None);
+        assert_eq!(super::review_trust_config(&outside_dir, &reviews_dir), None);
+        assert_eq!(super::review_trust_config(&symlink_cwd, &reviews_dir), None);
+
+        // Normal non-auto launch remains unchanged: PermissionRequest hook kept, no overrides, review cwd untrusted.
+        let (hooks, commands, remote, server_only, trusted_dir) = super::session_configs(
+            "/opt/bin/swarmhub-herdr",
+            true,
+            false,
+            false,
+            &[],
+            Some(&review_cwd),
+            Some(&reviews_dir),
+        );
+        assert!(hooks.iter().any(|h| h.starts_with("hooks.PermissionRequest=")), "{hooks:?}");
+        assert!(commands.iter().any(|c| c.contains("review-codex-permission")), "{commands:?}");
+        assert!(remote.is_empty());
+        assert!(server_only.is_empty());
+        assert_eq!(trusted_dir, None);
+
+        // Review helper overrides auto_enabled: still read-only, approval_policy=never, no writable_roots.
+        let writable = [scratch.path().join("auto-writable")];
+        let (hooks, _commands, remote, server_only, trusted_dir) = super::session_configs(
+            "/opt/bin/swarmhub-herdr",
+            true,
+            true,
+            true,
+            &writable,
+            Some(&review_cwd),
+            Some(&reviews_dir),
+        );
+        assert!(hooks.iter().all(|h| !h.starts_with("hooks.PermissionRequest=")), "{hooks:?}");
+        assert_eq!(
+            remote,
+            vec![
+                r#"sandbox_mode="read-only""#.to_owned(),
+                r#"approval_policy="never""#.to_owned(),
+            ]
+        );
+        assert!(server_only.is_empty());
+        assert!(trusted_dir.is_some());
     }
 }

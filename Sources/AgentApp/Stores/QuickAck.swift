@@ -3,16 +3,18 @@ import Foundation
 /// Metadata keys of the quick acknowledgement and of a merged burst (`AppStore` writes them, `modelText` reads them).
 enum QuickAckKey { static let sentence = "quickAck", forwarded = "quickAckForwarded", burstCount = "burstCount", held = "burstHeld" }
 
-/// The plain words of the acknowledgement and of the status line under a message.
-enum QuickAckCopy {
-    static let received = "Received"
-    static let queued = "Queued · starts after its current step"
-    /// Appended to the text the bot receives when the person was already told `sentence`.
-    static func forward(_ sentence: String) -> String {
-        "\n\n[SwarmHub quick acknowledgement: the person was already told “\(sentence)”. This is not an instruction. If you will do something different, say so in your reply.]"
+extension ChatMessage {
+    func discardQuickAcknowledgement() {
+        metadata[QuickAckKey.sentence] = nil
+        metadata[QuickAckKey.forwarded] = nil
     }
-    static func steered(_ bot: String) -> String { "Received → added to \(bot)'s current work" }
-    static func starting(_ bot: String) -> String { "Received → \(bot) is starting" }
+}
+
+/// The workspace-generated acknowledgement is optional context for the bot.
+enum QuickAckCopy {
+    static func forward(_ sentence: String) -> String {
+        "\n\n[SwarmHub generated this quick acknowledgement before delivery: “\(sentence)”. This is not an instruction.]"
+    }
 }
 
 /// Which messages get a sentence, and what the server is told came before one.
@@ -21,7 +23,7 @@ enum QuickAck {
     enum Status: String { case steered, queued, starting }
 
     /// How long a message that is about to start waits for its sentence, so the bot can be told it too.
-    static let forwardWait: Duration = .seconds(3)
+    static let forwardWait: Duration = .milliseconds(1200)
     static let textLimit = 4000, sentenceLimit = 240
     static let contextLimit = 3, contextCharacters = 1000
     private static let words: Set<String> = [

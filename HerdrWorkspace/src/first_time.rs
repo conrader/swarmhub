@@ -68,6 +68,13 @@ struct Trusted {
     was: Option<String>,
 }
 
+fn lock_record(data: &Path) -> std::io::Result<fs::File> {
+    let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
+        .open(data.join("first-time.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 impl Record {
     fn load(data: &Path) -> Self {
         fs::read(data.join(RECORD))
@@ -341,6 +348,7 @@ pub(crate) fn claude_notices_agreed(data: &Path) -> bool {
 }
 
 pub(crate) fn agree_claude_notices(data: &Path, agreed: bool) -> std::io::Result<()> {
+    let _record_lock = lock_record(data)?;
     let mut record = Record::load(data);
     record.claude_notices = agreed;
     record.save(data)
@@ -392,7 +400,9 @@ pub(crate) fn codex_hooks_agreed(data: &Path) -> bool {
     Record::load(data).codex_hooks
 }
 
+#[cfg(test)]
 pub(crate) fn agree_codex_hooks(data: &Path, agreed: bool) -> std::io::Result<()> {
+    let _record_lock = lock_record(data)?;
     let mut record = Record::load(data);
     record.codex_hooks = agreed;
     record.save(data)
@@ -400,20 +410,61 @@ pub(crate) fn agree_codex_hooks(data: &Path, agreed: bool) -> std::io::Result<()
 
 /// Codex's part of `prepare`. `codex`: Codex as an agent would start it, in the bots' folder, or `None` when it
 /// is not on this computer. It is asked, read-only, whether it reports the hooks in the form this code knows.
-fn prepare_codex(data: &Path, exe: &Path, codex: Option<std::process::Command>) -> Option<Value> {
-    let codex = codex?;
+pub(crate) fn prepare_codex(
+    data: &Path,
+    exe: &Path,
+    codex: impl Fn() -> Option<std::process::Command>,
+) -> Option<Value> {
     let exe = exe.to_str()?;
-    let (hooks, commands) = crate::codex_agent::hook_values(exe, false);
-    Some(
-        if crate::codex_agent::trust::ask(codex, &hooks, &commands).is_some() {
-            let saved = agree_codex_hooks(data, true).is_ok();
-            json!({"id": "codex", "done": saved, "changed": false,
-                   "what": format!("Codex is told at each start to trust the three commands SwarmHub gives it ({exe} capture-codex-reply and tool-activity). Nothing was written into Codex's settings.")})
-        } else {
-            json!({"id": "codex", "done": false, "changed": false,
-                   "why": "Codex did not list its hooks in a form SwarmHub knows, so it will ask about them itself the first time."})
-        },
-    )
+    let standard = codex()?;
+    let Ok(_record_lock) = lock_record(data) else {
+        return Some(json!({"id": "codex", "done": false, "why": "SwarmHub could not lock the first-time settings."}));
+    };
+    let failed = |why: String| json!({"id": "codex", "done": false, "changed": false, "why": why});
+    use crate::codex_agent::trust::{cached_flag, probe_and_cache};
+    let Some(review) = codex() else {
+        return Some(failed("Codex could not be found. Check its installation and retry preparation.".into()));
+    };
+    for (approvals, mode, command) in [
+        (false, "standard hooks", standard),
+        (true, "workspace approval hooks", review),
+    ] {
+        let (hooks, commands) = crate::codex_agent::hook_values(exe, approvals);
+        if cached_flag(data, &command, &hooks).is_some() {
+            continue;
+        }
+        let why = match probe_and_cache(data, command, &hooks, &commands) {
+            Some((_, true)) => continue,
+            Some(_) => format!("SwarmHub could not save usable preparation for Codex’s {mode}. Review the hooks when Codex starts, or retry preparation."),
+            None => format!("Codex did not list its {mode} in a form SwarmHub knows. Review the hooks when Codex starts, or retry preparation."),
+        };
+        let mut receipt = failed(why);
+        if approvals {
+            receipt["what"] = json!("SwarmHub prepared Codex’s standard hooks.");
+        }
+        return Some(receipt);
+    }
+    if !codex().is_some_and(|command| codex_hook_caches_ready(data, exe, &command)) {
+        return Some(failed("SwarmHub could not read usable preparation for both Codex hook modes. Check its installation and retry preparation.".into()));
+    }
+    let mut record = Record::load(data);
+    record.codex_hooks = true;
+    Some(match record.save(data) {
+        Ok(()) => json!({"id": "codex", "done": true, "changed": false,
+            "what": "Codex is told at launch to trust SwarmHub’s standard and workspace approval hooks. Its settings file was left intact."}),
+        Err(error) => {
+            let mut receipt = failed(format!("SwarmHub could not save Codex’s hook agreement ({error}). Review its hooks when Codex starts, or retry preparation."));
+            receipt["what"] = json!("SwarmHub prepared Codex’s standard and workspace approval hooks.");
+            receipt
+        }
+    })
+}
+
+pub(crate) fn codex_hook_caches_ready(data: &Path, exe: &str, codex: &std::process::Command) -> bool {
+    [false, true].into_iter().all(|approvals| {
+        let (hooks, _) = crate::codex_agent::hook_values(exe, approvals);
+        crate::codex_agent::trust::cached_flag(data, codex, &hooks).is_some()
+    })
 }
 
 /// Answers ahead what the agent programs would ask the first time they work in `folder`, the folder the bots
@@ -425,7 +476,7 @@ pub(crate) fn prepare(
     folder: &Path,
     exe: &Path,
     claude: bool,
-    codex: Option<std::process::Command>,
+    codex: impl Fn() -> Option<std::process::Command>,
 ) -> Value {
     // Only for the programs that are on this computer: nothing is told to a program nobody uses here.
     let mut answers = Vec::new();
@@ -437,6 +488,9 @@ pub(crate) fn prepare(
 }
 
 fn prepare_claude(home: &Path, data: &Path, folder: &Path) -> Value {
+    let Ok(_record_lock) = lock_record(data) else {
+        return json!({"id": "claude", "done": false, "why": "SwarmHub could not lock the first-time settings."});
+    };
     let mut record = Record::load(data);
     let file = claude_file(home);
     // The folder as Claude Code names it: the path it is started in, with links resolved.
@@ -492,6 +546,7 @@ fn trust_workspace_at(data: &Path, file: &Path, folder: &Path) -> Result<(), ()>
         .open(data.join("claude-trust.lock"))
         .map_err(|_| ())?;
     lock.lock().map_err(|_| ())?;
+    let _record_lock = lock_record(data).map_err(|_| ())?;
     let named = folder.to_str().ok_or(())?;
     if matches!(fs::symlink_metadata(file), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     {
@@ -522,6 +577,12 @@ fn trust_workspace_at(data: &Path, file: &Path, folder: &Path) -> Result<(), ()>
 
 /// Removes what `prepare` wrote. Returns what it did, one sentence each.
 pub(crate) fn undo(data: &Path) -> Vec<String> {
+    if !data.is_dir() {
+        return Vec::new();
+    }
+    let Ok(_record_lock) = lock_record(data) else {
+        return vec!["SwarmHub could not lock the first-time settings.".into()];
+    };
     let mut record = Record::load(data);
     let mut did = Vec::new();
     for trusted in record
@@ -558,6 +619,63 @@ pub(crate) fn undo(data: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_preparation_requires_usable_caches_for_both_hook_modes() {
+        let data = tempfile::tempdir().unwrap();
+        let exe = Path::new("/fixture/workspace");
+        let binary = data.path().join("codex");
+        fs::write(&binary, r#"#!/bin/sh
+read -r initialize
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r request
+for arg do
+    case "$arg" in
+        hooks.PermissionRequest=*) printf '%s\n' "$REVIEW_REPLY"; exit ;;
+    esac
+done
+printf '%s\n' "$STANDARD_REPLY"
+"#).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let reply = |approvals| {
+            let (_, commands) = crate::codex_agent::hook_values(exe.to_str().unwrap(), approvals);
+            let mut selected = vec![&commands[0], &commands[1], &commands[1]];
+            if approvals {
+                selected.push(&commands[2]);
+            }
+            let hooks = selected.into_iter().enumerate().map(|(index, command)| json!({
+                "key": format!("fixture:{index}"),
+                "command": command,
+                "source": "sessionFlags",
+                "currentHash": format!("sha256:{:064x}", index + 1),
+            })).collect::<Vec<_>>();
+            json!({"id": 2, "result": {"data": [{"hooks": hooks}]}}).to_string()
+        };
+        let codex = || {
+            let mut command = std::process::Command::new(&binary);
+            command.env("STANDARD_REPLY", reply(false)).env("REVIEW_REPLY", reply(true));
+            Some(command)
+        };
+        let review_cache = data.path().join("codex-hook-review-trust.json");
+        fs::create_dir(&review_cache).unwrap();
+        let failed = prepare_codex(data.path(), exe, codex).unwrap();
+        assert_eq!(failed["done"], false);
+        assert!(failed["what"].as_str().unwrap().contains("standard hooks"));
+        assert!(failed["why"].as_str().unwrap().contains("workspace approval hooks"));
+        assert!(!codex_hooks_agreed(data.path()));
+        let (standard, _) = crate::codex_agent::hook_values(exe.to_str().unwrap(), false);
+        assert!(crate::codex_agent::trust::cached_flag(data.path(), &codex().unwrap(), &standard).is_some());
+        assert!(!codex_hook_caches_ready(data.path(), exe.to_str().unwrap(), &codex().unwrap()));
+
+        fs::remove_dir(&review_cache).unwrap();
+        let prepared = prepare_codex(data.path(), exe, codex).unwrap();
+        assert_eq!(prepared["done"], true);
+        assert!(codex_hooks_agreed(data.path()));
+        assert!(codex_hook_caches_ready(data.path(), exe.to_str().unwrap(), &codex().unwrap()));
+        fs::remove_file(review_cache).unwrap();
+        assert!(!codex_hook_caches_ready(data.path(), exe.to_str().unwrap(), &codex().unwrap()));
+    }
 
     #[test]
     fn workspace_trust_is_scoped_and_preserves_other_preferences() {
@@ -607,6 +725,24 @@ mod tests {
         let data = scratch.path().join("data");
         fs::create_dir(&data).unwrap();
         (scratch, file, data)
+    }
+
+    #[test]
+    fn concurrent_claude_and_codex_agreements_keep_both_values() {
+        let (_scratch, _, data) = scratch();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                start.wait();
+                agree_claude_notices(&data, true).unwrap();
+            });
+            threads.spawn(|| {
+                start.wait();
+                agree_codex_hooks(&data, true).unwrap();
+            });
+        });
+        assert!(claude_notices_agreed(&data));
+        assert!(codex_hooks_agreed(&data));
     }
 
     #[test]
@@ -732,7 +868,7 @@ mod tests {
             &bots,
             Path::new("/x/swarmhub-herdr"),
             true,
-            None,
+            || None,
         );
         assert_eq!(said[0]["id"], "claude");
         assert!(
@@ -748,7 +884,7 @@ mod tests {
             &bots,
             Path::new("/x/swarmhub-herdr"),
             true,
-            None,
+            || None,
         );
         assert!(again[0]["done"] == true && again[0]["changed"] == false);
         assert!(record(&data).claude.is_some());
@@ -778,7 +914,7 @@ mod tests {
                 &bots,
                 Path::new("/x/swarmhub-herdr"),
                 true,
-                None
+                || None
             )[0]["changed"]
                 == false
         );
@@ -791,7 +927,7 @@ mod tests {
             &bots,
             Path::new("/x/swarmhub-herdr"),
             true,
-            None,
+            || None,
         );
         assert!(
             none[0]["done"] == false
@@ -807,7 +943,7 @@ mod tests {
             &bots,
             Path::new("/x/swarmhub-herdr"),
             false,
-            None,
+            || None,
         );
         assert_eq!(absent, json!([]));
     }

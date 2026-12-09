@@ -4,7 +4,7 @@
 
 use super::{
     PULL_NOTE, cleanup, cleanup_runtime, prepare_image, read_settings, runtime,
-    runtime::{DockerTarget, Kind},
+    runtime::{DockerTarget, Kind, ProbeIssue},
     runtime_unavailable, update_settings, verify_runtime,
 };
 use serde_json::{Value, json};
@@ -31,7 +31,9 @@ pub(super) fn name(kind: Kind) -> &'static str {
 pub(super) const LEGACY_MIGRATION: &str = "The original browser Docker binding cannot be verified. Stop the workspace service and keep the settings and cleanup journal. For TCP, SSH, or Docker TLS recovery, use the exact last server binary that worked with this daemon, its original Docker environment, and a compatible workspace backup. See the workspace README for recovery steps.";
 
 pub(super) fn needs_legacy_recovery(set: &super::Settings) -> bool {
-    set.docker.is_none() && (set.runtime.is_some() || set.enabled || set.daemon.is_some())
+    set.docker.is_none()
+        && matches!(set.runtime, None | Some(Kind::Docker))
+        && (set.runtime.is_some() || set.enabled || set.daemon.is_some())
 }
 
 pub(super) fn has_binding(set: &super::Settings) -> bool {
@@ -63,22 +65,74 @@ fn rootful_refusal() -> String {
     }
 }
 
-/// `{"enabled","runtime","rootless","isolates","image","install"}`.
+/// Only the standard system Docker daemon sockets are eligible for guided socket prep.
+fn standard_docker_socket(host: &str) -> Option<&'static str> {
+    match host.strip_prefix("unix://")? {
+        "/var/run/docker.sock" => Some("/var/run/docker.sock"),
+        "/run/docker.sock" => Some("/run/docker.sock"),
+        _ => None,
+    }
+}
+
+fn prep_command_for(diagnosis: &str, host: Option<&str>, user: Option<&str>) -> Option<String> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    match diagnosis {
+        "permission_denied" => {
+            let u = user?;
+            let sock = host.and_then(standard_docker_socket)?;
+            Some(format!(
+                "[ ! -L {sock} ] && [ -S {sock} ] && sudo usermod -aG docker {u} && sudo setfacl -m u:{u}:rw {sock}"
+            ))
+        }
+        "daemon_not_running" => {
+            host.and_then(standard_docker_socket)?;
+            Some("sudo systemctl enable --now docker".into())
+        }
+        "not_installed" => {
+            if let Some(u) = user {
+                Some(format!(
+                    "sudo apt-get update && sudo apt-get install -y docker.io && sudo systemctl enable --now docker && sudo usermod -aG docker {u}"
+                ))
+            } else {
+                Some("sudo apt-get update && sudo apt-get install -y docker.io && sudo systemctl enable --now docker".into())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `{"enabled","runtime","rootless","isolates","image","install","diagnosis","user","socket","prep_command"}`.
 pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Value {
+    let user = runtime::current_user();
     let set = match read_settings(data) {
         Ok(set) => set,
-        Err(why) => return json!({"runtime": null, "isolates": format!("Could not read the browser settings: {why}")}),
+        Err(why) => {
+            return json!({
+                "runtime": null,
+                "isolates": format!("Could not read the browser settings: {why}"),
+                "diagnosis": "unavailable",
+                "user": user,
+                "socket": null,
+                "prep_command": null,
+            });
+        }
     };
     let Some(found) = runtime::find_kind(folders, set.runtime, set.docker.as_ref(), None).await else {
+        let has_saved = set.runtime.is_some() || set.docker.is_some();
+        let diagnosis = if has_saved { "unavailable" } else { "not_installed" };
+        let prep_command = prep_command_for(diagnosis, None, user.as_deref());
         return json!({
             "enabled": set.enabled, "runtime": null, "rootless": null,
-            "isolates": if set.runtime.is_some() || set.docker.is_some() {
+            "isolates": if has_saved {
                 runtime_unavailable(&set)
             } else {
                 "No container runtime is installed.".into()
             },
             "image": image, "install": (!needs_legacy_recovery(&set) && set.docker.is_none()).then(install_hint),
             "workspace_data": data, "legacy_recovery": needs_legacy_recovery(&set),
+            "diagnosis": diagnosis, "user": user, "socket": null, "prep_command": prep_command,
         });
     };
     let readiness = if set.runtime.is_some() && set.daemon.is_none() {
@@ -93,10 +147,32 @@ pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Val
         Ok(()) => json!(true),
         Err(why) => json!(why),
     };
+    let (diagnosis, host) = match found.kind {
+        Kind::Docker if !found.known => match &found.probe_issue {
+            Some(ProbeIssue::PermissionDenied { host, .. }) => ("permission_denied", Some(host.as_str())),
+            Some(ProbeIssue::DaemonNotRunning { host }) => ("daemon_not_running", Some(host.as_str())),
+            Some(ProbeIssue::Unavailable) | None => ("unavailable", None),
+        },
+        Kind::Docker => {
+            let consent_recorded = set.enabled
+                && set.rootful_ok
+                && set.daemon.as_deref().is_some()
+                && set.daemon.as_deref() == found.daemon.as_deref();
+            if found.rootless || consent_recorded {
+                ("ready", None)
+            } else {
+                ("rootful_consent_required", None)
+            }
+        }
+        Kind::Podman | Kind::AppleContainer => ("unsupported_runtime", None),
+    };
+    let socket = host.and_then(standard_docker_socket);
+    let prep_command = prep_command_for(diagnosis, host, user.as_deref());
     json!({
         "enabled": set.enabled, "runtime": name(found.kind), "rootless": found.known.then_some(found.rootless),
         "isolates": isolates, "image": image, "install": null, "workspace_data": data, "legacy_recovery": legacy_recovery,
         "daemon": found.daemon, "docker_target": found.selection.as_ref().map(|selection| selection.description()),
+        "diagnosis": diagnosis, "user": user, "socket": socket, "prep_command": prep_command,
     })
 }
 
@@ -109,7 +185,7 @@ pub(super) fn legacy_hint(set: &super::Settings, why: String) -> String {
 }
 
 /// A CLI setup change and a bridge start may execute in different processes. Hold the
-/// same inode for the whole operation, so disable cannot settle a still-creating pair.
+/// same inode while launching a box or committing a Chrome pairing so disable can order both.
 pub(super) async fn lifecycle_guard(data: &Path, exclusive: bool) -> Result<fs::File, String> {
     use std::{fs::TryLockError, os::unix::fs::OpenOptionsExt, time::Duration};
 
@@ -231,10 +307,11 @@ pub(crate) async fn enable_selected(
         latest.enabled = true;
         latest.runtime = Some(found.kind);
         latest.rootful_ok = !found.rootless;
-        latest.daemon = found.daemon;
-        latest.docker = found.selection;
-        Ok(())
-    }).map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
+        latest.daemon = found.daemon.clone();
+        latest.docker = found.selection.clone();
+        true
+    })
+    .map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
     if first_enable || intent.is_some() && intent == marker {
         // Keep the intent until the settings rename is durable, then retire it.
         (|| -> std::io::Result<()> {
@@ -242,23 +319,41 @@ pub(crate) async fn enable_selected(
             dir.sync_all()?;
             fs::remove_file(data.join(runtime::FIRST_ENABLE))?;
             dir.sync_all()
-        })().map_err(|e| format!("SwarmHub could not finish saving the setting: {e}"))?;
+        })()
+        .map_err(|e| format!("SwarmHub could not finish saving the setting: {e}"))?;
     }
     say("The browser box is on.");
     Ok(status(data, folders, image).await)
 }
 
-/// Saves `enabled: false`, then stops every box through the runtime (volumes stay).
+/// Saves `enabled: false` and advances the revision watched by the bridge's Chrome socket,
+/// then stops every box through the runtime (volumes stay).
 pub(crate) async fn disable(
     data: &Path,
     folders: &[PathBuf],
     image: &str,
 ) -> Result<Value, String> {
+    disable_with(data, folders, image, || {}).await
+}
+
+/// Runs the bridge's Chrome cleanup after saving the setting and before releasing the lifecycle lock.
+pub(super) async fn disable_with(
+    data: &Path,
+    folders: &[PathBuf],
+    image: &str,
+    on_disabled: impl FnOnce(),
+) -> Result<Value, String> {
     let _setup = lifecycle_guard(data, true).await?;
     update_settings(data, |set| {
+        if !set.enabled {
+            return false;
+        }
         set.enabled = false;
-        Ok(())
-    }).map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
+        set.pairing_revision += 1;
+        true
+    })
+    .map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
+    on_disabled();
     stop_all_locked(data, folders).await?;
     let mut value = status(data, folders, image).await;
     value["did"] = json!([STOPPED]);

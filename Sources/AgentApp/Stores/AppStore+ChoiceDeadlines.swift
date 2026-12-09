@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import UserNotifications
 
 extension ChoiceReply {
     /// On the person's answer row: the workspace server sent the card's default for them, this many minutes after
@@ -44,16 +43,21 @@ extension ChoiceFallback {
 }
 
 extension AppStore {
-    /// Whether the workspace server of the bot a card belongs to sends the card's default when nobody answers.
-    /// An older (or not yet checked) server does not: the card then promises no countdown.
-    func serverAnswersChoiceDefaults(_ target: ConversationActionTarget?) -> Bool {
-        (serverLevel(target) ?? 0) >= ChoiceFallback.serverLevel
+    /// Automatic choice defaults are disabled: SwarmHub never answers a `choices` card for the person.
+    func serverAnswersChoiceDefaults(_ target: ConversationActionTarget?, updates: SoftwareUpdateModel = .shared) -> Bool {
+        false
     }
 
-    /// The API level of the workspace server of the bot a card belongs to, once checked.
-    func serverLevel(_ target: ConversationActionTarget?) -> Int? {
-        guard case .bot(let botID)? = target, let bot = bots.first(where: { $0.id == botID }), bot.backend == .herdr else { return nil }
-        return SoftwareUpdateModel.shared.state(for: herdrServer(for: bot)).bridge?.api
+    /// The API level of the workspace server of the bot a card belongs to (direct or group author), once checked.
+    func serverLevel(_ target: ConversationActionTarget?, updates: SoftwareUpdateModel = .shared) -> Int? {
+        let botID: UUID
+        switch target {
+        case .bot(let id): botID = id
+        case .group(_, let id): botID = id
+        case nil: return nil
+        }
+        guard let bot = bots.first(where: { $0.id == botID }), bot.backend == .herdr else { return nil }
+        return updates.state(for: herdrServer(for: bot)).bridge?.api
     }
 
     /// Shows a default the server sent for the person as their answer to the card: the row a click makes (same
@@ -101,27 +105,17 @@ extension AppStore {
     /// A notification for a reply whose card blocks work, even when this bot's (or group's) notifications are off:
     /// the person's global switch still decides, and nothing is shown while the app is in front.
     func notifyBlockingCard(bot: Bot, group: GroupChat? = nil, reply: ChatMessage) {
-        guard Bundle.main.bundleIdentifier != nil, UserDefaults.standard.bool(forKey: "notifications"),
-              let app = NSApp, !app.isActive else { return }
-        let content = UNMutableNotificationContent()
-        content.title = group.map { "\(bot.name) in \($0.name) is waiting for you" } ?? "\(bot.name) is waiting for you"
-        content.body = String(Self.blockingCardLine(reply.content).prefix(180))
-        content.sound = .default
-        UNUserNotificationCenter.current().add(.init(identifier: UUID().uuidString, content: content, trigger: nil))
+        notify(
+            bot: bot,
+            group: group,
+            kind: .decision,
+            body: Self.blockingCardLine(reply.content),
+            bypassesConversationMute: true
+        )
     }
 
-    /// The question of the reply's first card with a default, and what happens without an answer.
+    /// The question of the reply's first choice card (never appends any automatic-default promise).
     static func blockingCardLine(_ content: String) -> String {
-        let blocks = ChatCardParser.parseVisibleReply(content)
-        for (index, block) in blocks.enumerated() {
-            guard case .choices(let prompt, _, let fallback?, _) = block else { continue }
-            var question = prompt
-            if question.isEmpty, index > 0, case .markdown(let prose) = blocks[index - 1] {
-                question = prose.split(separator: "\n").last.map(String.init) ?? ""
-            }
-            return [question, "Without an answer: \(fallback.option) after \(ChoiceFallback.span(fallback.minutes))."]
-                .filter { !$0.isEmpty }.joined(separator: " ")
-        }
-        return SwarmhubBlock.visibleText(content)
+        NotificationClassifier.decisionBody(from: content)
     }
 }

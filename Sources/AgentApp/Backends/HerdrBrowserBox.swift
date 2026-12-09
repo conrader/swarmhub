@@ -46,13 +46,15 @@ enum BrowserBoxState: Equatable, Sendable {
 
 enum BrowserBox {
     enum Failure: LocalizedError, Equatable {
-        case notOnServer, unknownBot, invalidTicket, importUnsupported
+        case notOnServer, unknownBot, invalidTicket, importUnsupported, filesUnsupported, keysUnsupported
         var errorDescription: String? {
             switch self {
             case .notOnServer: BrowserBoxState.unavailable.label
             case .unknownBot: BrowserBoxState.unknownBot.label
             case .invalidTicket: "The server sent an invalid screen link."
             case .importUnsupported: "This server’s SwarmHub is too old to import passwords."
+            case .filesUnsupported: "This server’s SwarmHub is too old for Browser Box files."
+            case .keysUnsupported: "This server’s SwarmHub is too old for Browser Box passkeys and 2FA."
             }
         }
     }
@@ -275,6 +277,189 @@ extension HerdrClient {
         }
         return total
     }
+
+    // MARK: Files
+
+    struct BrowserBoxFile: Identifiable, Decodable, Equatable, Sendable {
+        var id: String { name }
+        let name: String
+        let size: Int64
+        let modifiedMs: Int64
+        var modifiedAt: Date { Date(timeIntervalSince1970: Double(modifiedMs) / 1000) }
+    }
+
+    struct BrowserBoxFileList: Decodable, Equatable, Sendable {
+        let files: [BrowserBoxFile]
+        let totalBytes: Int64
+        let maxFileBytes: Int64
+        let maxTotalBytes: Int64
+    }
+
+    private static let boxFileSegmentAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+    )
+
+    static func encodedBoxFileName(_ name: String) -> String {
+        name.addingPercentEncoding(withAllowedCharacters: boxFileSegmentAllowed) ?? name
+    }
+
+    func browserBoxFiles(bot: UUID) async throws -> BrowserBoxFileList {
+        try await boxCall(
+            request(boxPath(bot, "/files"), method: "GET", body: nil, timeout: 60),
+            missing: .filesUnsupported
+        )
+    }
+
+    func uploadBrowserBoxFile(bot: UUID, name: String, data: Data) async throws -> BrowserBoxFile {
+        let encoded = Self.encodedBoxFileName(name)
+        var req = try request(boxPath(bot, "/files?name=\(encoded)"), method: "POST", body: data, timeout: 180)
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        return try await boxCall(req, missing: .filesUnsupported)
+    }
+
+    func downloadBrowserBoxFile(bot: UUID, name: String) async throws -> Data {
+        let encoded = Self.encodedBoxFileName(name)
+        let (data, status) = try await raw(request(boxPath(bot, "/files/\(encoded)"), method: "GET", body: nil, timeout: 180))
+        if status == 404 {
+            if let problem = try? JSONDecoder().decode(BoxProblem.self, from: data) {
+                throw Failure.http(404, problem.error)
+            }
+            throw BrowserBox.Failure.filesUnsupported
+        }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return data
+    }
+
+    func deleteBrowserBoxFile(bot: UUID, name: String) async throws {
+        struct Deleted: Decodable { let deleted: Bool? }
+        let encoded = Self.encodedBoxFileName(name)
+        let (data, status) = try await raw(request(boxPath(bot, "/files/\(encoded)"), method: "DELETE", body: nil, timeout: 60))
+        if status == 404 {
+            if let problem = try? JSONDecoder().decode(BoxProblem.self, from: data) {
+                throw Failure.http(404, problem.error)
+            }
+            throw BrowserBox.Failure.filesUnsupported
+        }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        _ = try? JSONDecoder().decode(Deleted.self, from: data)
+    }
+
+    // MARK: Passkeys & 2FA (TOTP)
+
+    enum BrowserBoxTotpAlgorithm: String, CaseIterable, Codable, Sendable {
+        case sha1 = "SHA1"
+        case sha256 = "SHA256"
+        case sha512 = "SHA512"
+
+        var label: String { rawValue }
+    }
+
+    struct BrowserBoxPasskey: Identifiable, Decodable, Equatable, Sendable {
+        let id: String
+        let rpId: String
+        let userName: String?
+        let signCount: Int
+        let createdAtMs: Int64
+        let lastUsedAtMs: Int64?
+
+        var createdAt: Date { Date(timeIntervalSince1970: Double(createdAtMs) / 1000) }
+        var lastUsedAt: Date? { lastUsedAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
+    }
+
+    struct BrowserBoxTotp: Identifiable, Decodable, Equatable, Sendable {
+        let id: String
+        let issuer: String
+        let account: String
+        let digits: Int
+        let period: Int
+        let createdAtMs: Int64
+
+        var createdAt: Date { Date(timeIntervalSince1970: Double(createdAtMs) / 1000) }
+    }
+
+    struct BrowserBoxKeys: Decodable, Equatable, Sendable {
+        let passkeys: [BrowserBoxPasskey]
+        let totp: [BrowserBoxTotp]
+    }
+
+    struct BrowserBoxTotpCode: Decodable, Equatable, Sendable {
+        let id: String
+        let issuer: String
+        let account: String
+        let code: String
+        let secondsRemaining: Int
+        let period: Int
+        let digits: Int
+    }
+
+    private func botKeysPath(_ bot: UUID, _ tail: String = "") -> String {
+        "/api/bots/\(bot.uuidString.lowercased())/browser-box\(tail)"
+    }
+
+    private func keysCall<T: Decodable>(_ request: URLRequest) async throws -> T {
+        let (data, status) = try await raw(request)
+        if status == 404 {
+            if let problem = try? JSONDecoder().decode(BoxProblem.self, from: data) {
+                throw Failure.http(404, problem.error)
+            }
+            throw BrowserBox.Failure.keysUnsupported
+        }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return try JSONDecoder().decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
+    }
+
+    func browserBoxKeys(bot: UUID) async throws -> BrowserBoxKeys {
+        try await keysCall(request(botKeysPath(bot, "/keys"), method: "GET", body: nil))
+    }
+
+    func deleteBrowserBoxPasskey(bot: UUID, credentialId: String) async throws {
+        struct Deleted: Decodable { let deleted: Bool? }
+        let encoded = Self.encodedBoxFileName(credentialId)
+        let _: Deleted = try await keysCall(request(botKeysPath(bot, "/passkeys/\(encoded)"), method: "DELETE", body: nil))
+    }
+
+    func addBrowserBoxTotpUri(bot: UUID, uri: String) async throws -> BrowserBoxTotp {
+        let body = try JSONSerialization.data(withJSONObject: ["uri": uri])
+        return try await keysCall(request(botKeysPath(bot, "/totp"), method: "POST", body: body))
+    }
+
+    func addBrowserBoxTotp(
+        bot: UUID,
+        issuer: String,
+        account: String,
+        secret: String,
+        digits: Int = 6,
+        period: Int = 30,
+        algorithm: BrowserBoxTotpAlgorithm = .sha1
+    ) async throws -> BrowserBoxTotp {
+        let payload: [String: Any] = [
+            "issuer": issuer,
+            "account": account,
+            "secret": secret,
+            "digits": digits,
+            "period": period,
+            "algorithm": algorithm.rawValue
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await keysCall(request(botKeysPath(bot, "/totp"), method: "POST", body: body))
+    }
+
+    func deleteBrowserBoxTotp(bot: UUID, totpId: String) async throws {
+        struct Deleted: Decodable { let deleted: Bool? }
+        let encoded = Self.encodedBoxFileName(totpId)
+        let _: Deleted = try await keysCall(request(botKeysPath(bot, "/totp/\(encoded)"), method: "DELETE", body: nil))
+    }
+
+    func browserBoxTotpCode(bot: UUID, totpId: String) async throws -> BrowserBoxTotpCode {
+        let encoded = Self.encodedBoxFileName(totpId)
+        return try await keysCall(request(botKeysPath(bot, "/totp/\(encoded)/code"), method: "GET", body: nil))
+    }
+
+    func typeBrowserBoxTotpCode(bot: UUID, totpId: String) async throws {
+        struct Typed: Decodable { let typed: Bool? }
+        let encoded = Self.encodedBoxFileName(totpId)
+        let _: Typed = try await keysCall(request(botKeysPath(bot, "/totp/\(encoded)/type"), method: "POST", body: Data("{}".utf8)))
+    }
 }
 
 /// Which bot of a server has the Browser Box.
@@ -291,6 +476,16 @@ extension HerdrClient {
     /// `GET /api/browser-box`: whether the Browser Box is on for this server and what it would run on
     /// (`HerdrWorkspace/src/browser_box/setup.rs`, the same as `service browser status`).
     struct BrowserBoxServer: Decodable, Equatable, Sendable {
+        enum Diagnosis: String, Decodable, Equatable, Sendable {
+            case ready
+            case rootfulConsentRequired = "rootful_consent_required"
+            case permissionDenied = "permission_denied"
+            case daemonNotRunning = "daemon_not_running"
+            case notInstalled = "not_installed"
+            case unsupportedRuntime = "unsupported_runtime"
+            case unavailable
+        }
+
         let enabled: Bool
         /// `docker`, `podman` or `apple-container`; nil when no container runtime was found.
         let runtime: String?
@@ -305,13 +500,22 @@ extension HerdrClient {
         let image: String?
         /// What to install when no runtime was found, in the server's command-line words.
         let install: String?
+        /// Structured diagnostic category (`permission_denied`, `daemon_not_running`, `not_installed`, `rootful_consent_required`, `ready`, etc.).
+        let diagnosis: Diagnosis
+        /// Workspace OS user reported by the server, when available.
+        let user: String?
+        /// Validated local Unix socket path probed by the server, when applicable.
+        let socket: String?
+        /// Host remediation command reported by the server, when applicable.
+        let prepCommand: String?
         /// The id of the one bot that has the browser (nil: no main bot).
         let bot: String?
         /// Who has the browser; an older server, without `bot`, gives every bot a box.
         let holder: BrowserBoxHolder
 
         private enum Keys: String, CodingKey {
-            case enabled, runtime, rootless, isolates, image, install, bot, daemon
+            case enabled, runtime, rootless, isolates, image, install, diagnosis, user, socket, bot, daemon
+            case prepCommand = "prep_command"
             case dockerTarget = "docker_target"
             case workspaceData = "workspace_data"
             case legacyRecovery = "legacy_recovery"
@@ -328,6 +532,9 @@ extension HerdrClient {
             legacyRecovery = try c.decodeIfPresent(Bool.self, forKey: .legacyRecovery) ?? false
             image = try c.decodeIfPresent(String.self, forKey: .image)
             install = try c.decodeIfPresent(String.self, forKey: .install)
+            user = try c.decodeIfPresent(String.self, forKey: .user)
+            socket = try c.decodeIfPresent(String.self, forKey: .socket)
+            prepCommand = try c.decodeIfPresent(String.self, forKey: .prepCommand)
             bot = try c.decodeIfPresent(String.self, forKey: .bot)
             holder = c.contains(.bot) ? .bot(bot) : .everyBot
             // `isolates` is `true`, or the sentence saying why the box can't be kept apart.
@@ -337,6 +544,23 @@ extension HerdrClient {
                 isolationProblem = why
             } else {
                 isolationProblem = runtime == nil ? "No container runtime is installed." : "This server can’t keep the box isolated."
+            }
+            if let explicit = try? c.decodeIfPresent(Diagnosis.self, forKey: .diagnosis) {
+                diagnosis = explicit
+            } else if runtime == nil {
+                diagnosis = .notInstalled
+            } else if isolationProblem == nil {
+                diagnosis = rootless == false && !enabled ? .rootfulConsentRequired : .ready
+            } else if runtime == "podman" || runtime == "apple-container" {
+                diagnosis = .unsupportedRuntime
+            } else if let problem = isolationProblem?.lowercased(),
+                      problem.contains("permission denied") || problem.contains("permission") {
+                diagnosis = .permissionDenied
+            } else if let problem = isolationProblem?.lowercased(),
+                      problem.contains("not running") || problem.contains("start docker") {
+                diagnosis = .daemonNotRunning
+            } else {
+                diagnosis = .unavailable
             }
         }
 

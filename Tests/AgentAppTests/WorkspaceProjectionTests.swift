@@ -72,8 +72,8 @@ import Testing
         let cache = bot.transcriptCache
         let queue = cache.projection(bot.messages, revision: bot.historyRevision)
         let viewport = ChatViewport(), scroll = ChatScrollModel()
-        scroll.restore([bot.id.uuidString: rows[500].id.uuidString])
         viewport.show(bot.id, order: queue.order, model: scroll)
+        viewport.jump(to: rows[500].id)
         #expect(viewport.range.contains(500))
         let selection = TranscriptSelection()
         selection.show(bot.id, rows: queue.order) { queue.transcript[$0].content }
@@ -81,7 +81,7 @@ import Testing
         viewport.later()
         #expect(selection.copiedText.hasPrefix(rows[0].content) && selection.copiedText.hasSuffix("Starting"))
         let readingPage = viewport.range
-        #expect(viewport.range.count == 24)
+        #expect(viewport.range.count == ChatViewport.pageSize + ChatViewport.loadBatch)
         for _ in 0..<4 {
             stream.content += " token"
             #expect(index.items(in: bot).count == 100)

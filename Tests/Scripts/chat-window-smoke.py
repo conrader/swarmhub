@@ -1497,7 +1497,7 @@ def ai_inventory(source_app, service_binary):
                     if ax.AXUIElementPerformAction(model(), "AXPress") != 0:
                         raise RuntimeError("Could not open model settings")
                     wait_for("existing provider", lambda: any(label(b) == "Claude, Default" for b in buttons(window)))
-                    press(window, "Manage AIs on this Mac…")
+                    press(window, "Manage AIs…")
                     app_element = attribute(window, "AXParent")
 
                     def settings_window():
@@ -1506,7 +1506,20 @@ def ai_inventory(source_app, service_binary):
 
                     wait_for("AI settings window", settings_window)
                     settings = settings_window()
-                    wait_for("initial inventory", lambda: has_text(settings, "Antigravity CLI"))
+                    wait_for("initial inventory in Servers", lambda: attribute(settings, "AXTitle") == "Servers"
+                             and has_text(settings, "AIs on QA Mac") and has_text(settings, "Antigravity CLI"))
+                    if sum(label(b) == "Scan again" for b in buttons(settings)) != 1:
+                        raise RuntimeError("Servers showed more than one AI inventory")
+                    press_transition(settings, "Connection", "server connection",
+                                     lambda: any(label(b) == "Check connection" for b in buttons(settings)))
+                    if any(label(b) == "Scan again" for b in buttons(settings)):
+                        raise RuntimeError("Connection showed a second AI inventory")
+                    press_transition(settings, "AIs", "server AI section",
+                                     lambda: has_text(settings, "Antigravity CLI"))
+                    press_transition(settings, "Connection", "server connection again",
+                                     lambda: any(label(b) == "Check connection" for b in buttons(settings)))
+                    press_transition(window, "Manage AIs…", "AI settings reopened on the current server",
+                                     lambda: has_text(settings, "AIs on QA Mac") and has_text(settings, "Antigravity CLI"))
                     for bin_name in ("agy", "opencode2"):
                         executable = installed / bin_name
                         executable.write_text('#!/bin/sh\n: > "${0%/*}/unexpected-launch"\n')
@@ -1523,10 +1536,10 @@ def ai_inventory(source_app, service_binary):
                     if has_text(settings, "Added"):
                         raise RuntimeError("An offline workspace was shown as having accepted the new AI")
                     # Wait for the failed catalog read to finish before requesting another scan.
-                    wait_for("completed offline scan", lambda: any(label(b) == "Scan again" and attribute(b, "AXEnabled")
-                                                                 for b in buttons(settings)))
+                    wait_for("retry after failed workspace check", lambda: any(label(b) == "Retry" and attribute(b, "AXEnabled")
+                                                                             for b in buttons(settings)))
                     offline = False
-                    press(settings, "Scan again")
+                    press(settings, "Retry")
                     wait_for("workspace registration confirmed", lambda: has_text(settings, "Added"))
                     if ax.AXUIElementPerformAction(attribute(settings, "AXCloseButton"), "AXPress") != 0:
                         raise RuntimeError("Could not close Settings")
@@ -2307,7 +2320,9 @@ def activity_decisions(source_app, named_review_only=False, proposals_only=False
             if self.headers.get("Authorization") != "Bearer " + token:
                 self.send_error(403)
             elif route == "/api/workspace":
-                self.reply(dict(core="qa", agents=[agent], templates=[dict(name="claude", supports_tool_review=True)] if proposals_only else []))
+                self.reply(dict(core="qa", agents=[agent], bot_workspaces=True, reviewed_roles_v1=True, templates=[dict(name="reviewed", supports_tool_review=True, tool_review_program="claude", tool_review_command_sha256="a"*64)] if proposals_only else []))
+            elif route == "/api/ais" and proposals_only:
+                self.reply(dict(programs=[dict(id="claude", name="Claude", installed=True, template_written=True, how="fixture")]))
             elif route == "/api/project-command-rules":
                 self.reply(rules.copy())
             elif route == "/api/attention":
@@ -2323,7 +2338,17 @@ def activity_decisions(source_app, named_review_only=False, proposals_only=False
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 assert body["review_every_tool"] is True
                 tool_reviews.add(self.path.rsplit("/", 1)[1])
-                self.reply(dict(auto_mode=False, review_every_tool=True))
+                assert body["expected_role"] == dict(bot=self.path.rsplit("/", 1)[1], template="reviewed", program="claude", core="qa", command_sha256="a"*64)
+                self.reply(dict(auto_mode=False, review_every_tool=True, reviewed_role=body["expected_role"]))
+                return
+            if self.path.startswith("/api/bots/") and proposals_only and self.headers.get("Authorization") == "Bearer " + token:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert body["expected_tool_review"] is True
+                self.reply(dict(bot=dict(id=self.path.rsplit("/", 1)[1], name=body["name"], agent_name=body["agent_name"],
+                                         template=body["template"], model="", instructions="", projects=[], main=False,
+                                         takes_messages=True, takes_initiative=True, notifications=True),
+                                     reviewed_role=dict(bot=self.path.rsplit("/", 1)[1], template=body["template"],
+                                                        program="claude", core="qa", command_sha256="a"*64)))
                 return
             if self.path == "/api/attention/ci/7/review" and self.headers.get("Authorization") == "Bearer " + token:
                 reviewed.append(7)
@@ -2387,7 +2412,7 @@ def activity_decisions(source_app, named_review_only=False, proposals_only=False
                 if proposals_only:
                     qa_inbox_proposals(window, store, pending[0], decisions, declined_attempts)
                     payment = next(b for b in json.loads(store.read_text())["bots"] if b["name"] == "Payments")
-                    assert not payment.get("requiresToolReview") and payment["id"].lower() not in tool_reviews
+                    assert payment.get("requiresToolReview") and payment["id"].lower() in tool_reviews
                     return
                 if named_review_only:
                     # Watch a named review arrive while the chat remains open on the same request.

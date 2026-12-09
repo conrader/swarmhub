@@ -1300,6 +1300,8 @@ mod tests {
     fn register_with_template(history: &crate::history::History, name: &str, template: &str, model: &str) -> Bot {
         let id = format!("bot-{}", name.to_ascii_lowercase());
         let reg = Registration {
+            expected_tool_review: false,
+            verified_role: None,
             id: id.clone(),
             name: Some(name.into()),
             agent_name: Some(name.to_ascii_lowercase()),

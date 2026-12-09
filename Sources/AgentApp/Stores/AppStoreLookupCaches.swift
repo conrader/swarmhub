@@ -1,5 +1,7 @@
 import AppKit
+import Combine
 import Foundation
+import SwiftUI
 
 /// Answers the store would otherwise recompute on every view body: each is kept with the facts it was read from and
 /// thrown away when one of them changes. Any change to the app's settings (`UserDefaults`) in this process, and the
@@ -51,4 +53,99 @@ final class AppStoreLookupCaches: @unchecked Sendable {
     var rowPositions: [ObjectIdentifier: (chat: any Conversation, revision: Int, positions: [ObjectIdentifier: Int])] = [:]
     /// How often the recent-row index and a chat's row positions were built (tests read them).
     var recentRowBuilds = 0, rowPositionBuilds = 0
+
+    // MARK: Sidebar layout & menu bar summary
+
+    var sidebarLayoutCache: (key: Int, organisation: SidebarOrganisation, layout: SidebarLayout)?
+    var menuBarSummaryCache: (key: Int, helpers: [HerdrHelperParent: HerdrClient.Helpers], inboxes: [String: WorkspaceApprovalInbox], summary: MenuBarSummary)?
+
+    // MARK: Retired servers & active coding agent bots
+
+    var retiredServersCache: (generation: Int, value: HerdrRetiredServers)?
+    var activeCodingBotsCache: (revision: Int, nativeWorking: Set<UUID>, unansweredDirect: Set<UUID>)?
+    var retiredServersBuilds = 0
+    var activeCodingBotsBuilds = 0
+
+    // MARK: Server cards (`applyServerCards`)
+
+    struct ServerCardsSnapshot {
+        let cards: [HerdrServerCard]
+        let botRevisions: [UUID: Int]
+        let groupRevisions: [UUID: Int]
+        let seenHourBucket: Int
+        let nextSeenRefreshAt: TimeInterval
+        let generation: Int
+    }
+
+    struct BotJournalIndex {
+        let botRevision: Int
+        let groupRevisions: [UUID: Int]
+        let generation: Int
+        let rows: [Int: (row: ChatMessage, journals: [Int])]
+    }
+
+    var serverCardsCache: [String: ServerCardsSnapshot] = [:]
+    var serverBotJournalCache: [String: [UUID: BotJournalIndex]] = [:]
+    var serverCardsGeneration = 0
+    /// How often `applyServerCards` scanned bots/cards instead of returning early (tests read it).
+    var serverCardsEvaluations = 0
+
+    func invalidateServerCards() {
+        serverCardsGeneration &+= 1
+        serverCardsCache.removeAll(keepingCapacity: true)
+        serverBotJournalCache.removeAll(keepingCapacity: true)
+    }
+}
+
+/// Non-observable wrapper so leaf views (like transcript message rows) can call store helpers and actions
+/// without subscribing to every `AppStore.objectWillChange` broadcast across the workspace.
+@MainActor final class AppStoreRef: Equatable {
+    unowned let store: AppStore
+    init(_ store: AppStore) { self.store = store }
+    nonisolated static func == (lhs: AppStoreRef, rhs: AppStoreRef) -> Bool { lhs === rhs }
+}
+
+/// Per-bot observable session usage so token/cost poll ticks only update the tiny usage badge
+/// instead of broadcasting `AppStore.objectWillChange` across the entire workspace.
+@MainActor final class BotUsageEntry: ObservableObject {
+    @Published var usage: HerdrClient.SessionUsage?
+    init(_ usage: HerdrClient.SessionUsage? = nil) { self.usage = usage }
+}
+
+@MainActor final class BotUsageBook {
+    private var entries: [UUID: BotUsageEntry] = [:]
+
+    func entry(for botID: UUID, current: HerdrClient.SessionUsage?) -> BotUsageEntry {
+        if let existing = entries[botID] { return existing }
+        let created = BotUsageEntry(current)
+        entries[botID] = created
+        return created
+    }
+
+    func sync(old: [UUID: HerdrAgentPresence], new: [UUID: HerdrAgentPresence]) {
+        for (id, entry) in entries {
+            let next = new[id]?.usage
+            if old[id]?.usage != next || entry.usage != next {
+                entry.usage = next
+            }
+        }
+    }
+}
+
+/// Isolated focus trigger for chat composers so clearing `composerFocus = nil` after focus transfer
+/// does not broadcast `AppStore.objectWillChange` across the entire workspace.
+@MainActor final class ComposerFocusSignal: ObservableObject {
+    @Published var target: UUID?
+    private(set) var revision: UInt64 = 0
+    let requests = PassthroughSubject<UUID, Never>()
+
+    func request(_ id: UUID) {
+        target = id
+        revision &+= 1
+        requests.send(id)
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var appStoreRef: AppStoreRef? = nil
 }

@@ -6,7 +6,9 @@ struct SettingsSimplePane: View {
     @EnvironmentObject private var store: AppStore
     @AppStorage("appearance") private var appearance = AppTheme.defaultPreference; @AppStorage("accent") private var accent = AppTheme.defaultAccent
     @AppStorage(AppIconAppearance.preferenceKey) private var appIcon = AppIconAppearance.defaultPreference
-    @AppStorage("notifications") private var notifications = false
+    @AppStorage(DockIconMode.preferenceKey) private var dockIconModeRaw = DockIconMode.defaultMode.rawValue
+    @AppStorage(NotificationLevel.preferenceKey) private var notificationLevelRaw = ""
+    @AppStorage(NotificationLevel.legacyEnabledKey) private var legacyNotifications = false
     @AppStorage(AnonymousUsageStats.enabledKey) private var anonymousUsageStats = false
     @AppStorage(UserIdentity.key) private var accountName = ""
     @AppStorage(AppStore.aboutYouKey) private var aboutYou = ""
@@ -59,7 +61,7 @@ struct SettingsSimplePane: View {
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                NotificationPreference(enabled: $notifications)
+                NotificationPreference(level: notificationLevelBinding)
                 SettingBlock(title: "Anonymous usage statistics",
                              detail: "Off by default. When enabled, SwarmHub sends one daily count with app version, macOS version, CPU architecture, and coarse provider buckets—never prompts, bot names, paths, IP addresses, or identifiers.") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -81,6 +83,20 @@ struct SettingsSimplePane: View {
                 }
             }.padding(.horizontal, 32).padding(.vertical, 24).frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private var notificationLevelBinding: Binding<NotificationLevel> {
+        Binding(
+            get: {
+                if let level = NotificationLevel(rawValue: notificationLevelRaw) { return level }
+                return NotificationLevel.current()
+            },
+            set: { newValue in
+                notificationLevelRaw = newValue.rawValue
+                legacyNotifications = newValue != .off
+                NotificationLevel.save(newValue)
+            }
+        )
     }
 
     private var concurrentReplies: some View {
@@ -162,31 +178,82 @@ struct SettingsSimplePane: View {
             SettingBlock(title: "Avatar motion", detail: motion.preference.caption) {
                 SegmentedChoice(title: "Avatar motion", options: AvatarMotionPreference.allCases.map { ($0, $0.title) }, selection: $motion.preference).frame(maxWidth: 320)
             }
+            let selectedDockMode = DockIconMode.from(rawValue: dockIconModeRaw)
+            SettingBlock(title: "Dock icon", detail: selectedDockMode.detail) {
+                Picker("Dock icon", selection: $dockIconModeRaw) {
+                    ForEach(DockIconMode.allCases) { mode in
+                        Text(mode.label).tag(mode.rawValue)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: 320, alignment: .leading)
+                .accessibilityLabel("Dock icon")
+            }
         }
     }
 }
 
 struct NotificationPreference: View {
-    @Binding var enabled: Bool
-    var available = Bundle.main.bundleIdentifier != nil
-    var status: () async -> UNAuthorizationStatus = {
-        await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
-    }
-    var request: () async throws -> Bool = {
-        try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
-    }
+    @Binding var level: NotificationLevel
+    var available: Bool
+    var status: () async -> UNAuthorizationStatus
+    var request: () async throws -> Bool
     @State private var denied = false
+    @State private var notDetermined = false
     @State private var problem: String?
     @State private var requesting = false
     @State private var revision = 0
 
+    init(
+        level: Binding<NotificationLevel>,
+        available: Bool = Bundle.main.bundleIdentifier != nil,
+        status: @escaping () async -> UNAuthorizationStatus = {
+            await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        },
+        request: @escaping () async throws -> Bool = {
+            try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+        }
+    ) {
+        self._level = level
+        self.available = available
+        self.status = status
+        self.request = request
+    }
+
+    init(
+        enabled: Binding<Bool>,
+        available: Bool = Bundle.main.bundleIdentifier != nil,
+        status: @escaping () async -> UNAuthorizationStatus = {
+            await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        },
+        request: @escaping () async throws -> Bool = {
+            try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+        }
+    ) {
+        self._level = Binding(
+            get: { enabled.wrappedValue ? .criticalOnly : .off },
+            set: { enabled.wrappedValue = $0 != .off }
+        )
+        self.available = available
+        self.status = status
+        self.request = request
+    }
+
+    private var isEnabled: Bool { level != .off }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            SettingSwitch(title: SimpleCopy.notifyMaster, detail: available ? SimpleCopy.notifyCaption : SimpleCopy.notifyNeedsApp,
-                          symbol: "bell.badge.fill", colour: AppColor.clay, isOn: $enabled)
+            SettingBlock(title: SimpleCopy.notifications, detail: available ? level.caption : SimpleCopy.notifyNeedsApp) {
+                SegmentedChoice(
+                    title: SimpleCopy.notifications,
+                    options: NotificationLevel.allCases.map { ($0, $0.shortTitle) },
+                    selection: $level
+                )
+                .frame(maxWidth: 360)
                 .disabled(requesting || !available)
-                .onChange(of: enabled) { _, on in
-                    guard on, available else { return }
+                .onChange(of: level) { oldValue, newValue in
+                    guard newValue != .off, oldValue == .off, available else { return }
                     requesting = true
                     Task {
                         defer { requesting = false }
@@ -194,12 +261,32 @@ struct NotificationPreference: View {
                         catch { problem = "Couldn’t request notification permission. " + error.localizedDescription }
                     }
                 }
-            if enabled, denied || problem != nil {
+            }
+            if isEnabled, denied || problem != nil {
                 Text(problem ?? "macOS is blocking notifications. Allow notifications for SwarmHub in System Settings.")
                     .font(.callout).foregroundStyle(.secondary)
-                Button("Open macOS Notification Settings") {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
-                        ExternalLink.open(url)
+                HStack(spacing: 8) {
+                    if notDetermined {
+                        Button("Allow Notifications") {
+                            requesting = true
+                            Task {
+                                defer { requesting = false; revision += 1 }
+                                do {
+                                    let granted = try await request()
+                                    denied = !granted
+                                    notDetermined = false
+                                    problem = nil
+                                } catch {
+                                    problem = "Couldn’t request notification permission. " + error.localizedDescription
+                                }
+                            }
+                        }
+                        .disabled(requesting)
+                    }
+                    Button("Open macOS Notification Settings") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                            ExternalLink.open(url)
+                        }
                     }
                 }
             }
@@ -210,8 +297,9 @@ struct NotificationPreference: View {
             let actual = await status()
             guard !Task.isCancelled, !requesting else { return }
             denied = actual == .denied
+            notDetermined = actual == .notDetermined
             if actual == .authorized || actual == .provisional { problem = nil }
-            if actual == .notDetermined && enabled { problem = "Notification permission has not been granted." }
+            if actual == .notDetermined && isEnabled { problem = "Notification permission has not been granted." }
         }
     }
 }
@@ -279,7 +367,7 @@ struct UpdateCheckRow: View {
                 Text(notice.line ?? SimpleCopy.autoCheckCaption).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            Button(notice.line == nil ? SimpleCopy.checkForUpdates : SimpleCopy.showUpdates) { store.settingsPane = .updates }
+            Button(notice.line == nil ? SimpleCopy.checkForUpdates : SimpleCopy.showUpdates) { store.settingsDestination = .pane(.updates) }
         }
     }
 }

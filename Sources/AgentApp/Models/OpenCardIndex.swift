@@ -9,6 +9,8 @@ struct OpenCard: Identifiable, Equatable {
 
         /// Choices go stale once the person writes again; messages and Page drafts wait until they are sent or decided.
         var isChoice: Bool { self == .choice || self == .multipleChoice || self == .inferredChoice }
+        /// Choices and outbound message drafts can be closed by server lifecycle state (`card_life`).
+        var hasLifecycle: Bool { isChoice || self == .message }
     }
 
     let kind: Kind
@@ -62,6 +64,8 @@ final class OpenCardIndex {
     private var lastUserPosition = -1
     /// Rows parsed since the index was made (tests bound the work).
     private(set) var parsed = 0
+
+    func message(for id: UUID) -> ChatMessage? { entries[id]?.message }
 
     func cards(in messages: [ChatMessage], revision current: Int) -> [OpenCard] {
         if revision != current {
@@ -157,6 +161,7 @@ final class OpenCardIndex {
                     let question = prompt.isEmpty ? options.joined(separator: " / ") : prompt
                     result.append(Candidate(kind: .multipleChoice, key: "picked.\(index)", binary: false, title: short(question)))
                 case .draft(let draft):
+                    guard !draft.isInbound else { break }
                     cards += 1
                     let channel = draft.channel ?? (draft.isEmail ? "Email" : "Message")
                     let recipient = draft.to.map { " to " + $0 } ?? ""

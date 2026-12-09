@@ -32,11 +32,12 @@ nonisolated enum TeamSync {
     struct PartialMember: Encodable, Equatable, Sendable {
         let id: String
         var agentName: String? = nil
+        var expectedToolReview: Bool? = nil
         var fields: Fields
         var baseRevision: Int64? = nil
         var base: Fields? = nil
 
-        enum CodingKeys: String, CodingKey { case id, agentName, baseRevision, base }
+        enum CodingKeys: String, CodingKey { case id, agentName, baseRevision, base, expectedToolReview }
 
         var main: Bool { fields.main == true }
 
@@ -44,6 +45,7 @@ nonisolated enum TeamSync {
             var container = encoder.container(keyedBy: CodingKeys.self)
             try container.encode(id, forKey: .id)
             try container.encodeIfPresent(agentName, forKey: .agentName)
+            try container.encodeIfPresent(expectedToolReview, forKey: .expectedToolReview)
             try fields.encode(to: encoder)
             try container.encodeIfPresent(baseRevision, forKey: .baseRevision)
             try container.encodeIfPresent(base, forKey: .base)
@@ -110,7 +112,7 @@ nonisolated enum TeamSync {
         field(\.projects, \.projects); field(\.main, \.main)
         field(\.takesMessages, \.takesMessages); field(\.takesInitiative, \.takesInitiative)
         field(\.notifications, \.notifications)
-        let send = sent == Fields() ? nil : PartialMember(id: local.id, fields: sent, baseRevision: server.revision, base: base)
+        let send = sent == Fields() ? nil : PartialMember(id: local.id, expectedToolReview: local.expectedToolReview, fields: sent, baseRevision: server.revision, base: base)
         return (adopt == local ? nil : adopt, send, held ? ours : notesSent)
     }
 
@@ -190,7 +192,7 @@ nonisolated enum TeamSync {
 
     /// Every field: a bot the server has never seen.
     static func whole(_ member: Member) -> PartialMember {
-        PartialMember(id: member.id, agentName: member.agentName, fields: Fields(
+        PartialMember(id: member.id, agentName: member.agentName, expectedToolReview: member.expectedToolReview, fields: Fields(
             name: member.name, template: member.template, model: member.model, instructions: member.instructions,
             projects: member.projects, main: member.main, takesMessages: member.takesMessages,
             takesInitiative: member.takesInitiative, notifications: member.notifications))

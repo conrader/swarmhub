@@ -5,9 +5,9 @@ use crate::bots::testing;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-const BOUNDARY: &str = "fixture-boundary";
+pub(super) const BOUNDARY: &str = "fixture-boundary";
 
-fn multipart(message: &Value, files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn multipart(message: &Value, files: &[(&str, Vec<u8>)]) -> Vec<u8> {
     let mut body = format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\n{message}").into_bytes();
     for (name, data) in files {
         body.extend(format!("\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());

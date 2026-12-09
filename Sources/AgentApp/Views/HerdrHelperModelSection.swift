@@ -1,7 +1,21 @@
 import SwiftUI
 
 struct HerdrHelperModelSection: View {
-    @EnvironmentObject private var store: AppStore
+    let bot: Bot
+    let server: HerdrServer
+    let templates: [HerdrClient.Template]
+    var approvalsOnly = false
+    var preset: HerdrClient.BotAgentSettings? = nil
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrHelperModelSectionBody(store: relay.store, bot: bot, server: server, templates: templates, approvalsOnly: approvalsOnly, preset: preset)
+        }
+    }
+}
+
+private struct HerdrHelperModelSectionBody: View {
+    let store: AppStore
     let bot: Bot
     let server: HerdrServer
     let templates: [HerdrClient.Template]
@@ -161,7 +175,7 @@ struct HerdrHelperModelSection: View {
                     let selected = HerdrAgentReading.template(own: store.herdrTemplate(for: bot), shared: nil, in: approvalsOnly ? approvalTemplates : templates).template
                     if reviewing || selected?.supportsToolReview == true {
                         Toggle("Ask before every tool call", isOn: Binding(get: { reviewing }, set: { value in Task { await setReview(value) } }))
-                            .toggleStyle(.switch).accessibilityLabel("Ask before every tool call").accessibilityIdentifier("bot.reviewEveryTool").disabled(saving)
+                            .toggleStyle(.switch).accessibilityLabel("Ask before every tool call").accessibilityIdentifier("bot.reviewEveryTool").disabled(saving || bot.reviewedRole != nil)
                         Text("New Claude sessions and their Claude helpers ask for one decision per tool call in Needs Attention. Other agent programs cannot start while this is on.")
                             .foregroundStyle(.secondary)
                     }
@@ -277,7 +291,20 @@ struct HerdrHelperModelSection: View {
 }
 
 private struct HelperModelPicker: View {
-    @EnvironmentObject private var store: AppStore
+    let server: HerdrServer
+    let template: HerdrClient.Template
+    @Binding var model: String
+    var preset: [HerdrClient.Template.Model]? = nil
+
+    var body: some View {
+        StoreAware { relay in
+            HelperModelPickerBody(store: relay.store, server: server, template: template, model: $model, preset: preset)
+        }
+    }
+}
+
+private struct HelperModelPickerBody: View {
+    let store: AppStore
     let server: HerdrServer
     let template: HerdrClient.Template
     @Binding var model: String

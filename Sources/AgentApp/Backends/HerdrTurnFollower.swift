@@ -6,14 +6,15 @@ import Foundation
 /// when an agent that saved nothing has gone quiet. Because it also remembers what it already reported, a turn can
 /// move from the stream to polling in the middle and no step is shown twice.
 struct HerdrTurnFollower: Sendable {
-    enum Step: Sendable, Equatable { case status(HerdrTurnStatus), tool(HerdrClient.ToolCall, isNew: Bool), partial(String), published(HerdrPublishedResult) }
+    enum Step: Sendable, Equatable { case status(HerdrTurnStatus), tool(HerdrClient.ToolCall, isNew: Bool), checklist([HerdrTodoStep]), partial(String), published(HerdrPublishedResult) }
     enum Verdict: Sendable, Equatable { case waiting, reply(String), failed(HerdrClient.Failure) }
 
     /// The newest saved row and tool call before the turn: its own are the ones after those.
     let after: Int, afterTool: UInt64
+    let submittedText: String?
     var quietLimit: Duration = .seconds(45)
     /// After a reply with a steered message still unanswered: how long the agent may stay idle before the turn is over.
-    var settle: Duration = .seconds(5)
+    var settle: Duration = .seconds(15)
     /// How long an agent that was starting when the turn began may sit idle before it shows work (`judgeAgent`).
     var startQuietLimit: Duration = .seconds(150)
     /// A new reply was just seen while a task is still unanswered: the agent's status is worth reading at once.
@@ -25,6 +26,7 @@ struct HerdrTurnFollower: Sendable {
     private var reported: [UInt64: Bool] = [:]
     var toolCount: Int { reported.count }
     private var steps: [Step] = []
+    private var lastChecklist: [HerdrTodoStep] = []
     private var lastStatus: HerdrTurnStatus?, lastDraft = ""
     /// The agent program's name for the status lines, and whether the turn started the agent (or found it starting):
     /// until the agent shows work, such a turn is "starting", any other "delivered" (`HerdrTurnStatus.of`).
@@ -36,11 +38,15 @@ struct HerdrTurnFollower: Sendable {
     var priorSpendRefusals = 0
     private var spendFailure: HerdrClient.Failure?
     private var agentState: String?
+    private var agentMessage: String?
+    private var lastErrorDetail: String?
     private var loginPrompt: HerdrClient.AgentRef?
     private var nextLoginCheck: ContinuousClock.Instant?
 
-    init(after: Int, afterTool: UInt64 = 0, quietLimit: Duration = .seconds(45), program: String? = nil, starting: Bool = false) {
+    init(after: Int, afterTool: UInt64 = 0, quietLimit: Duration = .seconds(45), program: String? = nil, starting: Bool = false,
+         submittedText: String? = nil) {
         self.after = after; self.afterTool = afterTool; self.quietLimit = quietLimit; self.program = program; self.starting = starting
+        self.submittedText = submittedText
     }
 
     /// The newest saved row this turn has seen, to resume a stream from.
@@ -76,6 +82,14 @@ struct HerdrTurnFollower: Sendable {
         }
     }
 
+    /// Live checklist steps for this turn, reported whenever the list changes.
+    mutating func take(steps newSteps: [HerdrTodoStep]) {
+        guard newSteps != lastChecklist else { return }
+        lastChecklist = newSteps
+        steps.append(.checklist(newSteps))
+        if !newSteps.isEmpty { began = true }
+    }
+
     /// The reply so far as the polling route gives it: the text alone, or nil when there is none.
     mutating func take(draftText text: String?) { draft = text.flatMap { $0.isEmpty ? nil : HerdrEvent.Draft(id: draft?.id ?? "", text: $0) } }
 
@@ -98,6 +112,12 @@ struct HerdrTurnFollower: Sendable {
             spendFailure = .http(409, message)
         }
         agentState = agent.status?.state ?? ""
+        agentMessage = agent.status?.msg
+        if agentState == "error" {
+            lastErrorDetail = HerdrTurnStatus.cleanDetail(agentMessage) ?? "The agent reported an error."
+        } else if agentState?.isEmpty == false {
+            lastErrorDetail = nil
+        }
         let current = agentState == "blocked" && agent.status?.kind?.lowercased() == "auth" ? agent.ref : nil
         if current != loginPrompt { nextLoginCheck = nil }
         loginPrompt = current
@@ -138,9 +158,17 @@ struct HerdrTurnFollower: Sendable {
     mutating func judgeSaved(now: ContinuousClock.Instant) -> Verdict {
         let replies = replies, tasks = rows.values.filter(\.reachedAgent).count, answered = answered
         // A message the bridge kept for an agent that was still starting, and then gave up: it was never typed.
-        if replies.isEmpty, let lost = rows.values.first(where: \.wasNotSent) { return .failed(.notDelivered(lost.detail.flatMap { $0.isEmpty ? nil : $0 })) }
+        if replies.isEmpty, rows.values.contains(where: \.wasNotSent) {
+            let matching = rows.values.filter { row in row.kind == "task" && (submittedText == nil || row.text == submittedText) }
+            if matching.count == 1, let lost = matching.first, lost.wasNotSent {
+                return .failed(.notDelivered(lost.detail.flatMap { $0.isEmpty ? nil : $0 }))
+            }
+        }
         if !replies.isEmpty {
-            if replies.count >= max(tasks, 1) { return .reply(answered) }
+            let hasUnansweredSteer = rows.values.contains { $0.reachedAgent && $0.detail == "steer" && $0.id > (replies.last?.id ?? 0) }
+            let steerStillWorking = agentState == "working" && tasks == 1 && replies.count == 1
+                && rows.values.contains { $0.reachedAgent && $0.detail == "steer" }
+            if replies.count >= max(tasks, 1) && !hasUnansweredSteer && !steerStillWorking { return .reply(answered) }
             if replies.count != repliesSeen { repliesSeen = replies.count; settleSince = now; steps.append(.partial(answered)); wantsAgentNow = true }
             let since = settleSince ?? now
             settleSince = since
@@ -166,7 +194,7 @@ struct HerdrTurnFollower: Sendable {
         // Working again after a reply: the queued message is being answered, so keep waiting for it.
         if state == "working", settleSince != nil { settleSince = now }
         if state == "working" { began = true }
-        let status = HerdrTurnStatus.of(agentState: state, program: program, began: began, starting: starting)
+        let status = HerdrTurnStatus.of(agentState: state, program: program, detail: agentMessage, began: began, starting: starting)
         if status != lastStatus { steps.append(.status(status)); lastStatus = status }
         // "done" or "idle" with nothing saved: the hook may still be writing; stop waiting once it cannot be.
         guard state == "done" || state == "idle" else { quietSince = nil; return .waiting }
@@ -186,6 +214,7 @@ struct HerdrTurnFollower: Sendable {
     func ended() throws -> String {
         if let spendFailure { throw spendFailure }
         if replies.isEmpty, !memoryProposals.isEmpty { return "" }
+        if replies.isEmpty, let lastErrorDetail { throw HerdrClient.Failure.agentError(lastErrorDetail) }
         guard !replies.isEmpty else { throw HerdrClient.Failure.ended }
         return answered
     }
@@ -226,7 +255,7 @@ extension HerdrClient {
                     case .snapshot(let snapshot):
                         delivered = true; failures = 0
                         live(.following(true))
-                        follower.take(rows: snapshot.rows); follower.take(tools: snapshot.tools); follower.take(draft: snapshot.draft)
+                        follower.take(rows: snapshot.rows); follower.take(tools: snapshot.tools); follower.take(draft: snapshot.draft); follower.take(steps: snapshot.steps)
                         if let agent = snapshot.agent { follower.take(agent: agent) }
                         live(.helpers(snapshot.helpers))
                     case .history(let row): follower.take(rows: [row])
@@ -234,7 +263,13 @@ extension HerdrClient {
                     case .draftAppend(let id, let offset, let text):
                         // Text that does not fit what is held: connect again and take the reply so far whole.
                         if !follower.append(draft: id, offset: offset, text: text) { break connection }
-                    case .tool(let call): follower.take(tools: [call])
+                    case .tool(let call):
+                        follower.take(tools: [call])
+                        if HerdrBackend.toolName(call.tool) == "todo",
+                           let seen = try? await preview(core: turn.core, address: turn.address, createdMs: turn.createdMs) {
+                            follower.take(steps: seen.steps)
+                        }
+                    case .steps(let items): follower.take(steps: items)
                     case .agent(let agent): follower.take(agent: agent)
                     case .helpers(let helpers): live(.helpers(helpers))
                     case .end:

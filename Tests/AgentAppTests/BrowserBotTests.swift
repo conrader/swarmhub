@@ -78,6 +78,35 @@ private func id(_ bot: Bot) -> String { bot.id.uuidString.lowercased() }
     #expect(body["bot"] as? String == "apex-id")
 }
 
+@Test @MainActor func confirmingBrowserBotSucceedsEvenIfDialogDismissesBeforeTaskRuns() async throws {
+    let (c, host) = client { request -> (Int, Any) in
+        if request.url?.path == "/api/browser-box/bot", request.httpMethod == "POST" {
+            let sent = (request.bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
+            return (200, ["enabled": true, "runtime": "docker", "rootless": true, "isolates": true, "install": NSNull(), "bot": sent["bot"] ?? NSNull()])
+        }
+        return (200, ["enabled": true, "runtime": "docker", "rootless": true, "isolates": true, "install": NSNull(), "bot": "jarvis-id"])
+    }
+    let model = BrowserBoxSwitch()
+    model.client = { c }
+    await model.load()
+    #expect(model.status?.holder == .bot("jarvis-id"))
+    model.propose(bot: "apex-id")
+    let target = model.proposedBrowserBot
+    // Simulate SwiftUI confirmationDialog firing isPresented.set(false) before the Button's Task runs.
+    model.cancelBrowserBot()
+    #expect(model.proposedBrowserBot == nil)
+    let moved = await model.confirmBrowserBot(target)
+    #expect(moved == BrowserBoxSwitch.Move(from: "jarvis-id", to: "apex-id"))
+    #expect(model.status?.holder == .bot("apex-id"))
+    #expect(model.problem == nil)
+    #expect(model.note == "Browser bot updated.")
+    #expect(!model.switchingBrowserBot && !model.busy)
+    let post = try #require(MockHTTPProtocol.recorded(host).first { $0.httpMethod == "POST" })
+    #expect(post.url?.path == "/api/browser-box/bot")
+    let body = try #require(post.bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])
+    #expect(body["bot"] as? String == "apex-id")
+}
+
 @Test func aBrowserBotIsSuggestedButNeverChosen() {
     let bots: [BrowserBoxSwitch.Candidate] = [
         .init(id: "jarvis", name: "Jarvis", mission: "Run the team"),

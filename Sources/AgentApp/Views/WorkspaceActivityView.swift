@@ -127,10 +127,10 @@ extension AppStore {
             }
         }
         let last = conversation.messages.last(where: { $0.role == .assistant })
-        if let last, last.needsTurnAttention {
-            let turn = AttentionMark.turn(last, in: chat)
-            if !isDismissed(turn) { pending.clearable = [turn] }
-            offer(turn, last.turnAttentionDetail)
+        for row in attentionCache.turnAttentionRows(in: chat) {
+            let turn = AttentionMark.turn(row, in: chat)
+            if !isDismissed(turn) { pending.clearable.append(turn) }
+            offer(turn, row.turnAttentionDetail)
         }
         pending.chatAction = action?.mark
         var detail = action?.detail
@@ -253,7 +253,9 @@ struct WorkspaceActivityView: View {
             Text([server.name, result.delivery, result.blocker].compactMap { $0 }.joined(separator: " · "))
                 .font(.callout).foregroundStyle(.secondary)
             if let bot {
-                Button("Open \(bot.name) chat") { store.open(bot); dismiss() }.controlSize(.small)
+                Button("Open \(bot.name) chat") { store.open(bot); dismiss() }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
             }
         }.padding(6).help(result.id)
             .attentionAction(.job(result, on: server), store: store)
@@ -306,21 +308,7 @@ struct WorkspaceActivityView: View {
     }
 
     private func cardLink(_ card: OpenCard, in row: WorkspaceActivityItem) -> some View {
-        let author: String? = if case .group = row.chat { card.authorID.flatMap { id in store.bots.first { $0.id == id }?.name } } else { nil }
-        let heading = ([row.chat.displayName, author].compactMap { $0 }).joined(separator: " · ")
-        return Button {
-            store.open(card, in: row.chat)
-        } label: {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: heading).font(.body.weight(.medium))
-                    Text(card.label).font(.callout.weight(.medium))
-                    Text(verbatim: card.title).font(.callout).foregroundStyle(.secondary).lineLimit(2)
-                }
-                Spacer()
-                Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
-            }.padding(6).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("\(heading), \(card.label): \(card.title)")
+        AttentionOpenCardView(card: card, row: row)
             .accessibilityIdentifier("workspace.attention.card.\(card.kind.rawValue)")
             .attentionAction(.card(card, in: row.chat), store: store)
     }
@@ -379,17 +367,24 @@ struct WorkspaceActivityView: View {
                     }
                     if lastClear != nil {
                         Button("Undo") { undoClear() }
+                            .buttonStyle(.appleSecondary)
+                            .controlSize(.small)
                             .accessibilityIdentifier("workspace.attention.undoClear")
                     }
                     AttentionHiddenButton(inboxes: inboxes, readings: serverReadings)
                     if hasItems {
                         Button("Clear All") { clearAll() }
+                            .buttonStyle(.appleSecondary)
+                            .controlSize(.small)
                             .disabled(!hasClearable)
                             .help("Dismiss failed sends and checks, and hide the rest until it changes. Approvals waiting for you stay.")
                             .accessibilityIdentifier("workspace.attention.clearAll")
                     }
                 }
-                Button("Done") { close() }.keyboardShortcut(.cancelAction)
+                Button("Done") { close() }
+                    .buttonStyle(.appleProminent)
+                    .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
             }.padding()
             Divider()
             if let detail = coverage.detail {
@@ -451,17 +446,18 @@ struct WorkspaceActivityView: View {
                                             ForEach(row.cards) { card in cardLink(card, in: row) }
                                         }
                                         if attentionOnly, case .bot(let manager) = row.chat, store.createsHerdrBots(manager) {
-                                            let requests = row.creations.map { AttentionMark.botRequest($0, in: row.chat) }
-                                                + row.sleeps.map { AttentionMark.sleep($0, in: row.chat) }
-                                                + row.models.map { AttentionMark.model($0, in: row.chat) }
-                                            Group {
-                                                HerdrBotRequestCard(manager: manager, showsCreatedBots: false, inInbox: true, proposals: row.creations)
-                                                HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: row.sleeps)
-                                                HerdrModelChangeCard(manager: manager, proposals: row.models)
-                                            }.contextMenu {
-                                                if !requests.isEmpty {
-                                                    Button("Hide until it changes", systemImage: "eye.slash") { store.dismiss(requests) }
-                                                }
+                                            ForEach(row.creations) { proposal in
+                                                HerdrBotRequestCard(manager: manager, showsCreatedBots: false, inInbox: true, proposals: [proposal])
+                                                    .attentionAction(.botRequest(proposal, in: row.chat), store: store)
+                                            }
+                                            ForEach(row.sleeps) { proposal in
+                                                HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: [proposal], showsRecords: false)
+                                                    .attentionAction(.sleep(proposal, in: row.chat), store: store)
+                                            }
+                                            HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: [])
+                                            ForEach(row.models) { proposal in
+                                                HerdrModelChangeCard(manager: manager, proposals: [proposal])
+                                                    .attentionAction(.model(proposal, in: row.chat), store: store)
                                             }
                                         }
                                         ForEach(reviews) { review in
@@ -488,7 +484,7 @@ struct WorkspaceActivityView: View {
                                                     }
                                                     Button("Inspect \(HerdrClient.Approval.visible(review.request.tool)) request") {
                                                         selectedReview = review
-                                                    }.controlSize(.small)
+                                                    }.buttonStyle(.appleSecondary).controlSize(.small)
                                                 }
                                             }
                                         }
@@ -496,7 +492,7 @@ struct WorkspaceActivityView: View {
                                 }
                             }
                             ForEach(confirmed) { manager in
-                                HerdrSleepRequestCard(manager: manager, inInbox: true)
+                                HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: [])
                             }
                             if cleared && receipts.isEmpty && !samples.isEmpty {
                                 Text("Recent decisions").font(.headline).accessibilityAddTraits(.isHeader)
@@ -513,6 +509,7 @@ struct WorkspaceActivityView: View {
                                     Text("Recent decisions").font(.headline).accessibilityAddTraits(.isHeader)
                                     Spacer()
                                     Button("Clear") { store.clearRecentInboxDecisions() }
+                                        .buttonStyle(.appleSecondary)
                                         .controlSize(.small).accessibilityHint("Clear recent decisions from Needs Attention")
                                 }.padding(.vertical, 6)
                                 ForEach(receipts, id: \.0.id) { receipt, bot in decisionRow(receipt, bot: bot) }
@@ -543,4 +540,206 @@ private struct LiveWorkingLine<Chat: ObservableObject>: View {
     @ObservedObject var chat: Chat
     let line: () -> String
     var body: some View { Text(line()) }
+}
+
+/// Interactive open card rendered right inside Needs Attention so the person can read the question and pick an option
+/// directly on this screen, or jump into the chat for fuller context.
+private struct AttentionOpenCardView: View {
+    @EnvironmentObject private var store: AppStore
+    let card: OpenCard
+    let row: WorkspaceActivityItem
+
+    private var bot: Bot? {
+        switch row.chat {
+        case .bot(let bot): return bot
+        case .group: return card.authorID.flatMap { id in store.bots.first { $0.id == id } }
+        }
+    }
+
+    private var conversation: any Conversation {
+        switch row.chat {
+        case .bot(let bot): return bot
+        case .group(let group): return group
+        }
+    }
+
+    private var target: ConversationActionTarget? {
+        switch row.chat {
+        case .bot(let bot): return .bot(botID: bot.id)
+        case .group(let group):
+            guard let authorID = card.authorID else { return nil }
+            return .group(groupID: group.id, botID: authorID)
+        }
+    }
+
+    private var heading: String {
+        let author: String? = if case .group = row.chat { bot?.name } else { nil }
+        return [row.chat.displayName, author].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private var sourceMessage: ChatMessage? {
+        conversation.messages.first { $0.id == card.messageID }
+    }
+
+    private func blockIndex(prefix: String) -> Int? {
+        guard card.key.hasPrefix(prefix) else { return nil }
+        return Int(card.key.dropFirst(prefix.count))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                if let bot {
+                    BotAvatar(bot: bot, size: 22)
+                }
+                Text(verbatim: heading).font(.callout.weight(.semibold))
+                Text(card.label)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(AppColor.raised, in: Capsule())
+                Spacer(minLength: 4)
+                Button {
+                    store.open(card, in: row.chat)
+                } label: {
+                    Label("Open chat", systemImage: "arrow.up.right")
+                }
+                .buttonStyle(.appleGhost)
+                .controlSize(.small)
+                .help("Open this message in \(row.chat.displayName)")
+            }
+
+            if let message = sourceMessage, let target {
+                interactiveBody(message: message, target: target)
+            } else {
+                fallbackSummary
+            }
+        }
+        .reviewCard(inInbox: true, tint: bot?.colours ?? .app)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(heading), \(card.label): \(card.title)")
+    }
+
+    @ViewBuilder private func interactiveBody(message: ChatMessage, target: ConversationActionTarget) -> some View {
+        let shownContent = message.content
+        let blocks = ChatCardParser.parseVisibleReply(shownContent)
+        switch card.kind {
+        case .choice:
+            if let index = blockIndex(prefix: "picked."), blocks.indices.contains(index),
+               case .choices(let prompt, let options, _, let recommended) = blocks[index] {
+                let status = store.choiceStatus(message, target: target, key: card.key, binary: ChoiceReply.isYesNo(options))
+                let closed = store.choiceClosure(message, target: target, key: card.key)
+                let questionText: String = {
+                    if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return prompt }
+                    if index > 0, case .markdown(let lead) = blocks[index - 1] {
+                        return lead.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    return card.title
+                }()
+                ChoicesCard(
+                    prompt: questionText,
+                    options: options.map { ChatChoiceOption(label: $0, reply: $0) },
+                    picked: status.picked ?? message.metadata[card.key],
+                    enabled: status.enabled,
+                    recommended: ChoiceFallback.marked(recommended, serverLevel: store.serverLevel(target)),
+                    closed: closed,
+                    askAgain: store.askedChoiceAgain(message, target: target, key: card.key) ? nil : {
+                        store.askChoiceAgain(target: target, source: message, key: card.key, question: ChoiceLifecycle.questions(in: shownContent)[card.key] ?? questionText)
+                    }
+                ) { answer in
+                    store.performCardAction(target: target, sourceID: message.id, index: index,
+                                            expected: blocks[index], choice: answer, shownContent: shownContent)
+                }
+            } else {
+                fallbackSummary
+            }
+
+        case .multipleChoice:
+            if let index = blockIndex(prefix: "picked."), blocks.indices.contains(index),
+               case .multiChoices(let prompt, let options) = blocks[index] {
+                let status = store.choiceStatus(message, target: target, key: card.key, binary: false)
+                let closed = store.choiceClosure(message, target: target, key: card.key)
+                let questionText = prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? card.title : prompt
+                MultipleChoiceCard(
+                    prompt: questionText,
+                    options: options,
+                    picked: status.picked ?? message.metadata[card.key],
+                    enabled: status.enabled,
+                    closed: closed
+                ) { answer in
+                    store.performCardAction(target: target, sourceID: message.id, index: index,
+                                            expected: blocks[index], choice: answer, shownContent: shownContent)
+                }
+            } else {
+                fallbackSummary
+            }
+
+        case .inferredChoice:
+            if let options = ChatChoiceInference.options(in: shownContent) {
+                let status = store.choiceStatus(message, target: target, key: card.key, binary: ChoiceReply.isYesNo(options.map(\.label)))
+                let excerpt = inferredQuestionExcerpt(from: shownContent)
+                ChoicesCard(
+                    prompt: excerpt.isEmpty ? card.title : excerpt,
+                    options: options,
+                    picked: status.picked ?? message.metadata[card.key],
+                    enabled: status.enabled
+                ) { answer in
+                    store.answerInferredChoice(target: target, source: message, shownContent: shownContent, answer: answer)
+                }
+            } else {
+                fallbackSummary
+            }
+
+        case .message:
+            if let index = blockIndex(prefix: "draftSent."), blocks.indices.contains(index),
+               case .draft(let draft) = blocks[index] {
+                DraftCardView(message: message, target: target, index: index, draft: draft, shownContent: shownContent)
+            } else {
+                fallbackSummary
+            }
+
+        case .pageDraft:
+            if let index = blockIndex(prefix: "pageReview."), blocks.indices.contains(index),
+               case .pageDraft(let draft) = blocks[index] {
+                let status = store.choiceStatus(message, target: target, key: card.key, binary: false)
+                let prose: [TranscriptText.Prose] = {
+                    var projection = TranscriptText()
+                    return projection.prose(draft.markdown)
+                }()
+                PageDraftCard(
+                    draft: draft,
+                    title: TranscriptText.Run(value: AttributedString(draft.title), offset: 0),
+                    prose: prose,
+                    canShorten: message.metadata[SampleWalkthrough.draftMarker] != "short",
+                    picked: status.picked ?? message.metadata[card.key],
+                    enabled: !message.isStreaming && status.enabled
+                ) { decision in
+                    store.performCardAction(target: target, sourceID: message.id, index: index,
+                                            expected: blocks[index], pageDecision: decision, shownContent: shownContent)
+                }
+            } else {
+                fallbackSummary
+            }
+        }
+    }
+
+    private func inferredQuestionExcerpt(from content: String) -> String {
+        let lines = SwarmhubBlock.visibleText(content)
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return lines.suffix(4).joined(separator: "\n")
+    }
+
+    private var fallbackSummary: some View {
+        Button {
+            store.open(card, in: row.chat)
+        } label: {
+            HStack {
+                Text(verbatim: card.title).font(.callout).foregroundStyle(.secondary).lineLimit(3).multilineTextAlignment(.leading)
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
 }

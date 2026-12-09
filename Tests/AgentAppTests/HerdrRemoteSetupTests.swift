@@ -236,4 +236,118 @@ import Testing
             #expect(try String(contentsOf: dropIn, encoding: .utf8).contains("PATH=%h/.local/bin:"))
         }
     }
+
+    @Test func tailscaleStatusAndServeScriptsExecuteCleanlyWithFakeTailscale() throws {
+        try withRemote { remote in
+            let bin = remote.home.appendingPathComponent("fake-ts-bin")
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            let ts = bin.appendingPathComponent("tailscale")
+            let log = remote.home.appendingPathComponent("ts.log")
+            let script = #"""
+            #!/bin/sh
+            printf '%s\n' "$*" >> "$FAKE_TS_LOG"
+            if [ "$1" = status ]; then
+                printf '{"BackendState":"Running","Self":{"DNSName":"Demo.Tail99.ts.net."}}\n'
+                exit 0
+            fi
+            if [ "$1" = serve ]; then
+                exit 0
+            fi
+            exit 1
+            """#
+            try script.write(to: ts, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ts.path)
+
+            func run(_ body: String) throws -> (status: Int32, output: String) {
+                let process = Process(), out = Pipe()
+                process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                process.arguments = ["-c", body]
+                process.environment = [
+                    "HOME": remote.home.path,
+                    "PATH": "\(bin.path):/usr/bin:/bin",
+                    "FAKE_TS_LOG": log.path,
+                ]
+                process.standardOutput = out
+                process.standardError = FileHandle.nullDevice
+                try process.run()
+                process.waitUntilExit()
+                return (process.terminationStatus, String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+            }
+
+            let statusRun = try run(HerdrRemoteSetup.tailscaleStatusScript())
+            #expect(statusRun.status == 0)
+            #expect(HerdrRemoteSetup.parseTailscaleStatus(statusRun.output) == .ready(dnsName: "demo.tail99.ts.net"))
+
+            let serveScript = try #require(HerdrRemoteSetup.tailscaleServeScript(port: 8787))
+            let serveRun = try run(serveScript)
+            #expect(serveRun.status == 0)
+            #expect(HerdrRemoteSetup.tailscaleServeProblem(in: serveRun.output, serverName: "VPS") == nil)
+            let recorded = try String(contentsOf: log, encoding: .utf8)
+            #expect(recorded.contains("serve --bg --https=8444 http://127.0.0.1:8787"))
+        }
+    }
+
+    @Test func persistRemoteHostScriptMergesLinuxDropInAndRestartsService() throws {
+        try withRemote { remote in
+            let bin = remote.home.appendingPathComponent("fake-persist-bin")
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            let trace = remote.home.appendingPathComponent("persist.trace")
+            let fakes: [String: String] = [
+                "uname": "printf 'Linux\\n'",
+                "curl": "exit 0",
+                "systemctl": #"""
+                    printf 'systemctl %s\n' "$*" >> "$PERSIST_TRACE"
+                    if [ "$2" = show ]; then
+                        printf 'SWARMHUB_PORT=8787 SWARMHUB_REMOTE_HOSTS=existing.ts.net:8444\n'
+                    fi
+                    exit 0
+                    """#,
+            ]
+            for (name, body) in fakes {
+                let exe = bin.appendingPathComponent(name)
+                try ("#!/bin/sh\n" + body + "\n").write(to: exe, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: exe.path)
+            }
+
+            let persistScript = try #require(HerdrRemoteSetup.persistRemoteHostScript(remoteHost: "mybox.tail123.ts.net:8444", port: 8787))
+
+            func runPersist() throws -> (status: Int32, output: String) {
+                let process = Process(), out = Pipe()
+                process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                process.arguments = ["-c", persistScript]
+                process.environment = [
+                    "HOME": remote.home.path,
+                    "PATH": "\(bin.path):/usr/bin:/bin",
+                    "PERSIST_TRACE": trace.path,
+                ]
+                process.standardOutput = out
+                process.standardError = FileHandle.nullDevice
+                try process.run()
+                process.waitUntilExit()
+                return (process.terminationStatus, String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+            }
+
+            let missingUnit = try runPersist()
+            #expect(missingUnit.status == 0)
+            #expect(missingUnit.output.contains("SWARMHUB_SERVICE_MANUAL_RESTART"))
+
+            try FileManager.default.createDirectory(at: remote.unit.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "[Service]\nEnvironment=SWARMHUB_PORT=8787\n".write(to: remote.unit, atomically: true, encoding: .utf8)
+
+            let first = try runPersist()
+            #expect(first.status == 0)
+            #expect(HerdrRemoteSetup.persistRemoteHostProblem(in: first.output, remoteHost: "mybox.tail123.ts.net:8444", serverName: "VPS") == nil)
+            let dropIn = URL(fileURLWithPath: remote.unit.path + ".d/20-swarmhub-remote-hosts.conf")
+            let expectedDropIn = "[Service]\nEnvironment=SWARMHUB_REMOTE_HOSTS=existing.ts.net:8444,mybox.tail123.ts.net:8444\n"
+            #expect(try String(contentsOf: dropIn, encoding: .utf8) == expectedDropIn)
+
+            let second = try runPersist()
+            #expect(second.status == 0)
+            #expect(try String(contentsOf: dropIn, encoding: .utf8) == expectedDropIn, "re-running does not duplicate the host")
+
+            let recordedTrace = try String(contentsOf: trace, encoding: .utf8)
+            #expect(recordedTrace.contains("systemctl --user daemon-reload"))
+            #expect(recordedTrace.contains("systemctl --user restart swarmhub-herdr.service"))
+        }
+    }
 }

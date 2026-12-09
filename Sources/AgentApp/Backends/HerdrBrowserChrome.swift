@@ -36,6 +36,8 @@ struct BrowserChromeStatus: Decodable, Equatable, Sendable {
     let mode: BrowserMode
     /// The holder bot's id (nil: no bot holds the browser).
     let bot: String?
+    let botName: String?
+    let scopedPairing: Bool
     let paired: Paired?
     let connected: Bool
     let paused: Bool
@@ -49,13 +51,15 @@ struct BrowserChromeStatus: Decodable, Equatable, Sendable {
     let extensionId: String
 
     private enum CodingKeys: String, CodingKey {
-        case mode, bot, paired, connected, paused, attached, pairingRequest, unpauseAsked, addresses, extensionId
+        case mode, bot, botName, scopedPairing, paired, connected, paused, attached, pairingRequest, unpauseAsked, addresses, extensionId
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         mode = try c.decodeIfPresent(BrowserMode.self, forKey: .mode) ?? .box
         bot = try c.decodeIfPresent(String.self, forKey: .bot)
+        botName = try c.decodeIfPresent(String.self, forKey: .botName)
+        scopedPairing = try c.decodeIfPresent(Bool.self, forKey: .scopedPairing) ?? false
         paired = try c.decodeIfPresent(Paired.self, forKey: .paired)
         connected = try c.decodeIfPresent(Bool.self, forKey: .connected) ?? false
         paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
@@ -103,7 +107,14 @@ enum ChromePairing {
 enum ChromeExtensionFolder {
     enum Failure: LocalizedError, Equatable {
         case notBundled
-        var errorDescription: String? { "This copy of SwarmHub doesn’t include the Chrome extension." }
+        case missingManifest
+
+        var errorDescription: String? {
+            switch self {
+            case .notBundled: "This copy of SwarmHub doesn’t include the Chrome extension."
+            case .missingManifest: "The Chrome extension folder is missing manifest.json. Try installing it again."
+            }
+        }
     }
 
     static var destination: URL {
@@ -111,16 +122,22 @@ enum ChromeExtensionFolder {
             .appending(path: "SwarmHub/ChromeExtension", directoryHint: .isDirectory)
     }
 
+    static func hasManifest(in folder: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: folder.appending(path: "manifest.json").path,
+                                              isDirectory: &isDirectory) && !isDirectory.boolValue
+    }
+
     /// The bundled folder, found the way `BrowserBox.resource` finds the viewer files.
     static func bundled() -> URL? {
         BrowserBox.resourceRoots().map { $0.appending(path: "ChromeExtension", directoryHint: .isDirectory) }
-            .first { FileManager.default.fileExists(atPath: $0.appending(path: "manifest.json").path) }
+            .first { hasManifest(in: $0) }
     }
 
     /// Copies the bundled extension to Application Support (replacing an older copy) and returns that folder.
-    @discardableResult static func install() throws -> URL {
+    @discardableResult static func install(to target: URL = destination) throws -> URL {
         guard let source = bundled() else { throw Failure.notBundled }
-        return try install(from: source, to: destination)
+        return try install(from: source, to: target)
     }
 
     static func install(from source: URL, to target: URL) throws -> URL {
@@ -140,6 +157,9 @@ enum ChromeExtensionFolder {
         }
         return target
     }
+
+    /// Use the app's instructions even when an older copy of the extension is already on disk.
+    static let bundledSteps = bundled().flatMap { steps(in: $0) }
 
     /// The steps from the folder's `INSTALL.txt`, without its title line.
     static func steps(in folder: URL) -> String? {
@@ -174,10 +194,12 @@ extension HerdrClient {
         return try await chromeCall(request("/api/browser-chrome/mode", method: "POST", body: body))
     }
 
-    /// A one-time pairing code, valid for 10 minutes; it replaces any earlier one.
-    func browserChromeCode() async throws -> (code: String, expires: Date) {
+    /// A one-time code scoped to the current holder, with the expected holder on newer servers.
+    func browserChromeCode(bot: String? = nil) async throws -> (code: String, expires: Date) {
         struct Code: Decodable { let code: String; let expiresMs: Int64 }
-        let answer: Code = try await chromeCall(request("/api/browser-chrome/code", method: "POST", body: Data("{}".utf8)))
+        let fields = bot.map { ["bot": $0] } ?? [:]
+        let body = try JSONSerialization.data(withJSONObject: fields)
+        let answer: Code = try await chromeCall(request("/api/browser-chrome/code", method: "POST", body: body))
         return (answer.code, Date(timeIntervalSince1970: TimeInterval(answer.expiresMs) / 1000))
     }
 

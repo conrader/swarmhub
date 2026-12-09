@@ -1,6 +1,6 @@
 #!/bin/bash
-# Starts the private desktop of one browser box: Xvfb, Chrome, two x11vnc
-# (view-only :5900, control :5901) and the tool port :5902 (Playwright MCP over stdio).
+# Starts the private desktop of one browser box: TigerVNC Xvnc (display :1 + control :5901),
+# X0tigervnc (view-only :5900), Chrome, and the tool port :5902 (Playwright MCP over stdio).
 set -u
 
 # Konrad's own Chrome (`SWARMHUB_MODE=remote-chrome`, one `run -i` container per tool session): no desktop
@@ -38,6 +38,9 @@ LANGUAGE="${LANGUAGE//,/:}"
 export LANG="${SWARMHUB_LANG//-/_}.UTF-8"
 
 mkdir -p /tmp/.X11-unix "$HOME" 2>/dev/null || true
+if [ -d /files ]; then
+  ln -sfn /files "$HOME/Downloads" 2>/dev/null || true
+fi
 cookie="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 rm -f "$XAUTHORITY"
 xauth -f "$XAUTHORITY" add :1 . "$cookie"
@@ -46,13 +49,53 @@ pids=()
 cleanup() { kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null; exit 0; }
 trap cleanup TERM INT
 
-Xvfb :1 -nolisten tcp -screen 0 1280x800x24 -auth "$XAUTHORITY" &
+# Listen only on the box's address on the internal network, never on loopback, so
+# nothing running in Chrome can connect to the VNC and tool ports directly.
+BOX_IP="$(hostname -i | tr ' ' '\n' | grep -E '^[0-9]+\.' | head -1)"
+[ -n "$BOX_IP" ] || { echo "box-init: no IPv4 address" >&2; exit 1; }
+
+# TigerVNC Xvnc is both the isolated X11 server (:1) and the interactive control VNC server (:5901).
+# Native RFB ContinuousUpdates + Fence streaming avoids x11vnc's 1-frame-per-RTT lock-step cap and
+# LR_DIALUP throttling over high-latency WAN links, while eliminating Xvfb framebuffer scraping.
+Xvnc :1 -geometry 1280x800 -depth 24 -nolisten tcp -auth "$XAUTHORITY" \
+  -rfbport 5901 -interface "$BOX_IP" -UseIPv6=0 \
+  -SecurityTypes None -AlwaysShared=1 \
+  -AcceptCutText=1 -SendCutText=1 -SetPrimary=0 -SendPrimary=0 \
+  -FrameRate=60 -CompareFB=2 &
 pids+=($!)
 for _ in $(seq 1 600); do
   [ -S /tmp/.X11-unix/X1 ] && break
   sleep 0.1
 done
-[ -S /tmp/.X11-unix/X1 ] || { echo "box-init: Xvfb did not open its display within 60 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
+[ -S /tmp/.X11-unix/X1 ] || { echo "box-init: Xvnc did not open its display within 60 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
+
+# Start a minimal EWMH window manager (Openbox) before Chrome so Chrome's native UI bubbles
+# ("Save password?", "Update password", permission prompts, translate, autofill) and OAuth popups
+# stay raised above the maximized browser window, inside 1280x800, and accept clicks/Escape cleanly.
+# Openbox is started again whenever it exits so a transient WM crash does not kill the box via `wait -n`.
+run_openbox() {
+  local quick=0 started child=""
+  trap '[ -n "$child" ] && kill "$child" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT
+  while :; do
+    started=$SECONDS
+    openbox --config-file /opt/swarmhub/openbox-rc.xml &
+    child=$!
+    wait "$child"
+    echo "box-init: Openbox exited ($?), starting it again" >&2
+    if (( SECONDS - started < 10 )); then quick=$((quick + 1)); else quick=0; fi
+    if (( quick >= 5 )); then
+      echo "box-init: Openbox keeps exiting at start" >&2
+      exit 1
+    fi
+    sleep 0.5
+  done
+}
+run_openbox &
+pids+=($!)
+for _ in $(seq 1 50); do
+  xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id #' && break
+  sleep 0.1
+done
 
 CHROME_FLAGS=(
   --user-data-dir=/profile
@@ -84,22 +127,27 @@ CHROME_FLAGS=(
   --lang="$SWARMHUB_LANG"
   --accept-lang="$SWARMHUB_ACCEPT_LANGUAGES"
 )
-# The languages pages are told (navigator.languages, Accept-Language) live in the profile once it
-# exists, so they are written there before each start; Chrome keeps the rest of the file.
+# The languages pages are told (navigator.languages, Accept-Language) and the persistent /files
+# download/upload folder live in the profile once it exists, so they are written there before each start.
 set_languages() {
-  node - "$SWARMHUB_ACCEPT_LANGUAGES" <<'JS' || echo "box-init: could not set the profile's languages" >&2
+  node - "$SWARMHUB_ACCEPT_LANGUAGES" <<'JS' || echo "box-init: could not set the profile's preferences" >&2
 const fs = require("fs");
 const file = "/profile/Default/Preferences";
 let prefs = {};
 try { prefs = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { if (e.code !== "ENOENT") process.exit(1); }
 prefs.intl = { ...(prefs.intl || {}), accept_languages: process.argv[2], selected_languages: process.argv[2] };
+if (fs.existsSync("/files")) {
+  prefs.download = { ...(prefs.download || {}), default_directory: "/files", prompt_for_download: false };
+  prefs.savefile = { ...(prefs.savefile || {}), default_directory: "/files" };
+  prefs.selectfile = { ...(prefs.selectfile || {}), last_directory: "/files" };
+}
 fs.mkdirSync("/profile/Default", { recursive: true });
 fs.writeFileSync(file + ".swarmhub", JSON.stringify(prefs));
 fs.renameSync(file + ".swarmhub", file);
 JS
 }
 # Chrome is started again whenever it exits, so a crash costs the agent one call, not the box:
-# Xvfb, VNC and the tool port stay up and Playwright reconnects to the new Chrome. (Chrome 158
+# Xvnc, VNC and the tool port stay up and Playwright reconnects to the new Chrome. (Chrome 158
 # crashes, for one, on a policy-blocked chrome:// page opened while an error page is still
 # committing.) Five exits in a row, each within 10 s of its start, end the box instead.
 run_chrome() {
@@ -125,10 +173,6 @@ run_chrome() {
 run_chrome &
 pids+=($!)
 
-# Listen only on the box's address on the internal network, never on loopback, so
-# nothing running in Chrome can connect to the VNC and tool ports directly.
-BOX_IP="$(hostname -i | tr ' ' '\n' | grep -E '^[0-9]+\.' | head -1)"
-[ -n "$BOX_IP" ] || { echo "box-init: no IPv4 address" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
 DOOR_IP=""
 for _ in $(seq 1 240); do
   DOOR_IP="$(getent ahostsv4 door | awk 'NR==1{print $1}')"
@@ -137,14 +181,12 @@ for _ in $(seq 1 240); do
 done
 [ -n "$DOOR_IP" ] || { echo "box-init: cannot resolve door" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
 
-vnc() { # port, extra flags...
-  local port="$1"; shift
-  x11vnc -display :1 -auth "$XAUTHORITY" -rfbport "$port" -listen "$BOX_IP" -noipv6 -forever -shared \
-    -nopw -novncconnect -noremote -nocmds -nolookup -nosel "$@" &
-  pids+=($!)
-}
-vnc 5900 -input "" -viewonly
-vnc 5901 -input KMB
+# View-only VNC server (:5900) enforces input rejection inside the box and stays idle when unwatched.
+X0tigervnc -display :1 -rfbport 5900 -interface "$BOX_IP" -UseIPv6=0 \
+  -SecurityTypes None -AlwaysShared=1 \
+  -AcceptKeyEvents=0 -AcceptPointerEvents=0 \
+  -FrameRate=30 &
+pids+=($!)
 
 # The tool port opens only once Chrome answers on its DevTools port: the bridge counts the box as
 # started when the tool port answers, and a first call before Chrome listens would fail.
@@ -155,10 +197,21 @@ for _ in $(seq 1 1200); do
 done
 [ -n "$chrome_up" ] || { echo "box-init: Chrome did not open its DevTools port within 120 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
 
+# Start the local CDP visual overlay & blind saved-login proxy (127.0.0.1:9223 -> 9222, control :9224).
+node --no-warnings /opt/swarmhub/cdp-visual.mjs &
+pids+=($!)
+visual_up=""
+for _ in $(seq 1 100); do
+  (exec 3<>/dev/tcp/127.0.0.1/9223) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/9224) 2>/dev/null && { visual_up=1; break; }
+  sleep 0.1
+done
+[ -n "$visual_up" ] || { echo "box-init: cdp-visual did not open its ports within 10 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
+
 socat TCP-LISTEN:5902,bind="$BOX_IP",range="$DOOR_IP"/32,fork,reuseaddr \
-  EXEC:"/usr/local/bin/playwright-mcp --caps vision --cdp-endpoint http\://127.0.0.1\:9222" &  # socat needs ':' escaped
-# `--caps vision` adds the mouse tools, browser_mouse_wheel among them: it scrolls the panel under the
-# mouse (a sidebar menu), which no other tool does.
+  EXEC:"node --no-warnings /opt/swarmhub/mcp-proxy.mjs" &
+# mcp-proxy wraps `playwright-mcp --caps vision --cdp-endpoint http://127.0.0.1:9223` and adds
+# `browser_fill_saved_login`, `browser_narrate`, `browser_list_files`, `browser_screen_snapshot`,
+# and `browser_chrome_ui_action`. `--caps vision` adds the mouse tools, browser_mouse_wheel among them.
 pids+=($!)
 
 wait -n

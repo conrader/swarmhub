@@ -1,0 +1,145 @@
+import Network
+import XCTest
+
+/// A loopback-only read fixture. The app uses its normal directory, navigation and polling code.
+private final class ChatServer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "chat.ui.fixture")
+    private let listener: NWListener
+    private var revision = 0
+
+    init() throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
+    }
+
+    func start() throws -> UInt16 {
+        let ready = XCTestExpectation(description: "Loopback fixture listening")
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.fulfill() }
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { connection.cancel(); return }
+            connection.start(queue: queue)
+            respond(to: connection)
+        }
+        listener.start(queue: queue)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed)
+        return try XCTUnwrap(listener.port?.rawValue)
+    }
+
+    func update(to value: Int) { queue.sync { revision = value } }
+    func stop() { listener.cancel() }
+
+    private func respond(to connection: NWConnection, prefix: Data = Data()) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, complete, error in
+            guard let data, error == nil else { connection.cancel(); return }
+            let request = prefix + data
+            guard let end = request.range(of: Data("\r\n".utf8)) else {
+                if complete || request.count > 16384 { connection.cancel() }
+                else { self.respond(to: connection, prefix: request) }
+                return
+            }
+            let parts = String(decoding: request[..<end.lowerBound], as: UTF8.self).split(separator: " ")
+            let response = parts.count == 3 && parts[0] == "GET" ? self.answer(String(parts[1])) : [:]
+            let body = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            connection.send(content: Data(headers.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
+        }
+    }
+
+    private func answer(_ path: String) -> [String: Any] {
+        let names = ["Alpha", "Beta"]
+        if path == "/api/bots" {
+            return ["bots": names.map { ["id": $0, "name": $0, "agent_name": $0, "main": false, "template": "", "model": "", "instructions": "", "projects": [], "unread": 0, "read_through": 0] as [String: Any] }]
+        }
+        if path.hasPrefix("/api/workspace") {
+            return ["core": "fixture", "agents": names.map { ["address": $0, "name": $0, "state": "live", "created_ms": 1] as [String: Any] }, "templates": []]
+        }
+        if path.hasPrefix("/api/history/") {
+            let beta = path.contains("/Beta/")
+            let older = path.contains("before=")
+            let ids = older ? 1...20 : (beta ? 1...51 : 21...(revision >= 1 ? 51 : 50))
+            return ["items": ids.map { id in
+                var text = "\(beta ? "Beta" : "Alpha") row \(id)"
+                if !beta, revision >= 1, (21...50).contains(id) { text += "!" }
+                if !beta, revision >= 2, id == 51 {
+                    text = String(repeating: "Growing reply\n", count: 120) + "\n# Stream end"
+                }
+                return ["id": id, "kind": "reply", "text": text, "at_ms": id, "state": "sent"] as [String: Any]
+            }, "before": older || beta ? NSNull() as Any : 21]
+        }
+        if path.hasPrefix("/api/bots/history") { return ["items": [], "more": false] }
+        if path.hasPrefix("/api/approvals") { return ["pending": []] }
+        return [:]
+    }
+}
+
+final class ChatNavigationTests: XCTestCase {
+    @MainActor func testReadingPagingJumpAndSwitchingBots() throws {
+        continueAfterFailure = false
+        let server = try ChatServer()
+        defer { server.stop() }
+        let port = try server.start()
+        let app = XCUIApplication()
+        app.launchArguments = ["-ServerAddress", "http://127.0.0.1:\(port)", "-ServerToken", "fixture"]
+        app.launch()
+        defer { app.terminate() }
+        func visible(_ element: XCUIElement) {
+            XCTAssertTrue(element.wait(for: \.isHittable, toEqual: true, timeout: 12), "\(element) should be visible")
+        }
+        func open(_ name: String) {
+            let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", name)).firstMatch
+            visible(row)
+            row.tap()
+        }
+
+        open("Alpha")
+        visible(app.staticTexts["Alpha row 50"])
+        let scroll = app.scrollViews.firstMatch
+        scroll.swipeDown(velocity: .slow)
+        let jump = app.buttons["chat.jumpToNewest"]
+        visible(jump)
+        let bounds = scroll.frame
+        func rows(in node: XCUIElementSnapshot) -> [XCUIElementSnapshot] {
+            if node.elementType == .staticText, node.label.hasPrefix("Alpha row"),
+               bounds.contains(CGPoint(x: node.frame.midX, y: node.frame.midY)) { return [node] }
+            return node.children.flatMap { rows(in: $0) }
+        }
+        let anchor = try XCTUnwrap(try rows(in: scroll.snapshot()).min {
+            abs($0.frame.midY - bounds.midY) < abs($1.frame.midY - bounds.midY)
+        })
+        let initialY = anchor.frame.minY
+        let updated = app.staticTexts[anchor.label + "!"]
+        server.update(to: 1)
+        visible(updated)
+        let arrivalDelta = updated.frame.minY - initialY
+        print("Reading row displacement after arrival: \(arrivalDelta) pt")
+        XCTAssertLessThan(abs(arrivalDelta), 8, "An arrival moved the row being read")
+
+        jump.tap()
+        visible(app.staticTexts["Alpha row 51"])
+        server.update(to: 2)
+        visible(app.staticTexts["Stream end"])
+        let earlier = app.buttons["Earlier messages"]
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.032)).tap()
+        if !earlier.wait(for: \.isHittable, toEqual: true, timeout: 3) {
+            for _ in 0..<20 where !earlier.isHittable { scroll.swipeDown(velocity: .fast) }
+        }
+        visible(earlier)
+        let first = app.staticTexts["Alpha row 21!"]
+        visible(first)
+        let firstY = first.frame.minY
+        earlier.tap()
+        XCTAssertTrue(earlier.waitForNonExistence(timeout: 8))
+        visible(first)
+        let pageDelta = first.frame.minY - firstY
+        print("Reading row displacement after paging: \(pageDelta) pt")
+        XCTAssertLessThan(abs(pageDelta), 8, "Paging moved the first previously visible row")
+
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        open("Beta")
+        visible(app.staticTexts["Beta row 51"])
+        XCTAssertFalse(jump.isHittable)
+    }
+}

@@ -57,7 +57,8 @@ extension HerdrClient {
                 switch status?.state {
                 case "working": "Working"
                 case "blocked": "Waiting for an answer in its terminal"
-                case "error": "Reported an error"
+                case "error":
+                    if let detail = HerdrTurnStatus.cleanDetail(status?.msg) { "Reported an error: \(detail)" } else { "Reported an error" }
                 case "done": "Finishing"
                 default: "Starting"
                 }
@@ -140,7 +141,7 @@ extension HerdrClient {
         var opencodeThreads: [NativeThread]? = nil
         var geminiThreads: [NativeThread]? = nil
         var nativeThreads: [NativeThread] { [codexThreads, claudeThreads, opencodeThreads, geminiThreads].compactMap { $0 }.flatMap { $0 } }
-        var hasSidebarSessions: Bool { !nativeThreads.isEmpty || !sidebarSessions.isEmpty }
+        var hasSidebarSessions: Bool { !nativeThreads.isEmpty || !helpers.isEmpty || lastResult != nil || !(recentSessions?.isEmpty ?? true) }
 
         var lastResult: Helper? = nil
         var recentSessions: [Helper]? = nil
@@ -301,18 +302,13 @@ enum HerdrHelperNote {
     static let difficulties = ["easy", "medium", "hard"]
 
     static let text = """
-        Delegate a self-contained task in your shell:
-        swarmhub-herdr helper start --difficulty \(difficulties.joined(separator: "|")) [--name NAME] [--here] "TASK"
+        Delegate a self-contained task in your shell (offload any >30s work — coding, builds/tests, audits, multi-file edits, deep research — via SwarmHub helpers, not detached shell scripts, so live steps and steering show in the sidebar and main chat stays fast):
+        swarmhub-herdr helper start --difficulty \(difficulties.joined(separator: "|")) [--name NAME] [--dir PATH|--here] [--worktree[=BRANCH]] [--after "NEXT STEP"] "TASK"
 
-        \(marker) starts, its result appears in chat. If you owe the user another step, before ending your turn use the \
-        start receipt’s exact `helper after NAME "NEXT STEP"` command. On older workspaces, plan a check-in. \
-        Acknowledge the handoff and leave chat available. Use `helper wait NAME` for foreground work. \
-        `helper list` lists helpers, `helper read NAME` reads the result, `helper send NAME "TEXT"` assigns more work, \
-        and `helper stop NAME` ends it. Include the context the helper needs in TASK. Use --here to share your working directory.
+        \(marker) starts, its result appears in chat. Pass `--after "NEXT STEP"` on `helper start` (or run `helper after NAME "NEXT STEP"` before ending your turn), then end your main turn immediately and leave chat available. Avoid `helper wait NAME` in main chat (it caps at 20–30s and blocks the user). \
+        `helper list` lists helpers, `helper read NAME` reads the result, `helper send NAME "TEXT"` assigns more work, and `helper stop NAME` ends it. Include the context the helper needs in TASK. Use `--worktree` for code changes.
         Choose easy for small mechanical edits, medium for normal features and fixes, hard for design-heavy or risky work. \
-        The server uses the person's helper model choice for this bot or its default for the difficulty. It limits concurrent helpers \
-        and stops a helper a short while after it has answered. Check the saved answer before relying on it.
-        Run parallel or background tasks via SwarmHub helpers (not detached shell scripts) so live steps and steering show in the sidebar.
+        The server uses the person's helper model choice for this bot or its default for the difficulty. It limits concurrent helpers and stops a helper a short while after it has answered. Check the saved answer before relying on it.
         If an optional helper is unavailable, continue authorized work directly. Ask for a decision only when it blocks the user’s objective.
         """
 }
@@ -329,12 +325,16 @@ struct HerdrHelperPolicy: Decodable, Sendable, Equatable {
     /// refuses a field it does not know.
     var stopUnansweredAfterSeconds: Int? = nil
     var difficulties: [String: Tier]
+    var review: Tier? = nil
 
     /// The `POST` body, in the bridge's own field names.
     var body: [String: Any] {
         var body: [String: Any] = ["max_running": maxRunning, "stop_after_seconds": stopAfterSeconds,
                                    "difficulties": difficulties.mapValues { ["template": $0.template, "model": $0.model] }]
         body["stop_unanswered_after_seconds"] = stopUnansweredAfterSeconds
+        if let review {
+            body["review"] = ["template": review.template, "model": review.model]
+        }
         return body
     }
 }
@@ -362,7 +362,7 @@ extension HerdrClient {
 struct HerdrHelperPolicyDraft: Equatable, Sendable {
     /// Per difficulty; a difficulty with no template is not allowed.
     var tiers: [String: HerdrHelperPolicy.Tier] = [:]
-    var maxRunning = 3
+    var maxRunning = 6
     var stopAfterSeconds = 60
     /// How long a helper may go without answering; nil when the server has no such setting (an older workspace).
     var stopUnansweredSeconds: Int? = nil
@@ -437,6 +437,10 @@ extension HerdrClient {
         }
         let choice: HerdrHelperPolicy.Tier?
         let autoMode: Bool
+        struct ReviewedRole: Codable, Hashable, Sendable {
+            let bot, template, program, core, commandSha256: String
+        }
+        var reviewedRole: ReviewedRole? = nil
         var reviewEveryTool: Bool? = nil
         var documentReadOnly: Bool? = nil
         var sessionCapCents: Int? = nil
@@ -482,6 +486,25 @@ extension HerdrClient {
 
     func setToolReview(_ enabled: Bool, for bot: UUID, existingAgents: [String] = []) async throws -> BotAgentSettings {
         try await post("/api/bot-agent-settings/\(bot.uuidString.lowercased())", ["review_every_tool": enabled, "existing_agents": existingAgents])
+    }
+
+    func confirmToolReview(_ role: BotAgentSettings.ReviewedRole) async throws {
+        let expected = ["bot": role.bot, "template": role.template, "program": role.program,
+                        "core": role.core, "command_sha256": role.commandSha256]
+        let saved: BotAgentSettings = try await post("/api/bot-agent-settings/\(role.bot)", ["review_every_tool": true, "expected_role": expected])
+        guard saved.reviewEveryTool == true, !saved.autoMode, saved.reviewedRole == role else {
+            throw BackendError.unavailable("The workspace did not confirm per-tool approval for this bot and template.")
+        }
+    }
+
+    func registerReviewedBot(_ role: BotAgentSettings.ReviewedRole, name: String, agentName: String) async throws {
+        struct Answer: Decodable { let bot: TeamMember; let reviewedRole: BotAgentSettings.ReviewedRole }
+        let answer: Answer = try await post("/api/bots/\(role.bot)", [
+            "name": name, "agent_name": agentName, "template": role.template, "expected_tool_review": true,
+        ])
+        guard answer.reviewedRole == role, answer.bot.id == role.bot, answer.bot.template == role.template, answer.bot.agentName == agentName else {
+            throw BackendError.unavailable("The workspace did not acknowledge the approved bot registration.")
+        }
     }
 
     func setAutonomy(_ level: String, for bot: UUID) async throws -> BotAgentSettings {

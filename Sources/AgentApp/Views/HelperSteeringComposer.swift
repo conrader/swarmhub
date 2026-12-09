@@ -1,12 +1,32 @@
+import Combine
 import SwiftUI
 
 struct HelperSteeringComposer: View {
-    @EnvironmentObject private var store: AppStore
+    let draft: HelperSteeringDraft
+    let chatID: UUID
+    let jump: JumpToLatestButton
+
+    var body: some View {
+        StoreAware { relay in
+            HelperSteeringComposerBody(store: relay.store, draft: draft, chatID: chatID, jump: jump)
+        }
+    }
+}
+
+private struct HelperSteeringComposerBody: View {
+    let store: AppStore
     @ObservedObject var draft: HelperSteeringDraft
     let chatID: UUID
     let jump: JumpToLatestButton
     @FocusState private var focused: Bool
     @State private var rejected = false
+
+    private var focusBinding: some View {
+        ComposerFocusListener(chatID: chatID, signal: store.composerFocusSignal) {
+            focused = true
+            store.composerFocus = nil
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -33,11 +53,7 @@ struct HelperSteeringComposer: View {
         }.padding(12).background(AppColor.card, in: RoundedRectangle(cornerRadius: 12))
             .padding(.horizontal, 18).padding(.vertical, 8).frame(maxWidth: 768)
             .onAppear { focused = true }
-            .task(id: store.composerFocus) {
-                guard store.composerFocus == chatID else { return }
-                focused = true
-                store.composerFocus = nil
-            }
+            .background(focusBinding)
     }
 
     private func submit() { rejected = !store.submitHelperSteering(in: chatID) }
@@ -63,5 +79,97 @@ struct HelperGuidanceCard: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).inspectorCard()
             }
         }
+    }
+}
+
+/// Observes composer focus requests for one chat via Combine so hidden pooled slots never invalidate
+/// SwiftUI view graphs on unrelated focus changes and revealed slots never miss a focus request if
+/// SwiftUI `.task(id:)` / `.onChange` were skipped across freeze/hide transitions.
+struct ComposerFocusListener: View {
+    @MainActor private final class Observer: ObservableObject {
+        private var chatID: UUID?
+        private weak var signal: ComposerFocusSignal?
+        private weak var activeBox: PooledHostActiveBox?
+        private var envHostActive = true
+        private var onMatch: () -> Void = {}
+        private var cancellable: AnyCancellable?
+        private var lastMatchedRevision: UInt64?
+
+        private var isHostActive: Bool { activeBox?.isActive ?? envHostActive }
+
+        func configure(
+            chatID: UUID,
+            signal: ComposerFocusSignal,
+            activeBox: PooledHostActiveBox?,
+            envHostActive: Bool,
+            onMatch: @escaping () -> Void
+        ) {
+            let signalChanged = self.signal !== signal
+            self.chatID = chatID
+            self.signal = signal
+            self.activeBox = activeBox
+            self.envHostActive = envHostActive
+            self.onMatch = onMatch
+
+            if signalChanged {
+                cancellable = signal.requests.sink { [weak self] targetID in
+                    self?.handleRequest(targetID)
+                }
+            }
+            scheduleSyncIfPending()
+        }
+
+        func handleHostActiveChanged(_ active: Bool) {
+            guard active else { return }
+            syncIfPending()
+        }
+
+        private func handleRequest(_ targetID: UUID) {
+            guard targetID == chatID, isHostActive, let signal else { return }
+            lastMatchedRevision = signal.revision
+            onMatch()
+        }
+
+        private func scheduleSyncIfPending() {
+            guard isHostActive,
+                  let signal,
+                  signal.target == chatID,
+                  lastMatchedRevision != signal.revision else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.syncIfPending()
+            }
+        }
+
+        func syncIfPending() {
+            guard isHostActive,
+                  let signal,
+                  signal.target == chatID,
+                  lastMatchedRevision != signal.revision else { return }
+            lastMatchedRevision = signal.revision
+            onMatch()
+        }
+    }
+
+    let chatID: UUID
+    let signal: ComposerFocusSignal
+    let onMatch: () -> Void
+    @Environment(\.pooledHostActive) private var envHostActive
+    @Environment(\.pooledHostActiveBox) private var activeBox
+    @StateObject private var observer = Observer()
+
+    var body: some View {
+        let active = activeBox?.isActive ?? envHostActive
+        let _ = observer.configure(
+            chatID: chatID,
+            signal: signal,
+            activeBox: activeBox,
+            envHostActive: envHostActive,
+            onMatch: onMatch
+        )
+        Color.clear
+            .onAppear { observer.syncIfPending() }
+            .onChange(of: active) { _, next in
+                observer.handleHostActiveChanged(next)
+            }
     }
 }

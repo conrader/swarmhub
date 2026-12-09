@@ -14,6 +14,21 @@
   const status = get("desktop-status");
   const watch = get("desktop-watch");
   const control = get("desktop-control");
+  if (!document.getElementById("desktop-ripple-style")) {
+    const style = document.createElement("style");
+    style.id = "desktop-ripple-style";
+    style.textContent = `.desktop-click-ripple{position:fixed;top:0;left:0;width:14px;height:14px;margin:-7px 0 0 -7px;border-radius:9999px;border:2px solid #38bdf8;background:rgba(56,189,248,.22);pointer-events:none;z-index:99999;animation:desktop-ripple 420ms cubic-bezier(.16,1,.3,1) forwards}.desktop-click-ripple.right{border-color:#f59e0b;background:rgba(245,158,11,.22)}@keyframes desktop-ripple{0%{transform:translate3d(var(--x),var(--y),0) scale(.55);opacity:.95}100%{transform:translate3d(var(--x),var(--y),0) scale(3.1);opacity:0}}`;
+    document.head.append(style);
+  }
+  screen.addEventListener("pointerdown", (e) => {
+    if (!stream || stream.viewOnly) return;
+    const ring = document.createElement("span");
+    ring.className = e.button === 2 ? "desktop-click-ripple right" : "desktop-click-ripple";
+    ring.style.setProperty("--x", `${e.clientX}px`);
+    ring.style.setProperty("--y", `${e.clientY}px`);
+    dialog.append(ring);
+    setTimeout(() => ring.remove(), 460);
+  }, { passive: true });
   let current = null;
   let previous = "";
   let checked = 0;
@@ -103,6 +118,8 @@
       rfb.scaleViewport = true;
       rfb.resizeSession = false;
       rfb.focusOnClick = takeover;
+      rfb.qualityLevel = 5;
+      rfb.compressionLevel = 1;
       rfb.addEventListener("connect", () => {
         if (!attached()) return;
         control.hidden = takeover;

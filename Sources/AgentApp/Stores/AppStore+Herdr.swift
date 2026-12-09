@@ -99,6 +99,7 @@ extension AppStore {
 
     func setHerdrToken(_ token: String, for server: HerdrServer) {
         keyStore.setKey(token.trimmingCharacters(in: .whitespacesAndNewlines), for: server.keyAccount)
+        teamSynced[server.id] = nil
     }
 
     /// A client for one server. `token` is one typed but not saved yet (the setup window's Test). A server reached
@@ -116,6 +117,7 @@ extension AppStore {
             client = HerdrClient(baseURL: forwardedURL, token: token)
             client.forwardedHost = "127.0.0.1:\(server.port)"
             client.prepare = { try await tunnels.ensure(server, avoiding: reserved) }
+            client.recover = { try await tunnels.recover(server, avoiding: reserved) }
         } else {
             client = HerdrClient(baseURL: baseURL, token: token)
         }
@@ -262,6 +264,8 @@ extension AppStore {
     func herdrBackend(for bot: Bot) throws -> HerdrBackend {
         let liveServer = herdrServer(for: bot)
         var client = try herdrClient(for: liveServer)
+        client.expectsToolReview = bot.requiresToolReview == true
+        client.expectedReviewedRole = bot.reviewedRole
         client.expectsDocumentReview = bot.documentReadOnly
         client.expectedSessionCapCents = bot.sessionCapCents
         var backend = HerdrBackend(client: client, botName: bot.name, botID: bot.id, agentName: bot.herdrAgentName, template: herdrTemplate(for: bot), model: herdrModel(for: bot), instructions: bot.outboundPersona)
@@ -417,6 +421,9 @@ extension AppStore {
         let workspace = try await backend.client.workspace()
         let agent = backend.client.liveAgent(named: backend.agentName, in: workspace)
         guard let agent else { return false }
+        guard workspace.supportsRelaunchPreservingHandoffs else {
+            throw BackendError.unavailable("Update the workspace server before restarting this agent so open hand-offs are preserved.")
+        }
         // A restart, not a stop: the bot's open hand-offs stay open and go to its next session.
         try await backend.client.end(agent.ref, relaunch: true)
         herdrReadiness[bot.id] = nil

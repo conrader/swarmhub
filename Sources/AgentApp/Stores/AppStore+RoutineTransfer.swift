@@ -74,7 +74,8 @@ extension AppStore {
     }
 
     func stageRoutines(_ record: HerdrServerMoveRecord, workspace: HerdrClient.Workspace,
-                       destination: HerdrClient.Workspace) async throws -> [RoutineMoveReceipt] {
+                       destination: HerdrClient.Workspace,
+                       reviewedBindings: [UUID: HerdrClient.BotAgentSettings.ReviewedRole] = [:]) async throws -> [RoutineMoveReceipt] {
         let origin = try herdrClient(for: record.source), recipient = try herdrClient(for: record.destination)
         guard let core = workspace.core, let destinationCore = destination.core else { throw HerdrMoveError.serversChanged }
         let routines = try await origin.routines().filter { $0.state != .archived && $0.core == core }
@@ -107,6 +108,12 @@ extension AppStore {
                 throw BackendError.unavailable("A destination bot has a matching session identifier. Its routines could not be safely bound.")
             }
             var sessionClient = recipient
+            if let binding = reviewedBindings[change.botID] {
+                guard binding.core == destinationCore else { throw HerdrMoveError.serversChanged }
+                try await recipient.registerReviewedBot(binding, name: change.name, agentName: name)
+                sessionClient.expectedReviewedRole = binding
+            }
+            sessionClient.expectsToolReview = bots.first { $0.id == change.botID }?.requiresToolReview == true
             sessionClient.expectsDocumentReview = bots.first { $0.id == change.botID }?.documentReadOnly == true
             sessionClient.expectedSessionCapCents = bots.first { $0.id == change.botID }?.sessionCapCents
             let warmed = try await sessionClient.warm(name: name, template: change.after.template,

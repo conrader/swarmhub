@@ -1,6 +1,6 @@
 //! Projects: named folders on the other machines Herdr Core reaches (`machines`), and which agents may use them.
 //!
-//! The registry is two tables in the journal. An app keeps it through `/api/projects` and says per agent which
+//! An app keeps the registry through `/api/projects` and says per agent which
 //! projects that agent may use: at launch (`projects` in `POST /api/agents`) and afterwards
 //! (`/api/agents/{address}/{created_ms}/projects`). A helper uses the projects of the agent that started it.
 //!
@@ -53,6 +53,9 @@ pub(crate) const LAUNCH_SHAPE: &str =
     "For projects, send the ids of up to 64 projects that exist. Load the projects again.";
 const NOTE_CHARS: usize = 500;
 const MAX_GRANTS: usize = 64;
+/// Leave the legacy sequential ID range below new allocations. An offline client may
+/// still hold a legacy ID that was removed before the server could record its retirement.
+const LAST_LEGACY_PROJECT_ID: i64 = u32::MAX as i64;
 /// How long a machine may take to say whether a folder exists.
 const CHECK_SECONDS: u64 = 20;
 
@@ -80,6 +83,7 @@ pub(crate) struct Project {
     folder: String,
     note: String,
     created_ms: i64,
+    auto_approve_trusted_bots: bool,
 }
 
 impl Project {
@@ -141,6 +145,14 @@ fn inside(path: &str) -> bool {
 
 // ---- The registry.
 
+fn has_auto_approve_column(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name = 'auto_approve_trusted_bots')",
+        [],
+        |r| r.get(0),
+    )
+}
+
 fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
         id: row.get(0)?,
@@ -149,20 +161,29 @@ fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         folder: row.get(3)?,
         note: row.get(4)?,
         created_ms: row.get(5)?,
+        auto_approve_trusted_bots: row.get::<_, i64>(6)? != 0,
     })
 }
 
-const COLUMNS: &str = "p.id,p.name,p.machine,p.folder,p.note,p.created_ms";
+fn columns(db: &Connection) -> rusqlite::Result<&'static str> {
+    if has_auto_approve_column(db)? {
+        Ok("p.id,p.name,p.machine,p.folder,p.note,p.created_ms,p.auto_approve_trusted_bots")
+    } else {
+        Ok("p.id,p.name,p.machine,p.folder,p.note,p.created_ms,0")
+    }
+}
 
 fn all(db: &Connection) -> rusqlite::Result<Vec<Project>> {
-    db.prepare(&format!("SELECT {COLUMNS} FROM projects p ORDER BY p.name"))?
+    let cols = columns(db)?;
+    db.prepare(&format!("SELECT {cols} FROM projects p ORDER BY p.name"))?
         .query_map([], read)?
         .collect()
 }
 
 pub(crate) fn one(db: &Connection, id: i64) -> rusqlite::Result<Option<Project>> {
+    let cols = columns(db)?;
     db.query_row(
-        &format!("SELECT {COLUMNS} FROM projects p WHERE p.id=?1"),
+        &format!("SELECT {cols} FROM projects p WHERE p.id=?1"),
         [id],
         read,
     )
@@ -171,8 +192,9 @@ pub(crate) fn one(db: &Connection, id: i64) -> rusqlite::Result<Option<Project>>
 
 /// The projects the agent with this launch key may use. A helper has those of the agent that started it.
 fn granted(db: &Connection, key: &str) -> rusqlite::Result<Vec<Project>> {
+    let cols = columns(db)?;
     db.prepare(&format!(
-        "SELECT {COLUMNS} FROM projects p JOIN agent_projects a ON a.project=p.id
+        "SELECT {cols} FROM projects p JOIN agent_projects a ON a.project=p.id
          WHERE a.launch_key=COALESCE(
             (SELECT h.parent_key FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1), ?1)
          ORDER BY p.name"
@@ -223,18 +245,25 @@ fn is_helper(db: &Connection, key: &str) -> rusqlite::Result<bool> {
 /// project.
 fn grant(db: &mut Connection, key: &str, ids: &[i64]) -> rusqlite::Result<bool> {
     let change = db.transaction()?;
-    change.execute("DELETE FROM agent_projects WHERE launch_key=?1", [key])?;
+    if !replace_grants(&change, key, ids)? {
+        return Ok(false);
+    }
+    change.commit()?;
+    Ok(true)
+}
+
+fn replace_grants(db: &Connection, key: &str, ids: &[i64]) -> rusqlite::Result<bool> {
+    db.execute("DELETE FROM agent_projects WHERE launch_key=?1", [key])?;
     for id in ids {
-        let known = change.execute(
+        let known = db.execute(
             "INSERT OR IGNORE INTO agent_projects (launch_key, project)
              SELECT ?1, id FROM projects WHERE id=?2",
             params![key, id],
         )?;
-        if known == 0 && one(&change, *id)?.is_none() {
+        if known == 0 && one(db, *id)?.is_none() {
             return Ok(false);
         }
     }
-    change.commit()?;
     Ok(true)
 }
 
@@ -273,9 +302,30 @@ pub(crate) fn wanted(history: &History, ids: &[i64]) -> Result<Option<Vec<Projec
     Ok(Some(projects))
 }
 
-/// Records the projects of a launch that is about to start.
+#[cfg(test)]
 pub(crate) fn grant_launch(history: &History, key: &str, ids: &[i64]) -> Result<bool, StoreError> {
     Ok(grant(&mut *history.db()?, key, ids)?)
+}
+
+/// Bind a prepared launch to the projects read when composing its first task.
+pub(crate) fn grant_prepared_launch(
+    history: &History,
+    key: &str,
+    projects: &[Project],
+) -> Result<bool, StoreError> {
+    let mut db = history.db()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for selected in projects {
+        if one(&tx, selected.id)?.is_none_or(|p| p.created_ms != selected.created_ms) {
+            return Ok(false);
+        }
+    }
+    let ids: Vec<_> = projects.iter().map(Project::id).collect();
+    if !replace_grants(&tx, key, &ids)? {
+        return Ok(false);
+    }
+    tx.commit()?;
+    Ok(true)
 }
 
 /// One sentence for a new agent's first task: which projects it has and where to learn the rest.
@@ -480,6 +530,8 @@ async fn add(State(w): State<Workspace>, body: Bytes) -> Response {
         folder: String,
         #[serde(default)]
         note: String,
+        #[serde(default)]
+        auto_approve_trusted_bots: bool,
     }
     let added = async {
         let wanted: Wanted = serde_json::from_slice(&body).map_err(|_| invalid(ADD_SHAPE))?;
@@ -490,36 +542,36 @@ async fn add(State(w): State<Workspace>, body: Bytes) -> Response {
             folder: wanted.folder,
             note: wanted.note.trim().to_owned(),
             created_ms: now(),
+            auto_approve_trusted_bots: wanted.auto_approve_trusted_bots,
         };
         checked(&project, ADD_SHAPE)?;
         check_folder(&w, &project.machine, &project.folder).await?;
-        let saved = w
-            .history
-            .db()
-            .map_err(storage)?
-            .query_row(
-                &format!(
-                    "INSERT INTO projects (name, machine, folder, note, created_ms)
-                     SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM projects WHERE name=?1)
-                     RETURNING {}",
-                    COLUMNS.replace("p.", "")
-                ),
-                params![
-                    project.name,
-                    project.machine,
-                    project.folder,
-                    project.note,
-                    project.created_ms
-                ],
-                read,
-            )
-            .optional()
+        let saved = insert_project(&*w.history.db().map_err(storage)?, &project)
             .map_err(storage)?
             .ok_or_else(|| name_taken(&project.name))?;
         let project = shown(&w, vec![saved]).await.remove(0);
         Ok((StatusCode::CREATED, Json(json!({ "project": project }))).into_response())
     };
     answered(added.await)
+}
+
+fn insert_project(db: &Connection, project: &Project) -> rusqlite::Result<Option<Project>> {
+    db.query_row(
+        "WITH RECURSIVE candidate(id) AS (
+           SELECT max(?6, coalesce((SELECT max(id) FROM projects),0),
+                          coalesce((SELECT max(id) FROM retired_project_ids WHERE was_project=1),0))+1
+           UNION ALL
+           SELECT id+1 FROM candidate WHERE EXISTS (SELECT 1 FROM retired_project_ids reserved WHERE reserved.id=candidate.id)
+         )
+         INSERT INTO projects (id, name, machine, folder, note, created_ms, auto_approve_trusted_bots)
+         SELECT id, ?1, ?2, ?3, ?4, ?5, ?7 FROM candidate
+         WHERE NOT EXISTS (SELECT 1 FROM projects WHERE name=?1)
+           AND NOT EXISTS (SELECT 1 FROM retired_project_ids reserved WHERE reserved.id=candidate.id)
+         RETURNING id,name,machine,folder,note,created_ms,auto_approve_trusted_bots",
+        params![project.name, project.machine, project.folder, project.note, project.created_ms, LAST_LEGACY_PROJECT_ID, i64::from(project.auto_approve_trusted_bots)],
+        read,
+    )
+    .optional()
 }
 
 async fn change(State(w): State<Workspace>, Path(id): Path<i64>, body: Bytes) -> Response {
@@ -530,6 +582,7 @@ async fn change(State(w): State<Workspace>, Path(id): Path<i64>, body: Bytes) ->
         machine: Option<String>,
         folder: Option<String>,
         note: Option<String>,
+        auto_approve_trusted_bots: Option<bool>,
     }
     let changed = async {
         let wanted: Wanted = serde_json::from_slice(&body).map_err(|_| invalid(CHANGE_SHAPE))?;
@@ -543,6 +596,9 @@ async fn change(State(w): State<Workspace>, Path(id): Path<i64>, body: Bytes) ->
             note: wanted
                 .note
                 .map_or_else(|| before.note.clone(), |note| note.trim().to_owned()),
+            auto_approve_trusted_bots: wanted
+                .auto_approve_trusted_bots
+                .unwrap_or(before.auto_approve_trusted_bots),
             ..before.clone()
         };
         checked(&after, CHANGE_SHAPE)?;
@@ -554,9 +610,9 @@ async fn change(State(w): State<Workspace>, Path(id): Path<i64>, body: Bytes) ->
             let db = w.history.db().map_err(storage)?;
             let saved = db
                 .execute(
-                    "UPDATE projects SET name=?2, machine=?3, folder=?4, note=?5 WHERE id=?1
+                    "UPDATE projects SET name=?2, machine=?3, folder=?4, note=?5, auto_approve_trusted_bots=?6 WHERE id=?1
                      AND NOT EXISTS (SELECT 1 FROM projects WHERE name=?2 AND id<>?1)",
-                    params![id, after.name, after.machine, after.folder, after.note],
+                    params![id, after.name, after.machine, after.folder, after.note, i64::from(after.auto_approve_trusted_bots)],
                 )
                 .map_err(storage)?;
             if saved == 0 {
@@ -583,6 +639,7 @@ async fn remove(State(w): State<Workspace>, Path(id): Path<i64>) -> Response {
         if removed == 0 {
             return Err(gone());
         }
+        w.history.note_vectors().invalidate_project(id);
         let projects = listed(&w).await?;
         Ok(Json(json!({ "removed": id, "projects": projects })).into_response())
     };
@@ -1217,6 +1274,85 @@ mod tests {
         let hint = launch_hint(&found).unwrap();
         assert!(hint.contains("shop (on box)") && hint.contains("swarmhub-herdr project list"));
         assert!(core::validate_task(&hint).is_ok());
+    }
+
+    #[test]
+    fn migration_keeps_current_grants_and_retires_stale_ids() {
+        let db = Connection::open_in_memory().unwrap();
+        let migrations = crate::history::migrations();
+        let before_project_identities = migrations
+            .iter()
+            .position(|script| crate::history::declared_version(script) == Some(118))
+            .unwrap();
+        for script in &migrations[..before_project_identities] {
+            db.execute_batch(script).unwrap();
+        }
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        db.execute_batch(
+            "INSERT INTO projects(id,name,machine,folder,created_ms)
+             VALUES(2,'Keep','local','/keep',10),(3,'Reused','local','/reused',90);
+             INSERT INTO bots(id,name,agent_name,projects,created_ms,updated_ms)
+             VALUES('old','Old','old','[2,3,7,4294967296,9223372036854775807]',10,50),
+                   ('current','Current','current','[3,2]',10,100);
+             INSERT INTO journal(core_id, agent, kind, state, text, at_ms, launch_key)
+             VALUES('core','old','task','sent','',10,'key');
+             INSERT INTO agent_projects VALUES('key',2),('key',8);",
+        )
+        .unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::history::migrate(&db, None).unwrap();
+        let registration = |id| {
+            db.query_row("SELECT projects FROM bots WHERE id=?1", [id], |r| r.get::<_, String>(0))
+                .unwrap()
+        };
+        assert_eq!(registration("old"), "[2]");
+        assert_eq!(registration("current"), "[3,2]");
+        assert!(can_use(&db, "key", 2).unwrap());
+        for id in [7, 8, 4294967296, i64::MAX] {
+            assert!(db.execute(
+                "INSERT INTO projects(id,name,machine,folder,created_ms) VALUES(?1,'Alias','local','/alias',110)",
+                [id],
+            ).is_err());
+        }
+        let next = Project { id: 0, name: "New".into(), machine: "local".into(),
+            folder: "/new".into(), note: String::new(), created_ms: 110, auto_approve_trusted_bots: false };
+        assert_eq!(insert_project(&db, &next).unwrap().unwrap().id, 4294967297);
+        assert!(db.prepare("PRAGMA foreign_key_check").unwrap().exists([]).is_ok_and(|found| !found));
+    }
+
+    #[test]
+    fn a_recreated_project_needs_a_new_grant_even_with_the_same_name() {
+        let (_scratch, history) = journal();
+        let (_, agent) = launch(&history, "agent");
+        let (old, prepared) = {
+            let db = history.db().unwrap();
+            let id = project(&db, "shop", "box");
+            let original = one(&db, id).unwrap().unwrap();
+            (id, original)
+        };
+        assert!(grant_prepared_launch(&history, &agent, std::slice::from_ref(&prepared)).unwrap());
+        let new = {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO bots(id,name,agent_name,projects,created_ms,updated_ms)
+                 VALUES('old','Old','agent','[{old}]',1,1);
+                 DELETE FROM projects WHERE id={old};"
+            ))
+            .unwrap();
+            assert!(crate::bots::one(&db, "old").unwrap().unwrap().projects.is_empty());
+            insert_project(&db, &prepared).unwrap().unwrap().id
+        };
+        assert!(new > LAST_LEGACY_PROJECT_ID);
+        assert!(!grant_prepared_launch(&history, &agent, &[prepared]).unwrap());
+        assert!(!grant_launch(&history, &agent, &[old]).unwrap());
+        let db = history.db().unwrap();
+        assert!(!can_use(&db, &agent, new).unwrap());
+        let stale = crate::bots::Registration {
+            id: "old".into(),
+            projects: Some(vec![old]),
+            ..Default::default()
+        };
+        assert!(crate::bots::register(&db, &stale, 2).unwrap().is_err());
     }
 
     #[test]

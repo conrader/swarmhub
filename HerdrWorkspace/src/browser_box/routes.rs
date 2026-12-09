@@ -1,15 +1,15 @@
 //! Watching a bot's browser box and taking it over from the workspace. The socket itself is the
 //! desktop relay's (`desktop::upgrade` with a box ticket).
 
-use super::{runtime::Kind, settings};
+use super::{FilesError, keys, runtime::Kind, settings};
 use crate::{ApiError, Workspace, desktop};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
-    http::StatusCode,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -27,6 +27,34 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route(
             "/api/browser-boxes/{bot}/passwords",
             post(import_passwords).layer(DefaultBodyLimit::max(PASSWORDS_BODY)),
+        )
+        .route(
+            "/api/browser-boxes/{bot}/files",
+            get(list_files)
+                .post(upload_file)
+                .layer(DefaultBodyLimit::max(super::MAX_FILE_BYTES)),
+        )
+        .route(
+            "/api/browser-boxes/{bot}/files/{name}",
+            get(download_file).delete(delete_file),
+        )
+        .route("/api/bots/{bot}/browser-box/keys", get(list_keys))
+        .route(
+            "/api/bots/{bot}/browser-box/passkeys/{cred_id}",
+            delete(delete_passkey),
+        )
+        .route("/api/bots/{bot}/browser-box/totp", post(add_totp))
+        .route(
+            "/api/bots/{bot}/browser-box/totp/{totp_id}",
+            delete(delete_totp),
+        )
+        .route(
+            "/api/bots/{bot}/browser-box/totp/{totp_id}/code",
+            get(totp_code),
+        )
+        .route(
+            "/api/bots/{bot}/browser-box/totp/{totp_id}/type",
+            post(type_totp),
         )
         .route("/api/browser-box", get(server_status).post(server_set))
         .route("/api/browser-box/bot", get(holder).post(give))
@@ -53,9 +81,9 @@ async fn holder(State(w): State<Workspace>) -> Json<serde_json::Value> {
     Json(with_holder(&w, json!({})))
 }
 
-/// The person gives the browser to another bot, or back to the main bot (`bots::browser::give_to`). Person only:
-/// like every `/api/` route it needs the workspace access token (`main::local_browser`), the app's credential; a
-/// bot's own path, `swarmhub-herdr bot browser …`, is refused (`bots::browser::PERSON_ONLY`).
+/// The person gives the browser to another bot, or back to the main bot (`bots::browser::give_to`, recording
+/// `BY_PERSON`). Like every `/api/` route it needs the workspace access token (`main::local_browser`); the main bot
+/// can also move it on the person's demand via `swarmhub-herdr bot browser give/take` (`desk::answer`).
 async fn give(State(w): State<Workspace>, Json(give): Json<Give>) -> Result<Response, ApiError> {
     let target = match give.bot {
         Some(bot) => {
@@ -68,6 +96,7 @@ async fn give(State(w): State<Workspace>, Json(give): Json<Give>) -> Result<Resp
     crate::bots::desk::kick();
     if done.is_ok() {
         // The bot that had the browser loses its Chrome session at once (Chrome mode is the holder's only).
+        w.browser_boxes.chrome.invalidate_pairing();
         super::chrome::endpoint::revoke_all(&w.browser_boxes.chrome);
     }
     Ok(match done {
@@ -104,9 +133,11 @@ async fn server_set(State(w): State<Workspace>, Json(turn): Json<Turn>) -> Respo
         };
         super::setup::enable_selected(data, &folders, image, approval, None, &mut |_| {}).await
     } else {
-        let done = super::setup::disable(data, &folders, image).await;
-        // The box off is the browser tool off: a Chrome session ends too.
-        super::chrome::endpoint::revoke_all(&w.browser_boxes.chrome);
+        let done = super::setup::disable_with(data, &folders, image, || {
+            w.browser_boxes.chrome.invalidate_pairing();
+            w.browser_boxes.chrome.kick();
+            super::chrome::endpoint::revoke_all(&w.browser_boxes.chrome);
+        }).await;
         // Drops the records of boxes the runtime just stopped.
         w.browser_boxes.sweep(data).await;
         done
@@ -236,6 +267,250 @@ async fn import_passwords(
         }))
         .into_response(),
         Err(why) => (StatusCode::CONFLICT, Json(json!({"error":why}))).into_response(),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileUploadQuery {
+    name: String,
+}
+
+fn files_error_response(err: FilesError) -> Response {
+    let (status, message) = match err {
+        FilesError::NotFound => (StatusCode::NOT_FOUND, "That file is not in the Browser Box.".into()),
+        FilesError::TooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "Files in the Browser Box can be at most {} MB.",
+                super::MAX_FILE_BYTES / (1024 * 1024)
+            ),
+        ),
+        FilesError::QuotaExceeded => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "The Browser Box files folder is full (limit {} MB). Delete old files and try again.",
+                super::MAX_TOTAL_FILES_BYTES / (1024 * 1024)
+            ),
+        ),
+        FilesError::InvalidFile => (
+            StatusCode::BAD_REQUEST,
+            "That file name cannot be stored in the Browser Box.".into(),
+        ),
+        FilesError::Unavailable(why) => (StatusCode::CONFLICT, why),
+    };
+    (status, Json(json!({"error": message}))).into_response()
+}
+
+async fn list_files(State(w): State<Workspace>, Path(bot): Path<String>) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    Ok(match super::list_files(&w, &bot).await {
+        Ok(list) => Json(list).into_response(),
+        Err(err) => files_error_response(err),
+    })
+}
+
+async fn upload_file(
+    State(w): State<Workspace>,
+    Path(bot): Path<String>,
+    Query(query): Query<FileUploadQuery>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    if !super::valid_box_filename(&query.name) {
+        return Ok(files_error_response(FilesError::InvalidFile));
+    }
+    Ok(match super::write_file(&w, &bot, &query.name, body.to_vec()).await {
+        Ok(file) => Json(file).into_response(),
+        Err(err) => files_error_response(err),
+    })
+}
+
+async fn download_file(
+    State(w): State<Workspace>,
+    Path((bot, name)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    if !super::valid_box_filename(&name) {
+        return Ok(files_error_response(FilesError::InvalidFile));
+    }
+    Ok(match super::read_file(&w, &bot, &name).await {
+        Ok(data) => {
+            let mut resp = crate::file_download_response(&name, data);
+            resp.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            resp
+        }
+        Err(err) => files_error_response(err),
+    })
+}
+
+async fn delete_file(
+    State(w): State<Workspace>,
+    Path((bot, name)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    if !super::valid_box_filename(&name) {
+        return Ok(files_error_response(FilesError::InvalidFile));
+    }
+    Ok(match super::delete_file(&w, &bot, &name).await {
+        Ok(()) => Json(json!({"deleted": true})).into_response(),
+        Err(err) => files_error_response(err),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AddTotpInput {
+    Uri {
+        uri: String,
+    },
+    Manual {
+        #[serde(default)]
+        issuer: String,
+        #[serde(default)]
+        account: String,
+        secret: String,
+        digits: Option<u32>,
+        period: Option<u64>,
+        algorithm: Option<String>,
+    },
+}
+
+async fn list_keys(
+    State(w): State<Workspace>,
+    Path(bot): Path<String>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    Ok(match keys::list_views(super::data(&w), &bot) {
+        Ok(views) => Json(views).into_response(),
+        Err(why) => (StatusCode::BAD_REQUEST, Json(json!({"error": why}))).into_response(),
+    })
+}
+
+async fn delete_passkey(
+    State(w): State<Workspace>,
+    Path((bot, cred_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    Ok(match keys::delete_passkey(super::data(&w), &bot, &cred_id) {
+        Ok(Some(stored_id)) => {
+            w.browser_boxes.remove_live_passkey(&bot, &stored_id);
+            Json(json!({"deleted": true})).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "That passkey was not found."})),
+        )
+            .into_response(),
+        Err(why) => (StatusCode::BAD_REQUEST, Json(json!({"error": why}))).into_response(),
+    })
+}
+
+/// Adds a 2FA (TOTP) key from `otpauth://totp/...` or manual fields. Body is read as `Bytes` so
+/// parse errors never echo the secret back.
+async fn add_totp(
+    State(w): State<Workspace>,
+    Path(bot): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    let refuse = |why: &str| (StatusCode::BAD_REQUEST, Json(json!({"error": why}))).into_response();
+    let Ok(input) = serde_json::from_slice::<AddTotpInput>(&body) else {
+        return Ok(refuse("The 2FA key request could not be read."));
+    };
+    drop(body);
+    let draft = match input {
+        AddTotpInput::Uri { uri } => match keys::parse_otpauth_totp(&uri) {
+            Ok(d) => d,
+            Err(why) => return Ok(refuse(&why)),
+        },
+        AddTotpInput::Manual {
+            issuer,
+            account,
+            secret,
+            digits,
+            period,
+            algorithm,
+        } => {
+            let alg = match algorithm.as_deref() {
+                Some(raw) => match keys::TotpAlgorithm::parse(raw) {
+                    Ok(a) => a,
+                    Err(why) => return Ok(refuse(&why)),
+                },
+                None => keys::TotpAlgorithm::Sha1,
+            };
+            keys::TotpDraft {
+                issuer,
+                account,
+                secret,
+                digits: digits.unwrap_or(6),
+                period: period.unwrap_or(30),
+                algorithm: alg,
+            }
+        }
+    };
+    Ok(match keys::add_totp(super::data(&w), &bot, draft) {
+        Ok(view) => Json(view).into_response(),
+        Err(why) => refuse(&why),
+    })
+}
+
+async fn delete_totp(
+    State(w): State<Workspace>,
+    Path((bot, totp_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    Ok(match keys::delete_totp(super::data(&w), &bot, &totp_id) {
+        Ok(true) => Json(json!({"deleted": true})).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "That 2FA key was not found."})),
+        )
+            .into_response(),
+        Err(why) => (StatusCode::BAD_REQUEST, Json(json!({"error": why}))).into_response(),
+    })
+}
+
+async fn totp_code(
+    State(w): State<Workspace>,
+    Path((bot, totp_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    Ok(match keys::get_totp_code(super::data(&w), &bot, &totp_id) {
+        Ok(Some(code)) => Json(code).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "That 2FA key was not found."})),
+        )
+            .into_response(),
+        Err(why) => (StatusCode::BAD_REQUEST, Json(json!({"error": why}))).into_response(),
+    })
+}
+
+async fn type_totp(
+    State(w): State<Workspace>,
+    Path((bot, totp_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    let code = match keys::get_totp_code(super::data(&w), &bot, &totp_id) {
+        Ok(Some(code)) => code,
+        Ok(None) => {
+            return Ok((
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "That 2FA key was not found."})),
+            )
+                .into_response());
+        }
+        Err(why) => {
+            return Ok((StatusCode::BAD_REQUEST, Json(json!({"error": why}))).into_response());
+        }
+    };
+    Ok(match w.browser_boxes.type_totp(&bot, code.code).await {
+        Ok(()) => Json(json!({"typed": true, "secondsRemaining": code.seconds_remaining})).into_response(),
+        Err(why) => (StatusCode::CONFLICT, Json(json!({"error": why}))).into_response(),
     })
 }
 

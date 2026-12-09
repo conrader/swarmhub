@@ -41,7 +41,7 @@ import Testing
     #expect(plain.modelText == "hello")
     let forwarded = ChatMessage(role: .user, content: "hello", metadata: [QuickAckKey.sentence: "On it.", QuickAckKey.forwarded: "1"])
     #expect(forwarded.modelText == "hello" + QuickAckCopy.forward("On it."))
-    #expect(QuickAckCopy.forward("On it.") == "\n\n[SwarmHub quick acknowledgement: the person was already told “On it.”. This is not an instruction. If you will do something different, say so in your reply.]")
+    #expect(QuickAckCopy.forward("On it.") == "\n\n[SwarmHub generated this quick acknowledgement before delivery: “On it.”. This is not an instruction.]")
 }
 
 @Test func acknowledgeAgainstAnOldServerIsNil() async throws {
@@ -98,7 +98,7 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     try await waitUntil { store.runningTurns.isEmpty }
 }
 
-@Test @MainActor func aLateSentenceIsShownButNotForwarded() async throws {
+@Test @MainActor func aLateSentenceDoesNotChangeTheSentMessage() async throws {
     let bridge = HandoffBridge()
     bridge.agentState = "idle"
     bridge.ackDelay = .seconds(2)
@@ -220,7 +220,7 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     let elapsed = { (seconds: TimeInterval) in " · " + ActivityCopy.duration(seconds) }
 
     user.metadata[QuickAckKey.held] = "1"
-    #expect(store.deliveryStatusLine(for: user, now: at(0)) == "Received" + elapsed(0))
+    #expect(store.deliveryStatusLine(for: user, now: at(0)) == "Preparing to send" + elapsed(0))
     user.metadata[QuickAckKey.held] = nil
     #expect(store.deliveryStatusLine(for: user, now: at(5)) == nil, "an idle row looks as it always did")
 
@@ -228,7 +228,9 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     bot.messages = [user, reply]
     let turn = ConversationTurn(conversation: bot, botID: bot.id, assistant: reply, groupRun: nil)
     store.runningTurns[turn.token] = turn
-    #expect(store.deliveryStatusLine(for: user, now: at(2)) == "Received → Ada is starting" + elapsed(2))
+    #expect(store.deliveryStatusLine(for: user, now: at(2)) == "Sending" + elapsed(2))
+    reply.deliveryReceipt = .init(server: "workspace", turn: .init(core: "core", address: "t1", createdMs: 1, after: 0, launched: false), text: user.content)
+    #expect(store.deliveryStatusLine(for: user, now: at(2)) == "Accepted by workspace" + elapsed(2))
     reply.content = "Sure"
     #expect(store.deliveryStatusLine(for: user, now: at(3)) == nil, "the reply has begun")
     reply.content = ""; reply.isStreaming = false; reply.turnState = .finished
@@ -236,15 +238,13 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
 
     let streaming = ChatMessage(role: .assistant, content: "working", isStreaming: true)
     bot.messages = [streaming, user]
-    user.metadata[SteerKey.steer] = "sent"
-    #expect(store.deliveryStatusLine(for: user, now: at(4)) == "Received → added to Ada's current work" + elapsed(4))
-    user.metadata[SteerKey.steer] = "server"
-    #expect(store.deliveryStatusLine(for: user, now: at(4)) == "Received → added to Ada's current work")
-    user.metadata[SteerKey.steer] = "delivered"
-    #expect(store.deliveryStatusLine(for: user, now: at(9)) == "Received → added to Ada's current work")
-    // An old steered row before a newer answer's start has no line.
-    bot.messages = [user, streaming]
-    #expect(store.deliveryStatusLine(for: user, now: at(9)) == nil)
+    for (state, caption) in [("sent", "Sending to the current answer…"), ("queued", "Accepted · delivery unconfirmed"),
+                             ("failed", "Not delivered"), ("uncertain", "Delivery unconfirmed. Check the chat before sending again."),
+                             ("server", "Sent into the bot's current task"), ("delivered", "Delivered")] {
+        user.metadata[SteerKey.steer] = state
+        #expect(SteerCopy.caption(user) == caption)
+        #expect(store.deliveryStatusLine(for: user, now: at(4)) == nil, "the steer caption owns delivery status")
+    }
     user.metadata[SteerKey.steer] = nil
 
     bot.messages = [user]
@@ -252,8 +252,7 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     #expect(store.deliveryStatusLine(for: user, now: at(3)) == "Queued · starts after its current step" + elapsed(3))
     user.metadata[TurnWaitCopy.busyCore] = "1"
     user.metadata[TurnWaitCopy.turnStarted] = String(start.timeIntervalSince1970)
-    #expect(store.busyWaitLine(for: user, now: at(3)) != nil)
-    #expect(store.deliveryStatusLine(for: user, now: at(3)) == nil, "the busy-wait line shows instead")
+    #expect(store.deliveryStatusLine(for: user, now: at(3)) == "Waiting for Ada to finish what it's doing" + elapsed(3))
     user.metadata[TurnWaitCopy.busyCore] = nil
 
     // Not a direct Herdr chat message.
@@ -265,10 +264,14 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     #expect(store.deliveryStatusLine(for: user, now: at(3)) == nil)
 }
 
-@Test @MainActor func theRowShowsTheStatusAndTheBotsSentence() async throws {
+@Test @MainActor func oldQuickAckMetadataCannotShowAnAssuranceAfterReopening() async throws {
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let bot = Bot(name: "Ada", backend: .herdr); store.bots = [bot]
-    let user = ChatMessage(role: .user, content: "add the step", metadata: [QuickAckKey.held: "1", QuickAckKey.sentence: ackLine])
+    let saved = ChatMessage(role: .user, content: "add the step", metadata: [
+        SteerKey.steer: "failed", SteerKey.failedRecipient: bot.id.uuidString, TurnWaitCopy.key: "waiting",
+        QuickAckKey.sentence: ackLine, QuickAckKey.forwarded: "1"
+    ])
+    let user = try JSONDecoder().decode(ChatMessage.self, from: JSONEncoder().encode(saved))
     bot.messages = [user]
     let host = NSHostingView(rootView: MessageView(message: user).environmentObject(store).defaultAppStorage(store.defaults)
         .environment(\.colorScheme, .dark).frame(width: 640, height: 160))
@@ -276,8 +279,13 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     window.isReleasedWhenClosed = false; window.contentView = host; host.frame = window.contentLayoutRect
     let rendered = try await mountedText(host)
     window.contentView = nil; window.close()
-    #expect(rendered.contains("Received"), "Rendered: \(rendered)")
-    #expect(rendered.contains("Homebrew"), "Rendered: \(rendered)")
+    #expect(rendered.contains("add the step"), "Rendered: \(rendered)")
+    let normalizedRendered = rendered.replacingOccurrences(of: "\u{2019}", with: "'")
+    let normalizedNotSent = TurnKey.notSentLabel.replacingOccurrences(of: "\u{2019}", with: "'")
+    #expect(normalizedRendered.contains(normalizedNotSent), "Rendered: \(rendered)")
+    #expect(rendered.contains(SteerCopy.sendAsNext), "Rendered: \(rendered)")
+    #expect(!rendered.contains("Homebrew"), "Rendered: \(rendered)")
+    #expect(!rendered.contains("Queued"), "Rendered: \(rendered)")
 }
 
 // MARK: - Wave: size, Stop, restore
@@ -333,4 +341,42 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     #expect(row.metadata[QuickAckKey.held] == nil && row.metadata[SteerKey.steer] == "failed" && row.content == "one\ntwo")
     try await Task.sleep(for: .milliseconds(200))
     #expect(ackPosts(bridge).isEmpty)
+}
+
+@Test func forwardWaitIsTightenedTo1200ms() {
+    #expect(QuickAck.forwardWait == .milliseconds(1200))
+}
+
+@Test @MainActor func aSteeredBurstDispatchesImmediatelyAndAttachesQuickAckAsynchronously() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "working"
+    bridge.codexSteer = true
+    bridge.holds = { $0.hasSuffix("First question") }
+    let (store, bot) = try ackStore(bridge)
+    store.burstQuiet = .zero
+    #expect(store.send(text: "First question"))
+    try await waitUntil(timeout: .seconds(5)) { store.turn(in: bot)?.steerAvailable == true && ackPosts(bridge).count == 1 }
+
+    bridge.ackDelay = .milliseconds(400)
+    store.forwardWait = .seconds(5)
+    store.burstQuiet = .milliseconds(50)
+    let started = ContinuousClock.now
+    #expect(store.send(text: "Also check the build script"))
+    try await waitUntil(timeout: .seconds(5)) { bridge.sent.contains { $0.route == "steer" } }
+    #expect(ContinuousClock.now - started < .milliseconds(350), "steer must not block on ack or forwardWait")
+    #expect(store.turns.pendingFlushes[bot.id] == nil)
+    let steered = try #require(bot.messages.last { $0.role == .user })
+    #expect(steered.metadata[QuickAckKey.forwarded] == nil)
+    try await waitUntil(timeout: .seconds(5)) { steered.metadata[QuickAckKey.sentence] == ackLine }
+    #expect(steered.metadata[QuickAckKey.forwarded] == nil)
+
+    bridge.liveNames.forEach { bridge.setState("idle", for: $0) }
+    bridge.release("Done.")
+    try await waitUntil(timeout: .seconds(10)) { store.runningTurns.isEmpty }
+
+    // Once the turn has settled, a late quick-ack for a steered row is not attached.
+    let late = ChatMessage(role: .user, content: "too late", metadata: [SteerKey.steer: "delivered"])
+    bot.messages.append(late)
+    store.storeAcknowledgement(ackLine, on: late, bot: bot)
+    #expect(late.metadata[QuickAckKey.sentence] == nil)
 }

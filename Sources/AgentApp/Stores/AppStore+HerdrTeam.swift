@@ -111,6 +111,26 @@ extension AppStore {
         }
     }
 
+    private func teamSyncSignature(_ local: [Bot], on server: HerdrServer) -> Int {
+        var hasher = Hasher()
+        hasher.combine(lookupCaches.settingsGeneration)
+        hasher.combine(server)
+        hasher.combine(herdrMainBot(on: server)?.id)
+        hasher.combine(local.count)
+        for bot in local {
+            hasher.combine(bot.id)
+            hasher.combine(bot.name)
+            hasher.combine(bot.herdrAgentName)
+            hasher.combine(bot.persona)
+            hasher.combine(bot.grokSourceID)
+            hasher.combine(bot.notificationsEnabled)
+            hasher.combine(bot.canManageBots)
+            hasher.combine(bot.documentReadOnly)
+            hasher.combine(bot.reviewedRole)
+        }
+        return hasher.finalize()
+    }
+
     func ensureTeam(_ server: HerdrServer) async throws -> Bool {
         guard persistenceEnabled else { return false }
         // A poll and a first send share the writes. After waiting, check the current roster.
@@ -122,13 +142,27 @@ extension AppStore {
         let partialKey = "herdrTeamPartialRegistration.\(server.id)"
         let pending = Set(defaults.stringArray(forKey: pendingKey) ?? [])
         guard !local.isEmpty || !owned.isEmpty || !pending.isEmpty else { return false }
+        let sig = teamSyncSignature(local, on: server)
+        let legacy = teamLegacyServers.contains(server.id)
+        if let cached = teamSynced[server.id], cached.signature == sig,
+           (try? herdrClient(for: server)) != nil {
+            let cachedIDs = Set(cached.members.map(\.id))
+            let removals = owned.union(pending).subtracting(cachedIDs).intersection(removedBots[server.id] ?? [])
+            if pending.isDisjoint(with: cachedIDs), removals.isEmpty,
+               legacy ? now().timeIntervalSince(cached.at) < 300 : !teamNeedsRead(server, ids: cachedIDs) {
+                return cached.ok
+            }
+        }
         let members = try teamMembers(local, on: server, copies: TeamSync.copies(in: defaults, server: server.id))
         let ids = Set(members.map(\.id))
         let removals = owned.union(pending).subtracting(ids).intersection(removedBots[server.id] ?? [])
         // A server with revisions is written only when the person changed a bot; an older one every five minutes.
-        let legacy = teamLegacyServers.contains(server.id)
-        if pending.isDisjoint(with: ids), removals.isEmpty, let cached = teamSynced[server.id], cached.0 == members,
-           legacy ? now().timeIntervalSince(cached.1) < 300 : !teamNeedsRead(server, ids: ids) { return cached.2 }
+        if pending.isDisjoint(with: ids), removals.isEmpty, let cached = teamSynced[server.id], cached.members == members,
+           (try? herdrClient(for: server)) != nil,
+           legacy ? now().timeIntervalSince(cached.at) < 300 : !teamNeedsRead(server, ids: ids) {
+            teamSynced[server.id] = (sig, cached.members, cached.at, cached.ok)
+            return cached.ok
+        }
 
         // A partial write also invalidates a previous success if the user later reverts an edit.
         teamSynced[server.id] = nil
@@ -140,9 +174,11 @@ extension AppStore {
             var changes: [TeamSync.PartialMember]?
             // The roster this write settles: a bot added or edited while it is on its way is sent in the next round.
             var planned = members
+            var syncedSig = sig
             if !legacy, let read = await teamDirectory(server, client: client, ids: ids) {
                 changes = absorbTeam(read.bots, complete: read.complete, into: local, on: server)
                 planned = (try? teamMembers(local, on: server, copies: TeamSync.copies(in: defaults, server: server.id))) ?? members
+                syncedSig = teamSyncSignature(local, on: server)
             }
             var batches: [HerdrClient.TeamRegistrationBatch], resolved: [String: (from: String, to: String)] = [:]
             if let changes { (batches, resolved) = try await teamBatches(changes, client: client) }
@@ -168,7 +204,7 @@ extension AppStore {
                         // and this bridge has no directory, so resume legacy coordination.
                         defaults.removeObject(forKey: pendingKey)
                         teamLegacyServers.insert(server.id)
-                        teamSynced[server.id] = (members, now(), false)
+                        teamSynced[server.id] = (sig, members, now(), false)
                         if teamErrors[server.id] != nil { teamErrors[server.id] = nil }
                         return false
                     }
@@ -220,7 +256,9 @@ extension AppStore {
             outstanding.subtract(ids.union(forgotten))
             savePendingMembers(outstanding, key: pendingKey)
             defaults.removeObject(forKey: partialKey)
-            if !unsent { teamSynced[server.id] = (planned, now(), true) }
+            if !unsent {
+                teamSynced[server.id] = (syncedSig, planned, now(), true)
+            }
             return true
         }
         teamRegistrations[server.id] = task
@@ -255,11 +293,16 @@ extension AppStore {
             let notes = HerdrClient.plain((backend.notes.map(\.note) + backend.rosters.map(\.note)).joined(separator: "\n\n"), bytes: HerdrClient.notesBytes)
             let instructions = HerdrClient.plain(TeamSync.instructions(persona: own, notes: notes), bytes: TeamSync.instructionsLimit)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            // A legacy Mac selection may preserve a grant the workspace already reported.
+            // Adding a grant requires a project identity obtained from the catalog.
+            let registered = copies[id]?.member.projects ?? []
+            let projects = backend.projects.filter { $0.createdMs != nil || registered.contains($0.id) }.map(\.id)
             return HerdrClient.TeamMember(id: id, name: String(bot.name.prefix(40)).trimmingCharacters(in: .whitespacesAndNewlines),
                 agentName: backend.agentName, template: backend.template ?? "",
                 model: TeamSync.localModel(backend.model ?? "", copy: copies[id]), instructions: instructions,
-                projects: backend.projects.map(\.id), main: main == bot.id,
-                takesMessages: herdrTakesMessages(bot), takesInitiative: takesInitiative(bot), notifications: bot.notificationsEnabled)
+                projects: projects, main: main == bot.id,
+                takesMessages: herdrTakesMessages(bot), takesInitiative: takesInitiative(bot), notifications: bot.notificationsEnabled,
+                expectedToolReview: bot.reviewedRole != nil ? true : nil)
         }
     }
 
@@ -402,10 +445,10 @@ extension AppStore {
             var changed = false, held = false, goalCheck = false
             let before = cursor
             // Lines the server no longer writes and the chats no longer show: cached ones go once per server.
-            let purgeKey = "herdrHiddenHistoryPurged.\(server.id)"
-            if !defaults.bool(forKey: purgeKey) {
+            let purgeKey = "herdrHiddenHistoryPurgedVersion.\(server.id)"
+            if defaults.integer(forKey: purgeKey) < Self.herdrHiddenHistoryVersion {
                 for bot in bots where bot.backend == .herdr && herdrServer(for: bot) == server { if Self.purgeHiddenHistory(from: bot) { changed = true } }
-                defaults.set(true, forKey: purgeKey)
+                defaults.set(Self.herdrHiddenHistoryVersion, forKey: purgeKey)
             }
             // One lookup per page: the server's bots by id, and each chat's rows by entry and journal id.
             var rowIndex = TeamHistoryRows()
@@ -419,7 +462,7 @@ extension AppStore {
                     }
                     indexedBots = bots.count
                 }
-                if Self.herdrHiddenHistoryCodes.contains(item.code ?? "") {
+                if Self.isHiddenTeamHistory(kind: item.kind, code: item.code, text: item.text) {
                     if !held { cursor = item.id }
                     continue
                 }
@@ -451,13 +494,33 @@ extension AppStore {
                                 changed = true
                             }
                         }
+                        if item.kind == "said",
+                           Self.applyHerdrReplyCorrelation(to: row, replyToId: item.replyToId, replyToExcerpt: item.replyToExcerpt, serverID: server.id, in: bot.messages) {
+                            changed = true
+                        }
+                        if item.kind == "said" {
+                            Self.recordHerdrReplyTimestamp(Date(timeIntervalSince1970: Double(item.atMs) / 1000),
+                                                           on: row, replyToId: item.replyToId, serverID: server.id, in: bot.messages)
+                            if reconcileUncertainSteers(in: bot) { changed = true }
+                        }
                     } else {
                         var metadata = ["herdrTeamEntry": entry]
                         if let journal { metadata["herdrJournal"] = journal }
-                        if item.kind == "message", let exchange = item.message { metadata["herdrExchangeTitle"] = exchange.title }
+                        if item.kind == "message", let exchange = item.message {
+                            metadata["herdrExchangeTitle"] = exchange.title
+                            metadata["herdrExchangeFrom"] = exchange.from.name
+                            metadata["herdrExchangeTo"] = exchange.to.name
+                            metadata["herdrExchangeKind"] = exchange.kind
+                            metadata["herdrExchangeState"] = exchange.state
+                            metadata["herdrExchangeWakes"] = exchange.resolvedWakes(notify: item.notify) ? "true" : "false"
+                            metadata["herdrExchangeID"] = String(exchange.id)
+                        }
                         if let tone = Self.herdrTeamHistoryTone(kind: item.kind, code: item.code, text: item.text) { metadata[TurnKey.tone] = tone }
                         let row = ChatMessage(role: item.kind == "said" ? .assistant : .system, content: item.text,
                             createdAt: Date(timeIntervalSince1970: Double(item.atMs) / 1000), metadata: metadata)
+                        if item.kind == "said" {
+                            Self.applyHerdrReplyCorrelation(to: row, replyToId: item.replyToId, replyToExcerpt: item.replyToExcerpt, serverID: server.id, in: bot.messages)
+                        }
                         if let publication {
                             row.publishedResults = HerdrReplyResults(serverID: server.id, items: [publication])
                         }
@@ -470,10 +533,22 @@ extension AppStore {
                            turns.scheduledGoals.insert(goal.id).inserted { goalCheck = true }
                         if checkReportedCompletion(in: bot, reply: row) { goalCheck = true }
                         if item.unread, !row.isSilent, !showsDirectChat(bot) { bot.unreadCount += 1 }
+                        let warningTone = metadata[TurnKey.tone] == "warning"
                         if item.kind == "said", item.unread || item.notify, ChoiceFallback.blocksWork(row.content) {
                             notifyBlockingCard(bot: bot, reply: row)
-                        } else if item.notify { notifyIfNeeded(bot: bot, message: row.content) }
+                        } else if let kind = NotificationClassifier.classifyTeamHistoryItem(
+                            kind: item.kind,
+                            code: item.code,
+                            text: item.text,
+                            notify: item.notify,
+                            isWarningTone: warningTone,
+                            isHelper: bot.promotedHelper != nil
+                        ) {
+                            let body = kind == .decision ? NotificationClassifier.decisionBody(from: row.content) : row.content
+                            notify(bot: bot, kind: kind, body: body)
+                        }
                         if item.kind == "said", !followup, createsHerdrBots(bot) { herdrReplyEnded(row, from: bot, finished: true) }
+                        if item.kind == "said" { _ = reconcileUncertainSteers(in: bot) }
                         changed = true
                     }
                     if showsDirectChat(bot) { selectedRead = max(selectedRead, item.id) }
@@ -498,14 +573,32 @@ extension AppStore {
         }
     }
 
-    /// History lines that are never shown: a remediated trigger event is a routine success, not a message.
-    static let herdrHiddenHistoryCodes: Set<String> = ["trigger_remediated"]
-    private static let remediationNoticeLead = "Autonomous remediation succeeded for trigger"
+    /// History lines that are never shown: routine remediation and session rotation successes are not chat messages.
+    static let herdrHiddenHistoryCodes: Set<String> = ["trigger_remediated", "context_rotation"]
+    private static let herdrHiddenHistoryVersion = 2
+    private static let herdrHiddenNoticeLeads = [
+        "Autonomous remediation succeeded for trigger",
+        "Prepared a session handoff at ",
+        "Prepared an idle session handoff at "
+    ]
+    private static let herdrHiddenNoticeTexts: Set<String> = [
+        "Session rotated. Its next launch will receive the conversation handoff.",
+        "Idle session rotated. Its next launch will receive the conversation handoff."
+    ]
 
-    /// Drops the cached team-history rows of hidden codes (the cache keeps the text, not the code). True when any went.
+    static func isHiddenTeamHistoryText(_ text: String) -> Bool {
+        herdrHiddenNoticeTexts.contains(text) || herdrHiddenNoticeLeads.contains { text.hasPrefix($0) }
+    }
+
+    static func isHiddenTeamHistory(kind: String, code: String?, text: String) -> Bool {
+        if let code, herdrHiddenHistoryCodes.contains(code) { return true }
+        return kind != "said" && isHiddenTeamHistoryText(text)
+    }
+
+    /// Drops the cached team-history rows of hidden notices (the cache keeps the text, not the code). True when any went.
     @discardableResult
     static func purgeHiddenHistory(from bot: Bot) -> Bool {
-        let hidden = bot.messages.filter { $0.role == .system && $0.metadata["herdrTeamEntry"] != nil && $0.content.hasPrefix(remediationNoticeLead) }
+        let hidden = bot.messages.filter { $0.role == .system && $0.metadata["herdrTeamEntry"] != nil && isHiddenTeamHistoryText($0.content) }
         guard !hidden.isEmpty else { return false }
         bot.messages.removeAll { row in hidden.contains { $0 === row } }
         return true
@@ -513,7 +606,7 @@ extension AppStore {
 
     private static let herdrWarningHistoryCodes: Set<String> = [
         "limit_rate", "limit_pair", "not_sent", "undelivered", "expired", "stopped",
-        "job_completion_blocked", "checkin_unanswered", "promise_overdue"
+        "job_completion_blocked", "checkin_unanswered", "promise_overdue", "context_rotation_result"
     ]
 
     /// Warning tone for server-emitted team history notices that report a refusal, limit, timeout, or failure

@@ -2,8 +2,21 @@ import SwiftUI
 
 /// Shows the workspace session’s pending command in its chat or inspector.
 struct HerdrChatApprovals: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+    let server: HerdrServer
+    var group: GroupChat? = nil
+    var inTranscript = false
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            HerdrChatApprovalsBody(store: relay.store, bot: bot, server: server, group: group, inTranscript: inTranscript)
+        }
+    }
+}
+
+private struct HerdrChatApprovalsBody: View {
+    let store: AppStore
+    let bot: Bot
     let server: HerdrServer
     var group: GroupChat? = nil
     var inTranscript = false
@@ -33,7 +46,27 @@ struct HerdrChatApprovals: View {
 }
 
 struct HerdrApprovalReview: View {
-    @EnvironmentObject private var store: AppStore
+    let request: HerdrClient.Approval
+    let server: HerdrServer
+    let bot: Bot
+    var group: GroupChat? = nil
+    var openInboxChat: (() -> Void)?
+    var inboxChatName: String?
+    var inspect: (() -> Void)?
+    var keyboardDecisions = false
+    let didDecide: () -> Void
+
+    var body: some View {
+        StoreAware { relay in
+            HerdrApprovalReviewBody(store: relay.store, request: request, server: server, bot: bot, group: group,
+                                    openInboxChat: openInboxChat, inboxChatName: inboxChatName, inspect: inspect,
+                                    keyboardDecisions: keyboardDecisions, didDecide: didDecide)
+        }
+    }
+}
+
+private struct HerdrApprovalReviewBody: View {
+    let store: AppStore
     let request: HerdrClient.Approval
     let server: HerdrServer
     let bot: Bot
@@ -50,19 +83,28 @@ struct HerdrApprovalReview: View {
         VStack(alignment: .leading, spacing: 8) {
             let tool = HerdrClient.Approval.visible(request.tool)
             let folder = HerdrClient.Approval.visible(request.cwd)
+            let channelBrand = ChannelBrand.detect(channel: tool, hintText: request.arguments)
             if let openInboxChat {
                 Button(action: openInboxChat) {
                     HStack {
                         BotAvatar(bot: bot, size: 20)
                         Text(verbatim: bot.name).font(.headline)
                         if let inboxChatName, inboxChatName != bot.name { Text(verbatim: inboxChatName).font(.caption) }
+                        if channelBrand.isKnownIntegration {
+                            ChannelBrandPill(brand: channelBrand)
+                        }
                         Spacer()
                         Text("\(request.provider) · \(tool)").font(.caption).foregroundStyle(.secondary)
                         Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel("Open " + (inboxChatName ?? bot.name) + " chat")
             } else {
-                Text((group == nil ? "" : bot.name + " · ") + "\(request.provider) requests \(tool)").font(.headline)
+                HStack(spacing: 8) {
+                    if channelBrand.isKnownIntegration {
+                        ChannelBadge(brand: channelBrand, size: 20)
+                    }
+                    Text((group == nil ? "" : bot.name + " · ") + "\(request.provider) requests \(tool)").font(.headline)
+                }
             }
             if inspect == nil, let address = request.address, let created = request.createdMs {
                 Text("\(request.launchModel ?? "Model unreported") · \(address)/\(String(created))").font(.caption)
@@ -73,7 +115,9 @@ struct HerdrApprovalReview: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxHeight: 140).fixedSize(horizontal: false, vertical: true)
             if let inspect {
-                Button("Inspect \(tool) request", action: inspect).controlSize(.small)
+                Button("Inspect \(tool) request", action: inspect)
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
                     .help("Show full arguments and enable decision shortcuts for this request.")
             }
             if let reviewer = request.reviewer {
@@ -88,9 +132,10 @@ struct HerdrApprovalReview: View {
                 }.accessibilityIdentifier("approval.commandReview")
             }
             LibraryFlow {
-                if openInboxChat == nil { allowOnce } else { deny }
+                if openInboxChat == nil { allowOnce.buttonStyle(.appleProminent) } else { deny }
                 if request.canRememberCommandHour == true {
                     Button("Allow here for 1 hour") { respond(.rememberCommandHour) }
+                        .buttonStyle(.appleSecondary)
                         .help("Allow this exact command for this bot and folder for one hour.")
                 }
                 if request.canRememberCommand == true {
@@ -98,14 +143,15 @@ struct HerdrApprovalReview: View {
                     Button { respond(.rememberCommand) } label: {
                         Text(verbatim: label).lineLimit(2).truncationMode(.middle)
                     }
+                        .buttonStyle(.appleSecondary)
                         .help("Save this exact command for this bot and folder. Revoke it in Details → Approvals.")
                 }
                 if openInboxChat != nil {
-                    allowOnce.buttonStyle(.borderedProminent)
+                    allowOnce.buttonStyle(.appleProminent)
                 } else {
                     deny
                 }
-            }.disabled(busy)
+            }.controlSize(.small).disabled(busy)
             if let error { Text(error).font(.caption).foregroundStyle(AppColor.caution) }
         }
     }
@@ -117,6 +163,7 @@ struct HerdrApprovalReview: View {
 
     private var deny: some View {
         Button("Deny") { respond(.deny) }
+            .buttonStyle(.appleDestructive)
             .keyboardShortcut(keyboardDecisions ? KeyboardShortcut(.delete, modifiers: .command) : nil)
     }
 
@@ -175,7 +222,18 @@ struct CommandReviewNote: View {
 }
 
 struct HerdrCommandRules: View {
-    @EnvironmentObject private var store: AppStore
+    let botID: UUID
+    let server: HerdrServer
+
+    var body: some View {
+        StoreAware { relay in
+            HerdrCommandRulesBody(store: relay.store, botID: botID, server: server)
+        }
+    }
+}
+
+private struct HerdrCommandRulesBody: View {
+    let store: AppStore
     @Environment(\.workspaceApprovals) private var inboxes
     let botID: UUID
     let server: HerdrServer
@@ -204,7 +262,7 @@ struct HerdrCommandRules: View {
                                 error = nil
                             } catch { self.error = error.localizedDescription }
                         }
-                    }
+                    }.buttonStyle(.appleDestructive).controlSize(.small)
                 }
             }
             if let error { Text(error).font(.caption).foregroundStyle(AppColor.caution) }

@@ -14,8 +14,20 @@ struct InspectorTag: View {
 }
 
 struct InspectorSharedSkills: View {
-    @EnvironmentObject private var store: AppStore
     let server: HerdrServer
+    var showsManageLink = true
+
+    var body: some View {
+        StoreAware { relay in
+            InspectorSharedSkillsBody(store: relay.store, server: server, showsManageLink: showsManageLink)
+        }
+    }
+}
+
+private struct InspectorSharedSkillsBody: View {
+    let store: AppStore
+    let server: HerdrServer
+    var showsManageLink = true
     @State private var library: HerdrSkillLibrary?
     @State private var error: String?
     @State private var expanded = false
@@ -24,10 +36,12 @@ struct InspectorSharedSkills: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Shared skills").font(.caption.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                Text("Shared skills").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button("Manage") { store.openInfoTab(.skills) }
-                    .buttonStyle(.link).accessibilityLabel("Manage shared skills")
+                if showsManageLink {
+                    Button("Manage") { store.openInfoTab(.skills) }
+                        .buttonStyle(.link).accessibilityLabel("Manage shared skills")
+                }
             }
             Text(server.name + " library").font(.caption).foregroundStyle(.secondary)
             if let error {

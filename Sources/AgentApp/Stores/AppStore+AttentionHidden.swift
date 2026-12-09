@@ -18,10 +18,8 @@ extension AppStore {
             func add(_ mark: AttentionMark, _ label: String) {
                 if isDismissed(mark) { found.append(HiddenAttentionItem(mark: mark, place: chat.displayName, label: label)) }
             }
-            let conversation: any Conversation
             switch chat {
             case .bot(let bot):
-                conversation = bot
                 if let sample = bot.pendingSampleReview { add(.sample(sample, in: chat), sample.title) }
                 if let prompt = herdrPrompts[bot.id] { add(.prompt(prompt, of: bot, in: chat), prompt.title) }
                 if let goal = bot.goal, goal.state == .waiting { add(.goal(goal, in: chat), "Goal waiting · " + goal.objective) }
@@ -31,13 +29,12 @@ extension AppStore {
                     add(.sleep(pending, in: chat), pending.request.sleeping ? "Sleep suggestion" : "Wake suggestion")
                 }
             case .group(let group):
-                conversation = group
                 for member in members(of: group) {
                     if let prompt = herdrPrompt(for: member, in: group) { add(.prompt(prompt, of: member, in: chat), "\(member.name) · \(prompt.title)") }
                 }
             }
-            if let last = conversation.messages.last(where: { $0.role == .assistant }), last.needsTurnAttention {
-                add(.turn(last, in: chat), last.turnAttentionDetail)
+            for row in attentionCache.turnAttentionRows(in: chat) {
+                add(.turn(row, in: chat), row.turnAttentionDetail)
             }
             for review in workspaceReviews(in: chat, inboxes: inboxes) where !completedWorkspaceReviews.contains(where: { $0.refers(to: review) }) {
                 add(.approval(review, in: chat), "Review " + HerdrClient.Approval.visible(review.request.tool))
@@ -56,6 +53,9 @@ extension AppStore {
 
     /// Lists a hidden item in Needs Attention again.
     func showAgain(_ mark: AttentionMark) {
+        guard !inFlightCIReviewKeys.contains(mark.key) else { return }
+        dismissedAttentionOwners[mark.key] = nil
+        pendingClearCIKeys.remove(mark.key)
         guard dismissedAttention.removeValue(forKey: mark.key) != nil else { return }
         save()
     }

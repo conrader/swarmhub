@@ -16,11 +16,20 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
 };
 
 const CACHE: &str = "codex-hook-trust.json";
+const REVIEW_CACHE: &str = "codex-hook-review-trust.json";
+
+fn cache_file(hooks: &[String]) -> &'static str {
+    if hooks.iter().any(|hook| hook.starts_with("hooks.PermissionRequest=")) {
+        REVIEW_CACHE
+    } else {
+        CACHE
+    }
+}
 
 #[derive(Deserialize)]
 struct Listed {
@@ -85,6 +94,10 @@ pub(crate) fn ask(mut codex: Command, hooks: &[String], commands: &[String]) -> 
     for hook in hooks {
         codex.arg("-c").arg(hook);
     }
+    let here = match codex.get_current_dir() {
+        Some(dir) => dir.canonicalize().ok()?,
+        None => env::current_dir().ok()?,
+    };
     let mut server = AppServer::start(codex).ok()?;
     server
         .send(json!({"id":1,"method":"initialize","params":{"clientInfo":{
@@ -93,7 +106,6 @@ pub(crate) fn ask(mut codex: Command, hooks: &[String], commands: &[String]) -> 
         .ok()?;
     let _: serde::de::IgnoredAny = server.result(1).ok()?;
     server.send(json!({"method":"initialized"})).ok()?;
-    let here = env::current_dir().ok()?;
     server
         .send(json!({"id":2,"method":"hooks/list","params":{"cwds":[here]}}))
         .ok()?;
@@ -102,47 +114,22 @@ pub(crate) fn ask(mut codex: Command, hooks: &[String], commands: &[String]) -> 
 }
 
 /// What the cached flag was made for: these hooks, and this Codex (its program file as it is now).
-fn made_for(hooks: &[String]) -> String {
-    let program = env::var_os("SWARMHUB_CODEX_BIN").unwrap_or_else(|| "codex".into());
-    let found: Option<PathBuf> = if Path::new(&program).is_absolute() {
-        Some(program.clone().into())
-    } else {
-        env::var_os("PATH").and_then(|folders| {
-            env::split_paths(&folders)
-                .map(|folder| folder.join(&program))
-                .find(|path| path.is_file())
-        })
-    };
-    let file = found.and_then(|path| path.canonicalize().ok());
-    let stamp = file
-        .as_ref()
-        .and_then(|path| fs::metadata(path).ok())
-        .map(|meta| {
-            let changed = meta
-                .modified()
-                .ok()
-                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |since| since.as_nanos());
-            format!("{}:{changed}", meta.len())
-        })
-        .unwrap_or_default();
+fn made_for(codex: &Command, hooks: &[String]) -> Option<String> {
+    let program = Path::new(codex.get_program());
+    let file = program.canonicalize().ok()?;
+    let meta = fs::metadata(&file).ok()?;
+    let changed = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let stamp = format!("{}:{changed}", meta.len());
     let mut digest = Sha256::new();
     digest.update(b"swarmhub-codex-hook-trust-v1\0");
-    digest.update(
-        file.map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-    );
+    digest.update(file.as_os_str().as_encoded_bytes());
     digest.update(b"\0");
     digest.update(stamp);
     for hook in hooks {
         digest.update(b"\0");
         digest.update(hook);
     }
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    Some(format!("{:x}", digest.finalize()))
 }
 
 #[derive(Deserialize)]
@@ -163,27 +150,45 @@ pub(super) fn flag(
     if !crate::first_time::codex_hooks_agreed(data) && !crate::bot_agent_settings::project_auto() {
         return None;
     }
-    let made_for = made_for(hooks);
-    let file = data.join(CACHE);
-    let cached: Option<Cached> = fs::read(&file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    if let Some(cached) = cached
-        .filter(|cached| cached.made_for == made_for && cached.flag.starts_with("hooks.state={"))
-    {
-        return Some(cached.flag);
+    if let Some(flag) = cached_flag(data, &codex, hooks) {
+        return Some(flag);
     }
+    probe_and_cache(data, codex, hooks, commands).map(|(flag, _)| flag)
+}
+
+pub(crate) fn cached_flag(data: &Path, codex: &Command, hooks: &[String]) -> Option<String> {
+    let made_for = made_for(codex, hooks)?;
+    let cached: Cached = serde_json::from_slice(&fs::read(data.join(cache_file(hooks))).ok()?).ok()?;
+    (cached.made_for == made_for && cached.flag.starts_with("hooks.state={")).then_some(cached.flag)
+}
+
+pub(crate) fn probe_and_cache(
+    data: &Path,
+    codex: Command,
+    hooks: &[String],
+    commands: &[String],
+) -> Option<(String, bool)> {
+    let key = made_for(&codex, hooks);
     let flag = ask(codex, hooks, commands)?;
-    let _ = fs::write(
-        &file,
-        json!({"made_for": made_for, "flag": flag}).to_string(),
-    );
-    Some(flag)
+    let saved = key.is_some_and(|made_for| {
+        let path = data.join(cache_file(hooks));
+        let result = (|| -> std::io::Result<()> {
+            let mut draft = tempfile::NamedTempFile::new_in(data)?;
+            serde_json::to_writer(&mut draft, &json!({"made_for": made_for, "flag": flag}))
+                .map_err(std::io::Error::other)?;
+            draft.as_file().sync_all()?;
+            draft.persist(&path).map_err(|error| error.error)?;
+            Ok(())
+        })();
+        result.is_ok()
+    });
+    Some((flag, saved))
 }
 
 /// Forgets the cached answer, so the next start asks Codex again (or passes nothing, once the agreement is gone).
 pub(crate) fn forget(data: &Path) {
     let _ = fs::remove_file(data.join(CACHE));
+    let _ = fs::remove_file(data.join(REVIEW_CACHE));
 }
 
 #[cfg(test)]
@@ -196,6 +201,29 @@ mod tests {
 
     const HASH_A: &str = "sha256:48db35e12c3034e0e1a0c43fd36db15307cf4839fcd32a6a78e73218c402fcca";
     const HASH_B: &str = "sha256:b8ae17fb60c89ffd2af2a68d0e47317389bc99a62757f41a74d57e7f7e90adaf";
+
+    #[test]
+    fn probe_lists_hooks_in_the_codex_working_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path().canonicalize().unwrap();
+        let mut codex = Command::new("/bin/sh");
+        let reply = json!({"id":2,"result":{"data":[{"hooks":[{
+            "key":"k:stop:0:0", "source":"sessionFlags", "command":"c", "currentHash":HASH_A
+        }]}]}});
+        codex.current_dir(&directory).env("TEST_HOOKS_REPLY", reply.to_string()).arg("-c").arg(
+            r#"read -r initialize
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r request
+case "$request" in
+    *"\"cwds\":[\"$(pwd -P)\"]"*) ;;
+    *) exit 1 ;;
+esac
+printf '%s\n' "$TEST_HOOKS_REPLY"
+"#
+        );
+        assert!(ask(codex, &["hooks.Stop=[]".into()], &["c".into()]).is_some());
+    }
 
     #[test]
     fn trusts_exactly_the_hooks_it_passes_and_no_other() {
@@ -272,12 +300,14 @@ mod tests {
             None
         );
         // An answer kept for these hooks and this Codex is used without asking again.
-        let kept = json!({"made_for": made_for(&hooks), "flag": "hooks.state={\"k\"={trusted_hash=\"x\"}}"});
+        let binary = scratch.path().join("codex");
+        fs::write(&binary, "fixture").unwrap();
+        let kept = json!({"made_for": made_for(&Command::new(&binary), &hooks), "flag": "hooks.state={\"k\"={trusted_hash=\"x\"}}"});
         fs::write(scratch.path().join(CACHE), kept.to_string()).unwrap();
         assert_eq!(
             flag(
                 &journal,
-                Command::new("/nonexistent/codex"),
+                Command::new(&binary),
                 &hooks,
                 &commands
             )
@@ -288,12 +318,14 @@ mod tests {
         assert_eq!(
             flag(
                 &journal,
-                Command::new("/nonexistent/codex"),
+                Command::new(&binary),
                 &["other".to_owned()],
                 &commands
             ),
             None
         );
+        fs::write(&binary, "upgraded fixture").unwrap();
+        assert!(cached_flag(scratch.path(), &Command::new(&binary), &hooks).is_none());
         forget(scratch.path());
         assert!(!scratch.path().join(CACHE).exists());
     }

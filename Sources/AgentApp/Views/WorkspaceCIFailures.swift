@@ -19,7 +19,7 @@ struct WorkspaceCIFailureRow: View {
                         defer { saving = false }
                         try? await store.dismissCI(failure, on: server)
                     }
-                }.disabled(saving)
+                }.buttonStyle(.appleSecondary).disabled(saving)
             }.controlSize(.small)
             if let error { Text(error).font(.callout).foregroundStyle(.secondary) }
         }.padding(6)

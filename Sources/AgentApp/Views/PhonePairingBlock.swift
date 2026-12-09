@@ -6,6 +6,12 @@ import SwiftUI
 /// What the iPhone app reads from the pairing QR code: the server's phone address and its access token.
 enum PhonePairing {
     static let scheme = "swarmhub"
+    static let servePort = 8444
+
+    /// Local and SSH servers can be configured directly from Settings → Servers; address-only servers use manual setup.
+    static func canAutoSetup(_ server: HerdrServer) -> Bool {
+        server.kind == .local || server.kind == .ssh
+    }
 
     /// `swarmhub://connect?v=1&address=https%3A%2F%2Fhost%3A8444&token=…`
     static func link(host: String, token: String) -> String? {
@@ -20,7 +26,7 @@ enum PhonePairing {
 
     static func serveCommand(for server: HerdrServer) -> String {
         let port = server.kind == .address ? "<server-port>" : String(server.port)
-        return "tailscale serve --bg --https=8444 http://127.0.0.1:\(port)"
+        return "tailscale serve --bg --https=\(servePort) http://127.0.0.1:\(port)"
     }
 
     static func image(_ text: String, scale: CGFloat = 10) -> NSImage? {
@@ -33,26 +39,109 @@ enum PhonePairing {
     }
 }
 
+/// State and transitions for Settings → Servers → Connect your iPhone.
+@MainActor final class PhonePairingModel: ObservableObject {
+    @Published private(set) var hosts: [String]?
+    @Published var selectedHost = ""
+    @Published var shown = false
+    @Published private(set) var loadProblem: String?
+    @Published private(set) var checking = false
+    @Published private(set) var settingUp = false
+    @Published private(set) var setupProgress: String?
+    @Published private(set) var setupProblem: String?
+    @Published private(set) var setupNote: String?
+    @Published var showManualInstructions = false
+
+    var loadWorkspace: (@MainActor () async throws -> HerdrClient.Workspace)?
+    var enableAccess: (@MainActor (@MainActor (String) -> Void) async throws -> String)?
+
+    func reset() {
+        hosts = nil
+        selectedHost = ""
+        shown = false
+        loadProblem = nil
+        checking = false
+        settingUp = false
+        setupProgress = nil
+        setupProblem = nil
+        setupNote = nil
+        showManualInstructions = false
+    }
+
+    func load() async {
+        guard !checking, let loadWorkspace else { return }
+        checking = true
+        defer { checking = false }
+        do {
+            let workspace = try await loadWorkspace()
+            try Task.checkCancellation()
+            // An older server omits remoteHosts and contributes no row.
+            hosts = workspace.remoteHosts
+            if let hosts, !hosts.contains(selectedHost) {
+                selectedHost = hosts.first ?? ""
+            } else if hosts == nil {
+                selectedHost = ""
+            }
+            loadProblem = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            loadProblem = "Couldn’t load phone pairing. \(error.localizedDescription)"
+        }
+    }
+
+    func enable() async {
+        guard !settingUp, !checking, let enableAccess, let loadWorkspace else { return }
+        settingUp = true
+        setupProgress = "Setting up iPhone access…"
+        setupProblem = nil
+        setupNote = nil
+        defer {
+            settingUp = false
+            setupProgress = nil
+        }
+        do {
+            let configuredHost = try await enableAccess { [weak self] step in
+                self?.setupProgress = step
+            }
+            try Task.checkCancellation()
+            setupProgress = "Reloading phone pairing…"
+            let workspace = try await loadWorkspace()
+            try Task.checkCancellation()
+            let updatedHosts = workspace.remoteHosts
+            hosts = updatedHosts
+            loadProblem = nil
+            if let updatedHosts, !updatedHosts.isEmpty {
+                selectedHost = updatedHosts.first { $0.caseInsensitiveCompare(configuredHost) == .orderedSame }
+                    ?? updatedHosts.first ?? ""
+                setupNote = "iPhone access is enabled at https://\(selectedHost). Click Show QR code when ready to scan."
+            } else {
+                selectedHost = ""
+                setupProblem = "Configured Tailscale Serve for \(configuredHost), but the server did not report it yet. Restart the workspace service and click Check again, or check the manual instructions below."
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            setupProblem = error.localizedDescription
+        }
+    }
+}
+
 /// Settings → Servers: a QR code the iPhone app scans to connect to this server. It holds the access token, so it
 /// stays hidden until asked for and hides again by itself.
 struct PhonePairingBlock: View {
     @EnvironmentObject private var store: AppStore
     let server: HerdrServer
-    @State private var hosts: [String]?
-    @State private var host = ""
-    @State private var shown = false
-    @State private var problem: String?
-    @State private var attempt = 0
+    @StateObject private var model = PhonePairingModel()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if hosts != nil || problem != nil {
+            if model.hosts != nil || model.loadProblem != nil {
                 SettingBlock(title: "Connect your iPhone",
                              detail: "Scan this with the iPhone's Camera or in SwarmHub for iPhone. The phone reaches \(server.name) through Tailscale.") {
-                    if let problem {
+                    if let problem = model.loadProblem {
                         Text(problem).font(.callout).foregroundStyle(.orange)
-                        Button("Retry") { attempt += 1 }
-                    } else if let hosts {
+                        Button("Retry") { Task { await model.load() } }
+                            .disabled(model.checking)
+                    } else if let hosts = model.hosts {
                         pairingControls(hosts)
                     }
                 }
@@ -60,62 +149,134 @@ struct PhonePairingBlock: View {
             }
         }
         .task(id: server.id) {
-            hosts = nil
-            host = ""
-            shown = false
-            problem = nil
+            model.reset()
+            configureModel()
             guard store.launchWorkEnabled else { return }
-            do {
-                let workspace = try await store.herdrClient(for: server).workspace()
-                try Task.checkCancellation()
-                // An older server omits remoteHosts and contributes no row.
-                hosts = workspace.remoteHosts
-                host = hosts?.first ?? ""
-            } catch {
-                guard !Task.isCancelled else { return }
-                problem = "Couldn’t load phone pairing. \(error.localizedDescription)"
-            }
+            await model.load()
         }
-        .id(attempt) // Retry mounts a fresh workspace task.
+    }
+
+    private func configureModel() {
+        let store = self.store
+        let server = self.server
+        model.loadWorkspace = {
+            try await store.herdrClient(for: server).workspace()
+        }
+        if PhonePairing.canAutoSetup(server) {
+            model.enableAccess = { progress in
+                try await store.enablePhonePairing(on: server, progress: progress)
+            }
+        } else {
+            model.enableAccess = nil
+        }
     }
 
     @ViewBuilder private func pairingControls(_ hosts: [String]) -> some View {
         if hosts.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("This server doesn't allow a phone address yet. On the server, run:").font(.callout)
-                if server.kind == .address { Text("Replace <server-port> with the workspace service port on the server.").font(.callout) }
-                Text(verbatim: PhonePairing.serveCommand(for: server))
-                    .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                Text("then add SWARMHUB_REMOTE_HOSTS=<server>.<tailnet>.ts.net:8444 to the workspace service and restart it.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 10) {
+                if PhonePairing.canAutoSetup(server) {
+                    Text("Turn on Tailscale Serve so your iPhone can reach \(server.name) over your private Tailscale network.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        Button(model.settingUp ? "Enabling iPhone access…" : "Enable iPhone access") {
+                            Task { await model.enable() }
+                        }
+                        .buttonStyle(.appleProminent)
+                        .controlSize(.small)
+                        .disabled(model.settingUp || model.checking)
+                        if model.settingUp {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                    if let progress = model.setupProgress {
+                        Text(progress)
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let setupProblem = model.setupProblem {
+                        Text(setupProblem)
+                            .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                } else {
+                    Text("This server is connected by address, so SwarmHub can’t configure Tailscale on it automatically.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        Button(model.checking ? "Checking…" : "Check again") {
+                            Task { await model.load() }
+                        }
+                        .controlSize(.small)
+                        .disabled(model.checking)
+                        if model.checking {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                manualInstructionsDisclosure
             }
         } else {
-            if hosts.count > 1 {
-                Picker("Address", selection: $host) { ForEach(hosts, id: \.self) { Text($0).tag($0) } }.fixedSize()
+            if let note = model.setupNote {
+                Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            if shown {
+            if hosts.count > 1 {
+                Picker("Address", selection: $model.selectedHost) { ForEach(hosts, id: \.self) { Text($0).tag($0) } }.fixedSize()
+            }
+            if model.shown {
                 VStack(alignment: .leading, spacing: 8) {
                     qrCode(token: store.herdrToken(for: server))
-                    Button("Hide code") { shown = false }
+                    Button("Hide code") { model.shown = false }
                 }
                 .task {
                     do { try await Task.sleep(for: .seconds(120)) } catch { return }
-                    shown = false
+                    model.shown = false
                 }
             } else {
-                Button("Show QR code") { shown = true }
+                Button("Show QR code") { model.shown = true }
+            }
+        }
+    }
+
+    private var manualInstructionsDisclosure: some View {
+        let command = PhonePairing.serveCommand(for: server)
+        return QuietFold(title: "Manual instructions", isOpen: $model.showManualInstructions) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("On the server, run:").font(.callout)
+                if server.kind == .address {
+                    Text("Replace <server-port> with the workspace service port on the server.").font(.callout)
+                }
+                Text(verbatim: command)
+                    .font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                Text("Then add SWARMHUB_REMOTE_HOSTS=<server>.<tailnet>.ts.net:\(PhonePairing.servePort) to the workspace service and restart it.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button("Copy command") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(command, forType: .string)
+                    }
+                    .controlSize(.small)
+                    if PhonePairing.canAutoSetup(server) {
+                        Button(model.checking ? "Checking…" : "Check again") {
+                            Task { await model.load() }
+                        }
+                        .controlSize(.small)
+                        .disabled(model.checking || model.settingUp)
+                    }
+                }
             }
         }
     }
 
     @ViewBuilder private func qrCode(token: String) -> some View {
-        if let link = PhonePairing.link(host: host, token: token), let image = PhonePairing.image(link) {
+        if let link = PhonePairing.link(host: model.selectedHost, token: token), let image = PhonePairing.image(link) {
             HStack(alignment: .top, spacing: 16) {
                 Image(nsImage: image).interpolation(.none).resizable().frame(width: 200, height: 200)
                     .padding(8).background(.white, in: RoundedRectangle(cornerRadius: 8))
                     .accessibilityLabel("QR code to connect the iPhone app to \(server.name)")
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("https://\(host)").font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                    Text("https://\(model.selectedHost)").font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                     Label("The code holds this server's access token. Anyone who scans it can run your agents.", systemImage: "exclamationmark.shield")
                         .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }

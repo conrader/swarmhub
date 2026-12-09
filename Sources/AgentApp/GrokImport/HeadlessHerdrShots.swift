@@ -76,9 +76,13 @@ import SwiftUI
          HerdrAIRow(id: "opencode", name: "OpenCode", state: .notInstalled(canInstall: false, how: "Install OpenCode 2.3 or later on this computer from opencode.ai, then connect your provider in it."))]
     }
 
-    /// Continue on Connect and on "Your AIs", with the AIs of `aiRows` read.
+    /// Continue on Connect and on "Your AIs" after signing in to both starter programs.
     static func throughAIs(_ flow: SetupFlow) -> SetupFlow {
-        var flow = flow; flow.apply(.advance); flow.apply(.aiRows(aiRows())); flow.apply(.advance); return flow
+        var flow = flow
+        var rows = aiRows()
+        rows[1].state = .signedIn
+        flow.apply(.advance); flow.apply(.aiRows(rows)); flow.apply(.advance)
+        return flow
     }
 
     /// The states of Software Update in the order of `updates`, for a first and a second server. All made up.
@@ -208,7 +212,7 @@ import SwiftUI
             let landing = SetupPreview.makeStore(backendFactory: { _ in MockBackend() }); landing.isSetupPreview = false
             var flow = wizardFlows(server: server, thisMac: landing.herdrServers[0])[20]; flow.mainBot.instructions = ""
             let size = NSSize(width: 860, height: 420)
-            if let main = try? landing.commitSetupWizard(server: flow.herdrServer, key: nil, main: flow.mainBot, more: flow.moreChosen, offer: flow.herdrOffer) {
+            if let main = try? landing.commitSetupWizard(server: flow.herdrServer, key: nil, main: flow.mainBot, more: flow.moreChosen, offer: flow.herdrOffer, aiRows: flow.assignmentAIRows) {
                 landing.defaults.set(AppStore.introStarted, forKey: AppStore.herdrIntroKey(main.id))
                 let hello = ChatMessage(role: .assistant, content: "", createdAt: .now - 6, isStreaming: true, metadata: [TurnKey.agent: HerdrTurnStatus.starting(program: "Claude").code], turnState: .incomplete)
                 main.messages = [ChatMessage(role: .user, content: HerdrIntro.note(name: main.name), createdAt: .now - 6, metadata: [HerdrIntro.Key.kind: HerdrIntro.first]), hello]
@@ -227,7 +231,7 @@ import SwiftUI
         func pane<V: View>(_ view: V, _ size: NSSize) -> AnyView {
             AnyView(ScrollView { view.padding(.horizontal, 28).padding(.vertical, 22).frame(maxWidth: .infinity, alignment: .leading) }.frame(width: size.width, height: size.height).background(AppColor.panel))
         }
-        write(other[0], await png(pane(SettingsAccountPane(), settings), store, settings))
+        write(other[0], await png(pane(SettingsAccountPane(serverAIsRequest: .constant(nil)), settings), store, settings))
         let adding = NSSize(width: 570, height: 900)
         write(other[18], await png(pane(HerdrSettingsSection(chosen: "+"), adding), store, adding))
         write(other[1], await png(AnyView(SettingsSimplePane().background(AppColor.panel)), store, HeadlessSetup.settingsSize))
@@ -345,7 +349,7 @@ import SwiftUI
             let modelPanel = AnyView(InfoPanel(bot: bot, modelPreset: preset))
             write(other[12], await png(modelPanel, fixture, panel))
             write(inspector[0], await png(modelPanel, fixture, NSSize(width: ChromeMetrics.infoWidth.min, height: panel.height)))
-            fixture.infoTab = .routines
+            fixture.infoTab = .todos
             write(inspector[1], await png(AnyView(InfoPanel(bot: bot)), fixture, panel))
             fixture.infoTab = .media
             bot.messages = [ChatMessage(role: .user, content: "Review https://example.com/project/brief", createdAt: Date(timeIntervalSince1970: 1_780_000_000))]

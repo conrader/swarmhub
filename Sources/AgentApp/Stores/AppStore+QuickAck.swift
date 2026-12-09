@@ -76,17 +76,25 @@ extension AppStore {
     /// Ends a pending wait now, so a later send goes out after the burst it follows.
     func finishPendingFlush(for bot: Bot) { turns.pendingFlushes[bot.id]?.complete(nil) }
 
-    /// Sends a flushed burst, with the acknowledgement asked for around it. A message that starts at once (or goes
-    /// into the running turn) waits up to `forwardWait` for its sentence so the bot hears it too; a queued one goes
-    /// at once and picks the sentence up while it waits.
+    /// Sends a flushed burst, with the acknowledgement asked for around it. A message that starts a new turn waits up to
+    /// `forwardWait` for its sentence so the bot hears it too; a steered or queued one goes at once and picks the
+    /// sentence up asynchronously if it arrives before the turn settles.
     func sendBurst(_ rows: [ChatMessage], bot: Bot) {
         let status = quickAckStatus(for: bot)
         guard let ask = requestAcknowledgement(for: mergedPreview(of: rows), bot: bot, status: status) else {
             sendHeldRows(rows, bot: bot); return
         }
-        guard status != .queued else {
+        guard status == .starting else {
             let first = sendHeldRows(rows, bot: bot, ack: .late)
-            Task { [weak self] in if let sentence = await ask.value { self?.showAcknowledgement(sentence, on: first, bot: bot) } }
+            let revision = (turns.quickAckRevisions[first.id] ?? 0) + 1
+            turns.quickAckRevisions[first.id] = revision
+            let expectedContent = first.content
+            Task { [weak self] in
+                guard let sentence = await ask.value, let self,
+                      self.turns.quickAckRevisions[first.id] == revision,
+                      first.content == expectedContent else { return }
+                self.storeAcknowledgement(sentence, on: first, bot: bot)
+            }
             return
         }
         let id = bot.id
@@ -107,7 +115,7 @@ extension AppStore {
                 Task { [weak self] in
                     let late: String?
                     if let known { late = known } else { late = await ask.value }
-                    if let late { self?.showAcknowledgement(late, on: first, bot: bot) }
+                    if let late { self?.storeAcknowledgement(late, on: first, bot: bot) }
                 }
             }
         }
@@ -117,15 +125,21 @@ extension AppStore {
         Task { let answer = await ask.value; failedEarly.value = answer == nil; pending.complete(answer) }
     }
 
-    /// The sentence reaches a row after it was sent: it is shown, and goes to the bot only if the row is still waiting
-    /// to start (the bot has not been told anything yet).
-    func showAcknowledgement(_ sentence: String, on row: ChatMessage, bot: Bot) {
-        guard bot.messages.contains(where: { $0 === row }) else { return }
+    /// A late sentence only goes to the bot if the original turn is still waiting.
+    /// For a live steer that dispatched immediately, attach the sentence while the steer is still active in the running turn.
+    func storeAcknowledgement(_ sentence: String, on row: ChatMessage, bot: Bot) {
+        if let steer = row.metadata[SteerKey.steer] {
+            guard (steer == "sent" || steer == "delivered"), turn(in: bot) != nil else { return }
+        }
+        guard row.metadata[SteerKey.explicitNext] == nil,
+              bot.messages.contains(where: { $0 === row }) else { return }
         let waiting = row.metadata[TurnWaitCopy.key] == "waiting" && !turns.inFlightSteers.contains(row.id)
         // What the bot was already sent stays as it was told.
         guard waiting || row.metadata[QuickAckKey.forwarded] != "1" else { return }
         row.metadata[QuickAckKey.sentence] = sentence
-        if waiting, sentenceFits(sentence, rows: [row], bot: bot) { row.metadata[QuickAckKey.forwarded] = "1" }
+        if waiting {
+            row.metadata[QuickAckKey.forwarded] = sentenceFits(sentence, rows: [row], bot: bot) ? "1" : nil
+        }
         objectWillChange.send(); save()
     }
 
@@ -133,13 +147,18 @@ extension AppStore {
     /// Without a new sentence the old one (about the first part only) is no longer forwarded.
     func acknowledgeFold(_ rows: [ChatMessage], into claim: QueuedNextMessage, bot: Bot, contextAnchor: ChatMessage) {
         let bubble = claim.bubble
+        let revision = (turns.quickAckRevisions[bubble.id] ?? 0) + 1
+        turns.quickAckRevisions[bubble.id] = revision
+        let expectedContent = bubble.content
         let preview = ChatMessage(id: rows[0].id, role: .user, content: bubble.content, metadata: bubble.metadata,
                                   replyToID: bubble.replyToID, attachments: bubble.attachments)
         let ask = requestAcknowledgement(for: preview, bot: bot, status: .queued, replacing: true, contextAnchor: contextAnchor)
         if ask == nil { dropStaleForward(on: bubble) }
         guard let ask else { return }
         Task { [weak self] in
-            if let sentence = await ask.value { self?.showAcknowledgement(sentence, on: bubble, bot: bot) } else { self?.dropStaleForward(on: bubble) }
+            let sentence = await ask.value
+            guard let self, self.turns.quickAckRevisions[bubble.id] == revision, bubble.content == expectedContent else { return }
+            if let sentence { self.storeAcknowledgement(sentence, on: bubble, bot: bot) } else { self.dropStaleForward(on: bubble) }
         }
     }
 

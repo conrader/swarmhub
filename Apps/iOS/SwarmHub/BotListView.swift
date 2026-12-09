@@ -3,16 +3,24 @@ import SwiftUI
 
 /// Where a row leads: a bot's chat, or a helper's conversation.
 enum BotRoute: Hashable {
-    case bot(String)
-    case helper(SessionRef, title: String)
+    case bot(String, connection: UUID)
+    case helper(SessionRef, title: String, connection: UUID)
+
+    @MainActor func chat(in store: MobileStore) -> ChatView? {
+        guard case .bot(let id, let epoch) = self, epoch == store.connectionID,
+              let bot = store.bots.first(where: { $0.id == id }) else { return nil }
+        return ChatView(bot: bot, connection: epoch)
+    }
 }
 
 /// The bots as the Mac's sidebar shows them: Pinned, the Mac's sections in its order (folded ones folded), then
 /// the rest, each bot with its running and recently finished helpers under it.
 struct BotListView: View {
-    @EnvironmentObject private var store: MobileStore
+    let connection: UUID
+    @Environment(MobileStore.self) private var store
     @State private var search = ""
     @State private var path: [BotRoute] = []
+    @State private var showsMeetingRecorder = false
 
     private var sections: [BotListSection] {
         let query = search.trimmingCharacters(in: .whitespaces)
@@ -20,7 +28,7 @@ struct BotListView: View {
             let found = store.bots.filter { $0.name.localizedCaseInsensitiveContains(query) }
             return [BotListSection(id: "search", title: nil, kind: .rest, collapsed: false, bots: BotListModel.newestFirst(found))]
         }
-        return BotListModel.sections(store.bots, layout: store.layout, folds: store.folds)
+        return store.listSnapshot.sections
     }
 
     var body: some View {
@@ -37,6 +45,7 @@ struct BotListView: View {
                         } header: {
                             SectionHeader(title: title, count: section.bots.count, collapsed: section.collapsed,
                                           unread: section.bots.contains { $0.unread > 0 }) {
+                                guard connection == store.connectionID else { return }
                                 withAnimation(.snappy) { store.folds[section.id] = !section.collapsed }
                             }
                         }
@@ -52,50 +61,81 @@ struct BotListView: View {
                 }
             }
             .searchable(text: $search, prompt: "Bots")
-            .refreshable { await store.refresh() }
+            .refreshable { await store.refresh(in: connection) }
             .navigationTitle("Bots")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    MeetingRecorderToolbarButton(recorder: store.meetingRecorder) {
+                        showsMeetingRecorder = true
+                    }
                     Menu("More", systemImage: "ellipsis.circle") {
-                        Button("Mark All as Read", systemImage: "envelope.open") { Task { await store.markAllRead() } }
-                            .disabled(!store.bots.contains { $0.unread > 0 })
+                        Button("Meeting Recorder", systemImage: "waveform.circle") {
+                            showsMeetingRecorder = true
+                        }
+                        Button("Mark All as Read", systemImage: "envelope.open") { Task { await store.markAllRead(in: connection) } }
+                            .disabled(!store.listSnapshot.hasUnread)
                     }
                 }
+            }
+            .sheet(isPresented: $showsMeetingRecorder) {
+                MeetingRecorderSheet(connection: connection)
+            }
+            .onChange(of: path.isEmpty, initial: true) { _, isEmpty in
+                PhoneAvatarActivity.shared.update(botsListAtRoot: isEmpty)
             }
             .onChange(of: store.bots) { _, bots in
                 if let name = store.openAtLaunch, let bot = bots.first(where: { $0.name == name }) {
                     store.openAtLaunch = nil
-                    path = [.bot(bot.id)]
+                    path = [.bot(bot.id, connection: connection)]
                 }
+            }
+            .onChange(of: store.pendingBotNavigation, initial: true) { _, botID in
+                guard let botID else { return }
+                store.pendingBotNavigation = nil
+                guard store.bots.contains(where: { $0.id == botID }) else { return }
+                path = [.bot(botID, connection: connection)]
             }
             .navigationDestination(for: BotRoute.self) { route in
                 switch route {
-                case .bot(let id):
-                    if let bot = store.bots.first(where: { $0.id == id }) { ChatView(bot: bot) }
-                case .helper(let session, let title):
-                    HelperTranscriptView(session: session, title: title)
+                case .bot:
+                    route.chat(in: store).id(route)
+                case .helper(let session, let title, let epoch):
+                    if epoch == store.connectionID {
+                        HelperTranscriptView(session: session, title: title, connection: epoch)
+                    }
                 }
             }
         }
     }
 
     @ViewBuilder private func rows(_ bots: [Bot]) -> some View {
+        let snapshot = store.listSnapshot
         ForEach(bots) { bot in
-            NavigationLink(value: BotRoute.bot(bot.id)) {
-                BotRow(bot: bot, main: bot.main || bot.id == store.mainBot, mission: store.missions[bot.id],
-                       avatar: store.avatar(of: bot), activity: store.activity(of: bot),
-                       browserBot: BotListModel.isBrowserBot(bot, holder: store.browserBot))
-            }
-            .swipeActions(edge: .trailing) {
-                if bot.unread > 0 {
-                    Button("Mark as Read", systemImage: "envelope.open") { Task { await store.markRead(bot) } }.tint(.blue)
+            let row = snapshot.rowsByBot[bot.id]
+            let failed = row?.failedSend ?? store.hasConfirmedSendFailure(for: bot, in: connection)
+            NavigationLink(value: BotRoute.bot(bot.id, connection: connection)) {
+                if let row {
+                    BotRow(row: row).equatable()
+                } else {
+                    BotRow(bot: bot, main: bot.main || bot.id == store.mainBot, mission: store.missions[bot.id],
+                           avatar: store.avatar(of: bot), activity: store.activity(of: bot),
+                           browserBot: BotListModel.isBrowserBot(bot, holder: store.browserBot), failedSend: failed)
+                        .equatable()
                 }
             }
-            ForEach(store.helperRows(of: bot)) { helper in
+            .accessibilityValue(failed ? MessageDelivery.failureLabel : "")
+            .swipeActions(edge: .trailing) {
+                if bot.unread > 0 {
+                    Button("Mark as Read", systemImage: "envelope.open") { Task { await store.markRead(bot, in: connection) } }.tint(.blue)
+                }
+            }
+            ForEach(snapshot.helperRowsByBot[bot.id] ?? []) { helper in
                 if let session = helper.transcript {
-                    NavigationLink(value: BotRoute.helper(session, title: helper.name)) { HelperRowView(helper: helper) }
+                    NavigationLink(value: BotRoute.helper(session, title: helper.name, connection: connection)) {
+                        HelperRowView(helper: helper).equatable()
+                    }
                 } else {
-                    HelperRowView(helper: helper)
+                    HelperRowView(helper: helper).equatable()
                 }
             }
         }
@@ -134,24 +174,26 @@ struct SectionHeader: View {
 /// "Can't reach …" once a refresh has failed twice or the server has not answered for ten seconds, with when the
 /// list was last updated; the Tailscale hint stays.
 struct ConnectionBanner: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            if case .unreachable(let updated) = store.health.banner(at: context.date) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Label("Can't reach \(store.serverName)", systemImage: "wifi.exclamationmark").font(.footnote.weight(.semibold))
-                    Text([updated.map { ConnectionHealth.updatedText($0) }, "Check that Tailscale is on."].compactMap { $0 }.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(.secondary)
+        if store.health.failuresInARow > 0 || store.health.pending {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                if case .unreachable(let updated) = store.health.banner(at: context.date) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("Can't reach \(store.serverName)", systemImage: "wifi.exclamationmark").font(.footnote.weight(.semibold))
+                        Text([updated.map { ConnectionHealth.updatedText($0) }, "Check that Tailscale is on."].compactMap { $0 }.joined(separator: " · "))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .foregroundStyle(.orange)
+                    .accessibilityElement(children: .combine)
                 }
-                .foregroundStyle(.orange)
-                .accessibilityElement(children: .combine)
             }
         }
     }
 }
 
-struct BotRow: View {
+struct BotRow: View, Equatable {
     let bot: Bot
     let main: Bool
     let mission: Mission?
@@ -159,12 +201,50 @@ struct BotRow: View {
     let activity: BotActivity
     /// It holds the server's Browser Box: a globe on its avatar, as on the Mac.
     var browserBot = false
+    var failedSend = false
+    let preview: String?
+    let timeText: String?
+
+    init(row: BotListModel.Row) {
+        self.bot = row.bot
+        self.main = row.main
+        self.mission = row.mission
+        self.avatar = row.avatar
+        self.activity = row.activity
+        self.browserBot = row.browserBot
+        self.failedSend = row.failedSend
+        self.preview = row.preview
+        self.timeText = row.timeText
+    }
+
+    init(bot: Bot, main: Bool, mission: Mission?, avatar: BotListModel.Avatar, activity: BotActivity,
+         browserBot: Bool = false, failedSend: Bool = false) {
+        self.bot = bot
+        self.main = main
+        self.mission = mission
+        self.avatar = avatar
+        self.activity = activity
+        self.browserBot = browserBot
+        self.failedSend = failedSend
+        self.preview = BotListModel.preview(bot.last)
+        self.timeText = bot.last.map { BotListModel.listTime($0.atMs) }
+    }
 
     var body: some View {
         HStack(spacing: 12) {
             BotMark(botID: bot.id, avatar: avatar, size: 40, working: activity != .idle)
                 .overlay(alignment: .bottomLeading) {
                     if browserBot { BrowserBotBadge(avatarSize: 40).offset(x: -1, y: 1) }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if failedSend {
+                        Image(systemName: "exclamationmark")
+                            .font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
+                            .frame(width: 15, height: 15)
+                            .background(.red, in: Circle())
+                            .offset(x: 1, y: 1)
+                            .accessibilityHidden(true)
+                    }
                 }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
@@ -174,8 +254,8 @@ struct BotRow: View {
                         Image(systemName: "flag.fill").font(.caption2).foregroundStyle(.secondary).accessibilityLabel("Mission: \(mission.objective)")
                     }
                     Spacer(minLength: 4)
-                    if let at = bot.last?.atMs {
-                        Text(BotListModel.listTime(at)).font(.caption)
+                    if let timeText {
+                        Text(timeText).font(.caption)
                             .foregroundStyle(bot.unread > 0 ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                     }
                 }
@@ -183,7 +263,7 @@ struct BotRow: View {
                     if let label = activity.label {
                         ActivityLabel(activity: activity, label: label)
                     }
-                    if let preview = BotListModel.preview(bot.last) {
+                    if let preview {
                         Text(preview).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     } else if activity == .idle, !bot.model.isEmpty, bot.model != "@provider-default" {
                         Text(bot.model).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
@@ -222,7 +302,7 @@ struct ActivityLabel: View {
 }
 
 /// A helper under its bot: indented, with its state and model.
-struct HelperRowView: View {
+struct HelperRowView: View, Equatable {
     let helper: HelperRow
 
     var body: some View {
@@ -316,22 +396,36 @@ struct PhoneClassicAvatar: View {
     }
 }
 
-/// Whether the phone's marks may move: the app is in front (`RootView` sets it from the scene phase), and Low Power
-/// Mode, which stills them as Reduce Motion does. Also the completion cooldown, shared by every row.
+/// Whether the phone's marks may move: the app is in front, on the Bots tab, at the list root (not hidden behind
+/// a pushed chat or helper transcript), and not in Low Power Mode. Also the completion cooldown, shared by every row.
 @MainActor final class PhoneAvatarActivity: ObservableObject {
     static let shared = PhoneAvatarActivity()
-    @Published var active = true
+    @Published private(set) var active = true
     @Published private(set) var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private(set) var sceneActive = true
+    private(set) var botsTabSelected = true
+    private(set) var botsListAtRoot = true
     private var completions = AvatarCompletions()
     private var observer: NSObjectProtocol?
 
-    private init() {
-        observer = NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated {
-                let next = ProcessInfo.processInfo.isLowPowerModeEnabled
-                if PhoneAvatarActivity.shared.lowPower != next { PhoneAvatarActivity.shared.lowPower = next }
+    init(observePowerState: Bool = true) {
+        if observePowerState {
+            observer = NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let next = ProcessInfo.processInfo.isLowPowerModeEnabled
+                    if self.lowPower != next { self.lowPower = next }
+                }
             }
         }
+    }
+
+    func update(sceneActive: Bool? = nil, botsTabSelected: Bool? = nil, botsListAtRoot: Bool? = nil) {
+        if let sceneActive { self.sceneActive = sceneActive }
+        if let botsTabSelected { self.botsTabSelected = botsTabSelected }
+        if let botsListAtRoot { self.botsListAtRoot = botsListAtRoot }
+        let next = self.sceneActive && self.botsTabSelected && self.botsListAtRoot
+        if active != next { active = next }
     }
 
     func completed(_ botID: String, now: Date = .now) -> Bool { completions.completed(botID.lowercased(), now: now) }
@@ -339,9 +433,10 @@ struct PhoneClassicAvatar: View {
 
 /// What a helper was asked and answered, read-only.
 struct HelperTranscriptView: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
     let session: SessionRef
     let title: String
+    let connection: UUID
     @State private var lines: [ChatLine] = []
     @State private var problem: String?
     @State private var loaded = false
@@ -357,9 +452,9 @@ struct HelperTranscriptView: View {
                 }
                 ForEach(ChatTimeline.entries(lines)) { entry in
                     if let day = entry.dayTitle {
-                        DayLine(title: day)
+                        DayLine(title: day).equatable()
                     } else if let line = entry.line {
-                        LineView(line: line, time: entry.time) { _, _ in }
+                        LineView(line: line, time: entry.time) { _, _ in }.equatable()
                     }
                 }
             }
@@ -369,7 +464,7 @@ struct HelperTranscriptView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task(id: session) {
             while !Task.isCancelled {
-                do { lines = try await store.helperTranscript(session); problem = nil } catch { problem = error.localizedDescription }
+                do { lines = try await store.helperTranscript(session, in: connection); problem = nil } catch { problem = error.localizedDescription }
                 loaded = true
                 try? await Task.sleep(for: .seconds(5))
             }

@@ -45,8 +45,49 @@ struct ChatMessageLocation: Equatable, Sendable {
         let id: UUID, date: Date
         init(_ message: ChatMessage) { id = message.id; date = message.transcriptDate }
     }
+    struct CachedBuffer: Equatable {
+        let anchorFirstID: UUID
+        let count: Int
+    }
+    static let maxCachedBuffers = 32
+    /// LRU cache of each conversation's expanded mounted buffer so switching chats preserves loaded history.
+    private(set) var cachedBuffers: [UUID: CachedBuffer] = [:]
+    private var cachedBufferOrder: [UUID] = []
     /// The transcript's height as last measured: what an opening page has to fill.
     var viewportHeight: CGFloat = 900
+    /// Conversations whose post-switch opening expansion (mounting + text-view upgrade) is still in progress.
+    private var expandingConversations: Set<UUID> = []
+
+    func setOpeningExpansion(_ active: Bool, for id: UUID) {
+        if active { expandingConversations.insert(id) } else { expandingConversations.remove(id) }
+    }
+
+    func isExpanding(_ id: UUID) -> Bool { expandingConversations.contains(id) }
+
+    /// Remembers a conversation's mounted buffer (`anchorFirstID` + `count`, bounded by `ChatViewport.maxWindowSize`)
+    /// across chat switches in an LRU cache capped at `maxCachedBuffers`.
+    func rememberBuffer(_ id: UUID, firstID: UUID?, count: Int) {
+        guard let firstID, count > 0 else { return }
+        cachedBuffers[id] = CachedBuffer(anchorFirstID: firstID, count: min(count, ChatViewport.maxWindowSize))
+        if let existing = cachedBufferOrder.firstIndex(of: id) {
+            cachedBufferOrder.remove(at: existing)
+        }
+        cachedBufferOrder.append(id)
+        while cachedBufferOrder.count > Self.maxCachedBuffers {
+            let evicted = cachedBufferOrder.removeFirst()
+            cachedBuffers.removeValue(forKey: evicted)
+        }
+    }
+
+    /// Returns the cached buffer for `id` (refreshing its LRU recency), if any.
+    func cachedBuffer(for id: UUID) -> CachedBuffer? {
+        guard let buffer = cachedBuffers[id] else { return nil }
+        if let existing = cachedBufferOrder.firstIndex(of: id) {
+            cachedBufferOrder.remove(at: existing)
+            cachedBufferOrder.append(id)
+        }
+        return buffer
+    }
 
     /// The chat is being selected with unread replies: it opens at `message`, the earliest of them.
     func opensUnread(_ id: UUID, at message: UnreadOpening?) { unreadOpenings[id] = message }
@@ -54,15 +95,15 @@ struct ChatMessageLocation: Equatable, Sendable {
     /// The earliest unread message `id` opens at, once.
     func takeUnreadOpening(_ id: UUID) -> UnreadOpening? { unreadOpenings.removeValue(forKey: id) }
 
-    /// Where `id` opens: its saved message when that is still shown, else the newest (a gone message is forgotten).
-    /// `unread`: the earliest unread message the view opened at; the chat is away from the newest unless it is the last.
+    /// True while the person recently sent into `id` from outside its composer and the viewport has not yet jumped.
+    func hasPendingSend(_ id: UUID) -> Bool { sent.contains(id) }
+
+    /// Chats always open at the newest message: clear any stale mid-chat position, archive anchor, unread anchor, or away count.
     func open(_ id: UUID, shown: [UUID], unread: UUID? = nil) -> Opening {
         opening.insert(id)
-        sent.remove(id) // Sent while another chat was shown: this one opens at its newest anyway.
-        if let unread, unread != shown.last { setAway(id, away[id] ?? 0); return .message(unread) }
-        guard let saved = positions[id], shown.contains(saved) else { positions[id] = nil; pins[id] = nil; setAway(id, nil); return .newest }
-        setAway(id, away[id] ?? 0)
-        return .message(saved)
+        sent.remove(id)
+        toBottom(id)
+        return .newest
     }
 
     /// The opening scroll settled; what the view shows now is the user's position.
@@ -112,8 +153,14 @@ struct ChatMessageLocation: Equatable, Sendable {
         setAway(id, away[id] ?? 0)
     }
 
-    /// Sending a message or Jump to latest: back at the newest.
-    func toBottom(_ id: UUID) { positions[id] = nil; archivePositions[id] = nil; pins[id] = nil; setAway(id, nil) }
+    /// Sending a message, opening a chat, or Jump to latest: back at the newest.
+    func toBottom(_ id: UUID) {
+        positions[id] = nil
+        archivePositions[id] = nil
+        unreadOpenings[id] = nil
+        pins[id] = nil
+        setAway(id, nil)
+    }
 
     /// The person sent into `id` from anywhere (composer, choice card, Retry, steering, an approval): the chat is back at
     /// its newest and follows, and its view goes there at its next arrival or layout, as the composer's `latest()` does.

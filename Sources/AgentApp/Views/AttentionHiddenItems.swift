@@ -14,6 +14,8 @@ struct AttentionHiddenButton: View {
         let hidden = store.hiddenAttention(inboxes: inboxes, readings: readings)
         if !hidden.isEmpty {
             Button("Hidden (\(hidden.count))") { showing.toggle() }
+                .buttonStyle(.appleSecondary)
+                .controlSize(.small)
                 .help("Items you dismissed or hid that are still waiting")
                 .popover(isPresented: $showing, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -25,7 +27,9 @@ struct AttentionHiddenButton: View {
                                     Text(verbatim: item.label).font(.callout).foregroundStyle(.secondary).lineLimit(2)
                                 }
                                 Spacer(minLength: 12)
-                                Button("Show Again") { store.showAgain(item.mark) }.controlSize(.small)
+                                Button("Show Again") { store.showAgain(item.mark) }
+                                    .buttonStyle(.appleSecondary)
+                                    .controlSize(.small)
                             }
                         }
                     }.padding().frame(width: 340)

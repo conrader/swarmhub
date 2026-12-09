@@ -1,14 +1,25 @@
 import SwiftUI
 
 struct BotUsageOverview: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            BotUsageOverviewContent(store: relay.store, bot: bot, usageEntry: relay.store.usageEntry(for: bot))
+        }
+    }
+}
+
+private struct BotUsageOverviewContent: View {
+    let store: AppStore
+    let bot: Bot
+    @ObservedObject var usageEntry: BotUsageEntry
     @State private var note = ""
 
     var body: some View {
         let server = store.herdrServer(for: bot)
         let presence = store.herdrPresence(for: bot)
-        let usage = presence?.usage
+        let usage = usageEntry.usage ?? presence?.usage
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Context & spend").accessibilityAddTraits(.isHeader)
@@ -83,7 +94,25 @@ final class RuntimeSignInState: ObservableObject {
 }
 
 struct RuntimeAccountRow: View {
-    @EnvironmentObject private var store: AppStore
+    let server: HerdrServer
+    let template: String?
+
+    /// "Sign in…" is for a program that is signed out or whose status cannot be read; an account the server does
+    /// not report (Antigravity before the server checks its sign-in file) is not a reason to ask for a sign-in.
+    nonisolated static func showsSignIn(state: HerdrClient.RuntimeAccount.State?, hasAccount: Bool, unavailable: Bool, legacyStatus: Bool) -> Bool {
+        if hasAccount { return state == .signedOut }
+        return unavailable || legacyStatus
+    }
+
+    var body: some View {
+        StoreAware { relay in
+            RuntimeAccountRowBody(store: relay.store, server: server, template: template)
+        }
+    }
+}
+
+private struct RuntimeAccountRowBody: View {
+    let store: AppStore
     let server: HerdrServer
     let template: String?
     @State private var account: HerdrClient.RuntimeAccount?
@@ -92,13 +121,6 @@ struct RuntimeAccountRow: View {
     @State private var startRequested = false
     @State private var legacyStatus = false
     @State private var checks = 0
-
-    /// "Sign in…" is for a program that is signed out or whose status cannot be read; an account the server does
-    /// not report (Antigravity before the server checks its sign-in file) is not a reason to ask for a sign-in.
-    nonisolated static func showsSignIn(state: HerdrClient.RuntimeAccount.State?, hasAccount: Bool, unavailable: Bool, legacyStatus: Bool) -> Bool {
-        if hasAccount { return state == .signedOut }
-        return unavailable || legacyStatus
-    }
 
     /// What the account reading is of: a row shown again for another server or AI reads afresh instead of keeping the
     /// last one's state.
@@ -115,7 +137,7 @@ struct RuntimeAccountRow: View {
                     case .unreported: Text("CLI account unreported")
                     }
                 } else if unavailable { Text("CLI status unavailable") }
-                if Self.showsSignIn(state: account?.state, hasAccount: account != nil, unavailable: unavailable, legacyStatus: legacyStatus) {
+                if RuntimeAccountRow.showsSignIn(state: account?.state, hasAccount: account != nil, unavailable: unavailable, legacyStatus: legacyStatus) {
                     Spacer(minLength: 2)
                     Button("Sign in…") { startRequested = true }.buttonStyle(.link)
                         .disabled(startRequested)
@@ -171,13 +193,25 @@ struct RuntimeAccountRow: View {
 }
 
 struct SummarizeBotButton: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
     var disabled = false
     let notice: (String) -> Void
 
     var body: some View {
-        if bot.messages.contains(where: { $0.role == .assistant && !$0.isStreaming && $0.presentation == .text }) {
+        BotStoreAware(bot: bot) { relay in
+            SummarizeBotButtonBody(store: relay.store, bot: bot, disabled: disabled, notice: notice)
+        }
+    }
+}
+
+private struct SummarizeBotButtonBody: View {
+    let store: AppStore
+    let bot: Bot
+    var disabled = false
+    let notice: (String) -> Void
+
+    var body: some View {
+        if bot.messages.reversed().contains(where: { $0.role == .assistant && !$0.isStreaming && $0.presentation == .text }) {
             Button(store.summarizingChats.contains(bot.id) ? "Preparing chat summary…" : "Summarize & start fresh") {
                 notice("")
                 Task {

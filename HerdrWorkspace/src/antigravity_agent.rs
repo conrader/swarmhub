@@ -17,7 +17,11 @@ use std::{
 
 type Error = Box<dyn std::error::Error>;
 const WORKSPACE: &str = "SWARMHUB_ANTIGRAVITY_WORKSPACE";
+pub(crate) const ROOT_PID_ENV: &str = "SWARMHUB_ANTIGRAVITY_ROOT_PID";
 const HOOK: &str = "swarmhub-chat-reply";
+const HELPER_HOOK: &str = "swarmhub-helper-reply";
+const HELPER_ENV: &str = "SWARMHUB_ANTIGRAVITY_HELPER";
+const HOOK_EXE_ENV: &str = "SWARMHUB_ANTIGRAVITY_HOOK_EXE";
 const LOGS: &str = ".system_generated/logs";
 
 fn resolve_agy_binary(explicit: Option<std::ffi::OsString>, home: Option<&Path>) -> Option<PathBuf> {
@@ -55,6 +59,22 @@ pub fn models() -> Result<(), Error> {
     )
 }
 
+fn is_helper_launch(db: &Path, launch: &str) -> rusqlite::Result<bool> {
+    let conn = history::connection(db)?;
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1)",
+        [launch],
+        |row| row.get::<_, bool>(0),
+    )
+}
+
+fn workspace_allowed(db: &Path, launch: &str, folder: &Path) -> rusqlite::Result<bool> {
+    if crate::gemini_agent::bridge_made(folder) {
+        return Ok(true);
+    }
+    is_helper_launch(db, launch)
+}
+
 pub fn launch() -> Result<(), Error> {
     let (journal, key) = agent::session()?;
     if let Some(tty) = crate::opencode_agent::terminal_path().and_then(|s| s.into_string().ok()) {
@@ -65,37 +85,56 @@ pub fn launch() -> Result<(), Error> {
         ));
     }
     let folder = env::current_dir()?;
-    if !crate::gemini_agent::bridge_made(&folder) {
-        return Err("Antigravity needs a SwarmHub bot workspace.".into());
-    }
+    let is_helper = is_helper_launch(&journal, &key)?;
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
     let exe = env::current_exe()?;
     let path = exe
         .to_str()
         .filter(|s| !s.chars().any(char::is_control))
         .ok_or("Invalid workspace program path.")?;
-    install_hook(&folder, path)?;
-    let browser = env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
-        && crate::browser_box::browser_for(&journal, &key);
-    install_browser(&folder, path, browser)?;
+    if is_helper {
+        let home = home.as_deref().ok_or("Missing home directory.")?;
+        install_helper_hook(home)?;
+        let browser = env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
+            && crate::browser_box::browser_for(&journal, &key);
+        if browser {
+            install_global_browser_mcp(home, path)?;
+        }
+    } else {
+        if !crate::gemini_agent::bridge_made(&folder) {
+            return Err("Antigravity needs a SwarmHub bot workspace.".into());
+        }
+        install_hook(&folder, path)?;
+        let browser = env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
+            && crate::browser_box::browser_for(&journal, &key);
+        install_browser(&folder, home.as_deref(), path, browser)?;
+    }
     let mut args: Vec<_> = env::args_os().skip(2).collect();
     let plain = args.is_empty();
+    let review_helper = is_helper && plain && crate::codex_agent::is_review_launch(&journal, &key);
     crate::runtimes::ModelAgent::Antigravity.add_model_arg(&mut args)?;
-    let home = env::var_os("HOME").map(PathBuf::from);
     apply_session_args(
         &mut args,
         &folder,
         home.as_deref(),
         plain,
         crate::bot_agent_settings::project_auto(),
+        review_helper,
     );
-    Err(
-        agy_command(home.as_deref())
-            .args(args)
-            .env(WORKSPACE, folder)
-            .env_remove(crate::runtimes::MODEL_ENV).env_remove(crate::TOKEN_ENV)
-            .exec()
-            .into(),
-    )
+    let mut cmd = agy_command(home.as_deref());
+    cmd.args(args)
+        .env(WORKSPACE, &folder)
+        .env(ROOT_PID_ENV, std::process::id().to_string())
+        .env_remove(crate::runtimes::MODEL_ENV)
+        .env_remove(crate::TOKEN_ENV);
+    if is_helper {
+        cmd.env(HELPER_ENV, "1").env(HOOK_EXE_ENV, path);
+    } else {
+        cmd.env_remove(HELPER_ENV).env_remove(HOOK_EXE_ENV);
+    }
+    Err(cmd.exec().into())
 }
 
 pub(crate) fn artifact_footer(agent: &crate::core::Terminal) -> bool {
@@ -105,12 +144,230 @@ pub(crate) fn artifact_footer(agent: &crate::core::Terminal) -> bool {
 }
 
 fn idle_artifacts(screen: &str) -> bool {
-    let mut lines = screen.lines().rev().map(str::trim).filter(|s| !s.is_empty());
+    let mut lines = screen.lines().rev().map(str::trim).filter(|s| !s.is_empty())
+        .skip_while(|line| {
+            !line.to_ascii_lowercase().contains("/artifact")
+                && crate::core::is_composer_footer(line)
+        });
     if lines.next() != Some(">") { return false; }
+    let mut lines = lines.skip_while(|line| crate::core::is_horizontal_rule(line));
     lines.next().and_then(|line| line.split_once(" · ")).is_some_and(|(count, action)| {
         action == "/artifact to review" && count.split_once(' ').is_some_and(|(n, word)|
             n.parse::<u32>().is_ok_and(|n| n > 0) && matches!(word, "artifact" | "artifacts"))
     })
+}
+
+/// Detects Antigravity CLI's live background-task status footer (e.g. `1 task(s)`, `2 task(s)`)
+/// in the bottom lines of the terminal screen.
+pub(crate) fn has_running_tasks_footer(screen: &str) -> bool {
+    screen
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(6)
+        .any(line_has_running_tasks)
+}
+
+fn line_has_running_tasks(line: &str) -> bool {
+    let lower_line = line.to_ascii_lowercase();
+    let has_status_bar_context = line.contains('·')
+        || lower_line.contains("/tasks")
+        || lower_line.contains("for shortcuts");
+    if !has_status_bar_context {
+        return false;
+    }
+    let mut prev: Option<&str> = None;
+    for token in line.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        let is_tasks_word = lower
+            .strip_prefix("task(s)")
+            .is_some_and(|rest| rest.chars().all(|c| !c.is_ascii_alphanumeric()));
+        if is_tasks_word
+            && let Some(count) = prev
+            && count
+                .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+                .parse::<u32>()
+                .is_ok_and(|n| n > 0)
+        {
+            return true;
+        }
+        prev = Some(token);
+    }
+    false
+}
+
+fn is_spinner_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏'
+            | '⣾' | '⣽' | '⣻' | '⢿' | '⡿' | '⣟' | '⣯' | '⣷'
+            | '◐' | '◓' | '◑' | '◒' | '◴' | '◷' | '◶' | '◵' | '⏳'
+    )
+}
+
+fn is_box_continuation(line: &str) -> bool {
+    line.trim_start()
+        .starts_with(['│', '┃', '├', '└', '╰', '╵', '║'])
+}
+
+fn starts_with_word_prefix(lower: &str, word: &str) -> bool {
+    lower.strip_prefix(word).is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(|c: char| !c.is_ascii_alphanumeric())
+    })
+}
+
+fn is_active_turn_line(line: &str, immediate: bool) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || crate::core::is_background_task_banner(trimmed) {
+        return false;
+    }
+    let stripped = trimmed.trim_start_matches(|c: char| {
+        matches!(c, '│' | '┃' | '├' | '└' | '╰' | '╭' | '─') || c.is_whitespace()
+    });
+    if stripped.is_empty() {
+        return false;
+    }
+    if stripped.chars().take(3).any(is_spinner_char) {
+        return true;
+    }
+    if let Some(after_bullet) =
+        stripped.strip_prefix(['●', '•', '⏺', '▸', '⏵', '✦', '◆', '⧖'])
+    {
+        let lower = after_bullet.trim_start().to_ascii_lowercase();
+        if [
+            "thinking",
+            "thought for",
+            "running",
+            "executing",
+            "working",
+            "generating",
+            "streaming",
+            "reasoning",
+            "calling",
+            "searching",
+            "reading",
+            "writing",
+            "editing",
+            "waiting for",
+        ]
+        .iter()
+        .any(|verb| starts_with_word_prefix(&lower, verb))
+        {
+            return true;
+        }
+    }
+    if immediate {
+        let lower = stripped.to_ascii_lowercase();
+        if lower.starts_with("thought for ")
+            || lower.ends_with("esc to interrupt")
+            || lower.ends_with("esc to cancel")
+        {
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix("thinking") {
+            let rest = rest.trim_start();
+            if rest.is_empty()
+                || rest.starts_with("...")
+                || rest.starts_with('…')
+                || rest.starts_with('(')
+                || rest.starts_with('·')
+            {
+                return true;
+            }
+        }
+        if let Some(rest) = lower.strip_prefix("running") {
+            let rest = rest.trim_start();
+            if rest.is_empty()
+                || rest.starts_with("...")
+                || rest.starts_with('…')
+                || rest.starts_with('(')
+                || rest.starts_with(':')
+                || rest.starts_with('·')
+                || ["command", "tool", "bash", "shell", "tests", "build"]
+                    .iter()
+                    .any(|noun| starts_with_word_prefix(rest, noun))
+            {
+                return true;
+            }
+        }
+        for verb in ["working", "generating", "streaming", "executing", "reasoning"] {
+            if let Some(rest) = lower.strip_prefix(verb) {
+                let rest = rest.trim_start();
+                if rest.is_empty()
+                    || rest.starts_with("...")
+                    || rest.starts_with('…')
+                    || rest.starts_with('(')
+                    || rest.starts_with('·')
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detects an Antigravity CLI screen whose LLM turn has finished (idle bare/placeholder composer,
+/// no active spinner/thinking/tool indicator above the composer) while one or more background
+/// shell commands are still running (`1 task(s) · /tasks` footer).
+pub(crate) fn idle_with_background_tasks(screen: &str) -> bool {
+    if !has_running_tasks_footer(screen) {
+        return false;
+    }
+    let mut tail: Vec<_> = screen.trim_end().lines().rev().take(30).collect();
+    tail.reverse();
+    if tail.iter().any(|raw| {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        lower.contains("press up to edit queued messages")
+            || (trimmed.starts_with('▸') && lower.contains("(alt+m to send immediately)"))
+    }) {
+        return false;
+    }
+    let mut bottom = tail.len();
+    while bottom > 0 {
+        let line = tail[bottom - 1].trim();
+        if line.is_empty() || crate::core::is_composer_footer(line) {
+            bottom -= 1;
+        } else {
+            break;
+        }
+    }
+    if bottom == 0 {
+        return false;
+    }
+    let prompt_line = tail[bottom - 1].trim();
+    let Some(rest) = prompt_line.strip_prefix(['>', '❯']) else {
+        return false;
+    };
+    if !crate::core::is_composer_placeholder(rest) {
+        return false;
+    }
+    // Inspect the nearest content lines right above the composer box (skipping rules and
+    // background-task banners) so an active mid-turn spinner/thinking/tool call is never
+    // mistaken for an idle composer.
+    let above: Vec<&str> = tail[..bottom - 1]
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| {
+            !l.is_empty()
+                && !crate::core::is_horizontal_rule(l)
+                && !crate::core::is_background_task_banner(l)
+        })
+        .take(16)
+        .collect();
+    let mut still_immediate = true;
+    for line in above {
+        if is_active_turn_line(line, still_immediate) {
+            return false;
+        }
+        if !is_box_continuation(line) {
+            still_immediate = false;
+        }
+    }
+    true
 }
 
 /// Polls and outbox preflight must not correct an old status across an in-flight send.
@@ -196,19 +453,42 @@ fn push_unique_path(paths: &mut Vec<String>, path: &Path) {
     }
 }
 
-fn session_settings(folder: &Path, home: Option<&Path>, auto_mode: bool) -> Option<String> {
+fn session_settings(
+    folder: &Path,
+    home: Option<&Path>,
+    auto_mode: bool,
+    review_helper: bool,
+) -> Option<String> {
     let mut trusted = existing_trusted_workspaces(home);
     push_unique_path(&mut trusted, folder);
     if let Ok(real) = folder.canonicalize() {
         push_unique_path(&mut trusted, &real);
     }
-    if trusted.is_empty() && !auto_mode {
+    if trusted.is_empty() && !auto_mode && !review_helper {
         return None;
     }
     let mut settings = json!({ "trustedWorkspaces": trusted });
-    if auto_mode {
+    if review_helper {
+        settings["allowNonWorkspaceAccess"] = json!(false);
+        settings["artifactReviewPolicy"] = json!("always-proceed");
+        // Fail closed for any unknown/mutating tool while auto-allowing read_file and hard-denying
+        // shell, writes, network and MCP so an untrusted diff can neither execute nor stall on prompts.
+        settings["toolPermission"] = json!("request-review");
+        settings["permissions"] = json!({
+            "deny": [
+                "command(*)",
+                "write_file(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)",
+                "mcp(*)"
+            ],
+            "allow": ["read_file(*)"]
+        });
+    } else if auto_mode {
         settings["allowNonWorkspaceAccess"] = json!(true);
         settings["artifactReviewPolicy"] = json!("always-proceed");
+        settings["toolPermission"] = json!("always-proceed");
     }
     Some(settings.to_string())
 }
@@ -219,10 +499,12 @@ fn apply_session_args(
     home: Option<&Path>,
     plain: bool,
     auto: bool,
+    review: bool,
 ) {
-    let auto_mode = plain && auto;
+    let review_helper = plain && review;
+    let auto_mode = plain && auto && !review_helper;
     if !has_settings_arg(args)
-        && let Some(settings) = session_settings(folder, home, auto_mode)
+        && let Some(settings) = session_settings(folder, home, auto_mode, review_helper)
     {
         args.extend(["--settings".into(), settings.into()]);
     }
@@ -235,14 +517,70 @@ fn apply_session_args(
     }
 }
 
-fn install_hook(folder: &Path, exe: &str) -> Result<(), Error> {
-    let dir = folder.join(".agents");
-    if !dir.exists() {
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+fn ensure_private_dir(path: &Path, error: &str) -> Result<(), Error> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !path.symlink_metadata()?.is_dir() {
+                return Err(error.into());
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
     }
-    if !dir.symlink_metadata()?.is_dir() {
-        return Err("Expected a workspace .agents directory.".into());
+}
+
+const HOOKS_MAX_BYTES: usize = 256 * 1024;
+const HOOKS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn lock_advisory_file(
+    file: &fs::File,
+    timeout: std::time::Duration,
+    timeout_error: &str,
+) -> Result<(), Error> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(timeout_error.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
     }
+}
+
+fn lock_hooks_file(file: &fs::File, timeout: std::time::Duration) -> Result<(), Error> {
+    lock_advisory_file(
+        file,
+        timeout,
+        "Timed out waiting for Antigravity hooks.json lock.",
+    )
+}
+
+fn install_hook_in(
+    dir: &Path,
+    name: &str,
+    definition: Value,
+    dir_error: &str,
+    file_error: &str,
+) -> Result<(), Error> {
+    ensure_private_dir(dir, dir_error)?;
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(".swarmhub-hooks.lock"))?;
+    lock_advisory_file(
+        &lock_file,
+        HOOKS_LOCK_TIMEOUT,
+        "Timed out waiting for Antigravity hooks.json lock.",
+    )?;
     let path = dir.join("hooks.json");
     let mut hooks: serde_json::Map<String, Value> = match fs::OpenOptions::new()
         .read(true)
@@ -251,38 +589,104 @@ fn install_hook(folder: &Path, exe: &str) -> Result<(), Error> {
     {
         Ok(file) => {
             let meta = file.metadata()?;
-            if !meta.is_file() || meta.len() > 256 * 1024 {
-                return Err("Unable to read workspace hooks.json.".into());
+            if !meta.is_file() || meta.len() > HOOKS_MAX_BYTES as u64 {
+                return Err(file_error.into());
             }
-            serde_json::from_reader(file)?
+            let mut text = String::new();
+            file.take(HOOKS_MAX_BYTES as u64 + 1)
+                .read_to_string(&mut text)?;
+            if text.len() > HOOKS_MAX_BYTES {
+                return Err(file_error.into());
+            }
+            if text.trim().is_empty() {
+                Default::default()
+            } else {
+                serde_json::from_str(&text)?
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
         Err(e) => return Err(e.into()),
     };
-    let definition = json!({"UserPromptSubmit":[{"type":"command","command":format!("{} antigravity-session", agent::shell_quote(exe)), "timeout":5}], "Stop":[{"type":"command","command":format!("{} antigravity-reply", agent::shell_quote(exe)), "timeout":agent::REPLY_HOOK_SECONDS}]});
-    if hooks.get(HOOK) == Some(&definition) {
+    if hooks.get(name) == Some(&definition) {
         return Ok(());
     }
-    hooks.insert(HOOK.to_owned(), definition);
+    hooks.insert(name.to_owned(), definition);
+    let serialized = serde_json::to_vec_pretty(&hooks)?;
+    if serialized.len() > HOOKS_MAX_BYTES {
+        return Err(file_error.into());
+    }
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&mut tmp, &hooks)?;
+    tmp.write_all(&serialized)?;
     tmp.flush()?;
     tmp.persist(path)?;
     Ok(())
 }
 
-/// The workspace plugin that gives Antigravity the browser's MCP server. Antigravity takes stdio MCP servers
-/// only from its user-wide `~/.gemini/config/mcp_config.json` (shared by every agy session of this user;
-/// `--settings` refuses `mcpServers`) or from a plugin. A plugin in the bot's own `.agents/plugins/` stays with
-/// this bot, and agy names a plugin's servers `<plugin>_<server>`: `swarmhub` + `browser` is `swarmhub_browser`.
+fn install_hook(folder: &Path, exe: &str) -> Result<(), Error> {
+    let dir = folder.join(".agents");
+    let definition = json!({"UserPromptSubmit":[{"type":"command","command":format!("{} antigravity-session", agent::shell_quote(exe)), "timeout":5}], "Stop":[{"type":"command","command":format!("{} antigravity-reply", agent::shell_quote(exe)), "timeout":agent::REPLY_HOOK_SECONDS}]});
+    install_hook_in(
+        &dir,
+        HOOK,
+        definition,
+        "Expected a workspace .agents directory.",
+        "Unable to read workspace hooks.json.",
+    )
+}
+
+fn helper_hook_command(subcommand: &str) -> String {
+    format!(
+        "case \"${{{HELPER_ENV}}}:${{{HOOK_EXE_ENV}}}\" in 1:/*) exec \"${HOOK_EXE_ENV}\" {subcommand};; *) printf '{{}}\\n';; esac"
+    )
+}
+
+/// Installs an opt-in helper hook in `~/.gemini/config/hooks.json` so helper launches in
+/// default agent folders, `--here` project checkouts, `--worktree` repos, or `--review`
+/// folders capture replies without writing `.agents/` files into those directories.
+/// Non-helper Antigravity sessions do not set `SWARMHUB_ANTIGRAVITY_HELPER` and skip it.
+fn install_helper_hook(home: &Path) -> Result<(), Error> {
+    if !home.is_absolute() {
+        return Err("Missing home directory.".into());
+    }
+    let gemini = home.join(".gemini");
+    ensure_private_dir(&gemini, "Expected a ~/.gemini directory.")?;
+    let config = gemini.join("config");
+    let definition = json!({
+        "UserPromptSubmit": [{
+            "type": "command",
+            "command": helper_hook_command("antigravity-session"),
+            "timeout": 5
+        }],
+        "Stop": [{
+            "type": "command",
+            "command": helper_hook_command("antigravity-reply"),
+            "timeout": agent::REPLY_HOOK_SECONDS
+        }]
+    });
+    install_hook_in(
+        &config,
+        HELPER_HOOK,
+        definition,
+        "Expected a ~/.gemini/config directory.",
+        "Unable to read ~/.gemini/config/hooks.json.",
+    )
+}
+
+/// Registers the Browser Box MCP server in Antigravity's static user-wide `~/.gemini/config/mcp_config.json`.
+///
+/// Antigravity loads `~/.gemini/config/mcp_config.json` unconditionally, whereas workspace plugins under
+/// `.agents/plugins/` are gated by `agy`'s plugin reloader (`rpcs_plugin_auth`) and are skipped when `agy`
+/// has no signed-in Antigravity user (`Not reloading plugin MCP servers: cannot get the signed-in user`).
+/// `swarmhub-herdr mcp-browser` itself enforces per-bot ownership via `SWARMHUB_SESSION_KEY` and `browser.sock`,
+/// so non-browser bots and personal `agy` sessions never receive browser tools.
 const BROWSER_PLUGIN: &str = "swarmhub";
 
 fn browser_manifest() -> Value {
     json!({"name": BROWSER_PLUGIN, "version": "1.0.0", "description": "SwarmHub: this bot's own browser (Browser Box)."})
 }
 
-/// Whether the plugin folder holds only what `install_browser` writes: the person may have a plugin of their
-/// own called `swarmhub`, and that one is never changed or removed.
+/// Whether the plugin folder holds only what SwarmHub's legacy workspace plugin wrote: the person may have
+/// a plugin of their own called `swarmhub`, and that one is never changed or removed.
 fn browser_plugin_is_ours(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else { return false };
     let read = |name: &str| fs::read(dir.join(name)).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
@@ -307,46 +711,214 @@ fn browser_plugin_is_ours(dir: &Path) -> bool {
     manifest_ok && config_ok
 }
 
-/// Writes the browser plugin into the bot's workspace for the bot that has the browser, and removes it from
-/// every other bot's (the browser can be given to another bot). A `swarmhub` plugin SwarmHub did not write
-/// is left alone: then that bot has no browser in Antigravity.
-fn install_browser(folder: &Path, exe: &str, browser: bool) -> Result<(), Error> {
-    let plugins = folder.join(".agents/plugins");
-    let dir = plugins.join(BROWSER_PLUGIN);
-    let there = dir.symlink_metadata().is_ok_and(|meta| meta.is_dir());
-    if there && !browser_plugin_is_ours(&dir) {
-        eprintln!("Antigravity: {} is not SwarmHub's browser plugin; left as it is.", dir.display());
-        return Ok(());
+static GLOBAL_MCP_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const MCP_CONFIG_MAX_BYTES: usize = 1024 * 1024;
+
+fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
+    if !home.is_absolute() {
+        return Err("Missing home directory.".into());
     }
-    if !browser {
-        if there {
+    let _guard = GLOBAL_MCP_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gemini = home.join(".gemini");
+    ensure_private_dir(&gemini, "Expected a ~/.gemini directory.")?;
+    let config_dir = gemini.join("config");
+    ensure_private_dir(&config_dir, "Expected a ~/.gemini/config directory.")?;
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(config_dir.join(".swarmhub-mcp-config.lock"))?;
+    lock_advisory_file(
+        &lock_file,
+        HOOKS_LOCK_TIMEOUT,
+        "Timed out waiting for Antigravity mcp_config.json lock.",
+    )?;
+    let path = config_dir.join("mcp_config.json");
+    let (existing_perms, mut root) = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.len() > MCP_CONFIG_MAX_BYTES as u64 {
+                eprintln!(
+                    "Antigravity: {} is not a regular file within {} bytes; skipping browser MCP registration.",
+                    path.display(),
+                    MCP_CONFIG_MAX_BYTES,
+                );
+                return Ok(());
+            }
+            let perms = meta.permissions();
+            let mut bytes = Vec::new();
+            file.take(MCP_CONFIG_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MCP_CONFIG_MAX_BYTES {
+                eprintln!(
+                    "Antigravity: {} exceeds {} bytes; skipping browser MCP registration.",
+                    path.display(),
+                    MCP_CONFIG_MAX_BYTES,
+                );
+                return Ok(());
+            }
+            let root = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                json!({})
+            } else {
+                match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(val) => val,
+                    Err(err) => {
+                        eprintln!(
+                            "Antigravity: {} contains malformed JSON ({err}); skipping browser MCP registration.",
+                            path.display(),
+                        );
+                        return Ok(());
+                    }
+                }
+            };
+            (Some(perms), root)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, json!({})),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            eprintln!(
+                "Antigravity: {} is a symlink; skipping browser MCP registration.",
+                path.display(),
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let Some(root_obj) = root.as_object_mut() else {
+        eprintln!(
+            "Antigravity: {} is not a JSON object; skipping browser MCP registration.",
+            path.display(),
+        );
+        return Ok(());
+    };
+    let Some(servers) = root_obj
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    else {
+        eprintln!(
+            "Antigravity: mcpServers in {} is not a JSON object; skipping browser MCP registration.",
+            path.display(),
+        );
+        return Ok(());
+    };
+    let desired = json!({"command": exe, "args": ["mcp-browser"]});
+    if let Some(existing) = servers.get(crate::browser_box::SERVER) {
+        if existing == &desired {
+            return Ok(());
+        }
+        // Preserve any user-authored `swarmhub_browser` entry that is not ours.
+        if existing.get("args") != Some(&json!(["mcp-browser"])) {
+            eprintln!(
+                "Antigravity: {} in {} is not SwarmHub's browser MCP entry; left as it is.",
+                crate::browser_box::SERVER,
+                path.display(),
+            );
+            return Ok(());
+        }
+    }
+    servers.insert(crate::browser_box::SERVER.to_string(), desired);
+    let mut tmp = tempfile::NamedTempFile::new_in(&config_dir)?;
+    serde_json::to_writer_pretty(&mut tmp, &root)?;
+    tmp.flush()?;
+    if let Some(perms) = existing_perms {
+        tmp.as_file().set_permissions(perms)?;
+    }
+    tmp.persist(path)?;
+    Ok(())
+}
+
+/// Registers `swarmhub_browser` in `~/.gemini/config/mcp_config.json` when this bot has the browser, and removes
+/// SwarmHub's legacy workspace plugin `.agents/plugins/swarmhub` so it never collides with the global entry.
+/// A `swarmhub` plugin the person wrote themselves is never touched.
+fn install_browser(folder: &Path, home: Option<&Path>, exe: &str, browser: bool) -> Result<(), Error> {
+    let dir = folder.join(".agents/plugins").join(BROWSER_PLUGIN);
+    if dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        if browser_plugin_is_ours(&dir) {
             fs::remove_dir_all(&dir)?;
-        }
-        return Ok(());
-    }
-    for path in [&folder.join(".agents"), &plugins, &dir] {
-        if !path.exists() {
-            fs::DirBuilder::new().mode(0o700).create(path)?;
-        }
-        if !path.symlink_metadata()?.is_dir() {
-            return Err("Expected a workspace .agents/plugins directory.".into());
+        } else {
+            eprintln!("Antigravity: {} is not SwarmHub's browser plugin; left as it is.", dir.display());
         }
     }
-    let files = [
-        ("plugin.json", browser_manifest()),
-        ("mcp_config.json", json!({"mcpServers": {"browser": {"command": exe, "args": ["mcp-browser"]}}})),
-    ];
-    for (name, value) in files {
-        let path = dir.join(name);
-        if fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) == Some(value.clone()) {
-            continue;
+    if browser {
+        if let Some(home) = home.filter(|p| p.is_absolute()) {
+            install_global_browser_mcp(home, exe)?;
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        serde_json::to_writer_pretty(&mut tmp, &value)?;
-        tmp.flush()?;
-        tmp.persist(path)?;
     }
     Ok(())
+}
+
+/// Whether `agent` is an Antigravity CLI launch.
+pub(crate) fn is_antigravity_launch(
+    history: &history::History,
+    agent: &crate::core::Terminal,
+) -> bool {
+    if agent
+        .template
+        .as_deref()
+        .is_some_and(|t| t == crate::runtimes::ANTIGRAVITY_TEMPLATE || t == "antigravity")
+    {
+        return true;
+    }
+    let Some(key) = agent.launch_key() else {
+        return false;
+    };
+    history.db().is_ok_and(|db| {
+        db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM journal l
+                WHERE l.launch_key = ?1
+                  AND (
+                      l.launch_template = ?2
+                      OR json_extract(CASE WHEN json_valid(l.launch_runtime) THEN l.launch_runtime END, '$.harness') = 'Antigravity CLI'
+                      OR EXISTS(SELECT 1 FROM antigravity_terminals t WHERE t.launch = l.id)
+                  )
+            )",
+            params![key, crate::runtimes::ANTIGRAVITY_TEMPLATE],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    })
+}
+
+/// Whether this launch is an Antigravity bot that expects `swarmhub_browser` MCP tools to load.
+pub(crate) fn browser_mcp_expected(
+    history: &history::History,
+    agent: &crate::core::Terminal,
+) -> bool {
+    let Some(key) = agent.launch_key() else {
+        return false;
+    };
+    is_antigravity_launch(history, agent) && crate::browser_box::browser_for(history.file(), key)
+}
+
+/// Number of `.json` tool schema files in `~/.gemini/antigravity-cli/mcp/<server>/` modified at or after `created_ms`.
+pub(crate) fn mcp_cache_fresh_count(home: &Path, server: &str, created_ms: u64) -> usize {
+    let dir = home.join(".gemini/antigravity-cli/mcp").join(server);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let since = std::time::UNIX_EPOCH + std::time::Duration::from_millis(created_ms);
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(".json")
+                && !name.starts_with(".tmp")
+                && entry
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .is_some_and(|mtime| mtime >= since)
+        })
+        .count()
 }
 
 fn valid_id(id: &str) -> bool {
@@ -370,36 +942,92 @@ struct Session {
 }
 
 impl Session {
-    fn belongs_to(&self, folder: &Path) -> bool {
+    fn belongs_to(&self, db: &Path, launch: &str, folder: &Path) -> bool {
         valid_id(&self.conversation_id)
-            && crate::gemini_agent::bridge_made(folder)
             && folder.canonicalize().is_ok_and(|real| {
                 self.workspace_paths
                     .iter()
                     .any(|p| p.canonicalize().is_ok_and(|path| path == real))
             })
+            && workspace_allowed(db, launch, folder).unwrap_or(false)
     }
 }
 
+fn recorded_terminal_tty(db: &Path, launch: &str) -> Option<String> {
+    let conn = history::connection(db).ok()?;
+    conn.query_row(
+        "SELECT tty FROM antigravity_terminals t JOIN journal j ON j.id=t.launch WHERE j.launch_key=?1",
+        [launch],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn hook_process_allowed(db: &Path, launch: &str) -> bool {
+    let tty = recorded_terminal_tty(db, launch);
+    let matcher =
+        agent::process_guard::AgentMatcher::antigravity(env::var_os("SWARMHUB_ANTIGRAVITY_BIN"));
+    agent::process_guard::verify_current_process(ROOT_PID_ENV, tty.as_deref(), &matcher)
+}
+
+#[cfg(test)]
+fn hook_ancestry_allowed(
+    db: &Path,
+    launch: &str,
+    ancestors: &[agent::process_guard::ProcessInfo],
+    root_pid_env: Option<std::ffi::OsString>,
+    bin_env: Option<std::ffi::OsString>,
+) -> bool {
+    let Ok(expected_root_pid) = agent::process_guard::parse_root_pid(root_pid_env) else {
+        return false;
+    };
+    let tty = recorded_terminal_tty(db, launch);
+    let matcher = agent::process_guard::AgentMatcher::antigravity(bin_env);
+    agent::process_guard::verify_ancestry(ancestors, expected_root_pid, tty.as_deref(), &matcher)
+}
+
 /// A new conversation has no Stop/usage snapshot yet. Bind only the session
-/// supplied by the hook running inside this launch's own marked workspace.
+/// supplied by the hook running inside this launch's own allowed workspace.
 pub fn session_hook() -> Result<(), Error> {
     // Start telemetry is optional. A busy database must not veto a user prompt.
-    let _ = record_session_hook();
-    refresh_usage();
+    if !matches!(record_session_hook(), Ok(false)) {
+        refresh_usage();
+    }
     println!("{{}}");
     Ok(())
 }
 
-fn record_session_hook() -> Result<(), Error> {
-    if let Ok((db, launch)) = agent::session()
-        && let Some(folder) = env::var_os(WORKSPACE)
-        && let Ok(raw) = agent::read_input(1024 * 1024)
-        && let Ok(session) = serde_json::from_str::<Session>(&raw)
-        && session.belongs_to(Path::new(&folder))
+fn record_session_hook() -> Result<bool, Error> {
+    let Ok((db, launch)) = agent::session() else {
+        return Ok(true);
+    };
+    let Some(folder) = env::var_os(WORKSPACE).map(PathBuf::from) else {
+        return Ok(true);
+    };
+    if !hook_process_allowed(&db, &launch) {
+        return Ok(false);
+    }
+    let Ok(raw) = agent::read_input(1024 * 1024) else {
+        return Ok(true);
+    };
+    let home = PathBuf::from(env::var_os("HOME").ok_or("Missing home directory.")?);
+    record_session_input(&db, &launch, &folder, &home, &raw)?;
+    Ok(true)
+}
+
+fn record_session_input(
+    db: &Path,
+    launch: &str,
+    folder: &Path,
+    home: &Path,
+    raw: &str,
+) -> Result<(), Error> {
+    if let Ok(session) = serde_json::from_str::<Session>(raw)
+        && session.belongs_to(db, launch, folder)
     {
-        let home = env::var_os("HOME").ok_or("Missing home directory.")?;
-        bind_session(&db, &launch, &session, Path::new(&home))?;
+        bind_session(db, launch, &session, home)?;
     }
     Ok(())
 }
@@ -651,7 +1279,9 @@ struct Stop {
 
 pub fn capture() -> Result<(), Error> {
     let captured = capture_from_env();
-    refresh_usage();
+    if !matches!(captured, Ok(false)) {
+        refresh_usage();
+    }
     captured?;
     println!("{{}}");
     Ok(())
@@ -736,16 +1366,76 @@ fn run_bounded(mut command: std::process::Command, wait: std::time::Duration) ->
     Ok(text)
 }
 
-fn capture_from_env() -> Result<(), Error> {
+fn capture_from_env() -> Result<bool, Error> {
     let Ok((db, launch)) = agent::session() else {
-        return Ok(());
+        return Ok(true);
     };
     let Some(folder) = env::var_os(WORKSPACE).map(PathBuf::from) else {
-        return Ok(());
+        return Ok(true);
     };
+    if !hook_process_allowed(&db, &launch) {
+        return Ok(false);
+    }
     let home = PathBuf::from(env::var_os("HOME").ok_or("Missing home directory.")?);
     let raw = agent::read_input(1024 * 1024)?;
-    capture_stop(&db, &launch, &folder, &home, &raw)
+    capture_stop(&db, &launch, &folder, &home, &raw)?;
+    Ok(true)
+}
+
+/// For a non-helper bot launch, if `antigravity_sessions` already binds this launch to a
+/// conversation, refuse a `Stop` for a different conversation unless there is a matching
+/// dispatch in `antigravity_dispatches` (by `conversation` or by `prompt_hash` in the
+/// recent dispatch window). Legitimate `/new` / `/clear` inside the same root `agy`
+/// updates `antigravity_sessions` during `UserPromptSubmit`, so `bound == conversation_id` passes.
+fn conversation_allowed_for_stop(
+    conn: &rusqlite::Connection,
+    launch: &str,
+    conversation_id: &str,
+    input: Option<&Input>,
+) -> rusqlite::Result<bool> {
+    let bound: Option<String> = conn
+        .query_row(
+            "SELECT s.conversation
+             FROM antigravity_sessions s
+             JOIN journal l ON l.id = s.launch
+             WHERE l.launch_key = ?1",
+            [launch],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(bound) = bound else {
+        return Ok(true);
+    };
+    if bound == conversation_id {
+        return Ok(true);
+    }
+    let has_conv_dispatch: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM antigravity_dispatches
+             WHERE launch = ?1 AND conversation = ?2
+         )",
+        params![launch, conversation_id],
+        |r| r.get(0),
+    )?;
+    if has_conv_dispatch {
+        return Ok(true);
+    }
+    if let Some(input) = input {
+        let has_prompt_dispatch: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM antigravity_dispatches
+                 WHERE launch = ?1
+                   AND prompt_hash = ?2
+                   AND dispatched_ms BETWEEN ?3 - 135000 AND ?3 + 999
+             )",
+            params![launch, input.hash, input.at_ms],
+            |r| r.get(0),
+        )?;
+        if has_prompt_dispatch {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn capture_stop(
@@ -756,7 +1446,7 @@ fn capture_stop(
     raw: &str,
 ) -> Result<(), Error> {
     let stop: Stop = serde_json::from_str(raw)?;
-    if !crate::gemini_agent::bridge_made(folder) {
+    if !workspace_allowed(db, launch, folder)? {
         return Ok(());
     }
     let folder_real = folder.canonicalize().ok();
@@ -835,9 +1525,37 @@ fn capture_stop(
         compact.as_ref()
     };
     let (session, turn) = usage_log.map(|log| log.usage(found.index)).unwrap_or_default();
+    let is_helper = is_helper_launch(db, launch)?;
+    if is_helper
+        && has_active_background_tasks(usage_log.unwrap_or(&transcript), found.index)
+    {
+        let mut conn = history::connection(db)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let prefix = format!("agy:{id}:");
+        let newer_reply: bool = tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM journal WHERE reply_for=?1
+                   AND substr(event_key, 1, length(?2)) = ?2
+                   AND CAST(substr(event_key, length(?2)+1) AS INTEGER) > ?3
+             )",
+            rusqlite::params![launch, prefix, found.index],
+            |r| r.get(0),
+        )?;
+        if !newer_reply {
+            Change::Start(id.clone(), None).save_to(&tx, launch)?;
+            if let Some(report) = session {
+                Change::Report(id, report).save_to(&tx, launch)?;
+            }
+        }
+        tx.commit()?;
+        return Ok(());
+    }
     let input = usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, &expected_real));
     let mut conn = history::connection(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !is_helper && !conversation_allowed_for_stop(&tx, launch, &id, input.as_ref())? {
+        return Ok(());
+    }
     let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=? AND event_key=?)",
         params![launch,key], |r| r.get(0))?;
     if !history::publish_reply_on(&tx, launch, "Antigravity CLI", &found.text, Some(&key))
@@ -881,6 +1599,7 @@ fn capture_stop(
         }
     }
     tx.commit()?;
+    crate::live_reply::notify_reply(db, launch);
     Ok(())
 }
 
@@ -958,6 +1677,206 @@ impl Transcript {
     }
 }
 
+fn is_terminal_step_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_uppercase().as_str(),
+        "DONE" | "ERROR" | "FAILED" | "CANCELLED" | "CANCELED" | "KILLED" | "COMPLETED" | "EXITED"
+    )
+}
+
+fn is_running_step_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_uppercase().as_str(),
+        "RUNNING" | "IN_PROGRESS"
+    )
+}
+
+/// Extracts `<task_id>` from Antigravity's background task launch output:
+/// `Tool is running as a background task with task id: <task_id>`
+fn extract_started_background_task_id(content: &str) -> Option<&str> {
+    const MARKER: &str = "Tool is running as a background task with task id:";
+    let (_, rest) = content.split_once(MARKER)?;
+    let id = rest.trim_start().split_whitespace().next()?;
+    (!id.is_empty()).then_some(id)
+}
+
+/// Extracts `(task_id, status)` from `manage_task` status output:
+/// `Task: <task_id>\nStatus: <STATUS>`
+fn extract_manage_task_status(content: &str) -> Option<(&str, &str)> {
+    let mut task_id = None;
+    let mut status = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Task:") {
+            let id = rest.trim().split_whitespace().next();
+            if id.is_some_and(|s| !s.is_empty()) {
+                task_id = id;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Status:") {
+            let st = rest.trim().split_whitespace().next();
+            if st.is_some_and(|s| !s.is_empty()) {
+                status = st;
+            }
+        }
+    }
+    task_id.zip(status)
+}
+
+/// Extracts completed task IDs from a `SYSTEM_MESSAGE` step (ignoring "is still running" progress alerts).
+fn extract_completed_system_task_ids(content: &str) -> Vec<&str> {
+    let mut completed = Vec::new();
+    for line in content.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("is still running") {
+            continue;
+        }
+        let mut cursor = line;
+        while let Some((_, after)) = cursor.split_once("Task id \"") {
+            if let Some((id, rest)) = after.split_once('"') {
+                let rest_lower = rest.to_ascii_lowercase();
+                if !id.is_empty()
+                    && (rest_lower.contains("finished")
+                        || rest_lower.contains("completed")
+                        || rest_lower.contains("failed")
+                        || rest_lower.contains("cancelled")
+                        || rest_lower.contains("canceled")
+                        || rest_lower.contains("killed")
+                        || rest_lower.contains("exited")
+                        || rest_lower.contains("stopped")
+                        || rest_lower.contains("error"))
+                {
+                    completed.push(id);
+                }
+                cursor = rest;
+            } else {
+                break;
+            }
+        }
+        if completed.is_empty()
+            && let Some((_, after_sender)) = line.split_once("sender=")
+            && let Some(id) = after_sender.split_whitespace().next()
+            && !id.is_empty()
+            && (lower.contains("finished")
+                || lower.contains("completed")
+                || lower.contains("failed")
+                || lower.contains("cancelled")
+                || lower.contains("canceled")
+                || lower.contains("killed")
+                || lower.contains("exited"))
+        {
+            completed.push(id);
+        }
+    }
+    completed
+}
+
+fn task_step_index_suffix(task_id: &str) -> Option<u64> {
+    task_id.rsplit_once("/task-")?.1.parse::<u64>().ok()
+}
+
+/// Inspects transcript steps since the last `USER_INPUT` (up to `end`) for backgrounded
+/// `RUN_COMMAND` / async task tool calls or non-`DONE` command steps without a subsequent
+/// completion notification.
+fn has_active_background_tasks(log: &Transcript, end: u64) -> bool {
+    let mut active_tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut completed_tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut active_unnamed: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut completed_unnamed: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for line in log.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(step) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let step_index = step["step_index"].as_u64();
+        if step_index.is_some_and(|i| i > end) {
+            continue;
+        }
+        let step_type = step["type"].as_str().unwrap_or("");
+        if step_type == "USER_INPUT" {
+            active_tasks.clear();
+            completed_tasks.clear();
+            active_unnamed.clear();
+            completed_unnamed.clear();
+            continue;
+        }
+        let status = step["status"].as_str().unwrap_or("");
+        let content = step["content"].as_str().unwrap_or("");
+        if step_type == "SYSTEM_MESSAGE" {
+            let done_ids = extract_completed_system_task_ids(content);
+            for id in &done_ids {
+                active_tasks.remove(*id);
+                completed_tasks.insert((*id).to_owned());
+                if let Some(idx) = task_step_index_suffix(id) {
+                    active_unnamed.remove(&idx);
+                    completed_unnamed.insert(idx);
+                }
+            }
+            if !done_ids.is_empty()
+                && active_tasks.is_empty()
+                && done_ids.iter().all(|id| task_step_index_suffix(id).is_none())
+            {
+                active_unnamed.clear();
+            }
+            continue;
+        }
+        if matches!(step_type, "GENERIC" | "RUN_COMMAND" | "TOOL_CALL") {
+            if let Some(id) = extract_started_background_task_id(content) {
+                if !completed_tasks.contains(id) {
+                    active_tasks.insert(id.to_owned());
+                }
+                continue;
+            }
+            if let Some((id, task_status)) = extract_manage_task_status(content) {
+                if is_terminal_step_status(task_status) {
+                    active_tasks.remove(id);
+                    completed_tasks.insert(id.to_owned());
+                    if let Some(idx) = task_step_index_suffix(id) {
+                        active_unnamed.remove(&idx);
+                        completed_unnamed.insert(idx);
+                    }
+                } else if is_running_step_status(task_status) && !completed_tasks.contains(id) {
+                    active_tasks.insert(id.to_owned());
+                }
+            }
+            if is_terminal_step_status(status) {
+                if let Some(idx) = step_index {
+                    active_unnamed.remove(&idx);
+                    completed_unnamed.insert(idx);
+                }
+                if let Some(id) = step["task_id"].as_str().filter(|s| !s.is_empty()) {
+                    active_tasks.remove(id);
+                    completed_tasks.insert(id.to_owned());
+                }
+                let lower = content.to_ascii_lowercase();
+                if lower.contains("killed") || lower.contains("cancelled") || lower.contains("canceled") {
+                    let matched: Vec<String> = active_tasks
+                        .iter()
+                        .filter(|id| content.contains(id.as_str()))
+                        .cloned()
+                        .collect();
+                    for id in matched {
+                        active_tasks.remove(&id);
+                        completed_tasks.insert(id);
+                    }
+                }
+            } else if is_running_step_status(status) {
+                if let Some(id) = step["task_id"].as_str().filter(|s| !s.is_empty()) {
+                    if !completed_tasks.contains(id) {
+                        active_tasks.insert(id.to_owned());
+                    }
+                } else if let Some(idx) = step_index
+                    && !completed_unnamed.contains(&idx)
+                {
+                    active_unnamed.insert(idx);
+                }
+            }
+        }
+    }
+    !active_tasks.is_empty() || !active_unnamed.is_empty()
+}
+
 fn final_step<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Option<FinalStep> {
     for line in lines.filter(|l| !l.is_empty()) {
         let step: Value = serde_json::from_slice(line).ok()?;
@@ -983,6 +1902,418 @@ fn final_step<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Option<FinalStep> {
         }
     }
     None
+}
+
+const STEPS_READ_LIMIT: u64 = 512 * 1024;
+const STEPS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Scans `transcript.jsonl` backwards within the current turn (stopping at `USER_INPUT`)
+/// and returns the latest `update_steps` checklist from a `PLANNER_RESPONSE`'s `tool_calls`.
+fn latest_transcript_steps(log: &Transcript) -> Option<Vec<crate::todo_steps::TodoStep>> {
+    for line in log.lines().rev().filter(|l| !l.is_empty()) {
+        let Ok(step) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        match step["type"].as_str() {
+            Some("USER_INPUT") => return None,
+            Some("PLANNER_RESPONSE") => {
+                if let Some(calls) = step["tool_calls"].as_array() {
+                    for call in calls.iter().rev() {
+                        if call["name"].as_str() == Some("update_steps")
+                            && let Some(steps) =
+                                crate::todo_steps::parse_tool_steps("update_steps", &call["args"])
+                        {
+                            return Some(steps);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn antigravity_conversation_for_launch(
+    history: &history::History,
+    launch_key: &str,
+) -> Option<String> {
+    let db = history.db().ok()?;
+    db.query_row(
+        "SELECT coalesce(s.conversation, l.usage_thread)
+         FROM journal l
+         LEFT JOIN antigravity_sessions s ON s.launch = l.id
+         WHERE l.launch_key = ?1
+           AND json_extract(CASE WHEN json_valid(l.launch_runtime) THEN l.launch_runtime END, '$.harness') = 'Antigravity CLI'",
+        [launch_key],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .flatten()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct HelperBudgetMetrics {
+    pub(crate) llm_calls: u32,
+    pub(crate) context_tokens: i64,
+    pub(crate) consecutive_polls: u32,
+}
+
+fn has_ascii_word(haystack: &str, word: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == word)
+}
+
+fn is_task_log_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains(".system_generated/tasks/")
+        || (lower.contains("task-") && lower.ends_with(".log"))
+}
+
+fn is_polling_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    if has_ascii_word(&lower, "ps") {
+        return true;
+    }
+    if has_ascii_word(&lower, "while") && has_ascii_word(&lower, "sleep") {
+        return true;
+    }
+    let has_log_target = lower.contains(".system_generated/tasks/")
+        || (lower.contains("task-") && lower.contains(".log"));
+    has_log_target
+        && (has_ascii_word(&lower, "grep")
+            || has_ascii_word(&lower, "tail")
+            || has_ascii_word(&lower, "head")
+            || has_ascii_word(&lower, "cat"))
+}
+
+fn is_pure_poll_tool(name: &str, args: &Value, fallback_content: Option<&str>) -> bool {
+    match name {
+        "manage_task" => {
+            let action = args["Action"]
+                .as_str()
+                .or_else(|| args["action"].as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            matches!(action.as_str(), "status" | "list")
+        }
+        "read_file" => {
+            let path = args["Path"]
+                .as_str()
+                .or_else(|| args["path"].as_str())
+                .or_else(|| args["file_path"].as_str())
+                .unwrap_or("");
+            is_task_log_path(path)
+        }
+        "run_command" => {
+            let cmd = args["CommandLine"]
+                .as_str()
+                .or_else(|| args["command_line"].as_str())
+                .or_else(|| args["command"].as_str())
+                .or(fallback_content)
+                .unwrap_or("");
+            is_polling_command(cmd)
+        }
+        _ => false,
+    }
+}
+
+fn parse_budget_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> HelperBudgetMetrics {
+    let mut llm_calls: u32 = 0;
+    let mut context_tokens: i64 = session_usage_ctx.unwrap_or(0).max(0);
+    let mut consecutive_polls: u32 = 0;
+    let mut pending_planner_calls: usize = 0;
+    let mut seen_planner_indices = std::collections::HashSet::new();
+    let mut seen_exec_indices = std::collections::HashSet::new();
+
+    for line in log.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(step) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let step_type = step["type"].as_str().unwrap_or("");
+        match step_type {
+            "USER_INPUT" => {
+                consecutive_polls = 0;
+                pending_planner_calls = 0;
+            }
+            "PLANNER_RESPONSE" => {
+                let is_model = step["source"].as_str().is_none_or(|s| s == "MODEL");
+                let counted = if is_model {
+                    let counted = match step["step_index"].as_u64() {
+                        Some(idx) => seen_planner_indices.insert(idx),
+                        None => true,
+                    };
+                    if counted {
+                        llm_calls = llm_calls.saturating_add(1);
+                    }
+                    if let Some(ctx) = step["context_tokens"].as_i64().filter(|n| *n >= 0) {
+                        context_tokens = context_tokens.max(ctx);
+                    }
+                    let count = |field: &str| step[field].as_i64().filter(|n| *n >= 0);
+                    if let (Some(uncached), Some(output)) =
+                        (count("input_tokens"), count("output_tokens"))
+                    {
+                        let cached = count("cache_read_tokens").unwrap_or(0);
+                        let total = uncached.saturating_add(cached).saturating_add(output);
+                        context_tokens = context_tokens.max(total);
+                    }
+                    counted
+                } else {
+                    true
+                };
+                if counted {
+                    if let Some(calls) = step["tool_calls"].as_array() {
+                        pending_planner_calls = calls.len();
+                        for call in calls {
+                            let name = call["name"]
+                                .as_str()
+                                .or_else(|| call["tool_name"].as_str())
+                                .unwrap_or("");
+                            if is_pure_poll_tool(name, &call["args"], None) {
+                                consecutive_polls = consecutive_polls.saturating_add(1);
+                            } else {
+                                consecutive_polls = 0;
+                            }
+                        }
+                    } else {
+                        pending_planner_calls = 0;
+                    }
+                }
+            }
+            "TOOL_CALL" | "RUN_COMMAND" | "GENERIC" => {
+                let unseen = match step["step_index"].as_u64() {
+                    Some(idx) => seen_exec_indices.insert(idx),
+                    None => true,
+                };
+                if !unseen {
+                    continue;
+                }
+                if pending_planner_calls > 0 {
+                    pending_planner_calls -= 1;
+                    continue;
+                }
+                if let Some(name) = step["name"]
+                    .as_str()
+                    .or_else(|| step["tool_name"].as_str())
+                {
+                    if is_pure_poll_tool(name, &step["args"], step["content"].as_str()) {
+                        consecutive_polls = consecutive_polls.saturating_add(1);
+                    } else {
+                        consecutive_polls = 0;
+                    }
+                } else if step_type == "RUN_COMMAND" {
+                    let cmd = step["content"].as_str().unwrap_or("");
+                    if is_polling_command(cmd) {
+                        consecutive_polls = consecutive_polls.saturating_add(1);
+                    } else {
+                        consecutive_polls = 0;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    HelperBudgetMetrics {
+        llm_calls,
+        context_tokens,
+        consecutive_polls,
+    }
+}
+
+/// Bounded, read-only inspection of an Antigravity helper's `transcript.jsonl` for call count,
+/// context size, and trailing consecutive pure-poll tool calls.
+pub(crate) fn helper_budget_metrics(
+    home: &Path,
+    conversation_id: &str,
+    session_usage_ctx: Option<i64>,
+) -> Option<HelperBudgetMetrics> {
+    let log = compact_path(home, conversation_id)
+        .and_then(|path| Transcript::read(&path, USAGE_LIMIT).ok().flatten());
+    match log {
+        Some(log) => Some(parse_budget_metrics(&log, session_usage_ctx)),
+        None => session_usage_ctx.map(|ctx| HelperBudgetMetrics {
+            llm_calls: 0,
+            context_tokens: ctx.max(0),
+            consecutive_polls: 0,
+        }),
+    }
+}
+
+#[cfg(test)]
+fn sync_live_steps_at(
+    history: &history::History,
+    drafts: &crate::live_reply::Drafts,
+    launch_key: &str,
+    home: &Path,
+) {
+    let Some(conversation) = antigravity_conversation_for_launch(history, launch_key) else {
+        return;
+    };
+    let Some(path) = compact_path(home, &conversation) else {
+        return;
+    };
+    let Ok(Some(log)) = Transcript::read(&path, STEPS_READ_LIMIT) else {
+        return;
+    };
+    match latest_transcript_steps(&log) {
+        Some(steps) => drafts.apply_steps(launch_key, steps),
+        None => drafts.clear_steps(launch_key),
+    }
+}
+
+/// Re-checks unconfirmed Antigravity dispatches for `bot_outbox` rows stuck in
+/// `state='typing', delivery_receipt='uncertain'`. If the transcript now shows the
+/// dispatched prompt was accepted, marks the journal task `'sent'` so `rules::give_up`
+/// immediately settles the outbox row via `reconcile_delivery`.
+pub(crate) fn reconcile_dispatches(history: &crate::History) {
+    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    reconcile_dispatches_in(history, &home);
+}
+
+fn reconcile_dispatches_in(history: &crate::History, home: &Path) {
+    let Ok(db) = history.db() else {
+        return;
+    };
+    let Ok(mut stmt) = db.prepare_cached(
+        "SELECT d.task, coalesce(d.conversation, s.conversation), d.dispatched_ms, d.after_step, d.prompt_hash
+         FROM bot_outbox o
+         JOIN journal j ON j.id=o.task
+         JOIN antigravity_dispatches d ON d.task=o.task
+         LEFT JOIN journal l ON l.launch_key=d.launch
+         LEFT JOIN antigravity_sessions s ON s.launch=l.id
+         WHERE o.state='typing' AND o.delivery_receipt='uncertain'
+           AND j.state IN ('start_not_observed','unconfirmed')
+         ORDER BY o.id LIMIT 25",
+    ) else {
+        return;
+    };
+    let rows: Vec<(i64, Option<String>, i64, Option<i64>, String)> = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .and_then(|iter| iter.collect())
+        .unwrap_or_default();
+    drop(stmt);
+    drop(db);
+    if rows.is_empty() {
+        return;
+    }
+    let now_ms = history::now();
+    let mut confirmed = Vec::new();
+    for (task, conversation, dispatched_ms, after_step, hash) in rows {
+        let Some(id) = conversation else {
+            continue;
+        };
+        let Some(path) = compact_path(home, &id) else {
+            continue;
+        };
+        let Some(log) = Transcript::read(&path, START_LIMIT).ok().flatten() else {
+            continue;
+        };
+        if !log.bytes.ends_with(b"\n") {
+            continue;
+        }
+        if turn_input(&log, i64::MAX, &path).is_some_and(|input| {
+            input.hash == hash
+                && input.at_ms <= now_ms
+                && input.at_ms >= dispatched_ms - 999
+                && after_step.map_or(input.at_ms >= dispatched_ms, |n| input.index > n)
+        }) {
+            confirmed.push(task);
+        }
+    }
+    if !confirmed.is_empty()
+        && let Ok(db) = history.db()
+    {
+        for task in confirmed {
+            let _ = db.execute(
+                "UPDATE journal SET state='sent' WHERE id=?1 AND state IN ('start_not_observed','unconfirmed')",
+                [task],
+            );
+        }
+    }
+}
+
+/// Polls active Antigravity transcripts for `update_steps` tool calls and publishes them
+/// into `w.drafts` so `/draft` and `/api/fleet/todos` stream live checklists.
+pub(crate) fn start_step_polling(w: crate::Workspace) {
+    tokio::spawn(async move {
+        let mut seen: std::collections::HashMap<String, (u64, Option<std::time::SystemTime>)> =
+            std::collections::HashMap::new();
+        let mut tick = tokio::time::interval(STEPS_POLL_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+                continue;
+            };
+            let Ok(agents) = w.core.agents().await else {
+                continue;
+            };
+            let live_keys: std::collections::HashSet<String> = agents
+                .iter()
+                .filter(|agent| agent.require_live().is_ok())
+                .filter_map(crate::core::Terminal::launch_key)
+                .map(str::to_owned)
+                .collect();
+            let ended: Vec<String> = seen
+                .keys()
+                .filter(|key| !live_keys.contains(*key))
+                .cloned()
+                .collect();
+            for key in ended {
+                seen.remove(&key);
+                w.drafts.clear_steps(&key);
+            }
+            if live_keys.is_empty() {
+                continue;
+            }
+            let history = w.history.clone();
+            let drafts = w.drafts.clone();
+            let prev_seen = seen;
+            match tokio::task::spawn_blocking(move || {
+                let mut seen = prev_seen;
+                for key in live_keys {
+                    let Some(conversation) = antigravity_conversation_for_launch(&history, &key)
+                    else {
+                        continue;
+                    };
+                    let Some(path) = compact_path(&home, &conversation) else {
+                        continue;
+                    };
+                    let Ok(meta) = fs::metadata(&path) else {
+                        continue;
+                    };
+                    let stamp = (meta.len(), meta.modified().ok());
+                    if seen.get(&key) == Some(&stamp) {
+                        continue;
+                    }
+                    if let Ok(Some(log)) = Transcript::read(&path, STEPS_READ_LIMIT) {
+                        match latest_transcript_steps(&log) {
+                            Some(steps) => drafts.apply_steps(&key, steps),
+                            None => drafts.clear_steps(&key),
+                        }
+                        seen.insert(key, stamp);
+                    }
+                }
+                seen
+            })
+            .await
+            {
+                Ok(updated) => seen = updated,
+                Err(_) => seen = std::collections::HashMap::new(),
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1394,7 +2725,7 @@ mod tests {
         fs::create_dir_all(&bot_ws).unwrap();
 
         let mut normal = Vec::new();
-        super::apply_session_args(&mut normal, &bot_ws, Some(&home), true, false);
+        super::apply_session_args(&mut normal, &bot_ws, Some(&home), true, false, false);
         assert_eq!(normal.len(), 2);
         assert_eq!(normal[0], "--settings");
         let normal_cfg: Value = serde_json::from_str(normal[1].to_str().unwrap()).unwrap();
@@ -1402,19 +2733,21 @@ mod tests {
         assert!(trusted.iter().any(|v| v == "/existing/path"));
         assert!(trusted.iter().any(|v| v == bot_ws.to_str().unwrap()));
         assert!(normal_cfg.get("allowNonWorkspaceAccess").is_none());
+        assert!(normal_cfg.get("toolPermission").is_none());
 
         let mut custom = vec!["--mode".into(), "plan".into(), "--settings".into(), "{}".into()];
-        super::apply_session_args(&mut custom, &bot_ws, Some(&home), false, true);
+        super::apply_session_args(&mut custom, &bot_ws, Some(&home), false, true, true);
         assert_eq!(custom, vec!["--mode", "plan", "--settings", "{}"]);
 
         let mut auto = vec!["--model".into(), "gemini-4-neon-high".into()];
-        super::apply_session_args(&mut auto, &bot_ws, Some(&home), true, true);
+        super::apply_session_args(&mut auto, &bot_ws, Some(&home), true, true, false);
         assert_eq!(auto[0], "--model");
         assert_eq!(auto[1], "gemini-4-neon-high");
         assert_eq!(auto[2], "--settings");
         let auto_cfg: Value = serde_json::from_str(auto[3].to_str().unwrap()).unwrap();
         assert_eq!(auto_cfg["allowNonWorkspaceAccess"], true);
         assert_eq!(auto_cfg["artifactReviewPolicy"], "always-proceed");
+        assert_eq!(auto_cfg["toolPermission"], "always-proceed");
         assert!(
             auto_cfg["trustedWorkspaces"]
                 .as_array()
@@ -1426,6 +2759,40 @@ mod tests {
             &auto[4..],
             &["--mode", "auto", "--dangerously-skip-permissions"]
         );
+
+        let mut review = vec!["--model".into(), "gemini-4-neon-high".into()];
+        super::apply_session_args(&mut review, &bot_ws, Some(&home), true, true, true);
+        assert_eq!(review.len(), 4);
+        assert_eq!(review[0], "--model");
+        assert_eq!(review[1], "gemini-4-neon-high");
+        assert_eq!(review[2], "--settings");
+        let review_cfg: Value = serde_json::from_str(review[3].to_str().unwrap()).unwrap();
+        assert_eq!(review_cfg["allowNonWorkspaceAccess"], false);
+        assert_eq!(review_cfg["artifactReviewPolicy"], "always-proceed");
+        assert_eq!(review_cfg["toolPermission"], "request-review");
+        assert_eq!(
+            review_cfg["permissions"],
+            json!({
+                "deny": [
+                    "command(*)",
+                    "write_file(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "download_url(*)",
+                    "mcp(*)"
+                ],
+                "allow": ["read_file(*)"]
+            })
+        );
+        assert!(
+            review_cfg["trustedWorkspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == bot_ws.to_str().unwrap())
+        );
+        assert!(!review.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+        assert!(!review.iter().any(|arg| arg == "--mode"));
 
         let local_bin = home.join(".local/bin");
         fs::create_dir_all(&local_bin).unwrap();
@@ -1443,46 +2810,149 @@ mod tests {
     }
 
     #[test]
-    fn the_browser_bot_gets_the_browser_plugin_and_others_lose_it() {
+    fn the_browser_bot_registers_global_mcp_config_and_cleans_legacy_plugin() {
         let scratch = tempfile::tempdir().unwrap();
-        let folder = scratch.path();
-        super::install_browser(folder, "/opt/bin/swarmhub-herdr", true).unwrap();
-        let dir = folder.join(".agents/plugins/swarmhub");
-        let config: Value = serde_json::from_slice(&fs::read(dir.join("mcp_config.json")).unwrap()).unwrap();
-        // agy names it `<plugin>_<server>`: swarmhub_browser, like every other program's.
+        let folder = scratch.path().join("bot");
+        let home = scratch.path().join("home");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        // Pre-existing user server in ~/.gemini/config/mcp_config.json is preserved.
+        let global_cfg = home.join(".gemini/config/mcp_config.json");
+        fs::write(&global_cfg, r#"{"mcpServers":{"other":{"command":"other-mcp"}}}"#).unwrap();
+        // Legacy workspace plugin written by older SwarmHub versions is cleaned up.
+        let legacy_dir = folder.join(".agents/plugins/swarmhub");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(legacy_dir.join("plugin.json"), serde_json::to_vec(&super::browser_manifest()).unwrap()).unwrap();
+        fs::write(
+            legacy_dir.join("mcp_config.json"),
+            r#"{"mcpServers":{"browser":{"command":"/old/swarmhub-herdr","args":["mcp-browser"]}}}"#,
+        )
+        .unwrap();
+
+        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
+        assert!(!legacy_dir.exists());
+        let config: Value = serde_json::from_slice(&fs::read(&global_cfg).unwrap()).unwrap();
         assert_eq!(
             config,
-            json!({"mcpServers": {"browser": {"command": "/opt/bin/swarmhub-herdr", "args": ["mcp-browser"]}}})
+            json!({
+                "mcpServers": {
+                    "other": {"command": "other-mcp"},
+                    "swarmhub_browser": {"command": "/opt/bin/swarmhub-herdr", "args": ["mcp-browser"]}
+                }
+            })
         );
-        let manifest: Value = serde_json::from_slice(&fs::read(dir.join("plugin.json")).unwrap()).unwrap();
-        assert_eq!(manifest["name"], "swarmhub");
-        // Again: nothing changes.
-        super::install_browser(folder, "/opt/bin/swarmhub-herdr", true).unwrap();
-        // The browser went to another bot: this bot's next start has none.
-        super::install_browser(folder, "/opt/bin/swarmhub-herdr", false).unwrap();
-        assert!(!dir.exists());
-        super::install_browser(folder, "/opt/bin/swarmhub-herdr", false).unwrap();
+        // Idempotent on repeat calls, and another bot without browser does not remove the shared entry.
+        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
+        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", false).unwrap();
+        let after: Value = serde_json::from_slice(&fs::read(&global_cfg).unwrap()).unwrap();
+        assert_eq!(after, config);
     }
 
     #[test]
-    fn a_swarmhub_plugin_the_person_wrote_is_never_changed_or_removed() {
+    fn a_swarmhub_plugin_or_custom_mcp_entry_the_person_wrote_is_never_changed_or_removed() {
         let scratch = tempfile::tempdir().unwrap();
-        let folder = scratch.path();
+        let folder = scratch.path().join("bot");
+        let home = scratch.path().join("home");
         let dir = folder.join(".agents/plugins/swarmhub");
         fs::create_dir_all(&dir).unwrap();
         let own = r#"{"name":"swarmhub","version":"2.0.0"}"#;
         fs::write(dir.join("plugin.json"), own).unwrap();
         fs::write(dir.join("skills.md"), "mine").unwrap();
-        super::install_browser(folder, "/opt/bin/swarmhub-herdr", false).unwrap();
-        super::install_browser(folder, "/opt/bin/swarmhub-herdr", true).unwrap();
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        let global_cfg = home.join(".gemini/config/mcp_config.json");
+        let custom_mcp = r#"{"mcpServers":{"swarmhub_browser":{"command":"/custom/browser","args":["--custom"]}}}"#;
+        fs::write(&global_cfg, custom_mcp).unwrap();
+
+        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", false).unwrap();
+        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
         assert_eq!(fs::read_to_string(dir.join("plugin.json")).unwrap(), own);
-        assert!(dir.join("skills.md").exists() && !dir.join("mcp_config.json").exists());
-        // SwarmHub's own, with one extra file the person added: kept too.
-        fs::remove_dir_all(&dir).unwrap();
-        super::install_browser(folder, "/opt/bin/swarmhub-herdr", true).unwrap();
-        fs::write(dir.join("notes.txt"), "mine").unwrap();
-        super::install_browser(folder, "/opt/bin/swarmhub-herdr", false).unwrap();
-        assert!(dir.join("notes.txt").exists());
+        assert!(dir.join("skills.md").exists());
+        assert_eq!(fs::read_to_string(&global_cfg).unwrap(), custom_mcp);
+    }
+
+    #[test]
+    fn malformed_global_mcp_config_is_skipped_and_existing_permissions_are_preserved() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path().join("bot");
+        let home = scratch.path().join("home");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        let global_cfg = home.join(".gemini/config/mcp_config.json");
+
+        // Malformed JSON skips gracefully without failing launch or overwriting the file.
+        let malformed = "{ not valid json";
+        fs::write(&global_cfg, malformed).unwrap();
+        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
+        assert_eq!(fs::read_to_string(&global_cfg).unwrap(), malformed);
+
+        // Existing permissions are preserved when updating a valid config.
+        fs::write(&global_cfg, r#"{"mcpServers":{}}"#).unwrap();
+        fs::set_permissions(&global_cfg, fs::Permissions::from_mode(0o640)).unwrap();
+        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
+        let mode = fs::metadata(&global_cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+
+        // Symlinked mcp_config.json skips with a warning without failing launch or overwriting target.
+        let outside = scratch.path().join("outside.json");
+        fs::write(&outside, "{}").unwrap();
+        fs::remove_file(&global_cfg).unwrap();
+        std::os::unix::fs::symlink(&outside, &global_cfg).unwrap();
+        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "{}");
+    }
+
+    #[test]
+    fn concurrent_and_non_browser_launches_never_clobber_global_mcp_config() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("home");
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        let global_cfg = home.join(".gemini/config/mcp_config.json");
+        fs::write(
+            &global_cfg,
+            r#"{"mcpServers":{"docs":{"command":"docs-mcp","args":[]}},"theme":"dark"}"#,
+        )
+        .unwrap();
+
+        // Concurrent browser-holder writes + non-browser launches under the same HOME.
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let home = home.clone();
+            let folder = scratch.path().join(format!("bot-{i}"));
+            fs::create_dir_all(&folder).unwrap();
+            handles.push(std::thread::spawn(move || {
+                if i % 2 == 0 {
+                    super::install_browser(
+                        &folder,
+                        Some(&home),
+                        "/opt/bin/swarmhub-herdr",
+                        true,
+                    )
+                    .unwrap();
+                } else {
+                    // Non-browser bot launch must never clobber swarmhub_browser or docs.
+                    super::install_browser(
+                        &folder,
+                        Some(&home),
+                        "/opt/bin/swarmhub-herdr",
+                        false,
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&global_cfg).unwrap()).unwrap();
+        assert_eq!(saved["theme"], "dark");
+        assert_eq!(saved["mcpServers"]["docs"], json!({"command": "docs-mcp", "args": []}));
+        assert_eq!(
+            saved["mcpServers"][crate::browser_box::SERVER],
+            json!({"command": "/opt/bin/swarmhub-herdr", "args": ["mcp-browser"]})
+        );
+        assert!(home.join(".gemini/config/.swarmhub-mcp-config.lock").exists());
     }
 
     #[test]
@@ -1513,5 +2983,1225 @@ mod tests {
         let mut failed = std::process::Command::new("/bin/sh");
         failed.arg("-c").arg("exit 3");
         assert!(super::run_bounded(failed, std::time::Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn helper_hook_installs_cleanly_preserves_existing_and_rejects_symlinks() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        super::install_helper_hook(&home).unwrap();
+        let hooks_path = home.join(".gemini/config/hooks.json");
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(parsed.get(super::HELPER_HOOK).is_some());
+        assert_eq!(
+            parsed[super::HELPER_HOOK]["Stop"][0]["command"],
+            super::helper_hook_command("antigravity-reply")
+        );
+        assert_eq!(
+            parsed[super::HELPER_HOOK]["UserPromptSubmit"][0]["command"],
+            super::helper_hook_command("antigravity-session")
+        );
+
+        // Preserves existing user hooks and stays idempotent.
+        let mut with_user = parsed.as_object().unwrap().clone();
+        with_user.insert("my-custom-hook".into(), json!({"Stop":[{"type":"command","command":"true"}]}));
+        fs::write(&hooks_path, serde_json::to_string_pretty(&with_user).unwrap()).unwrap();
+        super::install_helper_hook(&home).unwrap();
+        let after: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert_eq!(after["my-custom-hook"], with_user["my-custom-hook"]);
+        assert_eq!(after[super::HELPER_HOOK], parsed[super::HELPER_HOOK]);
+
+        // Empty hooks.json is initialized cleanly.
+        fs::write(&hooks_path, "").unwrap();
+        super::install_helper_hook(&home).unwrap();
+        let recovered: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(recovered.get(super::HELPER_HOOK).is_some());
+
+        // Symlinked hooks.json is rejected rather than followed.
+        let target = scratch.path().join("outside.json");
+        fs::write(&target, "{}").unwrap();
+        fs::remove_file(&hooks_path).unwrap();
+        std::os::unix::fs::symlink(&target, &hooks_path).unwrap();
+        assert!(super::install_helper_hook(&home).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{}");
+
+        // Symlinked ~/.gemini/config is rejected rather than followed.
+        let escaped_home = scratch.path().join("escaped-home");
+        let escaped_target = scratch.path().join("outside-dir");
+        fs::create_dir_all(escaped_home.join(".gemini")).unwrap();
+        fs::create_dir_all(&escaped_target).unwrap();
+        std::os::unix::fs::symlink(&escaped_target, escaped_home.join(".gemini/config")).unwrap();
+        assert!(super::install_helper_hook(&escaped_home).is_err());
+        assert!(!escaped_target.join("hooks.json").exists());
+
+        // Symlinked ~/.gemini is rejected rather than followed.
+        let symlink_gemini_home = scratch.path().join("symlink-gemini-home");
+        fs::create_dir_all(&symlink_gemini_home).unwrap();
+        std::os::unix::fs::symlink(&escaped_target, symlink_gemini_home.join(".gemini")).unwrap();
+        assert!(super::install_helper_hook(&symlink_gemini_home).is_err());
+
+        // Dangling symlink at hooks.json is rejected rather than followed.
+        let dangling_home = scratch.path().join("dangling-home");
+        fs::create_dir_all(dangling_home.join(".gemini/config")).unwrap();
+        std::os::unix::fs::symlink(
+            scratch.path().join("does-not-exist.json"),
+            dangling_home.join(".gemini/config/hooks.json"),
+        )
+        .unwrap();
+        assert!(super::install_helper_hook(&dangling_home).is_err());
+
+        // Oversized (>256 KiB), near-limit (serialized output >256 KiB), and non-object JSON files are rejected cleanly.
+        let bad_home = scratch.path().join("bad-home");
+        fs::create_dir_all(bad_home.join(".gemini/config")).unwrap();
+        let bad_hooks = bad_home.join(".gemini/config/hooks.json");
+        fs::write(&bad_hooks, "[]").unwrap();
+        assert!(super::install_helper_hook(&bad_home).is_err());
+        fs::write(&bad_hooks, " ".repeat(256 * 1024 + 1)).unwrap();
+        assert!(super::install_helper_hook(&bad_home).is_err());
+        let near_limit = format!(
+            r#"{{"big":{{"Stop":[{{"type":"command","command":"{}"}}]}}}}"#,
+            "a".repeat(super::HOOKS_MAX_BYTES - 128)
+        );
+        assert!(near_limit.len() <= super::HOOKS_MAX_BYTES);
+        fs::write(&bad_hooks, &near_limit).unwrap();
+        assert!(super::install_helper_hook(&bad_home).is_err());
+        assert_eq!(fs::read_to_string(&bad_hooks).unwrap(), near_limit);
+
+        // Lock acquisition times out cleanly when another handle holds the lock.
+        let lock_path = bad_home.join(".gemini/config/.swarmhub-hooks.lock");
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)
+            .unwrap();
+        holder.lock().unwrap();
+        let contender = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(super::lock_hooks_file(&contender, std::time::Duration::from_millis(60)).is_err());
+        drop(holder);
+        super::lock_hooks_file(&contender, std::time::Duration::from_millis(60)).unwrap();
+
+        // Empty or relative HOME is rejected so hooks are never written relative to cwd.
+        assert!(super::install_helper_hook(Path::new("")).is_err());
+        assert!(super::install_helper_hook(Path::new("relative-home")).is_err());
+    }
+
+    #[test]
+    fn helper_launches_allow_plain_dirs_for_session_and_stop_while_bots_still_require_marker() {
+        let (tmp, db, _task, probe, file) = dispatch_fixture();
+        let plain_dir = tmp.path().join("project-checkout");
+        fs::create_dir_all(&plain_dir).unwrap();
+
+        // A non-helper bot launch in an unmarked directory is rejected by both session and stop hooks.
+        assert!(!super::workspace_allowed(db.file(), &probe.launch, &plain_dir).unwrap());
+        let session = Session {
+            conversation_id: CONVERSATION.into(),
+            workspace_paths: vec![plain_dir.clone()],
+            prompt: Some("Audit".into()),
+        };
+        assert!(!session.belongs_to(db.file(), &probe.launch, &plain_dir));
+
+        let model = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":6,"content":"Helper answer."});
+        fs::write(&file, format!("{}{model}\n", input_line("Audit", 5, probe.at_ms))).unwrap();
+        let stop_payload = json!({
+            "workspacePaths": [&plain_dir],
+            "conversationId": CONVERSATION,
+            "transcriptPath": &file,
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string();
+        capture_stop(db.file(), &probe.launch, &plain_dir, tmp.path(), &stop_payload).unwrap();
+        let count_before: i64 = db
+            .db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM journal WHERE kind='reply'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_before, 0, "regular bot without .swarmhub-workspace must not capture");
+
+        // DB errors propagate rather than silently misclassifying a helper or dropping its reply.
+        let missing_db = tmp.path().join("missing.sqlite3");
+        assert!(super::is_helper_launch(&missing_db, &probe.launch).is_err());
+        assert!(capture_stop(&missing_db, &probe.launch, &plain_dir, tmp.path(), &stop_payload).is_err());
+
+        // Registering the launch in `helpers` enables plain dirs (default cwd, --here, --worktree).
+        let (_, parent_key) = db
+            .start_launch("core", "parent-bot", "Parent", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+                 SELECT id,?2,'easy-1','easy','swarmhub-antigravity','claude-sonnet-5-5-medium'
+                 FROM journal WHERE launch_key=?1",
+                params![&probe.launch, &parent_key],
+            )
+            .unwrap();
+        assert!(super::workspace_allowed(db.file(), &probe.launch, &plain_dir).unwrap());
+        assert!(session.belongs_to(db.file(), &probe.launch, &plain_dir));
+
+        capture_stop(db.file(), &probe.launch, &plain_dir, tmp.path(), &stop_payload).unwrap();
+        let saved: String = db
+            .db()
+            .unwrap()
+            .query_row("SELECT text FROM journal WHERE kind='reply'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(saved, "Helper answer.");
+        assert!(!plain_dir.join(".agents").exists(), "helper must not pollute working dir");
+        assert!(!plain_dir.join(".swarmhub-workspace").exists());
+    }
+
+    #[test]
+    fn has_active_background_tasks_tracks_background_commands_and_completions() {
+        let make_log = |lines: &[Value]| Transcript {
+            bytes: lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes(),
+            partial: false,
+        };
+
+        let user0 = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Run tests"});
+        let sync_cmd = json!({"step_index":2,"type":"GENERIC","source":"MODEL","status":"DONE","content":"Command exited with code 0."});
+        let bg1 = json!({
+            "step_index": 4,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "RUNNING",
+            "content": "Created At: 2026-12-07T08:07:12+01:00\nTool is running as a background task with task id: conv-1/task-4\nTask Description: cargo test"
+        });
+        let still_running = json!({
+            "step_index": 5,
+            "type": "SYSTEM_MESSAGE",
+            "source": "SYSTEM",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] sender=conv-1/task-4 content=Background command is still running after 120s: cargo test\n</SYSTEM_MESSAGE>"
+        });
+        let status_running = json!({
+            "step_index": 6,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "Task: conv-1/task-4\nStatus: RUNNING\nLog: /tmp/task-4.log"
+        });
+        let interim = json!({"step_index":7,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Waiting for build..."});
+        let done1 = json!({
+            "step_index": 8,
+            "type": "SYSTEM_MESSAGE",
+            "source": "SYSTEM",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] sender=conv-1/task-4 content=Task id \"conv-1/task-4\" finished with result:\nok\n</SYSTEM_MESSAGE>"
+        });
+        let final_reply = json!({"step_index":9,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"All tests passed."});
+
+        // Synchronous command only -> no active background tasks.
+        assert!(!has_active_background_tasks(&make_log(&[user0.clone(), sync_cmd.clone()]), 9));
+
+        // Background task running + "still running" alert + manage_task RUNNING -> active at step 7.
+        let full = make_log(&[
+            user0.clone(),
+            sync_cmd.clone(),
+            bg1.clone(),
+            still_running.clone(),
+            status_running.clone(),
+            interim.clone(),
+            done1.clone(),
+            final_reply.clone(),
+        ]);
+        assert!(has_active_background_tasks(&full, 7));
+        // After completion notification at step 8 -> inactive at step 9.
+        assert!(!has_active_background_tasks(&full, 9));
+
+        // Multiple concurrent background tasks stay active until every task finishes.
+        let bg2 = json!({
+            "step_index": 10,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "RUNNING",
+            "content": "Tool is running as a background task with task id: conv-1/task-10"
+        });
+        let bg3 = json!({
+            "step_index": 11,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "RUNNING",
+            "content": "Tool is running as a background task with task id: conv-1/task-11"
+        });
+        let done2_via_manage = json!({
+            "step_index": 12,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "Task: conv-1/task-10\nStatus: DONE\n"
+        });
+        let done3 = json!({
+            "step_index": 13,
+            "type": "SYSTEM_MESSAGE",
+            "source": "SYSTEM",
+            "status": "DONE",
+            "content": "[Message] sender=conv-1/task-11 content=Task id \"conv-1/task-11\" finished with result: ok"
+        });
+        let multi = make_log(&[user0.clone(), bg2, bg3, done2_via_manage, done3]);
+        assert!(has_active_background_tasks(&multi, 12));
+        assert!(!has_active_background_tasks(&multi, 13));
+
+        // Non-DONE RUN_COMMAND step without a task id is detected until a DONE step for the same index.
+        let run_running = json!({"step_index":20,"type":"RUN_COMMAND","source":"MODEL","status":"RUNNING","content":"cargo build"});
+        let run_done = json!({"step_index":20,"type":"RUN_COMMAND","source":"MODEL","status":"DONE","content":"ok"});
+        let unnamed = make_log(&[user0.clone(), run_running.clone()]);
+        assert!(has_active_background_tasks(&unnamed, 25));
+        let unnamed_finished = make_log(&[user0.clone(), run_running, run_done]);
+        assert!(!has_active_background_tasks(&unnamed_finished, 25));
+
+        // A new USER_INPUT resets unresolved background tasks from an earlier turn.
+        let user_next = json!({"step_index":30,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Next task"});
+        let next_turn = make_log(&[user0.clone(), bg1, user_next, sync_cmd]);
+        assert!(!has_active_background_tasks(&next_turn, 35));
+
+        // Arbitrary/unknown statuses like WAITING on RUN_COMMAND/GENERIC do NOT mark active.
+        let waiting_cmd = json!({"step_index":40,"type":"RUN_COMMAND","source":"MODEL","status":"WAITING","content":"cargo test"});
+        let unknown_cmd = json!({"step_index":41,"type":"RUN_COMMAND","source":"MODEL","status":"SKIPPED","content":"cargo test"});
+        let waiting_log = make_log(&[user0.clone(), waiting_cmd, unknown_cmd]);
+        assert!(!has_active_background_tasks(&waiting_log, 45));
+
+        // Assistant prose mentioning background task markers does NOT mark active.
+        let prose_step = json!({
+            "step_index": 50,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "The log said: Tool is running as a background task with task id: conv-1/task-50"
+        });
+        let prose_log = make_log(&[user0.clone(), prose_step]);
+        assert!(!has_active_background_tasks(&prose_log, 55));
+
+        // Out-of-order manage_task RUNNING after completion does NOT re-activate a completed task ID.
+        let completed_first = json!({
+            "step_index": 60,
+            "type": "SYSTEM_MESSAGE",
+            "source": "SYSTEM",
+            "status": "DONE",
+            "content": "[Message] sender=conv-1/task-60 content=Task id \"conv-1/task-60\" finished with result: ok"
+        });
+        let stale_running = json!({
+            "step_index": 61,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "Task: conv-1/task-60\nStatus: RUNNING\n"
+        });
+        let ooo_log = make_log(&[user0.clone(), completed_first, stale_running]);
+        assert!(!has_active_background_tasks(&ooo_log, 65));
+
+        // Non-monotonic step_index (> end followed by <= end) still processes the <= end step.
+        let future_step = json!({"step_index": 99, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "later"});
+        let active_before_end = json!({
+            "step_index": 70,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "RUNNING",
+            "content": "Tool is running as a background task with task id: conv-1/task-70"
+        });
+        let non_mono = make_log(&[user0, future_step, active_before_end]);
+        assert!(has_active_background_tasks(&non_mono, 75));
+    }
+
+    #[test]
+    fn capture_stop_skips_helper_reply_while_background_tasks_are_active_but_updates_usage_and_publishes_after_completion() {
+        let (tmp, db, _task, probe, file) = dispatch_fixture();
+        let workspace = tmp.path().join("project");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+
+        // Register `probe.launch` as a helper.
+        let (_, parent_key) = db
+            .start_launch("core", "parent-bot", "Parent", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+                 SELECT id,?2,'build-1','medium','swarmhub-antigravity','gemini-4-neon-medium'
+                 FROM journal WHERE launch_key=?1",
+                params![&probe.launch, &parent_key],
+            )
+            .unwrap();
+
+        // Also create a regular non-helper bot launch to verify non-helpers still publish replies.
+        let (_, bot_key) = db
+            .start_launch("core", "regular-bot", "Ask", None, "{}", "")
+            .unwrap()
+            .unwrap();
+
+        let interim_transcript = [
+            input_line("Run cargo test", 5, probe.at_ms).trim_end().to_owned(),
+            json!({
+                "step_index": 6,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {CONVERSATION}/task-6")
+            })
+            .to_string(),
+            json!({
+                "step_index": 7,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "Waiting for cargo test to finish...",
+                "input_tokens": 100,
+                "cache_read_tokens": 50,
+                "output_tokens": 20,
+                "model": "gemini-4-neon-medium"
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(&file, &interim_transcript).unwrap();
+
+        let stop_payload = json!({
+            "workspacePaths": [&workspace],
+            "conversationId": CONVERSATION,
+            "transcriptPath": &file,
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string();
+
+        // Helper Stop while background task is running: no reply saved, session usage updated.
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &stop_payload).unwrap();
+        {
+            let conn = db.db().unwrap();
+            let reply_count: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM journal WHERE reply_for=?1 AND kind='reply'",
+                    [&probe.launch],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(reply_count, 0, "interim waiting turn must not be saved as a helper reply");
+            let usage_json: String = conn
+                .query_row(
+                    "SELECT session_usage FROM journal WHERE launch_key=?1",
+                    [&probe.launch],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let usage: SessionUsage = serde_json::from_str(&usage_json).unwrap();
+            assert_eq!(usage.total_tokens, 170);
+        }
+
+        // Regular (non-helper) bot with the same transcript still publishes its reply.
+        capture_stop(db.file(), &bot_key, &workspace, tmp.path(), &stop_payload).unwrap();
+        {
+            let conn = db.db().unwrap();
+            let bot_reply: String = conn
+                .query_row(
+                    "SELECT text FROM journal WHERE reply_for=?1 AND kind='reply'",
+                    [&bot_key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(bot_reply, "Waiting for cargo test to finish...");
+        }
+
+        // Once the background task completes and the helper writes its final answer, capture_stop publishes it.
+        let completed_transcript = format!(
+            "{interim_transcript}{}\n{}\n",
+            json!({
+                "step_index": 8,
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "status": "DONE",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] sender={CONVERSATION}/task-6 content=Task id \"{CONVERSATION}/task-6\" finished with result:\ntest result: ok.\n</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 9,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "All tests passed.",
+                "input_tokens": 120,
+                "cache_read_tokens": 80,
+                "output_tokens": 30,
+                "model": "gemini-4-neon-medium"
+            })
+        );
+        fs::write(&file, completed_transcript).unwrap();
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &stop_payload).unwrap();
+        let conn = db.db().unwrap();
+        let helper_reply: String = conn
+            .query_row(
+                "SELECT text FROM journal WHERE reply_for=?1 AND kind='reply'",
+                [&probe.launch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(helper_reply, "All tests passed.");
+    }
+
+    #[test]
+    fn has_running_tasks_footer_detects_live_task_counts_in_footer_only() {
+        for active in [
+            "auto · Gemini 4 Neon · medium · 1 task(s) · /tasks",
+            "2 task(s) · /tasks",
+            "1 task(s) for shortcuts",
+            "⏵ 1 task(s) · esc to interrupt\n>",
+            "Done waiting\nrunning · 12 task(s)\n>",
+        ] {
+            assert!(has_running_tasks_footer(active), "expected active footer for {active:?}");
+        }
+        for inactive in [
+            "",
+            "3 task(s)",
+            "We have 3 task(s) remaining in the backlog.",
+            "status (3 task(s))\n>",
+            "0 task(s) · /tasks",
+            "no task(s) · /tasks",
+            "1 artifact · /artifact to review\n>",
+            "1 task(s)foo · /tasks",
+            "foo1 task(s) · /tasks",
+            "auto · 1 task(s) · /tasks\nline1\nline2\nline3\nline4\nline5\nline6\n>",
+        ] {
+            assert!(!has_running_tasks_footer(inactive), "expected no active footer for {inactive:?}");
+        }
+    }
+
+    #[test]
+    fn idle_with_background_tasks_distinguishes_hanging_bg_command_from_active_turns_and_normal_idle() {
+        // 1. Bare `>` prompt + hanging background command banner + running-tasks footer => TRUE
+        let hanging_bare = "\
+I started the dev server in the background.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(idle_with_background_tasks(hanging_bare));
+
+        // 2. Placeholder prompt + hanging background command => TRUE
+        let hanging_placeholder = "\
+Thought for 4s\n\
+\n\
+Started the background build.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] cargo build --release ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(idle_with_background_tasks(hanging_placeholder));
+
+        // 3. Banner appearing above the composer box instead of below => TRUE
+        let banner_above = "\
+Started the watcher.\n\
+● [18:29:09] npm run watch ... running\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+❯\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  esc to cancel · 2 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(idle_with_background_tasks(banner_above));
+
+        // 4. Normal idle (no running tasks footer) => FALSE
+        let normal_idle = "\
+Completed the previous turn.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(normal_idle));
+
+        // 5. Genuinely working: active braille spinner above composer => FALSE
+        let active_spinner = "\
+⠋ Thinking...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(active_spinner));
+
+        // 6. Genuinely working: `Thought for` right above composer with no response yet => FALSE
+        let active_thought = "\
+Thought for 6s\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(active_thought));
+
+        // 7. Genuinely working: active tool call with box output right above composer => FALSE
+        let active_tool = "\
+● Running cargo test\n\
+  │ Compiling herdr-workspace\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(active_tool));
+
+        // 8. Genuinely working: bare `Running command...` right above composer => FALSE
+        let active_running = "\
+Running command...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(active_running));
+
+        // 9. Unsubmitted user text in composer (not idle!) => FALSE
+        let typed_in_composer = "\
+I started the dev server in the background.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> check the server logs\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(typed_in_composer));
+
+        // 10. Queued steer banner above bare composer with running tasks footer => FALSE
+        let queued_steer_with_bg = "\
+▸ Check the server logs (alt+m to send immediately)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  Press up to edit queued messages   auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
+        assert!(!idle_with_background_tasks(queued_steer_with_bg));
+
+        // 11. Active multi-step checklist (> 6 lines) with spinner + 1 task(s) footer => FALSE
+        let active_checklist = "\
+⢿  3/8 steps · Working\n\
+  ⎿  ✓ Step 1\n\
+     ✓ Step 2\n\
+     ● Step 3\n\
+     ○ Step 4\n\
+     ○ Step 5\n\
+     ○ Step 6\n\
+     ○ Step 7\n\
+     ○ Step 8\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(active_checklist));
+    }
+
+    #[test]
+    fn idle_artifacts_skips_composer_borders_and_shortcuts_footer() {
+        assert!(idle_artifacts("1 artifact · /artifact to review\n>"));
+        assert!(idle_artifacts("\
+1 artifact · /artifact to review\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n"));
+        assert!(idle_artifacts("\
+2 artifacts · /artifact to review\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n"));
+        assert!(!idle_artifacts("\
+1 artifact · /artifact to review\n\
+> hello\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n"));
+    }
+
+    #[test]
+    fn sync_live_steps_reads_latest_update_steps_and_resets_on_new_turn() {
+        let (tmp, db, _task, probe, file) = dispatch_fixture();
+        let drafts = crate::live_reply::Drafts::default();
+        let turn1 = format!(
+            "{}{}\n{}\n",
+            input_line("Ship release", 5, probe.at_ms),
+            json!({
+                "step_index": 6,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {
+                        "name": "update_steps",
+                        "args": {
+                            "steps": "[{\"status\":\"in_progress\",\"title\":\"Build\"},{\"status\":\"pending\",\"title\":\"Deploy\"}]"
+                        }
+                    }
+                ]
+            }),
+            json!({
+                "step_index": 8,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {
+                        "name": "update_steps",
+                        "args": {
+                            "steps": "[{\"status\":\"done\",\"title\":\"Build\"},{\"status\":\"in_progress\",\"title\":\"Deploy\"}]"
+                        }
+                    }
+                ]
+            }),
+        );
+        fs::write(&file, turn1).unwrap();
+        sync_live_steps_at(&db, &drafts, &probe.launch, tmp.path());
+        let preview = drafts.preview(&probe.launch).unwrap();
+        assert_eq!(
+            preview.steps,
+            vec![
+                crate::todo_steps::TodoStep {
+                    title: "Build".into(),
+                    status: "done".into(),
+                },
+                crate::todo_steps::TodoStep {
+                    title: "Deploy".into(),
+                    status: "in_progress".into(),
+                },
+            ]
+        );
+
+        // A subsequent USER_INPUT without update_steps clears the previous turn's checklist.
+        let mut turn2 = fs::read_to_string(&file).unwrap();
+        turn2.push_str(&input_line("Next task", 12, probe.at_ms + 5000));
+        fs::write(&file, turn2).unwrap();
+        sync_live_steps_at(&db, &drafts, &probe.launch, tmp.path());
+        assert!(drafts.preview(&probe.launch).unwrap().steps.is_empty());
+    }
+
+    fn proc_entry(pid: u32, ppid: u32, tty: Option<&str>, comm: &str) -> agent::process_guard::ProcessInfo {
+        agent::process_guard::ProcessInfo {
+            pid,
+            ppid,
+            tty: tty.map(str::to_owned),
+            comm: comm.to_owned(),
+            args: None,
+        }
+    }
+
+    fn write_conversation_transcript(
+        home: &Path,
+        conv_id: &str,
+        prompt: &str,
+        reply: &str,
+        at_ms: i64,
+        step_base: i64,
+    ) -> PathBuf {
+        let dir = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(conv_id)
+            .join(LOGS);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        let model = json!({
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "step_index": step_base + 1,
+            "content": reply
+        });
+        fs::write(
+            &file,
+            format!("{}{model}\n", input_line(prompt, step_base, at_ms)),
+        )
+        .unwrap();
+        file
+    }
+
+    fn simulate_session_and_stop(
+        db: &Path,
+        launch: &str,
+        workspace: &Path,
+        home: &Path,
+        conv_id: &str,
+        transcript: &Path,
+        prompt: &str,
+        ancestors: &[agent::process_guard::ProcessInfo],
+        root_pid_env: Option<&str>,
+    ) {
+        let root_pid = root_pid_env.map(std::ffi::OsString::from);
+        if hook_ancestry_allowed(db, launch, ancestors, root_pid.clone(), None) {
+            let session_payload = json!({
+                "conversationId": conv_id,
+                "workspacePaths": [workspace],
+                "prompt": prompt
+            })
+            .to_string();
+            record_session_input(db, launch, workspace, home, &session_payload).unwrap();
+        }
+        if hook_ancestry_allowed(db, launch, ancestors, root_pid, None) {
+            let stop_payload = json!({
+                "conversationId": conv_id,
+                "transcriptPath": transcript,
+                "workspacePaths": [workspace],
+                "terminationReason": "NO_TOOL_CALL"
+            })
+            .to_string();
+            capture_stop(db, launch, workspace, home, &stop_payload).unwrap();
+        }
+    }
+
+    #[test]
+    fn process_guard_allows_root_agy_initial_and_new_conversation_and_blocks_child_agy() {
+        let (tmp, db, _task, probe, _orig_file) = dispatch_fixture();
+        let workspace = tmp.path().join("jarvis");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO antigravity_terminals(launch,tty)
+                 SELECT id,'/dev/ttys013' FROM journal WHERE launch_key=?1",
+                [&probe.launch],
+            )
+            .unwrap();
+
+        let root_ancestors = vec![
+            proc_entry(50001, 48298, Some("ttys013"), "/bin/sh"),
+            proc_entry(48298, 98798, Some("ttys013"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(98798, 929, None, "herdr-core"),
+        ];
+        // 1. Direct hook from root agy (initial turn) -> ALLOWED.
+        let root_file = write_conversation_transcript(
+            tmp.path(),
+            CONVERSATION,
+            "Audit",
+            "Jarvis initial answer",
+            probe.at_ms,
+            5,
+        );
+        simulate_session_and_stop(
+            db.file(),
+            &probe.launch,
+            &workspace,
+            tmp.path(),
+            CONVERSATION,
+            &root_file,
+            "Audit",
+            &root_ancestors,
+            Some("48298"),
+        );
+        let conn = db.db().unwrap();
+        let bound: String = conn
+            .query_row(
+                "SELECT s.conversation FROM antigravity_sessions s JOIN journal j ON j.id=s.launch WHERE j.launch_key=?1",
+                [&probe.launch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound, CONVERSATION);
+        let replies: Vec<String> = conn
+            .prepare("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id")
+            .unwrap()
+            .query_map([&probe.launch], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(replies, vec!["Jarvis initial answer"]);
+
+        // 2. Child `agy -p` spawned inside run_command -> BLOCKED (0 extra replies, session untouched).
+        let child_conv = "021f76cd-0000-0000-0000-000000000001";
+        let child_file = write_conversation_transcript(
+            tmp.path(),
+            child_conv,
+            "Write prorate_refund in Python",
+            "def prorate_refund(): pass",
+            probe.at_ms + 1000,
+            1,
+        );
+        let child_ancestors = vec![
+            proc_entry(60002, 60001, Some("ttys020"), "/bin/sh"),
+            proc_entry(60001, 60000, Some("ttys020"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(60000, 48298, Some("ttys020"), "zsh"),
+            proc_entry(48298, 98798, Some("ttys013"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(98798, 929, None, "herdr-core"),
+        ];
+        simulate_session_and_stop(
+            db.file(),
+            &probe.launch,
+            &workspace,
+            tmp.path(),
+            child_conv,
+            &child_file,
+            "Write prorate_refund in Python",
+            &child_ancestors,
+            Some("48298"),
+        );
+
+        // 3. Detached child `agy -p` with no TTY (`??`) even WITHOUT ROOT_PID env var -> BLOCKED.
+        let detached_conv = "2c9ed2b6-0000-0000-0000-000000000002";
+        let detached_file = write_conversation_transcript(
+            tmp.path(),
+            detached_conv,
+            "SELECT o.merchant_id",
+            "SELECT o.merchant_id FROM orders o;",
+            probe.at_ms + 2000,
+            1,
+        );
+        let detached_ancestors = vec![
+            proc_entry(70002, 70001, None, "/bin/sh"),
+            proc_entry(70001, 1, None, "/Users/konrad/.local/bin/agy"),
+        ];
+        simulate_session_and_stop(
+            db.file(),
+            &probe.launch,
+            &workspace,
+            tmp.path(),
+            detached_conv,
+            &detached_file,
+            "SELECT o.merchant_id",
+            &detached_ancestors,
+            None,
+        );
+
+        // Confirm neither child polluted antigravity_sessions or journal.
+        let bound_after: String = conn
+            .query_row(
+                "SELECT s.conversation FROM antigravity_sessions s JOIN journal j ON j.id=s.launch WHERE j.launch_key=?1",
+                [&probe.launch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound_after, CONVERSATION, "child agy must not overwrite antigravity_sessions");
+        let replies_after: Vec<String> = conn
+            .prepare("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id")
+            .unwrap()
+            .query_map([&probe.launch], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(replies_after, vec!["Jarvis initial answer"]);
+
+        // 4. Legitimate `/new` conversation in the SAME root `agy` process -> ALLOWED.
+        let new_file = write_conversation_transcript(
+            tmp.path(),
+            OTHER,
+            "Fresh topic after /new",
+            "Jarvis answer in /new conversation",
+            probe.at_ms + 3000,
+            1,
+        );
+        simulate_session_and_stop(
+            db.file(),
+            &probe.launch,
+            &workspace,
+            tmp.path(),
+            OTHER,
+            &new_file,
+            "Fresh topic after /new",
+            &root_ancestors,
+            Some("48298"),
+        );
+        let bound_new: String = conn
+            .query_row(
+                "SELECT s.conversation FROM antigravity_sessions s JOIN journal j ON j.id=s.launch WHERE j.launch_key=?1",
+                [&probe.launch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound_new, OTHER);
+        let replies_new: Vec<String> = conn
+            .prepare("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id")
+            .unwrap()
+            .query_map([&probe.launch], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            replies_new,
+            vec!["Jarvis initial answer", "Jarvis answer in /new conversation"]
+        );
+    }
+
+    #[test]
+    fn helper_root_agy_is_allowed_while_child_agy_spawned_by_helper_is_blocked() {
+        let (tmp, db, _task, probe, _orig_file) = dispatch_fixture();
+        let helper_dir = tmp.path().join("helper-worktree");
+        fs::create_dir_all(&helper_dir).unwrap();
+        let (_, parent_key) = db
+            .start_launch("core", "jarvis", "Parent", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+                 SELECT id,?2,'helper-1','medium','swarmhub-antigravity','gemini-4-neon-high'
+                 FROM journal WHERE launch_key=?1",
+                params![&probe.launch, &parent_key],
+            )
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO antigravity_terminals(launch,tty)
+                 SELECT id,'/dev/ttys023' FROM journal WHERE launch_key=?1",
+                [&probe.launch],
+            )
+            .unwrap();
+
+        let helper_file = write_conversation_transcript(
+            tmp.path(),
+            CONVERSATION,
+            "Fix bug",
+            "Helper final answer",
+            probe.at_ms,
+            5,
+        );
+        let helper_ancestors = vec![
+            proc_entry(66001, 65945, Some("ttys023"), "/bin/sh"),
+            proc_entry(65945, 98798, Some("ttys023"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(98798, 929, None, "herdr-core"),
+        ];
+        simulate_session_and_stop(
+            db.file(),
+            &probe.launch,
+            &helper_dir,
+            tmp.path(),
+            CONVERSATION,
+            &helper_file,
+            "Fix bug",
+            &helper_ancestors,
+            Some("65945"),
+        );
+
+        let child_conv = "68856df2-0000-0000-0000-000000000003";
+        let child_file = write_conversation_transcript(
+            tmp.path(),
+            child_conv,
+            "Benchmark inside helper",
+            "Leaked benchmark reply",
+            probe.at_ms + 1000,
+            1,
+        );
+        let child_of_helper = vec![
+            proc_entry(67002, 67001, None, "/bin/sh"),
+            proc_entry(67001, 67000, None, "/Users/konrad/.local/bin/agy"),
+            proc_entry(67000, 65945, Some("ttys024"), "zsh"),
+            proc_entry(65945, 98798, Some("ttys023"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(98798, 929, None, "herdr-core"),
+        ];
+        simulate_session_and_stop(
+            db.file(),
+            &probe.launch,
+            &helper_dir,
+            tmp.path(),
+            child_conv,
+            &child_file,
+            "Benchmark inside helper",
+            &child_of_helper,
+            Some("65945"),
+        );
+
+        let conn = db.db().unwrap();
+        let replies: Vec<String> = conn
+            .prepare("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id")
+            .unwrap()
+            .query_map([&probe.launch], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(replies, vec!["Helper final answer"]);
+        let bound: String = conn
+            .query_row(
+                "SELECT s.conversation FROM antigravity_sessions s JOIN journal j ON j.id=s.launch WHERE j.launch_key=?1",
+                [&probe.launch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound, CONVERSATION);
+    }
+
+    #[test]
+    fn stop_conversation_binding_blocks_foreign_conversation_but_allows_new_and_dispatched() {
+        let (tmp, db, _task, probe, _orig_file) = dispatch_fixture();
+        let workspace = tmp.path().join("bot-ws");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+
+        // Bind Jarvis's launch to CONVERSATION via UserPromptSubmit.
+        let initial_session = Session {
+            conversation_id: CONVERSATION.into(),
+            workspace_paths: vec![workspace.clone()],
+            prompt: Some("Audit".into()),
+        };
+        bind_session(db.file(), &probe.launch, &initial_session, tmp.path()).unwrap();
+
+        // 1. Foreign conversation Stop (not bound, no matching dispatch) -> BLOCKED by Layer 2.
+        let foreign_conv = "4ff5e73a-0000-0000-0000-000000000004";
+        let foreign_file = write_conversation_transcript(
+            tmp.path(),
+            foreign_conv,
+            "Unrelated benchmark question",
+            "def prorate_refund(amount): return amount",
+            probe.at_ms + 500,
+            1,
+        );
+        let foreign_payload = json!({
+            "conversationId": foreign_conv,
+            "transcriptPath": foreign_file,
+            "workspacePaths": [&workspace],
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string();
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &foreign_payload).unwrap();
+        let count_after_foreign: i64 = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM journal WHERE reply_for=?1 AND kind='reply'",
+                [&probe.launch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count_after_foreign, 0,
+            "foreign conversation without binding or dispatch must not hijack bot chat"
+        );
+
+        // 2. Different conversation WITH a matching prompt_hash dispatch in the recent window
+        // (e.g., `/new` where UserPromptSubmit missed due to busy DB) -> ALLOWED.
+        let matched_new_conv = "18fa7ef9-0000-0000-0000-000000000005";
+        let matched_new_file = write_conversation_transcript(
+            tmp.path(),
+            matched_new_conv,
+            "Audit",
+            "Dispatched answer after /new",
+            probe.at_ms + 100,
+            1,
+        );
+        let matched_payload = json!({
+            "conversationId": matched_new_conv,
+            "transcriptPath": matched_new_file,
+            "workspacePaths": [&workspace],
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string();
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &matched_payload).unwrap();
+
+        // 3. Legitimate `/new` updated via UserPromptSubmit (`bind_session`) -> ALLOWED even without dispatch.
+        let new_session = Session {
+            conversation_id: OTHER.into(),
+            workspace_paths: vec![workspace.clone()],
+            prompt: Some("Manual prompt after /new".into()),
+        };
+        bind_session(db.file(), &probe.launch, &new_session, tmp.path()).unwrap();
+        let manual_file = write_conversation_transcript(
+            tmp.path(),
+            OTHER,
+            "Manual prompt after /new",
+            "Reply in newly bound conversation",
+            probe.at_ms + 2000,
+            1,
+        );
+        let manual_payload = json!({
+            "conversationId": OTHER,
+            "transcriptPath": manual_file,
+            "workspacePaths": [&workspace],
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string();
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &manual_payload).unwrap();
+
+        // 4. Delayed Stop from earlier conversation (CONVERSATION) that has a matching dispatch -> ALLOWED.
+        let delayed_file = write_conversation_transcript(
+            tmp.path(),
+            CONVERSATION,
+            "Audit",
+            "Delayed answer from earlier conversation",
+            probe.at_ms,
+            5,
+        );
+        let delayed_payload = json!({
+            "conversationId": CONVERSATION,
+            "transcriptPath": delayed_file,
+            "workspacePaths": [&workspace],
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string();
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &delayed_payload).unwrap();
+
+        let replies: Vec<String> = db
+            .db()
+            .unwrap()
+            .prepare("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id")
+            .unwrap()
+            .query_map([&probe.launch], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            replies,
+            vec![
+                "Dispatched answer after /new",
+                "Reply in newly bound conversation",
+                "Delayed answer from earlier conversation",
+            ]
+        );
+    }
+
+    #[test]
+    fn helper_budget_metrics_counts_calls_context_and_consecutive_polls_with_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conv = "11111111-1111-1111-1111-111111111111";
+        let log_dir = tmp
+            .path()
+            .join(".gemini/antigravity-cli/brain")
+            .join(conv)
+            .join(LOGS);
+        fs::create_dir_all(&log_dir).unwrap();
+        let transcript = log_dir.join("transcript.jsonl");
+        let lines = [
+            json!({"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Do task"}),
+            json!({"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":1000,"cache_read_tokens":500,"output_tokens":200,"tool_calls":[
+                {"name":"manage_task","args":{"Action":"status","TaskId":"t1"}},
+                {"name":"read_file","args":{"Path":"/tmp/.system_generated/tasks/t1.log"}},
+                {"name":"run_command","args":{"CommandLine":"tail -n 20 task-123.log"}}
+            ]}),
+            // Non-poll edit_file and normal .log inspection reset consecutive_polls to 0.
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":2000,"output_tokens":300,"tool_calls":[
+                {"name":"edit_file","args":{"Path":"src/lib.rs"}},
+                {"name":"run_command","args":{"CommandLine":"cat build.log && grep err test.log"}}
+            ]}),
+            // Trailing pure polls after the edit, including a matching TOOL_CALL execution step
+            // that must not double-count the PLANNER_RESPONSE tool call.
+            json!({"step_index":4,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":3000,"output_tokens":400,"tool_calls":[
+                {"name":"manage_task","args":{"Action":"list"}},
+                {"name":"run_command","args":{"CommandLine":"ssh host ps aux | grep cargo"}}
+            ]}),
+            json!({"step_index":5,"type":"TOOL_CALL","source":"MODEL","name":"manage_task","args":{"Action":"list"}}),
+            json!({"step_index":6,"type":"RUN_COMMAND","source":"MODEL","status":"RUNNING","content":"ssh host ps aux | grep cargo"}),
+            json!({"step_index":6,"type":"RUN_COMMAND","source":"MODEL","status":"DONE","content":"ssh host ps aux | grep cargo"}),
+            json!({"step_index":7,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":3500,"output_tokens":100,"tool_calls":[
+                {"name":"read_file","args":{"Path":"/var/log/task-99.log"}}
+            ]}),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&transcript, body).unwrap();
+
+        let metrics = helper_budget_metrics(tmp.path(), conv, Some(12_000)).unwrap();
+        assert_eq!(metrics.llm_calls, 4);
+        assert_eq!(metrics.context_tokens, 12_000);
+        assert_eq!(metrics.consecutive_polls, 3);
+
+        // Transcript usage wins when larger than session_usage_ctx.
+        let metrics2 = helper_budget_metrics(tmp.path(), conv, Some(100)).unwrap();
+        assert_eq!(metrics2.context_tokens, 3_600);
     }
 }

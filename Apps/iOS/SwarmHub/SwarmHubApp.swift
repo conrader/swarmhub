@@ -1,11 +1,15 @@
 import SwiftUI
 
+enum RootTab: Hashable {
+    case bots, todos, approvals, settings
+}
+
 @main
 struct SwarmHubApp: App {
-    @StateObject private var store = MobileStore()
+    @State private var store = MobileStore()
     var body: some Scene {
         WindowGroup {
-            RootView().environmentObject(store)
+            RootView().environment(store)
                 .onOpenURL { url in
                     // The Camera app hands over the Mac's pairing code as a link.
                     if let pairing = Pairing(url.absoluteString) { store.pendingPairing = pairing }
@@ -15,21 +19,54 @@ struct SwarmHubApp: App {
 }
 
 struct RootView: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
     @Environment(\.scenePhase) private var phase
+    @State private var selectedTab: RootTab = .bots
 
     var body: some View {
+        let connection = store.connectionID
         Group {
             if store.connected {
-                TabView {
-                    Tab("Bots", systemImage: "bubble.left.and.bubble.right") { BotListView() }
-                    Tab("Approvals", systemImage: "checkmark.shield") { ApprovalsView() }
-                        .badge(store.approvals.count)
-                    Tab("Settings", systemImage: "gearshape") { SettingsView() }
+                TabView(selection: $selectedTab) {
+                    Tab("Bots", systemImage: "bubble.left.and.bubble.right", value: RootTab.bots) {
+                        BotListView(connection: connection)
+                    }
+                    Tab("Todos", systemImage: "checklist", value: RootTab.todos) {
+                        FleetTodosView(
+                            connection: connection,
+                            isActive: phase == .active && selectedTab == .todos,
+                            openBot: { botID in
+                                store.pendingBotNavigation = botID
+                                selectedTab = .bots
+                            }
+                        )
+                    }
+                    .badge(store.fleetTodos.badgeCount)
+                    Tab("Approvals", systemImage: "checkmark.shield", value: RootTab.approvals) {
+                        ApprovalsView(connection: connection, isActive: phase == .active && selectedTab == .approvals)
+                    }
+                    .badge(store.approvals.count)
+                    Tab("Settings", systemImage: "gearshape", value: RootTab.settings) {
+                        SettingsView()
+                    }
                 }
+                .task(id: phase == .active ? store.outstandingReceipts : [:]) {
+                    if phase == .active { await store.trackReceipts(in: connection) }
+                }
+                .id(connection)
             } else {
                 SetupView()
             }
+        }
+        .onChange(of: phase, initial: true) { _, next in
+            PhoneAvatarActivity.shared.update(sceneActive: next == .active)
+            if next != .active {
+                store.flushAllHeldBursts()
+                store.flushJournal()
+            }
+        }
+        .onChange(of: selectedTab, initial: true) { _, next in
+            PhoneAvatarActivity.shared.update(botsTabSelected: next == .bots)
         }
         .alert("Switch to a different server?", isPresented: Binding(get: { store.connected && store.pendingPairing != nil }, set: { if !$0 { store.pendingPairing = nil } })) {
             Button("Connect") {
@@ -43,11 +80,10 @@ struct RootView: View {
             Text("This replaces the server this iPhone is connected to with \(store.pendingPairing?.address.host ?? "the one in the code").")
         }
         .task(id: phase) {
-            if PhoneAvatarActivity.shared.active != (phase == .active) { PhoneAvatarActivity.shared.active = phase == .active }
             guard phase == .active, store.connected else { return }
             // While the app is open, the list, missions and approvals stay current.
             while !Task.isCancelled {
-                await store.refresh()
+                await store.refresh(in: store.connectionID)
                 // Sooner after a failed refresh, so a short drop is over before the banner would show.
                 try? await Task.sleep(for: .seconds(store.health.failuresInARow > 0 ? 5 : 10))
             }

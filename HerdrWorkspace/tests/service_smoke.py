@@ -24,36 +24,36 @@ from update_smoke import Releases, Server, build, free_port  # noqa: E402
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
 
-LABEL = "com.swarmhub.service-smoke"
-
-
 def main(hc, builds):
     assert sys.platform == "darwin", "service install sets up a Mac"
     key = build(builds, Ed25519PrivateKey.generate())
     # A short folder name: Herdr Core's sockets live under it, and macOS allows a socket path 103 bytes.
     with tempfile.TemporaryDirectory(prefix="shsvc-", dir="/tmp") as temp:
         root = Path(temp).resolve()
+        label = f"com.swarmhub.service-smoke-{root.name}"
         for name in ("state", "config", "bin", "agents", "tools"):
             (root / name).mkdir(mode=0o700)
-        # Stand-ins for the agent programs, found through PATH: only that they are there matters here.
+        # Stand-ins for the agent programs, found through PATH: report a supported version, and stay up for the terminal check.
         for name in ("claude", "codex"):
-            (root / "tools" / name).write_text("#!/bin/sh\nexec /bin/sleep 600\n")
+            (root / "tools" / name).write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo 1.2.3; exit 0; fi\nexec /bin/sleep 600\n')
             (root / "tools" / name).chmod(0o755)
         releases = Releases(root / "releases", builds, key)
         program = root / "bin/swarmhub-herdr"
         program.write_bytes((builds / "0.2.0").read_bytes())
         program.chmod(0o755)
         port = free_port()
-        job = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
+        job = Path.home() / "Library/LaunchAgents" / f"{label}.plist"
+        assert not job.exists(), job
         # Herdr Core's command beside them, so the folders the service looks in hold nothing of the account's own.
         (root / "tools/hc").symlink_to(hc)
         env = {"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "SWARMHUB_SERVICE_PATH": f"{root / 'tools'}:/usr/bin:/bin",
-               "HC_SESSION": "shsvc", "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"),
+               "HC_SESSION": root.name, "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"),
+               "SWARMHUB_ANTIGRAVITY_BIN": str(root / "tools/no-agy"),
                "SWARMHUB_AGENT_CWD": str(root / "agents"), "SWARMHUB_UPDATE_FEED": releases.address,
                }
 
         def service(*args, ok=True):
-            ran = subprocess.run([str(program), "service", *args, "--label", LABEL, "--json"], env=env,
+            ran = subprocess.run([str(program), "service", *args, "--label", label, "--json"], env=env,
                                  capture_output=True, text=True, timeout=180)
             answer = json.loads(ran.stdout)
             assert answer["ok"] == ok, (ran.stdout, ran.stderr)
@@ -63,7 +63,7 @@ def main(hc, builds):
             return subprocess.run([str(root / "tools/hc"), *args], env=env, capture_output=True, text=True, timeout=60).stdout
 
         def job_pid():
-            printed = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"], capture_output=True, text=True)
+            printed = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"], capture_output=True, text=True)
             pids = [line.split("=")[1].strip() for line in printed.stdout.splitlines() if line.strip().startswith("pid = ")]
             return int(pids[0]) if pids else None
 
@@ -85,7 +85,9 @@ def main(hc, builds):
             assert installed["port"] == port and installed["access_key"]
             assert installed["service"] == {**installed["service"], "installed": True, "loaded": True, "answers": True}
             assert installed["core"]["running"] and installed["core"]["socket"].startswith(str(root / "state"))
-            assert {entry["id"]: entry["installed"] for entry in installed["programs"]} == {"claude": True, "codex": True}
+            assert {entry["id"]: entry["installed"] for entry in installed["programs"]} == {
+                "claude": True, "codex": True, "opencode": False, "antigravity": False,
+            }
             assert any("access key" in line for line in installed["did"]), installed["did"]
             token_file = root / "config/swarmhub-herdr/token"
             assert token_file.stat().st_mode & 0o777 == 0o600
@@ -152,7 +154,7 @@ def main(hc, builds):
             assert (root / "state/swarmhub-herdr/workspace.sqlite3").exists(), "conversations stay"
             print("service smoke: ok")
         finally:
-            subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
+            subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"], capture_output=True)
             job.unlink(missing_ok=True)
             core("server", "stop")
 

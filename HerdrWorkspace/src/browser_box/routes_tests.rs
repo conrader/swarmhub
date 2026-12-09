@@ -409,4 +409,419 @@ async fn the_person_gives_the_browser_to_another_bot_and_back() {
     let (code, back) = rig.post("/api/browser-box/bot", json!({"bot": null})).await;
     assert_eq!((code, back["bot"].clone()), (200, json!(rig.bot)));
     assert_eq!(crate::browser_box::settings(&data).bot, None);
+    assert_eq!(crate::browser_box::settings(&data).bot_by.as_deref(), Some(crate::bots::browser::BY_PERSON));
+}
+
+#[tokio::test]
+async fn main_bot_browser_command_invalidates_chrome_pairing_and_revokes_tokens() {
+    let rig = rig("Jarvis", true).await;
+    let data = rig.w.history.file().parent().unwrap().to_path_buf();
+    let shop = crate::bots::Registration {
+        id: id_of("Shop"),
+        name: Some("Shop".into()),
+        main: Some(false),
+        template: Some("fixture".into()),
+        model: Some(String::new()),
+        ..Default::default()
+    };
+    crate::bots::register(&rig.w.history.db().unwrap(), &shop, 5).unwrap().unwrap();
+    let jarvis_key = crate::bots::testing::session(&rig.w.history, "Jarvis", "t7");
+    let shop_key = crate::bots::testing::session(&rig.w.history, "Shop", "t8");
+
+    // Active Chrome pairing request and extension session token before the switch.
+    let (_req_id, mut answered) = rig.w.browser_boxes.chrome.request_pairing("My Mac", "Jarvis");
+    let token = crate::browser_box::chrome::endpoint::mint(&rig.w.browser_boxes.chrome);
+    assert!(rig.w.browser_boxes.chrome.pairing_request().is_some());
+    assert!(crate::browser_box::chrome::endpoint::admits(&rig.w.browser_boxes.chrome, &token));
+
+    // A refused non-main call does not invalidate Chrome pairing or tokens.
+    let err = crate::bots::desk::answer(
+        &rig.w,
+        Ok("core".into()),
+        &shop_key,
+        crate::bots::Ask::Browser { to: Some("Shop".into()) },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, crate::bots::browser::MAIN_ONLY);
+    assert!(rig.w.browser_boxes.chrome.pairing_request().is_some());
+    assert!(crate::browser_box::chrome::endpoint::admits(&rig.w.browser_boxes.chrome, &token));
+
+    // Main bot switches holder to Shop: pairing is denied/cleared and token is revoked.
+    let ok = crate::bots::desk::answer(
+        &rig.w,
+        Ok("core".into()),
+        &jarvis_key,
+        crate::bots::Ask::Browser { to: Some("Shop".into()) },
+    )
+    .await
+    .unwrap();
+    assert!(ok.starts_with("\"Shop\" has the browser now."), "{ok}");
+    assert!(rig.w.browser_boxes.chrome.pairing_request().is_none());
+    assert_eq!(answered.try_recv().ok(), Some(false));
+    assert!(!crate::browser_box::chrome::endpoint::admits(&rig.w.browser_boxes.chrome, &token));
+    let set = crate::browser_box::settings(&data);
+    assert_eq!(set.bot.as_deref(), Some(id_of("Shop").as_str()));
+    assert_eq!(set.bot_by.as_deref(), Some("the main bot (Jarvis) on the person's demand"));
+
+    // Main bot takes it back: another Chrome session is also revoked and settings.bot returns to None.
+    let token2 = crate::browser_box::chrome::endpoint::mint(&rig.w.browser_boxes.chrome);
+    assert!(crate::browser_box::chrome::endpoint::admits(&rig.w.browser_boxes.chrome, &token2));
+    crate::bots::desk::answer(
+        &rig.w,
+        Ok("core".into()),
+        &jarvis_key,
+        crate::bots::Ask::Browser { to: None },
+    )
+    .await
+    .unwrap();
+    assert!(!crate::browser_box::chrome::endpoint::admits(&rig.w.browser_boxes.chrome, &token2));
+    assert_eq!(crate::browser_box::settings(&data).bot, None);
+}
+
+#[tokio::test]
+async fn browser_box_files_round_trip_and_validation() {
+    let r = rig("files-bot", true).await;
+    let base = format!("http://127.0.0.1:{}/api/browser-boxes/{}/files", r.port, r.bot);
+
+    // Empty initially (no files volume yet).
+    let (status, empty) = r.get(&format!("/api/browser-boxes/{}/files", r.bot)).await;
+    assert_eq!(status, 200);
+    assert_eq!(empty["files"], json!([]));
+
+    // Upload binary content (non-UTF-8 bytes must survive intact).
+    let origin = format!("http://127.0.0.1:{}", r.port);
+    let payload: Vec<u8> = vec![0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0xfe, 0x10, 0x89];
+    let upload = r
+        .http
+        .post(format!("{base}?name=invoice%202026.pdf"))
+        .bearer_auth(TOKEN)
+        .header("Origin", &origin)
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), 200);
+    let created: Value = serde_json::from_slice(&upload.bytes().await.unwrap()).unwrap();
+    assert_eq!(created["name"], "invoice 2026.pdf");
+    assert_eq!(created["size"], payload.len());
+
+    // List now shows the uploaded file.
+    let (status, listed) = r.get(&format!("/api/browser-boxes/{}/files", r.bot)).await;
+    assert_eq!(status, 200);
+    assert_eq!(listed["files"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["files"][0]["name"], "invoice 2026.pdf");
+    assert_eq!(listed["total_bytes"], payload.len());
+
+    // Download returns exact binary bytes with safe headers.
+    let download = r
+        .http
+        .get(format!("{base}/invoice%202026.pdf"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download.status(), 200);
+    assert_eq!(
+        download.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert!(
+        download
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("attachment;"))
+    );
+    assert_eq!(download.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+    // Invalid file names are rejected with 400.
+    for bad in ["..", ".swarmhub-tmp-abc", "a/b.txt"] {
+        let resp = r
+            .http
+            .post(format!("{base}?name={bad}"))
+            .bearer_auth(TOKEN)
+            .header("Origin", &origin)
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "expected 400 for {bad}");
+    }
+
+    // Delete removes the file, and downloading it afterwards returns 404.
+    let del = r
+        .http
+        .delete(format!("{base}/invoice%202026.pdf"))
+        .bearer_auth(TOKEN)
+        .header("Origin", &origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 200);
+    let missing = r
+        .http
+        .get(format!("{base}/invoice%202026.pdf"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
+    // Unknown bot returns 404; disabled server returns 409.
+    assert_eq!(
+        r.get("/api/browser-boxes/00000000-0000-0000-0000-000000000000/files").await.0,
+        404
+    );
+    let off = rig("files-off", false).await;
+    let (status, answer) = off.get(&format!("/api/browser-boxes/{}/files", off.bot)).await;
+    assert_eq!((status, answer["error"].as_str()), (409, Some("The browser box is off on this server.")));
+}
+
+#[tokio::test]
+async fn browser_box_keys_totp_and_passkey_routes() {
+    let r = rig("keys-bot", true).await;
+    let data = crate::browser_box::data(&r.w).to_path_buf();
+    let origin = format!("http://127.0.0.1:{}", r.port);
+
+    // Seed a persisted passkey with '/', '+', '=' in credentialId.
+    let pk = crate::browser_box::keys::StoredPasskey {
+        id: "AbCd+Ef/Gh==".into(),
+        rp_id: "github.com".into(),
+        user_handle: Some("dXNlcg==".into()),
+        user_name: Some("konrad".into()),
+        private_key: "SUPER_PRIVATE_PKCS8_VALUE".into(),
+        is_resident_key: true,
+        sign_count: 2,
+        created_at_ms: 1_700_000_000_000,
+        last_used_at_ms: Some(1_700_000_100_000),
+    };
+    crate::browser_box::keys::upsert_passkey(&data, &r.bot, pk).unwrap();
+
+    // Add TOTP via otpauth URI and via manual Base32.
+    let (st1, t1) = r
+        .post(
+            &format!("/api/bots/{}/browser-box/totp", r.bot),
+            json!({"uri": "otpauth://totp/GitHub:konrad%40acme.io?secret=JBSWY3DPEHPK3PXP&issuer=GitHub"}),
+        )
+        .await;
+    assert_eq!(st1, 200, "{t1}");
+    assert_eq!(t1["issuer"], "GitHub");
+    assert_eq!(t1["account"], "konrad@acme.io");
+    assert!(t1.get("secret").is_none());
+
+    let (st2, t2) = r
+        .post(
+            &format!("/api/bots/{}/browser-box/totp", r.bot),
+            json!({"issuer": "Stripe", "account": "ops@acme.io", "secret": "GEZDGNBVGY3TQOJQ", "digits": 8, "period": 30, "algorithm": "SHA256"}),
+        )
+        .await;
+    assert_eq!(st2, 200, "{t2}");
+    assert_eq!(t2["digits"], 8);
+
+    // Invalid secret is rejected without echoing secret back.
+    let (bad_st, bad_body) = r
+        .post(
+            &format!("/api/bots/{}/browser-box/totp", r.bot),
+            json!({"issuer": "Bad", "secret": "NOTVALIDBASE32SECRET111"}),
+        )
+        .await;
+    assert_eq!(bad_st, 400);
+    assert!(!bad_body.to_string().contains("NOTVALIDBASE32SECRET111"));
+
+    // GET /keys lists passkeys and totp WITHOUT privateKey or TOTP secret.
+    let (kst, keys_json) = r
+        .get(&format!("/api/bots/{}/browser-box/keys", r.bot))
+        .await;
+    assert_eq!(kst, 200);
+    let raw_keys = keys_json.to_string();
+    assert!(!raw_keys.contains("SUPER_PRIVATE_PKCS8_VALUE"));
+    assert!(!raw_keys.contains("JBSWY3DPEHPK3PXP"));
+    assert!(!raw_keys.contains("GEZDGNBVGY3TQOJQ"));
+    assert!(!raw_keys.contains("privateKey"));
+    assert_eq!(keys_json["passkeys"][0]["rpId"], "github.com");
+    assert_eq!(keys_json["totp"].as_array().unwrap().len(), 2);
+
+    // GET /totp/:id/code returns current code and secondsRemaining, never raw secret.
+    let totp_id = t1["id"].as_str().unwrap();
+    let (cst, code_json) = r
+        .get(&format!("/api/bots/{}/browser-box/totp/{totp_id}/code", r.bot))
+        .await;
+    assert_eq!(cst, 200, "{code_json}");
+    assert_eq!(code_json["code"].as_str().unwrap().len(), 6);
+    assert!((1..=30).contains(&code_json["secondsRemaining"].as_u64().unwrap()));
+    assert!(!code_json.to_string().contains("JBSWY3DPEHPK3PXP"));
+
+    // POST /totp/:id/type when stopped returns 409.
+    let (tst, _) = r
+        .post(
+            &format!("/api/bots/{}/browser-box/totp/{totp_id}/type", r.bot),
+            json!({}),
+        )
+        .await;
+    assert_eq!(tst, 409);
+
+    // DELETE passkey with percent-encoded '/', '+', '=' removes it.
+    let del_pk = r
+        .http
+        .delete(r.url(&format!(
+            "/api/bots/{}/browser-box/passkeys/AbCd%2BEf%2FGh%3D%3D",
+            r.bot
+        )))
+        .bearer_auth(TOKEN)
+        .header("Origin", &origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_pk.status(), 200);
+    let (_, after_pk) = r
+        .get(&format!("/api/bots/{}/browser-box/keys", r.bot))
+        .await;
+    assert!(after_pk["passkeys"].as_array().unwrap().is_empty());
+
+    // DELETE totp removes it and /code returns 404 afterwards.
+    let del_totp = r
+        .http
+        .delete(r.url(&format!("/api/bots/{}/browser-box/totp/{totp_id}", r.bot)))
+        .bearer_auth(TOKEN)
+        .header("Origin", &origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_totp.status(), 200);
+    let (missing_code, _) = r
+        .get(&format!("/api/bots/{}/browser-box/totp/{totp_id}/code", r.bot))
+        .await;
+    assert_eq!(missing_code, 404);
+
+    // Now test live CDP WebSocket attachment: POST /totp/:id/type sends Input.insertText
+    // and DELETE /passkeys/:id sends WebAuthn.removeCredential.
+    let (totp2_id, typed_rx, removed_rx) = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdp_port = listener.local_addr().unwrap().port();
+        let (typed_tx, typed_rx) = tokio::sync::oneshot::channel::<String>();
+        let (removed_tx, removed_rx) = tokio::sync::oneshot::channel::<String>();
+        let typed_tx = std::sync::Mutex::new(Some(typed_tx));
+        let removed_tx = std::sync::Mutex::new(Some(removed_tx));
+
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+            let body = json!({"webSocketDebuggerUrl": format!("ws://127.0.0.1:{cdp_port}/devtools/browser/test")}).to_string();
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+            drop(s);
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message as WsMessage;
+            while let Some(Ok(WsMessage::Text(text))) = ws.next().await {
+                let msg: Value = serde_json::from_str(text.as_ref()).unwrap();
+                let id = msg["id"].clone();
+                match msg["method"].as_str() {
+                    Some("Target.setAutoAttach") => {
+                        let _ = ws.send(WsMessage::Text(json!({"id": id, "result": {}}).to_string().into())).await;
+                        let _ = ws.send(WsMessage::Text(json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://stripe.com"}}
+                        }).to_string().into())).await;
+                    }
+                    Some("WebAuthn.enable") => {
+                        let _ = ws.send(WsMessage::Text(json!({"id": id, "sessionId": "S1", "result": {}}).to_string().into())).await;
+                    }
+                    Some("WebAuthn.addVirtualAuthenticator") => {
+                        let _ = ws.send(WsMessage::Text(json!({"id": id, "sessionId": "S1", "result": {"authenticatorId": "VA-LIVE"}}).to_string().into())).await;
+                    }
+                    Some("Input.insertText") => {
+                        if let Some(txt) = msg["params"]["text"].as_str()
+                            && let Some(tx) = typed_tx.lock().unwrap().take()
+                        {
+                            let _ = tx.send(txt.to_string());
+                        }
+                        let _ = ws.send(WsMessage::Text(json!({"id": id, "sessionId": "S1", "result": {}}).to_string().into())).await;
+                    }
+                    Some("WebAuthn.removeCredential") => {
+                        if let Some(cid) = msg["params"]["credentialId"].as_str()
+                            && let Some(tx) = removed_tx.lock().unwrap().take()
+                        {
+                            let _ = tx.send(cid.to_string());
+                        }
+                        let _ = ws.send(WsMessage::Text(json!({"id": id, "sessionId": "S1", "result": {}}).to_string().into())).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let cdp_base = format!("http://127.0.0.1:{cdp_port}");
+        let connector: crate::browser_box::keys::CdpConnect = Arc::new(move || {
+            let base = cdp_base.clone();
+            Box::pin(async move { crate::browser_box::keys::connect_via_websocket(&base).await })
+        });
+        assert!(r.w.browser_boxes.webauthn_connect.set(connector).is_ok());
+
+        crate::browser_box::keys::upsert_passkey(
+            &data,
+            &r.bot,
+            crate::browser_box::keys::StoredPasskey {
+                id: "live-cred-1".into(),
+                rp_id: "stripe.com".into(),
+                user_handle: None,
+                user_name: Some("ops".into()),
+                private_key: "LIVE_PK".into(),
+                is_resident_key: true,
+                sign_count: 1,
+                created_at_ms: 1_000,
+                last_used_at_ms: None,
+            },
+        )
+        .unwrap();
+
+        // Start the box via ticket() so WebAuthn supervisor attaches to the mock CDP server.
+        let _ = r.ticket(false).await;
+        (t2["id"].as_str().unwrap().to_string(), typed_rx, removed_rx)
+    };
+
+    // Wait briefly for Target.attachedToTarget -> S1 registration, then POST /type.
+    let mut typed_ok = false;
+    for _ in 0..20 {
+        let (st, _) = r
+            .post(
+                &format!("/api/bots/{}/browser-box/totp/{totp2_id}/type", r.bot),
+                json!({}),
+            )
+            .await;
+        if st == 200 {
+            typed_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(typed_ok, "expected live TOTP type to succeed");
+    let typed_code = tokio::time::timeout(Duration::from_secs(2), typed_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(typed_code.len(), 8);
+
+    // DELETE passkey removes from live CDP authenticator as well.
+    let del_live = r
+        .http
+        .delete(r.url(&format!(
+            "/api/bots/{}/browser-box/passkeys/live-cred-1",
+            r.bot
+        )))
+        .bearer_auth(TOKEN)
+        .header("Origin", &origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_live.status(), 200);
+    let removed_cid = tokio::time::timeout(Duration::from_secs(2), removed_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed_cid, "live-cred-1");
 }

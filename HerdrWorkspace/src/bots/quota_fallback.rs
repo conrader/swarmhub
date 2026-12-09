@@ -332,9 +332,10 @@ pub(crate) fn launch_as(db: &Connection, bot: &Bot) -> Bot {
 }
 
 /// What the app shows on the bot's row: `{to, until, provider}`, `to` null while the bot waits.
-pub(crate) fn view(db: &Connection, bot: &str) -> Option<serde_json::Value> {
-    let record = load(db, bot).ok().flatten().filter(|record| record.back_ms.is_none())?;
-    Some(serde_json::json!({"to": record.to, "until": record.until_ms, "provider": record.provider}))
+pub(crate) fn view(db: &Connection, bot: &str) -> rusqlite::Result<Option<serde_json::Value>> {
+    Ok(load(db, bot)?.filter(|record| record.back_ms.is_none()).map(|record|
+        serde_json::json!({"to": record.to, "until": record.until_ms, "provider": record.provider})
+    ))
 }
 
 /// Records until when a provider is out of quota, at most a day ahead. A guessed time (the provider stated
@@ -579,7 +580,7 @@ fn listed(names: &[&str]) -> String {
     }
 }
 
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     line.chars().take(200).collect()
 }
@@ -598,12 +599,33 @@ fn notice(ctx: &Ctx<'_>, bot: &str, line: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The task the failed turn was given goes back to pending, so it is typed again on the fallback: the outbox
-/// row it was typed for, or the person's own message as a new row. What rode with it waits for the next task
-/// again. Gives the journal task.
-fn requeue_failed(ctx: &Ctx<'_>, bot: &Bot, launch: Option<&str>) -> rusqlite::Result<Option<i64>> {
-    let Some(launch) = launch else { return Ok(None) };
-    let Some(task) = rules::newest_task(ctx.db, launch, None)? else { return Ok(None) };
+/// Requeues the unanswered outbox task (and any riders) that was typed into `launch` onto `bot`.
+/// Returns `Some((task_id, carrier_outbox_id))` when `launch` had an unanswered task, or `None` when
+/// no task existed or the newest task already received a reply.
+pub(super) fn requeue_outbox_task(
+    ctx: &Ctx<'_>,
+    bot: &Bot,
+    launch: &str,
+) -> rusqlite::Result<Option<(i64, Option<i64>)>> {
+    let floor: i64 = ctx
+        .db
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='floor:'||?1",
+            [launch],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let Some(task): Option<i64> = ctx.db.query_row(
+        "SELECT max(t.id) FROM journal l JOIN journal t
+           ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
+         WHERE l.launch_key=?1 AND t.kind='task' AND t.state!='not_sent' AND t.text!='' AND t.id>?2
+           AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=t.id AND p.state!='delivered')",
+        params![launch, floor],
+        |row| row.get(0),
+    )? else {
+        return Ok(None);
+    };
     // A task the agent answered did not fail: it is not typed again.
     let answered: bool = ctx.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM journal WHERE kind='reply' AND reply_for=?1 AND id>?2)",
@@ -636,31 +658,38 @@ fn requeue_failed(ctx: &Ctx<'_>, bot: &Bot, launch: Option<&str>) -> rusqlite::R
         )?;
     }
     ctx.db.execute("DELETE FROM bot_outbox_rides WHERE task=?1", [task])?;
-    match carrier {
-        Some(row) => {
-            ctx.db.execute(
-                "UPDATE bot_outbox SET state='pending',task=NULL,typed_ms=NULL,detail=NULL,retry_after_ms=0,
-                   delivery_receipt=CASE WHEN cause IN ('message','outcome','checkin') THEN 'unsent' END,
-                   give_up_ms=max(give_up_ms,?2+?3)
-                 WHERE id=?1 AND state IN ('typing','typed') AND outcome IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)",
-                params![row, ctx.now, deliver],
+    if let Some(row) = carrier {
+        ctx.db.execute(
+            "UPDATE bot_outbox SET state='pending',task=NULL,typed_ms=NULL,detail=NULL,retry_after_ms=0,
+               delivery_receipt=CASE WHEN cause IN ('message','outcome','checkin') THEN 'unsent' END,
+               give_up_ms=max(give_up_ms,?2+?3)
+             WHERE id=?1 AND state IN ('typing','typed') AND outcome IS NULL
+               AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)",
+            params![row, ctx.now, deliver],
+        )?;
+    }
+    Ok(Some((task, carrier)))
+}
+
+/// The task the failed turn was given goes back to pending, so it is typed again on the fallback: the outbox
+/// row it was typed for, or the person's own message as a new row. What rode with it waits for the next task
+/// again. Gives the journal task.
+fn requeue_failed(ctx: &Ctx<'_>, bot: &Bot, launch: Option<&str>) -> rusqlite::Result<Option<i64>> {
+    let Some(launch) = launch else { return Ok(None) };
+    let Some((task, carrier)) = requeue_outbox_task(ctx, bot, launch)? else { return Ok(None) };
+    if carrier.is_none() {
+        let already = load(ctx.db, &bot.id)?.is_some_and(|record| record.failed_task == Some(task));
+        let text: String = ctx.db.query_row("SELECT text FROM journal WHERE id=?1", [task], |row| row.get(0))?;
+        if !already && !text.trim().is_empty() {
+            rules::post(
+                ctx,
+                rules::Post {
+                    bot: &bot.id,
+                    text: &format!("The person's last message, which your earlier model could not answer:\n\n{text}"),
+                    cause: "notice",
+                    ..rules::Post::default()
+                },
             )?;
-        }
-        None => {
-            let already = load(ctx.db, &bot.id)?.is_some_and(|record| record.failed_task == Some(task));
-            let text: String = ctx.db.query_row("SELECT text FROM journal WHERE id=?1", [task], |row| row.get(0))?;
-            if !already && !text.trim().is_empty() {
-                rules::post(
-                    ctx,
-                    rules::Post {
-                        bot: &bot.id,
-                        text: &format!("The person's last message, which your earlier model could not answer:\n\n{text}"),
-                        cause: "notice",
-                        ..rules::Post::default()
-                    },
-                )?;
-            }
         }
     }
     Ok(Some(task))
@@ -1332,7 +1361,7 @@ mod tests {
     fn a_fallback_on_the_app_row() {
         let f = Fixture::new();
         f.quota(NOW, "swarmhub-antigravity");
-        let view = view(&f.db(), &f.bot().id).unwrap();
+        let view = view(&f.db(), &f.bot().id).unwrap().unwrap();
         assert_eq!(
             view,
             serde_json::json!({"to":{"template":"swarmhub-codex","model":"gpt-6.2-sol"},"until":NOW + 60 * MINUTE_MS,"provider":"Antigravity"})

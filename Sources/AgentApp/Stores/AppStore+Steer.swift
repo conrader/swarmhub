@@ -1,7 +1,10 @@
 import Foundation
 
 /// A steer keeps its receipt until an explicit resend converts its row to a normal user message.
-enum SteerKey { static let steer = "steer", correction = "correction", explicitNext = "explicitNext" }
+enum SteerKey {
+    static let steer = "steer", correction = "correction", explicitNext = "explicitNext"
+    static let failedRecipient = "steerFailedRecipient"
+}
 
 /// The plain words.
 enum SteerCopy {
@@ -12,9 +15,10 @@ enum SteerCopy {
     static let hint = "Follow-ups go to the current turn. Check the receipt below your message."
     /// Legacy automatic wait caption, used to recover old queues.
     static let afterTurn = "Sends when the current answer ends."
-    /// The status line under a failed steer: only the reason (the bubble's caption already says "Not delivered").
+    /// The reason below a failed steer's delivery caption.
     static let endedFirst = "The answer ended first."
     static let sendAsNext = "Send as next message"
+    static let notDelivered = "Not delivered"
 
     /// The caption over a steer or correction bubble; nil for any other message.
     static func caption(_ message: ChatMessage, botName: String? = nil) -> String? {
@@ -28,8 +32,8 @@ enum SteerCopy {
         case nil: return message.metadata[SteerKey.explicitNext] == "1" ? "Requested as the next message" : nil
         case "sent": return "Sending to the current answer…"
         case "queued": return "Accepted · delivery unconfirmed"
-        case "uncertain": return "Delivery unconfirmed"
-        case "failed", "draftReturned": return "Not delivered"
+        case "uncertain": return "Delivery unconfirmed. Check the chat before sending again."
+        case "failed", "draftReturned": return notDelivered
         case "goalContext": return "Saved to goal context"
         case "next": return "Sends as the next message when the answer ends"
         case "sentNext": return "It did not get into that answer, so it was sent as your next message"
@@ -70,7 +74,7 @@ extension AppStore {
                             startupTarget: target, predecessor: predecessorForSend(message, in: conversation)) {
                 // Other recipients in a group send may already have accepted their copies.
                 guard conversation is GroupChat else { return false }
-                message.metadata[SteerKey.steer] = "failed"
+                markSteerFailure(message, recipient: bot.id)
                 conversation.messages.append(message)
                 addWarning("The message could not be queued.", in: conversation, after: message)
                 save()
@@ -80,6 +84,13 @@ extension AppStore {
         insertInActiveTurn(message, in: conversation, after: turn.assistant)
         noteFirstSteer()
         message.metadata[SteerKey.steer] = "sent"
+        objectWillChange.send(); saveNow()
+        if turns.saveFailing {
+            conversation.messages.removeAll { $0 === message }
+            message.metadata[SteerKey.steer] = nil
+            objectWillChange.send()
+            return false
+        }
         deliverSteer(message.modelText.trimmingCharacters(in: .whitespacesAndNewlines), into: conversation,
                      sessionID: turnSessionID(in: conversation, bot: bot), backend: backend, bubble: message, files: files, slot: turn)
         return true
@@ -116,6 +127,7 @@ extension AppStore {
             turns.nextMessages.removeAll { $0.id == next.id }
             endWait(message, in: conversation)
             do {
+                try validateArtifactAccess(message, botID: bot.id)
                 let files = try message.attachments.map(attachmentEncoder.taskFile(for:))
                 insertInActiveTurn(message, in: conversation, after: reply, movingFrom: index)
                 message.metadata[SteerKey.steer] = "sent"
@@ -123,7 +135,7 @@ extension AppStore {
                              sessionID: turnSessionID(in: conversation, bot: bot), backend: backend, bubble: message,
                              files: files, slot: turn, queued: next)
             } catch {
-                message.metadata[SteerKey.steer] = "failed"
+                markSteerFailure(message, recipient: bot.id)
                 addWarning(error.localizedDescription, in: conversation, after: message)
                 saveNow()
                 if !turns.saveFailing { recordNextMessage(next, .removed) }
@@ -164,6 +176,7 @@ extension AppStore {
         let preceding = slot?.lastSteerDelivery
         let delivery = Task {
             await preceding?.value
+            var promotedToNext = false
             defer {
                 turns.inFlightSteers.remove(message.id)
                 slot?.guidanceReceipts[message.id] = nil
@@ -171,10 +184,13 @@ extension AppStore {
                     if let slot, isCurrent(slot.token), slot.steerAvailable, let bot = conversation as? Bot {
                         deliverStartupFollowUps(to: bot, turn: slot)
                     }
-                    if hasWaitingTurn(in: queued.conversation) { sendQueuedNextMessage() }
+                }
+                if promotedToNext || (queued.map { hasWaitingTurn(in: $0.conversation) } ?? false) {
+                    sendQueuedNextMessage()
                 }
             }
-            let state: NextMessageRecord.State
+            var state: NextMessageRecord.State = .removed
+            var promotedClaim: QueuedNextMessage?
             do {
                 guard steerHeldByTurn(message), let slot, isCurrent(slot.token), !slot.stopping, slot.botID == recipient else {
                     throw BackendError.unavailable(SteerCopy.endedFirst)
@@ -186,6 +202,7 @@ extension AppStore {
                     throw BackendError.unavailable("This recipient left the group.")
                 }
                 try validateArtifactAccess(message, botID: recipient)
+                if let failure = saveBeforeSending() { throw failure }
                 try await activeBackend.steer(sessionID: sessionID, text: value, files: files)
                 state = .sent
                 message.metadata[SteerKey.steer] = "delivered"
@@ -193,27 +210,120 @@ extension AppStore {
                     bot.goal?.objective += "\nFollow-up: " + value + files.map { "\nAttached file: " + $0.name }.joined()
                 }
             } catch {
-                let uncertain = steerDeliveryIsUncertain(error)
-                state = uncertain ? .uncertain : .removed
-                message.metadata[SteerKey.steer] = uncertain ? "uncertain" : "failed"
                 for key in turns.steers.keys { turns.steers[key]?.bubbles.removeAll { $0 === message } }
-                addWarning(error.localizedDescription, in: conversation, after: message)
+                if isTurnUnavailableSteerError(error),
+                   let recipient,
+                   canAutoPromoteSteer(message, recipient: recipient, in: conversation) {
+                    message.discardQuickAcknowledgement()
+                    message.metadata[SteerKey.failedRecipient] = nil
+                    message.metadata[TurnReplyText.origin] = nil
+                    message.metadata[SteerKey.steer] = "next"
+                    if conversation is GroupChat, message.metadata[TurnWaitCopy.recipients] == nil {
+                        message.metadata[TurnWaitCopy.recipients] = recipient.uuidString
+                    }
+                    let promoted = QueuedNextMessage(
+                        id: queued?.id ?? UUID(),
+                        conversation: conversation,
+                        bubble: message,
+                        kind: .steer,
+                        anchorID: queued?.anchorID ?? message.id,
+                        predecessor: queued?.predecessor ?? .conversation
+                    )
+                    if enqueueNextMessage(promoted) {
+                        promotedClaim = promoted
+                        promotedToNext = true
+                        chatScroll.personSent(conversation.id)
+                    } else {
+                        markSteerFailure(message, recipient: recipient)
+                        addWarning(error.localizedDescription, in: conversation, after: message)
+                    }
+                } else {
+                    let uncertain = steerDeliveryIsUncertain(error)
+                    state = uncertain ? .uncertain : .removed
+                    if uncertain {
+                        message.discardQuickAcknowledgement()
+                        message.metadata[SteerKey.steer] = "uncertain"
+                        addWarning(error.localizedDescription, in: conversation, after: message,
+                                   metadata: [TurnKey.deliveryWarningFor: message.id.uuidString])
+                    } else {
+                        markSteerFailure(message, recipient: recipient)
+                        addWarning(error.localizedDescription, in: conversation, after: message)
+                    }
+                    reconcileUncertainSteers(in: conversation)
+                }
             }
             objectWillChange.send(); saveNow()
-            if let queued, !turns.saveFailing { recordNextMessage(queued, state) }
+            if let promoted = promotedClaim {
+                if turns.saveFailing {
+                    turns.nextMessages.removeAll { $0.id == promoted.id }
+                    markSteerFailure(message, recipient: recipient)
+                    addWarning(SteerCopy.endedFirst, in: conversation, after: message)
+                    promotedToNext = false
+                    objectWillChange.send()
+                }
+            } else if let queued, !turns.saveFailing {
+                recordNextMessage(queued, state)
+            }
         }
         slot?.lastSteerDelivery = delivery
         if slot?.goalAttempt != nil { slot?.guidanceReceipts[message.id] = delivery }
     }
 
+    func markSteerFailure(_ message: ChatMessage, recipient: UUID?) {
+        message.discardQuickAcknowledgement()
+        message.metadata[SteerKey.failedRecipient] = recipient?.uuidString
+        message.metadata[SteerKey.steer] = "failed"
+    }
+
     func steerDeliveryIsUncertain(_ error: Error) -> Bool {
         switch error {
         case BackendError.http(let code, _) where code >= 500: true
+        case HerdrClient.Failure.http(let code, _) where code >= 500: true
         case let network as URLError:
             ![.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed].contains(network.code)
-        case is DecodingError, HerdrClient.Failure.unconfirmedDelivery: true
+        case is DecodingError, is CancellationError, HerdrClient.Failure.unconfirmedDelivery: true
         default: false
         }
+    }
+
+    /// True when a steer was refused specifically because the running turn ended or is no longer
+    /// available (as opposed to an uncertain transport error or a permanent recipient/artifact/session error).
+    func isTurnUnavailableSteerError(_ error: Error) -> Bool {
+        if steerDeliveryIsUncertain(error) { return false }
+        let body: String
+        switch error {
+        case HerdrClient.Failure.http(409, let message), BackendError.http(409, let message):
+            body = message
+        case BackendError.unavailable(let message):
+            body = message
+        default:
+            body = error.localizedDescription
+        }
+        let lower = body.lowercased()
+        if lower.contains("recipient is unavailable")
+            || lower.contains("left the group")
+            || lower.contains("no steerable session")
+            || lower.contains("cannot receive this follow-up")
+            || lower.contains("file could not be attached")
+            || lower.contains("terminal changed")
+        {
+            return false
+        }
+        return lower.contains(SteerCopy.endedFirst.lowercased())
+            || lower.contains("no longer available")
+            || lower.contains("turn ended")
+            || lower.contains("answer ended")
+            || lower.contains("not ready for live guidance")
+    }
+
+    private func canAutoPromoteSteer(_ message: ChatMessage, recipient: UUID, in conversation: any Conversation) -> Bool {
+        guard storeRestoreOffer == nil,
+              bots.contains(where: { $0.id == recipient && !$0.isReadOnlyArchive }),
+              conversation.messages.contains(where: { $0 === message }) else { return false }
+        if let group = conversation as? GroupChat {
+            guard groups.contains(where: { $0 === group }), group.memberIDs.contains(recipient) else { return false }
+        }
+        return (try? validateArtifactAccess(message, botID: recipient)) != nil
     }
 
     /// The bubble still belongs to a running turn's steer bookkeeping.
@@ -277,5 +387,177 @@ extension AppStore {
         let reply = turns.parts.removeValue(forKey: assistant.id) ?? assistant
         turns.steers[assistant.id] = nil
         return reply
+    }
+
+    static let herdrLastSaidAtKey = "herdrLastSaidAt"
+
+    /// Records the server timestamp of a confirmed `"said"` reply on `assistant` unless `replyToId`
+    /// explicitly correlates that reply to a non-steer user message.
+    static func recordHerdrReplyTimestamp(_ at: Date, on assistant: ChatMessage, replyToId: Int?, serverID: String, in messages: [ChatMessage]) {
+        if let replyToId {
+            let key = herdrTaskIDValue(serverID: serverID, taskID: replyToId)
+            if let owner = messages.last(where: { $0.role == .user && $0.metadata[herdrTaskIDKey] == key }),
+               !owner.isSteer && !owner.isCorrection {
+                return
+            }
+        }
+        let stamp = at.timeIntervalSince1970
+        let existing = assistant.metadata[herdrLastSaidAtKey].flatMap(TimeInterval.init) ?? 0
+        if stamp > existing {
+            assistant.metadata[herdrLastSaidAtKey] = String(stamp)
+        }
+    }
+
+    /// Reconciles `"uncertain"` or `"queued"` steers (and removes their paired delivery-unconfirmed
+    /// warning rows) once a subsequent non-empty assistant reply or explicit reply correlation
+    /// confirms the bot received and answered them. Also clears stale `TurnKey.ambiguous` state
+    /// on superseded `.notSent` rows for the same user message.
+    @discardableResult
+    func reconcileUncertainSteers(in conversation: any Conversation) -> Bool {
+        let rows = conversation.messages
+        guard !rows.isEmpty else { return false }
+
+        let correlatedUserIDs: Set<UUID> = Set(rows.compactMap { row in
+            guard row.role == .assistant,
+                  row.turnState != .notSent,
+                  !row.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let replyToID = row.replyToID else { return nil }
+            return replyToID
+        })
+
+        var indicesToRemove = IndexSet()
+        var reconciledUserIDs = Set<UUID>()
+        var reconciledSteerIDs = Set<UUID>()
+        var changed = false
+
+        for index in rows.indices {
+            let row = rows[index]
+            if row.role == .user,
+               let steerState = row.metadata[SteerKey.steer],
+               steerState == "uncertain" || steerState == "queued" {
+                let confirmed = correlatedUserIDs.contains(row.id)
+                    || hasOriginConfirmedReply(for: row, in: rows)
+                    || hasSubsequentAssistantReply(after: index, for: row, in: rows, isGroup: conversation is GroupChat)
+                guard confirmed else { continue }
+
+                row.metadata[SteerKey.steer] = row.metadata[TurnReplyText.origin] != nil ? "delivered" : "server"
+                row.metadata[SteerKey.failedRecipient] = nil
+                reconciledUserIDs.insert(row.id)
+                reconciledSteerIDs.insert(row.id)
+                changed = true
+
+                var scan = index + 1
+                while scan < rows.count, rows[scan].role == .system {
+                    let warning = rows[scan]
+                    if warning.metadata[TurnKey.deliveryWarningFor] == row.id.uuidString
+                        || (warning.metadata[TurnKey.deliveryWarningFor] == nil
+                            && (warning.content == HerdrClient.Failure.unconfirmedDelivery.errorDescription
+                                || warning.content == ReconcileNote.uncertainQueuePrefix + row.content)) {
+                        indicesToRemove.insert(scan)
+                    }
+                    scan += 1
+                }
+            } else if row.role == .assistant,
+                      row.turnState == .notSent,
+                      row.metadata[TurnKey.ambiguous] == "1",
+                      let userIDString = row.metadata[TurnKey.forUser],
+                      let userID = UUID(uuidString: userIDString) {
+                let hasConfirmedReply = rows.contains { other in
+                    other !== row
+                        && other.role == .assistant
+                        && other.turnState != .notSent
+                        && !other.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && (other.metadata[TurnKey.forUser] == userIDString || other.replyToID == userID)
+                        && (!(conversation is GroupChat) || row.authorID == nil || other.authorID == row.authorID)
+                } || hasSubsequentAssistantReply(after: index, for: row, in: rows, isGroup: conversation is GroupChat)
+                guard hasConfirmedReply else { continue }
+
+                [TurnKey.ambiguous, TurnKey.why, TurnKey.retry, TurnKey.end].forEach { row.metadata[$0] = nil }
+                row.turnState = .finished
+                row.metadata[TurnKey.why] = "later"
+                reconciledUserIDs.insert(userID)
+                changed = true
+
+                var scan = index + 1
+                while scan < rows.count, rows[scan].role == .system {
+                    let warning = rows[scan]
+                    if warning.metadata[TurnKey.deliveryWarningFor] == userIDString
+                        || (warning.metadata[TurnKey.deliveryWarningFor] == nil
+                            && warning.content == HerdrClient.Failure.unconfirmedDelivery.errorDescription) {
+                        indicesToRemove.insert(scan)
+                    }
+                    scan += 1
+                }
+            }
+        }
+
+        if !reconciledUserIDs.isEmpty {
+            let reconciledIDStrings = Set(reconciledUserIDs.map(\.uuidString))
+            for index in rows.indices where rows[index].role == .system {
+                if let owner = rows[index].metadata[TurnKey.deliveryWarningFor], reconciledIDStrings.contains(owner) {
+                    indicesToRemove.insert(index)
+                }
+            }
+        }
+
+        retireUncertainNextMessages(for: reconciledSteerIDs)
+
+        if !indicesToRemove.isEmpty {
+            for idx in indicesToRemove.sorted(by: >) {
+                conversation.messages.remove(at: idx)
+            }
+            changed = true
+        }
+        if changed {
+            if let bot = conversation as? Bot { bot.objectWillChange.send() }
+            else if let group = conversation as? GroupChat { group.objectWillChange.send() }
+            objectWillChange.send()
+        }
+        return changed
+    }
+
+    private func hasOriginConfirmedReply(for steerRow: ChatMessage, in rows: [ChatMessage]) -> Bool {
+        guard let origin = steerRow.metadata[TurnReplyText.origin] else { return false }
+        let steerTime = steerRow.createdAt.timeIntervalSince1970
+        return rows.contains { row in
+            row.role == .assistant
+                && row.turnState != .notSent
+                && row.turnState != .incomplete
+                && (row.id.uuidString == origin || row.metadata[TurnReplyText.origin] == origin)
+                && !row.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (row.metadata[Self.herdrLastSaidAtKey].flatMap(TimeInterval.init).map { $0 > steerTime } == true)
+        }
+    }
+
+    private func hasSubsequentAssistantReply(after index: Int, for anchorRow: ChatMessage, in rows: [ChatMessage], isGroup: Bool) -> Bool {
+        let targetUserID: UUID? = anchorRow.role == .user
+            ? anchorRow.id
+            : anchorRow.metadata[TurnKey.forUser].flatMap(UUID.init(uuidString:))
+        let anchorOrigin = anchorRow.metadata[TurnReplyText.origin]
+        let targetAuthorID: UUID? = {
+            guard isGroup else { return nil }
+            if anchorRow.role == .assistant { return anchorRow.authorID }
+            if let anchorOrigin,
+               let author = rows.first(where: { $0.id.uuidString == anchorOrigin })?.authorID {
+                return author
+            }
+            return rows[..<index].last(where: { $0.role == .assistant })?.authorID
+        }()
+        for next in rows[(index + 1)...] {
+            if next.role == .user && !next.isSteer && !next.isCorrection {
+                return false
+            }
+            if next.role == .assistant,
+               next.turnState != .notSent,
+               next.turnState != .incomplete,
+               !next.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let targetAuthorID, next.authorID != targetAuthorID { continue }
+                if let replyToID = next.replyToID, replyToID != targetUserID { continue }
+                if let forUser = next.metadata[TurnKey.forUser], forUser != targetUserID?.uuidString { continue }
+                if let anchorOrigin, let nextOrigin = next.metadata[TurnReplyText.origin], nextOrigin != anchorOrigin { continue }
+                return true
+            }
+        }
+        return false
     }
 }

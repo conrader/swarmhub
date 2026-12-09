@@ -60,6 +60,11 @@ pub(super) async fn rig(names: &[&str]) -> Rig {
         port,
         token: TOKEN.into(),
     };
+    let data = crate::browser_box::data(&w);
+    std::fs::create_dir_all(data).unwrap();
+    let mut settings = crate::browser_box::settings(data);
+    settings.enabled = true;
+    crate::browser_box::save(data, &settings).unwrap();
     let app = crate::workspace_router(w.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let http = reqwest::Client::builder()
@@ -256,6 +261,7 @@ async fn socket_refuses_a_bad_token() {
 async fn refusals_say_why_in_a_code() {
     let r = rig(&["ana"]).await;
     let token = r.paired_token();
+    let code = r.code().await;
     let hello = || json!({"type":"hello","token":token,"version":"1"});
 
     r.w.history
@@ -281,7 +287,6 @@ async fn refusals_say_why_in_a_code() {
         refused["code"], "unavailable",
         "a store error is not 'not paired': {refused}"
     );
-    let code = r.code().await;
     let mut socket = r.open().await;
     send(&mut socket, json!({"type":"pair","code":code,"mac":"Mac"})).await;
     let refused = recv(&mut socket).await.unwrap();
@@ -568,6 +573,29 @@ async fn unpair_closes_the_socket() {
 }
 
 #[tokio::test]
+async fn bridge_disable_disconnects_chrome_and_allows_hello_after_reenable() {
+    let r = rig(&["ana"]).await;
+    let token = r.paired_token();
+    let mut socket = r.connected(&token).await;
+    let (status, body) = r.post("/api/browser-box", json!({"enabled":false})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(recv(&mut socket).await, None);
+    assert_eq!(r.status().await["connected"], false);
+
+    let mut retry = r.open().await;
+    send(&mut retry, json!({"type":"hello","token":token})).await;
+    let refusal = recv(&mut retry).await.unwrap();
+    assert_eq!(refusal["type"], "refused");
+    assert_eq!(refusal["code"], "unavailable");
+
+    let data = crate::browser_box::data(&r.w);
+    let mut set = crate::browser_box::settings(data);
+    set.enabled = true;
+    crate::browser_box::save(data, &set).unwrap();
+    let _socket = r.connected(&token).await;
+}
+
+#[tokio::test]
 async fn routes_need_the_token() {
     let r = rig(&["ana"]).await;
     let response = r
@@ -684,7 +712,7 @@ async fn calls_go_over_the_socket() {
 #[tokio::test(start_paused = true)]
 async fn call_times_out_and_drop_fails_pending() {
     let link = Arc::new(super::Link::default());
-    let (generation, mut out) = link.connect(None);
+    let (generation, mut out, _canceled) = link.connect(None);
     let call = |method: &'static str| {
         let link = link.clone();
         tokio::spawn(async move { link.call(method, json!({})).await })
@@ -727,13 +755,15 @@ async fn silence_closes_after_sixty_seconds() {
             Ok::<_, ()>(tx)
         },
     ));
-    let session = tokio::spawn(super::socket::run(
-        link.clone(),
-        incoming,
-        outgoing,
-        json!({"type":"welcome"}),
-        None,
-    ));
+    let root = tempfile::tempdir().unwrap();
+    let mut set = crate::browser_box::settings(root.path());
+    set.enabled = true;
+    crate::browser_box::save(root.path(), &set).unwrap();
+    let active = super::socket::Active::new(&link, json!({"type":"welcome"}), None, set.pairing_revision);
+    let session_link = link.clone();
+    let session = tokio::spawn(async move {
+        super::socket::run(session_link, incoming, outgoing, active, root.path(), None).await;
+    });
     assert!(matches!(from_server.recv().await, Some(Frame::Text(_))));
     assert!(link.status().connected);
 
@@ -835,6 +865,28 @@ async fn unpair_denies_a_waiting_pairing() {
     );
     assert_eq!(recv(&mut socket).await.unwrap()["type"], "refused");
     assert_eq!(pairing::paired(&r.w.history.db().unwrap()).unwrap(), None);
+}
+
+#[tokio::test]
+async fn scoped_invitation_requires_the_selected_chrome_holder() {
+    let r = rig(&["ana", "ben"]).await;
+    let path = "/api/browser-chrome/code";
+    assert_eq!(r.post(path, json!({"bot":id_of("ana")})).await.0, 409);
+    assert_eq!(
+        r.post("/api/browser-chrome/mode", json!({"mode":"chrome"})).await.0,
+        200
+    );
+    assert_eq!(r.post(path, json!({"bot":id_of("ben")})).await.0, 409);
+    let (status, body) = r.post(path, json!({"bot":id_of("ana")})).await;
+    assert_eq!(status, 200);
+    let code = body["code"].as_str().unwrap();
+    let data = r.w.history.file().parent().unwrap().to_path_buf();
+    crate::browser_box::set_holder(&data, Some(&id_of("ben")), "test").unwrap();
+    crate::browser_box::set_holder(&data, Some(&id_of("ana")), "test").unwrap();
+    let mut socket = r.open().await;
+    send(&mut socket, json!({"type":"pair","code":code,"mac":"Mac"})).await;
+    assert_eq!(recv(&mut socket).await.unwrap()["code"], "code_invalid");
+    assert_eq!(r.status().await["pairing_request"], Value::Null);
 }
 
 #[tokio::test]
@@ -962,4 +1014,87 @@ async fn switching_to_the_box_unpairing_or_a_new_holder_ends_the_chrome_session(
         !admits(&link, &secret),
         "turning the browser box off ends the session"
     );
+}
+
+fn pending_chrome_notes(w: &Workspace, bot: &str) -> Vec<String> {
+    let db = w.history.db().unwrap();
+    db.prepare(
+        "SELECT text FROM bot_outbox WHERE bot=?1 AND cause='note' AND state='pending' ORDER BY id",
+    )
+    .unwrap()
+    .query_map([bot], |row| row.get(0))
+    .unwrap()
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn chrome_unpause_notifies_holder_bot_on_true_to_false_only() {
+    let r = rig(&["ana"]).await;
+    let bot = id_of("ana");
+    let token = r.paired_token();
+    let mut socket = r.open().await;
+    send(&mut socket, json!({"type":"hello","token":token,"version":"1.0.0"})).await;
+    assert_eq!(recv(&mut socket).await.unwrap()["type"], "welcome");
+    let deadline = tokio::time::Instant::now() + WAIT;
+
+    // false -> false queues nothing.
+    send(&mut socket, json!({"event":"state","paused":false,"attached":1})).await;
+    while r.status().await["attached"] != 1 {
+        assert!(tokio::time::Instant::now() < deadline, "state never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pending_chrome_notes(&r.w, &bot).is_empty());
+
+    // false -> true queues nothing; true -> true queues nothing.
+    send(&mut socket, json!({"event":"state","paused":true,"attached":1})).await;
+    while r.status().await["paused"] != true {
+        assert!(tokio::time::Instant::now() < deadline, "paused state never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    send(&mut socket, json!({"event":"state","paused":true,"attached":2})).await;
+    while r.status().await["attached"] != 2 {
+        assert!(tokio::time::Instant::now() < deadline, "attached=2 never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pending_chrome_notes(&r.w, &bot).is_empty());
+
+    // true -> false queues one resume notice for the holder bot.
+    send(&mut socket, json!({"event":"state","paused":false,"attached":0})).await;
+    while r.status().await["paused"] != false {
+        assert!(tokio::time::Instant::now() < deadline, "resumed state never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(pending_chrome_notes(&r.w, &bot), vec![super::CHROME_RESUME_NOTICE]);
+
+    // A second true -> false while the first notice is still pending is deduplicated.
+    send(&mut socket, json!({"event":"state","paused":true,"attached":1})).await;
+    while r.status().await["paused"] != true {
+        assert!(tokio::time::Instant::now() < deadline, "second pause never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    send(&mut socket, json!({"event":"state","paused":false,"attached":0})).await;
+    while r.status().await["paused"] != false {
+        assert!(tokio::time::Instant::now() < deadline, "second resume never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(pending_chrome_notes(&r.w, &bot), vec![super::CHROME_RESUME_NOTICE]);
+
+    // Clear pending notice and mark holder sleeping: true -> false queues nothing.
+    {
+        let db = r.w.history.db().unwrap();
+        db.execute("DELETE FROM bot_outbox WHERE bot=?1", [&bot]).unwrap();
+        db.execute("UPDATE bots SET sleeping=1 WHERE id=?1", [&bot]).unwrap();
+    }
+    send(&mut socket, json!({"event":"state","paused":true,"attached":1})).await;
+    while r.status().await["paused"] != true {
+        assert!(tokio::time::Instant::now() < deadline, "third pause never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    send(&mut socket, json!({"event":"state","paused":false,"attached":0})).await;
+    while r.status().await["paused"] != false {
+        assert!(tokio::time::Instant::now() < deadline, "third resume never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pending_chrome_notes(&r.w, &bot).is_empty());
 }

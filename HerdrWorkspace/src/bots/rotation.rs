@@ -1,8 +1,61 @@
 //! Between-turn rollover. Keep the handoff in the bot's private workspace and let its
 //! next normal launch (including a warm launch) pick it up without a synthetic turn.
-use super::{Bot, Ctx, Settings, Who, rules};
+use super::{Bot, Ctx, Settings, Who, notes, rules};
 use crate::{ApiError, StoreError, Workspace, core::Terminal, history};
 use rusqlite::{Connection, OptionalExtension, params};
+
+use std::collections::HashSet;
+
+const HANDOFF_HEADER: &str =
+    "# Conversation so far\n\nRecent exchanges from the previous session, oldest first.\n";
+/// Total byte budget for a rotation handoff (~5.5 KiB, inside the 4–6 KB target).
+const HANDOFF_MAX_BYTES: usize = 5_600;
+/// Cap per individual turn so one long reply cannot crowd out surrounding recent decisions.
+const ENTRY_MAX_BYTES: usize = 1_400;
+const RECENT_LIMIT: i64 = 32;
+/// Proactive ceiling on context rotation so main bots rotate before hitting 250k+ bloated context
+/// even when persisted workspace settings carry a higher legacy threshold.
+pub(crate) const PROACTIVE_CONTEXT_CEILING_TOKENS: i64 = 200_000;
+/// Proactive ceiling on idle context rotation threshold.
+pub(crate) const PROACTIVE_IDLE_CONTEXT_CEILING_TOKENS: i64 = 180_000;
+/// Age threshold (20 minutes) after which stale `session_active_task` rows for ended or idle
+/// launches are cleaned up automatically.
+pub(crate) const STALE_ACTIVE_TASK_MS: i64 = 20 * 60 * 1_000;
+
+pub(crate) fn effective_context_limit(set: &Settings) -> i64 {
+    (set.auto_rotate_context_tokens as i64).min(PROACTIVE_CONTEXT_CEILING_TOKENS)
+}
+
+pub(crate) fn effective_idle_context_limit(set: &Settings) -> i64 {
+    (set.auto_rotate_idle_context_tokens as i64).min(PROACTIVE_IDLE_CONTEXT_CEILING_TOKENS)
+}
+
+/// Removes stale `session_active_task` rows older than `STALE_ACTIVE_TASK_MS` (20 minutes) whose
+/// launch has ended or is currently idle (not in `live_working_keys`).
+pub(crate) fn cleanup_stale_active_tasks(
+    db: &Connection,
+    live_working_keys: &HashSet<&str>,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    let cutoff = now_ms.saturating_sub(STALE_ACTIVE_TASK_MS);
+    let mut stmt = db.prepare_cached(
+        "SELECT launch_key FROM session_active_task WHERE dispatched_ms <= ?1",
+    )?;
+    let stale: Vec<String> = stmt
+        .query_map([cutoff], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut removed = 0usize;
+    for key in stale {
+        if !live_working_keys.contains(key.as_str()) {
+            removed += db.execute("DELETE FROM session_active_task WHERE launch_key = ?1", [&key])?;
+        }
+    }
+    Ok(removed)
+}
+const STANDING_INSTRUCTIONS_LEAD: &str = "Standing instructions for this whole conversation:\n";
+const FIRST_MESSAGE_MARKER: &str = "\n\nMy first message:\n";
+const CARRY_OVER_LEAD: &str = "The chat so far, carried over from your previous session";
+const RELEASE_NOTE_LEAD: &str = "Merging and releasing: before merging into main, run `scripts/release-preflight.sh` on the PR branch when the repository has it;";
 
 pub(super) fn ready(agent: &Terminal) -> bool {
     agent.require_live().is_ok()
@@ -19,7 +72,7 @@ fn due(
     key: &str,
     set: &Settings,
     now: i64,
-) -> rusqlite::Result<Option<(Bot, i64)>> {
+) -> rusqlite::Result<Option<Bot>> {
     if !ready(agent) {
         return Ok(None);
     }
@@ -30,8 +83,10 @@ fn due(
     else { return Ok(None); };
     let idle_cutoff =
         now.saturating_sub((set.auto_rotate_idle_seconds as i64).saturating_mul(1000));
-    if tokens < set.auto_rotate_context_tokens as i64
-        && !(tokens >= set.auto_rotate_idle_context_tokens as i64
+    let context_limit = effective_context_limit(set);
+    let idle_context_limit = effective_idle_context_limit(set);
+    if tokens < context_limit
+        && !(tokens >= idle_context_limit
             && agent
                 .status_ms
                 .is_some_and(|ms| ms > 0 && ms <= idle_cutoff))
@@ -44,12 +99,13 @@ fn due(
     if bot.sleeping {
         return Ok(None);
     }
+    // Pending outbox rows wait for the rotated fresh session; only active typing blocks rollover.
     let busy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM helpers h JOIN journal j ON j.id=h.launch
         WHERE h.parent_key=?1 AND j.state='pending') OR EXISTS(SELECT 1 FROM native_children n JOIN journal j ON j.id=n.launch
         WHERE j.launch_key=?1 AND json_extract(n.summary,'$.state') IN ('working','running','blocked','starting'))
-        OR EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?2 AND state IN ('pending','typing'))",
+        OR EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?2 AND state='typing')",
         params![key, bot.id], |r| r.get(0))?;
-    Ok((!busy).then_some((*bot, tokens)))
+    Ok((!busy).then_some(*bot))
 }
 
 fn handoff(db: &Connection, bot: &str) -> rusqlite::Result<Option<String>> {
@@ -101,32 +157,224 @@ fn record(ctx: &Ctx<'_>, bot: &Bot, key: &str, code: &str, text: &str) -> rusqli
     Ok(())
 }
 
-fn recent(db: &Connection, core: &str, agent: &Terminal, key: &str) -> rusqlite::Result<String> {
-    let mut stmt = db.prepare("SELECT kind,substr(text,1,2000) FROM (
-        SELECT id,kind,text FROM journal WHERE (reply_for=?1 OR (core_id=?2 AND address=?3 AND created_ms=?4))
-          AND (kind='reply' OR (kind='task' AND state='sent')) AND length(text)>0 ORDER BY id DESC LIMIT 16)
-        ORDER BY id")?;
-    let mut note = String::from(
-        "# Conversation so far\n\nRecent exchanges from the previous session, oldest first.\n",
-    );
-    for row in stmt.query_map(params![key, core, agent.address, agent.created_ms], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })? {
-        let (kind, text) = row?;
-        note.push_str(&format!("\n## {kind}\n\n{text}\n"));
+fn unwrap_launch_json(raw: &str) -> String {
+    let (first_line, body) = match raw.split_once('\n') {
+        Some((line, rest)) if line.starts_with("FIRST run: ") => (Some(line), rest),
+        _ => (None, raw),
+    };
+    if let Some(task) = crate::profiles::unwrap_launch_task(body) {
+        return match first_line {
+            Some(line) => format!("{line}\n{task}"),
+            None => task,
+        };
     }
-    Ok(note)
+    raw.to_owned()
+}
+
+fn strip_standing_instructions<'a>(text: &'a str, bot_instructions: &str) -> &'a str {
+    if !text.starts_with(STANDING_INSTRUCTIONS_LEAD) {
+        return text;
+    }
+    if let Some(at) = text.find(FIRST_MESSAGE_MARKER) {
+        return &text[at + FIRST_MESSAGE_MARKER.len()..];
+    }
+    let after_lead = &text[STANDING_INSTRUCTIONS_LEAD.len()..];
+    if !bot_instructions.is_empty()
+        && let Some(rest) = after_lead.strip_prefix(bot_instructions)
+        && let Some(rest) = rest.strip_prefix("\n\n")
+    {
+        return rest;
+    }
+    let envelope_markers = [
+        crate::warm::NOTE_LEAD,
+        notes::MESSAGE_LEAD,
+        notes::ANSWER_LEAD,
+        notes::REPORT_LEAD,
+        notes::SERVER_LEAD,
+        notes::CHECKIN_LEAD,
+        notes::MAIN_LEAD,
+        notes::GIVEN_BACK_LEAD,
+        "FIRST run: ",
+        crate::command_reviewer::OPERATIONAL_APPROVAL.trim(),
+        RELEASE_NOTE_LEAD,
+    ];
+    let earliest = envelope_markers
+        .iter()
+        .filter_map(|marker| {
+            let needle = format!("\n\n{marker}");
+            after_lead.find(&needle).map(|pos| pos + 2)
+        })
+        .min();
+    match earliest {
+        Some(pos) => &after_lead[pos..],
+        None => text,
+    }
+}
+
+fn strip_carry_over(text: &str) -> &str {
+    if text.starts_with(CARRY_OVER_LEAD)
+        && let Some(at) = text.find("\n\n---\n\n")
+    {
+        return &text[at + "\n\n---\n\n".len()..];
+    }
+    text
+}
+
+fn sanitize_task(raw: &str, bot_instructions: &str) -> String {
+    let unwrapped = unwrap_launch_json(raw);
+    let without_profile = crate::person_profile::strip_prompt_context(unwrapped);
+    let s = strip_standing_instructions(without_profile.trim(), bot_instructions);
+    let s = strip_carry_over(s.trim());
+    let mut kept: Vec<&str> = Vec::new();
+    let mut skipping_notes = false;
+    let mut skipping_fence = false;
+    for part in s.split("\n\n") {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if skipping_notes {
+            if trimmed.starts_with('-') || part.starts_with(' ') {
+                continue;
+            }
+            skipping_notes = false;
+        }
+        if skipping_fence {
+            skipping_fence = false;
+            if trimmed.starts_with("```choices") || trimmed.starts_with("```draft") {
+                continue;
+            }
+        }
+        if trimmed.starts_with(crate::warm::NOTE_LEAD) {
+            skipping_notes = true;
+            continue;
+        }
+        if trimmed == crate::command_reviewer::OPERATIONAL_APPROVAL.trim()
+            || trimmed.starts_with(RELEASE_NOTE_LEAD)
+            || trimmed.starts_with("SwarmHub team commands: use swarmhub-herdr bot list to find peers,")
+            || trimmed.starts_with("Page drafts for review: For release notes or Pages awaiting review,")
+        {
+            continue;
+        }
+        if trimmed.starts_with("Choice cards for the person: When you need the person to choose,")
+            || trimmed.starts_with("Drafts for approval: For email, publish a workspace email draft")
+        {
+            skipping_fence = true;
+            continue;
+        }
+        kept.push(trimmed);
+    }
+    kept.join("\n\n")
+}
+
+fn clip_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    const ELLIPSIS: &str = "…";
+    let Some(budget) = max_bytes.checked_sub(ELLIPSIS.len()) else {
+        return String::new();
+    };
+    let mut end = budget.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut floor = end * 4 / 5;
+    while floor < end && !text.is_char_boundary(floor) {
+        floor += 1;
+    }
+    if let Some(nl) = text[floor..end].rfind('\n') {
+        end = floor + nl;
+    } else if let Some(sp) = text[floor..end].rfind(char::is_whitespace) {
+        end = floor + sp;
+    }
+    format!("{}{ELLIPSIS}", text[..end].trim_end())
+}
+
+fn format_handoff(rows: Vec<(String, String)>, bot_instructions: &str) -> String {
+    let mut cleaned: Vec<(String, String)> = Vec::with_capacity(rows.len());
+    for (kind, raw) in rows {
+        let text = if kind == "task" {
+            sanitize_task(&raw, bot_instructions)
+        } else {
+            crate::person_profile::strip_prompt_context(raw)
+                .trim()
+                .to_owned()
+        };
+        if text.is_empty() {
+            continue;
+        }
+        if kind == "reply" && text == notes::QUIET {
+            if cleaned
+                .last()
+                .is_some_and(|(k, t)| k == "task" && t.starts_with(notes::CHECKIN_LEAD))
+            {
+                cleaned.pop();
+            }
+            continue;
+        }
+        cleaned.push((kind, text));
+    }
+
+    let mut room = HANDOFF_MAX_BYTES.saturating_sub(HANDOFF_HEADER.len());
+    let mut kept: Vec<String> = Vec::new();
+    for (kind, text) in cleaned.into_iter().rev() {
+        let clipped = clip_bytes(&text, ENTRY_MAX_BYTES);
+        let entry = format!("\n## {kind}\n\n{clipped}\n");
+        if entry.len() <= room {
+            room -= entry.len();
+            kept.push(entry);
+            continue;
+        }
+        if kept.is_empty() {
+            let overhead = format!("\n## {kind}\n\n\n").len();
+            if let Some(fit) = room.checked_sub(overhead)
+                && fit >= 16
+            {
+                let clipped = clip_bytes(&text, fit);
+                kept.push(format!("\n## {kind}\n\n{clipped}\n"));
+            }
+        }
+        break;
+    }
+    kept.reverse();
+    let mut note = String::with_capacity(HANDOFF_MAX_BYTES.min(HANDOFF_HEADER.len() + 1024));
+    note.push_str(HANDOFF_HEADER);
+    for entry in kept {
+        note.push_str(&entry);
+    }
+    note
+}
+
+fn recent(
+    db: &Connection,
+    core: &str,
+    agent: &Terminal,
+    key: &str,
+    bot_instructions: &str,
+) -> rusqlite::Result<String> {
+    let mut stmt = db.prepare("SELECT kind,text FROM (
+        SELECT id,kind,text FROM journal WHERE (reply_for=?1 OR (core_id=?2 AND address=?3 AND created_ms=?4))
+          AND (kind='reply' OR (kind='task' AND state='sent')) AND length(text)>0 ORDER BY id DESC LIMIT ?5)
+        ORDER BY id")?;
+    let rows = stmt
+        .query_map(
+            params![key, core, agent.address, agent.created_ms, RECENT_LIMIT],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(format_handoff(rows, bot_instructions))
 }
 
 pub(crate) async fn rotate_if_due(
     w: &Workspace,
     core: &str,
     old: &Terminal,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let Some(key) = old.launch_key() else {
-        return Ok(());
+        return Ok(false);
     };
-    let eligible = |agent: &Terminal| -> Result<Option<(Bot, i64)>, StoreError> {
+    let eligible = |agent: &Terminal| -> Result<Option<Bot>, StoreError> {
         let db = w.history.db()?;
         Ok(due(
             &db,
@@ -138,27 +386,27 @@ pub(crate) async fn rotate_if_due(
         )?)
     };
     if eligible(old)?.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let gate =
         |access| crate::terminal_gate(w, &old.address, old.created_ms, access).try_write_owned();
     let Ok(_turn) = gate(crate::TerminalAccess::Task) else {
-        return Ok(());
+        return Ok(false);
     };
     let Ok(_interactive) = gate(crate::TerminalAccess::Interactive) else {
-        return Ok(());
+        return Ok(false);
     };
     if w.core.identify().await?.core.id != core {
-        return Ok(());
+        return Ok(false);
     }
     let agents = w.core.agents().await?;
     let Some(agent) = agents.iter().find(|a| {
         a.address == old.address && a.created_ms == old.created_ms && a.launch_key() == Some(key)
     }) else {
-        return Ok(());
+        return Ok(false);
     };
-    let Some((bot, tokens)) = eligible(agent)? else {
-        return Ok(());
+    let Some(bot) = eligible(agent)? else {
+        return Ok(false);
     };
     crate::check_rollover(w, core, &agents, agent, key)?;
     let current = w.core.agent(&agent.address, agent.created_ms).await?;
@@ -167,44 +415,265 @@ pub(crate) async fn rotate_if_due(
         || current.turn() != agent.turn()
         || w.approvals.waits_on(key)?
     {
-        return Ok(());
+        return Ok(false);
     }
     let claimed = super::write(&w.history, |ctx| {
         if due(ctx.db, core, &current, key, ctx.set, ctx.now)?.is_none() {
             return Ok(false);
         }
-        let note = recent(ctx.db, core, &current, key)?;
+        let note = recent(ctx.db, core, &current, key, &bot.instructions)?;
         let claimed = ctx.db.execute(
             "INSERT OR IGNORE INTO bot_context_rotations(launch,bot,handoff,at_ms)
             SELECT id,?2,?3,?4 FROM journal WHERE launch_key=?1",
             params![key, bot.id, note, ctx.now],
         )?;
-        if claimed != 0 {
+        Ok(claimed != 0)
+    })?;
+    if !claimed {
+        return Ok(false);
+    }
+    let result = w.core.end(&current).await;
+    if result.is_ok() {
+        if let Ok(db) = w.history.db() {
+            let _ = db.execute("DELETE FROM session_active_task WHERE launch_key = ?1", [key]);
+        }
+        // The open hand-offs that went into the old session are given back with the next one's first task.
+        super::desk::replaced_session(w, &bot);
+        super::desk::kick();
+    } else {
+        super::write(&w.history, |ctx| {
             record(
                 ctx,
                 &bot,
                 key,
-                "context_rotation",
-                &format!("Prepared an idle session handoff at {tokens} context tokens."),
-            )?;
+                "context_rotation_result",
+                "Automatic session rotation did not finish. Check the session before retrying manually.",
+            )
+        })?;
+    }
+    result.map(|_| true).map_err(ApiError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_standing_notes_instructions_and_envelopes() {
+        let standing: String = (0..50)
+            .map(|i| format!("- Standing SwarmHub boilerplate rule {i} that bloats handoffs.\n"))
+            .collect();
+        let leading = format!(
+            "[SwarmHub notes for the bot \"Reactor\"] These hold for this whole conversation.\n{standing}\n\
+             [SwarmHub person profile] The user's time zone is Asia/Bangkok. [/SwarmHub person profile]\n\n\
+             [Answer from the bot Jarvis, passed on by SwarmHub] to your ask #3051\n\
+             Merge PR #542 (96fc7d85) into main and run Step 1/2 a7d04f996."
+        );
+        let cleaned = sanitize_task(&leading, "");
+        assert!(!cleaned.contains("[SwarmHub notes"));
+        assert!(!cleaned.contains("Standing SwarmHub boilerplate"));
+        assert!(!cleaned.contains("SwarmHub person profile"));
+        assert!(cleaned.contains("Merge PR #542 (96fc7d85)"));
+        assert!(cleaned.contains("Step 1/2 a7d04f996"));
+
+        let trailing = format!(
+            "FIRST run: swarmhub-herdr bot accept 3093\n\
+             [Message from the bot Swarm Efficiency, passed on by SwarmHub] hand-off #3093\n\
+             Cap rotation handoffs to 4-6 KB.\n\n\
+             [SwarmHub notes for the bot \"SwarmHub\"] These hold for this whole conversation.\n{standing}"
+        );
+        let cleaned = sanitize_task(&trailing, "");
+        assert!(!cleaned.contains("[SwarmHub notes"));
+        assert!(cleaned.contains("hand-off #3093"));
+        assert!(cleaned.contains("Cap rotation handoffs to 4-6 KB."));
+
+        let instructed = format!(
+            "Standing instructions for this whole conversation:\n\
+             You are Reactor lead.\n\nKeep deploys safe.\n\n\
+             [SwarmHub notes for the bot \"Reactor\"] These hold for this whole conversation.\n- Rule A\n\n\
+             {}\n\n\
+             {RELEASE_NOTE_LEAD} A question that blocks the release must offer a safe option.\n\n\
+             Standing operational approvals: custom user note about approving PR #544.\n\n\
+             Ship PR #544 after cross-review.",
+            crate::command_reviewer::OPERATIONAL_APPROVAL.trim()
+        );
+        let cleaned = sanitize_task(&instructed, "You are Reactor lead.\n\nKeep deploys safe.");
+        assert_eq!(
+            cleaned,
+            "Standing operational approvals: custom user note about approving PR #544.\n\nShip PR #544 after cross-review."
+        );
+
+        let json_wrapped = crate::warm::first_outbox_message(
+            "FIRST run: swarmhub-herdr bot accept 42\nFix #3093 context rotation",
+            &format!("Long persona\n\n[SwarmHub notes for the bot \"X\"]\n{standing}"),
+            &[],
+        )
+        .unwrap();
+        let cleaned = sanitize_task(&json_wrapped, "");
+        assert_eq!(
+            cleaned,
+            "FIRST run: swarmhub-herdr bot accept 42\nFix #3093 context rotation"
+        );
+
+        let only_notes = format!(
+            "[SwarmHub notes for the bot \"Only\"] These hold for this whole conversation.\n{standing}"
+        );
+        assert!(sanitize_task(&only_notes, "").is_empty());
+    }
+
+    #[test]
+    fn format_handoff_caps_size_drops_quiet_checkins_and_keeps_newest_decisions() {
+        let huge_notes: String = (0..60)
+            .map(|i| format!("- Boilerplate line {i}: do not duplicate into handoffs.\n"))
+            .collect();
+        let mut rows = vec![
+            (
+                "task".into(),
+                format!(
+                    "[SwarmHub notes for the bot \"Jarvis\"] These hold for this whole conversation.\n{huge_notes}\n\
+                     Old turn #0: historical context from hours ago {}",
+                    "x".repeat(1200)
+                ),
+            ),
+            ("reply".into(), format!("Old reply #0 {}", "y".repeat(1200))),
+            (
+                "task".into(),
+                "[Planned check-in #350, from SwarmHub] Hourly fleet sweep.".into(),
+            ),
+            ("reply".into(), "NOTHING TO REPORT".into()),
+        ];
+        for n in 1..=12 {
+            rows.push((
+                "task".into(),
+                format!("Turn #{n}: work on PR #{n}00 {}", "a".repeat(700)),
+            ));
+            rows.push((
+                "reply".into(),
+                format!("Completed PR #{n}00 decision #{n}; next step: verify #{n}01 {}", "b".repeat(700)),
+            ));
         }
-        Ok(claimed != 0)
-    })?;
-    if !claimed {
-        return Ok(());
+        rows.push((
+            "task".into(),
+            "Final active task: hand-off #3093 + PR #544 open next step.".into(),
+        ));
+        rows.push((
+            "reply".into(),
+            "Decided: ship #3093 at 150k turn-boundary; active IDs: #3081 (04b80170), #3093; next step: run cross-review.".into(),
+        ));
+
+        let handoff = format_handoff(rows, "");
+        assert!(
+            handoff.len() <= HANDOFF_MAX_BYTES,
+            "handoff {} bytes exceeded cap {}",
+            handoff.len(),
+            HANDOFF_MAX_BYTES
+        );
+        assert!(handoff.len() >= 3_500, "should still carry rich recent context, got {} bytes", handoff.len());
+        assert!(!handoff.contains("[SwarmHub notes"));
+        assert!(!handoff.contains("Boilerplate line"));
+        assert!(!handoff.contains("NOTHING TO REPORT"));
+        assert!(!handoff.contains("Old turn #0"), "oldest turns should drop first");
+        assert!(handoff.contains("hand-off #3093 + PR #544"));
+        assert!(handoff.contains("04b80170"));
+        assert!(handoff.contains("next step: run cross-review"));
     }
-    let result = w.core.end(&current).await;
-    if result.is_ok() {
-        // The open hand-offs that went into the old session are given back with the next one's first task.
-        super::desk::replaced_session(w, &bot);
+
+    #[test]
+    fn clip_bytes_handles_multibyte_utf8_safely() {
+        let text = "Decided: żółć 🚀 ".repeat(200);
+        let clipped = clip_bytes(&text, 100);
+        assert!(clipped.len() <= 100);
+        assert!(clipped.ends_with('…'));
+
+        // Regression: floor = end * 4 / 5 can land inside a 4-byte emoji unless snapped to char boundary.
+        let emoji_heavy = format!("ab{}", "🚀".repeat(400));
+        for limit in [104, 108, 109, 110, ENTRY_MAX_BYTES] {
+            let clipped = clip_bytes(&emoji_heavy, limit);
+            assert!(clipped.len() <= limit, "limit={limit} got {}", clipped.len());
+            assert!(clipped.ends_with('…'));
+        }
     }
-    let message = if result.is_ok() {
-        "Idle session rotated. Its next launch will receive the conversation handoff."
-    } else {
-        "Automatic session rotation did not finish. Check the session before retrying manually."
-    };
-    super::write(&w.history, |ctx| {
-        record(ctx, &bot, key, "context_rotation_result", message)
-    })?;
-    result.map(|_| ()).map_err(ApiError::from)
+
+    #[test]
+    fn proactive_rotation_caps_high_thresholds_and_cleans_stale_active_tasks() {
+        let mut high = Settings::default();
+        high.auto_rotate_context_tokens = 350_000;
+        high.auto_rotate_idle_context_tokens = 260_000;
+        assert_eq!(effective_context_limit(&high), PROACTIVE_CONTEXT_CEILING_TOKENS);
+        assert_eq!(effective_idle_context_limit(&high), PROACTIVE_IDLE_CONTEXT_CEILING_TOKENS);
+
+        let default_set = Settings::default();
+        assert_eq!(effective_context_limit(&default_set), 100_000);
+        assert_eq!(effective_idle_context_limit(&default_set), 90_000);
+
+        let (_dir, history) = super::super::testing::journal(&["Jarvis", "Infra", "Comms"]);
+        let k_ended = super::super::testing::session(&history, "Jarvis", "t1");
+        let k_idle = super::super::testing::session(&history, "Infra", "t2");
+        let k_working = super::super::testing::session(&history, "Comms", "t3");
+        let db = history.db().unwrap();
+        let now_ms = 5_000_000_i64;
+        let old_ms = now_ms - STALE_ACTIVE_TASK_MS - 60_000;
+        let fresh_ms = now_ms - 5 * 60_000;
+
+        let task_of = |key: &str| -> i64 {
+            db.query_row("SELECT id FROM journal WHERE launch_key=?1", [key], |r| r.get(0)).unwrap()
+        };
+        let (t_ended, t_idle, t_working) = (task_of(&k_ended), task_of(&k_idle), task_of(&k_working));
+        db.execute(
+            "INSERT INTO session_active_task(launch_key, task_id, is_user, dispatched_ms) VALUES (?1, ?2, 0, ?3)",
+            params![k_ended, t_ended, old_ms],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_active_task(launch_key, task_id, is_user, dispatched_ms) VALUES (?1, ?2, 0, ?3)",
+            params![k_idle, t_idle, old_ms],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_active_task(launch_key, task_id, is_user, dispatched_ms) VALUES (?1, ?2, 1, ?3)",
+            params![k_working, t_working, old_ms],
+        )
+        .unwrap();
+
+        // Also verify due() triggers at 200k even when persisted settings specify 350k.
+        db.execute(
+            "UPDATE journal SET session_usage=?1 WHERE launch_key=?2",
+            params![r#"{"context_tokens":200000,"total_tokens":500000}"#, k_idle],
+        )
+        .unwrap();
+        let idle_terminal: Terminal = serde_json::from_value(serde_json::json!({
+            "address": "t2",
+            "created_ms": 42,
+            "name": "infra-infra",
+            "state": "live",
+            "status": {"state": "idle", "app": "antigravity", "msg": ""},
+            "status_ms": now_ms,
+            "labels": {"swarmhub.launch": k_idle}
+        }))
+        .unwrap();
+        assert!(due(&db, "core", &idle_terminal, &k_idle, &high, now_ms).unwrap().is_some());
+
+        // Only k_working is actively working; k_ended (ended) and k_idle (idle) >20m are cleaned up.
+        let mut live_working = HashSet::new();
+        live_working.insert(k_working.as_str());
+        let removed = cleanup_stale_active_tasks(&db, &live_working, now_ms).unwrap();
+        assert_eq!(removed, 2);
+
+        let remaining: Vec<String> = db
+            .prepare("SELECT launch_key FROM session_active_task ORDER BY launch_key")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(remaining, vec![k_working.clone()]);
+
+        // A fresh (<20m) idle row is NOT cleaned up yet.
+        db.execute(
+            "INSERT INTO session_active_task(launch_key, task_id, is_user, dispatched_ms) VALUES (?1, ?2, 0, ?3)",
+            params![k_idle, t_idle, fresh_ms],
+        )
+        .unwrap();
+        assert_eq!(cleanup_stale_active_tasks(&db, &live_working, now_ms).unwrap(), 0);
+    }
 }

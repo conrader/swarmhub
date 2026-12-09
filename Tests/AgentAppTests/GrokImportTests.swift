@@ -44,6 +44,40 @@ private let jarvisID = "00000000-0000-4000-8000-000000000001"
         #expect(store.herdrMainBot(on: remote)?.name == (hasMain ? remoteMain.name : jarvis.name))
         #expect(store.herdrBots(on: remote).filter(\.canManageBots).count == 1)
     }
+
+    @MainActor @Test func emptyTitleGrokImportLeavesBotTitleEmpty() throws {
+        let (store, _) = grokStore()
+        var bundle = try #require(try GrokBundleLoader.load(from: exportFolder).first { $0.sourceId == jarvisID })
+        bundle.title = ""
+        try store.importGrokBundles([bundle])
+        let imported = try #require(store.bots.first { $0.grokSourceID == jarvisID })
+        #expect(imported.title.isEmpty)
+    }
+
+    @MainActor @Test func persistedSnapshotScrubsImportedFromGrokBotTitle() throws {
+        let url = temporaryStore()
+        let bot = Bot(name: "Scout", title: "Research", backend: .herdr)
+        let raw = try StoreSnapshot(StoreFile(bots: [bot], groups: [])).encoded()
+        let legacyJSON = try #require(String(data: raw, encoding: .utf8))
+            .replacingOccurrences(of: "\"title\":\"Research\"", with: "\"title\":\"  Imported from Grok Bot  \"")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(legacyJSON.utf8).write(to: url)
+
+        let decoded = try StoreFile.decode(Data(legacyJSON.utf8))
+        #expect(decoded.bots.first?.title == "")
+
+        let (reopened, _) = grokStore(url)
+        let restored = try #require(reopened.bots.first { $0.id == bot.id })
+        #expect(restored.title.isEmpty)
+
+        #expect(Bot.isHiddenTitle(""))
+        #expect(Bot.isHiddenTitle("  "))
+        #expect(Bot.isHiddenTitle(Bot.placeholderTitle))
+        #expect(Bot.isHiddenTitle("imported from grok bot"))
+        #expect(Bot.isHiddenTitle("  Imported from Grok Bot\n"))
+        #expect(!Bot.isHiddenTitle("Chief of staff"))
+        #expect(Bot.cleanedTitle("Chief of staff") == "Chief of staff")
+    }
 }
 
 @MainActor @Test func grokHistoryIsLazyAndOutsideStoreJSON() throws {

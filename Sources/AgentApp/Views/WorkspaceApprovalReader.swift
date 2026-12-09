@@ -162,6 +162,10 @@ struct WorkspaceApprovalReader: ViewModifier {
                         .task(id: target) { await refreshAttention(target) }
                         .onDisappear {
                             inboxes[target.id] = nil
+                            let configuredIDs = Set(store.herdrServers.map(\.id))
+                            if !configuredIDs.contains(target.id) {
+                                store.workspaceApprovalInboxes[target.id] = nil
+                            }
                             attention[target.id] = nil
                             readNames[target.id] = nil
                             checkingApprovals.remove(target.id)
@@ -212,7 +216,10 @@ struct WorkspaceApprovalReader: ViewModifier {
                 }
                 if !stale.isEmpty { store.completedWorkspaceReviews.removeAll { stale.contains($0) } }
             }
-            if inboxes[target.id] != inbox { inboxes[target.id] = inbox }
+            if inboxes[target.id] != inbox {
+                inboxes[target.id] = inbox
+            }
+            store.updateWorkspaceApprovalInbox(inbox, for: target.id)
             let busy = target.frequent || !inbox.requests.isEmpty
             // Never slower: the server denies an unanswered approval after 45 s (`PollCadence.approvalPause`).
             do { try await Task.sleep(for: PollCadence.approvalPause(busy: busy)) } catch { return }

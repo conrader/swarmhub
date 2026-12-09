@@ -7,5 +7,5 @@ CREATE TABLE IF NOT EXISTS browser_chrome_cleanup (
     create_finished INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (bot, session)
 );
-PRAGMA user_version=116;
+PRAGMA user_version = 128;
 COMMIT;

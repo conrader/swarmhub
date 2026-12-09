@@ -21,13 +21,17 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.8.156</string>
+	<string>0.8.173</string>
 	<key>CFBundleVersion</key>
-	<string>190</string>
+	<string>207</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>SwarmHub records your microphone during meetings and voice notes only when you explicitly start a recording.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>SwarmHub captures system audio during calls using audio-only CoreAudio Process Tap (no screen recording) only when you explicitly start a call recording.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>SwarmHub connects to a Herdr server on your local network only when you add one in Settings.</string>
 	<key>NSLocationDefaultAccuracyReduced</key>
@@ -38,6 +42,10 @@
 	<string>SwarmHub uses an approximate location to find the city and country you choose to share with your workspace’s bots.</string>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>INSendMessageIntent</string>
+	</array>
 	<key>SUAutomaticallyUpdate</key>
 	<false/>
 	<key>SUEnableAutomaticChecks</key>

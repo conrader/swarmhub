@@ -146,6 +146,8 @@ private let listingJSON = """
 @Test func theHelperNoteNamesTheCommandAndNoModel() {
     let note = HerdrHelperNote.text
     #expect(note.contains("swarmhub-herdr helper start --difficulty easy|medium|hard") && note.contains("helper wait NAME") && note.utf8.count < 1_500)
+    #expect(note.contains("--worktree[=BRANCH]") && note.contains("--after \"NEXT STEP\"") && note.contains("Avoid `helper wait NAME` in main chat"))
+    #expect(note.contains("offload any >30s work") && note.contains("end your main turn immediately"))
     #expect(note.contains("not detached shell scripts") && note.contains("show in the sidebar"))
     #expect(note.contains("helper after NAME") && note.contains("before ending your turn"))
     #expect(note.contains("easy for small mechanical edits, medium for normal features and fixes, hard for design-heavy or risky work"))
@@ -281,7 +283,7 @@ private let listingJSON = """
     #expect(body["difficulties"] as? [String: [String: String]] == ["medium": ["template": "two", "model": "model-b"], "hard": ["template": "two", "model": "model-c"]])
     // No policy on the server yet: nothing is allowed, and the server's default delay is the starting point.
     let none = HerdrHelperPolicyDraft(try decoded(HerdrHelperSettings.self, #"{"policy":null,"problem":"No helper policy yet.","bounds":{"stop_after_seconds":{"min":5,"max":600,"default":45}}}"#))
-    #expect(none.tiers.isEmpty && none.stopAfterSeconds == 45 && none.delays() == [15, 30, 45, 60, 120, 300] && none.policy.difficulties.isEmpty)
+    #expect(none.tiers.isEmpty && none.maxRunning == 6 && none.stopAfterSeconds == 45 && none.delays() == [15, 30, 45, 60, 120, 300] && none.policy.difficulties.isEmpty)
     let templates = [HerdrClient.Template(name: "a", description: nil, error: nil, runtime: nil, modelAgent: "x"), HerdrClient.Template(name: "b", description: nil, error: nil, runtime: nil),
                      HerdrClient.Template(name: "c", description: nil, error: "broken", runtime: nil, modelAgent: "x")]
     #expect(HerdrHelperPolicyDraft.templates(in: templates).map(\.name) == ["a"], "only a usable program that takes a model can run helpers")

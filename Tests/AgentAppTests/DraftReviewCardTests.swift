@@ -65,8 +65,27 @@ import Testing
             .draft(.init(to: "Maya", body: "Ready?", channel: "WhatsApp")),
         ])
         #expect(ChatCardParser.parse("```EMAIL\nvia: Work email\n\nHi!\n```") == [
-            .draft(.init(body: "Hi!", channel: "Work email")),
+            .draft(.init(body: "Hi!", channel: "Work email", emailFence: true)),
         ])
+    }
+
+    @Test func legacyEmailClickAndQueuedApprovalHaveNoSendAuthority() throws {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let source = ChatMessage(role: .assistant, content: "```email\nFrom: alias@example.test\nTo: to@example.test\nSubject: Review\n\nOriginal\n```")
+        let bot = Bot(name: "Comms", messages: [source])
+        store.bots = [bot]
+        let target = ConversationActionTarget.bot(botID: bot.id)
+        let expected = try #require(ChatCardParser.parse(source.content).first)
+        guard case .draft(let draft) = expected else { Issue.record("Expected an email draft"); return }
+        #expect(draft.from == "alias@example.test" && draft.body == "Original")
+        let edited = DraftCard(to: "new@example.test", subject: "New", body: "Edited", channel: "Email",
+                               from: "other@example.test")
+        #expect(!store.performCardAction(target: target, sourceID: source.id, index: 0,
+                                         expected: expected, editedDraft: edited))
+        let queued = ChatMessage(role: .user, content: "Send it",
+                                 metadata: [ChoiceReply.cardKey: "draftSent.0"], replyToID: source.id)
+        #expect(!DraftCard.permitsLegacyDelivery(queued, in: bot))
+        #expect(source.metadata["draftSent.0"] == nil && bot.messages.count == 1)
     }
 
     @Test func uneditedSendKeepsTheOriginalReplyAndMarker() async throws {
@@ -91,7 +110,7 @@ import Testing
         let backend = GroupBackend(name: "Writer")
         let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { _ in backend },
                              keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
-        let card = ChatMessage(role: .assistant, content: "```email\nTo: Maya\nSubject: Original\n\nHello!\n```")
+        let card = ChatMessage(role: .assistant, content: "```message\nChannel: Slack\nTo: Maya\n\nHello!\n```")
         let bot = Bot(name: "Writer", messages: [card])
         store.bots = [bot]
         var goal = ChatGoal(objective: "Work on the outline", destination: store.goalDestination(for: bot))
@@ -100,8 +119,8 @@ import Testing
         let previousGoal = bot.goal
         let target = ConversationActionTarget.bot(botID: bot.id)
         let expected = try #require(ChatCardParser.parse(card.content).first)
-        let edited = DraftCard(to: "Ari <ari@example.com>", subject: "Revised: “Launch”",
-                               body: "\n  Hi Ari,\n\n```\nSubject: still the body\n```\n\nThanks!  \n", channel: "Email")
+        let edited = DraftCard(to: "Ari",
+                               body: "\n  Hi Ari,\n\n```\nSubject: still the body\n```\n\nThanks!  \n", channel: "Slack")
 
         #expect(store.performCardAction(target: target, sourceID: card.id, index: 0, expected: expected, editedDraft: edited))
         try await waitUntil(timeout: .seconds(5)) { !store.anyTurnRunning }
@@ -109,7 +128,7 @@ import Testing
         let prefix = "Send this edited draft:\n"
         #expect(sent.hasPrefix(prefix))
         let fields = try JSONDecoder().decode([String: String].self, from: Data(sent.dropFirst(prefix.count).utf8))
-        #expect(fields == ["to": "Ari <ari@example.com>", "subject": "Revised: “Launch”", "body": edited.body, "channel": "Email"])
+        #expect(fields == ["to": "Ari", "body": edited.body, "channel": "Slack"])
         #expect(bot.messages.first { $0.role == .user }?.content == sent)
         #expect(bot.messages.first { $0.role == .user }?.replyToID == card.id)
         #expect(card.metadata["draftSent.0"] == "edited")
@@ -129,9 +148,11 @@ import Testing
         store.bots = [bot]
         let approved = DraftCard(to: "Editors", subject: "Revised", body: "Approved text", channel: "Work email")
         let target = ConversationActionTarget.bot(botID: bot.id)
-        #expect(store.performCardAction(target: target, sourceID: source.id, index: 0,
-            expected: try #require(ChatCardParser.parse(source.content).first), editedDraft: approved))
-        try await waitUntil { !store.anyTurnRunning }
+        let fields = try #require(approved.approvedFields)
+        source.metadata["draftSent.0"] = "edited"
+        source.metadata["draftFields.0"] = fields
+        bot.messages.append(ChatMessage(role: .user, content: DraftCard.editedPrefix + fields,
+                                        metadata: [ChoiceReply.cardKey: "draftSent.0"], replyToID: source.id))
         store.save()
         let restored = AppStore(storeURL: url, autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
         let chat = try #require(restored.bots.first { $0.id == bot.id })
@@ -162,8 +183,8 @@ import Testing
         let writerID = writer.id
         let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { $0.id == writerID ? backend : otherBackend },
                              keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
-        let first = "```email\nTo: Maya\nSubject: Review\n\nAsk @Reviewer.\n```"
-        let second = "```email\nTo: Ari\n\nDifferent draft\n```"
+        let first = "```message\nChannel: Slack\nTo: Maya\n\nAsk @Reviewer.\n```"
+        let second = "```message\nTo: Ari\n\nDifferent draft\n```"
         let card = ChatMessage(role: .assistant, content: sameMessage ? first + "\n\n" + second : first, authorID: writer.id)
         let messages = sameMessage ? [card] : [card, ChatMessage(role: .assistant, content: second, authorID: writer.id)]
         let group = GroupChat(name: "Team", memberIDs: [writer.id, other.id], messages: messages)
@@ -178,7 +199,7 @@ import Testing
         #expect(row.replyToID == card.id && row.content == "Send it")
         let quote = try #require(row.metadata[ChoiceReply.quoteKey])
         let fields = try JSONDecoder().decode([String: String].self, from: Data(quote.utf8))
-        #expect(fields == ["channel": "Email", "to": "Maya", "subject": "Review", "body": "Ask @Reviewer."])
+        #expect(fields == ["channel": "Slack", "to": "Maya", "body": "Ask @Reviewer."])
         #expect(backend.sent.all.count == 1 && otherBackend.sent.all.isEmpty)
         #expect(backend.sent.all.first?.text.hasSuffix("In reply to “\(quote)”\nSend it") == true)
     }
@@ -214,7 +235,8 @@ import Testing
         let backend = HerdrBackend(client: client, botName: "Writer", botID: UUID(), template: nil)
         let entry = try #require(backend.notes.first { $0.marker == HerdrBackend.draftMarker })
         #expect(backend.launchInstructions?.contains(entry.note) == true)
-        #expect(entry.note.contains("approve before sending") && entry.note.contains("Edit, Copy, and Send"))
+        #expect(entry.note.contains("swarmhub-herdr propose-email") && entry.note.contains("do not authorize email"))
+        #expect(entry.note.contains("bot card withdraw ID WHY") && entry.note.contains("bot card list"))
         let fence = try #require(entry.note.range(of: "```draft"))
         #expect(ChatCardParser.parse(String(entry.note[fence.lowerBound...])) == [
             .draft(.init(to: "maya@example.com", subject: "Launch update", body: "Hi Maya, we're ready to launch.", channel: "Email")),
@@ -277,7 +299,7 @@ extension DraftReviewCardTests {
         let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { $0.id == writer.id ? backend : other },
                              keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
         let longBody = String(repeating: "Approved wording. ", count: 500)
-        let card = ChatMessage(role: .assistant, content: "```email\nTo: Team\nSubject: Review\n\n\(longBody)End.\n```\n\n```message\nSecond\n```",
+        let card = ChatMessage(role: .assistant, content: "```message\nChannel: Slack\nTo: Team\n\n\(longBody)End.\n```\n\n```message\nSecond\n```",
                                authorID: writer.id)
         let group = GroupChat(name: "Team", memberIDs: [writer.id, peer.id])
         let chat: any Conversation = inGroup ? group : writer
@@ -292,7 +314,7 @@ extension DraftReviewCardTests {
         turn.steerAvailable = true
         let blocks = ChatCardParser.parse(card.content)
         let second = try #require(blocks.indices.last)
-        let edited = DraftCard(to: "Team", subject: "Revised", body: "Ask @Reviewer.\n\nKeep this wording.", channel: "Email")
+        let edited = DraftCard(to: "Team", body: "Ask @Reviewer.\n\nKeep this wording.", channel: "Slack")
         func approve(_ index: Int, edits: DraftCard? = nil) -> Bool {
             store.performCardAction(target: target, sourceID: card.id, index: index, expected: blocks[index], editedDraft: edits)
         }
@@ -307,11 +329,11 @@ extension DraftReviewCardTests {
         let prefix = "Send this edited draft:\n"
         #expect(rows[0].content.hasPrefix(prefix))
         let approvedEdit = try JSONDecoder().decode([String: String].self, from: Data(rows[0].content.dropFirst(prefix.count).utf8))
-        #expect(approvedEdit == ["to": "Team", "subject": "Revised", "body": edited.body, "channel": "Email"])
+        #expect(approvedEdit == ["to": "Team", "body": edited.body, "channel": "Slack"])
         let quote = try #require(rows[1].metadata[ChoiceReply.quoteKey])
         #expect(rows[1].content == "Send it")
         let original = try JSONDecoder().decode([String: String].self, from: Data(quote.utf8))
-        #expect(original == ["to": "Team", "subject": "Review", "body": longBody + "End.", "channel": "Email"])
+        #expect(original == ["to": "Team", "body": longBody + "End.", "channel": "Slack"])
         #expect(backend.sent.all.isEmpty && other.sent.all.isEmpty)
         let saved = try StoreFile.decode(Data(contentsOf: store.fileURL))
         let messages = inGroup ? saved.groups.first?.messages : saved.bots.first?.messages
@@ -422,5 +444,189 @@ extension DraftReviewCardTests {
         let source = try #require(restored.bots.first?.messages.first { $0.id == card.id })
         #expect(restored.turns.nextMessages.isEmpty && source.metadata["draftSent.0"] == "1")
         #expect(!restored.performCardAction(target: target, sourceID: card.id, index: 0, expected: block))
+    }
+
+    @Test func draftCardQuoteAndMachineGoalReportsRenderHumanTextInsteadOfRawJSON() throws {
+        let draft = DraftCard(to: "Maya", subject: nil, body: "See you at 3pm.", channel: "WhatsApp")
+        let fields = try #require(draft.approvedFields)
+        let reply = ChatMessage(
+            role: .user,
+            content: "Send it",
+            metadata: [ChoiceReply.cardKey: "draftSent.0", ChoiceReply.quoteKey: fields]
+        )
+        #expect(reply.displayedChoiceQuote == draft.copyText)
+        #expect(reply.displayedChoiceQuote?.contains("{\"") != true)
+
+        let withProse = "Deployed the update.\n" + #"{"iteration":"11111111-1111-1111-1111-111111111111","outcome":"complete","evidence":"Deployed v0.8.159"}"#
+        #expect(SwarmhubBlock.visibleText(withProse) == "Deployed the update.")
+
+        let fencedOnly = "```json\n" + #"{"iteration":"11111111-1111-1111-1111-111111111111","outcome":"progress","evidence":"Built Linux binary"}"# + "\n```"
+        #expect(SwarmhubBlock.visibleText(fencedOnly) == "Built Linux binary")
+
+        let missionOnly = #"{"cycle":"22222222-2222-2222-2222-222222222222","outcome":"progress","did":"Triaged 3 alerts"}"#
+        #expect(SwarmhubBlock.visibleText(missionOnly) == "Triaged 3 alerts")
+
+        let normalJson = "Here is the config:\n```json\n{\"port\":8080,\"debug\":true}\n```"
+        #expect(SwarmhubBlock.visibleText(normalJson) == normalJson)
+    }
+
+    @Test func serverWithdrawnDraftDisablesSendHidesSendButtonAndLeavesNeedsAttention() async throws {
+        let fixture = ServerFixture { _ in (503, [:]) }
+        let store = fixture.store
+        let bot = Bot(name: "Comms", backend: .herdr)
+        store.bots = [bot]
+        store.setHerdrServer(fixture.server.id, for: bot)
+
+        let draftMarkdown = """
+        Here is a WhatsApp draft.
+
+        ```draft
+        channel: WhatsApp
+        to: Anna
+
+        Hi Anna, see you at 9.
+        ```
+
+        ```choices
+        Also update the calendar?
+        - Yes
+        - No
+        ```
+        """
+        let draftMessage = ChatMessage(role: .assistant, content: draftMarkdown,
+                                       metadata: ["herdrJournal": "\(fixture.server.id):91"])
+        let followUp = ChatMessage(role: .assistant, content: "Actually, hold off on messaging Anna.")
+        bot.messages = [ChatMessage(role: .user, content: "Message Anna"), draftMessage, followUp]
+
+        // Initially open: draft + choice are in Needs Attention, Send is enabled.
+        let initialCards = store.attentionCache.openCards(in: .bot(bot))
+        #expect(Set(initialCards.map(\.kind)) == [.message, .choice])
+        #expect(store.canSendDraft(draftMessage, at: 1, bot: bot, in: bot))
+        #expect(DraftCardSendControl.resolve(store: store, message: draftMessage, target: .bot(botID: bot.id), index: 1).canSend)
+
+        // Plain user reply closes the choice locally, but never closes the draft.
+        bot.messages.append(ChatMessage(role: .user, content: "Let me check my calendar first."))
+        #expect(store.attentionCache.openCards(in: .bot(bot)).map(\.kind) == [.message])
+        #expect(store.canSendDraft(draftMessage, at: 1, bot: bot, in: bot))
+
+        // Server withdraws the draft card via `card_life::feed` with `kind: "draft"`.
+        let botID = bot.id.uuidString.lowercased()
+        let json = """
+        {"items":[],"more":false,"cards":[
+          {"id":42,"bot":"\(botID)","journal":91,"card":0,"kind":"draft","state":"withdrawn","reason":"Withdrawn by the bot: Superseded by call","note":"Superseded by call","asked_ms":1800000000000,"kept":false},
+          {"id":41,"bot":"\(botID)","journal":91,"card":0,"state":"open","reason":"Open","note":null,"asked_ms":1800000000000,"kept":false}
+        ]}
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let page = try decoder.decode(HerdrClient.TeamPage.self, from: Data(json.utf8))
+        #expect(store.applyServerCards(page.cards, on: fixture.server))
+        #expect(!store.applyServerCards(page.cards, on: fixture.server))
+
+        // Draft is now closed: canSendDraft is false, performCardAction refuses, Needs Attention hides it.
+        #expect(!store.canSendDraft(draftMessage, at: 1, bot: bot, in: bot))
+        let draftBlock = try #require(ChatCardParser.parseVisibleReply(draftMessage.content)[1] as ChatBlock?)
+        #expect(!store.performCardAction(target: .bot(botID: bot.id), sourceID: draftMessage.id, index: 1, expected: draftBlock))
+        #expect(store.attentionCache.openCards(in: .bot(bot)).isEmpty)
+        #expect(store.attentionCache.snapshot([:]).count == 0)
+
+        let control = DraftCardSendControl.resolve(store: store, message: draftMessage, target: .bot(botID: bot.id), index: 1)
+        #expect(!control.canEdit && !control.canSend)
+        #expect(control.closure == .withdrawn("Superseded by call"))
+        #expect(control.status == "Withdrawn by the bot: Superseded by call")
+
+        // Mounted DraftCardView hides the Send button and shows the withdrawn badge & reason.
+        guard case .draft(let draft) = draftBlock else { Issue.record("Expected draft block"); return }
+        let view = DraftCardView(message: draftMessage, target: .bot(botID: bot.id), index: 1, draft: draft, shownContent: draftMessage.content)
+        try await withMountedBlock(view.environmentObject(store), fixture: fixture) { host in
+            let text = try await mountedText(host)
+            #expect(text.contains("Cancelled"))
+            #expect(text.contains("Withdrawn by the bot: Superseded by call"))
+            #expect(!text.contains("Send"))
+        }
+    }
+
+    @Test func multiReplyDraftCardMatchesByServerDraftFields() throws {
+        let fixture = ServerFixture { _ in (503, [:]) }
+        let store = fixture.store
+        let bot = Bot(name: "Comms", backend: .herdr)
+        store.bots = [bot]
+        store.setHerdrServer(fixture.server.id, for: bot)
+
+        let row = ChatMessage(
+            role: .assistant,
+            content: "```draft\nchannel: WhatsApp\nto: Anna\n\nFirst\n```\n\n```draft\nchannel: Slack\nto: #ops\n\nSecond\n```",
+            metadata: ["herdrJournal": "\(fixture.server.id):101 \(fixture.server.id):102"]
+        )
+        bot.messages = [row]
+        let botID = bot.id.uuidString.lowercased()
+        let firstOptions = try #require(DraftCard(to: "Anna", body: "First", channel: "WhatsApp").approvedFields)
+            .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined()
+        let secondOptions = try #require(DraftCard(to: "#ops", body: "Second", channel: "Slack").approvedFields)
+            .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined()
+        let cards = [
+            HerdrServerCard(
+                id: 9, bot: botID, journal: 101, card: 0, state: "open",
+                reason: "Open", note: nil,
+                askedMs: 1_800_000_000_000, question: "WhatsApp to Anna: First",
+                options: [firstOptions], kind: "draft"
+            ),
+            HerdrServerCard(
+                id: 10, bot: botID, journal: 102, card: 0, state: "withdrawn",
+                reason: "Withdrawn by the bot: Wrong channel", note: "Wrong channel",
+                askedMs: 1_800_000_000_000, question: "Slack to #ops: Second",
+                options: [secondOptions], kind: "draft"
+            ),
+        ]
+        #expect(store.applyServerCards(cards, on: fixture.server))
+        #expect(store.canSendDraft(row, at: 0, bot: bot, in: bot))
+        #expect(!store.canSendDraft(row, at: 1, bot: bot, in: bot))
+        #expect(ChoiceLifecycle.draftClosure(for: row, key: "draftSent.1") == .withdrawn("Wrong channel"))
+        #expect(store.attentionCache.openCards(in: .bot(bot)).map(\.key) == ["draftSent.0"])
+    }
+
+    @Test func queuedDraftSendIsBlockedWhenWithdrawnBeforeDispatch() async throws {
+        let backend = GroupBackend(name: "Comms")
+        let server = HerdrServer(id: "s1", name: "Local", kind: .local, address: "http://127.0.0.1:8787")
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { _ in backend },
+                             keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        store.saveHerdrServers([server])
+        let source = ChatMessage(
+            role: .assistant,
+            content: "```draft\nchannel: WhatsApp\nto: Anna\n\nHi Anna.\n```",
+            metadata: ["herdrJournal": "\(server.id):88"],
+            turnState: .finished
+        )
+        let prior = ChatMessage(role: .user, content: "Earlier")
+        let answer = ChatMessage(role: .assistant, content: "Working", isStreaming: true, metadata: [TurnKey.forUser: prior.id.uuidString])
+        let bot = Bot(name: "Comms", backend: .herdr, messages: [source, prior, answer])
+        store.bots = [bot]
+        store.setHerdrServer(server.id, for: bot)
+        let turn = store.beginTurn(in: bot, bot: bot, assistant: answer)
+        let expected = try #require(ChatCardParser.parseVisibleReply(source.content).first)
+        #expect(store.performCardAction(target: .bot(botID: bot.id), sourceID: source.id, index: 0, expected: expected))
+        let claim = try #require(store.turns.nextMessages.first)
+        #expect(source.metadata["draftSent.0"] == "1")
+        #expect(DraftCard.permitsLegacyDelivery(claim.bubble, in: bot))
+
+        let fields = try #require(DraftCard(to: "Anna", body: "Hi Anna.", channel: "WhatsApp").approvedFields)
+            .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined()
+        let withdrawn = HerdrServerCard(
+            id: 11, bot: bot.id.uuidString.lowercased(), journal: 88, card: 0, state: "withdrawn",
+            reason: "Withdrawn by the bot: Wrong channel", note: "Wrong channel",
+            askedMs: 1_800_000_000_000, question: "WhatsApp to Anna: Hi Anna.", options: [fields], kind: "draft"
+        )
+        #expect(store.applyServerCards([withdrawn], on: server))
+        #expect(!DraftCard.permitsLegacyDelivery(claim.bubble, in: bot))
+
+        answer.isStreaming = false
+        answer.turnState = .finished
+        store.endTurn(turn.token)
+        store.sendQueuedNextMessage()
+        try await waitUntil { store.isIdle(bot) }
+        #expect(backend.sent.all.isEmpty)
+        #expect(store.turns.nextMessages.isEmpty)
+        #expect(source.metadata["draftSent.0"] == nil)
+        #expect(ChoiceLifecycle.draftClosure(for: source, key: "draftSent.0") == .withdrawn("Wrong channel"))
     }
 }

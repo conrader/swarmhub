@@ -13,12 +13,24 @@ use std::{
 
 /// The password import, run by `node -e` in a one-off container (`Runtime::import_logins`).
 const IMPORT_LOGINS: &str = include_str!("import_logins.js");
+/// Persistent `/files` volume operations, run by `node -e` in a one-off container (`Runtime::files_op`).
+const FILES_OP: &str = include_str!("files_op.js");
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
 pub(crate) enum Kind {
     AppleContainer,
     Docker,
     Podman,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeIssue {
+    /// Docker CLI is installed, but the workspace user lacks permission to access the daemon socket.
+    PermissionDenied { host: String, user: Option<String> },
+    /// Docker CLI is installed, but the daemon is not running or its socket cannot be reached.
+    DaemonNotRunning { host: String },
+    /// Docker did not answer with daemon identity/security options for another reason.
+    Unavailable,
 }
 
 #[derive(Clone, Debug)]
@@ -28,6 +40,8 @@ pub(crate) struct Runtime {
     pub rootless: bool,
     /// Whether discovery established the security mode.
     pub known: bool,
+    /// Why a Docker probe failed, when `known` is false.
+    pub probe_issue: Option<ProbeIssue>,
     /// Fingerprint of the endpoint, daemon ID and security mode observed together.
     pub daemon: Option<String>,
     pub(crate) selection: Option<DockerSelection>,
@@ -166,6 +180,34 @@ async fn spawn_retrying(command: &mut tokio::process::Command) -> std::io::Resul
     }
 }
 
+/// Effective POSIX username of this workspace process, resolved thread-safely via `geteuid()`/`getpwuid_r`
+/// (never from `USER`/`LOGNAME`).
+pub(crate) fn current_user() -> Option<String> {
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut text = vec![0 as libc::c_char; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: each pointer is to a live buffer of the size given, and `pw_name` is read only when `getpwuid_r` succeeds.
+    let name = unsafe {
+        let status = libc::getpwuid_r(
+            libc::geteuid(),
+            entry.as_mut_ptr(),
+            text.as_mut_ptr(),
+            text.len(),
+            &mut found,
+        );
+        if status != 0 || found.is_null() || (*found).pw_name.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr((*found).pw_name).to_str().ok()?.trim().to_owned()
+    };
+    (!name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+    .then_some(name)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeError {
     Spawn,
@@ -212,6 +254,7 @@ impl DockerProbeError {
                 return match self {
                     Self::Context(_) => format!("{operation} returned invalid context or endpoint data. {guidance}"),
                     Self::Info(_) => "Docker daemon info probe returned invalid daemon identity or security options. Check that the Docker CLI and daemon report both fields.".into(),
+                    Self::UnsupportedSelection | Self::ChangedSelection => unreachable!(),
                 };
             }
         };
@@ -225,7 +268,7 @@ async fn output_of(
     args: &[&str],
     target: Option<&DockerTarget>,
     config: Option<&Path>,
-) -> Result<Vec<u8>, ProbeError> {
+) -> Result<Vec<u8>, (ProbeError, String)> {
     let mut command = tokio::process::Command::new(program);
     command.env_remove(crate::TOKEN_ENV);
     if let Some(config) = config {
@@ -238,17 +281,57 @@ async fn output_of(
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = spawn_retrying(command).await.map_err(|_| ProbeError::Spawn)?;
+    let child = spawn_retrying(command)
+        .await
+        .map_err(|_| (ProbeError::Spawn, String::new()))?;
     let out = tokio::time::timeout(Duration::from_secs(PROBE_SECONDS), child.wait_with_output())
         .await
-        .map_err(|_| ProbeError::TimedOut)?
-        .map_err(|_| ProbeError::Wait)?;
+        .map_err(|_| (ProbeError::TimedOut, String::new()))?
+        .map_err(|_| (ProbeError::Wait, String::new()))?;
     if !out.status.success() {
-        return Err(ProbeError::UnsuccessfulExit);
+        return Err((
+            ProbeError::UnsuccessfulExit,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
     }
     Ok(out.stdout)
+}
+
+pub(crate) fn classify_docker_error(host: &str, stderr: &str, user: Option<String>) -> ProbeIssue {
+    let lower = stderr.to_ascii_lowercase();
+    let local_socket = host.strip_prefix("unix://");
+    let socket_permission_denied = local_socket.is_some_and(|sock| {
+        let sock_lower = sock.to_ascii_lowercase();
+        stderr.lines().any(|line| {
+            let l = line.to_ascii_lowercase();
+            let mentions_socket = l.contains(&sock_lower)
+                || l.contains("docker.sock")
+                || l.contains("docker daemon socket")
+                || l.contains("connect to the docker daemon");
+            mentions_socket && (l.contains("permission denied") || l.contains("eacces"))
+        })
+    });
+    if socket_permission_denied {
+        ProbeIssue::PermissionDenied {
+            host: host.to_owned(),
+            user,
+        }
+    } else if local_socket.is_some()
+        && (lower.contains("cannot connect to the docker daemon")
+            || lower.contains("is the docker daemon running")
+            || lower.contains("daemon is not running")
+            || lower.contains("no such file or directory")
+            || lower.contains("connection refused")
+            || lower.contains("error during connect"))
+    {
+        ProbeIssue::DaemonNotRunning {
+            host: host.to_owned(),
+        }
+    } else {
+        ProbeIssue::Unavailable
+    }
 }
 
 /// Resolve the context once and probe only its bound local socket.
@@ -258,9 +341,9 @@ async fn docker_probe(
     config: &Path,
     saved: Option<&DockerSelection>,
     pinned: bool,
-) -> Result<(DockerSelection, bool, String), DockerProbeError> {
-    let bad_context = DockerProbeError::Context(ProbeError::MalformedOutput);
-    let unsupported = DockerProbeError::UnsupportedSelection;
+) -> Result<(DockerSelection, bool, String), (DockerProbeError, ProbeIssue)> {
+    let bad_context = (DockerProbeError::Context(ProbeError::MalformedOutput), ProbeIssue::Unavailable);
+    let unsupported = (DockerProbeError::UnsupportedSelection, ProbeIssue::Unavailable);
     if !config.is_absolute() || !program.is_absolute() {
         return Err(unsupported);
     }
@@ -286,34 +369,35 @@ async fn docker_probe(
                 Some(config),
             )
             .await
-            .map_err(DockerProbeError::Context)?;
-            let output = std::str::from_utf8(&output).map_err(|_| bad_context)?;
+            .map_err(|(err, _)| (DockerProbeError::Context(err), ProbeIssue::Unavailable))?;
+            let output = std::str::from_utf8(&output).map_err(|_| bad_context.clone())?;
             let mut lines = output.trim_end_matches('\n').split('\n');
-            let context = lines.next().filter(|name| !name.is_empty()).ok_or(bad_context)?;
-            let host = lines.next().ok_or(bad_context)?;
+            let context = lines.next().filter(|name| !name.is_empty()).ok_or_else(|| bad_context.clone())?;
+            let host = lines.next().ok_or_else(|| bad_context.clone())?;
             if let Some(DockerTarget::Context(expected)) = requested
                 && context != expected
             {
-                return Err(bad_context);
+                return Err(bad_context.clone());
             }
             if context != "default" {
-                let verify = lines.next().ok_or(unsupported)?;
+                let verify = lines.next().ok_or_else(|| unsupported.clone())?;
                 let material: serde_json::Value =
-                    serde_json::from_str(lines.next().ok_or(unsupported)?).map_err(|_| unsupported)?;
+                    serde_json::from_str(lines.next().ok_or_else(|| unsupported.clone())?)
+                        .map_err(|_| unsupported.clone())?;
                 if verify != "false"
                     || !material.as_object().is_some_and(|m| m.is_empty()) && !material.is_null()
                 {
-                    return Err(unsupported);
+                    return Err(unsupported.clone());
                 }
             }
             if lines.next().is_some() {
-                return Err(bad_context);
+                return Err(bad_context.clone());
             }
             (context.into(), host.into())
         }
     };
     if saved.is_some_and(|selection| selection.host != host) {
-        return Err(DockerProbeError::ChangedSelection);
+        return Err((DockerProbeError::ChangedSelection, ProbeIssue::Unavailable));
     }
     if !unix_socket(&host) {
         return Err(unsupported);
@@ -323,7 +407,7 @@ async fn docker_probe(
     Ok((selection, rootless, fingerprint))
 }
 
-async fn docker_identity(selection: &DockerSelection) -> Result<(bool, String), DockerProbeError> {
+async fn docker_identity(selection: &DockerSelection) -> Result<(bool, String), (DockerProbeError, ProbeIssue)> {
     let info = output_of(
         &selection.program,
         &["info", "--format", "{{.ID}}{{println}}{{json .SecurityOptions}}"],
@@ -331,14 +415,20 @@ async fn docker_identity(selection: &DockerSelection) -> Result<(bool, String), 
         Some(&selection.config),
     )
     .await
-    .map_err(DockerProbeError::Info)?;
-    let bad_info = DockerProbeError::Info(ProbeError::MalformedOutput);
-    let info = std::str::from_utf8(&info).map_err(|_| bad_info)?;
-    let (id, options) = info.trim().split_once('\n').ok_or(bad_info)?;
+    .map_err(|(err, stderr)| {
+        let issue = match err {
+            ProbeError::UnsuccessfulExit => classify_docker_error(&selection.host, &stderr, current_user()),
+            _ => ProbeIssue::Unavailable,
+        };
+        (DockerProbeError::Info(err), issue)
+    })?;
+    let bad_info = || (DockerProbeError::Info(ProbeError::MalformedOutput), ProbeIssue::Unavailable);
+    let info = std::str::from_utf8(&info).map_err(|_| bad_info())?;
+    let (id, options) = info.trim().split_once('\n').ok_or_else(bad_info)?;
     if id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(bad_info);
+        return Err(bad_info());
     }
-    let options: Vec<String> = serde_json::from_str(options).map_err(|_| bad_info)?;
+    let options: Vec<String> = serde_json::from_str(options).map_err(|_| bad_info())?;
     Ok(identity(selection, id, &options))
 }
 
@@ -408,6 +498,7 @@ pub(super) async fn find_bound(
             program,
             known: false,
             rootless: false,
+            probe_issue: None,
             daemon: None,
             selection: None,
             docker_probe_error: None,
@@ -428,14 +519,14 @@ pub(super) async fn find_bound(
                             || ["DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"]
                                 .iter().any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
                         {
-                            Err(DockerProbeError::UnsupportedSelection)
+                            Err((DockerProbeError::UnsupportedSelection, ProbeIssue::Unavailable))
                         } else {
                             let context = context.and_then(OsStr::to_str)
                                 .map(|name| DockerTarget::Context(name.into()));
                             docker_probe(&runtime.program, context.as_ref(), &config, None, false).await
                         }
                     }
-                    _ => Err(DockerProbeError::UnsupportedSelection),
+                    _ => Err((DockerProbeError::UnsupportedSelection, ProbeIssue::Unavailable)),
                 };
                 match probe {
                     Ok((selection, rootless, daemon)) => {
@@ -444,7 +535,10 @@ pub(super) async fn find_bound(
                         runtime.daemon = Some(daemon);
                         runtime.selection = Some(selection);
                     }
-                    Err(error) => runtime.docker_probe_error = Some(error),
+                    Err((error, issue)) => {
+                        runtime.docker_probe_error = Some(error);
+                        runtime.probe_issue = Some(issue);
+                    }
                 }
             }
             Kind::Podman => {
@@ -474,9 +568,35 @@ impl Runtime {
     /// Whether a box can be kept off the local network. Refuses when unsure.
     pub(crate) async fn can_isolate(&self) -> Result<(), String> {
         match self.kind {
-            Kind::Docker if !self.known => Err(self
-                .docker_probe_error
-                .map_or_else(|| DAEMON_HINT.into(), DockerProbeError::message)),
+            Kind::Docker if !self.known => Err(match &self.probe_issue {
+                Some(ProbeIssue::PermissionDenied { host, user }) => {
+                    let who = user
+                        .as_deref()
+                        .map(|u| format!("the workspace user ({u})"))
+                        .unwrap_or_else(|| "the workspace user".into());
+                    let grant = user
+                        .as_deref()
+                        .map(|u| format!("sudo usermod -aG docker {u}"))
+                        .unwrap_or_else(|| "sudo usermod -aG docker <user>".into());
+                    format!(
+                        "Docker is installed, but {who} does not have permission to access the Docker socket ({host}). Grant Docker access (for example: `{grant}` and restart the workspace service), then run this again."
+                    )
+                }
+                Some(ProbeIssue::DaemonNotRunning { host }) => {
+                    if cfg!(target_os = "macos") {
+                        format!(
+                            "Docker is installed, but its daemon is not running at {host}. Open OrbStack or Docker Desktop, then run this again."
+                        )
+                    } else {
+                        format!(
+                            "Docker is installed, but the Docker daemon is not running or unreachable at {host}. Start Docker (for example: `sudo systemctl enable --now docker`), then run this again."
+                        )
+                    }
+                }
+                Some(ProbeIssue::Unavailable) | None => self
+                    .docker_probe_error
+                    .map_or_else(|| DAEMON_HINT.into(), DockerProbeError::message),
+            }),
             Kind::Docker => Ok(()),
             // Ruling R16: under netavark the host keeps an address on the internal network, which the
             // box could likely reach; refused until that is checked like Docker's was.
@@ -530,6 +650,13 @@ impl Runtime {
         let mut args = os(&["volume", "create", "--driver", "local"]);
         args.extend(owner.labels("profile"));
         args.push(owner.volume_name().into());
+        args
+    }
+
+    pub(super) fn files_volume_create(&self, owner: &Owner) -> Vec<OsString> {
+        let mut args = os(&["volume", "create", "--driver", "local"]);
+        args.extend(owner.labels("files"));
+        args.push(owner.files_volume_name().into());
         args
     }
 
@@ -614,6 +741,8 @@ impl Runtime {
             "-v",
         ]));
         args.push(format!("{}:/profile", owner.volume_name()).into());
+        args.push("-v".into());
+        args.push(format!("{}:/files", owner.files_volume_name()).into());
         for item in locale.env() {
             args.push("-e".into());
             args.push(item.into());
@@ -645,6 +774,40 @@ impl Runtime {
         ]);
         args.push(format!("{}:/profile", owner.volume_name()).into());
         args.extend(os(&["--entrypoint", "node", image, "--no-warnings", "-e", IMPORT_LOGINS]));
+        args
+    }
+
+    /// A one-off container from the box image that manages files in the bot's `/files` volume
+    /// (`files_op.js`): ONLY the files volume (never `/profile`), no network, the box's user.
+    pub(crate) fn files_op(
+        &self,
+        owner: &Owner,
+        image: &str,
+        op: &str,
+        name: Option<&str>,
+    ) -> Vec<OsString> {
+        let mut args = os(&[
+            "run",
+            "--rm",
+            "-i",
+            "--network",
+            "none",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:size=16m",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--user",
+            "10001:10001",
+            "-v",
+        ]);
+        args.push(format!("{}:/files", owner.files_volume_name()).into());
+        args.extend(os(&["--entrypoint", "node", image, "--no-warnings", "-e", FILES_OP, "--", op]));
+        if let Some(name) = name {
+            args.push(name.into());
+        }
         args
     }
 
@@ -712,6 +875,15 @@ impl Runtime {
         self.exec_full(args, Vec::new(), Some(input)).await
     }
 
+    /// Like `exec_with_input`, preserving raw binary stdout bytes (used for Browser Box file downloads).
+    pub(crate) async fn exec_bytes(
+        &self,
+        args: Vec<OsString>,
+        input: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, String> {
+        self.exec_bytes_full(args, Vec::new(), input).await
+    }
+
     /// Starts a long-running command (`run_chrome_tool`) with its stdin and stdout piped and stderr dropped,
     /// on the same Docker endpoint as `exec`. Dropping the child kills the CLI; a `run -i` container outlives
     /// that, so the caller removes it too.
@@ -732,7 +904,7 @@ impl Runtime {
     /// commands also verify every connection through the transport before forwarding.
     pub(super) async fn verify_binding(&self) -> Result<(), String> {
         if let Some(selection) = &self.selection {
-            let (_, observed) = docker_identity(selection).await.map_err(|error| error.message())?;
+            let (_, observed) = docker_identity(selection).await.map_err(|(error, _)| error.message())?;
             if self.daemon.as_deref() != Some(observed.as_str()) {
                 return Err("The Docker daemon or security mode has changed. Reconnect the original daemon before continuing.".into());
             }
@@ -782,6 +954,16 @@ impl Runtime {
         env: Vec<(OsString, OsString)>,
         input: Option<Vec<u8>>,
     ) -> Result<String, String> {
+        let bytes = self.exec_bytes_full(args, env, input).await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn exec_bytes_full(
+        &self,
+        args: Vec<OsString>,
+        env: Vec<(OsString, OsString)>,
+        input: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, String> {
         let action = args.first().and_then(|a| a.to_str()).unwrap_or("");
         let limit = Duration::from_secs(match action {
             "pull" => 15 * 60,
@@ -800,23 +982,33 @@ impl Runtime {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = spawn_retrying(command).await.map_err(|e| e.to_string())?;
-        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-            use tokio::io::AsyncWriteExt;
-            // Written before waiting: the import reads all of stdin before it writes anything back.
-            tokio::time::timeout(limit, async {
-                stdin.write_all(&input).await?;
-                stdin.shutdown().await
-            })
-            .await
-            .map_err(|_| format!("Docker command timed out after {} seconds.", limit.as_secs()))?
-            .map_err(|e| e.to_string())?;
-        }
-        let out = tokio::time::timeout(limit, child.wait_with_output())
-            .await
-            .map_err(|_| format!("Docker command timed out after {} seconds.", limit.as_secs()))?
-            .map_err(|e| e.to_string())?;
+        let stdin = child.stdin.take();
+        let out = tokio::time::timeout(limit, async {
+            let write_fut = async {
+                if let (Some(input), Some(mut stdin)) = (input, stdin) {
+                    use tokio::io::AsyncWriteExt;
+                    // Ignore BrokenPipe so an early-exiting helper's stderr error is still collected.
+                    if let Err(e) = stdin.write_all(&input).await
+                        && e.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        return Err(e);
+                    }
+                    let _ = stdin.shutdown().await;
+                }
+                Ok::<(), std::io::Error>(())
+            };
+            let (write_res, out_res) = tokio::join!(write_fut, child.wait_with_output());
+            let out = out_res?;
+            if out.status.success() {
+                write_res?;
+            }
+            Ok::<_, std::io::Error>(out)
+        })
+        .await
+        .map_err(|_| format!("Docker command timed out after {} seconds.", limit.as_secs()))?
+        .map_err(|e| e.to_string())?;
         if out.status.success() {
-            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            return Ok(out.stdout);
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
         Err(match stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
@@ -850,6 +1042,7 @@ mod tests {
             program: "/nonexistent/docker".into(),
             rootless: false,
             known: true,
+            probe_issue: None,
             daemon: None,
             selection: None,
             docker_probe_error: None,
@@ -923,10 +1116,27 @@ mod tests {
             "--tmpfs",
             "/home/browser:uid=10001,gid=10001,mode=0700,size=64m"
         ));
+        assert!(has_pair(&a, "-v", &format!("{}:/profile", owner.volume_name())));
+        assert!(has_pair(&a, "-v", &format!("{}:/files", owner.files_volume_name())));
         assert!(!a.iter().any(|x| x == "-p" || x == "--publish" || x == "--privileged"));
         assert!(!a.iter().any(|x| x.contains("/var/run")));
         assert_eq!(a.last().unwrap(), IMG);
         assert_eq!(a.iter().filter(|x| *x == "--network").count(), 1);
+    }
+
+    #[test]
+    fn files_op_mounts_only_files_volume_and_never_profile() {
+        let owner = owner();
+        let a = strs(&rt(Kind::Docker).files_op(&owner, IMG, "put", Some("-report.pdf")));
+        assert!(has_pair(&a, "--network", "none"));
+        assert!(has_pair(&a, "--user", "10001:10001"));
+        assert!(has_pair(&a, "-v", &format!("{}:/files", owner.files_volume_name())));
+        assert!(!a.windows(2).any(|w| {
+            (w[0] == "-v" || w[0] == "--volume" || w[0] == "--mount")
+                && (w[1].contains("/profile") || w[1].contains(&owner.volume_name()))
+        }));
+        let tail: Vec<&str> = a[a.len() - 3..].iter().map(String::as_str).collect();
+        assert_eq!(tail, ["--", "put", "-report.pdf"]);
     }
 
     #[test]
@@ -1084,6 +1294,7 @@ mod tests {
             program,
             rootless: false,
             known: true,
+            probe_issue: None,
             daemon: None,
             selection: None,
             docker_probe_error: None,
@@ -1130,6 +1341,7 @@ mod tests {
             program,
             rootless: false,
             known: true,
+            probe_issue: None,
             daemon: None,
             selection: None,
             docker_probe_error: None,
@@ -1149,6 +1361,7 @@ mod tests {
             program: ok,
             rootless: false,
             known: true,
+            probe_issue: None,
             daemon: None,
             selection: None,
             docker_probe_error: None,
@@ -1160,6 +1373,7 @@ mod tests {
             program: bad,
             rootless: false,
             known: true,
+            probe_issue: None,
             daemon: None,
             selection: None,
             docker_probe_error: None,
@@ -1292,6 +1506,7 @@ esac"#,
                 program,
                 rootless: true,
                 known: true,
+                probe_issue: None,
                 daemon: None,
                 selection: None,
                 docker_probe_error: None,
@@ -1312,6 +1527,7 @@ esac"#,
                 program,
                 rootless: true,
                 known: true,
+                probe_issue: None,
                 daemon: None,
                 selection: None,
                 docker_probe_error: None,
@@ -1334,6 +1550,7 @@ esac"#,
                 program,
                 rootless: true,
                 known: true,
+                probe_issue: None,
                 daemon: None,
                 selection: None,
                 docker_probe_error: None,
@@ -1370,5 +1587,25 @@ esac"#,
         })
         .await
         .expect("timed-out Docker probe child was still present");
+    }
+
+    #[test]
+    fn ssh_permission_denied_is_not_classified_as_local_socket_permission_issue() {
+        assert_eq!(
+            classify_docker_error("ssh://user@host", "Permission denied (publickey).", Some("swarmhub".into())),
+            ProbeIssue::Unavailable
+        );
+        assert_eq!(
+            classify_docker_error(
+                "unix:///var/run/docker.sock",
+                "WARNING: Error loading config file: /home/u/.docker/config.json: open: permission denied\nCannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+                Some("swarmhub".into()),
+            ),
+            ProbeIssue::DaemonNotRunning { host: "unix:///var/run/docker.sock".into() }
+        );
+        assert!(matches!(
+            classify_docker_error("unix:///var/run/docker.sock", "permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock", Some("swarmhub".into())),
+            ProbeIssue::PermissionDenied { .. }
+        ));
     }
 }

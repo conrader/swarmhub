@@ -242,13 +242,13 @@
   },
   {
    "name": "browser_file_upload",
-   "description": "Upload one or multiple files",
+   "description": "Upload one or multiple files. Pass either /files/<name> paths already in the Browser Box or file paths inside your own workspace folder (absolute or relative).",
    "inputSchema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "properties": {
      "paths": {
-      "description": "The absolute paths to the files to upload. Can be single file or multiple files. If omitted, file chooser is cancelled.",
+      "description": "Paths to the files to upload: either /files/<name> paths in the Browser Box or paths inside your own workspace folder (absolute or relative). Can be single file or multiple files. If omitted, file chooser is cancelled.",
       "type": "array",
       "items": {
        "type": "string"
@@ -1121,6 +1121,156 @@
     "readOnlyHint": true,
     "destructiveHint": false,
     "openWorldHint": true
+   }
+  },
+  {
+   "name": "browser_fill_saved_login",
+   "description": "Fill a saved password from Chrome's password store into the visible password field on the current page without revealing the password. Origin-locked to the current page's exact origin and refuses to fill unless a visible password input is present. On 2-step or multi-account logins (such as Google, Microsoft, AWS, or Stripe), call without arguments to auto-fill or list available usernames for this origin, or pass username to pick one.",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "username": {
+      "type": "string",
+      "description": "Optional saved username or email to select when multiple saved logins exist for this origin."
+     },
+     "tab": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional 0-based tab index to target. Omit to target the currently active/selected browser tab."
+     }
+    },
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "Fill saved login",
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "browser_narrate",
+   "description": "Show a concise status pill inside the Browser Box describing the current atomic step or form goal you are working on (for example, 'Signing into Google Cloud Console' or 'Filling OAuth consent screen'). Call when starting a meaningful step or form rather than on every individual click.",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "status": {
+      "type": "string",
+      "description": "Short atomic description of what you are doing right now (e.g. 'Configuring OAuth redirect URI'). Pass an empty string to clear."
+     }
+    },
+    "required": [
+     "status"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "Show live status in Browser Box",
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "browser_list_files",
+   "description": "List files stored in the Browser Box (/files), including files uploaded by the person and files downloaded by Chrome. Returns each file's name, absolute /files/... path (ready for browser_file_upload or browser_drop), size in bytes, and modified timestamp.",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "List Browser Box files",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "browser_stage_file",
+   "description": "Copy a regular file from your own workspace folder into persistent Browser Box storage (/files/<name>) with proper ownership and quota enforcement (overwrites any existing /files/<name>). Returns JSON with name, /files/<name> path, size in bytes, and modified_ms so the file can be reused by browser_file_upload, browser_drop, or across multiple forms without raw docker cp.",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "Path to a regular file inside your own workspace folder (absolute or relative to your workspace root)."
+     },
+     "name": {
+      "type": "string",
+      "description": "Optional destination filename inside /files (defaults to the source file's basename; must be a plain filename with no path separators)."
+     }
+    },
+    "required": [
+     "path"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "Stage file into Browser Box",
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "browser_screen_snapshot",
+   "description": "Capture a screenshot of the full Browser Box X11 desktop (1280x800), including Chrome's address bar, tabs, and native Chrome UI popups (such as 'Save password?', 'Update password', permission prompts, translate, autofill, or OAuth dialogs) that browser_take_screenshot cannot see. Returns a PNG image and a summary of any open Chrome popup/dialog windows.",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "Capture full Browser Box screen",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "browser_chrome_ui_action",
+   "description": "Interact with Chrome's native UI popups and dialogs on the Browser Box X11 screen (1280x800), such as 'Save password?', 'Update password', permission prompts, translate, autofill, or OAuth dialogs. Use action='dismiss_popup' to focus any open Chrome popup and press Escape, or action='click' with integer x (0..1279) and y (0..799) coordinates from browser_screen_snapshot to click a specific button (e.g. Save, Never, Not now, Allow, Block, or close X).",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "action": {
+      "type": "string",
+      "enum": [
+       "dismiss_popup",
+       "click"
+      ],
+      "description": "Action to perform on Chrome native UI: 'dismiss_popup' focuses an open popup bubble if present and sends Escape; 'click' moves the X11 pointer and left-clicks at (x, y)."
+     },
+     "x": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1279,
+      "description": "X coordinate on the 1280x800 X11 screen (0..1279). Required when action is 'click'."
+     },
+     "y": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 799,
+      "description": "Y coordinate on the 1280x800 X11 screen (0..799). Required when action is 'click'."
+     }
+    },
+    "required": [
+     "action"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "Interact with Chrome native UI",
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
    }
   }
  ]

@@ -9,6 +9,7 @@ import SwiftUI
     @AppStorage("appearance") private var appearance = AppTheme.defaultPreference
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     private let snapshotAppearance: String?
+    private let enableMenuBarExtra: Bool
     init() {
         if let code = HeadlessCommands.runIfRequested() { exit(code) }
         let launchCheck = CommandLine.arguments.contains(SingleInstallation.launchCheckFlag)
@@ -22,6 +23,7 @@ import SwiftUI
             _store = StateObject(wrappedValue: preview)
             _updater = StateObject(wrappedValue: AppUpdater())
             snapshotAppearance = nil
+            enableMenuBarExtra = false
             // The event loop must start. A desktop session is optional for the installer verification.
             DispatchQueue.main.async { exit(EXIT_SUCCESS) }
             return
@@ -29,6 +31,7 @@ import SwiftUI
         AppIconAppearance.applyAtLaunch()
         SidebarWidth.dropStaleSavedWidths()
         snapshotAppearance = ProcessInfo.processInfo.environment["AGENTAPP_APPEARANCE"]
+        enableMenuBarExtra = !DockIconCoordinator.isAutomatedRun()
         let appStore: AppStore
         if CommandLine.arguments.contains("--agent-qa-window") {
             do { appStore = try AgentQA.windowStore() }
@@ -95,5 +98,14 @@ import SwiftUI
                 .defaultAppStorage(store.defaults)
                 .preferredColorScheme(AppTheme.colorScheme(for: appearance))
         }
+        MenuBarExtra(isInserted: .constant(enableMenuBarExtra)) {
+            MenuBarMenuView()
+                .environmentObject(store)
+                .defaultAppStorage(store.defaults)
+        } label: {
+            MenuBarLabelView()
+                .environmentObject(store)
+        }
+        .menuBarExtraStyle(.menu)
     }
 }

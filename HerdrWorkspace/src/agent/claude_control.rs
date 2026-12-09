@@ -69,6 +69,9 @@ fn guard_path(journal: &Path, key: &str, prompt: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn prompt() -> Result<(), Box<dyn std::error::Error>> {
+    if !super::claude_hook_process_allowed() {
+        return Ok(());
+    }
     let e: Value = serde_json::from_str(&super::read_input(super::MAX_HOOK)?)?;
     let Some(text) = e["prompt"]
         .as_str()

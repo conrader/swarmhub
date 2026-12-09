@@ -257,7 +257,7 @@ export class FakeWebSocket {
   }
 
   _open() { this.readyState = 1; this.onopen?.({}); }
-  _message(obj) { this.onmessage?.({ data: JSON.stringify(obj) }); }
+  _message(obj) { return this.onmessage?.({ data: JSON.stringify(obj) }); }
   _drop() {
     if (this.readyState === 3) return;
     this.readyState = 3;

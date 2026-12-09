@@ -9,12 +9,13 @@ const NOT_IN_GROUP = "This tab is not in the SwarmHub group.";
 function setup() {
   const chrome = fakeChrome();
   const group = chrome._addGroup("SwarmHub · Ada");
+  chrome._session.group = { pairingId: "pairing-1", groupId: group, title: "SwarmHub · Ada" };
   chrome._addTab({ id: 1, url: "https://a.example", title: "A", groupId: group });
   chrome._addTab({ id: 2, url: "https://b.example", title: "B", groupId: group });
   chrome._addTab({ id: 5, url: "https://bank.example", title: "Bank" });
   const sent = [];
   const tabs = createTabs({ chrome, send: (m) => sent.push(m) });
-  tabs.setBot("Ada");
+  tabs.setSession("pairing-1", "Ada");
   return { chrome, group, sent, tabs };
 }
 
@@ -144,7 +145,7 @@ test("a popup from a group tab joins the group", async () => {
 test("createTab opens tabs in the group, creating it once", async () => {
   const chrome = fakeChrome();
   const tabs = createTabs({ chrome, send: () => {} });
-  tabs.setBot("Ada");
+  tabs.setSession("pairing-1", "Ada");
   const { tabId } = await tabs.createTab("about:blank");
   const tab = chrome._tabs.get(tabId);
   const [group] = await chrome.tabGroups.query({ title: "SwarmHub · Ada" });
@@ -181,7 +182,7 @@ test("cancel on Chrome's bar pauses", async () => {
   // A worker that wakes up later starts paused.
   const again = createTabs({ chrome, send: () => {} });
   await again.restore();
-  again.setBot("Ada");
+  again.setSession("pairing-1", "Ada");
   await assert.rejects(again.attach(1), { message: "Paused in Chrome." });
 
   sent.length = 0;
@@ -235,7 +236,7 @@ test("a woken worker lets go of debuggers it left attached", async () => {
 test("the group createTab made is pinned; a look-alike group is not the bot's", async () => {
   const chrome = fakeChrome();
   const tabs = createTabs({ chrome, send: () => {} });
-  tabs.setBot("Ada");
+  tabs.setSession("pairing-1", "Ada");
   const { tabId } = await tabs.createTab("about:blank");
   const pinned = chrome._tabs.get(tabId).groupId;
   assert.equal(chrome._session.group.groupId, pinned);
@@ -245,19 +246,65 @@ test("the group createTab made is pinned; a look-alike group is not the bot's", 
   await assert.rejects(tabs.attach(9), { message: NOT_IN_GROUP });
   assert.deepEqual((await tabs.listTabs()).map((t) => t.tabId), [tabId]);
   await tabs.attach(tabId);
-  // The pinned group goes away (its last tab closed): a same-title group may be adopted again.
+  // If the pinned group goes away, a same-title group still belongs to the user.
   await tabs.closeTab(tabId);
   assert.ok(!chrome._groups.has(pinned));
-  assert.equal((await tabs.attach(9)).targetId, "T9");
-  assert.equal(chrome._session.group.groupId, lookalike);
-  // A worker that wakes up keeps the pin.
+  await assert.rejects(tabs.attach(9), { message: NOT_IN_GROUP });
+  const replacement = await tabs.createTab("about:blank");
+  const replacementGroup = chrome._tabs.get(replacement.tabId).groupId;
+  assert.notEqual(replacementGroup, lookalike);
+  // A worker that wakes up keeps the verified pin.
   const again = createTabs({ chrome, send: () => {} });
-  again.setBot("Ada");
-  const other = chrome._addGroup("SwarmHub · Ada");
-  chrome._addTab({ id: 10, groupId: other });
-  await assert.rejects(again.attach(10), { message: NOT_IN_GROUP });
-  // Konrad renames the pinned group to take it back: a look-alike is still not adopted.
-  await chrome.tabGroups.update(lookalike, { title: "Mine" });
-  await assert.rejects(again.attach(10), { message: NOT_IN_GROUP });
+  await again.setSession("pairing-1", "Ada");
+  assert.deepEqual((await again.listTabs()).map((t) => t.tabId), [replacement.tabId]);
+  // Renaming the pinned group also excludes it.
+  await chrome.tabGroups.update(replacementGroup, { title: "Mine" });
+  await assert.rejects(again.attach(replacement.tabId), { message: NOT_IN_GROUP });
   await assert.rejects(again.attach(9), { message: NOT_IN_GROUP });
+});
+
+test("legacy title-only pins are ignored without touching their tabs", async () => {
+  const chrome = fakeChrome();
+  const legacy = chrome._addGroup("SwarmHub · Ada");
+  chrome._addTab({ id: 1, groupId: legacy });
+  chrome._session.group = { bot: "Ada", groupId: legacy };
+  const tabs = createTabs({ chrome, send: () => {} });
+  await tabs.setSession("pairing-1", "Ada");
+  assert.deepEqual(await tabs.listTabs(), []);
+  await assert.rejects(tabs.attach(1), { message: NOT_IN_GROUP });
+  const created = await tabs.createTab("about:blank");
+  assert.notEqual(chrome._tabs.get(created.tabId).groupId, legacy);
+  assert.equal(chrome._tabs.get(1).groupId, legacy);
+});
+
+test("concurrent first tabs share a single group", async () => {
+  const chrome = fakeChrome();
+  const tabs = createTabs({ chrome, send: () => {} });
+  await tabs.setSession("pairing-1", "Ada");
+  const [first, second] = await Promise.all([
+    tabs.createTab("about:blank"),
+    tabs.createTab("https://example.com/"),
+  ]);
+  assert.equal((await chrome.tabGroups.query({})).length, 1);
+  assert.deepEqual((await tabs.listTabs()).map((tab) => tab.tabId), [first.tabId, second.tabId]);
+});
+
+test("a create in flight cannot add a tab to the next pairing's group", async () => {
+  const { chrome, group, tabs } = setup();
+  const create = chrome.tabs.create;
+  let resume;
+  const gate = new Promise((resolve) => { resume = resolve; });
+  chrome.tabs.create = async (properties) => {
+    await gate;
+    return create(properties);
+  };
+  const old = tabs.createTab("https://example.com/old");
+  await flush();
+  await tabs.setSession("pairing-2", "Ada");
+  const next = tabs.createTab("https://example.com/new");
+  resume();
+  await assert.rejects(old, { message: NOT_IN_GROUP });
+  const { tabId } = await next;
+  assert.notEqual(chrome._tabs.get(tabId).groupId, group);
+  assert.deepEqual((await tabs.listTabs()).map((tab) => tab.tabId), [tabId]);
 });

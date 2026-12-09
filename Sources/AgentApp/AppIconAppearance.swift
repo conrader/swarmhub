@@ -22,6 +22,7 @@ import SwiftUI
     private let systemIsDark: @MainActor () -> Bool
     private let setIcon: @MainActor (NSImage) -> Void
     private var systemAppearance: NSKeyValueObservation?
+    private var dockCoordinator: DockIconCoordinator?
     private(set) var appliedDark: Bool?
 
     override convenience init() {
@@ -42,12 +43,25 @@ import SwiftUI
         }
         #endif
         start()
+        if !DockIconCoordinator.isAutomatedRun() {
+            let coordinator = DockIconCoordinator(defaults: defaults) { [weak self] in
+                self?.reapplyIcon()
+            }
+            coordinator.start()
+            dockCoordinator = coordinator
+        }
         systemAppearance = NSApplication.shared.observe(\.effectiveAppearance) { [weak self] _, _ in
             Task { @MainActor [weak self] in self?.refreshIcon() }
         }
     }
 
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        dockCoordinator?.stop()
+        dockCoordinator = nil
         NotificationCenter.default.removeObserver(self)
         systemAppearance = nil
     }
@@ -95,6 +109,7 @@ import SwiftUI
     /// Called first thing in the app's `init`: the Dock shows the bundle's icon (on a Mac with dark icons, the system's
     /// darkened drawing of it) until the process sets its own, so it is set before the store loads.
     static func applyAtLaunch() {
+        DockIconCoordinator.applyAtLaunch()
         guard let image = currentImage() else { return }
         NSApplication.shared.applicationIconImage = image
     }
@@ -109,6 +124,14 @@ import SwiftUI
     func refreshIcon() {
         let dark = Self.usesDarkIcon(defaults: defaults, systemIsDark: systemIsDark())
         guard appliedDark != dark, let image = Self.image(dark: dark) else { return }
+        setIcon(image)
+        appliedDark = dark
+    }
+
+    /// Re-applies the current Dock icon after switching activation policy back to `.regular`.
+    func reapplyIcon() {
+        let dark = Self.usesDarkIcon(defaults: defaults, systemIsDark: systemIsDark())
+        guard let image = Self.image(dark: dark) else { return }
         setIcon(image)
         appliedDark = dark
     }

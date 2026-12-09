@@ -44,16 +44,65 @@ import Testing
         #expect(ChoiceClosure.answered.reason(now: Self.noon) == "Answered")
     }
 
-    @Test func aWrittenMessageTheBotAnsweredClosesItAsAnsweredInChat() {
+    @Test func aWrittenMessageClosesItImmediatelyAsAnsweredInChat() {
         let (fixture, bot) = fixture()
         let question = ChatMessage(role: .assistant, content: Self.card("Keep the old lease?"), createdAt: Self.noon)
         bot.messages = [question, ChatMessage(role: .user, content: "Let's look at the van first.", createdAt: Self.noon)]
-        // Not before the bot answered.
-        #expect(closure(fixture.store, bot, question) == nil)
-        bot.messages.append(ChatMessage(role: .assistant, content: "The van is booked for 9.", createdAt: Self.noon))
+        // Deactivates immediately, before the bot replies.
         #expect(closure(fixture.store, bot, question) == .answeredInChat)
         #expect(ChoiceClosure.answeredInChat.reason(now: Self.noon) == "Answered in chat")
         #expect(!fixture.store.choiceStatus(question, target: .bot(botID: bot.id), key: "picked.1", binary: false).enabled)
+        #expect(attention(fixture.store) == 0)
+        // Stays deactivated while the bot streams and after its reply lands.
+        let reply = ChatMessage(role: .assistant, content: "", createdAt: Self.noon, isStreaming: true, turnState: .incomplete)
+        bot.messages.append(reply)
+        #expect(closure(fixture.store, bot, question) == .answeredInChat)
+        reply.content = "The van is booked for 9."
+        reply.isStreaming = false
+        reply.turnState = .finished
+        #expect(closure(fixture.store, bot, question) == .answeredInChat)
+        #expect(!fixture.store.choiceStatus(question, target: .bot(botID: bot.id), key: "picked.1", binary: false).enabled)
+    }
+
+    @Test func aQueuedOrPendingTypedMessageDeactivatesEvenWhenServerReportsOpen() {
+        let (fixture, bot) = fixture()
+        let store = fixture.store
+        let serverOpen = [ChoiceLifecycle.serverKey("picked.1"): ChoiceLifecycle.encode(state: "open", askedMs: 1_800_000_000_000, note: nil, reason: "Open", seen: Self.noon)]
+        let question = ChatMessage(role: .assistant, content: Self.card("Keep the old lease?"), createdAt: Self.noon, metadata: serverOpen)
+        bot.messages = [question, ChatMessage(role: .system, content: "Reconnecting…", createdAt: Self.noon)]
+        // A system row alone never closes the card.
+        #expect(closure(store, bot, question) == nil)
+        #expect(store.choiceStatus(question, target: .bot(botID: bot.id), key: "picked.1", binary: false).enabled)
+
+        // A queued outgoing user message deactivates immediately, even while the server still says "open".
+        let queued = ChatMessage(role: .user, content: "Keep it for now.", createdAt: Self.noon, metadata: [TurnWaitCopy.key: "waiting"])
+        bot.messages = [question, queued, ChatMessage(role: .system, content: TurnWaitCopy.busy, createdAt: Self.noon, metadata: [TurnWaitCopy.key: "line"])]
+        #expect(closure(store, bot, question) == .answeredInChat)
+        #expect(!store.choiceStatus(question, target: .bot(botID: bot.id), key: "picked.1", binary: false).enabled)
+        #expect(attention(store) == 0)
+
+        // A burst-held outgoing user message also deactivates immediately.
+        let held = ChatMessage(role: .user, content: "Keep it.", createdAt: Self.noon, metadata: [QuickAckKey.held: UUID().uuidString])
+        bot.messages = [question, held]
+        #expect(closure(store, bot, question) == .answeredInChat)
+
+        // A pending steer message also deactivates immediately.
+        let steer = ChatMessage(role: .user, content: "Actually replace it.", createdAt: Self.noon, metadata: [SteerKey.steer: "sent"])
+        bot.messages = [question, steer]
+        #expect(closure(store, bot, question) == .answeredInChat)
+
+        // In a group chat, a queued message addressed to the card's bot deactivates it immediately.
+        let other = Bot(name: "Infra", backend: .herdr)
+        store.bots = [bot, other]
+        let group = GroupChat(name: "Team", memberIDs: [bot.id, other.id])
+        store.groups = [group]
+        let groupCard = ChatMessage(role: .assistant, content: Self.card("Keep the old lease?"), createdAt: Self.noon, metadata: serverOpen, authorID: bot.id)
+        group.messages = [groupCard, ChatMessage(role: .user, content: "Infra, check CI.", createdAt: Self.noon,
+                                                 metadata: [TurnWaitCopy.recipients: other.id.uuidString, TurnWaitCopy.key: "waiting"])]
+        #expect(store.choiceClosure(groupCard, target: .group(groupID: group.id, botID: bot.id), key: "picked.1") == nil)
+        group.messages.append(ChatMessage(role: .user, content: "Keep the lease.", createdAt: Self.noon,
+                                          metadata: [TurnWaitCopy.recipients: bot.id.uuidString, TurnWaitCopy.key: "waiting"]))
+        #expect(store.choiceClosure(groupCard, target: .group(groupID: group.id, botID: bot.id), key: "picked.1") == .answeredInChat)
     }
 
     @Test func onlyAWrittenMessageRightAfterTheCardsReplySettlesIt() {
@@ -232,10 +281,14 @@ import Testing
         }
         let asked = ChatMessage(role: .user, content: "Is this still relevant? X", createdAt: Self.noon, metadata: [ChoiceLifecycle.askAgainKey: key], replyToID: reply.id)
         #expect(!ChoiceLifecycle.personTyped(asked))
+        #expect(!ChoiceLifecycle.personTyped(ChatMessage(role: .user, content: "Is this still relevant? X", createdAt: Self.noon)))
+        #expect(!ChoiceLifecycle.personTyped(ChatMessage(role: .user, content: "Hold", createdAt: Self.noon, metadata: [ChoiceReply.automaticKey: "45"])))
         #expect(!ChoiceLifecycle.personTyped(ChatMessage(role: .user, content: " ", createdAt: Self.noon)))
         let typed = ChatMessage(role: .user, content: "Archive it too.", createdAt: Self.noon, replyToID: reply.id)
         #expect(ChoiceLifecycle.personTyped(typed))
-        bot.messages = [reply, typed, ChatMessage(role: .assistant, content: "Done.", createdAt: Self.noon)]
+        bot.messages = [reply, typed]
+        #expect(closure(fixture.store, bot, reply, key: key) == .answeredInChat)
+        bot.messages.append(ChatMessage(role: .assistant, content: "Done.", createdAt: Self.noon))
         #expect(closure(fixture.store, bot, reply, key: key) == .answeredInChat)
     }
 
@@ -297,5 +350,42 @@ import Testing
         #expect(store.askedChoiceAgain(question, target: target, key: "picked.1"))
         #expect(!store.askChoiceAgain(target: target, source: question, key: "picked.1", question: "Keep the old lease?"))
         #expect(bot.messages.count == 2)
+    }
+
+    @Test func tabAnnotatedDraftFenceAlignsAndSingleJournalVerifiesFields() throws {
+        let (fixture, bot) = fixture()
+        let store = fixture.store
+        store.setHerdrServer(fixture.server.id, for: bot)
+        let row = ChatMessage(
+            role: .assistant,
+            content: "```draft\tmeta\nchannel: WhatsApp\nto: Anna\n\nTab draft.\n```\n\n```draft\nchannel: Slack\nto: #ops\n\nSecond draft.\n```",
+            createdAt: Self.noon,
+            metadata: ["herdrJournal": "\(fixture.server.id):90"]
+        )
+        bot.messages = [row]
+        let blocks = ChatCardParser.parseVisibleReply(row.content)
+        #expect(blocks.count == 2)
+        #expect(ChoiceLifecycle.key(ofDraft: 0, in: row.content) == "draftSent.0")
+        #expect(ChoiceLifecycle.key(ofDraft: 1, in: row.content) == "draftSent.1")
+
+        let id = bot.id.uuidString.lowercased()
+        let matchingOptions = try #require(DraftCard(to: "Anna", body: "Tab draft.", channel: "WhatsApp").approvedFields)
+            .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined()
+        let matching = HerdrServerCard(
+            id: 20, bot: id, journal: 90, card: 0, state: "withdrawn",
+            reason: "Withdrawn by the bot: Done", note: "Done",
+            askedMs: 1_800_000_000_000, question: "WhatsApp to Anna: Tab draft.",
+            options: [matchingOptions], kind: "draft"
+        )
+        let mismatched = HerdrServerCard(
+            id: 21, bot: id, journal: 90, card: 0, state: "withdrawn",
+            reason: "Withdrawn by the bot: Mismatch", note: "Mismatch",
+            askedMs: 1_800_000_000_000, question: "Slack to #ops: Second draft.",
+            options: nil, kind: "draft"
+        )
+        #expect(!store.applyServerCards([mismatched], on: fixture.server))
+        #expect(ChoiceLifecycle.draftClosure(for: row, key: "draftSent.0") == nil)
+        #expect(store.applyServerCards([matching], on: fixture.server))
+        #expect(ChoiceLifecycle.draftClosure(for: row, key: "draftSent.0") == .withdrawn("Done"))
     }
 }

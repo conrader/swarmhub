@@ -1,41 +1,121 @@
+import Combine
 import SwiftUI
 
 struct ChatView: View {
+    let bot: Bot
+    private let initialDraft: String
+    private let unfolded: Set<UUID>
+
+    /// `unfolded`: cards that start unfolded (renders); the app starts every card folded.
+    init(bot: Bot, initialDraft: String = "", unfolded: Set<UUID> = []) {
+        self.bot = bot
+        self.initialDraft = initialDraft
+        self.unfolded = unfolded
+    }
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            PooledChatView(relay: relay, bot: bot, initialDraft: initialDraft, unfolded: unfolded)
+        }
+    }
+
+    static func openers(_ shown: some Collection<ChatMessage>) -> Set<UUID> {
+        var found: Set<UUID> = [], previous: ChatMessage?
+        for message in shown where message.role != .system {
+            let trigger = message.metadata[TurnKey.forUser]
+            if message.role == .assistant,
+               previous?.role != .assistant || previous?.authorID != message.authorID ||
+               message.metadata["herdrTeamEntry"] != nil || (trigger != nil && trigger != previous?.metadata[TurnKey.forUser]) {
+                found.insert(message.id)
+            }
+            previous = message
+        }
+        return found
+    }
+
+    /// Maps each user question id to the first assistant message whose `replyToID` targets it.
+    static func answerByQuestionID(_ shown: some Collection<ChatMessage>) -> [UUID: ChatMessage] {
+        var map: [UUID: ChatMessage] = [:]
+        for message in shown where message.role == .assistant {
+            guard let questionID = message.replyToID, map[questionID] == nil else { continue }
+            map[questionID] = message
+        }
+        return map
+    }
+
+    /// Reuses the cached map and overlays any late `replyToID` assigned in place on recent tail turns.
+    static func answerMap(cached: [UUID: ChatMessage], tail: ArraySlice<ChatMessage>) -> [UUID: ChatMessage] {
+        var extra: [UUID: ChatMessage]?
+        for message in tail where message.role == .assistant {
+            guard let questionID = message.replyToID, cached[questionID] == nil else { continue }
+            if extra == nil { extra = cached }
+            if extra?[questionID] == nil { extra?[questionID] = message }
+        }
+        return extra ?? cached
+    }
+
+    /// User message IDs strictly after the latest assistant reply (excluding old pre-migration messages).
+    static func awaitingAnswerIDs(_ shown: [ChatMessage]) -> Set<UUID> {
+        let start = shown.lastIndex(where: { $0.role == .assistant }).map { $0 + 1 } ?? 0
+        guard start < shown.count else { return [] }
+        return Set(shown[start...].compactMap { $0.role == .user ? $0.id : nil })
+    }
+
+    static func splitRequests(
+        _ requests: [HerdrCreationProposal],
+        page: ArraySlice<ChatMessage>
+    ) -> ([UUID?: [HerdrCreationProposal]], [HerdrCreationProposal]) {
+        guard !requests.isEmpty else { return ([:], []) }
+        let pageIDs = Set(page.map(\.id))
+        let inlineRequests = Dictionary(grouping: requests, by: \.messageID)
+        let otherRequests = requests.filter { $0.messageID.map(pageIDs.contains) != true }
+        return (inlineRequests, otherRequests)
+    }
+}
+
+struct PooledChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.compactWorkspace) private var compact
-    @EnvironmentObject private var store: AppStore; @ObservedObject var bot: Bot; @State private var draft: String
+    @Environment(\.pooledHostActive) private var envHostActive
+    @Environment(\.pooledHostActiveBox) private var activeBox
+    @ObservedObject var relay: StoreRelay
+    let bot: Bot
+    private let initialDraft: String
+    @State private var activeBotID: UUID
     @State private var headerWidth: CGFloat = .infinity
-    private var intake: AttachmentIntake { store.attachmentIntake(for: bot.id) }
-    @StateObject private var viewport = ChatViewport()
+    @StateObject private var viewportBox = ChatViewportBox()
+    private var viewport: ChatViewport { viewportBox.viewport }
     @State private var selection = MessageSelection()
     @State private var terminal: HerdrTerminalTarget?
+    @State private var highlightedMessageID: UUID?
     /// The messages between bots that are unfolded, while this chat is on screen.
     @StateObject private var folds: ChatFolds
     @Environment(\.workspaceApprovals) private var approvalInboxes
     @Environment(\.visibleWorkspaceDetails) private var windowVisibility
     @Environment(\.grokHistoryExpanded) private var historyExpanded
-    /// `unfolded`: cards that start unfolded (renders); the app starts every card folded.
-    init(bot: Bot, initialDraft: String = "", unfolded: Set<UUID> = []) {
+
+    private var store: AppStore { relay.store }
+
+    init(relay: StoreRelay, bot: Bot, initialDraft: String = "", unfolded: Set<UUID> = []) {
+        self.relay = relay
         self.bot = bot
-        _draft = State(initialValue: initialDraft)
+        self.initialDraft = initialDraft
+        _activeBotID = State(initialValue: bot.id)
         _folds = StateObject(wrappedValue: ChatFolds(open: unfolded))
     }
     private var jumpToLatest: JumpToLatestButton {
-        JumpToLatestButton(scroll: store.chatScroll, conversationID: bot.id, action: viewport.latest)
+        JumpToLatestButton(scroll: store.chatScroll, conversationID: bot.id, viewport: viewport, action: viewport.latest)
     }
 
     var body: some View {
+        let _ = (ChatScrollProfiler.chatViewBodyCount &+= 1)
         let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
         let shown = queue.transcript
-        let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll, rows: shown)
+        let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll, rows: shown, revision: bot.historyRevision)
         let commands = store.approvals(for: bot, in: nil, inboxes: approvalInboxes)
-        let page = shown[viewport.range]
-        let pageIDs = Set(page.map(\.id))
         let requests = store.pendingHerdrBots(for: bot)
-        let inlineRequests = Dictionary(grouping: requests, by: \.messageID)
-        let otherRequests = requests.filter { $0.messageID.map(pageIDs.contains) != true }
         let appStore = store, botName = bot.name
-        let _ = selection.show(rows: shown, order: queue.order, conversation: bot.id, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: botName) }
+        let _ = selection.show(rows: shown, order: queue.order, conversation: bot.id, revision: bot.historyRevision, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: botName) }
         let coding = store.hasActiveCodingAgent(bot)
         let answering = store.isAnswering(bot)
         let session = store.herdrTerminalSession(for: bot)
@@ -47,7 +127,7 @@ struct ChatView: View {
                 Button { if compact { store.compactPane = store.compactPane == .details ? nil : .details } else { store.showInfo = !(windowVisibility ?? store.showInfo) } } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(bot.name).font(.system(size: 14, weight: .semibold))
-                        if !bot.title.isEmpty, bot.title != Bot.placeholderTitle {
+                        if !Bot.isHiddenTitle(bot.title) {
                             Text(verbatim: bot.title).font(.caption).foregroundStyle(.secondary)
                         }
                     }.lineLimit(1)
@@ -95,6 +175,7 @@ struct ChatView: View {
                             .accessibilityLabel("Open terminal for \(bot.name)").accessibilityIdentifier("chat.bot.terminal")
                     }
                 }
+                MeetingRecorderToolbarButton()
                 ShowDetailsItem()
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { headerWidth = $0 }
@@ -119,73 +200,95 @@ struct ChatView: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.vertical, 6)
                     .accessibilityIdentifier("chat.quotaFallback")
             }
-            let hasStatusPanel = bot.goal != nil || bot.sampleProfile != nil
-            ScrollViewReader { proxy in
+            // Isolate ScrollView from VStack's sizeThatFits probes so StackLayout gives it the exact remaining frame.
+            Color.clear.overlay {
+                ScrollViewReader { proxy in
                 let _ = viewport.attach(proxy)
                 ScrollView {
                     VStack(spacing: 0) {
                         ChatTopMarker()
-                        if !viewport.hasEarlier, bot.grokSourceID != nil {
-                            GrokHistoryView(bot: bot, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
-                                .id(viewport.archivePage == nil ? 0 : viewport.revision)
-                        }
-                        if bot.messages.isEmpty && bot.grokSourceID == nil { ChatWelcome(bot: bot) }
-                        if bot.showsReleaseNotesExample, draft.isEmpty {
-                            Button("Draft release notes") {
-                                draft = ReleaseNotesExample.prompt
-                                store.composerFocus = bot.id
-                            }.buttonStyle(.bordered).help("Edit the example changes or send them as written.")
-                        }
-                        let openers = Self.openers(page)
-                        if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
-                        ForEach(page) { message in
-                            MessageView(message: message, repliedMessage: message.replyToID.flatMap { id in queue.byID[id] },
-                                        actionTarget: .bot(botID: bot.id), reply: { store.replyTo = message }, author: author(of: message, openers: openers),
-                                        reviewBot: bot, proposals: inlineRequests[message.id] ?? []).id(message.id).chatRow(message.id)
-                                .selectableMessage(message.id, in: selection)
-                        }
-                        if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
-                        if bot.backend == .herdr, !bot.isReadOnlyArchive, !viewport.hasLater {
-                            HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), inTranscript: true)
-                                .padding(.horizontal, 16)
-                        }
+                        ChatTranscriptRows(
+                            relay: relay,
+                            bot: bot,
+                            viewport: viewport,
+                            selection: selection,
+                            proxy: proxy,
+                            queue: queue,
+                            requests: requests,
+                            highlightedMessageID: highlightedMessageID,
+                            historyExpanded: historyExpanded,
+                            onJump: { jump(to: $0) }
+                        )
                         ChatBottomMarker()
-                    }.frame(maxWidth: 720).frame(maxWidth: .infinity).messageSelectionContent(selection).environment(\.chatFolds, folds)
-                }.trackChatViewport(viewport, follow: { !selection.characters.holdsScroll }).id(bot.id).background(AppColor.chat)
+                    }.frame(maxWidth: 720).frame(maxWidth: .infinity).trackChatContent(viewport, follow: { !selection.characters.holdsScroll }).messageSelectionContent(selection).environment(\.chatFolds, folds)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).background(AppColor.chat)
                 // ⌘/⇧-click picks rows, ⌘C copies them; another conversation starts with none picked.
                 .messageSelection(selection, viewport: viewport).onChange(of: bot.id) { _, _ in selection.clear(); folds.state.foldAll() }
-                // Opens where it was left; new rows and streaming text follow only at the bottom.
-                // What the person writes with and what waits for them float at the bottom: the transcript passes beneath.
-                .floatingBar(edge: .bottom, backing: AppColor.chat) {
-                    if !hasStatusPanel { bottomBar(queue: queue, otherRequests: otherRequests, hasCommands: !commands.isEmpty) }
-                }
-                .task(id: viewport.revision) { await viewport.position(proxy: proxy) }
-                .onChange(of: shown.last?.content) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
-                .onChange(of: commands) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
-                .onChange(of: shown.count) { old, new in viewport.arrived(new - old, follow: !selection.characters.holdsScroll) }
+                .onChange(of: shown.last?.content) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
+                .onChange(of: commands) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
+                .onChange(of: shown.count) { _, new in viewport.observeShownCount(new, for: bot.id, follow: !selection.characters.holdsScroll) }
                 .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
+                }
             }
-            if hasStatusPanel { bottomBar(queue: queue, otherRequests: otherRequests, hasCommands: !commands.isEmpty) }
+            Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
+            bottomBar(queue: queue, requests: requests, hasCommands: !commands.isEmpty)
+                .background(AppColor.chat)
+                .layoutPriority(1)
         }.background(AppColor.chat)
+            .environment(\.appStoreRef, store.storeRef)
             .sheet(item: $terminal) { target in HerdrTerminalSheet(bot: bot, agent: target.agent, title: target.title) }
-            .onChange(of: bot.id) { _, _ in terminal = nil }
+            .onChange(of: bot.id) { _, next in
+                activeBotID = next
+                terminal = nil
+                highlightedMessageID = nil
+            }
+            .task(id: highlightedMessageID) {
+                guard highlightedMessageID != nil else { return }
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard !Task.isCancelled else { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) {
+                    highlightedMessageID = nil
+                }
+            }
             .dropDestination(for: URL.self) { urls, _ in
                 let files = urls.filter(\.isFileURL)
                 guard !files.isEmpty, !bot.isReadOnlyArchive else { return false }
-                attach(files); return true
+                store.attachmentIntake(for: bot.id).attach(files, store: store); return true
             }
             .task(id: bot.id) { UISmokeProbe.renderedChats.insert(bot.id)
                 // The chat is on screen: its agent is started ahead of the first message when it has none.
-                if bot.backend == .herdr, store.launchWorkEnabled { Task { await store.refreshHerdrAgentReading(for: bot) }; await store.herdrChatShown(bot) }
+                if bot.backend == .herdr, store.launchWorkEnabled {
+                    Task { await store.refreshHerdrAgentReading(for: bot) }
+                    let server = store.herdrServer(for: bot)
+                    if store.fleetTodosByServer[server.id] == nil {
+                        Task { await store.refreshFleetTodos(for: server) }
+                    }
+                    await store.herdrChatShown(bot)
+                }
                 store.refreshSuggestion(for: bot, opened: true) }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                if bot.backend == .herdr, store.launchWorkEnabled { store.herdrChatReturned(bot) }
+                if activeBox?.isActive ?? envHostActive, bot.backend == .herdr, store.launchWorkEnabled { store.herdrChatReturned(bot) }
             }
-            .onChange(of: draft) { _, value in
-                store.drafts.set(value, for: bot.id)
-                if !value.isEmpty { store.noteComposerTyping(bot) }
+            .background {
+                PooledChatActiveObserver(activeBox: activeBox, envHostActive: envHostActive) { active in
+                    viewport.setPoolActive(active)
+                    selection.setPoolActive(active)
+                    if active {
+                        let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
+                        viewport.syncForPoolReveal(order: queue.order, model: store.chatScroll, rows: queue.transcript, revision: bot.historyRevision, follow: !selection.characters.holdsScroll)
+                        UISmokeProbe.renderedChats.insert(bot.id)
+                        if bot.backend == .herdr, store.launchWorkEnabled {
+                            Task { await store.refreshHerdrAgentReading(for: bot) }
+                            Task { await store.herdrChatShown(bot) }
+                        }
+                        store.refreshSuggestion(for: bot, opened: true)
+                    } else {
+                        terminal = nil
+                        highlightedMessageID = nil
+                    }
+                }
             }
-            .onChange(of: store.pendingComposerAttachment) { _, _ in takePendingAttachment() }
+            .onDisappear { viewport.cancelOpeningExpansion() }
     }
     private var missionButton: some View {
         let mission = store.liveMission(for: bot)
@@ -219,23 +322,17 @@ struct ChatView: View {
         return openers.contains(message.id) ? bot : nil
     }
 
-    static func openers(_ shown: some Collection<ChatMessage>) -> Set<UUID> {
-        var found: Set<UUID> = [], previous: ChatMessage?
-        for message in shown where message.role != .system {
-            let trigger = message.metadata[TurnKey.forUser]
-            if message.role == .assistant,
-               previous?.role != .assistant || previous?.authorID != message.authorID ||
-               message.metadata["herdrTeamEntry"] != nil || (trigger != nil && trigger != previous?.metadata[TurnKey.forUser]) {
-                found.insert(message.id)
-            }
-            previous = message
+
+    private func jump(to id: UUID) {
+        store.scrollTarget = ChatMessageLocation(conversation: bot.id, message: id)
+        withAnimation(reduceMotion ? nil : .easeIn(duration: 0.15)) {
+            highlightedMessageID = id
         }
-        return found
     }
 
     /// Under the transcript: whom a reply answers, what waits for the person, and the message box. One group, so
     /// that glass surfaces standing close together are drawn together.
-    private func bottomBar(queue: ChatQueuePresentation, otherRequests: [HerdrCreationProposal], hasCommands: Bool) -> some View {
+    private func bottomBar(queue: ChatQueuePresentation, requests: [HerdrCreationProposal], hasCommands: Bool) -> some View {
         VStack(spacing: 0) {
             ChatQueueSummary(queue: queue).id(bot.id)
             if store.helperSteeringDrafts[bot.id] == nil, let reply = store.replyTo { HStack { Image(systemName: "arrowshape.turn.up.left"); Text("Replying to \(reply.role == .user ? "you" : bot.name): \(store.displayLine(reply))").lineLimit(1); Spacer(); Button { store.replyTo = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 28).padding(.top, 8).frame(maxWidth: 768) }
@@ -244,6 +341,7 @@ struct ChatView: View {
                 Text(bot.retiredBackend.map { "Read-only chat from \($0)." } ?? "Read-only chat from Grok Bot.").font(.system(size: 12)).foregroundStyle(.secondary).padding(14).frame(maxWidth: .infinity)
             } else {
                 let helpers = store.herdrHelpers[bot.id]?.inChat ?? []
+                let liveSteps = store.liveSteps[bot.id] ?? []
                 // What needs the person waits here, above the message box: an agent that asks something in its
                 // terminal; and what the main bot asks: new bots (Create or Dismiss), additions to "About you"
                 // (Remember or Don't save), and, once, the offer to get to know them.
@@ -254,16 +352,12 @@ struct ChatView: View {
                                 .buttonStyle(.link).font(.caption)
                         }
                         let server = store.herdrServer(for: bot)
-                        if viewport.hasLater {
-                            HerdrChatApprovals(bot: bot, server: server).id(bot.id.uuidString + server.id + server.address)
-                        } else if !hasCommands {
-                            HerdrPromptCard(bot: bot)
-                        }
+                        ChatBottomApprovals(bot: bot, server: server, hasCommands: hasCommands, viewport: viewport)
                     }
                     if store.createsHerdrBots(bot) {
                         if !bot.messages.isEmpty { HerdrIntroOffer(bot: bot) }
                         HerdrAboutYouCard(bot: bot)
-                        HerdrBotRequestCard(manager: bot, proposals: otherRequests)
+                        ChatBottomBotRequests(bot: bot, requests: requests, shown: queue.transcript, viewport: viewport)
                         HerdrModelChangeCard(manager: bot)
                         HerdrSleepRequestCard(manager: bot)
                     }
@@ -272,45 +366,258 @@ struct ChatView: View {
                             terminal = HerdrTerminalTarget(agent: helper.ref, title: "\(bot.name) · \(helper.name)")
                         }, openDetails: { helper in store.open(helper, of: bot) })
                     }
-                }.padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil || !helpers.isEmpty ? 8 : 0).frame(maxWidth: .infinity)
+                    if !liveSteps.isEmpty {
+                        LiveChecklistView(steps: liveSteps, tint: bot.colours)
+                    }
+                }.padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil || !helpers.isEmpty || !liveSteps.isEmpty ? 8 : 0).frame(maxWidth: .infinity)
                 if let goal = bot.goal, goal.showsStatus {
                     GoalStatusView(bot: bot, goal: goal)
                 }
                 if bot.sampleProfile != nil, store.helperSteeringDrafts[bot.id] == nil { SampleWalkthroughBar(bot: bot) }
                 if let guidance = store.helperSteeringDrafts[bot.id] {
                     HelperSteeringComposer(draft: guidance, chatID: bot.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
-                } else { composer }
+                } else {
+                    ChatComposerHost(relay: relay, bot: bot, initialDraft: initialDraft, viewport: viewport, jump: jumpToLatest)
+                }
             }
         }
         .frame(maxWidth: .infinity).glassGroup(spacing: 4)
 
     }
+}
 
-    private var composer: some View {
-        // The main bot's "+" menu: its one action writes a request for a new bot into the composer.
-        AttachmentComposer(intake: intake) { attachments in
-                     ComposerView(text: $draft, attachments: attachments, jump: jumpToLatest, isStreaming: store.isStreaming(in: bot), canSteer: store.canSteer(in: bot), awaitingSteer: store.turn(in: bot)?.awaitingSteerCapability == true, hint: store.steerHint ?? store.herdrFirstReplyHint(for: bot),
-                     send: send, stop: { store.stop(bot) }, attach: attach, pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
-                     reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
-                     manageActions: store.createsHerdrBots(bot) ? [.newBot, .getToKnowMe] : [],
-                     manage: { action in if let updated = action.insertingRequest(in: draft) { draft = updated } else { store.chatScroll.personSent(bot.id); store.startHerdrIntro(for: bot, again: true) } },
-                     wantsFocus: store.composerFocus == bot.id, tookFocus: { store.composerFocus = nil }, recipient: bot.name,
-                     offersGoal: bot.offersChatGoal, suggestion: store.suggestion(for: bot), sampleChat: bot.sampleProfile != nil,
-                     makeSampleScreenshot: bot.sampleProfile == nil ? nil : {
-                         SampleScreenshot.png.flatMap { store.prepareAttachment(imageData: $0, name: SampleScreenshot.name) }
-                     },
-                     goalCommand: { command in
-                         let notice = store.handleGoalCommand(command, in: bot, attachments: intake.items)
-                         if case .start = command, notice == nil { intake.items = []; store.replyTo = nil }
-                         if notice == nil { store.chatScroll.personSent(bot.id) }
-                         return notice
-                     })
+/// Observes `viewport` solely for the transcript rows list so scrolling/sliding never invalidates `ChatView.body`.
+private struct ChatTranscriptRows: View {
+    @ObservedObject var relay: StoreRelay
+    let bot: Bot
+    @ObservedObject var viewport: ChatViewport
+    let selection: MessageSelection
+    let proxy: ScrollViewProxy
+    let queue: ChatQueuePresentation
+    let requests: [HerdrCreationProposal]
+    let highlightedMessageID: UUID?
+    let historyExpanded: Bool
+    let onJump: (UUID) -> Void
+
+    private var store: AppStore { relay.store }
+
+    private func author(of message: ChatMessage, openers: Set<UUID>) -> Bot? {
+        if bot.sampleProfile != nil, let authorID = message.authorID, message.role == .assistant,
+           let author = store.bots.first(where: { $0.id == authorID && $0.sampleProfile != nil }) { return author }
+        return openers.contains(message.id) ? bot : nil
+    }
+
+    var body: some View {
+        let shown = queue.transcript
+        let page = shown[viewport.mountedRange.clamped(to: 0..<shown.count)]
+        let (inlineRequests, _) = ChatView.splitRequests(requests, page: page)
+        Group {
+            if !viewport.hasMountedEarlier, !viewport.hasEarlier, (bot.grokHistoryCount > 0 || viewport.archivePage != nil) {
+                GrokHistoryView(bot: bot, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
+                    .id(viewport.archivePage == nil ? 0 : viewport.revision)
+            }
+            if bot.messages.isEmpty && bot.grokHistoryCount == 0 { ChatWelcome(bot: bot) }
+            if bot.showsReleaseNotesExample {
+                ReleaseNotesExampleButton(entry: store.drafts.entry(for: bot.id)) {
+                    store.drafts.set(ReleaseNotesExample.prompt, for: bot.id)
+                    store.composerFocus = bot.id
+                }
+            }
+            let openers = ChatView.openers(page)
+            let answers = ChatView.answerMap(cached: queue.answerByQuestionID, tail: shown.suffix(4))
+            let awaitingAnswerIDs = queue.awaitingAnswerIDs
+            if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
+            let lastShownIndex = shown.isEmpty ? nil : shown.count - 1
+            let botID = bot.id
+            let botName = bot.name
+            ForEach(Array(zip(page.indices, page)), id: \.1.id) { index, message in
+                MessageRowView(message: message, repliedMessage: message.replyToID.flatMap { id in queue.byID[id] },
+                               answerMessage: message.role == .user ? answers[message.id] : nil,
+                               isAfterLatestReply: awaitingAnswerIDs.contains(message.id),
+                               onJump: onJump,
+                               isHighlighted: highlightedMessageID == message.id,
+                               actionTarget: .bot(botID: botID), reply: { store.replyTo = message }, author: author(of: message, openers: openers),
+                               reviewBot: bot, proposals: inlineRequests[message.id] ?? [],
+                               isLastShown: index == lastShownIndex,
+                               botName: botName)
+                    .equatable()
+                    .id(message.id)
+                    .chatRow(message.id)
+                    .selectableMessage(message.id, in: selection)
+                    .environment(\.deferTranscriptTextViews, viewport.isTextViewDeferred(at: index, lastShownIndex: lastShownIndex))
+            }
+            if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
+            if bot.backend == .herdr, !bot.isReadOnlyArchive, !viewport.hasLater, !viewport.hasMountedLater, viewport.mountedRange.upperBound >= shown.count {
+                HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), inTranscript: true)
+                    .padding(.horizontal, 16)
+            }
+        }
+        .task(id: ChatViewport.PositionKey(id: bot.id, revision: viewport.revision)) { await viewport.position(proxy: proxy) }
+    }
+}
+
+/// Observes `viewport.hasLater` locally inside `bottomBar`.
+private struct ChatBottomApprovals: View {
+    let bot: Bot
+    let server: HerdrServer
+    let hasCommands: Bool
+    @ObservedObject var viewport: ChatViewport
+
+    var body: some View {
+        if viewport.hasLater || viewport.hasMountedLater {
+            HerdrChatApprovals(bot: bot, server: server).id(bot.id.uuidString + server.id + server.address)
+        } else if !hasCommands {
+            HerdrPromptCard(bot: bot)
         }
     }
-    /// Media tab → Attach puts a saved document into this chat's composer.
+}
+
+/// Splits off-page bot creation requests without subscribing `ChatView.body` to `viewport.mountedRange`.
+private struct ChatBottomBotRequests: View {
+    let bot: Bot
+    let requests: [HerdrCreationProposal]
+    let shown: [ChatMessage]
+    @ObservedObject var viewport: ChatViewport
+
+    var body: some View {
+        if !requests.isEmpty {
+            let page = shown[viewport.mountedRange.clamped(to: 0..<shown.count)]
+            let (_, otherRequests) = ChatView.splitRequests(requests, page: page)
+            HerdrBotRequestCard(manager: bot, proposals: otherRequests)
+        }
+    }
+}
+
+private struct ReleaseNotesExampleButton: View {
+    @ObservedObject var entry: ComposerDrafts.Entry
+    let activate: () -> Void
+
+    var body: some View {
+        if entry.text.isEmpty {
+            Button("Draft release notes", action: activate)
+                .buttonStyle(.bordered)
+                .help("Edit the example changes or send them as written.")
+        }
+    }
+}
+
+/// Hosts composer text, attachments, and focus state in an isolated subtree so typing keystrokes or
+/// clearing `composerFocus` never invalidates the enclosing transcript rows.
+private struct ChatComposerHost: View {
+    @ObservedObject var relay: StoreRelay
+    let bot: Bot
+    let viewport: ChatViewport
+    let jump: JumpToLatestButton
+    @State private var draft: String
+    @State private var activeBotID: UUID
+    @State private var wantsFocus = false
+
+    private var store: AppStore { relay.store }
+    private var intake: AttachmentIntake { store.attachmentIntake(for: bot.id) }
+
+    init(relay: StoreRelay, bot: Bot, initialDraft: String, viewport: ChatViewport, jump: JumpToLatestButton) {
+        self.relay = relay
+        self.bot = bot
+        self.viewport = viewport
+        self.jump = jump
+        _draft = State(initialValue: initialDraft)
+        _activeBotID = State(initialValue: bot.id)
+    }
+
+    var body: some View {
+        AttachmentComposer(intake: intake) { attachments in
+            ComposerView(text: $draft, attachments: attachments, jump: jump, isStreaming: store.isStreaming(in: bot), canStop: store.canStop(in: bot), isStopping: store.isStopping(bot), canSteer: store.canSteer(in: bot), awaitingSteer: store.turn(in: bot)?.awaitingSteerCapability == true, hint: store.steerHint ?? store.herdrFirstReplyHint(for: bot),
+                         send: send, stop: { store.stop(bot) }, attach: attach, pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
+                         reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
+                         mentionMembers: store.directMentionMembers,
+                         todoMentionItems: store.todoMentionItems(for: bot),
+                         onTodoMentionTrigger: {
+                             guard bot.backend == .herdr else { return }
+                             let server = store.herdrServer(for: bot)
+                             if store.fleetTodosByServer[server.id] == nil,
+                                !store.fleetTodosUnsupported.contains(server.id),
+                                store.fleetTodosErrors[server.id] == nil {
+                                 Task { await store.refreshFleetTodos(for: server) }
+                             }
+                         },
+                         isGroupChat: false,
+                         manageActions: store.createsHerdrBots(bot) ? [.newBot, .getToKnowMe] : [],
+                         manage: { action in if let updated = action.insertingRequest(in: draft) { draft = updated } else if store.startHerdrIntro(for: bot, again: true) { store.chatScroll.personSent(bot.id) } },
+                         wantsFocus: wantsFocus,
+                         tookFocus: {
+                             wantsFocus = false
+                             if store.composerFocusSignal.target == bot.id { store.composerFocus = nil }
+                         },
+                         recipient: bot.name,
+                         offersGoal: bot.offersChatGoal, suggestion: store.suggestion(for: bot), sampleChat: bot.sampleProfile != nil,
+                         makeSampleScreenshot: bot.sampleProfile == nil ? nil : {
+                             SampleScreenshot.png.flatMap { store.prepareAttachment(imageData: $0, name: SampleScreenshot.name) }
+                         },
+                         goalCommand: { command in
+                             let notice = store.handleGoalCommand(command, in: bot, attachments: intake.items)
+                             if case .start = command, notice == nil { intake.items = []; store.replyTo = nil }
+                             if notice == nil { store.chatScroll.personSent(bot.id) }
+                             return notice
+                         },
+                         voiceMemo: store.meetingRecorder.voiceMemo,
+                         voiceMemoTargetBotID: bot.id,
+                         onDeliverVoiceMemo: { result in
+                             Task { @MainActor in
+                                 _ = await store.deliverVoiceMemo(result, to: bot, recorder: store.meetingRecorder)
+                             }
+                         })
+        }
+        .background(ComposerFocusListener(chatID: bot.id, signal: store.composerFocusSignal) { wantsFocus = true })
+        .onChange(of: bot.id) { _, next in
+            activeBotID = next
+            let nextDraft = store.drafts.text(for: next)
+            if draft != nextDraft { draft = nextDraft }
+            wantsFocus = (store.composerFocusSignal.target == next)
+            takePendingAttachment()
+            takePendingInsertion()
+        }
+        .onChange(of: draft) { _, value in
+            guard activeBotID == bot.id else { return }
+            store.drafts.set(value, for: bot.id)
+            if store.turns.bursts[bot.id] != nil {
+                let hasInput = !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !intake.items.isEmpty || intake.isReading
+                store.noteComposerTyping(bot, hasDraft: hasInput)
+            }
+        }
+        .onReceive(store.drafts.$texts.dropFirst()) { texts in
+            let stored = texts[bot.id] ?? ""
+            if draft != stored { draft = stored }
+        }
+        .onReceive(intake.$items.dropFirst()) { items in
+            guard store.turns.bursts[bot.id] != nil else { return }
+            let hasInput = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !items.isEmpty || intake.isReading
+            store.noteComposerTyping(bot, hasDraft: hasInput)
+        }
+        .onReceive(intake.$reading.dropFirst()) { reading in
+            guard store.turns.bursts[bot.id] != nil else { return }
+            let hasInput = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !intake.items.isEmpty || !reading.isEmpty
+            store.noteComposerTyping(bot, hasDraft: hasInput)
+        }
+        .onChange(of: store.pendingComposerAttachment) { _, _ in takePendingAttachment() }
+        .onChange(of: store.pendingComposerInsertion) { _, _ in takePendingInsertion() }
+        .onAppear {
+            takePendingAttachment()
+            takePendingInsertion()
+            if store.composerFocusSignal.target == bot.id { wantsFocus = true }
+        }
+    }
+
+    /// Media tab -> Attach puts a saved document into this chat's composer.
     private func takePendingAttachment() {
         guard let pending = store.pendingComposerAttachment, pending.botID == bot.id else { return }
         intake.items.append(pending.attachment); store.pendingComposerAttachment = nil
+    }
+    /// Right-panel Todos -> `#` puts a todo mention into this chat's composer and focuses it.
+    private func takePendingInsertion() {
+        guard let pending = store.pendingComposerInsertion, pending.conversationID == bot.id else { return }
+        draft = TodoMention.insert(pending.text, into: draft)
+        store.pendingComposerInsertion = nil
+        store.composerFocus = bot.id
     }
     private func attach(_ urls: [URL]) { intake.attach(urls, store: store) }
     private func send() {
@@ -329,5 +636,18 @@ struct ChatView: View {
     private func submit(_ value: String, items: [ChatAttachment]) {
         viewport.latest() // Sending always returns to the newest, wherever the person was reading.
         if store.send(text: value, attachments: items) { draft = ""; intake.items = [] }
+    }
+}
+
+private struct PooledChatActiveObserver: View {
+    let activeBox: PooledHostActiveBox?
+    let envHostActive: Bool
+    let onChange: (Bool) -> Void
+
+    var body: some View {
+        let active = activeBox?.isActive ?? envHostActive
+        Color.clear.onChange(of: active, initial: true) { _, next in
+            onChange(next)
+        }
     }
 }

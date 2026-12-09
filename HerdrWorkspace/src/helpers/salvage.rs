@@ -9,6 +9,8 @@ use rusqlite::params;
 
 /// The saved reply's source (`journal.detail`), so readers can tell it from an answer the helper gave.
 pub(crate) const SOURCE: &str = "SwarmHub: helper stopped";
+/// The saved reply's source when a helper closed unexpectedly before giving a final answer.
+pub(crate) const SOURCE_CLOSED: &str = "SwarmHub: helper closed";
 /// How much of the reply it was writing is kept, from its end.
 const DRAFT_CHARS: usize = 12_000;
 /// How many of the screen's last non-empty lines are kept when there is no reply in progress.
@@ -25,6 +27,63 @@ pub(crate) fn text(
 ) -> String {
     let minutes = seconds.div_ceil(60).max(1);
     let mut text = format!("Stopped after {minutes} min without a final answer — last output:\n\n");
+    append_body(&mut text, draft, screen, saved, edited);
+    text
+}
+
+/// The answer saved for a helper that closed unexpectedly without a final answer.
+pub(crate) fn closed_text(
+    reason: Option<&str>,
+    exit_code: Option<i32>,
+    draft: Option<&str>,
+    screen: Option<&str>,
+    saved: &[String],
+    edited: &[String],
+) -> String {
+    let mut details = Vec::new();
+    if let Some(reason) = reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+        details.push(format!("reason: {reason}"));
+    }
+    if let Some(code) = exit_code {
+        details.push(format!("exit code: {code}"));
+    }
+    let mut text = if details.is_empty() {
+        "Closed without a final answer — last output:\n\n".to_owned()
+    } else {
+        format!(
+            "Closed without a final answer ({}) — last output:\n\n",
+            details.join(", ")
+        )
+    };
+    append_body(&mut text, draft, screen, saved, edited);
+    text
+}
+
+/// The answer saved for a helper stopped for exceeding its call, context, or polling budget.
+pub(crate) fn budget_text(
+    reason: &str,
+    draft: Option<&str>,
+    screen: Option<&str>,
+    saved: &[String],
+    edited: &[String],
+) -> String {
+    let reason = reason.trim();
+    let mut text = if reason.is_empty() {
+        "Stopped for exceeding helper budget without a final answer — last output:\n\n".to_owned()
+    } else {
+        format!("Stopped for exceeding helper budget ({reason}) — last output:\n\n")
+    };
+    append_body(&mut text, draft, screen, saved, edited);
+    text
+}
+
+fn append_body(
+    text: &mut String,
+    draft: Option<&str>,
+    screen: Option<&str>,
+    saved: &[String],
+    edited: &[String],
+) {
     let draft = draft.map(str::trim).filter(|draft| !draft.is_empty());
     let screen = screen.map(last_lines).filter(|screen| !screen.is_empty());
     match (draft, screen) {
@@ -44,7 +103,6 @@ pub(crate) fn text(
             }
         }
     }
-    text
 }
 
 fn tail(text: &str, chars: usize) -> String {
@@ -80,6 +138,19 @@ pub(crate) fn saved_files(history: &History, key: &str, task: i64) -> Result<Vec
 /// Saves `text` as the helper's answer to task `task`, unless an answer came in the meantime. A repeat saves
 /// nothing. True when this call saved it.
 pub(crate) fn save(history: &History, key: &str, task: i64, text: &str) -> Result<bool, StoreError> {
+    save_with_source(history, key, task, text, SOURCE)
+}
+
+/// Saves `text` as the helper's answer to task `task` with an explicit salvage `source` (`SOURCE` or `SOURCE_CLOSED`),
+/// unless an answer already exists after `task`. A repeat saves nothing. True when this call saved it.
+pub(crate) fn save_with_source(
+    history: &History,
+    key: &str,
+    task: i64,
+    text: &str,
+    source: &str,
+) -> Result<bool, StoreError> {
+    let prefix = if source == SOURCE_CLOSED { "closed" } else { "stopped" };
     let db = history.db()?;
     let changed = db.execute(
         "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms, event_key)
@@ -87,7 +158,7 @@ pub(crate) fn save(history: &History, key: &str, task: i64, text: &str) -> Resul
          FROM journal WHERE launch_key = ?1
            AND NOT EXISTS (SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2)
          ON CONFLICT(reply_for, event_key) WHERE event_key IS NOT NULL DO NOTHING",
-        params![key, task, text, SOURCE, now(), format!("stopped:{task}")],
+        params![key, task, text, source, now(), format!("{prefix}:{task}")],
     )?;
     Ok(changed == 1)
 }
@@ -162,6 +233,79 @@ mod tests {
                 ("helper-key".to_owned(), SOURCE.to_owned()),
                 ("other-key".to_owned(), "Codex".to_owned())
             ]
+        );
+    }
+
+    #[test]
+    fn closed_text_formats_reason_exit_code_and_body_and_saves_with_closed_source() {
+        assert_eq!(
+            closed_text(
+                Some("exited"),
+                Some(1),
+                None,
+                Some("fatal: out of memory\n"),
+                &["OUT.md".into()],
+                &["main.rs".into()],
+            ),
+            "Closed without a final answer (reason: exited, exit code: 1) — last output:\n\nIts terminal showed:\nfatal: out of memory\n\nFiles it saved: OUT.md\n\nFiles it edited: main.rs"
+        );
+        assert_eq!(
+            closed_text(Some("exited"), None, Some("partial"), None, &[], &[]),
+            "Closed without a final answer (reason: exited) — last output:\n\npartial"
+        );
+        assert_eq!(
+            closed_text(None, Some(137), None, None, &[], &[]),
+            "Closed without a final answer (exit code: 137) — last output:\n\nNothing it wrote could be read."
+        );
+        assert_eq!(
+            closed_text(Some("  "), None, None, None, &[], &[]),
+            "Closed without a final answer — last output:\n\nNothing it wrote could be read."
+        );
+
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                  (1,'crashed-key','core','t2',2,'helper','task','sent','run tests',1),
+                  (2,'answered-key','core','t3',3,'helper','task','sent','run lint',1);",
+            )
+            .unwrap();
+        let msg = closed_text(Some("exited"), Some(1), None, Some("segfault"), &[], &[]);
+        assert!(save_with_source(&history, "crashed-key", 1, &msg, SOURCE_CLOSED).unwrap());
+        assert!(!save_with_source(&history, "crashed-key", 1, &msg, SOURCE_CLOSED).unwrap());
+        crate::history::publish_reply(history.file(), "answered-key", "Claude", "All green", None).unwrap();
+        assert!(!save_with_source(&history, "answered-key", 2, &msg, SOURCE_CLOSED).unwrap());
+        let saved: (String, String) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT detail, text FROM journal WHERE reply_for='crashed-key' AND kind='reply'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(saved.0, SOURCE_CLOSED);
+        assert!(saved.1.contains("reason: exited, exit code: 1") && saved.1.contains("segfault"));
+    }
+
+    #[test]
+    fn budget_text_formats_reason_and_body() {
+        assert_eq!(
+            budget_text(
+                "hard call limit reached (150/150 calls)",
+                Some("  partial answer  "),
+                Some("ignored screen"),
+                &["OUT.md".into()],
+                &["lib.rs".into()],
+            ),
+            "Stopped for exceeding helper budget (hard call limit reached (150/150 calls)) — last output:\n\npartial answer\n\nFiles it saved: OUT.md\n\nFiles it edited: lib.rs"
+        );
+        assert_eq!(
+            budget_text("   ", None, None, &[], &[]),
+            "Stopped for exceeding helper budget without a final answer — last output:\n\nNothing it wrote could be read."
         );
     }
 }

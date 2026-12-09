@@ -31,6 +31,7 @@ mod suggest;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Runner {
+    #[cfg_attr(not(test), allow(dead_code))]
     Claude,
     Codex,
     Antigravity,
@@ -43,7 +44,8 @@ impl Runner {
     }
     pub(crate) fn for_target(target: Option<ModelTarget>) -> Option<Self> {
         match target? {
-            ModelTarget::Builtin(ModelAgent::Claude) => Some(Self::Claude),
+            // Standalone Claude CLI is retired; quick-ack uses only Antigravity (`agy`) or Codex (`codex`).
+            ModelTarget::Builtin(ModelAgent::Claude) => None,
             ModelTarget::Builtin(ModelAgent::Antigravity) => Some(Self::Antigravity),
             // Codex has no tool-less mode. Residual risk, accepted: `--disable shell_tool` turns one shell off but
             // `unified_exec` stays on (`--disable unified_exec` is accepted yet not applied), so a prompt-injected
@@ -413,12 +415,49 @@ pub(crate) struct Resolved {
 }
 
 /// The sentences already given, by (bot, message): a retried request never runs the CLI twice. A failure is kept too.
+/// Concurrent requests for the same key share one in-flight model call instead of launching duplicates.
 #[derive(Default)]
-pub(crate) struct Cache(Mutex<VecDeque<((String, String), Option<String>)>>);
+pub(crate) struct Cache {
+    done: Mutex<VecDeque<((String, String), Option<String>)>>,
+    inflight: Mutex<
+        std::collections::HashMap<
+            (String, String),
+            tokio::sync::watch::Sender<Option<Option<String>>>,
+        >,
+    >,
+}
+
+enum CacheClaim {
+    Hit(Option<String>),
+    Wait(tokio::sync::watch::Receiver<Option<Option<String>>>),
+    Lead(tokio::sync::watch::Sender<Option<Option<String>>>),
+}
+
+struct InflightGuard<'a> {
+    cache: &'a Cache,
+    key: (String, String),
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.cache.inflight_lock().remove(&self.key);
+    }
+}
 
 impl Cache {
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<((String, String), Option<String>)>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.done.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn inflight_lock(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<
+            (String, String),
+            tokio::sync::watch::Sender<Option<Option<String>>>,
+        >,
+    > {
+        self.inflight.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn get(&self, key: &(String, String)) -> Option<Option<String>> {
         self.lock().iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
@@ -433,9 +472,59 @@ impl Cache {
             items.pop_front();
         }
     }
+    fn claim(&self, key: &(String, String)) -> CacheClaim {
+        let done = self.lock();
+        if let Some((_, value)) = done.iter().find(|(k, _)| k == key) {
+            return CacheClaim::Hit(value.clone());
+        }
+        let mut inflight = self.inflight_lock();
+        if let Some(tx) = inflight.get(key) {
+            return CacheClaim::Wait(tx.subscribe());
+        }
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        inflight.insert(key.clone(), tx.clone());
+        CacheClaim::Lead(tx)
+    }
+    pub(super) async fn deduplicated(
+        &self,
+        key: (String, String),
+        work: impl AsyncFnOnce() -> Option<Option<String>>,
+    ) -> Option<String> {
+        match self.claim(&key) {
+            CacheClaim::Hit(value) => value,
+            CacheClaim::Wait(mut rx) => {
+                if let Ok(guard) = rx.wait_for(|v| v.is_some()).await {
+                    guard.clone().flatten()
+                } else {
+                    self.get(&key).flatten()
+                }
+            }
+            CacheClaim::Lead(tx) => {
+                let _guard = InflightGuard {
+                    cache: self,
+                    key: key.clone(),
+                };
+                match work().await {
+                    Some(value) => {
+                        self.put(key, value.clone());
+                        let _ = tx.send(Some(value.clone()));
+                        value
+                    }
+                    None => {
+                        let _ = tx.send(Some(None));
+                        None
+                    }
+                }
+            }
+        }
+    }
     #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().len()
+    }
+    #[cfg(test)]
+    pub(super) fn waiters(&self, key: &(String, String)) -> usize {
+        self.inflight_lock().get(key).map_or(0, |tx| tx.receiver_count())
     }
 }
 
@@ -447,17 +536,79 @@ pub(crate) async fn answer(
 ) -> Option<String> {
     let resolved = resolved?;
     let key = (resolved.bot_id.clone(), request.message_id.clone());
-    if let Some(done) = cache.get(&key) {
-        return done;
-    }
-    let Ok(_slot) = SLOTS.try_acquire() else { return None };
-    let (system, stdin) = prompt(&resolved.bot_name, request);
-    let sentence = spawn(resolved, system, stdin).await;
-    cache.put(key, sentence.clone());
-    sentence
+    cache
+        .deduplicated(key, async move || {
+            let Ok(_slot) = SLOTS.try_acquire() else { return None };
+            let (system, stdin) = prompt(&resolved.bot_name, request);
+            Some(spawn(resolved, system, stdin).await)
+        })
+        .await
 }
 
-fn resolve(w: &Workspace, templates: &[crate::core::Template], id: &str) -> Result<Option<Resolved>, ApiError> {
+const FAST_ANTIGRAVITY_MODEL: &str = "gemini-4-hydrogen-low";
+
+fn is_heavy_antigravity_model(model: Option<&str>) -> bool {
+    let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return true;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.ends_with("-low")
+        || lower.ends_with("-mini")
+        || lower.contains("-mini-")
+        || lower.contains("flash")
+        || lower.contains("lite")
+    {
+        return false;
+    }
+    lower.ends_with("-high") || lower.ends_with("-medium") || lower.contains("opus")
+}
+
+fn fast_antigravity_model() -> String {
+    FAST_ANTIGRAVITY_MODEL.to_owned()
+}
+
+/// For the display-only 25-word quick-ack, if the bot runs a heavy Antigravity model (high/medium/opus/default),
+/// prefer the workspace's lightweight `easy` helper tier (Antigravity low or Codex, never standalone Claude CLI)
+/// when configured and not out of quota; otherwise downgrade to a lightweight Antigravity model on the bot's own
+/// template, falling back cleanly to the bot's runner/model.
+fn prefer_fast_target(
+    bot_runner: Runner,
+    bot_model: Option<String>,
+    bot_env: BTreeMap<String, String>,
+    easy_tier: Option<&crate::helpers::policy::Tier>,
+    templates: &[crate::core::Template],
+    catalog: &Catalog,
+    out_of_quota: &[(String, i64)],
+) -> (Runner, Option<String>, BTreeMap<String, String>) {
+    if bot_runner != Runner::Antigravity || !is_heavy_antigravity_model(bot_model.as_deref()) {
+        return (bot_runner, bot_model, bot_env);
+    }
+    if let Some(tier) = easy_tier
+        && !bots::quota_fallback::is_out(out_of_quota, &tier.template)
+        && let Some(template) = templates.iter().find(|t| t.name == tier.template)
+        && let Some(runner) = Runner::for_target(catalog.model_target(template))
+        && (runner == Runner::Codex || !is_heavy_antigravity_model(Some(&tier.model)))
+    {
+        let agent = match runner {
+            Runner::Codex => ModelAgent::Codex,
+            Runner::Antigravity => ModelAgent::Antigravity,
+            Runner::Claude => unreachable!("Runner::for_target never returns Claude"),
+        };
+        if let Some(probe) = Probe::literal(template, agent) {
+            let env = probe.env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            let model = (!tier.model.trim().is_empty()).then(|| tier.model.clone());
+            return (runner, model, env);
+        }
+    }
+    (bot_runner, Some(fast_antigravity_model()), bot_env)
+}
+
+fn resolve(
+    w: &Workspace,
+    templates: &[crate::core::Template],
+    id: &str,
+    prefer_fast: bool,
+) -> Result<Option<Resolved>, ApiError> {
     let db = w.history.db()?;
     let Some(bot) = bots::one(&db, id).map_err(crate::history::StoreError::from)? else {
         return Err(ApiError::NotFound);
@@ -473,19 +624,35 @@ fn resolve(w: &Workspace, templates: &[crate::core::Template], id: &str) -> Resu
     };
     let Some(runner) = Runner::for_target(catalog.model_target(template)) else { return Ok(None) };
     let agent = match runner {
-        Runner::Claude => ModelAgent::Claude,
+        Runner::Claude => return Ok(None),
         Runner::Codex => ModelAgent::Codex,
         Runner::Antigravity => ModelAgent::Antigravity,
     };
     let Some(probe) = Probe::literal(template, agent) else { return Ok(None) };
     let env = probe.env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    let (runner, model, env) = if prefer_fast {
+        let policy = crate::helpers::policy::Policy::load(w.history.file()).ok();
+        let easy_tier = policy.as_ref().and_then(|p| p.tier(crate::helpers::policy::Difficulty::Easy).ok());
+        let out = bots::quota_fallback::out_of_quota(&db, crate::history::now()).unwrap_or_default();
+        prefer_fast_target(runner, model, env, easy_tier, templates, &catalog, &out)
+    } else {
+        (runner, model, env)
+    };
     Ok(Some(Resolved { bot_id: bot.id.clone(), bot_name: bot.name.clone(), runner, model, env, instructions: bot.instructions.clone() }))
 }
 
 /// A bot that exists but cannot be resolved (no template, a runtime without a runner) simply has no answer.
 async fn resolve_bot(w: &Workspace, id: &str) -> Result<Option<Resolved>, ApiError> {
+    resolve_bot_with_mode(w, id, false).await
+}
+
+async fn resolve_bot_for_ack(w: &Workspace, id: &str) -> Result<Option<Resolved>, ApiError> {
+    resolve_bot_with_mode(w, id, true).await
+}
+
+async fn resolve_bot_with_mode(w: &Workspace, id: &str, prefer_fast: bool) -> Result<Option<Resolved>, ApiError> {
     match w.core.templates().await {
-        Ok(templates) => resolve(w, &templates, id),
+        Ok(templates) => resolve(w, &templates, id, prefer_fast),
         Err(_) => {
             let db = w.history.db()?;
             if bots::one(&db, id).map_err(crate::history::StoreError::from)?.is_none() {
@@ -499,7 +666,8 @@ async fn resolve_bot(w: &Workspace, id: &str) -> Result<Option<Resolved>, ApiErr
 /// Runs the bot's own program once with the prompt.
 async fn spawn(r: Resolved, system: String, stdin: String) -> Option<String> {
     let program = match r.runner {
-        Runner::Claude => crate::service::agent_command("claude", "SWARMHUB_CLAUDE_BIN"),
+        // Standalone Claude CLI is retired; never spawn `claude`.
+        Runner::Claude => return None,
         Runner::Codex => crate::service::agent_command("codex", "SWARMHUB_CODEX_BIN"),
         Runner::Antigravity => crate::service::agent_command("agy", "SWARMHUB_AGY_BIN"),
     };
@@ -517,7 +685,7 @@ async fn acknowledge(
     if let Err(message) = request.validate() {
         return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response());
     }
-    let resolved = resolve_bot(&w, &id).await?;
+    let resolved = resolve_bot_for_ack(&w, &id).await?;
     let sentence = answer(resolved, &request, &CACHE, async |r, system, stdin| spawn(r, system, stdin).await).await;
     Ok(Json(json!({ "sentence": sentence })).into_response())
 }
@@ -874,5 +1042,179 @@ mod tests {
         })
         .await;
         assert_eq!((got, calls.into_inner()), (None, 0));
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_for_same_message_share_one_model_call() {
+        let _serial = SERIAL.lock().await;
+        let cache = std::sync::Arc::new(Cache::default());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+
+        let c1 = cache.clone();
+        let n1 = calls.clone();
+        let e1 = entered.clone();
+        let r1 = release.clone();
+        let first = tokio::spawn(async move {
+            answer(Some(resolved()), &request(0, Status::Queued), &c1, async move |_, _, _| {
+                n1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                e1.notify_one();
+                r1.notified().await;
+                Some("Shared answer.".into())
+            })
+            .await
+        });
+
+        entered.notified().await;
+        let c2 = cache.clone();
+        let n2 = calls.clone();
+        let second = tokio::spawn(async move {
+            answer(Some(resolved()), &request(0, Status::Queued), &c2, async move |_, _, _| {
+                n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some("Duplicate answer.".into())
+            })
+            .await
+        });
+        let key = ("b".to_owned(), ID.to_owned());
+        while cache.waiters(&key) < 1 {
+            tokio::task::yield_now().await;
+        }
+        release.notify_one();
+
+        let (a, b) = tokio::join!(first, second);
+        assert_eq!(a.unwrap().as_deref(), Some("Shared answer."));
+        assert_eq!(b.unwrap().as_deref(), Some("Shared answer."));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn standalone_claude_cli_is_never_selected_by_for_target() {
+        assert_eq!(Runner::for_target(Some(ModelTarget::Builtin(ModelAgent::Claude))), None);
+        assert_eq!(Runner::for_target(Some(ModelTarget::Builtin(ModelAgent::Antigravity))), Some(Runner::Antigravity));
+        assert_eq!(Runner::for_target(Some(ModelTarget::Builtin(ModelAgent::Codex))), Some(Runner::Codex));
+    }
+
+    #[tokio::test]
+    async fn spawn_refuses_standalone_claude_runner() {
+        let mut r = resolved();
+        r.runner = Runner::Claude;
+        assert_eq!(spawn(r, "SYS".into(), "hi".into()).await, None);
+    }
+
+    #[test]
+    fn heavy_antigravity_models_prefer_fast_tier_or_downgrade_never_claude() {
+        let tpl = |name: &str, command: &str| -> crate::core::Template {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "description": "", "error": null, "command": command
+            }))
+            .unwrap()
+        };
+        let templates = vec![
+            tpl("swarmhub-antigravity", "swarmhub-herdr run-antigravity"),
+            tpl("swarmhub-codex", "CODEX_HOME=/c swarmhub-herdr run-codex"),
+            tpl("swarmhub-claude", "swarmhub-herdr run-claude"),
+        ];
+        let catalog = Catalog::default();
+
+        // Heavy classification.
+        for heavy in [None, Some("gemini-4-neon-high"), Some("gemini-4-neon-medium"), Some("claude-opus-5-5-high"), Some("claude-sonnet-5-5-medium")] {
+            assert!(is_heavy_antigravity_model(heavy), "{heavy:?}");
+        }
+        for light in [Some("gemini-4-neon-low"), Some("gemini-flash"), Some("gemini-lite"), Some("gpt-mini")] {
+            assert!(!is_heavy_antigravity_model(light), "{light:?}");
+        }
+
+        // Heavy Antigravity bot with Codex easy tier (in quota) -> uses Codex easy tier.
+        let codex_easy = crate::helpers::policy::Tier {
+            template: "swarmhub-codex".into(),
+            model: "gpt-5.4-mini".into(),
+        };
+        let (runner, model, env) = prefer_fast_target(
+            Runner::Antigravity,
+            Some("gemini-4-neon-high".into()),
+            BTreeMap::new(),
+            Some(&codex_easy),
+            &templates,
+            &catalog,
+            &[],
+        );
+        assert_eq!(runner, Runner::Codex);
+        assert_eq!(model.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(env.get("CODEX_HOME").map(String::as_str), Some("/c"));
+
+        // Same, but Codex is out of quota -> downgrades on Antigravity to gemini-4-hydrogen-low.
+        let codex_out = vec![("Codex".to_owned(), i64::MAX)];
+        let (runner, model, _) = prefer_fast_target(
+            Runner::Antigravity,
+            Some("gemini-4-neon-high".into()),
+            BTreeMap::new(),
+            Some(&codex_easy),
+            &templates,
+            &catalog,
+            &codex_out,
+        );
+        assert_eq!(runner, Runner::Antigravity);
+        assert_eq!(model.as_deref(), Some("gemini-4-hydrogen-low"));
+
+        // Standalone Claude easy tier is NEVER chosen (retired) -> downgrades on Antigravity.
+        let claude_easy = crate::helpers::policy::Tier {
+            template: "swarmhub-claude".into(),
+            model: "claude-haiku-4".into(),
+        };
+        let (runner, model, _) = prefer_fast_target(
+            Runner::Antigravity,
+            Some("claude-opus-5-5-high".into()),
+            BTreeMap::new(),
+            Some(&claude_easy),
+            &templates,
+            &catalog,
+            &[],
+        );
+        assert_eq!(runner, Runner::Antigravity);
+        assert_eq!(model.as_deref(), Some("gemini-4-hydrogen-low"));
+
+        // Antigravity low easy tier is preferred when configured and in quota.
+        let agy_easy = crate::helpers::policy::Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "gemini-4-neon-low".into(),
+        };
+        let (runner, model, _) = prefer_fast_target(
+            Runner::Antigravity,
+            Some("gemini-4-neon-medium".into()),
+            BTreeMap::new(),
+            Some(&agy_easy),
+            &templates,
+            &catalog,
+            &[],
+        );
+        assert_eq!(runner, Runner::Antigravity);
+        assert_eq!(model.as_deref(), Some("gemini-4-neon-low"));
+
+        // Already-light Antigravity bot keeps its own model untouched.
+        let (runner, model, _) = prefer_fast_target(
+            Runner::Antigravity,
+            Some("gemini-4-neon-low".into()),
+            BTreeMap::new(),
+            Some(&codex_easy),
+            &templates,
+            &catalog,
+            &[],
+        );
+        assert_eq!(runner, Runner::Antigravity);
+        assert_eq!(model.as_deref(), Some("gemini-4-neon-low"));
+
+        // Codex bot keeps its own runner/model untouched.
+        let (runner, model, _) = prefer_fast_target(
+            Runner::Codex,
+            Some("gpt-6.2-sol".into()),
+            BTreeMap::new(),
+            Some(&agy_easy),
+            &templates,
+            &catalog,
+            &[],
+        );
+        assert_eq!(runner, Runner::Codex);
+        assert_eq!(model.as_deref(), Some("gpt-6.2-sol"));
     }
 }

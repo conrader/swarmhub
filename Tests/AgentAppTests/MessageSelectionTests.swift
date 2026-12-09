@@ -183,6 +183,256 @@ struct MessageSelectionTests {
         #expect(selection.handle(event, in: window) === event && copied.count == 1)
     }
 
+    @MainActor @Test func plainClickOutsideTranscriptEmptySpaceAndEscapeAllClearSelection() throws {
+        let selection = MessageSelection()
+        let (window, reader) = copyWindow(selection)
+        defer { window.contentView = nil; window.close() }
+
+        let row = ChatMessage(role: .assistant, content: "Hello world")
+        selection.show(rows: [row], conversation: UUID(), body: { $0.content }) {
+            CopiedMessage(author: "Atlas", date: $0.createdAt, text: $0.content)
+        }
+        let sidebar = NSView(frame: NSRect(x: 210, y: 0, width: 90, height: 300))
+        window.contentView?.addSubview(sidebar)
+        let composer = CopyingTextView(frame: NSRect(x: 0, y: 120, width: 200, height: 80))
+        window.contentView?.addSubview(composer)
+
+        func leftClick(at point: NSPoint, flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: flags, timestamp: 0,
+                                            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        func escapeKey() throws -> NSEvent {
+            try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                          windowNumber: window.windowNumber, context: nil, characters: "\u{1B}",
+                                          charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53))
+        }
+
+        // 1. Plain click outside transcript (sidebar) when inTranscript == false clears selection.
+        selection.hoverTranscript(false)
+        selection.characters.selectAll()
+        #expect(selection.characters.hasText)
+        let sidebarClick = try leftClick(at: NSPoint(x: 250, y: 50))
+        #expect(selection.handle(sidebarClick, in: window) === sidebarClick)
+        #expect(!selection.characters.hasText)
+
+        // 2. Plain click in composer when inTranscript == false clears both text and row selection.
+        selection.characters.selectAll()
+        selection.toggle(row.id)
+        let composerClick = try leftClick(at: NSPoint(x: 50, y: 150))
+        #expect(selection.handle(composerClick, in: window) === composerClick)
+        #expect(!selection.characters.hasText && selection.state.isEmpty)
+
+        // 3. Plain click in empty transcript space (even when inTranscript == false) clears selection.
+        selection.characters.selectAll()
+        let emptyClick = try leftClick(at: reader.convert(NSPoint(x: 10, y: 10), to: nil))
+        #expect(selection.handle(emptyClick, in: window) === emptyClick)
+        #expect(!selection.characters.hasText)
+
+        // 4. Plain click in title bar (outside contentView) clears selection.
+        selection.characters.selectAll()
+        let titleClick = try leftClick(at: NSPoint(x: 50, y: 310))
+        #expect(selection.handle(titleClick, in: window) === titleClick)
+        #expect(!selection.characters.hasText)
+
+        // 5. Escape clears TranscriptSelection.
+        selection.characters.selectAll()
+        #expect(selection.handle(try escapeKey(), in: window) == nil)
+        #expect(!selection.characters.hasText)
+
+        // 6. Escape clears an orphaned native TranscriptTextView selection even when characters.hasText is false.
+        let run = TranscriptTextView(frame: NSRect(x: 0, y: 0, width: 180, height: 24))
+        run.string = "Orphaned native text"
+        run.row = .message(row.id)
+        run.selection = selection.characters
+        selection.characters.attach(run)
+        window.contentView?.addSubview(run)
+        run.setSelectedRange(NSRange(location: 0, length: 8))
+        #expect(!selection.characters.hasText && selection.characters.hasNativeSelection)
+        #expect(selection.handle(try escapeKey(), in: window) == nil)
+        #expect(run.selectedRange().length == 0)
+
+        // 7. Moving focus to composer clears character selection.
+        selection.characters.selectAll()
+        #expect(selection.characters.hasText)
+        #expect(window.makeFirstResponder(composer))
+        #expect(!selection.characters.hasText)
+    }
+
+    @MainActor @Test func shiftClickInsideTextExtendsCharactersWhileCmdClickTogglesRows() throws {
+        let selection = MessageSelection()
+        let (window, reader) = copyWindow(selection)
+        defer { window.contentView = nil; window.close() }
+
+        let row1 = ChatMessage(role: .assistant, content: "Alpha beta")
+        let row2 = ChatMessage(role: .assistant, content: "Gamma delta")
+        let conversation = UUID()
+        selection.show(rows: [row1, row2], conversation: conversation, body: { $0.content }) {
+            CopiedMessage(author: "Atlas", date: $0.createdAt, text: $0.content)
+        }
+
+        let run1 = TranscriptTextView(frame: NSRect(x: 0, y: 60, width: 200, height: 24))
+        run1.string = row1.content; run1.row = .message(row1.id); run1.selection = selection.characters
+        let run2 = TranscriptTextView(frame: NSRect(x: 0, y: 20, width: 200, height: 24))
+        run2.string = row2.content; run2.row = .message(row2.id); run2.selection = selection.characters
+        selection.characters.attach(run1); selection.characters.attach(run2)
+        window.contentView?.addSubview(run1); window.contentView?.addSubview(run2)
+        selection.place(row1.id, NSRect(x: 0, y: 0, width: 200, height: 50))
+        selection.place(row2.id, NSRect(x: 0, y: 50, width: 200, height: 50))
+        selection.hoverTranscript(true)
+
+        // Start a word selection in row1 via double-click.
+        let p1 = run1.convert(NSPoint(x: 4, y: 12), to: nil)
+        let dbl = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: p1, modifierFlags: [], timestamp: 0,
+                                                  windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 2, pressure: 1))
+        run1.mouseDown(with: dbl)
+        selection.characters.end(at: p1)
+        #expect(selection.characters.copiedText == "Alpha")
+
+        // Shift+click on run2 passes through MessageSelection.handle to TranscriptTextView (does NOT select rows).
+        let p2 = run2.convert(NSPoint(x: 100, y: 12), to: nil)
+        let shiftClick = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: p2, modifierFlags: .shift, timestamp: 0,
+                                                         windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        #expect(selection.handle(shiftClick, in: window) === shiftClick, "Shift+click on text with active character selection defers to TranscriptTextView")
+        #expect(selection.state.isEmpty)
+        run2.mouseDown(with: shiftClick)
+        selection.characters.end(at: p2)
+        #expect(selection.characters.copiedText.hasPrefix("Alpha beta\n\nGamma"))
+
+        // Cmd+click on row1 clears character selection and toggles row selection.
+        let cmdPoint = reader.convert(NSPoint(x: 10, y: 10), to: nil)
+        let cmdClick = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: cmdPoint, modifierFlags: .command, timestamp: 0,
+                                                       windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        #expect(selection.handle(cmdClick, in: window) == nil)
+        #expect(!selection.characters.hasText)
+        #expect(selection.isSelected(row1.id))
+    }
+
+    @MainActor @Test func clearingOrStartingSelectionClearsOtherNonEditableTextInTranscriptScrollView() throws {
+        _ = NSApplication.shared
+        let selection = MessageSelection()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 300), styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.contentView = nil; window.close() }
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
+        let doc = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
+        let reader = MessageSelectionReader(frame: doc.bounds)
+        reader.selection = selection
+        doc.addSubview(reader)
+
+        // Simulate a SwiftUI .textSelection(.enabled) non-editable NSTextView inside a chat bubble.
+        let swiftUIText = NSTextView(frame: NSRect(x: 10, y: 10, width: 200, height: 24))
+        swiftUIText.isEditable = false
+        swiftUIText.isSelectable = true
+        swiftUIText.string = "Disclosure text"
+        doc.addSubview(swiftUIText)
+
+        scroll.documentView = doc
+        window.contentView = scroll
+        selection.reader = reader
+
+        swiftUIText.setSelectedRange(NSRange(location: 0, length: 10))
+        #expect(swiftUIText.selectedRange().length == 10)
+        #expect(selection.characters.hasNativeSelection)
+
+        selection.clear()
+        #expect(swiftUIText.selectedRange().length == 0, "clearing transcript selection also clears other non-editable NSText in transcript")
+    }
+
+    @MainActor @Test func scrollWheelFastPathAvoidsContentViewHitTest() throws {
+        final class HitCountingContentView: NSView {
+            var hitTestCount = 0
+            override func hitTest(_ point: NSPoint) -> NSView? {
+                hitTestCount += 1
+                return super.hitTest(point)
+            }
+        }
+        _ = NSApplication.shared
+        let selection = MessageSelection()
+        let scrollModel = ChatScrollModel()
+        let viewport = ChatViewport()
+        let conversationID = UUID()
+        viewport.show(conversationID, order: [], model: scrollModel, rows: [])
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.contentView = nil; window.close() }
+
+        let content = HitCountingContentView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let sidebar = NSView(frame: NSRect(x: 0, y: 0, width: 120, height: 300))
+        let scroll = NSScrollView(frame: NSRect(x: 120, y: 0, width: 280, height: 300))
+        let doc = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 600))
+        let reader = MessageSelectionReader(frame: doc.bounds)
+        reader.selection = selection
+        doc.addSubview(reader)
+        scroll.documentView = doc
+        content.addSubview(sidebar)
+        content.addSubview(scroll)
+        window.contentView = content
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.orderFrontRegardless()
+        window.displayIfNeeded()
+        window.layoutIfNeeded()
+        try #require(!scroll.visibleRect.isEmpty)
+        selection.reader = reader
+        selection.viewport = viewport
+
+        func scrollEvent(at point: NSPoint, deltaY: Int32 = 8) throws -> NSEvent {
+            guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: deltaY, wheel2: 0, wheel3: 0) else {
+                Issue.record("Failed to create CGEvent")
+                throw CancellationError()
+            }
+            // `NSEvent(cgEvent:)` has windowNumber == 0, so `locationInWindow` equals AppKit global display coordinates
+            // derived from Quartz top-left `cg.location`, regardless of `window.frame.origin`.
+            let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
+            cg.location = CGPoint(x: point.x, y: mainHeight - point.y)
+            guard let event = NSEvent(cgEvent: cg) else {
+                Issue.record("Failed to wrap CGEvent in NSEvent")
+                throw CancellationError()
+            }
+            try #require(abs(event.locationInWindow.x - point.x) < 2 && abs(event.locationInWindow.y - point.y) < 2,
+                         "Expected scrollEvent locationInWindow near \(point), got \(event.locationInWindow)")
+            return event
+        }
+
+        // 1. Scroll over sidebar (outside transcript) -> passes through, 0 contentView hitTest calls.
+        let outside = try scrollEvent(at: NSPoint(x: 40, y: 150))
+        #expect(selection.handle(outside, in: window) === outside)
+        #expect(content.hitTestCount == 0)
+        #expect(!scrollModel.scrolledUp(conversationID))
+
+        // 2. Scroll over transcript -> updates viewport scroll pin, 0 contentView hitTest calls.
+        let inside = try scrollEvent(at: NSPoint(x: 240, y: 150))
+        #expect(selection.handle(inside, in: window) === inside)
+        #expect(content.hitTestCount == 0)
+        #expect(scrollModel.scrolledUp(conversationID))
+
+        // 3. Overlapping sibling overlay above transcript -> blocks transcript fast-path while still avoiding contentView.hitTest.
+        let overlay = NSView(frame: NSRect(x: 180, y: 100, width: 140, height: 100))
+        content.addSubview(overlay)
+        let scrollModel2 = ChatScrollModel()
+        let viewport2 = ChatViewport()
+        viewport2.show(conversationID, order: [], model: scrollModel2, rows: [])
+        selection.viewport = viewport2
+        let overOverlay = try scrollEvent(at: NSPoint(x: 240, y: 150))
+        #expect(selection.handle(overOverlay, in: window) === overOverlay)
+        #expect(content.hitTestCount == 0)
+        #expect(!scrollModel2.scrolledUp(conversationID))
+        overlay.removeFromSuperview()
+
+        // 4. Nested horizontal NSScrollView inside transcript -> excluded from fast-path while avoiding contentView.hitTest.
+        let nestedScroll = NSScrollView(frame: NSRect(x: 20, y: 100, width: 200, height: 100))
+        doc.addSubview(nestedScroll)
+        let scrollModel3 = ChatScrollModel()
+        let viewport3 = ChatViewport()
+        viewport3.show(conversationID, order: [], model: scrollModel3, rows: [])
+        selection.viewport = viewport3
+        let overNested = try scrollEvent(at: NSPoint(x: 220, y: 150))
+        #expect(selection.handle(overNested, in: window) === overNested)
+        #expect(content.hitTestCount == 0)
+        #expect(!scrollModel3.scrolledUp(conversationID))
+    }
+
     @MainActor private func copyWindow(_ selection: MessageSelection) -> (NSWindow, MessageSelectionReader) {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 300), styleMask: [.borderless], backing: .buffered, defer: true)

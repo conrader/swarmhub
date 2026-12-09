@@ -328,7 +328,7 @@ private struct HerdrProjectsBody: View {
                        model.projects == catalog { store.reconcileHerdrProjects(on: server, with: catalog) }
                 }
             }
-        } message: { Text("No bot can use it any more. The folder itself is not touched.") }
+        } message: { Text("Removes project grants, notes, revision history and proposals from this workspace. The folder and earlier backups keep their contents.") }
         if !model.projectLocations.isEmpty {
             Text("\(HerdrProjectsCopy.consequence) \(HerdrProjectsCopy.notIsolation)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
@@ -342,22 +342,23 @@ private struct HerdrProjectsBody: View {
 /// Which projects a bot may use, as cards to switch on: in its settings and in its Details. The choice is saved at
 /// once; a running agent gets the new list at once and is told with the next message.
 struct HerdrBotProjectsSection: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject var bot: Bot
+    let bot: Bot
     var preset: HerdrProjectsModel? = nil
     /// Details shows nothing while the server has no project; the bot's settings say where to add one.
     var quietWhenEmpty = false
-    var staged: Binding<[HerdrBotProject]>?
+    var staged: Binding<[HerdrBotProject]>? = nil
 
     var body: some View {
-        HerdrBotProjectsBody(model: preset ?? store.herdrProjectsModel(for: store.herdrServer(for: bot)), bot: bot, quietWhenEmpty: quietWhenEmpty, staged: staged)
+        BotStoreAware(bot: bot) { relay in
+            HerdrBotProjectsBody(store: relay.store, model: preset ?? relay.store.herdrProjectsModel(for: relay.store.herdrServer(for: bot)), bot: bot, quietWhenEmpty: quietWhenEmpty, staged: staged)
+        }
     }
 }
 
 private struct HerdrBotProjectsBody: View {
-    @EnvironmentObject private var store: AppStore
+    let store: AppStore
     @ObservedObject var model: HerdrProjectsModel
-    @ObservedObject var bot: Bot
+    let bot: Bot
     let quietWhenEmpty: Bool
     let staged: Binding<[HerdrBotProject]>?
     @State private var note = ""
@@ -415,8 +416,14 @@ private struct HerdrBotProjectsBody: View {
     }
 
     @ViewBuilder private func choices(_ chosen: [HerdrBotProject]) -> some View {
+        if chosen.contains(where: { kept in
+            kept.createdMs == nil && !kept.machine.isEmpty && model.projects.contains { $0.id == kept.id && $0.createdMs != nil }
+        }) {
+            Text("Select projects again to confirm assignments saved by an earlier version.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
         ForEach(model.projects) { project in
-            let on = chosen.contains { $0.id == project.id }
+            let on = chosen.contains { $0.matches(project) }
             HerdrProjectCard(project: project, selected: on) {
                 Toggle("\(bot.name) may use \(project.name)", isOn: Binding(get: { on }, set: { set(project, $0) })).labelsHidden().toggleStyle(.appleSwitch).controlSize(.small)
                     .accessibilityLabel("\(bot.name) may use \(project.name)")

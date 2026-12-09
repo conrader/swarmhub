@@ -23,10 +23,45 @@ struct HerdrAIRow: Equatable, Identifiable, Sendable {
     /// The template bots start it from, once it is added.
     var template: String?
     var state: State
+    /// An absent inventory field preserves any preparation status already reported for this server.
+    var preparationNeeded: Bool? = nil
+    var preparationUnverified = false
+    var preparation: [HerdrLocalReport.FirstTime] = []
+    var needsPreparationRetry: Bool { preparationNeeded == true }
+    var isCodex: Bool { id == "codex" || template == "swarmhub-codex" }
+
+    var canAdd = false
+    var needsWorkspaceUpdate = false
+
+    mutating func recordPreparation(_ answer: HerdrClient.ServerAIs) {
+        guard isCodex else { return }
+        var result = HerdrCodexPreparation(needed: preparationNeeded, steps: preparation)
+        result.record(answer, codexMutation: true)
+        preparationNeeded = result.needed
+        preparation = result.steps
+    }
+
+    enum Mutation: Hashable {
+        case add, install
+    }
+
+    func blocking(_ mutations: Set<Mutation>) -> Self {
+        var row = self
+        if mutations.contains(.add) {
+            if state == .notAdded || needsPreparationRetry { row.needsWorkspaceUpdate = true }
+            row.canAdd = false
+        }
+        if mutations.contains(.install), case .notInstalled(_, let how) = state {
+            row.state = .notInstalled(canInstall: false, how: how)
+            row.needsWorkspaceUpdate = true
+        }
+        return row
+    }
 
     /// A bot can run on it now: signed in, or added where nothing tells otherwise.
     var usable: Bool {
-        switch state {
+        guard !needsPreparationRetry, !preparationUnverified else { return false }
+        return switch state {
         case .signedIn, .unknown: template != nil
         default: false
         }
@@ -41,7 +76,7 @@ struct HerdrAIRow: Equatable, Identifiable, Sendable {
 
     /// The rows for a server: one per program it lists (`/api/ais`, nil from a server that predates it), then one
     /// per template it offers that none of those programs is. `accounts`: the account reading of each template.
-    static func rows(programs: [HerdrClient.ServerAIs.Program]?, offer: HerdrOffer?, accounts: [String: HerdrClient.RuntimeAccount?], failed: Set<String> = []) -> [HerdrAIRow] {
+    static func rows(programs: [HerdrClient.ServerAIs.Program]?, offer: HerdrOffer?, accounts: [String: HerdrClient.RuntimeAccount?], failed: Set<String> = [], verifiedInstall: Bool = false, canAdd: Bool = false, missingInventoryRoute: Bool = false, inventoryReadFailed: Bool = false) -> [HerdrAIRow] {
         func state(template: String) -> State {
             if failed.contains(template) {
                 return .failed("Sign-in not verified. Check the connection and try again.")
@@ -57,20 +92,53 @@ struct HerdrAIRow: Equatable, Identifiable, Sendable {
         var listed = Set<String>()
         // Gemini CLI is retired: an older server still lists it, with its sign-in (`HerdrRetiredProgram`).
         for program in programs ?? [] where program.id != "gemini" && !HerdrRetiredProgram.isRetired(name: program.template ?? "") {
-            let template = program.template
+            let isCodex = program.id == "codex"
+            let template = isCodex ? program.templateName : program.template
+            let preparationNeeded = isCodex ? program.authoritativePreparationNeeded : nil
             if let template { listed.insert(template) }
             if !program.installed {
-                rows.append(HerdrAIRow(id: program.id, name: program.name, state: .notInstalled(canInstall: program.canInstall == true, how: program.how)))
+                let canInstall = verifiedInstall && program.canInstall == true
+                let how = program.manualInstallInstructions(verifiedInventory: verifiedInstall)
+                rows.append(HerdrAIRow(id: program.id, name: program.name, template: isCodex ? template : nil, state: .notInstalled(canInstall: canInstall, how: how), preparationNeeded: preparationNeeded, needsWorkspaceUpdate: !verifiedInstall || !canAdd))
             } else if let template, program.templateWritten != false, offer?.program(template) != nil || offer == nil {
-                rows.append(HerdrAIRow(id: program.id, name: program.name, template: template, state: state(template: template)))
+                rows.append(HerdrAIRow(id: program.id, name: program.name, template: template, state: state(template: template), preparationNeeded: preparationNeeded, canAdd: canAdd, needsWorkspaceUpdate: preparationNeeded == true && !canAdd))
             } else {
-                rows.append(HerdrAIRow(id: program.id, name: program.name, template: template, state: .notAdded))
+                rows.append(HerdrAIRow(id: program.id, name: program.name, template: template, state: .notAdded, preparationNeeded: preparationNeeded, canAdd: canAdd, needsWorkspaceUpdate: !canAdd))
             }
         }
         for program in offer?.programs ?? [] where !listed.contains(program.template) {
-            rows.append(HerdrAIRow(id: program.template, name: offer?.label(program) ?? program.name, template: program.template, state: state(template: program.template)))
+            rows.append(HerdrAIRow(id: program.template, name: offer?.label(program) ?? program.name, template: program.template, state: state(template: program.template), preparationUnverified: program.template == "swarmhub-codex" && inventoryReadFailed, needsWorkspaceUpdate: missingInventoryRoute))
         }
         return rows
+    }
+}
+
+/// The last authoritative Codex preparation result within one workspace session.
+struct HerdrCodexPreparation: Equatable {
+    var needed: Bool? = nil
+    var steps: [HerdrLocalReport.FirstTime] = []
+
+    mutating func record(_ answer: HerdrClient.ServerAIs, codexMutation: Bool = false) {
+        let reported = answer.programs.first(where: { $0.id == "codex" })?.authoritativePreparationNeeded
+        let details = codexMutation ? answer.preparation ?? [] : []
+        let needed: Bool?
+        if details.contains(where: { !$0.done }) {
+            needed = true
+        } else if let reported {
+            needed = reported
+        } else {
+            needed = details.contains { $0.id == "codex" && $0.done } ? false : nil
+        }
+        record(needed: needed, steps: details)
+    }
+
+    mutating func record(needed: Bool?, steps: [HerdrLocalReport.FirstTime] = []) {
+        guard let needed else { return }
+        self.needed = needed
+        if !steps.isEmpty && (!needed || steps.contains(where: { !$0.done }) || !self.steps.contains(where: { !$0.done })) {
+            self.steps = steps
+        }
+        if !needed { self.steps.removeAll { !$0.done } }
     }
 }
 
@@ -79,10 +147,23 @@ extension AppStore {
     /// whether it is signed in. A server that cannot say either gets a row per program it offers.
     func readServerAIs(on server: HerdrServer, key: String?, offer: HerdrOffer?) async -> [HerdrAIRow] {
         guard let client = try? herdrClient(for: server, token: key) else {
-            return HerdrAIRow.rows(programs: nil, offer: offer, accounts: [:], failed: Set(offer?.programs.map(\.template) ?? []))
+            return HerdrAIRow.rows(programs: nil, offer: offer, accounts: [:], failed: Set(offer?.programs.map(\.template) ?? []), inventoryReadFailed: true)
         }
-        let programs = try? await client.serverAIs().programs
-        let templates = Set((programs ?? []).filter(\.installed).compactMap(\.template) + (offer?.programs.map(\.template) ?? []))
+        let inventory: HerdrClient.ServerAIs?
+        let missingInventoryRoute: Bool
+        do {
+            inventory = try await client.serverAIs()
+            missingInventoryRoute = false
+        } catch {
+            inventory = nil
+            if case .http(404, _)? = error as? HerdrClient.Failure {
+                missingInventoryRoute = true
+            } else {
+                missingInventoryRoute = false
+            }
+        }
+        let programs = inventory?.programs
+        let templates = Set((programs ?? []).filter(\.installed).compactMap { $0.id == "codex" ? $0.templateName : $0.template } + (offer?.programs.map(\.template) ?? []))
         let (accounts, failed) = await withTaskGroup(of: (String, HerdrClient.RuntimeAccount?).self) { group in
             for template in templates {
                 group.addTask {
@@ -98,6 +179,6 @@ extension AppStore {
             }
             return (found, failures)
         }
-        return HerdrAIRow.rows(programs: programs, offer: offer, accounts: accounts, failed: failed)
+        return HerdrAIRow.rows(programs: programs, offer: offer, accounts: accounts, failed: failed, verifiedInstall: inventory?.verifiedInstall == true, canAdd: inventory?.canAddAi == true, missingInventoryRoute: missingInventoryRoute, inventoryReadFailed: inventory == nil && !missingInventoryRoute)
     }
 }

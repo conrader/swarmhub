@@ -43,7 +43,7 @@ async function handle(message) {
         return { ...(await status()), error: "Enter the code shown in SwarmHub → Details → Desktop." };
       }
       // The popup closes when it loses focus; the pairing goes on here and the popup polls `status`.
-      link.pair(message.server, message.code, message.mac).catch(() => {});
+      link.pair(message.server, message.code, message.mac, message.holder).catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, 50));
       return status();
     case "unpair":

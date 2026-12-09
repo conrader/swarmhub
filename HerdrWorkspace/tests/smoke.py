@@ -91,6 +91,9 @@ while True:
                 (folder / ".unfinished").write_text("Draft still in progress.")
                 with (folder / "Oversize.bin").open("wb") as oversized:
                     oversized.truncate(8 * 1024 * 1024 + 1)
+        if task == "phone receipt permission fixture":
+            status("blocked:kind=permission")
+            continue
         if task == "wait here":
             time.sleep(120)
         status("done")
@@ -1395,7 +1398,7 @@ def smoke(hc, bridge, chrome=None):
             assert result.returncode == 0, result.stderr
             return result.stdout
 
-        def start_bridge(port="0", agents=None):
+        def start_bridge(port="0", agents=None, codex_override=None):
             if agents is None and selected_focus == "opencode-image":
                 agents = root / "agents"
                 agents.mkdir(mode=0o700, exist_ok=True)
@@ -1405,6 +1408,8 @@ def smoke(hc, bridge, chrome=None):
                 "HC_SOCKET": str(socket), "SWARMHUB_ACCESS_TOKEN": token, "SWARMHUB_PORT": port,
                 "SWARMHUB_DATA_DIR": str(root / "workspace"),
                 **({"SWARMHUB_CLAUDE_BIN": str(claude)} if selected_focus == "command-reviewer" else {}),
+                **({"HOME": temp, "PATH": "/usr/bin:/bin"} if selected_focus == "runtimes" else {}),
+                **({"SWARMHUB_CODEX_BIN": str(codex_override)} if codex_override else {}),
                 **(dav[0] if dav else {}),
                 **(github[0] if github else {}),
                 **({"SWARMHUB_VAULT_KEY_FILE":str(vault_key)} if vault_key else {}),
@@ -1913,6 +1918,9 @@ def smoke(hc, bridge, chrome=None):
                     return
                 assert b"SwarmHub" in request("/", authorized=False)
                 request("/api/workspace", status=401, authorized=False)
+                request("/api/server-load", status=401, authorized=False)
+                load = request("/api/server-load")["one_minute_load_average"]
+                assert load is None or (type(load) in (float, int) and 0 <= load < float("inf"))
                 request("/api/attention", status=401, authorized=False)
                 request("/api/workspace", status=403, host="external.test")
                 request("/api/agents", {}, status=403, origin="http://external.test")
@@ -1934,6 +1942,27 @@ def smoke(hc, bridge, chrome=None):
                 finally:
                     foreign.close()
                 core = state["core"]
+                if selected_focus == "phone-delivery-receipts":
+                    launched = request("/api/agents", {"name":"phone-receipt", "template":"fixture",
+                                                       "task":"first receipt fixture"}, status=201)
+                    key = f"{launched['address']}/{launched['created_ms']}"
+                    history = f"/api/history/{core}/{key}"
+                    until(lambda: any(row["id"] == launched["task_id"] and row["kind"] == "task"
+                                      and row["state"] == "sent" for row in request(history)["items"]))
+                    delivered = request(f"/api/agents/{key}/messages", {"text":"second receipt fixture"})
+                    assert delivered["task_id"] != launched["task_id"]
+                    assert any(row["id"] == delivered["task_id"] and row["text"] == "second receipt fixture"
+                               for row in request(history)["items"])
+                    refused = request(f"/api/agents/{key}/messages", {"text":"wrong core", "expected_core":"stale"}, status=409)
+                    assert refused["outcome"] == "not_sent" and "task_id" not in refused
+                    request(f"/api/agents/{key}/messages", {"text":"phone receipt permission fixture"})
+                    until(lambda: any(a["address"] == launched["address"] and (a.get("status") or {}).get("state") == "blocked"
+                                      for a in request("/api/workspace")["agents"]))
+                    refused = request(f"/api/agents/{key}/messages", {"text":"after preflight"}, status=409)
+                    assert refused["outcome"] == "not_sent" and refused["error"]
+                    assert any(row["id"] == refused["task_id"] and row["state"] == "not_sent"
+                               for row in request(history)["items"])
+                    return
                 expected_templates = {
                     "fixture": False, "invalid": True, "claude-fixture": False, "approval-fixture": False, "codex-fixture": False,
                     "gemini-fixture": False, "gemini-unsigned": False,
@@ -5370,6 +5399,24 @@ reply(second, {"data":[{"id":"other-alias","model":"provider/gpt-exact","hidden"
                "nextCursor":None})
 """)
                     codex_model_fixture.chmod(0o700)
+                    user_bin = root / ".local/bin"
+                    user_bin.mkdir(parents=True, exist_ok=True)
+                    direct_codex = user_bin / "codex"
+                    for file, model in ((direct_codex, "gpt-user-bin"), (root / "override-codex", "gpt-workspace-override")):
+                        fixture_text = codex_model_fixture.read_text().replace("gpt-fixture-listed", model)
+                        fixture_text = fixture_text.replace(
+                            'if sys.argv[1:2] != ["app-server"]:',
+                            'if sys.argv[1:2] == ["--version"]:\n    print("codex-cli 0.174.0")\n    sys.exit(0)\n'
+                            + 'assert os.environ["PATH"] == os.environ["SWARMHUB_AGENT_PATH"]\n'
+                            + f'assert {str(user_bin)!r} in os.environ["PATH"].split(os.pathsep)\n'
+                            + 'if sys.argv[1:2] != ["app-server"]:'
+                        )
+                        file.write_text(fixture_text)
+                        file.chmod(0o700)
+                    (templates / "swarmhub-codex.md").write_text(
+                        f"---\ndescription: Stock Codex app-server fixture\n"
+                        f"command: {shlex.quote(bridge)} run-codex --workspace-approvals\n---\n"
+                    )
                     (templates / "codex-discovery.md").write_text(
                         f"---\ndescription: Codex app-server fixture\n"
                         f"command: SWARMHUB_CODEX_BIN={shlex.quote(str(codex_model_fixture))} "
@@ -5387,6 +5434,7 @@ reply(second, {"data":[{"id":"other-alias","model":"provider/gpt-exact","hidden"
                         "fixture": local,
                         "codex-choice": {"harness": "Codex", "models": [codex_selection]},
                         "codex-discovery": {"harness": "Codex", "discover_models": True},
+                        "swarmhub-codex": {"harness": "Codex", "discover_models": True},
                         "claude-choice": {"harness": "Claude Code", "models": [claude_selection]},
                         "custom-choice": {"harness": "Custom runner", "model_transport": "environment", "models": [custom_selection]},
                         "custom-manual": {"harness": "Custom runner", "model_transport": "environment"},
@@ -5401,6 +5449,13 @@ reply(second, {"data":[{"id":"other-alias","model":"provider/gpt-exact","hidden"
                         "models": [{"id": "gpt-fixture-listed"}, {"id": "provider/gpt-exact"}],
                         "truncated": False,
                     }
+                    def check_stock_codex(expected_path, expected_model):
+                        inventoried = next(row for row in request("/api/ais")["programs"] if row["id"] == "codex")
+                        assert inventoried["installed"] and inventoried["path"] == str(expected_path), inventoried
+                        found = request("/api/runtime-models/swarmhub-codex", {})
+                        assert found["models"][0]["id"] == expected_model, found
+
+                    check_stock_codex(direct_codex, "gpt-user-bin")
                     state = request("/api/workspace")
                     options = {choice["name"]: choice for choice in state["templates"]}
                     assert options["approval-fixture"]["runtime"] == {**known, "display_name": "Claude"}
@@ -5464,9 +5519,13 @@ reply(second, {"data":[{"id":"other-alias","model":"provider/gpt-exact","hidden"
                     if chrome:
                         subprocess.run(["node", str(Path(__file__).with_name("browser.mjs")), chrome, base, token, temp],
                                        check=True, timeout=75)
+                    port = base.rsplit(":", 1)[1]
+                    stop(process)
+                    process = None
+                    process, base = start_bridge(port, codex_override=root / "override-codex")
+                    check_stock_codex(root / "override-codex", "gpt-workspace-override")
                     cli("server", "stop")
                     core_running = False
-                    port = base.rsplit(":", 1)[1]
                     stop(process)
                     process = None
                     process, base = start_bridge(port)

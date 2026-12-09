@@ -2,7 +2,63 @@
 use super::{Ctx, Who, rules};
 use crate::{core, history::History};
 use rusqlite::{OptionalExtension, params};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+
+const READY_SQL: &str = include_str!("helper-followups-ready.sql");
+/// Per-parent coalescing window when sibling helpers are still active: burst outcomes batch into one wake.
+const COALESCE_MS: i64 = 20_000;
+
+pub(crate) fn validate_step(step: &str) -> Result<(), String> {
+    if step.len() > 2_048 || core::validate_task(step).is_err() {
+        return Err("Give the bot a next step of up to 2 KB of plain text.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_eligible(
+    db: &rusqlite::Connection,
+    parent: &str,
+) -> rusqlite::Result<Result<String, String>> {
+    let Who::Bot(bot) = super::of_launch(db, parent)? else {
+        return Ok(Err("A registered bot can schedule this follow-up in its direct chat.".to_owned()));
+    };
+    let group: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM group_members WHERE launch_key=?1)",
+        [parent],
+        |row| row.get(0),
+    )?;
+    if group {
+        return Ok(Err("Helper follow-ups are available in a direct bot chat.".to_owned()));
+    }
+    Ok(Ok(bot.id))
+}
+
+pub(crate) fn insert_for_launch(
+    db: &rusqlite::Connection,
+    task: i64,
+    launch: i64,
+    bot_id: &str,
+    step: &str,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO helper_followups(task, launch, bot, instruction) VALUES (?1,?2,?3,?4)
+         ON CONFLICT(task) DO NOTHING",
+        params![task, launch, bot_id, step],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn cancel_for_launch(db: &rusqlite::Connection, launch: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "DELETE FROM helper_followups WHERE launch=?1 AND outbox IS NULL",
+        [launch],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn recorded_receipt(name: &str) -> String {
+    format!("Follow-up recorded for {name}. Finish your turn now and leave chat available.")
+}
 
 pub(crate) fn register(
     history: &History,
@@ -10,20 +66,12 @@ pub(crate) fn register(
     name: &str,
     step: &str,
 ) -> Result<String, String> {
-    if step.len() > 2_048 || core::validate_task(step).is_err() {
-        return Err("Give the bot a next step of up to 2 KB of plain text.".into());
-    }
+    validate_step(step)?;
     super::attempt(history, |ctx| {
-        let Who::Bot(bot) = super::of_launch(ctx.db, parent)? else {
-            return Ok(Err("A registered bot can schedule this follow-up in its direct chat.".to_owned()));
+        let bot_id = match check_eligible(ctx.db, parent)? {
+            Ok(id) => id,
+            Err(why) => return Ok(Err(why)),
         };
-        let group: bool = ctx.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM group_members WHERE launch_key=?1)",
-            [parent], |row| row.get(0),
-        )?;
-        if group {
-            return Ok(Err("Helper follow-ups are available in a direct bot chat.".to_owned()));
-        }
 
         let owned: Option<(i64, i64)> = ctx.db.query_row(
             "SELECT h.launch, coalesce((SELECT max(t.id) FROM journal t WHERE t.kind='task'
@@ -43,11 +91,7 @@ pub(crate) fn register(
         if stopped {
             return Ok(Err("This assignment was stopped.".to_owned()));
         }
-        ctx.db.execute(
-            "INSERT INTO helper_followups(task, launch, bot, instruction) VALUES (?1,?2,?3,?4)
-             ON CONFLICT(task) DO NOTHING",
-            params![task, launch, bot.id, step],
-        )?;
+        insert_for_launch(ctx.db, task, launch, &bot_id, step)?;
         let (existing, cancelled): (String, bool) = ctx.db.query_row(
             "SELECT instruction, cancelled FROM helper_followups WHERE task=?1",
             [task], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -93,7 +137,25 @@ pub(crate) fn check(
         .filter_map(|(task, key)| key.filter(|k| !live.contains(k.as_str())).map(|_| task))
         .collect();
     let ended = serde_json::to_string(&ended).map_err(|_| crate::history::StoreError)?;
-    super::write(history, |ctx| stage(ctx, core, &ended))
+    if !has_ready(history, core, &ended)? {
+        return Ok(());
+    }
+    // The probe releases the journal guard. Stage from the current rows inside the write transaction.
+    let wake_now = super::write(history, |ctx| stage_with_live(ctx, core, &ended, Some(&live)))?;
+    if wake_now {
+        super::desk::kick();
+    }
+    Ok(())
+}
+
+fn has_ready(
+    history: &History,
+    core: &str,
+    ended_tasks: &str,
+) -> Result<bool, crate::history::StoreError> {
+    let db = history.db()?;
+    let mut rows = db.prepare_cached(READY_SQL)?;
+    Ok(rows.exists(params![core, ended_tasks])?)
 }
 
 struct Ready {
@@ -113,11 +175,66 @@ fn is_review(db: &rusqlite::Connection, launch: i64) -> bool {
         .is_ok_and(|key| crate::helpers::is_review(db, &key))
 }
 
+/// Whether `bot` still has other active helpers: either another unstaged follow-up for this bot,
+/// or a live helper terminal of the same parent launch that has not answered its latest task yet.
+fn has_active_sibling_helpers(
+    db: &rusqlite::Connection,
+    core: &str,
+    bot: &str,
+    live: Option<&HashSet<&str>>,
+) -> rusqlite::Result<bool> {
+    let pending_followup: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM helper_followups WHERE bot=?1 AND outbox IS NULL AND cancelled=0)",
+        [bot],
+        |row| row.get(0),
+    )?;
+    if pending_followup {
+        return Ok(true);
+    }
+    let Some(live) = live.filter(|keys| !keys.is_empty()) else {
+        return Ok(false);
+    };
+    let mut stmt = db.prepare_cached(
+        "SELECT j.launch_key
+         FROM helpers h
+         JOIN journal j ON j.id=h.launch
+         WHERE j.core_id=?1
+           AND h.parent_key IN (
+               SELECT DISTINCT h2.parent_key
+               FROM helper_followups f2
+               JOIN helpers h2 ON h2.launch=f2.launch
+               WHERE f2.bot=?2
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM journal r
+               WHERE r.reply_for=j.launch_key AND r.kind='reply' AND trim(r.text)!=''
+                 AND r.id > coalesce((
+                     SELECT max(t.id) FROM journal t
+                     WHERE t.kind='task' AND t.core_id=j.core_id
+                       AND t.address=j.address AND t.created_ms=j.created_ms
+                       AND t.state!='not_sent'
+                 ), j.id)
+           )",
+    )?;
+    let keys = stmt
+        .query_map(params![core, bot], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(keys.iter().any(|key| live.contains(key.as_str())))
+}
+
+#[cfg(test)]
 fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
+    stage_with_live(ctx, core, ended_tasks, None).map(|_| ())
+}
+
+fn stage_with_live(
+    ctx: &Ctx<'_>,
+    core: &str,
+    ended_tasks: &str,
+    live: Option<&HashSet<&str>>,
+) -> rusqlite::Result<bool> {
     // Bound each reply to the assignment which requested it, even if the helper is reused before the sweep.
-    let mut rows = ctx
-        .db
-        .prepare_cached(include_str!("helper-followups-ready.sql"))?;
+    let mut rows = ctx.db.prepare_cached(READY_SQL)?;
     let ready = rows
         .query_map(params![core, ended_tasks], |row| {
             Ok(Ready {
@@ -132,6 +249,7 @@ fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut staged_by_bot: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     for item in ready {
         let steps = format!("Your saved next step: {}", item.instruction);
         let name = &item.name;
@@ -141,10 +259,14 @@ fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
                     .chars()
                     .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
                     .collect();
-                let opening = if item.source.as_deref() == Some(crate::helpers::STOPPED_SOURCE) {
-                    format!("Your helper {name} was stopped before it gave a final answer. Its last output is below: check it before you go on.")
-                } else {
-                    format!("Your helper {name} finished its assignment.")
+                let opening = match item.source.as_deref() {
+                    Some(crate::helpers::STOPPED_SOURCE) => {
+                        format!("Your helper {name} was stopped before it gave a final answer. Its last output is below: check it before you go on.")
+                    }
+                    Some(crate::helpers::CLOSED_SOURCE) => {
+                        format!("Your helper {name} closed without a final answer. Its last output is below: check it before you go on.")
+                    }
+                    _ => format!("Your helper {name} finished its assignment."),
                 };
                 let unverified = if is_review(ctx.db, item.launch) {
                     format!("\n\nThis review verdict is UNVERIFIED: run `swarmhub-herdr helper read {name}` in your repo before merging; trust only what that prints.")
@@ -182,13 +304,130 @@ fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
             "UPDATE helper_followups SET outbox=?2 WHERE task=?1",
             params![item.task, outbox],
         )?;
+        staged_by_bot.entry(item.bot).or_default().push(outbox);
     }
-    Ok(())
+    let mut wake_now = false;
+    for (bot, outbox_ids) in staged_by_bot {
+        if has_active_sibling_helpers(ctx.db, core, &bot, live)? {
+            let earliest: Option<i64> = ctx.db.query_row(
+                "SELECT min(o.created_ms)
+                 FROM bot_outbox o
+                 JOIN helper_followups f ON f.outbox=o.id
+                 WHERE o.bot=?1 AND o.state='pending' AND f.cancelled=0",
+                [&bot],
+                |row| row.get(0),
+            )?;
+            let anchor = earliest.unwrap_or(ctx.now);
+            let release_at = anchor
+                .saturating_add(COALESCE_MS)
+                .min(ctx.now.saturating_add(COALESCE_MS));
+            if release_at > ctx.now {
+                for id in outbox_ids {
+                    ctx.db.execute(
+                        "UPDATE bot_outbox SET retry_after_ms=max(retry_after_ms,?2)
+                         WHERE id=?1 AND state='pending'",
+                        params![id, release_at],
+                    )?;
+                }
+            } else {
+                wake_now = true;
+            }
+        } else {
+            ctx.db.execute(
+                "UPDATE bot_outbox SET retry_after_ms=0
+                 WHERE bot=?1 AND state='pending' AND retry_after_ms>0
+                   AND id IN (SELECT outbox FROM helper_followups WHERE bot=?1 AND outbox IS NOT NULL AND cancelled=0)
+                   AND id NOT IN (SELECT outbox FROM bot_outbox_busy WHERE reason!='ready')",
+                [&bot],
+            )?;
+            wake_now = true;
+        }
+    }
+    Ok(wake_now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending_assignment() -> (tempfile::TempDir, History) {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Parent','parent',1,1);
+                 INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                      (1,'parent-key','core','t1',1,'parent','task','sent','parent work',1),
+                      (2,'child-key','core','t2',2,'helper','task','sent','first assignment',2);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                      VALUES(2,'parent-key','sampler','easy','code','default');",
+            )
+            .unwrap();
+        register(&history, "parent-key", "sampler", "verify first").unwrap();
+        (scratch, history)
+    }
+
+    #[test]
+    fn a_live_unanswered_followup_can_be_checked_while_another_connection_writes() {
+        let (_scratch, history) = pending_assignment();
+        let agents = [serde_json::from_value(serde_json::json!({
+            "address": "t2",
+            "state": "live",
+            "created_ms": 2,
+            "labels": {"swarmhub.launch": "child-key"},
+        }))
+        .unwrap()];
+        history
+            .db()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        let mut writer = crate::history::connection(history.file()).unwrap();
+        let tx = writer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+             VALUES('core','child-key','helper','reply','received','DONE',3)",
+            [],
+        )
+        .unwrap();
+
+        let snapshot = pending(&history).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        check(&history, "core", &agents, snapshot.clone()).unwrap();
+        assert_eq!(pending(&history).unwrap(), snapshot);
+
+        tx.commit().unwrap();
+        check(&history, "core", &agents, snapshot).unwrap();
+        assert!(pending(&history).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stale_readiness_hit_cannot_stage_a_duplicate_followup() {
+        let (_scratch, history) = pending_assignment();
+        let snapshot = pending(&history).unwrap();
+        let ended = "[2]";
+        assert!(has_ready(&history, "core", ended).unwrap());
+
+        // Another sweep stages the ended assignment after our probe and before our write.
+        check(&history, "core", &[], snapshot).unwrap();
+        super::super::write(&history, |ctx| stage(ctx, "core", ended)).unwrap();
+
+        let (count, text): (i64, String) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*), coalesce(max(text),'') FROM bot_outbox WHERE bot='owner'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(text.contains("closed without a saved answer") && text.contains("verify first"));
+    }
 
     #[test]
     fn followups_stay_with_their_assignment_and_resume_only_once() {
@@ -387,5 +626,193 @@ mod tests {
             "{}", rows[3]
         );
         assert!(pending(&history).unwrap().is_empty());
+    }
+
+    #[test]
+    fn shared_validation_insert_and_cancel_cleanup_work_for_atomic_after() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Parent','parent',1,1);
+                 INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                      (1,'parent-key','core','t1',1,'parent','task','sent','parent work',1),
+                      (2,'child-key','core',NULL,NULL,'helper','task','pending','pending assignment',2);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                      VALUES(2,'parent-key','worker','easy','code','default');",
+            )
+            .unwrap();
+
+        assert!(validate_step("").is_err());
+        assert!(validate_step(&"x".repeat(2_049)).is_err());
+        assert!(validate_step("verify and merge").is_ok());
+
+        let db = history.db().unwrap();
+        assert_eq!(check_eligible(&db, "parent-key").unwrap(), Ok("owner".into()));
+        assert!(check_eligible(&db, "child-key").unwrap().is_err());
+        assert!(check_eligible(&db, "unknown-key").unwrap().is_err());
+
+        insert_for_launch(&db, 2, 2, "owner", "verify and merge").unwrap();
+        assert_eq!(recorded_receipt("worker"), "Follow-up recorded for worker. Finish your turn now and leave chat available.");
+        drop(db);
+        assert_eq!(pending(&history).unwrap(), vec![(2, None)]);
+
+        // Launch failure cleans up the pending follow-up row completely.
+        let db = history.db().unwrap();
+        cancel_for_launch(&db, 2).unwrap();
+        drop(db);
+        assert!(pending(&history).unwrap().is_empty());
+    }
+
+    #[test]
+    fn single_helper_finishing_with_no_active_siblings_wakes_immediately() {
+        let (_scratch, history) = pending_assignment();
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+                 VALUES('core','child-key','helper','reply','received','ALL DONE',100)",
+                [],
+            )
+            .unwrap();
+        let set = super::super::Settings::default();
+        let t0 = 1_000_000;
+        let live = HashSet::from(["child-key"]);
+        let wake_now = super::super::testing::at(&history, t0, &set, |ctx| {
+            stage_with_live(ctx, "core", "[]", Some(&live))
+        });
+        assert!(wake_now);
+        let (id, retry_after_ms): (i64, i64) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT id, retry_after_ms FROM bot_outbox WHERE bot='owner'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(id > 0);
+        assert_eq!(retry_after_ms, 0);
+    }
+
+    #[test]
+    fn burst_helper_completions_coalesce_while_siblings_run_and_batch_into_one_wake() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Parent','parent',1,1);
+                 INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                      (1,'parent-key','core','t1',1,'parent','task','sent','parent work',1),
+                      (2,'h1-key','core','t2',2,'helper','task','sent','part 1',2),
+                      (3,'h2-key','core','t3',3,'helper','task','sent','part 2',3),
+                      (4,'h3-key','core','t4',4,'helper','task','sent','part 3',4);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES
+                      (2,'parent-key','h1','easy','code','default'),
+                      (3,'parent-key','h2','easy','code','default'),
+                      (4,'parent-key','h3','easy','code','default');",
+            )
+            .unwrap();
+        register(&history, "parent-key", "h1", "merge h1").unwrap();
+        register(&history, "parent-key", "h2", "merge h2").unwrap();
+        register(&history, "parent-key", "h3", "merge h3").unwrap();
+
+        let set = super::super::Settings::default();
+        let t0 = 1_000_000;
+        let live = HashSet::from(["h1-key", "h2-key", "h3-key"]);
+
+        // h1 finishes at t0 while h2 and h3 are still running -> held for COALESCE_MS.
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+                 VALUES('core','h1-key','helper','reply','received','H1 DONE',10)",
+                [],
+            )
+            .unwrap();
+        let wake1 = super::super::testing::at(&history, t0, &set, |ctx| {
+            stage_with_live(ctx, "core", "[]", Some(&live))
+        });
+        assert!(!wake1);
+
+        // h2 finishes 5s later while h3 is still running -> held to the same t0 + COALESCE_MS window.
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+                 VALUES('core','h2-key','helper','reply','received','H2 DONE',15)",
+                [],
+            )
+            .unwrap();
+        let wake2 = super::super::testing::at(&history, t0 + 5_000, &set, |ctx| {
+            stage_with_live(ctx, "core", "[]", Some(&live))
+        });
+        assert!(!wake2);
+
+        let rows: Vec<(i64, i64)> = history
+            .db()
+            .unwrap()
+            .prepare("SELECT id, retry_after_ms FROM bot_outbox WHERE bot='owner' ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, t0 + COALESCE_MS);
+        assert_eq!(rows[1].1, t0 + COALESCE_MS);
+
+        // Before the window elapses, h2 is not mergeable yet; once t0 + COALESCE_MS arrives, h1 + h2 batch into one wake.
+        let db = history.db().unwrap();
+        assert!(
+            super::super::desk::mergeable_behind_at(&db, "owner", rows[0].0, t0 + 5_000)
+                .unwrap()
+                .is_empty()
+        );
+        let merged =
+            super::super::desk::mergeable_behind_at(&db, "owner", rows[0].0, t0 + COALESCE_MS)
+                .unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, rows[1].0);
+        assert!(merged[0].text.contains("H2 DONE"));
+        drop(db);
+
+        // If the last sibling (h3) finishes before the window expires, all held outcomes release immediately.
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+                 VALUES('core','h3-key','helper','reply','received','H3 DONE',18)",
+                [],
+            )
+            .unwrap();
+        let wake3 = super::super::testing::at(&history, t0 + 8_000, &set, |ctx| {
+            stage_with_live(ctx, "core", "[]", Some(&live))
+        });
+        assert!(wake3);
+        let retries: Vec<i64> = history
+            .db()
+            .unwrap()
+            .prepare("SELECT retry_after_ms FROM bot_outbox WHERE bot='owner' ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(retries, vec![0, 0, 0]);
+        let db = history.db().unwrap();
+        let merged_all =
+            super::super::desk::mergeable_behind_at(&db, "owner", rows[0].0, t0 + 8_000).unwrap();
+        assert_eq!(merged_all.len(), 2);
+        assert!(merged_all[0].text.contains("H2 DONE"));
+        assert!(merged_all[1].text.contains("H3 DONE"));
     }
 }

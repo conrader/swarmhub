@@ -23,6 +23,7 @@
 /* Begin PBXFileReference section */
 		A10000000000000000000011 /* SwarmHub.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SwarmHub.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000021 /* SwarmHubTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SwarmHubTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000071 /* SwarmHubUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SwarmHubUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -61,6 +62,7 @@
 			path = ../../Resources/Avatars;
 			sourceTree = "<group>";
 		};
+		A10000000000000000000070 /* SwarmHubUITests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = SwarmHubUITests; sourceTree = "<group>"; };
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -87,6 +89,7 @@
 			children = (
 				A10000000000000000000003 /* SwarmHub */,
 				A10000000000000000000004 /* SwarmHubTests */,
+				A10000000000000000000070 /* SwarmHubUITests */,
 				A10000000000000000000007 /* SharedAvatars */,
 				A10000000000000000000008 /* ClassicAvatars */,
 				A10000000000000000000005 /* Products */,
@@ -98,6 +101,7 @@
 			children = (
 				A10000000000000000000011 /* SwarmHub.app */,
 				A10000000000000000000021 /* SwarmHubTests.xctest */,
+				A10000000000000000000071 /* SwarmHubUITests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -151,6 +155,17 @@
 			productReference = A10000000000000000000021 /* SwarmHubTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		A10000000000000000000072 /* SwarmHubUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000000000000000000075;
+			buildPhases = (A10000000000000000000074 /* Sources */,);
+			dependencies = (A10000000000000000000026 /* SwarmHub */,);
+			fileSystemSynchronizedGroups = (A10000000000000000000070 /* SwarmHubUITests */,);
+			name = SwarmHubUITests;
+			productName = SwarmHubUITests;
+			productReference = A10000000000000000000071 /* SwarmHubUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -189,6 +204,7 @@
 			targets = (
 				A10000000000000000000010 /* SwarmHub */,
 				A10000000000000000000022 /* SwarmHubTests */,
+				A10000000000000000000072 /* SwarmHubUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -225,6 +241,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A10000000000000000000074 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -281,7 +298,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 10;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = SwarmHub;
@@ -297,7 +314,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.8.172;
 				PRODUCT_BUNDLE_IDENTIFIER = com.konrad.swarmhub.ios;
 				PRODUCT_NAME = SwarmHub;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -313,7 +330,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 10;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = SwarmHub;
@@ -329,7 +346,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.8.172;
 				PRODUCT_BUNDLE_IDENTIFIER = com.konrad.swarmhub.ios;
 				PRODUCT_NAME = SwarmHub;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -370,6 +387,26 @@
 			};
 			name = Release;
 		};
+		A10000000000000000000076 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.konrad.swarmhub.ios.uitests;
+				PRODUCT_NAME = SwarmHubUITests;
+				TEST_TARGET_NAME = SwarmHub;
+			};
+			name = Debug;
+		};
+		A10000000000000000000077 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.konrad.swarmhub.ios.uitests;
+				PRODUCT_NAME = SwarmHubUITests;
+				TEST_TARGET_NAME = SwarmHub;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -400,6 +437,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+		A10000000000000000000075 = {isa = XCConfigurationList; buildConfigurations = (A10000000000000000000076 /* Debug */, A10000000000000000000077 /* Release */,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */

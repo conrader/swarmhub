@@ -83,6 +83,7 @@ extension AppStore {
     /// requests are no longer offered once the bot has answered again, except those it made for another bot, which
     /// stay until the person answers. Flagged roles also stay available across turns and launches.
     func pendingHerdrBots(for bot: Bot) -> [PendingHerdrBot] {
+        guard createsHerdrBots(bot) else { return [] }
         let key = pendingHerdrBotsKey(for: bot), generation = lookupCaches.settingsGeneration
         if let kept = lookupCaches.pendingBots[bot.id], kept.key == key, kept.generation == generation,
            kept.reviews == bot.pendingRoleReviews { return kept.value }
@@ -105,7 +106,20 @@ extension AppStore {
             hasher.combine(other.canManageBots); hasher.combine(other.isReadOnlyArchive); hasher.combine(other.isDemo)
             hasher.combine(other.sampleRole != nil)
         }
-        for row in bot.messages.suffix(60) {
+        let tail = bot.messages.suffix(60)
+        let multipartTurns = Set(tail.compactMap { row -> String? in
+            guard row.role == .assistant, row.metadata[TurnKey.part] != nil, row.metadata[TurnKey.part] != "1" else { return nil }
+            return TurnReplyText.turnID(of: row)
+        })
+        if !multipartTurns.isEmpty {
+            let earlierCount = bot.messages.count - tail.count
+            for row in bot.messages.prefix(earlierCount) where row.role == .assistant {
+                guard let id = TurnReplyText.turnID(of: row), multipartTurns.contains(id) else { continue }
+                hasher.combine(ObjectIdentifier(row)); hasher.combine(row.isStreaming); hasher.combine(row.content)
+                hasher.combine(row.presentation); hasher.combine(row.metadata)
+            }
+        }
+        for row in tail {
             hasher.combine(ObjectIdentifier(row)); hasher.combine(row.isStreaming); hasher.combine(row.content)
             hasher.combine(row.presentation); hasher.combine(row.metadata)
         }
@@ -169,24 +183,39 @@ extension AppStore {
 
     /// The person pressed Dismiss. A bot that asked for this one is told.
     func refuseHerdrBot(_ pending: PendingHerdrBot, manager: Bot) {
-        guard pendingHerdrBots(for: manager).contains(where: { $0.id == pending.id }) else { return }
+        guard !herdrReviewCreating.contains(pending.id),
+              pendingHerdrBots(for: manager).contains(where: { $0.id == pending.id }) else { return }
         dismissHerdrBot(pending, manager: manager)
         recordProposalDecision("Proposal dismissed", pending: pending, manager: manager, server: herdrServer(for: manager))
         tellHerdrAsker(of: pending, HerdrBotRelay.decision(pending.taken ? .taken(pending.request.name) : .dismissed(pending.request.name), main: manager.name))
     }
 
-    /// A new Herdr bot on the main bot's server, with the requested name, avatar and instructions. `templates` are the
-    /// server's (the caller read them; empty when it could not): a requested runtime that matches one is used,
-    /// otherwise the new bot runs like the main bot. Called when the person presses Create, or for a request the main
-    /// bot decided itself (`settleHerdrReply`).
+    /// Synchronous creation cannot confirm a sensitive role with the server.
     @discardableResult func createHerdrBot(_ pending: PendingHerdrBot, manager: Bot, templates: [HerdrClient.Template] = [],
-                                           offered: [HerdrClient.Template.Model] = [], byPerson: Bool = true, reviewedLaunch: (id: UUID, template: HerdrClient.Template)? = nil, confirmedRoleID: UUID? = nil) -> Bot? {
+                                           offered: [HerdrClient.Template.Model] = [], byPerson: Bool = true, confirmedRoleID: UUID? = nil) -> Bot? {
+        finishHerdrBot(pending, manager: manager, templates: templates, offered: offered, byPerson: byPerson,
+                       confirmedRoleID: confirmedRoleID, reviewed: nil)
+    }
+
+    /// Constructed only after the server acknowledges the guard for this ID and exact template.
+    private struct ConfirmedReview {
+        let proposal: PendingHerdrBot
+        let runtime: HerdrReviewedRuntime
+        let id: UUID
+        let binding: HerdrClient.BotAgentSettings.ReviewedRole
+    }
+
+    private func finishHerdrBot(_ pending: PendingHerdrBot, manager: Bot, templates: [HerdrClient.Template],
+                                offered: [HerdrClient.Template.Model], byPerson: Bool, confirmedRoleID: UUID?,
+                                reviewed: ConfirmedReview?) -> Bot? {
         let handled = defaults.stringArray(forKey: Self.herdrHandledRequestsKey) ?? []
         guard createsHerdrBots(manager), !handled.contains(pending.id) else { return nil }
         if hasRoleReview(for: pending, manager: manager) { return nil }
         if !byPerson, !mayCreateWithoutReview(pending, manager: manager) { return nil }
         if pending.request.reviewReason != nil {
-            guard byPerson, pendingHerdrBots(for: manager).contains(where: { $0.id == pending.id && $0.request == pending.request }) else { return nil }
+            guard byPerson, let reviewed, reviewed.proposal == pending, reviewed.runtime.server == herdrServer(for: manager),
+                  reviewed.runtime.template.supportsToolReview == true, confirmedRoleID == nil,
+                  pendingHerdrBots(for: manager).contains(pending) else { return nil }
         }
         guard !pending.taken else { dismissHerdrBot(pending, manager: manager); return nil }
         let request = pending.request, server = herdrServer(for: manager)
@@ -195,13 +224,13 @@ extension AppStore {
             return nil
         }
         let proposed = HerdrBotRequest.template(for: request.runtime, in: templates)
-        let template = reviewedLaunch?.template ?? proposed
+        let template = reviewed?.runtime.template ?? proposed
         let inherited = HerdrAgentReading.template(own: herdrTemplate(for: manager), shared: nil, in: templates).template
         let effective = template ?? inherited
-        if request.documentReadOnly == true && (effective?.supportsDocumentReview != true || confirmedRoleID == nil || reviewedLaunch != nil) { return nil }
+        if request.documentReadOnly == true && (effective?.supportsDocumentReview != true || confirmedRoleID == nil || reviewed != nil) { return nil }
         if let cents = request.sessionCapCents {
             guard cents > 0, confirmedRoleID != nil, effective?.supportsSessionCap == true,
-                  reviewedLaunch == nil else { return nil }
+                  reviewed == nil else { return nil }
         }
         if let runtime = request.runtime, HerdrRetiredProgram.named(runtime) {
             dismissHerdrBot(pending, manager: manager)
@@ -213,7 +242,8 @@ extension AppStore {
             return nil
         }
         var model = HerdrModelChoice.recommended
-        if let requested = request.model, reviewedLaunch == nil || (proposed ?? inherited)?.name == template?.name {
+        let requestedModel = reviewed == nil ? request.model : reviewed?.runtime.model
+        if let requested = requestedModel {
             if let listed = offered.first(where: { $0.id == requested }) {
                 model = listed.id
             } else if effective?.modelAgent == "OpenCode", let id = HerdrModelChoice.apiModelID(requested) {
@@ -223,10 +253,13 @@ extension AppStore {
                 return nil
             }
         }
-        let bot = Bot(id: reviewedLaunch?.id ?? confirmedRoleID ?? UUID(), name: request.name, title: "Created by \(manager.name)", persona: request.instructions.isEmpty ? Bot.defaultPersona : request.instructions, backend: .herdr)
+        let bot = Bot(id: reviewed?.id ?? confirmedRoleID ?? UUID(), name: request.name, title: "Created by \(manager.name)", persona: request.instructions.isEmpty ? Bot.defaultPersona : request.instructions, backend: .herdr)
         bot.documentReadOnly = request.documentReadOnly == true
         bot.sessionCapCents = request.sessionCapCents
-        if reviewedLaunch != nil { bot.requiresToolReview = true }
+        if let reviewed {
+            bot.requiresToolReview = true
+            bot.reviewedRole = reviewed.binding
+        }
         if request.shape != nil || request.colour != nil {
             bot.avatarMark = AvatarLook.effectiveMark(shape: request.shape, colour: request.colour, seed: bot.avatarSeed); bot.avatarMarkMigrated = false
         }
@@ -234,25 +267,70 @@ extension AppStore {
         setHerdrServer(server.id, for: bot)
         setHerdrTemplate(template?.name ?? herdrTemplate(for: manager) ?? "", for: bot)
         setHerdrModel(model, for: bot)
+        if reviewed != nil && persistenceEnabled {
+            do {
+                try writeStore()
+            } catch {
+                bots.removeAll { $0 === bot }
+                defaults.removeObject(forKey: HerdrServer.botKey(bot.id))
+                defaults.removeObject(forKey: HerdrBackend.botTemplateKey(bot.id))
+                defaults.removeObject(forKey: HerdrBackend.botModelKey(bot.id))
+                lookupCaches.forgetServers()
+                presentError("Couldn’t save this reviewed role. Try again to recover the existing registration.", reason: .setup, bot: manager)
+                return nil
+            }
+        }
         plantMission(request.mission, for: bot, chief: byPerson ? nil : manager.id, reason: byPerson ? nil : request.missionReason)
         dismissHerdrBot(pending, manager: manager)
         notice(AppOnlyLine.created.render(manager.name, bot.name), in: manager)
         return bot
     }
 
-    /// Reads what the server can start, then creates the bot. A server that cannot be read still gets the bot, running
-    /// like the main bot. `byPerson`: Create was pressed, so a bot that asked for this one is told now.
-    @discardableResult func acceptHerdrBot(_ pending: PendingHerdrBot, manager: Bot, byPerson: Bool = true) async -> Bot? {
+    /// Re-read the offer the person saw. A changed runtime requires a fresh decision.
+    @discardableResult func acceptHerdrBot(_ pending: PendingHerdrBot, manager: Bot, byPerson: Bool = true,
+                                           reviewedRuntime selected: HerdrReviewedRuntime? = nil) async -> Bot? {
+        let sensitive = pending.request.reviewReason != nil
+        if sensitive && !herdrReviewCreating.insert(pending.id).inserted { return nil }
+        defer { if sensitive { herdrReviewCreating.remove(pending.id) } }
         var templates: [HerdrClient.Template] = [], offered: [HerdrClient.Template.Model] = []
         let server = herdrServer(for: manager)
         var confirmedRoleID: UUID?
+        var reviewed: ConfirmedReview?
         let readOnly = pending.request.documentReadOnly == true
         let cap = pending.request.sessionCapCents
-        let flagged = pending.request.reviewReason != nil
-        if flagged {
-            guard byPerson, pendingHerdrBots(for: manager).contains(where: { $0.id == pending.id && $0.request == pending.request }) else { return nil }
-        }
-        if readOnly || cap != nil || pending.request.runtime != nil || pending.request.model != nil {
+        if sensitive {
+            guard byPerson, !pending.taken, pendingHerdrBots(for: manager).contains(pending) else { return nil }
+            do {
+                guard let selected, selected.server == server,
+                      let current = reviewedRuntime(for: pending.request, manager: manager, in: try await reviewedRuntimes(on: server)),
+                      current == selected else {
+                    throw BackendError.unavailable("The selected review runtime is unavailable or has changed. Check availability again.")
+                }
+                let client = try herdrClient(for: server)
+                if let model = current.model {
+                    offered = (try? await client.models(for: current.template)) ?? current.template.models ?? []
+                    guard offered.contains(where: { $0.id == model }) else {
+                        throw BackendError.unavailable("The workspace could not confirm the requested model on the reviewed runtime.")
+                    }
+                }
+                guard server == herdrServer(for: manager), pendingHerdrBots(for: manager).contains(pending) else { return nil }
+                // Retry a lost acknowledgement with the same bot ID.
+                let digest = SHA256.hash(data: Data(("swarmhub-reviewed-bot:" + pending.id).utf8))
+                let id = digest.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+                guard let binding = current.binding(for: id) else {
+                    throw BackendError.unavailable("The workspace could not identify the approved template command.")
+                }
+                try await client.confirmToolReview(binding)
+                guard server == herdrServer(for: manager), pendingHerdrBots(for: manager).contains(pending) else { return nil }
+                try await client.registerReviewedBot(binding, name: pending.request.name,
+                                                     agentName: HerdrBackend.agentName(botName: pending.request.name, botID: id))
+                reviewed = ConfirmedReview(proposal: pending, runtime: current, id: id, binding: binding)
+                templates = [current.template]
+            } catch {
+                presentError("Couldn’t create this sensitive role on \(server.name). \(error.localizedDescription)", reason: .setup, bot: manager)
+                return nil
+            }
+        } else if readOnly || cap != nil || pending.request.runtime != nil || pending.request.model != nil {
             do {
                 let client = try herdrClient(for: server)
                 templates = try await client.workspace().templates.filter { $0.error == nil }
@@ -262,11 +340,11 @@ extension AppStore {
                     let digest = SHA256.hash(data: Data(("swarmhub-capped-bot:" + pending.id).utf8))
                     let id = digest.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
                     if readOnly {
-                        guard !flagged, proposed?.supportsDocumentReview == true,
+                        guard proposed?.supportsDocumentReview == true,
                               try await client.enableDocumentReview(for: id).documentReadOnly == true else { throw HerdrMoveError.documentReviewUnavailable }
                     }
                     if let cap {
-                        guard cap > 0, !flagged, proposed?.supportsSessionCap == true,
+                        guard cap > 0, proposed?.supportsSessionCap == true,
                               try await client.setSessionCap(cap, for: id).sessionCapCents == cap else { throw HerdrMoveError.sessionCapUnavailable }
                     }
                     confirmedRoleID = id
@@ -286,7 +364,8 @@ extension AppStore {
             }
         }
         guard server == herdrServer(for: manager) else { return nil }
-        let bot = createHerdrBot(pending, manager: manager, templates: templates, offered: offered, byPerson: byPerson, confirmedRoleID: confirmedRoleID)
+        let bot = finishHerdrBot(pending, manager: manager, templates: templates, offered: offered, byPerson: byPerson,
+                                 confirmedRoleID: confirmedRoleID, reviewed: reviewed)
         if byPerson, let bot {
             tellHerdrAsker(of: pending, HerdrBotRelay.decision(.created(bot.name), main: manager.name))
             recordProposalDecision("Bot created", pending: pending, manager: manager, server: server)
@@ -396,7 +475,12 @@ extension AppStore {
     }
 
     private func hasRoleReview(for pending: PendingHerdrBot, manager: Bot) -> Bool {
-        manager.pendingRoleReviews.contains { saved in
+        // A replayed card can precede persistence of its review. Its source reply is authoritative.
+        if pending.request.reviewReason == nil, let source = manager.messages.last(where: { $0.id == pending.messageID }),
+           herdrRequests(in: source, of: manager).contains(where: { $0.id == pending.id && $0.request.reviewReason != nil }) {
+            return true
+        }
+        return manager.pendingRoleReviews.contains { saved in
             guard saved.request.name.caseInsensitiveCompare(pending.request.name) == .orderedSame else { return false }
             if saved.request.reviewReason != nil && pending.request.reviewReason == nil { return true }
             if saved.request.documentReadOnly == true && pending.request.documentReadOnly != true { return true }

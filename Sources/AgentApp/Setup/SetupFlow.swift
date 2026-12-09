@@ -60,7 +60,7 @@ struct SetupFlow: Equatable {
         /// This Mac is being set up, or no longer (`nil`); what the service on this Mac says about it.
         case localSetup(HerdrLocalSetup?), localReport(HerdrLocalReport?)
         /// What "Your AIs" read from the server (`nil`: it reads again), or one row of it changing.
-        case aiRows([HerdrAIRow]?), aiRow(HerdrAIRow)
+        case aiRows([HerdrAIRow]?), aiRow(HerdrAIRow), aiOfferRefreshFailed
     }
 
     private(set) var step: Step = .welcome
@@ -77,6 +77,9 @@ struct SetupFlow: Equatable {
     }
 
     mutating func selectMainProgram(_ program: HerdrProgram) {
+        guard mainPrograms.contains(where: { $0.template == program.template }) else { return }
+        explicitlySelectedMainProgram = true
+        guard mainBot.template != program.template else { return }
         mainBot.template = program.template
         mainBot.model = HerdrModelChoice.recommended
     }
@@ -97,6 +100,11 @@ struct SetupFlow: Equatable {
     private(set) var localReport: HerdrLocalReport?
     /// "Your AIs": each AI the server knows and how it stands; nil while it is read.
     private(set) var aiRows: [HerdrAIRow]?
+    private(set) var aiOfferNeedsRefresh = false
+    private var aiSessionServer: HerdrServer?
+    private var aiSessionWorkspaceRoot: String?
+    private var codexPreparation = HerdrCodexPreparation()
+    private var explicitlySelectedMainProgram = false
     var mainBot = HerdrMainBotDraft()
     /// Templates ticked on "More bots"; none to begin with, so nothing is added unasked.
     var moreBots: Set<String> = []
@@ -148,7 +156,31 @@ struct SetupFlow: Equatable {
         return usable.filter { $0.state == .signedIn } + usable.filter { $0.state != .signedIn }
     }
     /// "Your AIs" can be left: at least one AI is installed and signed in (or added where nothing can tell).
-    var aisReady: Bool { !usableAIs.isEmpty }
+    var aiMutationWorking: Bool { aiRows?.contains { $0.state == .working } == true }
+    var assignmentAIRows: [HerdrAIRow] {
+        guard herdrReady, !aiOfferNeedsRefresh, !aiMutationWorking else { return [] }
+        return usableAIs
+    }
+    var aisReady: Bool { !assignmentAIRows.isEmpty }
+
+    var grokDestination: GrokDestination? {
+        guard step == .ais, aisReady, let server = herdrServer, var offer = herdrOffer else { return nil }
+        let readyPrograms = usableAIs.compactMap { $0.template.flatMap(offer.program) }
+        offer.programs = readyPrograms
+        return GrokDestination(serverID: server.id, offer: offer, testedHost: server)
+    }
+
+    var mainPrograms: [HerdrProgram] {
+        let templates = Set(assignmentAIRows.compactMap(\.template))
+        return (herdrOffer?.programs ?? []).filter { templates.contains($0.template) }
+    }
+
+    private func assignmentProblem(for template: String) -> String? {
+        guard herdrOffer?.program(template) != nil else { return WizardCopy.programMissing }
+        guard !mainPrograms.contains(where: { $0.template == template }) else { return nil }
+        return "Check the selected AI on the Your AIs step."
+    }
+
     /// The wizard is still waiting for what a saved server offers.
     var readsSavedServer: Bool { step == .mainBot && herdrOutcome == nil }
 
@@ -158,14 +190,14 @@ struct SetupFlow: Equatable {
     /// One plain line for what the main bot still needs; nil when the step can be left.
     var mainBotProblem: String? {
         if let keptMainBot {
-            return keptMainBot.needsFirstConnection && herdrOffer?.program(mainBot.template) == nil ? WizardCopy.programMissing : nil
+            return keptMainBot.needsFirstConnection ? assignmentProblem(for: mainBot.template) : nil
         }
         let name = mainBot.trimmedName
         if name.isEmpty { return WizardCopy.nameMissing }
         if herdrBots.contains(where: { $0.name.lowercased() == name.lowercased() }) { return WizardCopy.nameTaken(name) }
-        return herdrOffer?.program(mainBot.template) == nil ? WizardCopy.programMissing : nil
+        return assignmentProblem(for: mainBot.template)
     }
-    var mainBotReady: Bool { herdrOffer != nil && mainBotProblem == nil }
+    var mainBotReady: Bool { aisReady && mainBotProblem == nil }
 
     /// "More bots": one per agent program of the server that has no bot yet and is not the main bot's own.
     var moreChoices: [HerdrProgram] {
@@ -173,7 +205,9 @@ struct SetupFlow: Equatable {
         let first = offer.programs.first?.template
         let main = keptMainBot.flatMap { $0.needsFirstConnection ? mainBot.template : ($0.template ?? first) } ?? mainBot.template
         let names = herdrBots.map { $0.name.lowercased() } + [mainBotName.lowercased()]
+        let usable = Set(mainPrograms.map(\.template))
         return offer.others(than: main, taken: Set(herdrBots.compactMap { $0.template ?? first }), names: Set(names))
+            .filter { usable.contains($0.template) }
     }
     /// The ticked programs, in the server's order.
     var moreChosen: [HerdrProgram] { moreChoices.filter { moreBots.contains($0.template) } }
@@ -204,9 +238,16 @@ struct SetupFlow: Equatable {
         switch action {
         case .pickHerdr(let kind):
             place = kind; herdr = HerdrServerDraft(kind: kind); herdrOutcome = nil; herdrTested = nil
-            localSetup = nil; localReport = nil; aiRows = nil; localMovedFrom = nil
+            localSetup = nil; localReport = nil; resetAISession(); localMovedFrom = nil
             go(.herdr)
         case .herdrTest(let outcome, let bots):
+            if case .connected(let server, _, let offer) = outcome {
+                let rootChanged = aiSessionWorkspaceRoot != nil && offer.workspaceRoot != nil
+                    && aiSessionWorkspaceRoot != offer.workspaceRoot
+                if server != aiSessionServer || rootChanged { resetAISession() }
+                aiSessionServer = server
+                if let root = offer.workspaceRoot { aiSessionWorkspaceRoot = root }
+            }
             herdrOutcome = outcome; herdrTested = herdr; herdrBots = bots
             if case .nothingHere = outcome {} else { localSetup = nil }
             guard let offer = herdrOffer, !offer.programs.isEmpty || step == .herdr || step == .ais else {
@@ -214,14 +255,17 @@ struct SetupFlow: Equatable {
                 if step != .welcome { history = [.welcome]; step = .herdr }
                 return
             }
-            mainBot.begin(offer: offer, bots: bots); moreBots = []; mainProjects = []
+            let previousMain = mainBot
+            mainBot.begin(offer: offer, bots: bots)
+            if explicitlySelectedMainProgram {
+                mainBot.template = previousMain.template
+                if offer.program(previousMain.template) == nil { mainBot.model = previousMain.model }
+            }
+            moreBots = []; mainProjects = []
         case .advance:
             if step == .herdr, herdrReady { go(.ais) }
             else if step == .ais, aisReady {
-                // The main bot starts on an AI that is signed in, unless the one chosen already is.
-                let current = usableAIs.first { $0.template == mainBot.template }
-                if let first = usableAIs.first, current == nil || (first.state == .signedIn && current?.state != .signedIn),
-                   let program = herdrOffer?.program(first.template ?? "") { selectMainProgram(program) }
+                chooseReadyMainProgram()
                 go(.mainBot)
             }
             else if step == .mainBot, mainBotReady, !moreChoices.isEmpty { moreBots.formIntersection(moreChoices.map(\.template)); go(.moreBots) }
@@ -231,7 +275,7 @@ struct SetupFlow: Equatable {
             guard canGoBack, let previous = history.popLast() else { return }
             step = previous
             // Back to where bots run undoes Connect's Test.
-            if previous == .welcome { herdrOutcome = nil; herdrTested = nil; localSetup = nil; localReport = nil; aiRows = nil }
+            if previous == .welcome { herdrOutcome = nil; herdrTested = nil; localSetup = nil; localReport = nil; resetAISession() }
         case .localSetup(let phase): localSetup = phase
         case .localReport(var report):
             if report?.port == localReport?.port {
@@ -239,10 +283,65 @@ struct SetupFlow: Equatable {
                 if report?.firstTime == nil { report?.firstTime = localReport?.firstTime }
             }
             localReport = report
-        case .aiRows(let rows): aiRows = rows
+        case .aiRows(let rows):
+            aiOfferNeedsRefresh = false
+            if let codex = rows?.first(where: \.isCodex) {
+                codexPreparation.record(needed: codex.preparationNeeded, steps: codex.preparation)
+            }
+            aiRows = rows?.map { applyingCodexPreparation(to: $0) }
+            if !explicitlySelectedMainProgram,
+               aiRows?.contains(where: { $0.template == mainBot.template && $0.needsPreparationRetry }) == true {
+                mainBot.template = ""
+                mainBot.model = HerdrModelChoice.recommended
+            }
+            if step == .mainBot {
+                if aisReady { chooseReadyMainProgram() } else { step = .ais }
+            }
+        case .aiOfferRefreshFailed:
+            aiOfferNeedsRefresh = true
+            aiRows = aiRows?.map { row in
+                guard row.state == .working else { return row }
+                var pending = row
+                pending.state = .failed("Check again to verify the result on the server.")
+                return pending
+            }
         case .aiRow(let row):
-            if let index = aiRows?.firstIndex(where: { $0.id == row.id }) { aiRows?[index] = row }
+            if let index = aiRows?.firstIndex(where: { $0.id == row.id }) {
+                if row.isCodex { codexPreparation.record(needed: row.preparationNeeded, steps: row.preparation) }
+                let refreshed = applyingCodexPreparation(to: row)
+                aiRows?[index] = refreshed
+            }
         }
+    }
+
+    private mutating func chooseReadyMainProgram() {
+        guard !explicitlySelectedMainProgram else { return }
+        let current = usableAIs.first { $0.template == mainBot.template }
+        if let first = usableAIs.first, current == nil || (first.state == .signedIn && current?.state != .signedIn),
+           let template = first.template {
+            mainBot.template = template
+            mainBot.model = HerdrModelChoice.recommended
+        }
+    }
+
+    private func applyingCodexPreparation(to row: HerdrAIRow) -> HerdrAIRow {
+        guard row.isCodex else { return row }
+        var refreshed = row
+        refreshed.preparationNeeded = codexPreparation.needed
+        refreshed.preparation = codexPreparation.steps
+        if refreshed.needsPreparationRetry && !refreshed.canAdd && !refreshed.preparationUnverified {
+            refreshed.needsWorkspaceUpdate = true
+        }
+        return refreshed
+    }
+
+    private mutating func resetAISession() {
+        aiSessionServer = nil
+        aiSessionWorkspaceRoot = nil
+        aiRows = nil
+        aiOfferNeedsRefresh = false
+        codexPreparation = HerdrCodexPreparation()
+        explicitlySelectedMainProgram = false
     }
 
     private mutating func go(_ next: Step) { history.append(step); step = next }

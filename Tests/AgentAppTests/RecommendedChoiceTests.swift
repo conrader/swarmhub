@@ -20,6 +20,32 @@ import Testing
         #expect(ChatCardParser.parse("```choices\nGo?\n- A\n- B\nrecommended: Maybe\nrecommended: 1\n```") == [.choices(prompt: "Go?", options: ["A", "B"], recommended: "A")])
         // A multiple-choice card has no recommendation: the raw line does not show.
         #expect(ChatCardParser.parse("```choices-multiple\nWhich?\n- A\n- B\nrecommended: A\n```") == [.multiChoices(prompt: "Which?", options: ["A", "B"])])
+        // Extreme integers (including Int.min) must never trap when parsing recommendation/default indices.
+        let extreme = "```choices\nPick?\n- A\n- B\nrecommended: \(Int.min)\ndefault: \(Int.min)\ndeadline: 10m\n```"
+        let parsedExtreme = ChatCardParser.parse(extreme)
+        #expect(parsedExtreme.count == 1)
+        if case .choices(_, let opts, let fallback, let recommended) = parsedExtreme[0] {
+            #expect(opts == ["A", "B"] && fallback == nil && recommended == nil)
+        } else {
+            Issue.record("Expected choices block")
+        }
+    }
+
+    @Test func groupRecommendationsResolveAuthorServerLevelWhileGatingDefaults() {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let bot = Bot(name: "Infra", backend: .herdr)
+        let group = GroupChat(name: "Ops", memberIDs: [bot.id])
+        store.bots = [bot]; store.groups = [group]
+        let server = store.herdrServer(for: bot)
+        var state = HerdrServerUpdate()
+        state.take(.answered(bridge: HerdrBridgeInfo(version: "0.2.65", api: 5, apiMin: 1, target: nil, updates: nil), core: nil))
+        let updates = SoftwareUpdateModel(servers: [server.id: state])
+        let groupTarget = ConversationActionTarget.group(groupID: group.id, botID: bot.id)
+        let directTarget = ConversationActionTarget.bot(botID: bot.id)
+        #expect(store.serverLevel(groupTarget, updates: updates) == 5)
+        #expect(ChoiceFallback.marked("Hold", serverLevel: store.serverLevel(groupTarget, updates: updates)) == "Hold")
+        #expect(!store.serverAnswersChoiceDefaults(groupTarget, updates: updates), "automatic choice defaults are disabled")
+        #expect(!store.serverAnswersChoiceDefaults(directTarget, updates: updates), "automatic choice defaults are disabled")
     }
 
     @Test func theCardMarksTheRecommendedOptionOnlyOnAServerThatKnowsIt() {

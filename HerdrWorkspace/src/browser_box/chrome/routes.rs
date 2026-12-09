@@ -36,13 +36,15 @@ fn status_of(w: &Workspace) -> Result<Value, ApiError> {
         .map(|p| json!({"mac":p.mac,"paired_ms":p.paired_ms}));
     let link = &w.browser_boxes.chrome;
     let now = link.status();
-    let addresses: Vec<String> = crate::remote_hosts()
+    let addresses: Vec<String> = crate::effective_remote_hosts_with_db(&db)
         .iter()
         .map(|host| format!("https://{host}"))
         .collect();
     Ok(json!({
         "mode": mode,
-        "bot": holder.map(|bot| bot.id),
+        "bot": holder.as_ref().map(|bot| &bot.id),
+        "bot_name": holder.as_ref().map(|bot| &bot.name),
+        "scoped_pairing": true,
         "paired": paired,
         "connected": now.connected,
         "paused": now.paused,
@@ -71,7 +73,10 @@ async fn set(State(w): State<Workspace>, Json(set): Json<SetMode>) -> Result<Res
         let holder = crate::browser_box::holder(&db, crate::browser_box::data(&w))
             .map_err(StoreError::from)?;
         if let Some(bot) = &holder {
-            set_mode(&db, &bot.id, set.mode).map_err(StoreError::from)?;
+            if mode(&db, &bot.id).map_err(StoreError::from)? != set.mode {
+                set_mode(&db, &bot.id, set.mode).map_err(StoreError::from)?;
+                w.browser_boxes.chrome.invalidate_pairing();
+            }
         }
         holder
     };
@@ -86,10 +91,35 @@ async fn set(State(w): State<Workspace>, Json(set): Json<SetMode>) -> Result<Res
     Ok(Json(status_of(&w)?).into_response())
 }
 
-/// A one-time pairing code for the extension, valid for 10 minutes; it replaces any earlier one.
-async fn code(State(w): State<Workspace>) -> Json<Value> {
-    let (code, expires_ms) = w.browser_boxes.chrome.codes.issue(crate::history::now());
-    Json(json!({"code":code,"expires_ms":expires_ms}))
+#[derive(Deserialize)]
+struct IssueCode {
+    bot: Option<String>,
+}
+
+/// The native app supplies the selected holder; existing manual clients may omit it.
+async fn code(
+    State(w): State<Workspace>, body: Option<Json<IssueCode>>,
+) -> Result<Response, ApiError> {
+    let data = crate::browser_box::data(&w);
+    let _setup = match crate::browser_box::setup::lifecycle_guard(data, false).await {
+        Ok(guard) => guard,
+        Err(why) => return Ok((StatusCode::CONFLICT, Json(json!({"error":why}))).into_response()),
+    };
+    if !crate::browser_box::enabled(data) {
+        return Ok((StatusCode::CONFLICT, Json(json!({"error":"The browser is disabled on this server."}))).into_response());
+    }
+    let db = w.history.db()?;
+    let scope = pairing::scope(&db, data).map_err(StoreError::from)?;
+    let expected = body.and_then(|Json(body)| body.bot);
+    let Some((scope, _)) = scope.filter(|(scope, _)| {
+        expected.as_ref().is_none_or(|bot| *bot == scope.bot && scope.mode == Mode::Chrome)
+    }) else {
+        return Ok((StatusCode::CONFLICT, Json(json!({"error":"The selected bot no longer holds the browser in Chrome mode."}))).into_response());
+    };
+    let link = &w.browser_boxes.chrome;
+    let (code, expires_ms) = link.codes.issue(crate::history::now(), scope);
+    link.deny_pairing();
+    Ok(Json(json!({"code":code,"expires_ms":expires_ms})).into_response())
 }
 
 #[derive(Deserialize)]
@@ -117,9 +147,12 @@ async fn answer(
 
 /// Revokes the token and closes the extension's socket.
 async fn unpair(State(w): State<Workspace>) -> Result<Json<Value>, ApiError> {
-    pairing::unpair(&*w.history.db()?).map_err(StoreError::from)?;
-    w.browser_boxes.chrome.deny_pairing();
-    w.browser_boxes.chrome.kick();
+    {
+        let db = w.history.db()?;
+        pairing::unpair(&db).map_err(StoreError::from)?;
+        w.browser_boxes.chrome.invalidate_pairing();
+        w.browser_boxes.chrome.kick();
+    }
     super::endpoint::revoke_all(&w.browser_boxes.chrome);
     eprintln!("Browser Box: Chrome unpaired");
     Ok(Json(status_of(&w)?))

@@ -4,13 +4,23 @@ import Testing
 
 // Settings: the layout table (one home for every control), and your name wherever the app says it.
 
-@Test func everySettingHasOneHomeInOnePane() {
+@Test @MainActor func everySettingHasOneHomeInOnePane() {
     // One Settings: General is what most people open it for, and each other pane is one thing. No "Advanced" behind it.
-    #expect(SettingsLayout.Pane.allCases == [.general, .ais, .servers, .vault, .updates, .whatsNew, .about])
+    #expect(SettingsLayout.Pane.allCases == [.general, .servers, .fleetNotes, .vault, .updates, .whatsNew, .about])
+    #expect(HerdrSettingsSection.Part.allCases == [.connection, .ais, .helpers, .skills, .projects])
+    #expect(SettingsLayout.home(of: "servers.ais") == .servers && SettingsLayout.home(of: "ais.localPrograms") == nil)
+    #expect(SettingsLayout.path(.servers, HerdrSettingsSection.Part.ais.rawValue) == "Settings → Servers → AIs")
+    #expect(SettingsLayout.path(.servers, HerdrSettingsSection.Part.helpers.rawValue) == "Settings → Servers → Helpers")
+    #expect(SettingsLayout.path(.fleetNotes) == "Settings → Fleet Notes")
     #expect(SettingsLayout.ids(in: .general) == [
         "you.name", "you.about", "you.timeZone", "you.location", "appearance.theme", "appearance.accent", "appearance.appIcon",
         "appearance.avatarMotion", "turnLimits.perConnection", "turnLimits.total", "notifications.master",
     ])
+    #expect(SettingsLayout.ids(in: .servers) == [
+        "servers.herdr", "servers.ais", "servers.helpers", "servers.skills", "servers.projects", "servers.grokBot",
+        "servers.helpers.defaultModels", "servers.helpers.fallbackModels", "servers.helpers.quietPeriod",
+    ])
+    #expect(SettingsLayout.ids(in: .fleetNotes) == ["fleetNotes.notes"])
     for pane in SettingsLayout.Pane.allCases { #expect(!SettingsLayout.ids(in: pane).isEmpty, "\(pane.rawValue) is reachable and not empty") }
     #expect(SettingsLayout.home(of: "servers.herdr") == .servers && SettingsLayout.home(of: "servers.projects") == .servers && SettingsLayout.home(of: "servers.grokBot") == .servers)
     #expect(Set(SettingsLayout.entries.map(\.id)).count == SettingsLayout.entries.count, "every control has exactly one home")

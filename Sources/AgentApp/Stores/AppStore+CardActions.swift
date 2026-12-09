@@ -4,7 +4,7 @@ extension DraftCard {
     static let editedPrefix = "Send this edited draft:\n"
 
     var copyText: String {
-        ([channel.map { "Channel: \($0)" }, to.map { "To: \($0)" }, subject.map { "Subject: \($0)" }]
+        ([channel.map { "Channel: \($0)" }, from.map { "From: \($0)" }, to.map { "To: \($0)" }, subject.map { "Subject: \($0)" }]
             .compactMap { $0 } + [body]).joined(separator: "\n")
     }
 
@@ -16,6 +16,24 @@ extension DraftCard {
             $0.role == .user && $0.replyToID == source.id && $0.metadata[ChoiceReply.cardKey] == key && $0.content.hasPrefix(editedPrefix)
         }.map { String($0.content.dropFirst(editedPrefix.count)) }
         return json.flatMap { try? JSONDecoder().decode(Self.self, from: Data($0.utf8)) }
+    }
+
+    /// Legacy card replies may already be queued on disk. They carry no signed email approval.
+    @MainActor static func permitsLegacyDelivery(_ row: ChatMessage, in conversation: any Conversation) -> Bool {
+        guard row.isDraftSend else { return true }
+        guard let key = row.metadata[ChoiceReply.cardKey],
+              let index = Int(key.dropFirst("draftSent.".count)),
+              let source = conversation.messages.first(where: { $0.id == row.replyToID && $0.role == .assistant }) else {
+            return false
+        }
+        guard ChoiceLifecycle.draftClosure(for: source, key: key) == nil else { return false }
+        let blocks = ChatCardParser.parseVisibleReply(source.content)
+        guard blocks.indices.contains(index), case .draft(let draft) = blocks[index], !draft.isEmail, !draft.isInbound else { return false }
+        let json = row.content.hasPrefix(editedPrefix) ? String(row.content.dropFirst(editedPrefix.count))
+            : row.metadata[ChoiceReply.quoteKey]
+        guard let json else { return row.content == "Send it" }
+        guard let decoded = try? JSONDecoder().decode(Self.self, from: Data(json.utf8)) else { return false }
+        return !decoded.isEmail && !decoded.isInbound
     }
 
     var approvedFields: String? {
@@ -53,7 +71,9 @@ extension AppStore {
     }
 
     func canSendDraft(_ source: ChatMessage, at index: Int, bot: Bot, in conversation: any Conversation) -> Bool {
-        index >= 0 && source.metadata["draftSent.\(index)"] == nil && source.role == .assistant &&
+        let key = "draftSent.\(index)"
+        return index >= 0 && source.metadata[key] == nil && ChoiceLifecycle.draftClosure(for: source, key: key) == nil &&
+            source.role == .assistant &&
             !source.isStreaming && (source.turnState == nil || source.turnState == .finished) &&
             storeRestoreOffer == nil && !bot.isReadOnlyArchive &&
             (!(conversation is GroupChat) || source.authorID == bot.id) && conversation.messages.contains { $0 === source }
@@ -85,18 +105,26 @@ extension AppStore {
     /// with several cards needs a block key to identify which one it answered.
     func choiceStatus(_ source: ChatMessage, target: ConversationActionTarget, key: String,
                       binary: Bool) -> (picked: String?, enabled: Bool) {
+        let state = choiceState(source, target: target, key: key, binary: binary)
+        return (state.picked, state.enabled)
+    }
+
+    /// Combined choice status and closure in one lookup so views don't compute closure twice per card.
+    func choiceState(_ source: ChatMessage, target: ConversationActionTarget, key: String,
+                     binary: Bool) -> (picked: String?, enabled: Bool, closed: ChoiceClosure?) {
         let picked = source.metadata[key]
-        guard picked == nil, let (bot, conversation) = actionConversation(target),
+        if picked != nil { return (picked, false, .answered) }
+        guard let (bot, conversation) = actionConversation(target),
               storeRestoreOffer == nil, !bot.isReadOnlyArchive, source.role == .assistant,
-              (!source.isStreaming && (source.turnState == nil || source.turnState == .finished)) || runningTurns.values.contains { $0.conversation === conversation && $0.botID == bot.id && $0.assistant === source && !$0.stopping && source.isStreaming },
+              (!source.isStreaming && (source.turnState == nil || source.turnState == .finished)) || runningTurns.values.contains(where: { $0.conversation === conversation && $0.botID == bot.id && $0.assistant === source && !$0.stopping && source.isStreaming }),
               !(conversation is GroupChat) || source.authorID == bot.id,
-              let index = rowPosition(of: source, in: conversation) else { return (picked, false) }
+              let index = rowPosition(of: source, in: conversation) else { return (picked, false, nil) }
 
         let later = conversation.messages.suffix(from: index + 1)
 
         for reply in later where reply.role == .user && reply.replyToID == source.id {
             if let answeredKey = reply.metadata[ChoiceReply.cardKey] {
-                if answeredKey == key { return (reply.content, false) }
+                if answeredKey == key { return (reply.content, false, ChoiceLifecycle.closure(source, key: key, messages: conversation.messages, position: index, now: now())) }
             } else if binary, !reply.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 // Older stores and composer replies link to the row, not a particular block.
                 let cards = ChatCardParser.parseVisibleReply(source.content).filter {
@@ -105,15 +133,15 @@ extension AppStore {
                     default: false
                     }
                 }
-                if cards.count <= 1 { return (reply.content, false) }
+                if cards.count <= 1 { return (reply.content, false, ChoiceLifecycle.closure(source, key: key, messages: conversation.messages, position: index, now: now())) }
             }
         }
         // A choice that no longer holds (answered elsewhere, replaced, out of date, withdrawn) takes no answer.
-        if key.hasPrefix("picked."), ChoiceLifecycle.closure(source, key: key, messages: conversation.messages, position: index,
-                                                             now: now()) != nil {
-            return (nil, false)
+        if key.hasPrefix("picked."),
+           let closed = ChoiceLifecycle.closure(source, key: key, messages: conversation.messages, position: index, now: now()) {
+            return (nil, false, closed)
         }
-        return (nil, true)
+        return (nil, true, nil)
     }
 
     /// A card action uses the target captured by its view, independent of the current chat selection.
@@ -189,22 +217,32 @@ extension AppStore {
             text = pageDecision.reply
             value = pageDecision.rawValue
         case .draft(let original):
+            guard !original.isInbound, editedDraft?.isInbound != true else { return false }
             guard canSendDraft(source, at: index, bot: bot, in: conversation) else { return false }
+            guard !original.isEmail, editedDraft?.isEmail != true else {
+                presentError("Email requires a verified sender and signed approval in the workspace.", reason: .card, bot: bot)
+                return false
+            }
             key = "draftSent.\(index)"
+            let hasOtherDraft = blocks.enumerated().contains { offset, block in
+                if case .draft = block { return offset != index }
+                return false
+            }
+            let needsQuote = conversation.messages.last !== source || hasOtherDraft || !isIdle(conversation) ||
+                hasWaitingTurn(in: conversation) || turnCapacityProblem(for: [bot]) != nil
             if let editedDraft, editedDraft != original {
                 guard let fields = editedDraft.approvedFields else { return false }
                 source.metadata["draftFields.\(index)"] = fields
                 text = DraftCard.editedPrefix + fields
                 value = "edited"
+                if needsQuote {
+                    guard let originalFields = original.approvedFields else { return false }
+                    question = originalFields
+                }
             } else {
                 text = "Send it"
                 value = "1"
-                let hasOtherDraft = blocks.enumerated().contains { offset, block in
-                    if case .draft = block { return offset != index }
-                    return false
-                }
-                if conversation.messages.last !== source || hasOtherDraft || !isIdle(conversation) ||
-                    hasWaitingTurn(in: conversation) || turnCapacityProblem(for: [bot]) != nil {
+                if needsQuote {
                     // “Send it” needs the entire selected draft when it could refer to another.
                     guard let fields = original.approvedFields else { return false }
                     question = fields

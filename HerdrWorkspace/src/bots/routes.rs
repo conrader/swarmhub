@@ -12,7 +12,7 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,6 +37,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/history", get(history))
         .route("/api/bots/fleet-policy", get(fleet_policy))
         .route("/api/bots/fleet-notes", get(fleet_notes).post(set_fleet_note))
+        .route("/api/fleet/todos", get(super::fleet_todos::route))
         .route("/api/bots/events", get(events))
         .route("/api/bots/{id}", post(update))
         .route("/api/bots/{id}/remove", post(remove))
@@ -64,6 +65,8 @@ pub(crate) fn routes() -> Router<Workspace> {
             "/api/bots/{id}/promises/{promise}/close",
             post(close_promise),
         )
+        .route("/api/bots/{id}/todos", get(bot_todos).post(create_todo))
+        .route("/api/bots/{id}/todos/{todo}", patch(update_todo))
 }
 
 type Refusal = (StatusCode, Json<Value>);
@@ -80,7 +83,7 @@ fn storage<T>(_: T) -> Refusal {
     refusal(
         StatusCode::INTERNAL_SERVER_ERROR,
         "storage",
-        "The workspace could not access its saved history. Check the workspace server.",
+        crate::HISTORY_ERROR,
     )
 }
 
@@ -122,7 +125,7 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
         view["open_exchanges"] = waiting.into();
         view["last"] = last_line(db, bot)?;
         view["warnings"] = json!(warnings.iter().filter(|w| w.bot == bot.id).collect::<Vec<_>>());
-        view["quota_fallback"] = super::quota_fallback::view(db, &bot.id).unwrap_or(Value::Null);
+        view["quota_fallback"] = super::quota_fallback::view(db, &bot.id)?.unwrap_or(Value::Null);
         listed.push(view);
     }
     Ok(json!({
@@ -197,10 +200,9 @@ fn without_notes(text: &str) -> &str {
 }
 
 async fn list(State(w): State<Workspace>) -> Response {
-    answered((|| {
-        let db = w.history.db().map_err(storage)?;
-        Ok(Json(directory(&db).map_err(storage)?).into_response())
-    })())
+    crate::history_http::read(&w.history, directory).await
+        .map(|body| Json(body).into_response())
+        .unwrap_or_else(IntoResponse::into_response)
 }
 
 async fn fleet_policy(State(w): State<Workspace>) -> Response {
@@ -324,16 +326,34 @@ fn conflict(bot: &Bot, removed: bool) -> Value {
     answer
 }
 
+async fn verify_registration(w: &Workspace, wanted: &mut Registration) -> Result<(), Refusal> {
+    if wanted.expected_tool_review {
+        let role = crate::bot_agent_settings::ReviewedRole::load(
+            &*w.history.db().map_err(storage)?, &wanted.id.to_ascii_lowercase(),
+        ).map_err(storage)?.ok_or_else(|| invalid(crate::bot_agent_settings::ROLE_UNAVAILABLE))?;
+        role.validate(w).await.map_err(|_| invalid(crate::bot_agent_settings::ROLE_UNAVAILABLE))?;
+        wanted.verified_role = Some(role);
+    }
+    Ok(())
+}
+
 async fn sync(State(w): State<Workspace>, bytes: Bytes) -> Response {
-    answered((|| {
-        let (saved, removed) = sync_bots(&w.history, &body(&bytes, SYNC_SHAPE)?)?;
+    answered(async {
+        let mut wanted: Sync = body(&bytes, SYNC_SHAPE)?;
+        if wanted.bots.len() > 200 {
+            return Err(invalid("A server takes at most 200 bots."));
+        }
+        for bot in &mut wanted.bots {
+            verify_registration(&w, bot).await?;
+        }
+        let (saved, removed) = sync_bots(&w.history, &wanted)?;
         // The removal has committed: a removed bot's browser box, network and profile go with it.
         for bot in removed {
             crate::browser_box::finish_bot_removal(w.clone(), bot);
         }
         desk::kick();
         Ok(Json(saved).into_response())
-    })())
+    }.await)
 }
 
 /// Saves the bots and answers the directory. A bot refused for a conflict (`base_revision`) is listed in
@@ -375,23 +395,36 @@ fn sync_bots(history: &crate::history::History, wanted: &Sync) -> Result<(Value,
 }
 
 async fn update(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
-    answered((|| {
-        let bot = update_bot(&w.history, id, &bytes)?;
+    answered(async {
+        let mut wanted: Registration = update_registration(id, &bytes)?;
+        verify_registration(&w, &mut wanted).await?;
+        let bot = save_update(&w.history, &wanted)?;
         desk::kick();
-        Ok(Json(json!({"bot":bot})).into_response())
-    })())
+        let mut answer = json!({"bot":bot});
+        if let Some(role) = wanted.verified_role {
+            answer["reviewed_role"] = json!(role);
+        }
+        Ok(Json(answer).into_response())
+    }.await)
 }
 
-/// Saves the fields of one bot. A conflict (`base_revision`) answers 409 with the bot as the server has it.
-fn update_bot(history: &crate::history::History, id: String, bytes: &[u8]) -> Result<Bot, Refusal> {
+fn update_registration(id: String, bytes: &[u8]) -> Result<Registration, Refusal> {
     let mut wanted: Value = body(bytes, "Send the fields of the bot that change.")?;
     if !wanted.is_object() {
         return Err(invalid("Send the fields of the bot that change."));
     }
     wanted["id"] = id.into();
-    let wanted: Registration = serde_json::from_value(wanted)
-        .map_err(|_| invalid("Send the fields of the bot that change."))?;
-    super::attempt(history, |ctx| save(ctx, &wanted))
+    serde_json::from_value(wanted).map_err(|_| invalid("Send the fields of the bot that change."))
+}
+
+#[cfg(test)]
+fn update_bot(history: &crate::history::History, id: String, bytes: &[u8]) -> Result<Bot, Refusal> {
+    save_update(history, &update_registration(id, bytes)?)
+}
+
+/// A conflict (`base_revision`) answers 409 with the bot's current settings.
+fn save_update(history: &crate::history::History, wanted: &Registration) -> Result<Bot, Refusal> {
+    super::attempt(history, |ctx| save(ctx, wanted))
         .map_err(storage)?
         .map_err(|refused| match refused {
             Refused::Conflict(current) => (StatusCode::CONFLICT, Json(conflict(&current, false))),
@@ -469,12 +502,11 @@ struct HistoryQuery {
 }
 
 async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) -> Response {
-    answered((|| {
-        let db = w.history.db().map_err(storage)?;
+    crate::history_http::read(&w.history, move |db| {
         let limit = query.limit.unwrap_or(PAGE).clamp(1, 500);
         let bot = query.bot.map(|bot| bot.to_ascii_lowercase());
         let mut items = rules::entries(
-            &db,
+            db,
             &rules::Lines {
                 bot: bot.as_deref(),
                 kind: query.kind.as_deref(),
@@ -482,8 +514,7 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
                 before: query.before,
                 limit: limit + 1,
             },
-        )
-        .map_err(storage)?;
+        )?;
         let more = items.len() > limit;
         if more {
             // The extra line is the one furthest from where the reader is.
@@ -495,19 +526,18 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
         }
         // Every bot's newest goal comes with the feed the app already reads, so the app shows a goal the
         // workspace advanced while it was closed without asking again.
-        let goals = goals::latest_all(&db).map_err(storage)?;
-        let missions = missions::latest_all(&db, crate::history::now()).map_err(storage)?;
+        let goals = goals::latest_all(db)?;
+        let missions = missions::latest_all(db, crate::history::now())?;
         let sleeping: Vec<String> = db.prepare_cached("SELECT id FROM bots WHERE sleeping AND removed_ms IS NULL")
-            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect()).map_err(storage)?;
-        let bots = super::all(&db).map_err(storage)?;
-        let fallbacks = quota_fallbacks(&db, &bots);
+            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())?;
+        let bots = super::all(db)?;
+        let fallbacks = quota_fallbacks(db, &bots)?;
         let revisions = revisions(&bots);
         // Every card's state, so the app greys out the ones that no longer hold (`card_life`).
-        let cards = super::card_life::feed(&db, crate::history::now()).map_err(storage)?;
-        Ok(Json(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
+        let cards = super::card_life::feed(db, crate::history::now())?;
+        Ok(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
                 "quota_fallbacks":fallbacks,"bot_revisions":revisions,"cards":cards}))
-            .into_response())
-    })())
+    }).await.map(|body| Json(body).into_response()).unwrap_or_else(IntoResponse::into_response)
 }
 
 /// Each bot's revision, so the app reads the directory again only after a bot was changed on the server.
@@ -516,11 +546,11 @@ fn revisions(bots: &[Bot]) -> serde_json::Map<String, Value> {
 }
 
 /// Each bot's quota fallback setting and the fallback it is on (null when none), for the feed the app polls.
-fn quota_fallbacks(db: &rusqlite::Connection, bots: &[Bot]) -> Vec<Value> {
+fn quota_fallbacks(db: &rusqlite::Connection, bots: &[Bot]) -> rusqlite::Result<Vec<Value>> {
     bots.iter()
         .map(|bot| {
-            let on = super::quota_fallback::view(db, &bot.id).unwrap_or(Value::Null);
-            json!({"bot":bot.id,"fallback":bot.fallback,"quota_fallback":on})
+            let on = super::quota_fallback::view(db, &bot.id)?.unwrap_or(Value::Null);
+            Ok(json!({"bot":bot.id,"fallback":bot.fallback,"quota_fallback":on}))
         })
         .collect()
 }
@@ -907,6 +937,89 @@ async fn close_promise(
     })())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewTodo {
+    title: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    eta: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchTodo {
+    status: String,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    eta: Option<String>,
+}
+
+async fn bot_todos(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
+    answered((|| {
+        let found = for_bot(&w, &id, |ctx, bot| super::todos::open_for_bot(ctx.db, &bot.id))?;
+        Ok(Json(json!({"todos": found})).into_response())
+    })())
+}
+
+async fn create_todo(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
+    answered((|| {
+        let wanted: NewTodo = body(
+            &bytes,
+            "Send title (required), and optionally status (queued or in_progress) and eta.",
+        )?;
+        let status = wanted.status.as_deref().unwrap_or("queued");
+        let created = for_bot(&w, &id, |ctx, bot| {
+            super::todos::create(
+                ctx.db,
+                &bot.id,
+                &wanted.title,
+                status,
+                "user",
+                wanted.eta.as_deref(),
+                ctx.now,
+            )
+        })?
+        .map_err(|why| invalid(&why))?;
+        Ok((StatusCode::CREATED, Json(json!({"todo": created}))).into_response())
+    })())
+}
+
+async fn update_todo(
+    State(w): State<Workspace>,
+    Path((id, todo)): Path<(String, i64)>,
+    bytes: Bytes,
+) -> Response {
+    answered((|| {
+        let patch: PatchTodo = body(
+            &bytes,
+            "Send status (queued, in_progress, in_review, done, failed, or dismissed), and optionally detail and eta.",
+        )?;
+        let updated = for_bot(&w, &id, |ctx, bot| {
+            super::todos::transition(
+                ctx.db,
+                &bot.id,
+                todo,
+                &patch.status,
+                patch.detail.as_deref(),
+                patch.eta.as_deref(),
+                ctx.now,
+            )
+        })?
+        .map_err(|why| invalid(&why))?
+        .ok_or_else(|| {
+            refusal(
+                StatusCode::NOT_FOUND,
+                "todo_unknown",
+                "This bot has no todo with this id.",
+            )
+        })?;
+        Ok(Json(json!({"todo": updated})).into_response())
+    })())
+}
+
 fn bounds() -> Value {
     Value::Object(
         super::BOUNDS
@@ -1258,7 +1371,7 @@ mod tests {
             "provider":"Antigravity","since_ms":1,"until_ms":5_000,"reason":"429","strikes":1});
         history.db().unwrap().execute("INSERT INTO bot_state(key,value) VALUES(?1,?2)", params![format!("quota_fallback:{}", main.id), record.to_string()]).unwrap();
         let db = history.db().unwrap();
-        let listed = quota_fallbacks(&db, &crate::bots::all(&db).unwrap());
+        let listed = quota_fallbacks(&db, &crate::bots::all(&db).unwrap()).unwrap();
         let of = |id: &str| listed.iter().find(|entry| entry["bot"] == id).cloned().unwrap();
         assert_eq!(of(&main.id), json!({"bot":main.id,"fallback":true,
             "quota_fallback":{"to":{"template":"swarmhub-codex","model":"gpt-6.2-sol"},"until":5_000,"provider":"Antigravity"}}));
@@ -1650,5 +1763,211 @@ mod tests {
         };
         assert!(testing::at(&history, 5_000, &set, |ctx| save(ctx, &again)).is_ok());
         assert_eq!(crate::bots::all(&history.db().unwrap()).unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn bot_todos_http_endpoints_and_fleet_todos_roundtrip() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_journal, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        let bot_id = bot.id.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "a".repeat(64);
+        let app = crate::workspace_router(crate::Workspace {
+            core: crate::Core(scratch.path().join("core.sock")),
+            history,
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            browser_boxes: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            port,
+            token: token.clone(),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let origin = base.clone();
+        async fn json_of(response: reqwest::Response) -> Value {
+            serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+        }
+
+        // POST /api/bots/{bot}/todos creates a user-added queued todo.
+        let created_resp = client
+            .post(format!("{base}/api/bots/{bot_id}/todos"))
+            .bearer_auth(&token)
+            .header("Origin", &origin)
+            .header("Content-Type", "application/json")
+            .body(json!({"title": "Cut v0.8.166 release", "eta": "~15m"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created_resp.status(), StatusCode::CREATED);
+        let created_json = json_of(created_resp).await;
+        let todo_id = created_json["todo"]["id"].as_i64().unwrap();
+        assert_eq!(created_json["todo"]["status"], "queued");
+        assert_eq!(created_json["todo"]["source"], "user");
+        assert_eq!(created_json["todo"]["eta"], "~15m");
+
+        // PATCH /api/bots/{bot}/todos/{id} transitions to failed with detail.
+        let failed_resp = client
+            .patch(format!("{base}/api/bots/{bot_id}/todos/{todo_id}"))
+            .bearer_auth(&token)
+            .header("Origin", &origin)
+            .header("Content-Type", "application/json")
+            .body(json!({"status": "failed", "detail": "Signing cert expired"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed_resp.status(), StatusCode::OK);
+        let failed_json = json_of(failed_resp).await;
+        assert_eq!(failed_json["todo"]["status"], "failed");
+        assert_eq!(failed_json["todo"]["detail"], "Signing cert expired");
+
+        // GET /api/fleet/todos includes the failed todo.
+        let fleet_resp = client
+            .get(format!("{base}/api/fleet/todos"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fleet_resp.status(), StatusCode::OK);
+        let fleet_json = json_of(fleet_resp).await;
+        assert_eq!(fleet_json["todos"].as_array().unwrap().len(), 1);
+        assert_eq!(fleet_json["todos"][0]["id"], todo_id);
+        assert_eq!(fleet_json["todos"][0]["status"], "failed");
+
+        // PATCH to done sets completed_ms, and PATCH unknown id returns 404.
+        let done_resp = client
+            .patch(format!("{base}/api/bots/{bot_id}/todos/{todo_id}"))
+            .bearer_auth(&token)
+            .header("Origin", &origin)
+            .header("Content-Type", "application/json")
+            .body(json!({"status": "done"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(done_resp.status(), StatusCode::OK);
+        let done_json = json_of(done_resp).await;
+        assert_eq!(done_json["todo"]["status"], "done");
+        assert!(done_json["todo"]["completed_ms"].as_i64().is_some());
+
+        let missing_resp = client
+            .patch(format!("{base}/api/bots/{bot_id}/todos/999999"))
+            .bearer_auth(&token)
+            .header("Origin", &origin)
+            .header("Content-Type", "application/json")
+            .body(json!({"status": "dismissed"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bot_todo_cli_commands_execute_end_to_end() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_journal, history) = testing::journal(&["Jarvis"]);
+        let key = testing::session(&history, "Jarvis", "t1");
+        let w = crate::Workspace {
+            core: crate::Core(scratch.path().join("core.sock")),
+            history,
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            browser_boxes: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            port: 0,
+            token: String::new(),
+        };
+
+        let added = crate::bots::answer(
+            &w,
+            Ok("core".into()),
+            &key,
+            crate::bots::Ask::TodoAdd {
+                title: "Verify release checksum".into(),
+                eta: Some("~5m".into()),
+                active: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(added.starts_with("#todo-"), "{added}");
+        let id: i64 = added.trim_start_matches("#todo-").parse().unwrap();
+
+        let listed = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoList)
+            .await
+            .unwrap();
+        assert!(listed.contains(&added) && listed.contains("[queued]") && listed.contains("[ETA ~5m]"), "{listed}");
+
+        let started = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoStart { id })
+            .await
+            .unwrap();
+        assert!(started.contains(&added), "{started}");
+
+        let failed = crate::bots::answer(
+            &w,
+            Ok("core".into()),
+            &key,
+            crate::bots::Ask::TodoFail {
+                id,
+                reason: "SHA mismatch".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(failed.contains("failed"), "{failed}");
+
+        let listed_failed = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoList)
+            .await
+            .unwrap();
+        assert!(listed_failed.contains("[failed]") && listed_failed.contains("SHA mismatch"), "{listed_failed}");
+
+        crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoDone { id })
+            .await
+            .unwrap();
+        let empty_list = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoList)
+            .await
+            .unwrap();
+        assert_eq!(empty_list, "No open todos.");
+
+        let second = crate::bots::answer(
+            &w,
+            Ok("core".into()),
+            &key,
+            crate::bots::Ask::TodoAdd {
+                title: "Drop me".into(),
+                eta: None,
+                active: true,
+            },
+        )
+        .await
+        .unwrap();
+        let second_id: i64 = second.trim_start_matches("#todo-").parse().unwrap();
+        crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoDismiss { id: second_id })
+            .await
+            .unwrap();
+        let empty_again = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoList)
+            .await
+            .unwrap();
+        assert_eq!(empty_again, "No open todos.");
     }
 }

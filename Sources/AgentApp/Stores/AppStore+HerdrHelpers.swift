@@ -124,6 +124,15 @@ struct HerdrAgentPresence: Equatable {
         self.nextTemplate = nextTemplate
         isActive = agent?.isStarting == true || agent?.status?.state == "working" || agent?.status?.state == "blocked"
     }
+
+    func structurallyEquals(_ other: Self) -> Bool {
+        server == other.server
+            && session == other.session
+            && isActive == other.isActive
+            && template == other.template
+            && program == other.program
+            && nextTemplate == other.nextTemplate
+    }
 }
 
 /// Helper agents of Herdr bots. A bot's agent starts them itself (`swarmhub-herdr helper start`, when the bot's
@@ -145,13 +154,32 @@ extension AppStore {
 
     // MARK: Reading them
 
+    private func activeCodingBotSets() -> (nativeWorking: Set<UUID>, unansweredDirect: Set<UUID>) {
+        if let cached = lookupCaches.activeCodingBotsCache, cached.revision == herdrHelpersRevision {
+            return (cached.nativeWorking, cached.unansweredDirect)
+        }
+        var nativeWorking: Set<UUID> = []
+        var unansweredDirect: Set<UUID> = []
+        for (parent, listing) in herdrHelpers {
+            if parent.archive == nil, herdrHelperReads[parent] != .unavailable,
+               listing.nativeThreads.contains(where: \.isWorking) {
+                nativeWorking.insert(parent.botID)
+            }
+            if listing.helpers.contains(where: { $0.isLive && $0.answered != true }) {
+                unansweredDirect.insert(parent.botID)
+            }
+        }
+        lookupCaches.activeCodingBotsCache = (herdrHelpersRevision, nativeWorking, unansweredDirect)
+        lookupCaches.activeCodingBotsBuilds += 1
+        return (nativeWorking, unansweredDirect)
+    }
+
     func hasActiveCodingAgent(_ bot: Bot) -> Bool {
         guard bot.backend == .herdr, !bot.isReadOnlyArchive else { return false }
-        let nativeWorking = herdrHelpers.contains { parent, listing in
-            parent.botID == bot.id && parent.archive == nil && herdrHelperReads[parent] != .unavailable
-                && listing.nativeThreads.contains(where: \.isWorking)
-        }
-        return nativeWorking || herdrHasUnansweredHelpers(bot) || herdrPresence(for: bot)?.isActive == true
+        let sets = activeCodingBotSets()
+        return sets.nativeWorking.contains(bot.id)
+            || sets.unansweredDirect.contains(bot.id)
+            || herdrPresence(for: bot)?.isActive == true
     }
 
     private func helperFoldsKey(for bot: Bot) -> String {
@@ -260,8 +288,11 @@ extension AppStore {
     }
 
     func herdrHasUnansweredHelpers(_ bot: Bot, parent: HerdrClient.AgentRef? = nil) -> Bool {
-        herdrHelpers.contains { key, list in
-            key.botID == bot.id && (parent == nil || list.parent == parent) && list.helpers.contains { $0.isLive && $0.answered != true }
+        if parent == nil {
+            return activeCodingBotSets().unansweredDirect.contains(bot.id)
+        }
+        return herdrHelpers.contains { key, list in
+            key.botID == bot.id && list.parent == parent && list.helpers.contains { $0.isLive && $0.answered != true }
         }
     }
 

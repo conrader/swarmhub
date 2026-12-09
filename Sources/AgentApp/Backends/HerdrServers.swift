@@ -402,6 +402,8 @@ final class HerdrTunnels: @unchecked Sendable {
     private var entries: [String: Entry] = [:]
     /// One opening at a time per server: several requests may ask at once.
     private var opening: [String: Task<Int, Error>] = [:]
+    /// One recovery at a time per server so concurrent connection drops don't thrash a fresh tunnel.
+    private var recovering: [String: (id: UUID, task: Task<Int, Error>)] = [:]
     private let isPortFree: @Sendable (Int) -> Bool
 
     init(isPortFree: @escaping @Sendable (Int) -> Bool = HerdrTunnels.isFree) {
@@ -479,6 +481,55 @@ final class HerdrTunnels: @unchecked Sendable {
         }
         guard let pending else { return port }
         defer { lock.withLock { if opening[server.id] == pending { opening[server.id] = nil } } }
+        return try await pending.value
+    }
+
+    /// Checks whether the current forward still answers; if not (e.g. a half-dead SSH tunnel after sleep/wake
+    /// that has not yet hit the ServerAlive timeout), closes the dead forward and reopens it via `ensure`.
+    /// Concurrent recovery calls for the same server coalesce onto one in-flight task.
+    func recover(_ server: HerdrServer, avoiding configuredPorts: Set<Int>) async throws -> Int {
+        try await recover(
+            server,
+            avoiding: configuredPorts,
+            isAlive: { self.isOpen(server.id) },
+            probe: { await Self.answers(port: $0) },
+            reopen: {
+                self.close(server.id)
+                return try await self.ensure(server, avoiding: configuredPorts)
+            }
+        )
+    }
+
+    func recover(
+        _ server: HerdrServer,
+        avoiding configuredPorts: Set<Int>,
+        isAlive: @escaping @Sendable () -> Bool,
+        probe: @escaping @Sendable (Int) async -> Bool,
+        reopen: @escaping @Sendable () async throws -> Int
+    ) async throws -> Int {
+        guard HerdrTunnel.forwardArguments(for: server, localPort: server.port) != nil else {
+            throw HerdrTunnel.Failure.notSSH
+        }
+        let pending: Task<Int, Error> = lock.withLock {
+            if let running = recovering[server.id] { return running.task }
+            let id = UUID()
+            let task = Task<Int, Error> {
+                defer {
+                    self.lock.withLock {
+                        if self.recovering[server.id]?.id == id { self.recovering[server.id] = nil }
+                    }
+                }
+                if let existingOpen = self.lock.withLock({ self.opening[server.id] }) {
+                    return try await existingOpen.value
+                }
+                if isAlive(), let port = self.lock.withLock({ self.forwardPorts[server.id] }), await probe(port) {
+                    return port
+                }
+                return try await reopen()
+            }
+            recovering[server.id] = (id, task)
+            return task
+        }
         return try await pending.value
     }
 
@@ -581,6 +632,7 @@ final class HerdrTunnels: @unchecked Sendable {
     static func answers(port: Int) async -> Bool {
         guard let url = URL(string: "\(HerdrServer.loopback(port: port))/") else { return false }
         var request = URLRequest(url: url, timeoutInterval: 3); request.httpMethod = "GET"
+        request.setValue("close", forHTTPHeaderField: "Connection")
         return (try? await URLSession.shared.data(for: request)) != nil
     }
 }

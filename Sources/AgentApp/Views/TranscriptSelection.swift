@@ -7,33 +7,48 @@ import SwiftUI
     weak var reader: NSView?
     private let views = NSHashTable<TranscriptTextView>.weakObjects()
     private var conversation: UUID?
+    private var historyRevision: Int?
     private var messages: [UUID] = []
     private var history: [ArchivedMessage] = []
     private var rows: [TranscriptRowID] = []
     private var order: [TranscriptRowID: Int] = [:]
+    private var indexDirty = false
     private var messageBody: (Int) -> String = { _ in "" }
     private(set) var range: TranscriptRange?
     private var endpointText: [TranscriptRowID: String] = [:]
     private var down: CGPoint?, pointer: CGPoint = .zero
     private var dragged = false
+    private var granularity: NSSelectionGranularity = .selectByCharacter
+    private var anchorSpan: (start: TranscriptRange.Point, end: TranscriptRange.Point)?
     private var activateLink: (() -> Void)?
     private var timer: Timer?
     private weak var horizontalScroll: NSScrollView?
     var tracking: Bool { down != nil }
     var holdsScroll: Bool { tracking || (hasText && reader?.window?.firstResponder === reader) }
     var hasText: Bool { range.map { $0.anchor != $0.head } ?? false }
+    var hasNativeSelection: Bool {
+        views.allObjects.contains { $0.selectedRange().length > 0 } || hasOtherNativeSelection()
+    }
 
-    func show(_ conversation: UUID, rows: [UUID], body: @escaping (Int) -> String) {
-        if self.conversation != conversation {
+    func show(_ conversation: UUID, rows: [UUID], revision: Int? = nil, body: @escaping (Int) -> String) {
+        let switched = self.conversation != conversation
+        if switched {
             clear()
             messages = []
             history = []
             self.conversation = conversation
-            indexRows()
+            historyRevision = nil
         }
         messageBody = body
-        guard messages != rows else { return }
+        if !switched, let revision, revision == historyRevision, messages.count == rows.count {
+            return
+        }
+        guard switched || messages != rows else {
+            if let revision { historyRevision = revision }
+            return
+        }
         messages = rows
+        historyRevision = revision
         indexRows()
     }
 
@@ -48,9 +63,19 @@ import SwiftUI
         index < history.count ? history[index].text : messageBody(index - history.count)
     }
 
-    private func indexRows() {
+    private func ensureIndexed() {
+        guard indexDirty else { return }
+        indexDirty = false
         rows = history.map { .history($0.dedupeKey) } + messages.map { .message($0) }
         order = Dictionary(rows.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private func indexRows() {
+        indexDirty = true
+        rows = []
+        order = [:]
+        guard range != nil else { return }
+        ensureIndexed()
         if let range, order[range.anchor.row] == nil || order[range.head.row] == nil { clear() }
         else if range != nil { repaint() }
     }
@@ -59,12 +84,21 @@ import SwiftUI
     func detach(_ view: TranscriptTextView) { views.remove(view) }
 
     func paint(_ view: TranscriptTextView) {
+        guard let range else {
+            view.highlight(nil)
+            return
+        }
+        ensureIndexed()
         let extent = NSRange(location: view.offset, length: (view.string as NSString).length)
-        let slice = view.row.flatMap { range?.slice(row: $0, extent: extent, order: order) }
+        let slice = view.row.flatMap { range.slice(row: $0, extent: extent, order: order) }
         let local = slice.map { NSRange(location: $0.location - view.offset, length: $0.length) }
         view.highlight(local)
     }
     private func repaint() { for view in views.allObjects { paint(view) } }
+
+    func cancelTracking() {
+        stopTracking()
+    }
 
     private func stopTracking() {
         timer?.invalidate()
@@ -73,10 +107,13 @@ import SwiftUI
         horizontalScroll = nil
         activateLink = nil
         dragged = false
+        granularity = .selectByCharacter
+        anchorSpan = nil
     }
 
     private func rememberEndpoints() {
         guard let range else { endpointText = [:]; return }
+        ensureIndexed()
         endpointText = endpointText.filter { $0.key == range.anchor.row || $0.key == range.head.row }
         for row in [range.anchor.row, range.head.row] where endpointText[row] == nil {
             if let index = order[row] { endpointText[row] = body(index) }
@@ -89,17 +126,32 @@ import SwiftUI
         endpointText[row] = text
         let previous = range
         range?.rebase(row: row, from: old, to: text)
+        if let span = anchorSpan, span.start.row == row || span.end.row == row {
+            var rebased = TranscriptRange(anchor: span.start, head: span.end)
+            rebased.rebase(row: row, from: old, to: text)
+            anchorSpan = (rebased.anchor, rebased.head)
+        }
         if previous?.anchor != range?.anchor || previous?.head != range?.head { repaint() }
     }
 
     func clear() {
         stopTracking()
         endpointText.removeAll()
-        if range != nil { range = nil; repaint() }
+        if range != nil {
+            range = nil
+            repaint()
+        } else {
+            for view in views.allObjects where view.selectedRange().length > 0 {
+                view.highlight(nil)
+            }
+        }
+        clearOtherNativeSelections()
     }
 
     func selectAll() {
         stopTracking()
+        clearOtherNativeSelections()
+        ensureIndexed()
         guard let first = rows.indices.first(where: { !body($0).isEmpty }),
               let last = rows.indices.last(where: { !body($0).isEmpty }) else { clear(); return }
         range = TranscriptRange(anchor: .init(row: rows[first], offset: 0), head: .init(row: rows[last], offset: body(last).utf16.count))
@@ -109,6 +161,7 @@ import SwiftUI
     }
 
     var copiedText: String {
+        ensureIndexed()
         for row in Array(endpointText.keys) {
             if let index = order[row] { rendered(row, text: body(index)) }
         }
@@ -121,7 +174,14 @@ import SwiftUI
         }.joined(separator: "\n\n")
     }
 
+    private func isBefore(_ lhs: TranscriptRange.Point, _ rhs: TranscriptRange.Point) -> Bool {
+        ensureIndexed()
+        guard let a = order[lhs.row], let b = order[rhs.row] else { return false }
+        return (a, lhs.offset) < (b, rhs.offset)
+    }
+
     private func point(in view: TranscriptTextView, at location: CGPoint) -> TranscriptRange.Point? {
+        ensureIndexed()
         guard let id = view.row, order[id] != nil else { return nil }
         let local = view.convert(location, from: nil)
         let length = (view.string as NSString).length
@@ -132,22 +192,79 @@ import SwiftUI
         return .init(row: id, offset: view.offset + index)
     }
 
+    private func span(in view: TranscriptTextView, at location: CGPoint, granularity: NSSelectionGranularity) -> (start: TranscriptRange.Point, end: TranscriptRange.Point)? {
+        ensureIndexed()
+        guard let id = view.row, order[id] != nil else { return nil }
+        let local = view.convert(location, from: nil)
+        let length = (view.string as NSString).length
+        let index: Int
+        if local.y < view.bounds.minY { index = 0 }
+        else if local.y > view.bounds.maxY { index = length }
+        else { index = min(length, view.characterIndexForInsertion(at: local)) }
+        guard granularity != .selectByCharacter, length > 0 else {
+            let p = TranscriptRange.Point(row: id, offset: view.offset + index)
+            return (p, p)
+        }
+        let clamped = min(index, length - 1)
+        let chosen = view.selectionRange(forProposedRange: NSRange(location: clamped, length: 0), granularity: granularity)
+        let start = TranscriptRange.Point(row: id, offset: view.offset + chosen.location)
+        let end = TranscriptRange.Point(row: id, offset: view.offset + NSMaxRange(chosen))
+        return (start, end)
+    }
+
     func begin(_ view: TranscriptTextView, event: NSEvent) {
         let location = event.locationInWindow
         guard let reader, let window = reader.window, view.window === window else { return }
-        let point = point(in: view, at: location)
-        let url = view.link(at: location)
+        let mode: NSSelectionGranularity = switch event.clickCount {
+        case ...1: .selectByCharacter
+        case 2: .selectByWord
+        default: .selectByParagraph
+        }
+        let initial = span(in: view, at: location, granularity: mode)
+        let url = event.clickCount == 1 ? view.link(at: location) : nil
         // A visible link can still be clicked while its row is missing from the selection index.
-        guard point != nil || url != nil else { return }
+        guard initial != nil || url != nil else { return }
         stopTracking()
+        clearOtherNativeSelections()
         window.makeFirstResponder(reader)
-        range = point.map { .init(anchor: $0, head: $0) }
+        granularity = mode
+        anchorSpan = initial
+        range = initial.map { .init(anchor: $0.start, head: $0.end) }
         rememberEndpoints()
         pointer = location
         down = location
         if let url {
             activateLink = { [open = view.openLink] in open(url) }
         }
+        repaint()
+    }
+
+    func extend(_ view: TranscriptTextView, event: NSEvent) {
+        let location = event.locationInWindow
+        guard let reader, let window = reader.window, view.window === window,
+              let current = range, hasText,
+              let head = point(in: view, at: location) else { return }
+        applyExtension(anchor: current.anchor, head: head, at: location, in: window, reader: reader)
+    }
+
+    func extend(at location: CGPoint) {
+        guard let reader, let window = reader.window,
+              let current = range, hasText,
+              let nearest = nearestView(to: location),
+              let head = point(in: nearest, at: location) else { return }
+        applyExtension(anchor: current.anchor, head: head, at: location, in: window, reader: reader)
+    }
+
+    private func applyExtension(anchor: TranscriptRange.Point, head: TranscriptRange.Point, at location: CGPoint, in window: NSWindow, reader: NSView) {
+        stopTracking()
+        clearOtherNativeSelections()
+        window.makeFirstResponder(reader)
+        granularity = .selectByCharacter
+        anchorSpan = (anchor, anchor)
+        range = TranscriptRange(anchor: anchor, head: head)
+        rememberEndpoints()
+        pointer = location
+        down = location
         repaint()
     }
 
@@ -171,6 +288,10 @@ import SwiftUI
         drag(to: location)
         let open = dragged ? nil : activateLink
         stopTracking()
+        if !hasText {
+            range = nil
+            endpointText.removeAll()
+        }
         open?()
     }
 
@@ -205,8 +326,8 @@ import SwiftUI
         updateHead()
     }
 
-    private func updateHead() {
-        guard let window = reader?.window else { return }
+    private func nearestView(to location: CGPoint) -> TranscriptTextView? {
+        guard let window = reader?.window else { return nil }
         var nearest: TranscriptTextView?
         var best = (CGFloat.infinity, CGFloat.infinity)
         for view in views.allObjects where view.window === window && !view.isHiddenOrHasHiddenAncestor {
@@ -215,16 +336,62 @@ import SwiftUI
             let visible = view.visibleRect.intersection(view.bounds)
             guard !visible.isEmpty else { continue }
             let rect = view.convert(visible, to: nil)
-            let dy = max(0, max(rect.minY - pointer.y, pointer.y - rect.maxY))
-            let dx = max(0, max(rect.minX - pointer.x, pointer.x - rect.maxX))
+            let dy = max(0, max(rect.minY - location.y, location.y - rect.maxY))
+            let dx = max(0, max(rect.minX - location.x, location.x - rect.maxX))
             if (dy, dx) < best { best = (dy, dx); nearest = view }
         }
+        return nearest
+    }
+
+    private func updateHead() {
+        let nearest = nearestView(to: pointer)
         horizontalScroll = nearest?.enclosingScrollView
-        guard let nearest, let head = point(in: nearest, at: pointer), head != range?.head else { return }
-        let changedRow = range?.head.row != head.row
-        range?.head = head
+        guard let nearest, let (targetStart, targetEnd) = span(in: nearest, at: pointer, granularity: granularity) else { return }
+        let next: TranscriptRange
+        if let anchorSpan {
+            if isBefore(targetStart, anchorSpan.start) {
+                next = TranscriptRange(anchor: anchorSpan.end, head: targetStart)
+            } else if isBefore(anchorSpan.end, targetEnd) {
+                next = TranscriptRange(anchor: anchorSpan.start, head: targetEnd)
+            } else {
+                next = TranscriptRange(anchor: anchorSpan.start, head: anchorSpan.end)
+            }
+        } else if let current = range {
+            next = TranscriptRange(anchor: current.anchor, head: targetEnd)
+        } else {
+            return
+        }
+        guard next.anchor != range?.anchor || next.head != range?.head else { return }
+        let changedRow = range?.anchor.row != next.anchor.row || range?.head.row != next.head.row
+        range = next
         if changedRow { rememberEndpoints() }
         repaint()
+    }
+
+    private func otherSelectedTexts() -> [NSText] {
+        guard let scroll = reader?.enclosingScrollView, let doc = scroll.documentView else { return [] }
+        var found: [NSText] = []
+        func visit(_ view: NSView) {
+            if let text = view as? NSText, !(text is TranscriptTextView) {
+                let editable = (text as? NSTextView)?.isEditable ?? false
+                if !editable, text.selectedRange.length > 0 {
+                    found.append(text)
+                }
+            }
+            for child in view.subviews { visit(child) }
+        }
+        visit(doc)
+        return found
+    }
+
+    private func hasOtherNativeSelection() -> Bool {
+        !otherSelectedTexts().isEmpty
+    }
+
+    private func clearOtherNativeSelections() {
+        for text in otherSelectedTexts() {
+            text.selectedRange = NSRange(location: 0, length: 0)
+        }
     }
 }
 
