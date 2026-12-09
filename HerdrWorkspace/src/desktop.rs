@@ -469,6 +469,7 @@ async fn run_box_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             // Release control before notifying so the bot's very next browser call never hits PAUSED.
             drop(control);
             if person_handed_back {
+                w.browser_boxes.cancel_page_watch(&bot);
                 let w_notify = w.clone();
                 let bot_notify = bot.clone();
                 let key_notify = key.clone();

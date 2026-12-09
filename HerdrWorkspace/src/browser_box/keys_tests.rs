@@ -839,3 +839,161 @@ fn cdp_coordinator_falls_back_on_filter_and_add_credential_user_name_errors() {
     assert!(retry_cred[0]["params"]["credential"].get("userName").is_none());
     assert_eq!(retry_cred[0]["params"]["credential"]["userHandle"], "dXNlcg==");
 }
+
+#[test]
+fn cdp_coordinator_probe_page_selection_predicates_and_target_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coord = WebAuthnCoordinator::new(dir.path().to_path_buf(), "ana".into());
+
+    // Before Target.setAutoAttach succeeds, missing target_id reports reconnecting (not TargetClosed).
+    let init = coord.on_connected();
+    let attach_id = init[0]["id"].as_u64().unwrap();
+    let (tx0, mut rx0) = tokio::sync::oneshot::channel();
+    assert!(
+        coord
+            .on_command(CoordinatorCmd::ProbePage {
+                query: PageProbeQuery {
+                    target_id: Some("T-missing".into()),
+                    ..Default::default()
+                },
+                reply: tx0,
+            })
+            .is_empty()
+    );
+    assert!(rx0.try_recv().unwrap().is_err());
+
+    // Complete setAutoAttach and attach two tabs.
+    coord.on_cdp_message(&json!({"id": attach_id, "result": {}}));
+    coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://one.example"}}
+    }));
+    coord.on_cdp_message(&json!({
+        "method": "Target.attachedToTarget",
+        "params": {"sessionId": "S2", "targetInfo": {"targetId": "T2", "type": "page", "url": "https://two.example/2fa"}}
+    }));
+
+    // Baseline probe with no target_id probes both tabs and picks the visible+focused one (S2).
+    let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+    let cmds = coord.on_command(CoordinatorCmd::ProbePage {
+        query: PageProbeQuery {
+            text_appears_lower: Some("welcome \"friend\"".into()),
+            text_gone_lower: Some("check your phone".into()),
+            ..Default::default()
+        },
+        reply: tx1,
+    });
+    assert_eq!(cmds.len(), 2);
+    let expr = cmds[0]["params"]["expression"].as_str().unwrap();
+    assert!(expr.contains("textAppears: _t.includes(\"welcome \\\"friend\\\"\")"), "{expr}");
+    assert!(expr.contains("textGonePresent: _t.includes(\"check your phone\")"), "{expr}");
+    assert!(expr.contains("timeOrigin:"), "{expr}");
+    // Strictly read-only boolean checks: never returns raw innerText!
+    assert!(!expr.contains("innerText:"), "{expr}");
+
+    coord.on_cdp_message(&json!({
+        "id": cmds[0]["id"],
+        "result": {"result": {"value": {
+            "visible": false, "focused": false,
+            "url": "https://one.example", "title": "One", "readyState": "complete",
+            "timeOrigin": "1733750000100.5",
+            "textAppears": false, "textGonePresent": false
+        }}}
+    }));
+    coord.on_cdp_message(&json!({
+        "id": cmds[1]["id"],
+        "result": {"result": {"value": {
+            "visible": true, "focused": true,
+            "url": "https://two.example/2fa", "title": "Approve", "readyState": "complete",
+            "timeOrigin": "1733750000200.25",
+            "textAppears": false, "textGonePresent": true
+        }}}
+    }));
+    let PageProbeOutcome::Tab(snap) = rx1.try_recv().unwrap().unwrap() else {
+        panic!("expected Tab snapshot");
+    };
+    assert_eq!(snap.target_id, "T2");
+    assert_eq!(snap.url, "https://two.example/2fa");
+    assert_eq!(snap.time_origin.as_deref(), Some("1733750000200.25"));
+    assert_eq!(snap.text_appears_match, Some(false));
+    assert_eq!(snap.text_gone_present, Some(true));
+
+    // tab_index=0 targets only S1 (single evaluate).
+    let (tx_idx, mut rx_idx) = tokio::sync::oneshot::channel();
+    let idx_cmds = coord.on_command(CoordinatorCmd::ProbePage {
+        query: PageProbeQuery {
+            tab_index: Some(0),
+            ..Default::default()
+        },
+        reply: tx_idx,
+    });
+    assert_eq!(idx_cmds.len(), 1);
+    assert_eq!(idx_cmds[0]["sessionId"], "S1");
+    coord.on_cdp_message(&json!({
+        "id": idx_cmds[0]["id"],
+        "result": {"result": {"value": {
+            "visible": true, "focused": false,
+            "url": "https://one.example", "title": "One", "readyState": "complete",
+            "timeOrigin": 1733750000300u64,
+            "textAppears": null, "textGonePresent": null
+        }}}
+    }));
+    let PageProbeOutcome::Tab(snap1) = rx_idx.try_recv().unwrap().unwrap() else {
+        panic!("expected S1 snapshot");
+    };
+    assert_eq!(snap1.target_id, "T1");
+    assert_eq!(snap1.time_origin.as_deref(), Some("1733750000300"));
+
+    // Transient navigation error on S2 returns Err (NOT TargetClosed).
+    let (tx_nav, mut rx_nav) = tokio::sync::oneshot::channel();
+    let nav_cmds = coord.on_command(CoordinatorCmd::ProbePage {
+        query: PageProbeQuery {
+            target_id: Some("T2".into()),
+            ..Default::default()
+        },
+        reply: tx_nav,
+    });
+    assert_eq!(nav_cmds.len(), 1);
+    coord.on_cdp_message(&json!({
+        "id": nav_cmds[0]["id"],
+        "error": {"code": -32000, "message": "Execution context was destroyed."}
+    }));
+    assert!(rx_nav.try_recv().unwrap().is_err());
+
+    // Popup S2 detaches mid-probe -> resolves immediately as TargetClosed!
+    let (tx_mid, mut rx_mid) = tokio::sync::oneshot::channel();
+    let mid_cmds = coord.on_command(CoordinatorCmd::ProbePage {
+        query: PageProbeQuery {
+            target_id: Some("T2".into()),
+            ..Default::default()
+        },
+        reply: tx_mid,
+    });
+    assert_eq!(mid_cmds.len(), 1);
+    coord.on_cdp_message(&json!({
+        "method": "Target.detachedFromTarget",
+        "params": {"sessionId": "S2"}
+    }));
+    assert_eq!(
+        rx_mid.try_recv().unwrap().unwrap(),
+        PageProbeOutcome::TargetClosed
+    );
+
+    // Subsequent probe for closed T2 returns TargetClosed immediately without sending CDP messages.
+    let (tx_after, mut rx_after) = tokio::sync::oneshot::channel();
+    assert!(
+        coord
+            .on_command(CoordinatorCmd::ProbePage {
+                query: PageProbeQuery {
+                    target_id: Some("T2".into()),
+                    ..Default::default()
+                },
+                reply: tx_after,
+            })
+            .is_empty()
+    );
+    assert_eq!(
+        rx_after.try_recv().unwrap().unwrap(),
+        PageProbeOutcome::TargetClosed
+    );
+}
