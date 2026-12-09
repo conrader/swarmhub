@@ -1,6 +1,12 @@
 import SwiftUI
 
-extension AgentInfoTab {
+protocol InspectorTabItem: Hashable {
+    var title: String { get }
+    var symbol: String { get }
+}
+
+extension AgentInfoTab: InspectorTabItem {
+    var title: String { rawValue }
     var symbol: String {
         switch self {
         case .approvals: "checkmark.shield"
@@ -13,7 +19,24 @@ extension AgentInfoTab {
         case .desktop: "macwindow"
         }
     }
+}
 
+enum GroupInfoTab: String, CaseIterable, InspectorTabItem {
+    case members, todos
+
+    var title: String {
+        switch self {
+        case .members: InspectorCopy.members
+        case .todos: AgentInfoTab.todos.rawValue
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .members: "person.2"
+        case .todos: AgentInfoTab.todos.symbol
+        }
+    }
 }
 
 extension AppStore {
@@ -88,6 +111,12 @@ extension AppStore {
             guard let self else { throw HerdrClient.Failure.invalidURL }
             return try self.herdrClient(for: server)
         }
+        session.onToggleExpand = { [weak self, server] in
+            guard let self else { return }
+            let resolvedServer = self.bots.first(where: { $0.id == bot }).map { self.herdrServer(for: $0) } ?? server
+            let botName = self.bots.first(where: { $0.id == bot })?.name ?? "Agent"
+            self.toggleExpandedBrowserBox(BrowserBoxWindowRequest(server: resolvedServer, bot: bot, botName: botName))
+        }
         session.onClosed = { [weak self, weak session] in
             guard let self, let session, self.browserBoxSessions[key] === session else { return }
             self.browserBoxSessions[key] = nil
@@ -96,8 +125,36 @@ extension AppStore {
         return session
     }
 
+    /// Expands a bot's Browser Box into the full-window overlay (ignored while its floating window is open).
+    func expandBrowserBox(_ request: BrowserBoxWindowRequest) {
+        guard !browserBoxWindows.contains(request.bot) else { return }
+        if expandedBrowserBox != request { expandedBrowserBox = request }
+    }
+
+    /// Collapses the full-window Browser Box overlay back into the Details panel.
+    func collapseBrowserBox() {
+        if expandedBrowserBox != nil { expandedBrowserBox = nil }
+    }
+
+    /// Toggles the full-window Browser Box overlay for `request`.
+    func toggleExpandedBrowserBox(_ request: BrowserBoxWindowRequest) {
+        if expandedBrowserBox == request {
+            expandedBrowserBox = nil
+        } else {
+            expandBrowserBox(request)
+        }
+    }
+
     /// Closes the connections of bots that no longer hold their server's browser, and those hidden too long.
     func dropBrowserBoxSessions(now: Date = .now) {
+        if let expanded = expandedBrowserBox {
+            let holder = browserBoxBots[expanded.server.id]
+            let stillHolds = switch holder {
+            case .bot(let id): id == expanded.bot.uuidString.lowercased()
+            case .everyBot, nil: true
+            }
+            if !stillHolds { expandedBrowserBox = nil }
+        }
         for (key, session) in browserBoxSessions {
             let holder = browserBoxBots[session.serverID]
             let stillHolds = switch holder {
@@ -120,66 +177,273 @@ extension AppStore {
     func openInfoTab(_ tab: AgentInfoTab, at width: CGFloat? = nil) { inspectorTerminal = nil; infoTab = tab; revealDetails(at: width) }
 }
 
+/// Pure, deterministic width-packing planner for the adaptive Inspector tab bar (`256pt`–`680pt`).
+struct AdaptiveTabBarPlanner {
+    struct Plan<Tab: Equatable>: Equatable {
+        let visibleTabs: [Tab]
+        let overflowTabs: [Tab]
+    }
+
+    static let trackPadding: CGFloat = 4
+    static let segmentSpacing: CGFloat = 2
+    static let moreGap: CGFloat = 6
+
+    /// Ordered candidate inline counts evaluated by `AdaptiveInfoTabBar` (`[n, n-1, ..., 2, 0]`).
+    static func candidateVisibleCounts(for tabCount: Int) -> [Int] {
+        guard tabCount > 0 else { return [] }
+        if tabCount == 1 { return [1, 0] }
+        return Array((2...tabCount).reversed()) + [0]
+    }
+
+    static func plan<Tab: Equatable>(
+        tabs: [Tab],
+        tabWidths: [CGFloat],
+        moreWidth: CGFloat,
+        availableWidth: CGFloat,
+        trackPadding: CGFloat = trackPadding,
+        segmentSpacing: CGFloat = segmentSpacing,
+        moreGap: CGFloat = moreGap
+    ) -> Plan<Tab> {
+        let n = min(tabs.count, tabWidths.count)
+        guard n > 0 else { return Plan(visibleTabs: [], overflowTabs: []) }
+        let allTabs = Array(tabs.prefix(n))
+        let widths = Array(tabWidths.prefix(n))
+
+        // 1. All-Fit Check: hide "More" completely when all tabs fit inline.
+        let totalAllTabs = widths.reduce(0, +) + segmentSpacing * CGFloat(max(0, n - 1)) + trackPadding
+        if totalAllTabs <= availableWidth {
+            return Plan(visibleTabs: allTabs, overflowTabs: [])
+        }
+
+        // 2. Partial-Fit Greedy Pack
+        let budgetForTrack = availableWidth - moreGap - moreWidth - trackPadding
+        var visible: [Tab] = []
+        var used: CGFloat = 0
+        for i in 0..<n {
+            let needed = widths[i] + (visible.isEmpty ? 0 : segmentSpacing)
+            if used + needed <= budgetForTrack {
+                visible.append(allTabs[i])
+                used += needed
+            } else {
+                break
+            }
+        }
+
+        // 3. Minimum Fallback (ultra-narrow inspector where 0–1 tabs fit)
+        if visible.count < 2 {
+            return Plan(visibleTabs: [], overflowTabs: allTabs)
+        }
+
+        // 4. Overflow Partition
+        let overflow = Array(allTabs.dropFirst(visible.count))
+        return Plan(visibleTabs: visible, overflowTabs: overflow)
+    }
+
+    /// Two-pass convenience accounting for a wider `"<SelectedTab> ⌄"` button when `selection` lands in overflow.
+    static func plan<Tab: Equatable>(
+        tabs: [Tab],
+        tabWidths: [CGFloat],
+        moreLabelWidth: CGFloat,
+        selectedOverflowWidth: CGFloat,
+        selection: Tab,
+        availableWidth: CGFloat,
+        trackPadding: CGFloat = trackPadding,
+        segmentSpacing: CGFloat = segmentSpacing,
+        moreGap: CGFloat = moreGap
+    ) -> Plan<Tab> {
+        let first = plan(
+            tabs: tabs,
+            tabWidths: tabWidths,
+            moreWidth: moreLabelWidth,
+            availableWidth: availableWidth,
+            trackPadding: trackPadding,
+            segmentSpacing: segmentSpacing,
+            moreGap: moreGap
+        )
+        guard first.overflowTabs.contains(selection), selectedOverflowWidth > moreLabelWidth else {
+            return first
+        }
+        return plan(
+            tabs: tabs,
+            tabWidths: tabWidths,
+            moreWidth: selectedOverflowWidth,
+            availableWidth: availableWidth,
+            trackPadding: trackPadding,
+            segmentSpacing: segmentSpacing,
+            moreGap: moreGap
+        )
+    }
+}
+
+/// Custom SwiftUI `Layout` for the adaptive tab bar: zero `GeometryReader` feedback loops, exact `28pt` height,
+/// compact ideal width under `.fixedSize()`, and full adaptive packing at any finite inspector width.
+private struct AdaptiveTabBarLayout: Layout {
+    static let barHeight: CGFloat = 28
+    static let compactIdealWidth: CGFloat = 240
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return CGSize(width: 0, height: Self.barHeight) }
+        if let width = proposal.width {
+            if width.isFinite {
+                return CGSize(width: width, height: Self.barHeight)
+            }
+            let measured = child.sizeThatFits(ProposedViewSize(width: .infinity, height: Self.barHeight))
+            return CGSize(width: measured.width, height: Self.barHeight)
+        }
+        let compact = child.sizeThatFits(ProposedViewSize(width: Self.compactIdealWidth, height: Self.barHeight))
+        return CGSize(width: min(compact.width, Self.compactIdealWidth), height: Self.barHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        child.place(
+            at: CGPoint(x: bounds.minX, y: bounds.midY),
+            anchor: .leading,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
+    }
+}
+
+/// Shared adaptive Inspector tab bar used by both bot `InfoPanel` and `GroupInfoPanel`.
+struct AdaptiveInfoTabBar<Tab: InspectorTabItem>: View {
+    let tabs: [Tab]
+    let selection: Tab
+    let select: (Tab) -> Void
+
+    var body: some View {
+        AdaptiveTabBarLayout {
+            ViewThatFits(in: .horizontal) {
+                ForEach(AdaptiveTabBarPlanner.candidateVisibleCounts(for: tabs.count), id: \.self) { count in
+                    candidate(visibleCount: count)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: 28)
+        .chromeProbe("details_tabs")
+        .padding(.leading, 10)
+        .padding(.trailing, 6)
+    }
+
+    @ViewBuilder
+    private func candidate(visibleCount: Int) -> some View {
+        if visibleCount == tabs.count {
+            segmentedTrack(tabs)
+                .fixedSize()
+        } else if visibleCount == 0 {
+            MoreInfoSections(tabs: tabs, selection: selection, isFullPicker: true, select: select)
+                .fixedSize()
+        } else {
+            HStack(spacing: AdaptiveTabBarPlanner.moreGap) {
+                segmentedTrack(Array(tabs.prefix(visibleCount)))
+                MoreInfoSections(tabs: Array(tabs.dropFirst(visibleCount)), selection: selection, isFullPicker: false, select: select)
+            }
+            .fixedSize()
+        }
+    }
+
+    private func segmentedTrack(_ visibleTabs: [Tab]) -> some View {
+        let trackShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return HStack(spacing: AdaptiveTabBarPlanner.segmentSpacing) {
+            ForEach(visibleTabs, id: \.self) { tab in
+                let selected = selection == tab
+                Button { select(tab) } label: {
+                    // Hidden semibold label locks width so selecting a tab never shifts siblings.
+                    ZStack {
+                        Text(tab.title)
+                            .font(.system(size: 12, weight: .semibold))
+                            .hidden()
+                        Text(tab.title)
+                            .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                    }
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .foregroundStyle(selected ? Color.primary : AppColor.secondaryText)
+                    .background {
+                        if selected {
+                            let segment = RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            segment.fill(AppColor.raised).overlay { segment.strokeBorder(AppColor.outline) }
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tab.title)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("inspector.tab.\(tab.title.lowercased())")
+            }
+        }
+        .padding(2)
+        .frame(height: 28)
+        .background(AppColor.selection, in: trackShape)
+        .overlay { trackShape.strokeBorder(AppColor.separator).allowsHitTesting(false) }
+    }
+}
+
 struct InfoTabBar: View {
     let tabs: [AgentInfoTab]
     let selection: AgentInfoTab
     let select: (AgentInfoTab) -> Void
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 6) {
-                primaryTabs
-                MoreInfoSections(tabs: Array(tabs.dropFirst(3)), selection: selection, select: select)
-            }.fixedSize()
-            MoreInfoSections(tabs: tabs, selection: selection, select: select)
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 10).padding(.trailing, 6)
-    }
-
-    private var primaryTabs: some View {
-        HStack(spacing: 2) {
-            ForEach(tabs.prefix(3), id: \.self) { tab in
-                let selected = selection == tab
-                Button { select(tab) } label: {
-                    Text(tab.rawValue).font(.system(size: 12, weight: selected ? .semibold : .medium))
-                        .lineLimit(1).padding(.horizontal, 6).padding(.vertical, 4)
-                        .foregroundStyle(selected ? Color.primary : AppColor.secondaryText)
-                        .background {
-                            if selected {
-                                let segment = RoundedRectangle(cornerRadius: 5)
-                                segment.fill(AppColor.raised).overlay { segment.strokeBorder(AppColor.outline) }
-                            }
-                        }
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                    .accessibilityLabel(tab.rawValue).accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }
-        .padding(2).background(AppColor.selection, in: RoundedRectangle(cornerRadius: 7))
-        .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(AppColor.separator) }
-
+        AdaptiveInfoTabBar(tabs: tabs, selection: selection, select: select)
     }
 }
 
-struct MoreInfoSections: View {
-    let tabs: [AgentInfoTab]
-    let selection: AgentInfoTab
-    let select: (AgentInfoTab) -> Void
+struct MoreInfoSections<Tab: InspectorTabItem>: View {
+    let tabs: [Tab]
+    let selection: Tab
+    var isFullPicker = false
+    let select: (Tab) -> Void
     @State private var open = false
+
+    private var isSelectedInOverflow: Bool { tabs.contains(selection) }
 
     var body: some View {
         if !tabs.isEmpty {
-            Button { open.toggle() } label: {
-                HStack(spacing: 3) {
-                    Text(tabs.contains(selection) ? selection.rawValue : "More")
-                    Image(systemName: "chevron.down").font(.caption2)
-                }.lineLimit(1)
+            Group {
+                if isSelectedInOverflow {
+                    let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    HoverButtonSurface { hovered in
+                        Button { open.toggle() } label: {
+                            HStack(spacing: 4) {
+                                Text(selection.title)
+                                    .font(.system(size: 12, weight: .semibold))
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                            }
+                            .foregroundStyle(Color.accentColor)
+                            .lineLimit(1)
+                            .padding(.horizontal, 9)
+                            .frame(height: 28)
+                            .background(Color.accentColor.opacity(hovered ? 0.20 : 0.14), in: shape)
+                            .overlay {
+                                shape.strokeBorder(Color.accentColor.opacity(hovered ? 0.55 : 0.38), lineWidth: 1)
+                            }
+                            .contentShape(shape)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    Button { open.toggle() } label: {
+                        HStack(spacing: 4) {
+                            Text("More")
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .lineLimit(1)
+                    }
+                    .buttonStyle(.appleSecondary)
+                }
             }
-            .buttonStyle(.appleSecondary)
-            .controlSize(.mini).fixedSize()
-            .help("Model, team, skills and media")
-            .accessibilityLabel(tabs.contains(.overview) ? "Details section" : "More Details sections")
-            .accessibilityAddTraits(tabs.contains(selection) ? .isSelected : [])
-            .accessibilityValue(tabs.contains(selection) ? selection.rawValue : "")
+            .fixedSize()
+            .help(tabs.map(\.title).joined(separator: ", "))
+            .accessibilityLabel(isFullPicker ? "Details section" : "More Details sections")
+            .accessibilityAddTraits(isSelectedInOverflow ? .isSelected : [])
+            .accessibilityValue(isSelectedInOverflow ? selection.title : "")
+            .accessibilityIdentifier("inspector.tabs.more")
             .popover(isPresented: $open, arrowEdge: .top) {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(tabs, id: \.self) { tab in
@@ -189,13 +453,13 @@ struct MoreInfoSections: View {
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: tab.symbol).frame(width: 16)
-                                Text(tab.rawValue)
+                                Text(tab.title)
                                 Spacer()
                                 if tab == selection { Image(systemName: "checkmark") }
                             }.padding(6).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityAddTraits(tab == selection ? .isSelected : [])
                     }
-                }.padding(6).frame(width: 148)
+                }.padding(6).frame(width: 156)
             }
         }
     }

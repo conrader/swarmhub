@@ -1,0 +1,29 @@
+BEGIN IMMEDIATE;
+
+CREATE TABLE IF NOT EXISTS gmail_accounts (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL DEFAULT '',
+    scopes TEXT NOT NULL DEFAULT 'readonly',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    vault_token_key TEXT NOT NULL,
+    last_history_id TEXT,
+    last_sync_ms INTEGER,
+    last_error TEXT,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gmail_bot_grants (
+    account_id TEXT NOT NULL REFERENCES gmail_accounts(id) ON DELETE CASCADE,
+    bot_name TEXT NOT NULL,
+    access TEXT NOT NULL CHECK(access IN ('none','read','read_draft')),
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY (account_id, bot_name)
+);
+
+CREATE INDEX IF NOT EXISTS gmail_bot_grants_by_bot
+    ON gmail_bot_grants(bot_name, account_id);
+
+PRAGMA user_version = 133;
+COMMIT;

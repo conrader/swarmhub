@@ -24,13 +24,7 @@ struct SettingsView: View {
                         case .servers:
                             ScrollViewReader { proxy in
                                 ScrollView {
-                                    VStack(alignment: .leading, spacing: AppleMetrics.groupSpacing) {
-                                        SettingsAccountPane(serverAIsRequest: $serverAIsRequest)
-                                        if store.herdrConfigured {
-                                            WhatsAppIntegrationSection(server: store.theHerdrServer)
-                                                .id(store.theHerdrServer)
-                                        }
-                                    }
+                                    SettingsAccountPane(serverAIsRequest: $serverAIsRequest)
                                         .padding(.horizontal, 28).padding(.vertical, 22)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .id(SettingsLayout.Pane.servers)
@@ -49,6 +43,7 @@ struct SettingsView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         case .vault: HerdrVaultSettings()
+                        case .integrations: SettingsIntegrationsPane()
                         case .updates: ScrollView { SoftwareUpdatePane().padding(.horizontal, 28).padding(.vertical, 22).frame(maxWidth: .infinity, alignment: .leading) }
                         case .whatsNew: WhatsNewPane()
                         case .about: Form { Section { UpdateCheckRow() }; SettingsAboutPane() }.formStyle(.grouped)

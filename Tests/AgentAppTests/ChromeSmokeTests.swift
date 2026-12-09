@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import AgentApp
 
@@ -196,12 +197,181 @@ private final class _NSGlassEffectLookalike: NSView {}
 }
 
 @MainActor @Test func doubleClickSmokeAimsAtBlankTopRowSpaceInEveryPane() {
-    let frames: [String: CGRect] = ["sidebar_row": CGRect(x: 0, y: 0, width: 300, height: 32), "new_bot": CGRect(x: 260, y: 4, width: 24, height: 24),
-                                    "search": CGRect(x: 230, y: 4, width: 24, height: 24), "chat_header": CGRect(x: 301, y: 0, width: 600, height: 54),
+    let frames: [String: CGRect] = ["sidebar_row": CGRect(x: 0, y: 0, width: 300, height: 36), "new_bot": CGRect(x: 260, y: 4, width: 28, height: 28),
+                                    "search": CGRect(x: 230, y: 4, width: 28, height: 28), "chat_header": CGRect(x: 301, y: 0, width: 600, height: 54),
                                     "details_header": CGRect(x: 902, y: 0, width: 330, height: 54)]
     let points = UISmokeDoubleClick.points(frames: frames, lightsMaxX: 73)
     #expect(points["sidebar_row"] == CGPoint(x: 151.5, y: 10), "between the lights and the first button, inside the title zone")
     #expect(points["chat_header"] == CGPoint(x: 861, y: 10))
     #expect(points["details_header"] == CGPoint(x: 1067, y: 10))
     #expect(UISmokeDoubleClick.points(frames: [:], lightsMaxX: nil).isEmpty)
+}
+
+// MARK: UI Architecture regression gates (docs/UI_ARCHITECTURE.md)
+
+@Test func chromeHeightParityEnforces28ptControlsAnd54ptHeaders() {
+    func r(_ x: Double, _ y: Double, _ w: Double, _ h: Double) -> [String: Double] { ["x": x, "y": y, "width": w, "height": h] }
+    let aligned: [String: Any] = [
+        "layout": [
+            "sidebar_row": r(0, 0, 236, 36),
+            "meeting_recorder": r(132, 4, 28, 28),
+            "hide_sidebar": r(166, 4, 28, 28),
+            "new_bot": r(200, 4, 28, 28),
+            "chat_header": r(236, 0, 620, 54),
+            "chat_model": r(540, 13, 110, 28),
+            "chat_mission": r(658, 13, 84, 28),
+            "chat_terminal": r(750, 13, 112, 28),
+            "chat_details": r(870, 13, 76, 28),
+            "details_header": r(856, 0, 320, 54),
+            "details_tabs": r(866, 13, 266, 28),
+            "details_close": r(1138, 13, 28, 28),
+        ]
+    ]
+    #expect(ChromeChecks.heightParity(aligned).isEmpty)
+
+    // Drifting button height (e.g. old 35pt model box or 24pt bordered recorder) must fail.
+    let driftedButton = with(["layout", "chat_model"], r(540, 10, 110, 35), in: aligned)
+    #expect(ChromeChecks.heightParity(driftedButton).contains { $0.contains("chat_model") })
+
+    let driftedHeader = with(["layout", "details_header"], r(856, 0, 320, 48), in: aligned)
+    #expect(ChromeChecks.heightParity(driftedHeader).contains { $0.contains("details_header") })
+}
+
+@MainActor @Test func renderedWorkspaceChromeHasZeroDuplicatesAndUniformHeights() async throws {
+    let app = NSApplication.shared
+    let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+    let previous = app.accessibilityAttributeValue(enhanced)
+    app.accessibilitySetValue(true, forAttribute: enhanced)
+    defer { app.accessibilitySetValue(previous ?? false, forAttribute: enhanced) }
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Atlas", title: "Lead Engineer", backend: .herdr)
+    store.bots = [bot]
+    store.selectedBot = bot
+    store.sidebarHidden = false
+    store.showInfo = true
+    store.infoTab = .overview
+    let server = store.herdrServer(for: bot)
+    let agent = HerdrClient.Agent(address: "atlas-1", name: "Atlas", state: "running", createdMs: 1, template: "claude", status: .init(state: "idle"))
+    store.herdrAgentPresence[bot.id] = HerdrAgentPresence(server: server, agent: agent)
+
+    let size = NSSize(width: 1220, height: 680)
+    let root = ContentView()
+        .environmentObject(store)
+        .defaultAppStorage(store.defaults)
+        .frame(width: size.width, height: size.height)
+    let host = NSHostingView(rootView: root)
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: true)
+    window.isReleasedWhenClosed = false
+    window.contentView = host
+    host.frame = NSRect(origin: .zero, size: size)
+    defer { window.contentView = nil; window.close() }
+
+    for _ in 0..<4 {
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+    }
+
+    // 1. Collect all visible accessibility identifiers and labels
+    var idCounts: [String: Int] = [:]
+    var labels: [String] = []
+    var visited = Set<ObjectIdentifier>()
+    func walkAX(_ node: AnyObject) {
+        guard visited.insert(ObjectIdentifier(node)).inserted else { return }
+        if (node as? ChromeProbeView) != nil { return }
+        if let id = node.accessibilityIdentifier?(), !id.isEmpty { idCounts[id, default: 0] += 1 }
+        if let label = node.accessibilityLabel?(), !label.isEmpty { labels.append(label) }
+        if let title = node.accessibilityTitle?(), !title.isEmpty { labels.append(title) }
+        for child in node.accessibilityChildren?() ?? [] { walkAX(child as AnyObject) }
+        if let view = node as? NSView {
+            for sub in view.subviews { walkAX(sub) }
+        }
+    }
+    walkAX(host)
+
+    #expect(idCounts["meeting.recorder.button"] == 1, "exactly 1 Meeting Recorder button in main window (got \(idCounts["meeting.recorder.button"] ?? 0))")
+    #expect((idCounts["chat.terminal"] ?? 0) <= 1, "at most 1 Terminal primary trigger in main window (got \(idCounts["chat.terminal"] ?? 0))")
+    #expect(idCounts["meeting.recorder.activePill"] == nil, "active-recording pill must be absent when sidebar is visible and idle")
+    #expect(idCounts["inspector.bot.edit"] == 1, "Overview identity header must host explicit Edit… button")
+    #expect(!labels.contains("Live terminals"), "bottom-left sidebar Live terminals duplicate must be removed")
+    #expect(!labels.contains("Show terminal in Details"), "bottom-right InfoPanel Terminal duplicate must be removed")
+    #expect(!labels.contains(SimpleCopy.agentSettings), "bottom-right orphaned Bot Settings gear must be removed")
+
+    // 2. Measure live ChromeProbes heights
+    var frames: [String: CGRect] = [:]
+    func walkProbes(_ view: NSView) {
+        if let probe = view as? ChromeProbeView, !probe.probeID.isEmpty, !probe.isHiddenOrHasHiddenAncestor {
+            let rect = probe.convert(probe.bounds, to: host)
+            if rect.width > 0 && rect.height > 0 { frames[probe.probeID] = rect }
+        }
+        view.subviews.forEach(walkProbes)
+    }
+    walkProbes(host)
+
+    let parityErrors = ChromeChecks.heightParity(["layout": frames.mapValues(ChromeGeometry.dict)])
+    #expect(parityErrors.isEmpty, "height parity failures: \(parityErrors) (frames: \(frames.mapValues(\.size)))")
+    if let sidebarRow = frames["sidebar_row"] {
+        #expect(abs(sidebarRow.height - 36) <= 0.5, "sidebar_row should be 36pt, got \(sidebarRow.height)")
+    }
+}
+
+@MainActor @Test func attentionCanvasHeaderMatchesStandard54ptChrome() async throws {
+    _ = NSApplication.shared
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    store.sidebarHidden = true
+    store.showOnlyAttention = true
+
+    let size = NSSize(width: 820, height: 500)
+    let root = WorkspaceActivityView(attentionOnly: true)
+        .environmentObject(store)
+        .defaultAppStorage(store.defaults)
+        .frame(width: size.width, height: size.height)
+    let host = NSHostingView(rootView: root)
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: true)
+    window.isReleasedWhenClosed = false
+    window.contentView = host
+    host.frame = NSRect(origin: .zero, size: size)
+    defer { window.contentView = nil; window.close() }
+
+    for _ in 0..<3 { host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(50)) }
+
+    var frames: [String: CGRect] = [:]
+    func walkProbes(_ view: NSView) {
+        if let probe = view as? ChromeProbeView, !probe.probeID.isEmpty, !probe.isHiddenOrHasHiddenAncestor {
+            let rect = probe.convert(probe.bounds, to: host)
+            if rect.width > 0 && rect.height > 0 { frames[probe.probeID] = rect }
+        }
+        view.subviews.forEach(walkProbes)
+    }
+    walkProbes(host)
+
+    let header = try #require(frames["chat_header"], "Needs Attention canvas must expose standard chat_header drag strip")
+    #expect(abs(header.height - 54) <= 0.5, "Needs Attention header must be 54pt, got \(header.height)")
+    let showSidebar = try #require(frames["show_sidebar"], "Needs Attention must show ShowSidebarItem when sidebar is hidden")
+    #expect(abs(showSidebar.height - 28) <= 0.5, "show_sidebar must be 28pt, got \(showSidebar.height)")
+}
+
+@Test func coreChromeFilesContainZeroLegacyBorderedButtonStyles() throws {
+    let testsDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    let repoRoot = testsDir.deletingLastPathComponent().deletingLastPathComponent()
+    let chromeFiles = [
+        "Sources/AgentApp/Views/WindowChrome.swift",
+        "Sources/AgentApp/Views/SidebarView.swift",
+        "Sources/AgentApp/Views/ChatView.swift",
+        "Sources/AgentApp/Views/GroupChatView.swift",
+        "Sources/AgentApp/Views/ComposerView.swift",
+        "Sources/AgentApp/Views/InfoPanel.swift",
+        "Sources/AgentApp/Views/InfoPanelTabs.swift",
+        "Sources/AgentApp/Views/GroupMembersView.swift",
+        "Sources/AgentApp/Views/HerdrHelperViews.swift",
+        "Sources/AgentApp/Views/NativeThreadOutput.swift",
+        "Sources/AgentApp/Views/WorkspaceTerminals.swift",
+        "Sources/AgentApp/Views/WorkspaceActivityView.swift",
+        "Sources/AgentApp/MeetingRecorder/MeetingRecorderViews.swift",
+    ]
+    for relativePath in chromeFiles {
+        let url = repoRoot.appendingPathComponent(relativePath)
+        let contents = try String(contentsOf: url, encoding: .utf8)
+        #expect(!contents.contains(".buttonStyle(.bordered)"), "\(relativePath) must not use legacy .buttonStyle(.bordered)")
+        #expect(!contents.contains(".buttonStyle(.borderedProminent)"), "\(relativePath) must not use legacy .buttonStyle(.borderedProminent)")
+    }
 }

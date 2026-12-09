@@ -155,25 +155,36 @@ enum ChromeGeometry {
 }
 
 /// Where the probed views sit (`ChromeProbe`); only views showing in the window count.
+/// Stores all live views registered under each probe ID so switching back to an earlier
+/// warm-pooled bot still resolves its currently visible chrome probe.
 @MainActor enum ChromeProbes {
     private final class Box { weak var view: NSView?; init(_ view: NSView) { self.view = view } }
-    private static var views: [String: Box] = [:]
+    private static var views: [String: [Box]] = [:]
 
-    static func register(_ view: NSView, id: String) { views[id] = Box(view) }
+    static func register(_ view: NSView, id: String) {
+        var list = (views[id] ?? []).filter { $0.view != nil && $0.view !== view }
+        list.append(Box(view))
+        views[id] = list
+    }
 
     static func frames(in window: NSWindow) -> [String: CGRect] {
-        views.compactMapValues { box in
-            guard let view = box.view, view.window === window, !view.isHiddenOrHasHiddenAncestor,
-                  let rect = ChromeGeometry.frame(of: view), rect.width > 0, rect.height > 0,
-                  rect.intersects(CGRect(origin: .zero, size: window.frame.size)) else { return nil }
-            return rect
+        var result: [String: CGRect] = [:]
+        for (id, boxes) in views {
+            for box in boxes.reversed() {
+                guard let view = box.view, view.window === window, !view.isHiddenOrHasHiddenAncestor,
+                      let rect = ChromeGeometry.frame(of: view), rect.width > 0, rect.height > 0,
+                      rect.intersects(CGRect(origin: .zero, size: window.frame.size)) else { continue }
+                result[id] = rect
+                break
+            }
         }
+        return result
     }
 }
 
 /// What a click at a point would land on: app content, our drag strip, the system's title zone, or other chrome.
 enum ChromeHit {
-    static let buttons = ["hide_sidebar", "search", "new_bot", "show_sidebar"]
+    static let buttons = ["meeting_recorder", "hide_sidebar", "search", "new_bot", "show_sidebar"]
 
     /// `chain` is the hit view's class name, then its ancestors' up to the theme frame.
     static func classify(chain: [String], inContent: Bool, yFromTop: Double, systemZone: Double) -> [String: Any] {

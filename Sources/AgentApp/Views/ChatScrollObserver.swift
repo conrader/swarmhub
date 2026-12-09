@@ -46,6 +46,10 @@ extension EnvironmentValues {
         rows[id] != nil
     }
 
+    func view(for id: UUID) -> ChatRowAnchorNSView? {
+        rows[id]
+    }
+
     func isLaidOut(_ id: UUID) -> Bool {
         guard let view = rows[id], view.window != nil, view.superview != nil else { return false }
         return !view.bounds.isEmpty
@@ -161,6 +165,14 @@ final class ChatRowAnchorNSView: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        let changed = frame.origin != newOrigin
+        super.setFrameOrigin(newOrigin)
+        if changed, let rowID, !bounds.isEmpty {
+            registry?.notifyLayout(rowID)
+        }
+    }
+
     override func setFrameSize(_ newSize: NSSize) {
         let changed = frame.size != newSize
         super.setFrameSize(newSize)
@@ -248,6 +260,8 @@ final class ChatScrollObserverNSView: NSView {
     private weak var observedClipView: NSClipView?
     private weak var observedDocView: NSView?
     nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var anchorFrameTokens: [NSObjectProtocol] = []
+    private weak var observedAnchorView: NSView?
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -255,12 +269,47 @@ final class ChatScrollObserverNSView: NSView {
     deinit {
         let center = NotificationCenter.default
         for token in tokens { center.removeObserver(token) }
+        for token in anchorFrameTokens { center.removeObserver(token) }
     }
 
     func tearDown() {
+        clearAnchorRowObservation()
         let center = NotificationCenter.default
         for token in tokens { center.removeObserver(token) }
         tokens.removeAll(keepingCapacity: false)
+    }
+
+    func observeAnchorRow(_ view: NSView?) {
+        guard view !== observedAnchorView else { return }
+        clearAnchorRowObservation()
+        guard let view else { return }
+        observedAnchorView = view
+        let center = NotificationCenter.default
+        var cursor: NSView? = view
+        var hops = 0
+        while let current = cursor, hops < 6,
+              current !== observedClipView, current !== observedDocView, current !== observedScrollView {
+            current.postsFrameChangedNotifications = true
+            anchorFrameTokens.append(center.addObserver(forName: NSView.frameDidChangeNotification, object: current, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.viewport?.scrollGeometryChanged(source: .layout)
+                }
+            })
+            cursor = current.superview
+            hops += 1
+        }
+    }
+
+    func clearAnchorRowObservation() {
+        observedAnchorView = nil
+        let center = NotificationCenter.default
+        for token in anchorFrameTokens { center.removeObserver(token) }
+        anchorFrameTokens.removeAll(keepingCapacity: true)
+    }
+
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        viewport?.compensateAnchorBeforeDraw()
     }
 
     override func viewDidMoveToSuperview() {

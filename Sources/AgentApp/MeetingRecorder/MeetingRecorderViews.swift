@@ -27,45 +27,97 @@ private struct MeetingRecorderToolbarButtonBody: View {
     }
 
     var body: some View {
-        Button {
-            showingPopover.toggle()
-        } label: {
-            HStack(spacing: 5) {
-                if recorder.isRecording {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 7, height: 7)
-                    Text(recorder.formattedElapsed)
-                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(Color.red)
-                } else {
-                    Image(systemName: badgeCount == 0 ? "waveform.circle" : "waveform.circle.fill")
-                        .font(.system(size: 12, weight: .medium))
-                    if badgeCount > 0 {
-                        Text("\(badgeCount)")
-                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+        Group {
+            if recorder.isRecording {
+                Button {
+                    showingPopover.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 7, height: 7)
+                        Text(recorder.formattedElapsed)
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Color.red)
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
+                    .background(Color.red.opacity(0.14), in: Capsule())
+                    .overlay { Capsule().strokeBorder(Color.red.opacity(0.38), lineWidth: 1) }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    showingPopover.toggle()
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: badgeCount == 0 ? "waveform.circle" : "waveform.circle.fill")
+                        if badgeCount > 0 {
+                            Text(badgeCount > 9 ? "9+" : "\(badgeCount)")
+                                .font(.system(size: 8.5, weight: .bold).monospacedDigit())
+                                .foregroundStyle(AppColor.onAccent)
+                                .padding(.horizontal, 3.5)
+                                .frame(minWidth: 13, minHeight: 13)
+                                .background(Color.accentColor, in: Capsule())
+                                .offset(x: 6, y: -5)
+                        }
                     }
                 }
+                .buttonStyle(.appleIcon(active: badgeCount > 0))
             }
-            .padding(.horizontal, recorder.isRecording ? 7 : 6)
-            .frame(height: 24)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
         .fixedSize()
         .help(recorder.isRecording ? "Recording meeting (\(recorder.formattedElapsed))" : "Meeting & Call Recorder")
         .accessibilityLabel(recorder.isRecording ? "Meeting recording active \(recorder.formattedElapsed)" : "Meeting Recorder")
         .accessibilityIdentifier("meeting.recorder.button")
+        .chromeProbe("meeting_recorder")
         .popover(isPresented: $showingPopover, arrowEdge: .bottom) {
             MeetingRecorderPopoverView(recorder: recorder, store: store)
         }
     }
 }
 
+/// Compact live red-dot timer pill shown beside `ShowSidebarItem` ONLY while actively recording with the sidebar collapsed.
+struct CollapsedSidebarRecordingPill: View {
+    @ObservedObject var recorder: MeetingRecorderController
+    let store: AppStore
+    @State private var showingPopover = false
+
+    var body: some View {
+        if recorder.isRecording {
+            Button {
+                showingPopover.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 7, height: 7)
+                    Text(recorder.formattedElapsed)
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(Color.red)
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 28)
+                .background(Color.red.opacity(0.14), in: Capsule())
+                .overlay { Capsule().strokeBorder(Color.red.opacity(0.38), lineWidth: 1) }
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help("Recording meeting (\(recorder.formattedElapsed))")
+            .accessibilityLabel("Meeting recording active \(recorder.formattedElapsed)")
+            .accessibilityIdentifier("meeting.recorder.activePill")
+            .popover(isPresented: $showingPopover, arrowEdge: .bottom) {
+                MeetingRecorderPopoverView(recorder: recorder, store: store)
+            }
+        }
+    }
+}
+
 /// Full per-recording controls popover: Start/Stop, live timer, dual-channel level meters,
 /// Mode (`Call` / `Offline`), Visibility (`Work` / `Personal`), Engine (`Local ($0)` / `deAPI`),
-/// local audio import (`.m4a`/`.caf`), Quick Voice Memo, offline/orphan recovery queue,
+/// local audio import (`.m4a`/`.caf`), offline/orphan recovery queue,
 /// recent ingested meetings (`GET /api/meetings`), and Post-Meeting Quick Actions (`Spotkanie -> Działania`).
 struct MeetingRecorderPopoverView: View {
     @ObservedObject var recorder: MeetingRecorderController
@@ -131,13 +183,6 @@ struct MeetingRecorderPopoverView: View {
             statusAndActionSection
 
             if !recorder.isRecording {
-                QuickVoiceMemoPopoverSection(
-                    voiceMemo: recorder.voiceMemo,
-                    isMeetingBusy: recorder.isBusy,
-                    targetBot: selectedTargetBot,
-                    store: store
-                )
-
                 Divider()
                 recentAndPendingSection
             }
@@ -264,7 +309,7 @@ struct MeetingRecorderPopoverView: View {
                     Label("Start Recording", systemImage: "record.circle")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.appleProminent)
                 .tint(.red)
                 .accessibilityIdentifier("meeting.recorder.start")
 
@@ -273,7 +318,7 @@ struct MeetingRecorderPopoverView: View {
                 } label: {
                     Label("Import Audio (.m4a/.caf)", systemImage: "square.and.arrow.down")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.appleSecondary)
                 .help("Import an existing .m4a, .caf, or .wav recording through the chunk/quote/upload pipeline")
                 .accessibilityIdentifier("meeting.recorder.import")
             }
@@ -286,14 +331,13 @@ struct MeetingRecorderPopoverView: View {
                     Label("Stop & Process", systemImage: "stop.circle.fill")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
+                .buttonStyle(.appleDestructive)
                 .accessibilityIdentifier("meeting.recorder.stop")
 
                 Button("Cancel") {
                     Task { await recorder.cancelRecording() }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.appleSecondary)
             }
 
         case .processing(let stage):
@@ -307,11 +351,13 @@ struct MeetingRecorderPopoverView: View {
                         Button("Upload via deAPI") {
                             Task { await recorder.confirmStagedUpload() }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.appleProminent)
+                        .controlSize(.small)
                         Button("Use Local ($0)") {
                             Task { await recorder.switchStagedUploadToLocal() }
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
                     }
                 }
                 .padding(8)
@@ -332,8 +378,8 @@ struct MeetingRecorderPopoverView: View {
                         .foregroundStyle(.green)
                     Spacer()
                     Button("Done") { recorder.dismissStatus() }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
+                        .buttonStyle(.appleGhost)
+                        .controlSize(.mini)
                 }
                 Text(receipt.wikiPath)
                     .font(.caption.monospaced())
@@ -354,7 +400,7 @@ struct MeetingRecorderPopoverView: View {
                     Label("New Recording", systemImage: "record.circle")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.appleSecondary)
             }
 
         case .failed(let message):
@@ -365,12 +411,14 @@ struct MeetingRecorderPopoverView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
                     Button("Dismiss") { recorder.dismissStatus() }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
                     if !recorder.pendingUploads.isEmpty {
                         Button("Retry Upload (\(recorder.pendingUploads.count))") {
                             Task { await recorder.retryPendingUploads() }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.appleProminent)
+                        .controlSize(.small)
                     }
                 }
             }
@@ -410,7 +458,7 @@ struct MeetingRecorderPopoverView: View {
                             .font(.caption)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.appleSecondary)
                     .controlSize(.small)
                     .disabled(selectedTargetBot == nil)
                     .accessibilityIdentifier("meeting.quickAction.\(action.rawValue)")
@@ -514,14 +562,14 @@ struct MeetingRecorderPopoverView: View {
                 Button("Retry") {
                     Task { await recorder.retryPendingUpload(id: item.id) }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.appleSecondary)
                 .controlSize(.mini)
                 .disabled(recorder.state.isBusy)
 
                 Button("Re-export") {
                     Task { await recorder.reexportPendingUpload(id: item.id) }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.appleSecondary)
                 .controlSize(.mini)
                 .disabled(recorder.state.isBusy)
 
@@ -531,7 +579,7 @@ struct MeetingRecorderPopoverView: View {
                 } label: {
                     Image(systemName: "trash")
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.appleIcon)
                 .controlSize(.mini)
                 .disabled(recorder.isPendingUploadProcessing(id: item.id))
                 .help("Delete local buffered recording")
@@ -562,7 +610,7 @@ struct MeetingRecorderPopoverView: View {
                 Button("Recover") {
                     Task { await recorder.recoverOrphanRecording(orphan) }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.appleProminent)
                 .controlSize(.mini)
                 .disabled(recorder.state.isBusy)
 
@@ -572,7 +620,7 @@ struct MeetingRecorderPopoverView: View {
                 } label: {
                     Image(systemName: "trash")
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.appleIcon)
                 .controlSize(.mini)
                 .disabled(recorder.isOrphanProcessing(orphan))
                 .help("Delete orphaned recording files")
@@ -603,7 +651,7 @@ struct MeetingRecorderPopoverView: View {
                 Button(isExpanded ? "Hide" : "Actions") {
                     expandedMeetingID = isExpanded ? nil : meeting.id
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.appleSecondary)
                 .controlSize(.mini)
             }
 
@@ -651,150 +699,7 @@ struct MeetingRecorderPopoverView: View {
     }
 }
 
-/// Isolated leaf view inside `MeetingRecorderPopoverView` for Quick Voice Memo so memo timers
-/// and mic level updates never re-render the rest of the app.
-private struct QuickVoiceMemoPopoverSection: View {
-    @ObservedObject var voiceMemo: QuickVoiceMemoController
-    let isMeetingBusy: Bool
-    let targetBot: Bot?
-    let store: AppStore?
-    @State private var deliveredNote: String? = nil
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: "mic.fill")
-                    .font(.caption)
-                    .foregroundStyle(voiceMemo.isRecording ? .red : .secondary)
-                Text("Quick Voice Memo ($0)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if voiceMemo.isRecording {
-                    Text(voiceMemo.formattedElapsed)
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.red)
-                    Button("Stop") {
-                        Task { await deliverOnStop() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .controlSize(.mini)
-                    Button("Cancel") {
-                        Task {
-                            deliveredNote = nil
-                            await voiceMemo.cancelRecording()
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                } else if case .transcribing = voiceMemo.state {
-                    ProgressView().controlSize(.mini)
-                    Text("Transcribing…").font(.caption2).foregroundStyle(.secondary)
-                } else {
-                    Button {
-                        deliveredNote = nil
-                        Task { await voiceMemo.startRecording() }
-                    } label: {
-                        Label("Voice Note", systemImage: "mic")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(isMeetingBusy || voiceMemo.isBusy)
-                    .accessibilityIdentifier("meeting.voiceMemo.start")
-                }
-            }
-
-            if voiceMemo.isRecording {
-                MeetingLevelMeterRow(label: "Mic", level: voiceMemo.micLevel, tint: .green)
-            } else if case .ready(let result) = voiceMemo.state {
-                VStack(alignment: .leading, spacing: 4) {
-                    if let transcript = result.transcript {
-                        Text(transcript)
-                            .font(.caption)
-                            .lineLimit(3)
-                    } else {
-                        Text(voiceMemo.fallbackNotice ?? "Attached voice memo (.m4a).")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let deliveredNote {
-                        Text(deliveredNote)
-                            .font(.caption2)
-                            .foregroundStyle(.green)
-                    }
-                    HStack(spacing: 6) {
-                        if let store, let targetBot {
-                            if deliveredNote == nil {
-                                Button("Insert into \(targetBot.name)") {
-                                    Task {
-                                        store.openAndFocusComposer(.bot(targetBot))
-                                        if await store.deliverVoiceMemo(result, to: targetBot, recorder: store.meetingRecorder) {
-                                            deliveredNote = "Inserted into \(targetBot.name)'s draft."
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-
-                            if let transcript = result.transcript {
-                                Button("Send") {
-                                    store.openAndFocusComposer(.bot(targetBot))
-                                    _ = store.send(
-                                        text: transcript,
-                                        attachments: [],
-                                        bot: targetBot,
-                                        conversation: targetBot,
-                                        replyToID: nil,
-                                        waitWhenFull: true
-                                    )
-                                    deliveredNote = nil
-                                    voiceMemo.dismissStatus(cleanupFiles: true)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.mini)
-                            }
-                        }
-                        Spacer()
-                        Button("Dismiss") {
-                            deliveredNote = nil
-                            voiceMemo.dismissStatus(cleanupFiles: true)
-                        }
-                        .buttonStyle(.borderless)
-                        .controlSize(.mini)
-                    }
-                }
-            } else if case .failed(let msg) = voiceMemo.state {
-                HStack {
-                    Text(msg).font(.caption2).foregroundStyle(.red).lineLimit(2)
-                    Spacer()
-                    Button("Dismiss") {
-                        deliveredNote = nil
-                        voiceMemo.dismissStatus()
-                    }
-                    .buttonStyle(.borderless)
-                    .controlSize(.mini)
-                }
-            }
-        }
-        .padding(8)
-        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private func deliverOnStop() async {
-        guard let result = await voiceMemo.stopRecording() else { return }
-        if let store, let targetBot {
-            if await store.deliverVoiceMemo(result, to: targetBot, recorder: store.meetingRecorder) {
-                deliveredNote = result.transcript != nil
-                    ? "Inserted transcript into \(targetBot.name)'s draft."
-                    : "Attached .m4a voice note to \(targetBot.name)'s draft."
-            }
-        }
-    }
-}
-
-/// Compact leaf mic button embedded in `ChatComposerHost` (`ComposerView` bottom bar) so
+/// Compact leaf mic button embedded in `ComposerView`'s secondary row (`24pt` `.small` control grammar) so
 /// voice memo timers & levels never invalidate the composer or transcript.
 struct QuickVoiceMemoComposerControl: View {
     @ObservedObject var voiceMemo: QuickVoiceMemoController
@@ -813,11 +718,12 @@ struct QuickVoiceMemoComposerControl: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "stop.circle.fill")
-                            .foregroundStyle(.red)
                         Text(voiceMemo.formattedElapsed)
-                            .font(.caption.monospacedDigit())
+                            .monospacedDigit()
                     }
                 }
+                .buttonStyle(.appleDestructive)
+                .controlSize(.small)
                 .help("Stop voice memo and insert into draft")
                 .accessibilityIdentifier("composer.voiceMemo.stop")
 
@@ -826,6 +732,8 @@ struct QuickVoiceMemoComposerControl: View {
                 } label: {
                     Image(systemName: "xmark")
                 }
+                .buttonStyle(.appleIcon)
+                .controlSize(.small)
                 .help("Cancel voice memo")
                 .accessibilityIdentifier("composer.voiceMemo.cancel")
             } else if case .transcribing = voiceMemo.state {
@@ -833,12 +741,15 @@ struct QuickVoiceMemoComposerControl: View {
                     ProgressView().controlSize(.mini)
                     Text("Transcribing…").font(.caption)
                 }
+                .frame(height: 24)
             } else {
                 Button {
                     Task { await voiceMemo.startRecording(targetBotID: targetBotID) }
                 } label: {
                     Label("Voice Note", systemImage: "mic")
                 }
+                .buttonStyle(.appleSecondary)
+                .controlSize(.small)
                 .help("Record a local $0 voice note into this draft")
                 .accessibilityIdentifier("composer.voiceMemo.start")
             }
@@ -866,13 +777,13 @@ struct QuickVoiceMemoStatusBanner: View {
                 Button("Reveal in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting(failure.result.audioURLs)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.appleSecondary)
                 .controlSize(.mini)
                 if let onRetryDeliver {
                     Button("Retry") {
                         onRetryDeliver(failure.result)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.appleSecondary)
                     .controlSize(.mini)
                 }
                 Button {

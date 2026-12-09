@@ -977,7 +977,8 @@ private struct InlineImage: View {
     }
 }
 
-/// http(s) images load asynchronously; `data:image/...` URLs are decoded locally.
+/// http(s) images are cached on disk via the dedicated media URLSession and downsampled off the main thread;
+/// `data:image/...` URLs are decoded locally.
 struct RemoteOrDataImage: View {
     let url: String; let maxWidth: CGFloat; let maxHeight: CGFloat
     var fullResolution = false
@@ -986,14 +987,55 @@ struct RemoteOrDataImage: View {
             if url.lowercased().hasPrefix("data:") {
                 PreparedImage(source: .embedded(url), bounds: CGSize(width: maxWidth, height: maxHeight), fullResolution: fullResolution)
             } else {
-                AsyncImage(url: URL(string: url)) { phase in
-                    if let image = phase.image { image.resizable().scaledToFit() } else { placeholder }
-                }
+                RemoteCachedImage(urlString: url, bounds: CGSize(width: maxWidth, height: maxHeight), fullResolution: fullResolution)
             }
         }.frame(maxWidth: maxWidth, maxHeight: maxHeight).clipShape(RoundedRectangle(cornerRadius: 10))
     }
-    private var placeholder: some View { RoundedRectangle(cornerRadius: 10).fill(AppColor.raised).frame(width: 220, height: 140).overlay(Image(systemName: "photo").foregroundStyle(.secondary)) }
+}
 
+private struct RemoteCachedImage: View {
+    let urlString: String
+    let bounds: CGSize
+    let fullResolution: Bool
+    @State private var cachedURL: URL?
+    @State private var loadedURLString: String?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let cachedURL {
+                PreparedImage(source: .file(cachedURL), bounds: bounds, fullResolution: fullResolution)
+            } else {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(AppColor.raised)
+                    .frame(width: min(220, bounds.width), height: min(140, bounds.height))
+                    .overlay {
+                        if failed {
+                            Image(systemName: "photo").foregroundStyle(.secondary)
+                        } else {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+            }
+        }
+        .task(id: urlString) {
+            guard loadedURLString != urlString else { return }
+            failed = false
+            guard let parsed = URL(string: urlString),
+                  ["http", "https"].contains(parsed.scheme?.lowercased() ?? "") else {
+                failed = true
+                return
+            }
+            do {
+                let local = try await PublishedMediaCache.shared.remoteImageURL(for: parsed)
+                guard !Task.isCancelled else { return }
+                cachedURL = local
+                loadedURLString = urlString
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
+    }
 }
 
 /// One option of a question a bot asks in its reply. The one that was picked is filled with the accent and ticked,

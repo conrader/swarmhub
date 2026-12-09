@@ -2,11 +2,19 @@ import AppKit
 import SwiftUI
 
 /// Self-contained SwiftUI settings section for SwarmHub's native WhatsApp linked-device bridge.
-/// Designed to drop cleanly into Settings → Integrations (and currently exposed from Settings).
+/// Rendered inside `SettingsIntegrationsPane`.
 @MainActor
 struct WhatsAppIntegrationSection: View {
     @EnvironmentObject private var store: AppStore
-    let server: HerdrServer
+    private let explicitServer: HerdrServer?
+
+    init(server: HerdrServer? = nil) {
+        self.explicitServer = server
+    }
+
+    private var server: HerdrServer {
+        explicitServer ?? store.theHerdrServer
+    }
 
     @State private var state: LoadState = .loading
     @State private var newAccountLabel = "Personal"

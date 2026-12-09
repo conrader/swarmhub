@@ -188,17 +188,87 @@ extension HerdrClient {
         try await get("/api/pages/\(id)" + (revision.map { "/revisions/\($0)" } ?? ""))
     }
 
+    struct MediaSliceResponse: Sendable {
+        let data: Data
+        let isPartial: Bool
+        let rangeStart: Int64
+        let totalLength: Int64
+        let contentType: String?
+        let acceptsRanges: Bool
+    }
+
     func publishedFile(id: Int) async throws -> Data {
-        let response = try await raw(request("/api/library/files/\(id)/download", method: "GET", body: nil))
-        guard (200..<300).contains(response.status) else { throw Self.failure(status: response.status, body: response.data) }
-        return response.data
+        let (data, response) = try await rawMedia(request("/api/library/files/\(id)/download", method: "GET", body: nil))
+        let status = response?.statusCode ?? 0
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return data
+    }
+
+    /// Fetches a byte range of a published artifact using the dedicated media session.
+    /// Gracefully handles both `206 Partial Content` (streaming servers) and `200 OK` (older servers / mocks).
+    func publishedFileSlice(id: Int, range: ClosedRange<Int64>?, inline: Bool = true) async throws -> MediaSliceResponse {
+        let path = inline ? "/api/library/files/\(id)/download?inline=1" : "/api/library/files/\(id)/download"
+        var req = try request(path, method: "GET", body: nil)
+        if let range {
+            req.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
+        }
+        let (data, response) = try await rawMedia(req)
+        let status = response?.statusCode ?? 0
+        guard status == 206 || status == 200 else { throw Self.failure(status: status, body: data) }
+        let contentType = response?.value(forHTTPHeaderField: "Content-Type")
+        let acceptsRanges = response?.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased().contains("bytes") == true
+        if status == 206 {
+            guard let parsed = Self.parseContentRange(response?.value(forHTTPHeaderField: "Content-Range")) else {
+                throw Failure.http(206, "The server returned 206 Partial Content without a valid Content-Range header.")
+            }
+            return MediaSliceResponse(
+                data: data,
+                isPartial: true,
+                rangeStart: parsed.start,
+                totalLength: parsed.total,
+                contentType: contentType,
+                acceptsRanges: true
+            )
+        }
+        let total = Int64(data.count)
+        return MediaSliceResponse(
+            data: data,
+            isPartial: false,
+            rangeStart: 0,
+            totalLength: total,
+            contentType: contentType,
+            acceptsRanges: acceptsRanges
+        )
+    }
+
+    /// Requests a downscaled raster thumbnail from the workspace server. Returns nil if the server does not
+    /// serve thumbnails for this artifact (e.g. older server or non-raster), allowing a transparent fallback.
+    func publishedImageThumbnail(id: Int, maxPixels: Int) async throws -> Data? {
+        let req = try request("/api/library/files/\(id)/image?w=\(maxPixels)", method: "GET", body: nil)
+        let (data, response) = try await rawMedia(req)
+        let status = response?.statusCode ?? 0
+        if status == 404 { return nil }
+        guard (200..<300).contains(status), !data.isEmpty else { return nil }
+        return data
+    }
+
+    static func parseContentRange(_ header: String?) -> (start: Int64, end: Int64, total: Int64)? {
+        guard let header = header?.trimmingCharacters(in: .whitespaces),
+              header.lowercased().hasPrefix("bytes ") else { return nil }
+        let spec = header.dropFirst(6).trimmingCharacters(in: .whitespaces)
+        let parts = spec.split(separator: "/", maxSplits: 1)
+        guard parts.count == 2, let total = Int64(parts[1]) else { return nil }
+        let bounds = parts[0].split(separator: "-", maxSplits: 1)
+        guard bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]), start <= end else { return nil }
+        return (start, end, total)
     }
 
     /// A file a reply links to in its bot's own folder on the server. The bridge refuses anything else, and says why.
     func linkedFile(_ file: LinkedBotFile) async throws -> Data {
-        let response = try await raw(request(file.route, method: "GET", body: nil))
-        guard (200..<300).contains(response.status) else { throw Self.linkedFileFailure(status: response.status, body: response.data) }
-        return response.data
+        let (data, response) = try await rawMedia(request(file.route, method: "GET", body: nil))
+        let status = response?.statusCode ?? 0
+        guard (200..<300).contains(status) else { throw Self.linkedFileFailure(status: status, body: data) }
+        return data
     }
 
     static let linkedFilesUnsupported = "This bot’s server cannot send files a reply links to yet. Update SwarmHub on that server, or ask the bot to publish the file."

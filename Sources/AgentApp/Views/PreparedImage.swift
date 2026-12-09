@@ -57,6 +57,7 @@ struct PreparedImage: View {
     var fullResolution = false
     @Environment(\.displayScale) private var scale
     @State private var bitmap: CGImage?
+    @State private var loadedRequest: Request?
     @State private var failed = false
 
     private struct Request: Equatable { let source: ImageSource; let pixels: Int }
@@ -74,11 +75,12 @@ struct PreparedImage: View {
             }
         }
         .task(id: request) {
-            bitmap = nil
+            guard loadedRequest != request || bitmap == nil else { return }
             failed = false
             let result = await PreparedImageCache.shared.image(source, pixels: request.pixels)
             guard !Task.isCancelled else { return }
             bitmap = result
+            loadedRequest = request
             failed = result == nil
         }
     }

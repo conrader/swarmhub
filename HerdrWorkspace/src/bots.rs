@@ -830,7 +830,9 @@ pub(crate) fn launch_note(
 }
 
 /// Same as `launch_note`, with the distinct AI programs connected on this server so the main bot knows when
-/// cross-AI review can be proposed.
+/// cross-AI review can be proposed. Kept free of volatile per-launch state (peers, sleeping bots, standing
+/// mission, Browser Box holder) so Standing instructions + `notes::standing` stay byte-identical across
+/// rotated sessions; see [`launch_dynamic_note`] for the trailing dynamic block appended at the tail of Turn 1.
 pub(crate) fn launch_note_for(
     w: &crate::Workspace,
     agent: &str,
@@ -840,25 +842,41 @@ pub(crate) fn launch_note_for(
     let Some(bot) = of_agent(&db, agent)? else {
         return Ok(None);
     };
-    let others = all(&db)?;
     let auto = crate::bot_agent_settings::for_bot(&db, &bot.id)?.effective_autonomy();
-    let data = w.history.file().parent().unwrap_or(std::path::Path::new("."));
-    let holder = crate::browser_box::holder(&db, data)?;
-    let mut note = notes::standing(
+    let note = notes::standing(
         &bot,
-        &others,
         &command(),
         w.fleet_authority().configured().is_ok(),
         auto,
         connected_ais,
-        &missions::standing(&db, &bot)?,
     );
-    note.push_str(&browser::standing(&bot, holder.as_ref(), &command()));
+    Ok(Some((bot.id.clone(), note)))
+}
+
+/// Volatile per-launch context (active peers, sleeping peers, standing mission, Browser Box holder,
+/// compact bot memory) appended at the tail of Turn 1 so the leading standing-note prefix remains
+/// cache-stable.
+pub(crate) fn launch_dynamic_note(
+    w: &crate::Workspace,
+    agent: &str,
+) -> Result<Option<String>, StoreError> {
+    let db = w.history.db()?;
+    let Some(bot) = of_agent(&db, agent)? else {
+        return Ok(None);
+    };
+    let others = all(&db)?;
+    let data = w.history.file().parent().unwrap_or(std::path::Path::new("."));
+    let holder = crate::browser_box::holder(&db, data)?;
+    let cmd = command();
+    let mission = missions::standing(&db, &bot)?;
+    let mut note = notes::dynamic_context(&bot, &others, &cmd, holder.as_ref(), &mission);
     if let Some(mem) = memory::compact_for_launch(&db, &bot.id)? {
-        note.push_str("\n\n");
+        if !note.is_empty() {
+            note.push_str("\n\n");
+        }
         note.push_str(&mem);
     }
-    Ok(Some((bot.id.clone(), note)))
+    Ok((!note.is_empty()).then_some(note))
 }
 
 /// The person changed how much a bot asks. Its running agent read the earlier notes, so it is told with its

@@ -1785,6 +1785,9 @@ mod tests {
                 .unwrap();
             assert!(exists, "expected table {table} to exist");
         }
+        let version: usize = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, crate::history::latest_version());
+        assert!(version >= 136);
         // Re-running migration SQL is idempotent.
         let sql = include_str!("migrate-whatsapp-integration.sql");
         db.execute_batch(sql).unwrap();

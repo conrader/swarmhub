@@ -9,6 +9,10 @@ struct ComposerView: View {
     /// P28 D2: a one-time caption under the composer after the first steer.
     var hint: String? = nil
     let send: () -> Void; let stop: () -> Void
+    var hasQueuedChain = false
+    var hasBlockingOverlay = false
+    var hasActiveSelection: () -> Bool = { false }
+    var cancelChain: (() -> String?)? = nil
     var attach: ([URL]) -> Void = { _ in }; var pasteImage: (Data, String) -> Void = { _, _ in }
     /// P19: files still being read ("Reading PDF…" chips; Send waits for them) and chip removal.
     var reading: [AttachmentIntake.Reading] = []; var cancelReading: (UUID) -> Void = { _ in }
@@ -24,7 +28,7 @@ struct ComposerView: View {
     /// P22: the manager bot's chat offers the Manage bots menu (each item fills this composer with a plain request).
     var manageActions: [ManageBotsAction] = []; var manage: (ManageBotsAction) -> Void = { _ in }
     /// Request keyboard focus for the editor when the destination opens or its sidebar row is selected again.
-    var wantsFocus = false; var tookFocus: () -> Void = {}
+    var wantsFocus = false; var focusRequestID: UInt64 = 0; var tookFocus: () -> Void = {}
     /// Who the message goes to (a bot's or a group's name), for the placeholder.
     var recipient: String? = nil
     var offersGoal = false
@@ -39,12 +43,14 @@ struct ComposerView: View {
     var onDeliverVoiceMemo: ((QuickVoiceMemoResult) -> Void)? = nil
     @State private var slashMenu = SlashMenu()
     @State private var commandNotice: String?
+    @State private var cancelNotice: String?
     @State private var noticeDraft: String?
     @State private var imagePicker = false
     @Environment(\.pooledHostActive) private var envHostActive
     @Environment(\.pooledHostActiveBox) private var activeBox
     private var isHostActive: Bool { activeBox?.isActive ?? envHostActive }
     @State private var importing = false; @State private var editorMonitorBox = EditorMonitorBox(); @State private var focused = false
+    @State private var hostWindow: NSWindow?
     @State private var focusRequestToken = 0
     private func requestEditorFocus() { focusRequestToken &+= 1 }
     private var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
@@ -231,11 +237,15 @@ struct ComposerView: View {
                 Spacer(minLength: 4)
                 jump
                 Text("⌘↵ send").font(.caption.monospaced()).foregroundStyle(AppColor.secondaryText)
-            }.buttonStyle(.bordered).controlSize(.small)
+            }.buttonStyle(.appleSecondary).controlSize(.small)
             if let voiceMemo {
                 QuickVoiceMemoStatusBanner(voiceMemo: voiceMemo, onRetryDeliver: onDeliverVoiceMemo)
             }
             if let commandNotice, noticeDraft == text { Text(commandNotice).font(.callout).textSelection(.enabled) }
+            if let cancelNotice {
+                Text(cancelNotice).font(.caption).foregroundStyle(AppColor.secondaryText)
+                    .padding(.leading, ComposerMetrics.control + ComposerMetrics.spacing)
+            }
             if let hint, hint != SteerCopy.hint || canSteer { Text(hint).font(.caption).foregroundStyle(AppColor.secondaryText).padding(.leading, ComposerMetrics.control + ComposerMetrics.spacing) }
         }.padding(8)
             .glassSurface(in: RoundedRectangle(cornerRadius: 10, style: .continuous), tint: AppColor.raised.opacity(AppGlass.surfaceTint))
@@ -247,7 +257,7 @@ struct ComposerView: View {
                 if wantsFocus {
                     requestEditorFocus()
                     DispatchQueue.main.async {
-                        if wantsFocus { tookFocus() }
+                        if isHostActive, wantsFocus { tookFocus() }
                     }
                 }
             } else {
@@ -270,8 +280,15 @@ struct ComposerView: View {
                 mentionMenu.reset()
                 todoMentionMenu.reset()
                 slashMenu.reset()
+                cancelNotice = nil
                 if draft != noticeDraft { commandNotice = nil }
                 if TodoMention.typedQuery(in: draft) != nil { onTodoMentionTrigger?() }
+            }
+            .task(id: cancelNotice) {
+                guard cancelNotice != nil else { return }
+                try? await Task.sleep(for: .milliseconds(2500))
+                guard !Task.isCancelled else { return }
+                cancelNotice = nil
             }
     }
 
@@ -289,7 +306,9 @@ struct ComposerView: View {
                         ComposerEditorFocusBridge(
                             focusRequestToken: focusRequestToken,
                             isHostActive: isHostActive,
+                            activeBox: activeBox,
                             onFocusChange: { focused = $0 },
+                            onWindowChange: { hostWindow = $0 },
                             onDismantle: { editorMonitorBox.tearDown() }
                         )
                     }
@@ -319,12 +338,15 @@ struct ComposerView: View {
                             .onTapGesture { requestEditorFocus() }
                     }
                     .onChange(of: wantsFocus, initial: true) { _, requested in
-                        if requested { requestEditorFocus() }
+                        if requested, isHostActive { requestEditorFocus() }
                     }
-                    .task(id: wantsFocus) {
-                        guard wantsFocus else { return }
+                    .onChange(of: focusRequestID) { _, next in
+                        if next > 0, isHostActive { requestEditorFocus() }
+                    }
+                    .task(id: "\(wantsFocus)-\(focusRequestID)-\(isHostActive)") {
+                        guard wantsFocus, isHostActive else { return }
                         await Task.yield()
-                        guard !Task.isCancelled else { return }
+                        guard !Task.isCancelled, isHostActive else { return }
                         requestEditorFocus()
                         tookFocus()
                     }
@@ -358,6 +380,7 @@ struct ComposerView: View {
     private func submit() {
         if let choice = slashMenu.selection(for: text) { insert(choice); return }
         commandNotice = nil
+        cancelNotice = nil
         switch ComposerSubmission(draft: text, hasAttachments: !attachments.isEmpty) {
         case .message: send()
         case .edit(let draft, let hint):
@@ -374,13 +397,61 @@ struct ComposerView: View {
     }
 
     /// Intercept menu keys before NSTextView uses them for caret movement, tabbing
-    /// or newline insertion. Text paste and input-method composition stay in the editor.
+    /// or newline insertion, and handle Escape with Priority 1 (popups/menus/selection)
+    /// before Priority 2 (cancel active turn + queued follow-up chain).
     private func installEditorMonitor() {
         guard isHostActive else { return }
-        editorMonitorBox.install { event in
-            guard isHostActive, focused, event.window?.isKeyWindow == true, let editor = event.window?.firstResponder as? NSTextView,
-                  !editor.hasMarkedText() else { return event }
+        editorMonitorBox.install { event, eventWindow in
+            guard isHostActive, let window = eventWindow, window.isKeyWindow else { return event }
             let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if event.keyCode == 53, modifiers.isEmpty {
+                let responderTextView = window.firstResponder as? NSTextView
+                let matchesHostWindow = hostWindow == nil || window === hostWindow
+                let outcome = ComposerEscapePolicy.decide(
+                    isHostActive: isHostActive,
+                    isKeyWindow: window.isKeyWindow,
+                    matchesHostWindow: matchesHostWindow,
+                    hasModalOrSheet: window.attachedSheet != nil || NSApp.modalWindow != nil,
+                    hasVisiblePopover: ComposerEscapePolicy.hasVisiblePopover(in: window),
+                    hasBlockingOverlay: hasBlockingOverlay,
+                    hasMarkedText: responderTextView?.hasMarkedText() == true,
+                    isFieldEditor: responderTextView?.isFieldEditor == true,
+                    hasSlashMenu: slashMenu.selection(for: text) != nil,
+                    hasMentionMenu: selectedMember != nil,
+                    hasTodoMenu: selectedTodoItem != nil,
+                    hasActiveSelection: hasActiveSelection(),
+                    canCancelChain: isStreaming || canStop || isStopping || hasQueuedChain
+                )
+                switch outcome {
+                case .ignore, .deferToSelectionOrPopup:
+                    return event
+                case .dismissSlashMenu:
+                    slashMenu.dismiss(text)
+                    return nil
+                case .dismissMentionMenu:
+                    if let member = selectedMember {
+                        _ = mentionMenu.handle(key: event.keyCode, choices: suggestions, selected: member, draft: text)
+                    }
+                    return nil
+                case .dismissTodoMenu:
+                    if let todo = selectedTodoItem {
+                        _ = todoMentionMenu.handle(key: event.keyCode, choices: todoSuggestions, selected: todo, draft: text)
+                    }
+                    return nil
+                case .cancelChain:
+                    if let cancelChain {
+                        cancelNotice = cancelChain()
+                    } else {
+                        stop()
+                        cancelNotice = "Stopped"
+                    }
+                    return nil
+                }
+            }
+            guard focused,
+                  let editor = window.firstResponder as? NSTextView,
+                  editor.isEditable, !editor.isFieldEditor, !editor.isHiddenOrHasHiddenAncestor,
+                  !editor.hasMarkedText() else { return event }
             if modifiers.isEmpty, let choice = slashMenu.selection(for: text) {
                 switch event.keyCode {
                 case 125, 126: // Down, Up
@@ -531,9 +602,64 @@ private struct ReadingChip: View {
     }
 }
 
-@MainActor private final class EditorMonitorBox {
+enum ComposerEscapeOutcome: Equatable {
+    case ignore
+    case dismissSlashMenu
+    case dismissMentionMenu
+    case dismissTodoMenu
+    case deferToSelectionOrPopup
+    case cancelChain
+}
+
+@MainActor enum ComposerEscapePolicy {
+    static func hasVisiblePopover(in window: NSWindow) -> Bool {
+        window.childWindows?.contains(where: { child in
+            child.isVisible && String(describing: type(of: child)).contains("Popover")
+        }) == true
+    }
+
+    static func decide(
+        isHostActive: Bool,
+        isKeyWindow: Bool,
+        matchesHostWindow: Bool,
+        hasModalOrSheet: Bool,
+        hasVisiblePopover: Bool,
+        hasBlockingOverlay: Bool,
+        hasMarkedText: Bool,
+        isFieldEditor: Bool,
+        hasSlashMenu: Bool,
+        hasMentionMenu: Bool,
+        hasTodoMenu: Bool,
+        hasActiveSelection: Bool,
+        canCancelChain: Bool
+    ) -> ComposerEscapeOutcome {
+        guard isHostActive, isKeyWindow, matchesHostWindow else { return .ignore }
+        guard !hasMarkedText, !isFieldEditor else { return .ignore }
+
+        // Priority 1: popups, sheets, alerts, overlays, autocomplete menus, or active selection.
+        if hasModalOrSheet || hasVisiblePopover || hasBlockingOverlay {
+            return .deferToSelectionOrPopup
+        }
+        if hasSlashMenu { return .dismissSlashMenu }
+        if hasMentionMenu { return .dismissMentionMenu }
+        if hasTodoMenu { return .dismissTodoMenu }
+        if hasActiveSelection { return .deferToSelectionOrPopup }
+
+        // Priority 2: cancel active turn + queued follow-up chain.
+        if canCancelChain { return .cancelChain }
+        return .ignore
+    }
+}
+
+@MainActor final class EditorMonitorBox {
+    private final class WeakBox {
+        weak var box: EditorMonitorBox?
+        init(_ box: EditorMonitorBox) { self.box = box }
+    }
+    private static var activeBoxes: [WeakBox] = []
+
     nonisolated(unsafe) private var monitor: Any?
-    private var onKeyDown: ((NSEvent) -> NSEvent?)?
+    private var onKeyDown: ((NSEvent, NSWindow?) -> NSEvent?)?
 
     deinit {
         if let monitor {
@@ -541,20 +667,33 @@ private struct ReadingChip: View {
         }
     }
 
-    func install(handler: @escaping (NSEvent) -> NSEvent?) {
+    func install(handler: @escaping (NSEvent, NSWindow?) -> NSEvent?) {
         onKeyDown = handler
+        Self.activeBoxes.removeAll { $0.box == nil || $0.box === self }
+        Self.activeBoxes.append(WeakBox(self))
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.onKeyDown?(event) ?? event
+            self?.onKeyDown?(event, event.window) ?? event
         }
     }
 
     func tearDown() {
         onKeyDown = nil
+        Self.activeBoxes.removeAll { $0.box == nil || $0.box === self }
         if let monitor {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
         }
+    }
+
+    static func dispatchForTesting(_ event: NSEvent, in window: NSWindow? = nil) -> NSEvent? {
+        activeBoxes.removeAll { $0.box == nil }
+        var current: NSEvent? = event
+        for entry in activeBoxes {
+            guard let next = current else { break }
+            current = entry.box?.onKeyDown?(next, window ?? next.window)
+        }
+        return current
     }
 }
 
@@ -667,15 +806,23 @@ private struct ComposerHostActiveObserver: View {
 private struct ComposerEditorFocusBridge: NSViewRepresentable {
     let focusRequestToken: Int
     let isHostActive: Bool
+    let activeBox: PooledHostActiveBox?
     let onFocusChange: (Bool) -> Void
+    var onWindowChange: (NSWindow?) -> Void = { _ in }
     let onDismantle: () -> Void
 
     final class BridgeView: NSView {
         var onWindowChange: ((NSWindow?) -> Void)?
+        var onUnhide: (() -> Void)?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             onWindowChange?(window)
+        }
+
+        override func viewDidUnhide() {
+            super.viewDidUnhide()
+            onUnhide?()
         }
     }
 
@@ -685,18 +832,27 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
         var pendingFocusRequest = false
         var reportedFocused = false
         var onFocusChange: (Bool) -> Void = { _ in }
+        var onWindowChange: (NSWindow?) -> Void = { _ in }
         var onDismantle: () -> Void = {}
+        weak var activeBox: PooledHostActiveBox?
         weak var bridgeView: BridgeView?
         weak var resolvedTextView: NSTextView?
         private weak var observedWindow: NSWindow?
         private var responderObserver: NSKeyValueObservation?
         private var focusScheduled = false
 
+        /// Reads live pool active state synchronously when inside a warm pool so responder
+        /// notifications or focus retries never see a stale `false` across hide/reveal transitions.
+        private var isEffectivelyActive: Bool {
+            activeBox?.isActive ?? lastHostActive
+        }
+
         deinit {
             responderObserver?.invalidate()
         }
 
         func handleWindowChange(_ window: NSWindow?) {
+            onWindowChange(window)
             if observedWindow !== window {
                 responderObserver?.invalidate()
                 responderObserver = nil
@@ -713,12 +869,26 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
                     reportFocused(false)
                 }
             }
-            if window != nil, pendingFocusRequest, lastHostActive {
+            if window != nil, pendingFocusRequest, isEffectivelyActive {
                 scheduleMakeFirstResponder()
             }
         }
 
-        func update(focusRequestToken: Int, isHostActive: Bool, onFocusChange: @escaping (Bool) -> Void) {
+        func handleUnhide() {
+            guard isEffectivelyActive, let window = bridgeView?.window else { return }
+            syncFocusedState(in: window)
+            if pendingFocusRequest {
+                scheduleMakeFirstResponder()
+            }
+        }
+
+        func update(
+            focusRequestToken: Int,
+            isHostActive: Bool,
+            activeBox: PooledHostActiveBox?,
+            onFocusChange: @escaping (Bool) -> Void
+        ) {
+            self.activeBox = activeBox
             self.onFocusChange = onFocusChange
             let wasHostActive = lastHostActive
             let becameInactive = wasHostActive && !isHostActive
@@ -739,7 +909,7 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
                    ComposerFocusBridgeLookup.isView(responder, insideSameHostingBoundaryAs: bridge),
                    (responder === resolvedTextView || ((responder as? NSTextView)?.isEditable == true && (responder as? NSTextView)?.isFieldEditor == false)) {
                     Task { @MainActor [weak self, weak window, weak responder] in
-                        guard let self, !self.lastHostActive,
+                        guard let self, !self.isEffectivelyActive,
                               let window, let responder,
                               window.firstResponder === responder else { return }
                         window.makeFirstResponder(nil)
@@ -771,29 +941,40 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.focusScheduled = false
-                self.attemptFocus(retriesRemaining: 3)
+                self.attemptFocus(retriesRemaining: 8)
             }
         }
 
         private func attemptFocus(retriesRemaining: Int) {
-            guard pendingFocusRequest, lastHostActive, let window = bridgeView?.window else { return }
-            guard let tv = findTextView(), tv.acceptsFirstResponder else {
+            guard pendingFocusRequest, isEffectivelyActive, let bridge = bridgeView, let window = bridge.window else { return }
+            guard !bridge.isHiddenOrHasHiddenAncestor,
+                  let tv = findTextView(),
+                  !tv.isHiddenOrHasHiddenAncestor,
+                  tv.acceptsFirstResponder else {
                 if retriesRemaining > 0 {
-                    DispatchQueue.main.async { [weak self] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10)) { [weak self] in
                         self?.attemptFocus(retriesRemaining: retriesRemaining - 1)
                     }
                 }
                 return
             }
-            pendingFocusRequest = false
             if window.firstResponder !== tv {
-                window.makeFirstResponder(tv)
+                _ = window.makeFirstResponder(tv)
             }
-            syncFocusedState(in: window)
+            // Only clear `pendingFocusRequest` once AppKit actually granted first responder;
+            // if a concurrent unfreeze/layout transition deferred responder acceptance, retry cleanly.
+            if window.firstResponder === tv {
+                pendingFocusRequest = false
+                syncFocusedState(in: window)
+            } else if retriesRemaining > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10)) { [weak self] in
+                    self?.attemptFocus(retriesRemaining: retriesRemaining - 1)
+                }
+            }
         }
 
         private func syncFocusedState(in window: NSWindow) {
-            guard lastHostActive, let tv = findTextView() else {
+            guard isEffectivelyActive, let tv = findTextView() else {
                 reportFocused(false)
                 return
             }
@@ -829,21 +1010,27 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
         let view = BridgeView(frame: .zero)
         let coordinator = context.coordinator
         coordinator.bridgeView = view
+        coordinator.onWindowChange = onWindowChange
         coordinator.onDismantle = onDismantle
         view.onWindowChange = { [weak coordinator] window in
             coordinator?.handleWindowChange(window)
         }
-        coordinator.update(focusRequestToken: focusRequestToken, isHostActive: isHostActive, onFocusChange: onFocusChange)
+        view.onUnhide = { [weak coordinator] in
+            coordinator?.handleUnhide()
+        }
+        coordinator.update(focusRequestToken: focusRequestToken, isHostActive: isHostActive, activeBox: activeBox, onFocusChange: onFocusChange)
         return view
     }
 
     func updateNSView(_ nsView: BridgeView, context: Context) {
+        context.coordinator.onWindowChange = onWindowChange
         context.coordinator.onDismantle = onDismantle
-        context.coordinator.update(focusRequestToken: focusRequestToken, isHostActive: isHostActive, onFocusChange: onFocusChange)
+        context.coordinator.update(focusRequestToken: focusRequestToken, isHostActive: isHostActive, activeBox: activeBox, onFocusChange: onFocusChange)
     }
 
     static func dismantleNSView(_ nsView: BridgeView, coordinator: Coordinator) {
         nsView.onWindowChange = nil
+        nsView.onUnhide = nil
         coordinator.onDismantle()
         coordinator.teardown()
     }

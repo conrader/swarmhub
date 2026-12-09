@@ -105,5 +105,5 @@ CREATE TABLE IF NOT EXISTS whatsapp_outbound_drafts (
 CREATE INDEX IF NOT EXISTS whatsapp_outbound_drafts_account_status
     ON whatsapp_outbound_drafts(account_id, status, created_ms DESC);
 
-PRAGMA user_version = 131;
+PRAGMA user_version = 136;
 COMMIT;

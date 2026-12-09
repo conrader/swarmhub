@@ -10,6 +10,7 @@ enum SettingsLayout {
         case fleetNotes = "Fleet Notes"
         // The app's version and each server's, and the one button when something is behind (`SoftwareUpdatePane`).
         case vault = "Vault"
+        case integrations = "Integrations"
         case updates = "Software Update"
         case whatsNew = "What’s New"
         case about = "About"
@@ -20,6 +21,7 @@ enum SettingsLayout {
             case .servers: "server.rack"
             case .fleetNotes: "note.text"
             case .vault: "lock.shield.fill"
+            case .integrations: "puzzlepiece.extension"
             case .updates: "arrow.down.circle.fill"
             case .whatsNew: "newspaper.fill"
             case .about: "info.circle.fill"
@@ -32,6 +34,7 @@ enum SettingsLayout {
             case .servers: AppColor.sage
             case .fleetNotes: AppColor.clay
             case .vault: AppColor.sky
+            case .integrations: AppColor.sage
             case .updates: AppColor.plum
             case .whatsNew: AppColor.clay
             case .about: AppColor.sky
@@ -55,7 +58,7 @@ enum SettingsLayout {
         ("servers.herdr", .servers), ("servers.ais", .servers), ("servers.helpers", .servers), ("servers.skills", .servers), ("servers.projects", .servers), ("servers.grokBot", .servers),
         ("servers.helpers.defaultModels", .servers), ("servers.helpers.fallbackModels", .servers), ("servers.helpers.quietPeriod", .servers),
         ("fleetNotes.notes", .fleetNotes),
-        ("vault.entries", .vault), ("releases.history", .whatsNew),
+        ("vault.entries", .vault), ("integrations.gmail", .integrations), ("integrations.gdrive", .integrations), ("integrations.gcal", .integrations), ("integrations.whatsapp", .integrations), ("releases.history", .whatsNew),
         ("updates.app", .updates), ("updates.autoCheck", .updates), ("updates.autoInstall", .updates), ("updates.servers", .updates),
         // About names the version and opens Software Update; everything else about updates is there.
         ("about.version", .about), ("about.checkUpdates", .about), ("about.build", .about), ("about.acknowledgements", .about)

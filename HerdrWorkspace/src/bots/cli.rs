@@ -124,6 +124,8 @@ pub(crate) enum Ask {
     List,
     DeliveryRead { id: i64 },
     ProjectNote { command: crate::project_notes::Command },
+    Gcal { command: Box<crate::gcal_integration::GcalCommand> },
+    Gdrive { command: crate::gdrive_integration::Command },
     Whatsapp { command: crate::whatsapp_integration::Command },
     CompletionInbox { id: Option<String> },
     CompletionAck { id: String },

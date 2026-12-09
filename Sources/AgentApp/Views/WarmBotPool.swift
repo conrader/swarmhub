@@ -13,6 +13,15 @@ import SwiftUI
         CGSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        guard let event, let window else { return super.acceptsFirstMouse(for: event) }
+        // Header/chrome buttons live in the top 54 pt strip and should act on the first click
+        // even when returning from another app or popover without requiring a wasted activation click.
+        let yFromTop = window.frame.height - event.locationInWindow.y
+        if yFromTop >= 0, yFromTop <= 60 { return true }
+        return super.acceptsFirstMouse(for: event)
+    }
+
     override func layout() {
         guard !isSlotFrozen else {
             needsLayoutWhileFrozen = true
@@ -86,6 +95,12 @@ import SwiftUI
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        needsLayout = true
+    }
+
     override func layout() {
         super.layout()
         for subview in subviews where !subview.isHidden {
@@ -136,15 +151,19 @@ import SwiftUI
                     host.frame = containerBounds
                 }
                 if host.isHidden { host.isHidden = false }
+                // Unfreeze BEFORE reactivating the viewport and store relay so
+                // `resyncScrollAttachmentAndLayout()` never drops layout while `isSlotFrozen == true`.
+                host.unfreezeAndRestoreLayout(frameChanged: frameChanged)
                 if pauseSignal.isPaused { pauseSignal.isPaused = false }
                 if !activeBox.isActive { activeBox.isActive = true }
+                activeBox.messageSelection?.setPoolActive(true)
                 activeBox.chatViewport?.setPoolActive(true)
                 relay.setActive(true)
-                host.unfreezeAndRestoreLayout(frameChanged: frameChanged)
             } else {
                 resignResponderIfInsideHost()
                 if !pauseSignal.isPaused { pauseSignal.isPaused = true }
                 if activeBox.isActive { activeBox.isActive = false }
+                activeBox.messageSelection?.setPoolActive(false)
                 relay.setActive(false)
                 if !host.isHidden { host.isHidden = true }
                 host.isSlotFrozen = true
@@ -174,6 +193,8 @@ import SwiftUI
             resignResponderIfInsideHost()
             host.isSlotFrozen = false
             activeBox.isActive = false
+            activeBox.messageSelection?.setPoolActive(false)
+            activeBox.chatViewport?.setPoolActive(false)
             pauseSignal.isPaused = true
             relay.tearDown()
             host.isHidden = true
@@ -260,6 +281,13 @@ import SwiftUI
         if let prevID = activeChatBotID, prevID != targetID {
             chatSlots[prevID]?.setActive(false, containerBounds: chatContainer.bounds, env: nil)
         }
+        for (id, slot) in chatSlots where id != targetID && (!slot.host.isHidden || slot.activeBox.isActive) {
+            UIClickDiagnostics.shared.recordWarmPoolAnomaly(
+                "unhidden_inactive_chat_slot",
+                details: ["bot_id": id.uuidString, "target_id": targetID?.uuidString ?? "nil"]
+            )
+            slot.setActive(false, containerBounds: chatContainer.bounds, env: nil)
+        }
         activeChatBotID = targetID
         chatContainer.isHidden = (targetID == nil)
 
@@ -274,6 +302,7 @@ import SwiftUI
             slot.host.frame = chatContainer.bounds
             chatContainer.addSubview(slot.host)
         }
+        chatContainer.needsLayout = true
         evictOverflowIfNeeded()
     }
 
@@ -284,6 +313,13 @@ import SwiftUI
         let targetID = isVisible ? bot?.id : nil
         if let prevID = activeInspectorBotID, prevID != targetID {
             inspectorSlots[prevID]?.setActive(false, containerBounds: inspectorContainer.bounds, env: nil)
+        }
+        for (id, slot) in inspectorSlots where id != targetID && (!slot.host.isHidden || slot.activeBox.isActive) {
+            UIClickDiagnostics.shared.recordWarmPoolAnomaly(
+                "unhidden_inactive_inspector_slot",
+                details: ["bot_id": id.uuidString, "target_id": targetID?.uuidString ?? "nil"]
+            )
+            slot.setActive(false, containerBounds: inspectorContainer.bounds, env: nil)
         }
         activeInspectorBotID = targetID
         inspectorContainer.isHidden = (targetID == nil)
@@ -299,6 +335,7 @@ import SwiftUI
             slot.host.frame = inspectorContainer.bounds
             inspectorContainer.addSubview(slot.host)
         }
+        inspectorContainer.needsLayout = true
         evictOverflowIfNeeded()
     }
 
@@ -311,14 +348,27 @@ import SwiftUI
             inspectorSlots[prevID]?.setActive(false, containerBounds: inspectorContainer.bounds, env: nil)
             activeInspectorBotID = nil
         }
+        selectionDetailsVisible = false
+        drivesInspectorFromSelection = false
         chatContainer.isHidden = true
         inspectorContainer.isHidden = true
     }
 
     func setInspectorVisible(_ visible: Bool) {
-        guard !visible, let prevID = activeInspectorBotID else { return }
-        inspectorSlots[prevID]?.setActive(false, containerBounds: inspectorContainer.bounds, env: nil)
-        activeInspectorBotID = nil
+        selectionDetailsVisible = visible
+        guard !visible else { return }
+        drivesInspectorFromSelection = false
+        if let prevID = activeInspectorBotID {
+            inspectorSlots[prevID]?.setActive(false, containerBounds: inspectorContainer.bounds, env: nil)
+            activeInspectorBotID = nil
+        }
+        for (id, slot) in inspectorSlots where !slot.host.isHidden || slot.activeBox.isActive {
+            UIClickDiagnostics.shared.recordWarmPoolAnomaly(
+                "stray_active_inspector_slot_on_hide",
+                details: ["bot_id": id.uuidString]
+            )
+            slot.setActive(false, containerBounds: inspectorContainer.bounds, env: nil)
+        }
         inspectorContainer.isHidden = true
     }
 
@@ -412,10 +462,13 @@ import SwiftUI
         guard activeChatBotID == targetID, chatContainer.isHidden == (targetID == nil) else { return false }
         guard let target else { return true }
         guard let slot = chatSlots[target.id], slot.bot === target else { return false }
+        let frameMatches = chatContainer.bounds.isEmpty || slot.host.frame == chatContainer.bounds
         return !slot.envBox.needsSync(from: env)
             && slot.activeBox.isActive
             && !slot.pauseSignal.isPaused
             && !slot.host.isHidden
+            && !slot.host.isSlotFrozen
+            && frameMatches
             && slot.host.superview === chatContainer
     }
 
@@ -424,11 +477,14 @@ import SwiftUI
         guard activeInspectorBotID == targetID, inspectorContainer.isHidden == (targetID == nil) else { return false }
         guard isVisible, let target else { return true }
         guard let slot = inspectorSlots[target.id], slot.bot === target else { return false }
+        let frameMatches = inspectorContainer.bounds.isEmpty || slot.host.frame == inspectorContainer.bounds
         return !slot.envBox.needsSync(from: env)
             && slot.activeBox.infoTab == infoTab
             && slot.activeBox.isActive
             && !slot.pauseSignal.isPaused
             && !slot.host.isHidden
+            && !slot.host.isSlotFrozen
+            && frameMatches
             && slot.host.superview === inspectorContainer
     }
 
@@ -620,15 +676,32 @@ private struct PooledInspectorHostRoot: View {
 struct SelectionWarmChatPoolRepresentable: NSViewRepresentable {
     let controller: WarmBotPoolController
     let store: AppStore
+    var detailsVisible: Bool? = nil
+    var compact: Bool? = nil
+
+    private func resolvedEnvironment(_ env: EnvironmentValues) -> EnvironmentValues {
+        var resolved = env
+        if let detailsVisible { resolved.visibleWorkspaceDetails = detailsVisible }
+        if let compact { resolved.compactWorkspace = compact }
+        return resolved
+    }
 
     func makeNSView(context: Context) -> WarmPoolContainerNSView {
         let deferMutations = !controller.canMountInitialChatSynchronously(for: store.workspaceSelection.untrackedDirectBot)
-        controller.driveChatFromSelection(store: store, env: context.environment, deferObservableMutations: deferMutations)
+        controller.driveChatFromSelection(
+            store: store,
+            env: resolvedEnvironment(context.environment),
+            deferObservableMutations: deferMutations
+        )
         return controller.chatContainer
     }
 
     func updateNSView(_ nsView: WarmPoolContainerNSView, context: Context) {
-        controller.driveChatFromSelection(store: store, env: context.environment, deferObservableMutations: true)
+        controller.driveChatFromSelection(
+            store: store,
+            env: resolvedEnvironment(context.environment),
+            deferObservableMutations: true
+        )
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: WarmPoolContainerNSView, context: Context) -> CGSize? {

@@ -1180,3 +1180,126 @@ private final class ChatScrollFlippedView: NSView {
     viewport.setPoolActive(true)
     #expect(viewport.settled, "setPoolActive(true) must settle immediately when placed == revision && !settled")
 }
+
+@MainActor private final class CountingScrollProxy: ChatScrolling {
+    var scrollToCount = 0
+    func scrollTo<ID: Hashable>(_ id: ID, anchor: UnitPoint?) {
+        scrollToCount += 1
+    }
+}
+
+@MainActor @Test func chatViewportNonLiveUpwardBoundsScrollUnpinsAndBlocksStreamingSnapBack() async {
+    _ = NSApplication.shared
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let proxy = CountingScrollProxy()
+    let bot = UUID()
+    let rows = (0..<24).map { ChatMessage(role: .assistant, content: "Message \($0)") }
+    let order = rows.map(\.id)
+
+    let rowHeight: CGFloat = 100
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 400))
+    let doc = ChatScrollFlippedView(frame: NSRect(x: 0, y: 0, width: 420, height: CGFloat(rows.count) * rowHeight))
+    scroll.documentView = doc
+
+    let observer = ChatScrollObserverNSView(frame: doc.bounds)
+    doc.addSubview(observer)
+    viewport.attach(proxy)
+    viewport.attachScrollObserver(observer, scrollView: scroll)
+
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 420, height: 400),
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: false
+    )
+    window.isReleasedWhenClosed = false
+    window.contentView = scroll
+    defer {
+        window.contentView = nil
+        window.close()
+    }
+
+    viewport.show(bot, order: order, model: model, rows: rows)
+    for (idx, id) in order.enumerated() where viewport.mountedRange.contains(idx) {
+        let anchor = ChatRowAnchorNSView(frame: NSRect(x: 0, y: CGFloat(idx) * rowHeight, width: 420, height: rowHeight))
+        anchor.rowID = id
+        anchor.registry = viewport.rowRegistry
+        doc.addSubview(anchor)
+        viewport.rowRegistry.register(anchor, for: id)
+    }
+
+    // Place at .latest and let it settle at the bottom.
+    viewport.scrollGeometryChanged(source: .layout)
+    for _ in 0..<4 { await Task.yield() }
+    #expect(viewport.settled)
+    #expect(!viewport.inLiveScroll)
+    #expect(abs(scroll.contentView.bounds.minY - 2000) <= 1)
+    #expect(model.follows(bot))
+
+    // 1. Simulate a discrete mouse wheel / Accessibility upward bounds scroll WITHOUT liveScrollBegan
+    //    and WITHOUT MessageSelection.handle(.scrollWheel).
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: 1750))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    viewport.scrollGeometryChanged(source: .bounds)
+
+    #expect(model.scrolledUp(bot), "Non-liveScroll upward bounds movement must mark personScrolledUp")
+    #expect(!model.follows(bot))
+    #expect(model.away[bot] != nil)
+    #expect(abs(scroll.contentView.bounds.minY - 1750) <= 1, "Transcript must not snap back to bottom")
+
+    // 2. Simulate streaming tail growth (both layout growth and StreamingTailScrollFollower -> grew(proxy:)).
+    doc.frame.size.height += 120
+    observer.frame = doc.bounds
+    viewport.scrollGeometryChanged(source: .layout)
+    viewport.grew(proxy: proxy)
+    #expect(abs(scroll.contentView.bounds.minY - 1750) <= 1, "Streaming layout/grew must never yank a scrolled-up transcript back to bottom")
+
+    // 3. Return to bottom and verify bottom-anchored content shrink (AppKit clamping origin.y upward while
+    //    bottom stays at viewport height) does NOT falsely mark personScrolledUp.
+    model.toBottom(bot)
+    let bottomY = doc.frame.height - scroll.contentView.bounds.height
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: bottomY))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    viewport.scrollGeometryChanged(source: .settle)
+    #expect(model.follows(bot))
+    #expect(!model.scrolledUp(bot))
+
+    // Shrink document by 80pt and clamp clipView origin.y up by 80pt (simulating a collapsed card at bottom).
+    doc.frame.size.height -= 80
+    observer.frame = doc.bounds
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: doc.frame.height - scroll.contentView.bounds.height))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    viewport.scrollGeometryChanged(source: .bounds)
+    #expect(!model.scrolledUp(bot), "Bottom-anchored content shrink clamping bounds must not falsely unpin ChatPin")
+    #expect(model.follows(bot))
+}
+
+@MainActor @Test func chatViewportGrewRespectsActiveScrollAndPoolState() async {
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let proxy = CountingScrollProxy()
+    let bot = UUID()
+    let ids = (0..<12).map { _ in UUID() }
+
+    viewport.show(bot, order: ids, model: model)
+    viewport.attach(proxy)
+    await viewport.position(proxy: proxy)
+    let baseline = proxy.scrollToCount
+
+    // Active scrolling blocks grew(proxy:) from fighting the user's hand.
+    viewport.liveScrollBegan()
+    viewport.grew(proxy: proxy)
+    #expect(proxy.scrollToCount == baseline, "grew(proxy:) must not fight active scrolling")
+    viewport.liveScrollEnded()
+
+    // Inactive warm-pool slot blocks grew(proxy:).
+    viewport.setPoolActive(false)
+    viewport.grew(proxy: proxy)
+    #expect(proxy.scrollToCount == baseline, "Inactive pooled viewport must not auto-scroll on grew(proxy:)")
+
+    // Reactivated and idle at bottom resumes auto-follow.
+    viewport.setPoolActive(true)
+    viewport.grew(proxy: proxy)
+    #expect(proxy.scrollToCount == baseline + 1)
+}

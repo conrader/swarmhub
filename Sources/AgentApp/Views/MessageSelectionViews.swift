@@ -23,9 +23,12 @@ import SwiftUI
     private var describe: (ChatMessage) -> CopiedMessage = { CopiedMessage(author: "", date: $0.transcriptDate, text: MessageCopy.body($0.content)) }
     private var frames: [UUID: CGRect] = [:], inTranscript = false
     let fallbackRowRegistry = ChatRowRegistry()
-    private var cachedWheelTranscriptHit: (location: NSPoint, result: Bool)?
+    private(set) var isPoolActive = true
+    private weak var lastSyncedScrollView: NSScrollView?
+    private var cachedWheelTranscriptHit: (scrollView: ObjectIdentifier, location: NSPoint, result: Bool)?
     private var monitor: Any?, holders = 0
     private var firstResponderObservation: NSKeyValueObservation?
+    nonisolated(unsafe) private var resignKeyObserver: NSObjectProtocol?
     weak var viewport: ChatViewport? {
         didSet {
             cachedWheelTranscriptHit = nil
@@ -37,7 +40,16 @@ import SwiftUI
     init(copyText: @escaping (String) -> Void = copyToPasteboard) { self.copyText = copyText }
 
     func syncScrollView() {
-        viewport?.attachScrollAdjuster(reader?.enclosingScrollView)
+        let current = reader?.enclosingScrollView
+        if current !== lastSyncedScrollView {
+            lastSyncedScrollView = current
+            cachedWheelTranscriptHit = nil
+        }
+        viewport?.attachScrollAdjuster(current)
+    }
+
+    func invalidateWheelHitCache() {
+        cachedWheelTranscriptHit = nil
     }
 
     /// Every body pass: the rows that can be picked (top to bottom) and how each is copied. Never redraws.
@@ -73,7 +85,7 @@ import SwiftUI
     /// Keyboard/menu Copy belongs to a focused text view (including a field editor or custom text input), even
     /// when messages remain picked. Explicitly copying messages from their context menu still works.
     func canCopy(in window: NSWindow) -> Bool {
-        guard reader?.window === window else { return false }
+        guard isPoolActive, let reader, reader.window === window, !reader.isHiddenOrHasHiddenAncestor else { return false }
         let responder = window.firstResponder
         let inOtherText = (responder is NSText || responder is NSTextInputClient || responder is NSTextField)
             && !(responder is TranscriptTextView)
@@ -95,6 +107,7 @@ import SwiftUI
     func hoverTranscript(_ inside: Bool) { inTranscript = inside }
 
     func setPoolActive(_ active: Bool) {
+        isPoolActive = active
         cachedWheelTranscriptHit = nil
         inTranscript = false
         if active {
@@ -103,6 +116,8 @@ import SwiftUI
             characters.cancelTracking()
         }
     }
+
+    var hasActiveSelection: Bool { !state.isEmpty || characters.hasText || characters.hasNativeSelection }
 
     /// Counted: a transcript recreated for another conversation may appear before the old one disappears.
     func install() {
@@ -123,16 +138,25 @@ import SwiftUI
         monitor = nil
         firstResponderObservation?.invalidate()
         firstResponderObservation = nil
+        clearResignKeyObserver()
         cachedWheelTranscriptHit = nil
         inTranscript = false
         clear()
     }
 
+    private func clearResignKeyObserver() {
+        if let observer = resignKeyObserver {
+            NotificationCenter.default.removeObserver(observer)
+            resignKeyObserver = nil
+        }
+    }
+
     func windowDidChange(_ window: NSWindow?) {
         firstResponderObservation?.invalidate()
+        clearResignKeyObserver()
         firstResponderObservation = window?.observe(\.firstResponder, options: [.new]) { [weak self] window, _ in
             MainActor.assumeIsolated {
-                guard let self, let reader = self.reader, reader.window === window, !reader.isHiddenOrHasHiddenAncestor else { return }
+                guard let self, self.isPoolActive, let reader = self.reader, reader.window === window, !reader.isHiddenOrHasHiddenAncestor else { return }
                 let responder = window.firstResponder
                 let inOtherText = (responder is NSText || responder is NSTextInputClient || responder is NSTextField)
                     && !(responder is TranscriptTextView)
@@ -142,16 +166,35 @@ import SwiftUI
                 }
             }
         }
+        if let window {
+            resignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.characters.cancelTracking()
+                    self.inTranscript = false
+                }
+            }
+        }
     }
 
     private func isInsideTranscript(_ event: NSEvent, in window: NSWindow) -> Bool {
-        if inTranscript { return true }
         guard let reader, let content = window.contentView else { return false }
         let point = content.convert(event.locationInWindow, from: nil)
-        if let scroll = reader.enclosingScrollView {
-            return scroll.convert(scroll.bounds, to: content).contains(point)
+        if let scroll = reader.enclosingScrollView, !scroll.bounds.isEmpty {
+            let inside = scroll.convert(scroll.bounds, to: content).contains(point)
+            if !inside && inTranscript { inTranscript = false }
+            return inside
         }
-        return reader.convert(reader.bounds, to: content).contains(point)
+        if !reader.bounds.isEmpty {
+            let inside = reader.convert(reader.bounds, to: content).contains(point)
+            if !inside && inTranscript { inTranscript = false }
+            return inside
+        }
+        return inTranscript
     }
 
     /// The shown row under a click.
@@ -176,13 +219,18 @@ import SwiftUI
         let isContinuation = (!event.phase.isEmpty && event.phase != .began && event.phase != .mayBegin)
             || !event.momentumPhase.isEmpty
         let loc = event.locationInWindow
+        let clipID = ObjectIdentifier(clip)
+        // Reuse only positive hits for the exact same scroll view during a continuous gesture;
+        // never pin a stale `false` if a temporary overlay or nested scrollable view moved away.
         if isContinuation, let cached = cachedWheelTranscriptHit,
+           cached.result,
+           cached.scrollView == clipID,
            abs(loc.x - cached.location.x) <= 1, abs(loc.y - cached.location.y) <= 1 {
-            return cached.result
+            return true
         }
         let pointInClip = clip.convert(loc, from: nil)
         guard clip.bounds.contains(pointInClip) else {
-            cachedWheelTranscriptHit = (loc, false)
+            cachedWheelTranscriptHit = nil
             return false
         }
         // Only check later siblings along `clip`'s ancestor chain whose frame actually overlaps the pointer.
@@ -195,7 +243,7 @@ import SwiftUI
                     for sibling in siblings {
                         guard !sibling.isHidden, sibling.alphaValue > 0.01, sibling.frame.contains(ptInParent) else { continue }
                         if sibling.hitTest(ptInParent) != nil {
-                            cachedWheelTranscriptHit = (loc, false)
+                            cachedWheelTranscriptHit = nil
                             return false
                         }
                     }
@@ -208,7 +256,7 @@ import SwiftUI
         // code blocks forward vertical wheel events to the transcript) using frame-pruned traversal so we never call
         // `NSHostingView.hitTest` at 120 Hz.
         let hit = !hasNestedScrollView(in: clip.contentView, windowPoint: loc, excluding: clip)
-        cachedWheelTranscriptHit = (loc, hit)
+        cachedWheelTranscriptHit = hit ? (clipID, loc, true) : nil
         return hit
     }
 
@@ -236,7 +284,7 @@ import SwiftUI
     /// `eventWindow` is the window the event belongs to (the monitor passes `event.window`); passed in rather than read
     /// from the event, so the routing doesn't depend on AppKit resolving a window number.
     func handle(_ event: NSEvent, in eventWindow: NSWindow?) -> NSEvent? {
-        guard let reader, let window = reader.window, eventWindow === window, !reader.isHiddenOrHasHiddenAncestor else { return event }
+        guard isPoolActive, let reader, let window = reader.window, eventWindow === window, !reader.isHiddenOrHasHiddenAncestor else { return event }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
         switch event.type {
         case .scrollWheel:
@@ -257,6 +305,14 @@ import SwiftUI
             return nil
         case .leftMouseUp where characters.tracking:
             characters.end(at: event.locationInWindow)
+            UIClickDiagnostics.shared.recordSwallowedClick(
+                monitor: "MessageSelection",
+                eventType: "leftMouseUp",
+                location: event.locationInWindow,
+                hitView: nil,
+                modifiers: flags,
+                reason: "characters_tracking_end"
+            )
             return nil
         case .keyDown:
             // Page Up, Home and the up arrow that reach the transcript scroll it towards older messages.
@@ -268,7 +324,7 @@ import SwiftUI
                 selectAll()
                 return nil
             }
-            if event.keyCode == 53, (!state.isEmpty || characters.hasText || characters.hasNativeSelection) {
+            if event.keyCode == 53, hasActiveSelection {
                 clear()
                 return nil
             } // Escape
@@ -277,6 +333,20 @@ import SwiftUI
             return event
         case .rightMouseDown: return menu(event, in: window)
         case .leftMouseDown:
+            // A fresh leftMouseDown can never belong to a previous drag; always reset stale tracking
+            // BEFORE any NSButton exemption so a leaked earlier drag can never swallow the upcoming
+            // leftMouseUp on a header button such as "Details".
+            if characters.tracking {
+                UIClickDiagnostics.shared.recordSwallowedClick(
+                    monitor: "MessageSelection",
+                    eventType: "leftMouseDown_reset_stale_tracking",
+                    location: event.locationInWindow,
+                    hitView: nil,
+                    modifiers: flags,
+                    reason: "canceled_stale_tracking"
+                )
+                characters.cancelTracking()
+            }
             var hit = window.contentView.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
             if !(hit is TranscriptTextView),
                !(hit is NSControl || hit is NSTextInputClient || hit is NSScroller),
@@ -323,6 +393,14 @@ import SwiftUI
                 }
                 if isInsideTranscript(event, in: window) {
                     characters.extend(at: event.locationInWindow)
+                    UIClickDiagnostics.shared.recordSwallowedClick(
+                        monitor: "MessageSelection",
+                        eventType: "leftMouseDown",
+                        location: event.locationInWindow,
+                        hitView: hit,
+                        modifiers: flags,
+                        reason: "shift_extend_text"
+                    )
                     return nil
                 }
             }
@@ -332,6 +410,14 @@ import SwiftUI
             // A message-selection gesture moves keyboard focus out of the composer. The reader supplies native
             // Edit > Copy while it owns focus; clicking back into a text input restores its normal Copy command.
             window.makeFirstResponder(reader)
+            UIClickDiagnostics.shared.recordSwallowedClick(
+                monitor: "MessageSelection",
+                eventType: "leftMouseDown",
+                location: event.locationInWindow,
+                hitView: hit,
+                modifiers: flags,
+                reason: flags.contains(.shift) ? "shift_select_row" : "cmd_toggle_row"
+            )
             return nil
         default: return event
         }
@@ -339,11 +425,19 @@ import SwiftUI
 
     /// A right-click on a picked row: Copy and Deselect. Elsewhere the usual menu.
     private func menu(_ event: NSEvent, in window: NSWindow) -> NSEvent? {
-        guard inTranscript, let id = row(at: event), state.contains(id), let view = window.contentView else { return event }
+        guard isInsideTranscript(event, in: window), let id = row(at: event), state.contains(id), let view = window.contentView else { return event }
         let menu = NSMenu()
         menu.addItem(ActionMenuItem(MessageCopy.menuTitle(count: count), key: "c") { [weak self] in self?.copy() })
         menu.addItem(ActionMenuItem("Deselect Messages") { [weak self] in self?.clear() })
         NSMenu.popUpContextMenu(menu, with: event, for: view)
+        UIClickDiagnostics.shared.recordSwallowedClick(
+            monitor: "MessageSelection",
+            eventType: event.type == .rightMouseDown ? "rightMouseDown" : "ctrl_leftMouseDown",
+            location: event.locationInWindow,
+            hitView: nil,
+            modifiers: event.modifierFlags,
+            reason: "row_context_menu"
+        )
         return nil
     }
 }
@@ -374,12 +468,21 @@ final class MessageSelectionReader: NSView, NSUserInterfaceValidations {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = frame.size != newSize
+        super.setFrameSize(newSize)
+        if changed {
+            selection?.invalidateWheelHitCache()
+        }
+    }
     override func viewDidMoveToSuperview() {
         super.viewDidMoveToSuperview()
+        selection?.invalidateWheelHitCache()
         selection?.syncScrollView()
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        selection?.invalidateWheelHitCache()
         selection?.windowDidChange(window)
         selection?.syncScrollView()
     }

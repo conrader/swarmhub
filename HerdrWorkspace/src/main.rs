@@ -25,6 +25,10 @@ mod desktop;
 mod drive_access;
 mod drive_files;
 mod drive_oauth;
+mod gdrive_integration;
+mod gdrive_oauth;
+mod gmail_integration;
+mod gmail_oauth;
 mod email_drafts;
 mod events;
 mod fleet_notes;
@@ -32,7 +36,10 @@ mod fleet_policy;
 #[cfg(test)]
 mod fleet_tests;
 mod file_preview;
+mod media_http;
 mod first_time;
+mod gcal_integration;
+mod gcal_oauth;
 mod gemini_agent;
 mod antigravity_agent;
 mod antigravity_reaper;
@@ -480,6 +487,13 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(webdav::routes())
         .merge(drive_files::routes())
         .merge(drive_oauth::routes())
+        .merge(gcal_oauth::routes())
+        .merge(gcal_integration::routes())
+        .merge(gdrive_integration::routes())
+        .merge(gdrive_oauth::routes())
+        .merge(gmail_oauth::routes())
+        .merge(gmail_integration::routes())
+        .route(gmail_oauth::CALLBACK_PATH, get(google_oauth_callback))
         .merge(github_project::routes())
         .merge(vault::routes())
         .merge(whatsapp_integration::routes())
@@ -548,12 +562,80 @@ fn workspace_router(workspace: Workspace) -> Router {
         .with_state(workspace)
 }
 
+#[derive(Deserialize)]
+struct GoogleOAuthCallbackQuery {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Shared Google Cloud Console OAuth callback (`/api/integrations/google/oauth/callback`).
+/// Dispatches to Gmail, Google Drive, or Google Calendar based on which integration owns the PKCE
+/// `state` token, so the operator only registers a single Redirect URI in their Google Cloud Console app.
+async fn google_oauth_callback(
+    State(w): State<Workspace>,
+    Query(query): Query<GoogleOAuthCallbackQuery>,
+) -> Response {
+    if let Some(state) = query.state.as_deref().filter(|s| !s.is_empty()) {
+        if let Ok(Some(pending)) = gmail_oauth::take_pending(w.history.file(), state) {
+            return gmail_oauth::finish_oauth_callback(
+                w,
+                pending,
+                query.code.as_deref(),
+                query.error.as_deref(),
+            )
+            .await;
+        }
+        if let Ok(Some(flow)) = gdrive_oauth::take_pending(state) {
+            return gdrive_oauth::finish_oauth_callback(
+                w,
+                flow,
+                query.code.as_deref(),
+                query.error.as_deref(),
+            )
+            .await;
+        }
+        if let Ok(Some(attempt)) = gcal_oauth::take_pending(state) {
+            return gcal_oauth::finish_oauth_callback(
+                w,
+                attempt,
+                query.code.as_deref(),
+                query.error.as_deref(),
+            )
+            .await;
+        }
+    }
+    let mut response = (
+        StatusCode::OK,
+        Html(
+            "<!doctype html><meta charset=utf-8><title>Google sign-in incomplete</title>\
+             <style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}h1{font-size:22px}p{color:#515154;line-height:1.5}</style>\
+             <h1>Google sign-in incomplete</h1>\
+             <p>This Google OAuth link has expired, was cancelled, or was already used. Return to SwarmHub Settings → Integrations and try connecting again.</p>",
+        ),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
 async fn local_browser(State(state): State<Workspace>, request: Request, next: Next) -> Response {
     let local_hook = (request.uri().path().starts_with("/hooks/routines/")
         || request.uri().path().starts_with("/hooks/triggers/")
         || request.uri().path() == "/hooks/slack")
         && !request.headers().contains_key(header::ORIGIN);
-    let api = request.uri().path().starts_with("/api/");
+    let oauth_callback = request.method() == axum::http::Method::GET
+        && (request.uri().path() == gmail_oauth::CALLBACK_PATH
+            || request.uri().path() == gmail_oauth::LEGACY_CALLBACK_PATH
+            || request.uri().path() == gdrive_oauth::LEGACY_CALLBACK_PATH
+            || request.uri().path() == gcal_oauth::LEGACY_CALLBACK_PATH);
+    let api = request.uri().path().starts_with("/api/") && !oauth_callback;
     let authorized = api && request
         .headers()
         .get(header::AUTHORIZATION)
@@ -602,7 +684,9 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     let page_viewer = request.uri().path() == "/view/page";
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    }
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     let policy = if page_viewer {
         "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".into()
@@ -1662,8 +1746,13 @@ async fn launch_agent(
     };
     let task = runtime_task(&body.task, body.turn_reference.as_deref())?;
     let first_task = staged.as_ref().map(|(_, suffix)| format!("{task}{suffix}"));
+    let dynamic_note = if body.warm {
+        None
+    } else {
+        bots::launch_dynamic_note(&w, &body.name)?
+    };
     // A warm agent reads the same words around its first message. Check now that a message still fits.
-    let message = warm::first_message(
+    let message = warm::first_message_with_dynamic(
         if body.warm {
             "A first message."
         } else {
@@ -1671,6 +1760,8 @@ async fn launch_agent(
         },
         &instructions,
         &hints,
+        dynamic_note.as_deref(),
+        false,
     )?;
     let (message, shown) = if body.warm {
         (message, person_profile::Shown::default())
@@ -2871,38 +2962,49 @@ async fn file_info(
     State(w): State<Workspace>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (name, data) = w.history.artifact(id)?.ok_or(ApiError::NotFound)?;
+    let (name, data) = history_http::read(&w.history, move |db| history::History::artifact_on(db, id))
+        .await
+        .map_err(ApiError::Journal)?
+        .ok_or(ApiError::NotFound)?;
     Ok(Json(file_preview::info(&name, &data)).into_response())
 }
 
-async fn file_image(State(w): State<Workspace>, Path(id): Path<i64>) -> Result<Response, ApiError> {
-    let (_, data) = w.history.artifact(id)?.ok_or(ApiError::NotFound)?;
-    file_preview::raster_response(data)
+async fn file_image(
+    State(w): State<Workspace>,
+    Path(id): Path<i64>,
+    Query(query): Query<media_http::ImageQuery>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    media_http::serve_artifact_image(w.history, id, &headers, &method, query.target_max_dim()).await
 }
 
 async fn download_file(
     State(w): State<Workspace>,
     Path(id): Path<i64>,
-) -> Result<impl IntoResponse, ApiError> {
-    let (name, data) = w.history.artifact(id)?.ok_or(ApiError::NotFound)?;
-    Ok(file_download_response(&name, data))
+    Query(query): Query<media_http::DownloadQuery>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    media_http::serve_artifact(
+        w.history,
+        id,
+        &headers,
+        &method,
+        query.inline.unwrap_or(0) != 0,
+    )
+    .await
 }
 
 pub(crate) fn file_download_response(name: &str, data: Vec<u8>) -> Response {
-    let mut encoded = String::with_capacity(name.len());
-    for byte in name.bytes() {
-        if byte.is_ascii_alphanumeric() || b"._-".contains(&byte) {
-            encoded.push(char::from(byte));
-        } else {
-            use std::fmt::Write;
-            let _ = write!(&mut encoded, "%{byte:02X}");
-        }
-    }
-    let disposition = format!("attachment; filename*=UTF-8''{encoded}");
+    let disposition = media_http::content_disposition(name, false);
+    let len = data.len().to_string();
     (
         [
             (header::CONTENT_TYPE, "application/octet-stream"),
             (header::CONTENT_DISPOSITION, disposition.as_str()),
+            (header::CONTENT_LENGTH, len.as_str()),
+            (header::ACCEPT_RANGES, "bytes"),
         ],
         data,
     )

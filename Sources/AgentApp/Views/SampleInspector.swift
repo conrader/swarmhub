@@ -105,8 +105,8 @@ private struct SampleModelPickerBody: View {
     let selection: String
 
     var body: some View {
-        HStack(spacing: 6) {
-            Text("\(profile.contextPercent(in: bot))% ctx").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        HoverButtonSurface { hovered in
             Menu {
                 Picker("Sample model", selection: Binding(get: { selection }, set: { model in
                     store.selectSampleModel(model, for: bot)
@@ -114,14 +114,38 @@ private struct SampleModelPickerBody: View {
                     ForEach(profile.models, id: \.self) { Text(verbatim: $0).tag($0) }
                 }.pickerStyle(.inline)
             } label: {
-                Text(verbatim: selection).font(.caption)
+                HStack(spacing: 5) {
+                    Text(verbatim: selection)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("\(profile.contextPercent(in: bot))%")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 28)
+                .background(AppColor.raised, in: shape)
+                .overlay {
+                    if hovered { shape.fill(Color.primary.opacity(0.055)) }
+                }
+                .overlay {
+                    shape.strokeBorder(hovered ? AppColor.outline : AppColor.outline.opacity(0.65), lineWidth: 1)
+                }
+                .contentShape(shape)
             }
-            .controlSize(.small)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
             .accessibilityLabel("Choose sample model for " + bot.name)
             .accessibilityValue(selection)
             .accessibilityIdentifier("chat.sample.model")
             .help("Choose sample model for " + bot.name)
-        }.fixedSize()
+            .chromeProbe("chat_model")
+        }
     }
 }
 
