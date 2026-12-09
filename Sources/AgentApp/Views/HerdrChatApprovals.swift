@@ -168,7 +168,23 @@ private struct HerdrApprovalReviewBody: View {
     }
 
     private func respond(_ decision: HerdrClient.Decision) {
-        guard !busy else { return }
+        guard !busy else {
+            UIClickDiagnostics.shared.recordActionDropped(
+                action: "approval_decision",
+                source: "approval_card",
+                reason: "already_busy",
+                botID: bot.id,
+                botName: bot.name
+            )
+            return
+        }
+        UIClickDiagnostics.shared.recordUIAction(
+            action: "approval_decision",
+            source: "approval_card",
+            botID: bot.id,
+            botName: bot.name,
+            target: String(describing: decision)
+        )
         busy = true
         error = nil
         Task {
@@ -188,7 +204,17 @@ private struct HerdrApprovalReviewBody: View {
                 // The person answered: the card leaves the transcript's foot and the chat follows from the newest.
                 store.chatScroll.personSent(group?.id ?? bot.id)
                 didDecide()
-            } catch { self.error = error.localizedDescription }
+            } catch {
+                self.error = error.localizedDescription
+                UIClickDiagnostics.shared.recordUIError(
+                    domain: "approval",
+                    error: error.localizedDescription,
+                    action: "approval_decision",
+                    botID: bot.id,
+                    botName: bot.name,
+                    userVisible: true
+                )
+            }
         }
     }
 }

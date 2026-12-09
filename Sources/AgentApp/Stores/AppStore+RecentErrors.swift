@@ -46,10 +46,24 @@ extension AppStore {
     func presentError(_ detail: String, reason: DismissedError.Reason, bot: Bot? = nil) {
         errorMessage = detail
         pendingError = DismissedError(id: UUID(), date: now(), botID: bot?.id, reason: reason)
+        UIClickDiagnostics.shared.recordUIError(
+            domain: reason.rawValue,
+            error: detail,
+            botID: bot?.id,
+            botName: bot?.name,
+            userVisible: true
+        )
     }
 
     /// Adds to the recent errors list without an alert, for a failure the chat already shows on a message's row.
     func recordError(reason: DismissedError.Reason, bot: Bot? = nil) {
+        UIClickDiagnostics.shared.recordUIError(
+            domain: reason.rawValue,
+            error: reason.explanation,
+            botID: bot?.id,
+            botName: bot?.name,
+            userVisible: false
+        )
         guard persistenceEnabled else { return }
         let entry = DismissedError(id: UUID(), date: now(), botID: bot?.id, reason: reason)
         defaults.set(try? JSONEncoder().encode([entry] + Array(recentErrors.prefix(Self.recentErrorLimit - 1))), forKey: Self.recentErrorsKey)

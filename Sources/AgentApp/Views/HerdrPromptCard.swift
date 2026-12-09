@@ -59,6 +59,13 @@ private struct HerdrPromptCardBody: View {
                 Spacer(minLength: 8)
                 if let agent = prompt.agent {
                     Button(prompt.actionTitle) {
+                        UIClickDiagnostics.shared.recordUIAction(
+                            action: "prompt_card_action",
+                            source: "herdr_prompt_card",
+                            botID: bot.id,
+                            botName: bot.name,
+                            target: prompt.needsSignIn ? "sign_in" : "terminal"
+                        )
                         guard prompt.needsSignIn else { terminal = true; return }
                         starting = true
                         Task {

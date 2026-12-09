@@ -197,6 +197,12 @@ import SwiftUI
         return inTranscript
     }
 
+    /// True unless an overlay or sibling view above the transcript's scroll view intercepted `hit`.
+    private func isHitInsideTranscript(_ hit: NSView?) -> Bool {
+        guard let scroll = reader?.enclosingScrollView, let hit else { return true }
+        return hit === scroll || hit.isDescendant(of: scroll)
+    }
+
     /// The shown row under a click.
     private func row(at event: NSEvent) -> UUID? {
         guard let reader else { return nil }
@@ -305,11 +311,12 @@ import SwiftUI
             return nil
         case .leftMouseUp where characters.tracking:
             characters.end(at: event.locationInWindow)
+            let hit = window.contentView.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
             UIClickDiagnostics.shared.recordSwallowedClick(
                 monitor: "MessageSelection",
                 eventType: "leftMouseUp",
                 location: event.locationInWindow,
-                hitView: nil,
+                hitView: hit,
                 modifiers: flags,
                 reason: "characters_tracking_end"
             )
@@ -348,8 +355,14 @@ import SwiftUI
                 characters.cancelTracking()
             }
             var hit = window.contentView.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
-            if !(hit is TranscriptTextView),
+            let hitInTranscript = isHitInsideTranscript(hit)
+            let isInteractiveAX = hitInTranscript
+                && !(hit is TranscriptTextView)
+                && UIClickDiagnostics.isInteractiveAccessibilityTarget(in: window, at: event.locationInWindow)
+            if hitInTranscript,
+               !(hit is TranscriptTextView),
                !(hit is NSControl || hit is NSTextInputClient || hit is NSScroller),
+               !isInteractiveAX,
                !flags.contains(.control), !flags.contains(.command),
                isInsideTranscript(event, in: window),
                let viewport,
@@ -379,10 +392,11 @@ import SwiftUI
                     clear()
                 }
                 // Whitespace in the transcript is a keyboard focus target too.
-                // Text fields and button editors retain their normal click handling.
+                // Text fields, NSControls, and pure-SwiftUI buttons (AXButton/etc.) retain their normal click handling.
                 if let hit, let scroll = reader.enclosingScrollView,
                    hit.enclosingScrollView === scroll,
-                   !(hit is NSControl || hit is NSTextInputClient || hit is NSScroller) {
+                   !(hit is NSControl || hit is NSTextInputClient || hit is NSScroller),
+                   !isInteractiveAX {
                     window.makeFirstResponder(reader)
                 }
                 return event
@@ -391,7 +405,7 @@ import SwiftUI
                 if hit is TranscriptTextView {
                     return event
                 }
-                if isInsideTranscript(event, in: window) {
+                if hitInTranscript, isInsideTranscript(event, in: window) {
                     characters.extend(at: event.locationInWindow)
                     UIClickDiagnostics.shared.recordSwallowedClick(
                         monitor: "MessageSelection",
@@ -404,7 +418,7 @@ import SwiftUI
                     return nil
                 }
             }
-            guard isInsideTranscript(event, in: window), let id = row(at: event) else { return event }
+            guard hitInTranscript, isInsideTranscript(event, in: window), let id = row(at: event) else { return event }
             characters.clear()
             if flags.contains(.shift) { extend(to: id) } else { toggle(id) }
             // A message-selection gesture moves keyboard focus out of the composer. The reader supplies native
@@ -425,7 +439,8 @@ import SwiftUI
 
     /// A right-click on a picked row: Copy and Deselect. Elsewhere the usual menu.
     private func menu(_ event: NSEvent, in window: NSWindow) -> NSEvent? {
-        guard isInsideTranscript(event, in: window), let id = row(at: event), state.contains(id), let view = window.contentView else { return event }
+        let hit = window.contentView.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
+        guard isHitInsideTranscript(hit), isInsideTranscript(event, in: window), let id = row(at: event), state.contains(id), let view = window.contentView else { return event }
         let menu = NSMenu()
         menu.addItem(ActionMenuItem(MessageCopy.menuTitle(count: count), key: "c") { [weak self] in self?.copy() })
         menu.addItem(ActionMenuItem("Deselect Messages") { [weak self] in self?.clear() })
@@ -434,7 +449,7 @@ import SwiftUI
             monitor: "MessageSelection",
             eventType: event.type == .rightMouseDown ? "rightMouseDown" : "ctrl_leftMouseDown",
             location: event.locationInWindow,
-            hitView: nil,
+            hitView: hit,
             modifiers: event.modifierFlags,
             reason: "row_context_menu"
         )

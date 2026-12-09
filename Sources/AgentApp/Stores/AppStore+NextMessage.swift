@@ -66,6 +66,12 @@ extension AppStore {
                 }, kind: Self.nextMessageKind)
             } catch {
                 errorMessage = "Could not save the message queue: \(error.localizedDescription)"
+                UIClickDiagnostics.shared.recordUIError(
+                    domain: "message_queue",
+                    error: error.localizedDescription,
+                    action: "cancel_queued_send",
+                    userVisible: true
+                )
                 return false
             }
         }
@@ -260,7 +266,17 @@ extension AppStore {
             try validateArtifactAccess(user, botID: bot.id)
             files = try user.attachments.map(attachmentEncoder.taskFile(for:))
             try HerdrClient.TaskFile.validate(files)
-        } catch { return }
+        } catch {
+            UIClickDiagnostics.shared.recordUIError(
+                domain: "steer_into_server_turn",
+                error: error.localizedDescription,
+                action: "prepare_steer_files",
+                botID: bot.id,
+                botName: bot.name,
+                userVisible: false
+            )
+            return
+        }
         guard next.kind == .turn, tracksPredecessor(of: user, in: bot),
               turn(in: bot) == nil, !turns.inFlightSteers.contains(user.id),
               let index = turns.nextMessages.firstIndex(where: { $0.id == next.id }),
@@ -276,6 +292,14 @@ extension AppStore {
             outcome = "uncertain"
         } catch {
             recordNextMessage(next, .waiting)
+            UIClickDiagnostics.shared.recordUIError(
+                domain: "steer_into_server_turn",
+                error: error.localizedDescription,
+                action: "steer_current_turn",
+                botID: bot.id,
+                botName: bot.name,
+                userVisible: false
+            )
             if case HerdrClient.Failure.http(409, _) = error {
                 // This head holds the bot's queue until the pinned agent is idle.
                 user.metadata[TurnWaitCopy.steerRefused] = "1"

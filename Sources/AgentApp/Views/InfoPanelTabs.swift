@@ -174,7 +174,16 @@ extension AppStore {
     func visibleInfoTab(for bot: Bot, requested: AgentInfoTab) -> AgentInfoTab { infoTabs(for: bot).contains(requested) ? requested : .overview }
 
     /// Opens the panel on `tab`.
-    func openInfoTab(_ tab: AgentInfoTab, at width: CGFloat? = nil) { inspectorTerminal = nil; infoTab = tab; revealDetails(at: width) }
+    func openInfoTab(_ tab: AgentInfoTab, at width: CGFloat? = nil) {
+        UIClickDiagnostics.shared.recordUIAction(
+            action: "open_info_tab",
+            source: "store_open_info_tab",
+            botID: workspaceSelection.untrackedSelectedBot?.id,
+            botName: workspaceSelection.untrackedSelectedBot?.name,
+            target: tab.rawValue
+        )
+        inspectorTerminal = nil; infoTab = tab; revealDetails(at: width)
+    }
 }
 
 /// Pure, deterministic width-packing planner for the adaptive Inspector tab bar (`256pt`–`680pt`).

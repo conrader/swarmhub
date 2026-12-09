@@ -29,7 +29,10 @@ struct SidebarView: View {
     }
 
     private var search: some View {
-        Button { store.showingCommandPalette = true } label: {
+        Button {
+            UIClickDiagnostics.shared.recordUIAction(action: "open_command_palette", source: "sidebar_search")
+            store.showingCommandPalette = true
+        } label: {
             HStack {
                 ViewThatFits(in: .horizontal) {
                     Text("Jump to bot or Page…").fixedSize()
@@ -103,7 +106,10 @@ struct SidebarView: View {
                     }
                     // Nothing hidden, nothing to unfold.
                     if !store.hiddenChatBots.isEmpty || store.groups.contains(where: \.isHidden) {
-                        Button { store.showingHiddenBots.toggle() } label: {
+                        Button {
+                            store.showingHiddenBots.toggle()
+                            UIClickDiagnostics.shared.recordUIAction(action: "toggle_hidden_chats", source: "sidebar_hidden_chats")
+                        } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: store.showingHiddenBots ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
                                 Text("Hidden chats").font(.system(size: 12))
@@ -173,7 +179,10 @@ struct SidebarView: View {
             }.buttonStyle(.plain).help("Settings (\(AppCommand.settings.shortcutText))").accessibilityLabel("Settings")
             Spacer(minLength: 2)
             SidebarTodosButton(store: store)
-            Button { store.showOnlyAttention = false; store.showingActivity = true } label: {
+            Button {
+                UIClickDiagnostics.shared.recordUIAction(action: "open_activity", source: "sidebar_activity_button")
+                store.showOnlyAttention = false; store.showingActivity = true
+            } label: {
                 ViewThatFits(in: .horizontal) {
                     Label("Activity", systemImage: AppCommand.activity.icon).fixedSize()
                     Image(systemName: AppCommand.activity.icon)
@@ -241,7 +250,10 @@ private struct SidebarTodosButton: View {
 
     var body: some View {
         let todoCount = store.herdrPolling.todos.openBadgeCount
-        Button { store.showOnlyAttention = false; store.showingTodos = true } label: {
+        Button {
+            UIClickDiagnostics.shared.recordUIAction(action: "open_fleet_todos", source: "sidebar_todos_button")
+            store.showOnlyAttention = false; store.showingTodos = true
+        } label: {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 4) {
                     Label("Todos", systemImage: "checklist").fixedSize()
@@ -330,6 +342,7 @@ struct SidebarAttentionButton: View {
     private var content: some View {
         let count = store.attentionBadgeCount(inboxes: inboxes, readings: readings)
         return Button {
+            UIClickDiagnostics.shared.recordUIAction(action: "open_needs_attention", source: "sidebar_attention_button")
             store.showOnlyAttention = true
         } label: {
             HStack(spacing: 7) {

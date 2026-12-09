@@ -94,6 +94,14 @@ extension AppStore {
         if let helper, revealInSidebar { revealSession(helper, for: bot) }
         if remember { rememberSelection(bot: bot) }
         if helper == nil, bot.isUnread { bot.unreadCount = 0; bot.manualUnread = false; save() }
+        if switching {
+            UIClickDiagnostics.shared.recordUIAction(
+                action: "open_bot",
+                source: helper == nil ? "bot_selection" : "helper_selection",
+                botID: bot.id,
+                botName: bot.name
+            )
+        }
     }
 
     /// Media tab → the message in the chat.

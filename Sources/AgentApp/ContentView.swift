@@ -277,7 +277,7 @@ private struct WorkspaceInspectorContent: View {
             SelectionWarmInspectorPoolRepresentable(
                 controller: warmPool,
                 store: store,
-                detailsVisible: detailsVisible
+                detailsVisible: detailsVisible && selection.isBotInspectorActive
             )
         }
     }

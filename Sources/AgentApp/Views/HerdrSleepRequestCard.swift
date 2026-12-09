@@ -84,7 +84,22 @@ private struct HerdrSleepRequestCardBody: View {
     }
 
     private func run(_ id: String, _ action: @escaping @MainActor () async -> Void) {
-        guard working.insert(id).inserted else { return }
+        guard working.insert(id).inserted else {
+            UIClickDiagnostics.shared.recordActionDropped(
+                action: "sleep_request_action",
+                source: "sleep_request_card",
+                reason: "already_working",
+                botID: manager.id,
+                botName: manager.name
+            )
+            return
+        }
+        UIClickDiagnostics.shared.recordUIAction(
+            action: "sleep_request_action",
+            source: "sleep_request_card",
+            botID: manager.id,
+            botName: manager.name
+        )
         Task { await action(); working.remove(id) }
     }
 }

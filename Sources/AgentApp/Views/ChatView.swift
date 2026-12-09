@@ -187,7 +187,10 @@ struct PooledChatView: View {
                     Label("Sleeping · Autonomous activity and peer messages are paused. Direct messages still work.", systemImage: "moon.zzz.fill")
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Wake") { store.setSleeping(false, for: bot) }
+                    Button("Wake") {
+                        UIClickDiagnostics.shared.recordUIAction(action: "wake_bot", source: "sleeping_banner", botID: bot.id, botName: bot.name)
+                        store.setSleeping(false, for: bot)
+                    }
                         .buttonStyle(.appleSecondary)
                         .controlSize(.small)
                         .disabled(store.sleepChanges.contains(bot.id))
@@ -365,6 +368,7 @@ struct PooledChatView: View {
         let help = mission.map { "Mission · \(MissionCopy.status($0, now: .now)) — \($0.objective)" }
             ?? "Give \(bot.name) a lasting direction to work on around the clock"
         return Button {
+            UIClickDiagnostics.shared.recordUIAction(action: "open_mission_editor", source: "chat_header_mission", botID: bot.id, botName: bot.name)
             store.missionEditor = MissionEditorRequest(bot: bot.id)
         } label: {
             if let mission {
@@ -626,11 +630,17 @@ private struct ChatComposerHost: View {
     var body: some View {
         AttachmentComposer(intake: intake) { attachments in
             ComposerView(text: $draft, attachments: attachments, jump: jump, isStreaming: store.isStreaming(in: bot), canStop: store.canStop(in: bot), isStopping: store.isStopping(bot), canSteer: store.canSteer(in: bot), awaitingSteer: store.turn(in: bot)?.awaitingSteerCapability == true, hint: store.steerHint ?? store.herdrFirstReplyHint(for: bot),
-                         send: send, stop: { store.stop(bot) },
+                         send: send, stop: {
+                             UIClickDiagnostics.shared.recordUIAction(action: "stop_turn", source: "composer_stop", botID: bot.id, botName: bot.name)
+                             store.stop(bot)
+                         },
                          hasQueuedChain: store.hasWaitingTurn(in: bot) || store.hasHeldBurst(in: bot),
                          hasBlockingOverlay: hasBlockingOverlay,
                          hasActiveSelection: hasActiveSelection,
-                         cancelChain: { store.cancelMessageChain(in: bot) },
+                         cancelChain: {
+                             UIClickDiagnostics.shared.recordUIAction(action: "cancel_chain", source: "composer_cancel_chain", botID: bot.id, botName: bot.name)
+                             return store.cancelMessageChain(in: bot)
+                         },
                          attach: attach, pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
                          reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
                          mentionMembers: store.directMentionMembers,
@@ -735,15 +745,48 @@ private struct ChatComposerHost: View {
         store.pendingComposerInsertion = nil
         store.composerFocus = bot.id
     }
-    private func attach(_ urls: [URL]) { intake.attach(urls, store: store) }
+    private func attach(_ urls: [URL]) {
+        UIClickDiagnostics.shared.recordUIAction(action: "attach_files", source: "chat_composer", botID: bot.id, botName: bot.name, details: ["count": String(urls.count)])
+        intake.attach(urls, store: store)
+    }
     private func send() {
-        guard store.openConversation === bot else { return }
+        guard store.openConversation === bot else {
+            UIClickDiagnostics.shared.recordActionDropped(
+                action: "composer_send",
+                source: "chat_composer",
+                reason: "open_conversation_mismatch",
+                botID: bot.id,
+                botName: bot.name,
+                details: ["open_conversation": store.openConversation?.id.uuidString ?? "nil"]
+            )
+            return
+        }
         let value = draft, items = intake.items
         // Enter on an empty composer sends the lines held from a quick burst at once.
         if value.isEmpty, items.isEmpty, store.turns.bursts[bot.id] != nil || store.turns.pendingFlushes[bot.id] != nil {
+            UIClickDiagnostics.shared.recordUIAction(action: "flush_burst", source: "chat_composer", botID: bot.id, botName: bot.name)
             store.flushBurst(for: bot, settle: true); return
         }
-        guard !intake.isReading, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !items.isEmpty else { return }
+        guard !intake.isReading else {
+            UIClickDiagnostics.shared.recordActionDropped(
+                action: "composer_send",
+                source: "chat_composer",
+                reason: "attachments_still_reading",
+                botID: bot.id,
+                botName: bot.name
+            )
+            return
+        }
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !items.isEmpty else {
+            UIClickDiagnostics.shared.recordActionDropped(
+                action: "composer_send",
+                source: "chat_composer",
+                reason: "empty_draft",
+                botID: bot.id,
+                botName: bot.name
+            )
+            return
+        }
         // The bubble shows at once. Whether the server takes files is checked by the turn itself, which reads the
         // workspace anyway (`HerdrClient.deliver`), and a refusal shows on the message's row.
         submit(value, items: items)
@@ -751,7 +794,24 @@ private struct ChatComposerHost: View {
 
     private func submit(_ value: String, items: [ChatAttachment]) {
         viewport.latest() // Sending always returns to the newest, wherever the person was reading.
-        if store.send(text: value, attachments: items) { draft = ""; intake.items = [] }
+        if store.send(text: value, attachments: items) {
+            UIClickDiagnostics.shared.recordUIAction(
+                action: "composer_send",
+                source: "chat_composer",
+                botID: bot.id,
+                botName: bot.name,
+                details: ["attachments": String(items.count)]
+            )
+            draft = ""; intake.items = []
+        } else {
+            UIClickDiagnostics.shared.recordActionDropped(
+                action: "composer_send",
+                source: "chat_composer",
+                reason: "store_send_rejected",
+                botID: bot.id,
+                botName: bot.name
+            )
+        }
     }
 }
 

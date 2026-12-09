@@ -64,6 +64,16 @@ final class WindowDragView: NSView {
                     return nil
                 }
             }
+            // Also defer whenever the click falls inside any visible interactive button probe
+            // (custom SwiftUI ButtonStyles such as .appleSecondary/.appleIcon/.plain are not NSControls).
+            if let window {
+                let inWindow = parent.convert(point, to: nil)
+                let topLeft = CGPoint(x: inWindow.x, y: window.frame.height - inWindow.y)
+                let frames = ChromeProbes.frames(in: window)
+                if UIClickDiagnostics.interactiveButtonProbes.contains(where: { frames[$0]?.contains(topLeft) == true }) {
+                    return nil
+                }
+            }
         }
         return self
     }
@@ -87,17 +97,29 @@ final class WindowDragView: NSView {
                                                  clickCount: event.clickCount,
                                                  doubleClickAction: WindowDragDecision.doubleClickSetting())
         let topLeft = CGPoint(x: event.locationInWindow.x, y: yFromTop)
-        let trackedProbes = ["show_details", "close_details", "hide_sidebar", "show_sidebar", "new_bot", "search"]
         let frames = ChromeProbes.frames(in: window)
-        let overlappedProbe = trackedProbes.first { frames[$0]?.contains(topLeft) == true }
-        if overlappedProbe != nil || event.clickCount == 1 {
+        let overlappedProbe = UIClickDiagnostics.interactiveButtonProbes
+            .sorted()
+            .first { frames[$0]?.contains(topLeft) == true }
+        if let overlappedProbe {
+            UIClickDiagnostics.shared.recordDragStripClick(
+                decision: "deferred_to_probe",
+                location: event.locationInWindow,
+                yFromTop: yFromTop,
+                systemZone: systemZone,
+                clickCount: event.clickCount,
+                overlappedProbe: overlappedProbe
+            )
+            return
+        }
+        if event.clickCount == 1 {
             UIClickDiagnostics.shared.recordDragStripClick(
                 decision: String(describing: decision),
                 location: event.locationInWindow,
                 yFromTop: yFromTop,
                 systemZone: systemZone,
                 clickCount: event.clickCount,
-                overlappedProbe: overlappedProbe
+                overlappedProbe: nil
             )
         }
         switch decision {
