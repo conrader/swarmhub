@@ -90,6 +90,10 @@ struct WorkspaceAttentionSnapshot {
         storeChanges = store.objectWillChange.sink { [weak self] in self?.storeDirty = true }
     }
 
+    func markPollingDirty() {
+        storeDirty = true
+    }
+
     private func watch<P: Publisher>(_ publisher: P) -> AnyCancellable where P.Failure == Never {
         subscribed += 1
         return publisher.dropFirst().sink { [weak self] _ in self?.invalidate() }

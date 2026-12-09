@@ -126,18 +126,42 @@ import AppKit
     let herdrTunnels = HerdrTunnels()
     var personTimezoneObserver: AnyCancellable?
     var personSettingsModels: [String: HerdrPersonSettings] = [:]
+    /// Scoped observable state for high-churn Herdr polling data (presence, readiness, helpers, readings, quotas, rosters, SSH logins).
+    let herdrPolling = HerdrPollingState()
+    /// Per-server short-TTL cache & in-flight coalescer for `/api/workspace` and `/api/profiles`.
+    var herdrWorkspaceCaches: [String: (key: String, cache: HerdrWorkspaceCache)] = [:]
+    /// In-flight `refreshHerdrAgentReading` tasks coalesced per `(bot, server, template, shared, model)`.
+    var herdrReadingInFlight: [HerdrReadingKey: Task<HerdrAgentReading?, Never>] = [:]
+    /// Config key that produced each bot's current `herdrAgentReadings` entry.
+    var herdrReadingConfigKeys: [UUID: HerdrReadingKey] = [:]
+    /// Short TTL for reusing a fresh `refreshHerdrAgentReading` snapshot when `requireFresh == false`.
+    var herdrReadingCacheTTL: Duration = HerdrWorkspaceCache.defaultTTL
+    /// Negative/positive lookup cache of message IDs already checked by `attachJournalPublications`.
+    var checkedPublicationMessageIDs: Set<UUID> = []
     /// Each direct or group session's last helper listing, its read state, and the helper open in the detail column.
-    @Published var herdrHelpers: [HerdrHelperParent: HerdrClient.Helpers] = [:] { didSet { herdrHelpersRevision &+= 1 } }
+    var herdrHelpers: [HerdrHelperParent: HerdrClient.Helpers] {
+        get { herdrPolling.helpers }
+        set { if herdrPolling.setHelpers(newValue) { herdrHelpersRevision &+= 1 } }
+    }
     var openHerdrHelper: HerdrHelperSelection? {
         get { workspaceSelection.openHerdrHelper }
         set { if workspaceSelection.openHerdrHelper != newValue { workspaceSelection.openHerdrHelper = newValue } }
     }
-    @Published var herdrHelperReads: [HerdrHelperParent: HerdrHelperRead] = [:] { didSet { herdrHelpersRevision &+= 1 } }
+    var herdrHelperReads: [HerdrHelperParent: HerdrHelperRead] {
+        get { herdrPolling.helperReads }
+        set { if herdrPolling.setHelperReads(newValue) { herdrHelpersRevision &+= 1 } }
+    }
     private(set) var herdrHelpersRevision = 0
-    @Published var helperRosters: [String: HerdrHelperRoster] = [:]
+    var helperRosters: [String: HerdrHelperRoster] {
+        get { herdrPolling.rosters.rostersByServer }
+        set { herdrPolling.setRosters(newValue) }
+    }
     var helperRosterObserved: [String: ContinuousClock.Instant] = [:]
     var legacyHelperParentServers: Set<HerdrServer> = []
-    @Published var helperGroupNames: [HerdrHelperParent: String] = [:]
+    var helperGroupNames: [HerdrHelperParent: String] {
+        get { herdrPolling.helperGroupNames }
+        set { herdrPolling.setHelperGroupNames(newValue) }
+    }
     var archivedHelperRevisions: [HerdrHelperParent: Int64] = [:]
     var helperListingFailures: [HerdrHelperParent: Int] = [:]
     var cachedServerList: (json: String?, legacy: String?, servers: [HerdrServer])?
@@ -162,7 +186,10 @@ import AppKit
     var sleepRevision: [String: Int] = [:]
     @Published var teamErrors: [String: String] = [:]
     /// Each server's AI usage-limit readings, from its workspace feed.
-    @Published var herdrAIQuotas: [String: [AIQuota.Row]] = [:]
+    var herdrAIQuotas: [String: [AIQuota.Row]] {
+        get { herdrPolling.quotas.quotasByServer }
+        set { herdrPolling.setQuotas(newValue) }
+    }
     /// Each Herdr bot's newest mission, as its workspace last reported it (`AppStore+Missions.swift`).
     @Published var herdrMissions: [UUID: HerdrClient.ServerMission] = [:]
     /// Servers that keep missions: their bots show the Mission button.
@@ -186,20 +213,13 @@ import AppKit
     var herdrMovingWork: Set<UUID> = []
     var herdrMovesCleaning: Set<UUID> = []
     @Published var checkingHerdrModelChoices: Set<UUID> = []
-    private var _herdrAgentPresence: [UUID: HerdrAgentPresence] = [:]
     let botUsageBook = BotUsageBook()
     lazy var storeRef = AppStoreRef(self)
 
     var herdrAgentPresence: [UUID: HerdrAgentPresence] {
-        get { _herdrAgentPresence }
+        get { herdrPolling.presence }
         set {
-            let old = _herdrAgentPresence
-            let structural = old.count != newValue.count || newValue.contains { id, value in
-                guard let prev = old[id] else { return true }
-                return !prev.structurallyEquals(value)
-            }
-            if structural { objectWillChange.send() }
-            _herdrAgentPresence = newValue
+            let old = herdrPolling.setPresence(newValue)
             botUsageBook.sync(old: old, new: newValue)
         }
     }
@@ -214,7 +234,10 @@ import AppKit
     /// What each Herdr bot's agent runs on, as last read from its server (`refreshHerdrAgentReading`): the Details
     /// panel and the chat header show it by name.
     var herdrReadingUpdated: [UUID: ContinuousClock.Instant] = [:]
-    @Published var herdrAgentReadings: [UUID: HerdrAgentReading] = [:]
+    var herdrAgentReadings: [UUID: HerdrAgentReading] {
+        get { herdrPolling.readings }
+        set { herdrPolling.setReadings(newValue) }
+    }
     /// Each Herdr bot's quota fallback while it lasts, and whether the bot uses one at all, as its server's bot
     /// directory last said (`AppStore+HerdrQuotaFallback.swift`). A server without the fallback fills neither.
     @Published var herdrQuotaFallbacks: [UUID: HerdrQuotaFallback] = [:]
@@ -224,8 +247,14 @@ import AppKit
     /// Whether each Herdr bot's agent is running, and ready for a message or still starting (`AppStore+HerdrWarm.swift`):
     /// the chat header says it. `herdrWarming`: the starts ahead of time that are on their way, by bot; a message to
     /// such a bot waits for its start. `herdrNoWarmStarts`: the servers and agent programs that refused such a start.
-    @Published var sshLoginRequests: [String: HerdrServer] = [:]
-    @Published var herdrReadiness: [UUID: HerdrAgentReadiness] = [:] { didSet { if herdrReadiness != oldValue { herdrPromptsFollowReadiness() } } }
+    var sshLoginRequests: [String: HerdrServer] {
+        get { herdrPolling.sshLogins.requestsByServer }
+        set { herdrPolling.setSSHLogins(newValue) }
+    }
+    var herdrReadiness: [UUID: HerdrAgentReadiness] {
+        get { herdrPolling.readiness }
+        set { if herdrPolling.setReadiness(newValue) { herdrPromptsFollowReadiness() } }
+    }
     /// Waiting terminal prompts, keyed by the bot or group conversation ID.
     @Published var herdrPrompts: [UUID: HerdrPrompt] = [:]
     var herdrPromptBook = HerdrPromptBook()
@@ -432,6 +461,9 @@ import AppKit
         workspaceSelection.onDisplayZoneSync = { [weak self] in
             self?.syncWorkspaceDisplayZone()
         }
+        herdrPolling.onAttentionRelevantChange = { [weak self] in
+            self?.attentionCache.markPollingDirty()
+        }
         if autoStart, !TestRunGuard.isTestRun { saveDelay = .seconds(2) }
         var liveStoreIsHealthy = false
         if !readOnly, !demoMode, storeURL == nil || exclusiveWriter {
@@ -450,8 +482,9 @@ import AppKit
             do {
                 // The stamp comes from the descriptor that was read (`StoreWriter.read`), not a later stat.
                 let (data, stamp) = try StoreWriter.read(fileURL)
-                storeWriter.adopt(data, stamp: stamp)
-                let file = try StoreFile.decode(data)
+                var file = try StoreFile.decode(data)
+                let botState = try file.hydrateExternalMessages(from: fileURL)
+                storeWriter.adopt(data, stamp: stamp, botState: botState)
                 if !readOnly, file.bots.contains(where: \.needsRetiredBackendMigration) {
                     do { try data.write(to: fileURL.appendingPathExtension("before-herdr-only-\(UUID().uuidString)"), options: .atomic) }
                     catch {
@@ -687,8 +720,26 @@ import AppKit
         }
     }
 
-    /// Writes at once and waits. For terminate, an update relaunch, and a save the caller checks right after
-    /// (`turns.saveFailing`): those order store.json before the runtime ledger or undo a change that did not save.
+    /// Writes at once off the main thread without blocking MainActor, suspending until the write completes.
+    @discardableResult func saveNowAsync() async -> String? {
+        pendingSave?.cancel(); pendingSave = nil
+        guard persistenceEnabled else { return nil }
+        watchForQuitWhileSaving()
+        saveSequence += 1; let sequence = saveSequence
+        let snapshot = storeSnapshot()
+        do {
+            try await storeWriter.writeAsync(snapshot)
+            applySaveOutcome(sequence, failure: nil)
+            return nil
+        } catch {
+            let failure = error.localizedDescription
+            applySaveOutcome(sequence, failure: failure)
+            return failure
+        }
+    }
+
+    /// Writes at once and waits synchronously. Reserved for genuine termination/relaunch/sleep hooks and callers
+    /// that require synchronous disk state before returning.
     @discardableResult func saveNow() -> String? {
         pendingSave?.cancel(); pendingSave = nil
         guard persistenceEnabled else { return nil }

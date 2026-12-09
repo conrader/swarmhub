@@ -11,7 +11,7 @@ import Testing
     store.autosaveInterval = .zero
     let bot = Bot(name: "Saver", backend: .herdr, sessionID: "s"); store.bots = [bot]; store.selectedBot = bot
     store.send(text: "go")
-    try await waitUntil { (try? String(contentsOf: url, encoding: .utf8))?.contains("\"running\"") == true }
+    try await waitUntil { (try? StoreFile.load(from: url).bots.first?.messages.last?.content) == "running" }
     let reloaded = AppStore(storeURL: url, autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let reply = try #require(reloaded.bots.first?.messages.last)
     #expect(reply.content == "running" && reply.turnState == .incomplete)

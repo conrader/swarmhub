@@ -48,6 +48,7 @@ struct NativeThreadOutput: View {
     }
 
     var body: some View {
+        let _ = store.herdrPolling.fleet.helpersRevision
         let observedState = listingState
         return Group {
             if let session {
@@ -325,6 +326,7 @@ struct NativeSessionView: View {
     let native: HerdrHelperSelection.Native
 
     var body: some View {
+        let _ = store.herdrPolling.botBox(for: bot.id).helpersRevision
         let listing = store.herdrHelpers[selection.parent]
         let siblings = store.herdrServer(for: bot) == native.server && listing?.core == native.core && listing?.parent == native.owner ? listing?.nativeThreads ?? [] : []
         let thread = siblings.first { $0.id == native.thread.id && $0.provider == native.thread.provider } ?? native.thread

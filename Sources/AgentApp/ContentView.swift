@@ -106,12 +106,8 @@ struct ContentView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if !store.chatSSHLoginRequests.isEmpty {
-                    VStack(spacing: 0) {
-                        ForEach(store.chatSSHLoginRequests) { server in ChatSSHLoginBar(server: server) }
-                    }
+                ChatSSHLoginBanner(store: store)
                     .layoutPriority(1)
-                }
             }
             .onChange(of: botInspectorVisible) { _, visible in
                 if !visible { warmPool.setInspectorVisible(false) }
@@ -205,6 +201,20 @@ struct ContentView: View {
                 Button("OK") { store.dismissError() }
             }
         } message: { Text(store.modalErrorMessage ?? "") }
+    }
+}
+
+private struct ChatSSHLoginBanner: View {
+    let store: AppStore
+
+    var body: some View {
+        let _ = (store.herdrPolling.sshLogins.requestsByServer, store.workspaceSelection.selectedBot, store.workspaceSelection.selectedGroup)
+        let requests = store.chatSSHLoginRequests
+        if !requests.isEmpty {
+            VStack(spacing: 0) {
+                ForEach(requests) { server in ChatSSHLoginBar(server: server) }
+            }
+        }
     }
 }
 

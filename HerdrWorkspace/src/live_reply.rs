@@ -161,6 +161,14 @@ impl Drafts {
         Ok(self.lock().map_err(|_| StoreError)?.tools.helper_activity(key, since_ms))
     }
 
+    /// Returns `(total_calls_for_launch, retained_recent_calls_since_ms)` for per-turn tool counting.
+    pub(crate) fn tool_call_counts(&self, key: &str, since_ms: i64) -> Result<(u64, u64), StoreError> {
+        let state = self.lock().map_err(|_| StoreError)?;
+        let total = state.tools.count(key).unwrap_or(0);
+        let recent_since = state.tools.recent_count_since(key, since_ms);
+        Ok((total, recent_since))
+    }
+
     /// The tool calls of a launch that ended (`tool_activity::Activity::take_count`).
     /// Also clears any live checklist steps held for the ended launch.
     pub(crate) fn ended_tool_calls(&self, key: &str) -> Result<Option<u64>, StoreError> {

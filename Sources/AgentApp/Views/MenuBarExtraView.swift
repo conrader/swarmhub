@@ -285,6 +285,7 @@ private struct MenuBarLabelContent: View {
 
     var body: some View {
         AttentionObserving(cache: store.attentionCache) {
+            let _ = (store.herdrPolling.fleet.presenceRevision, store.herdrPolling.fleet.helpersRevision)
             let summary = MenuBarSummary.build(from: store)
             HStack(spacing: 4) {
                 if recorder.isRecording {
@@ -358,6 +359,7 @@ private struct MenuBarMenuContent: View {
 
     var body: some View {
         AttentionObserving(cache: store.attentionCache) {
+            let _ = (store.herdrPolling.fleet.presenceRevision, store.herdrPolling.fleet.helpersRevision)
             let summary = MenuBarSummary.build(from: store)
             Button("Open \(AppConstants.name)") {
                 openMainWindow()

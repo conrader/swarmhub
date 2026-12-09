@@ -14,7 +14,7 @@ private struct ChatModelButtonBody: View {
     let bot: Bot
     @State private var failure: String?
 
-    private var reading: HerdrAgentReading? { store.herdrAgentReadings[bot.id] }
+    private var reading: HerdrAgentReading? { store.herdrPolling.botBox(for: bot.id).reading }
     private var templates: [HerdrClient.Template] {
         guard let reading, reading.catalogServer == store.herdrServer(for: bot) else { return [] }
         return reading.templates.filter { bot.canSwitch(to: $0) }

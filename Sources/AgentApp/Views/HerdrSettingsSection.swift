@@ -446,7 +446,7 @@ private struct HerdrAgentControlsBody: View {
     private var defaultTemplate: HerdrClient.Template? { HerdrAgentReading.template(own: nil, shared: shared, in: templates).template }
 
     var body: some View {
-        let server = store.herdrServer(for: bot), reading = store.herdrAgentReadings[bot.id]
+        let server = store.herdrServer(for: bot), reading = store.herdrPolling.botBox(for: bot.id).reading
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 8) {
                 GroupHeading(title: "Bot model", detail: templateError ?? (listed ? (templates.isEmpty ? "This server has no AI set up yet." : nil) : "Checking…"))
@@ -720,7 +720,7 @@ private struct HerdrOverviewSectionBody: View {
                     }
                 }.inspectorCard()
             }
-            if let reading = store.herdrAgentReadings[bot.id] {
+            if let reading = store.herdrPolling.botBox(for: bot.id).reading {
                 Button { store.infoTab = .model } label: {
                     HStack(alignment: .top, spacing: 8) {
                         fact(reading.changesProgram ? "Next AI" : "AI", reading.runtime?.label ?? "None set up", isDefault: reading.runtime != nil && !reading.runtimeIsOwn, symbol: "terminal.fill", colour: AppColor.olive)

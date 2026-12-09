@@ -14,6 +14,14 @@ struct ServerKeyDraft {
     }
 }
 
+struct HerdrReadingKey: Hashable, Sendable {
+    let botID: UUID
+    let serverID: String
+    let template: String?
+    let shared: String?
+    let model: String
+}
+
 /// A bot the app offers for one agent program a server can start: its name, its template and its first model.
 struct HerdrStarter: Equatable, Identifiable, Sendable {
     var id: String { template }
@@ -100,6 +108,17 @@ extension AppStore {
     func setHerdrToken(_ token: String, for server: HerdrServer) {
         keyStore.setKey(token.trimmingCharacters(in: .whitespacesAndNewlines), for: server.keyAccount)
         teamSynced[server.id] = nil
+        herdrWorkspaceCaches[server.id] = nil
+    }
+
+    func herdrWorkspaceCache(for server: HerdrServer, token: String) -> HerdrWorkspaceCache {
+        let key = "\(server.kind.rawValue)|\(server.address)|\(server.sshHost)|\(server.sshUser)|\(server.port)|\(token)"
+        if let existing = herdrWorkspaceCaches[server.id], existing.key == key {
+            return existing.cache
+        }
+        let created = HerdrWorkspaceCache()
+        herdrWorkspaceCaches[server.id] = (key, created)
+        return created
     }
 
     /// A client for one server. `token` is one typed but not saved yet (the setup window's Test). A server reached
@@ -120,6 +139,9 @@ extension AppStore {
             client.recover = { try await tunnels.recover(server, avoiding: reserved) }
         } else {
             client = HerdrClient(baseURL: baseURL, token: token)
+        }
+        if typed == nil {
+            client.readCache = herdrWorkspaceCache(for: server, token: token)
         }
         herdrClientSetup?(&client)
         return client
@@ -179,6 +201,7 @@ extension AppStore {
             }
             if old != server {
                 sshLoginRequests[server.id] = nil
+                herdrWorkspaceCaches[server.id] = nil
                 herdrTunnels.close(server.id)
             }
             if old.sshHost != server.sshHost || old.sshUser != server.sshUser { herdrTunnels.forgetPassword(for: old) }
@@ -215,6 +238,7 @@ extension AppStore {
         }
         herdrTunnels.forgetPassword(for: server)
         sshLoginRequests[server.id] = nil
+        herdrWorkspaceCaches[server.id] = nil
         herdrTunnels.release(server.id)
         keyStore.setKey("", for: server.keyAccount)
         // Its bots move to another server, which has its own projects: the ones chosen on this server do not go with them.
@@ -366,6 +390,7 @@ extension AppStore {
 
     /// Reads what the bot's agent runs on (agent program, model, and what the running agent was started on) and keeps
     /// it for the Details panel and the chat header. A server that cannot be read leaves the last reading in place.
+    /// Coalesces concurrent in-flight requests per bot and reuses fresh snapshots (<3s) when `requireFresh` is false.
     @discardableResult func refreshHerdrAgentReading(for bot: Bot, requireFresh: Bool = false, observation: HerdrModelConfirmation? = nil) async -> HerdrAgentReading? {
         let server = herdrServer(for: bot)
         guard bot.backend == .herdr, !bot.isReadOnlyArchive, let client = try? herdrClient(for: server) else { return requireFresh ? nil : herdrAgentReadings[bot.id] }
@@ -373,32 +398,61 @@ extension AppStore {
         let shared = defaults.string(forKey: HerdrBackend.templateKey)
         let model = herdrModel(for: bot)
         let presence = herdrAgentPresence[bot.id]
+        let key = HerdrReadingKey(botID: bot.id, serverID: server.id, template: template, shared: shared, model: model)
+        if !requireFresh && observation == nil {
+            if let cached = herdrAgentReadings[bot.id],
+               cached.catalogServer == server,
+               herdrReadingConfigKeys[bot.id] == key,
+               let updated = herdrReadingUpdated[bot.id],
+               ContinuousClock.now - updated < herdrReadingCacheTTL,
+               (presence == nil || presence?.server != server || presence?.session == cached.session) {
+                return cached
+            }
+            if let inFlight = herdrReadingInFlight[key] {
+                return await inFlight.value
+            }
+        }
+        let botID = bot.id
+        let agentName = bot.herdrAgentName
         let started = ContinuousClock.now
-        var reading = try? await client.agentReading(agentName: bot.herdrAgentName, ownTemplate: template,
-                                                     sharedTemplate: shared, ownModel: model)
-        guard server == herdrServer(for: bot), model == herdrModel(for: bot),
-              template == defaults.string(forKey: HerdrBackend.botTemplateKey(bot.id)),
-              shared == defaults.string(forKey: HerdrBackend.templateKey) else { return nil }
-        if reading?.confirmed == false, let record = [observation, modelConfirmation(bot)].compactMap({ $0 }).first(where: {
-            $0.matches(server: server.id, core: reading?.core, agent: reading?.session)
-        }) {
-            reading?.running = .model(id: record.id, label: record.label)
-            reading?.confirmed = true
-        }
-        reading?.catalogServer = server
-        if let reading {
-            // A refresh that started later and finished first keeps its reading on screen. This one is still fresh
-            // for a caller that asked for one: dropping it failed the message being sent.
-            if let newer = herdrReadingUpdated[bot.id], newer > started {
-                return requireFresh ? reading : herdrAgentReadings[bot.id]
+        let runTask = Task<HerdrAgentReading?, Never> { @MainActor [weak self] in
+            var reading = try? await client.agentReading(agentName: agentName, ownTemplate: template,
+                                                         sharedTemplate: shared, ownModel: model, requireFresh: requireFresh)
+            guard let self,
+                  let currentBot = self.bots.first(where: { $0.id == botID }) ?? (bot.id == botID ? bot : nil),
+                  server == self.herdrServer(for: currentBot), model == self.herdrModel(for: currentBot),
+                  template == self.defaults.string(forKey: HerdrBackend.botTemplateKey(botID)),
+                  shared == self.defaults.string(forKey: HerdrBackend.templateKey) else { return nil }
+            if reading?.confirmed == false, let record = [observation, self.modelConfirmation(currentBot)].compactMap({ $0 }).first(where: {
+                $0.matches(server: server.id, core: reading?.core, agent: reading?.session)
+            }) {
+                reading?.running = .model(id: record.id, label: record.label)
+                reading?.confirmed = true
             }
-            herdrReadingUpdated[bot.id] = started
-            if herdrAgentReadings[bot.id] != reading { herdrAgentReadings[bot.id] = reading }
-            if let presence, presence.session != reading.session, herdrAgentPresence[bot.id] == presence {
-                herdrAgentPresence[bot.id] = nil
+            reading?.catalogServer = server
+            if let reading {
+                // A refresh that started later and finished first keeps its reading on screen. This one is still fresh
+                // for a caller that asked for one: dropping it failed the message being sent.
+                if let newer = self.herdrReadingUpdated[botID], newer > started {
+                    return requireFresh ? reading : self.herdrAgentReadings[botID]
+                }
+                self.herdrReadingUpdated[botID] = started
+                self.herdrReadingConfigKeys[botID] = key
+                if self.herdrAgentReadings[botID] != reading { self.herdrAgentReadings[botID] = reading }
+                if let presence, presence.session != reading.session, self.herdrAgentPresence[botID] == presence {
+                    self.herdrAgentPresence[botID] = nil
+                }
             }
+            return requireFresh ? reading : self.herdrAgentReadings[botID]
         }
-        return requireFresh ? reading : herdrAgentReadings[bot.id]
+        if !requireFresh && observation == nil {
+            herdrReadingInFlight[key] = runTask
+        }
+        let result = await runTask.value
+        if !requireFresh && observation == nil, herdrReadingInFlight[key] == runTask {
+            herdrReadingInFlight[key] = nil
+        }
+        return result
     }
 
     func modelConfirmation(_ bot: Bot) -> HerdrModelConfirmation? {
@@ -418,7 +472,7 @@ extension AppStore {
         // A start ahead of time that is on its way is let through first, so the agent it starts is the one ended.
         await herdrWarming[bot.id]?.value
         let backend = try herdrBackend(for: bot)
-        let workspace = try await backend.client.workspace()
+        let workspace = try await backend.client.workspace(useCache: false)
         let agent = backend.client.liveAgent(named: backend.agentName, in: workspace)
         guard let agent else { return false }
         guard workspace.supportsRelaunchPreservingHandoffs else {

@@ -159,8 +159,9 @@ struct MessageRowView: View, @MainActor Equatable {
             // A reply read from the team history links the files its turn published by their paths on the bot's
             // machine. Fetch those publications once, so the links open them and the images show.
             guard case .bot(let botID)? = actionTarget, message.publishedResults?.files.isEmpty != false,
-                  HerdrJournalReceipt(message) != nil, !message.isStreaming,
                   let store = storeRef?.store,
+                  !store.checkedPublicationMessageIDs.contains(message.id),
+                  HerdrJournalReceipt(message) != nil, !message.isStreaming,
                   let bot = store.bots.first(where: { $0.id == botID }), !message.localFileLinks.isEmpty else { return }
             await store.attachJournalPublications(to: message, in: bot)
         }

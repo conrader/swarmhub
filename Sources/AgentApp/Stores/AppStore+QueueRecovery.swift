@@ -97,7 +97,9 @@ extension AppStore {
                     var changed = anchor.metadata[TurnWaitCopy.key] == "waiting"
                     if changed { endWait(anchor, in: conversation) }
                     if ["delivered", "server"].contains(anchor.metadata[SteerKey.steer] ?? "") {
-                        if changed { saveNow() }
+                        if changed || turns.saveFailing {
+                            guard saveNow() == nil else { continue }
+                        }
                         try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString)
                         continue
                     }
@@ -119,7 +121,9 @@ extension AppStore {
                         conversation.messages.append(line)
                         changed = true
                     }
-                    if changed { saveNow() }
+                    if changed || turns.saveFailing {
+                        guard saveNow() == nil else { continue }
+                    }
                     if record.state == .submitting {
                         try journal().put(with(record, state: .uncertain), kind: Self.nextMessageKind, id: record.id.uuidString)
                     }
@@ -131,15 +135,18 @@ extension AppStore {
                     record.kind == .turn && legacyWait?.metadata[TurnWaitCopy.key] == "line" && legacyWait?.content == SteerCopy.afterTurn {
                     endWait(anchor, in: conversation)
                     anchor.metadata[SteerKey.steer] = "failed"
+                    guard saveNow() == nil else { continue }
                     try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString)
-                    saveNow()
                     continue
                 }
                 let bubble: ChatMessage
                 switch record.kind {
                 case .steer:
                     guard anchor.metadata[SteerKey.steer] == "next", anchor.content == record.text else {
-                        if anchor.metadata[SteerKey.steer] == "next" { anchor.metadata[SteerKey.steer] = "failed" }
+                        if anchor.metadata[SteerKey.steer] == "next" {
+                            anchor.metadata[SteerKey.steer] = "failed"
+                            guard saveNow() == nil else { continue }
+                        }
                         try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString); continue
                     }
                     bubble = anchor
@@ -163,8 +170,7 @@ extension AppStore {
                                 anchor.attachments += staged.attachments
                             }
                             conversation.messages.removeAll { heldSet.contains($0.id) }
-                            saveNow()
-                            if !turns.saveFailing {
+                            if saveNow() == nil {
                                 var cleaned = record; cleaned.foldedBaseText = nil; cleaned.foldedHeldIDs = nil
                                 try? journal().put(cleaned, kind: Self.nextMessageKind, id: record.id.uuidString)
                             }
@@ -174,7 +180,7 @@ extension AppStore {
                         if anchor.metadata[TurnWaitCopy.key] == "waiting" {
                             giveBackBubble(QueuedNextMessage(id: record.id, conversation: conversation, bubble: anchor, kind: .turn),
                                            warning: "The queued message changed before it could be sent.")
-                            saveNow()
+                            guard saveNow() == nil else { continue }
                         }
                         try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString); continue
                     }
@@ -220,7 +226,9 @@ extension AppStore {
         }
         guard changed else { return }
         storeWriter.drain()   // the loaded store's digest
-        let preserveRestoreUndo = restoreUndoRevision != nil && restoreUndoRevision == storeRevision
+        let previousUndo = restoreUndoRevision
+        let previousRevision = storeRevision
+        let preserveRestoreUndo = previousUndo != nil && previousRevision != nil && previousRevision == previousUndo
         objectWillChange.send()
         saveNow()
         if preserveRestoreUndo, !turns.saveFailing, let storeRevision { rememberRestoreUndo(storeRevision) }

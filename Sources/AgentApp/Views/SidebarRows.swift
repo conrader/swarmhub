@@ -128,6 +128,8 @@ private struct BotRowBody: View {
     var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
 
     @ViewBuilder private var content: some View {
+        let pollingBox = store.herdrPolling.botBox(for: bot.id)
+        let _ = (pollingBox.presenceRevision, pollingBox.helpersRevision, pollingBox.reading)
         let selected = explicitSelected ?? store.workspaceSelection.isDirectBotSelected(bot.id)
         let answering = store.isAnswering(bot), coding = store.hasActiveCodingAgent(bot), attention = store.needsAttention(bot)
         let failed = store.hasConfirmedSendFailure(bot)

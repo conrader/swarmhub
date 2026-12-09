@@ -301,6 +301,8 @@ struct HerdrClient: Sendable {
     var expectedSessionCapCents: Int? = nil
     var forwardedHost: String? = nil
     var session: URLSession = .shared
+    /// Per-server short-TTL cache & in-flight coalescer for `/api/workspace` and `/api/profiles`.
+    var readCache: HerdrWorkspaceCache? = nil
     /// Between two reads of a session while waiting for its reply, and between two looks at the agent's status.
     var pollInterval: Duration = .milliseconds(400)
     var agentCheckInterval: Duration = .seconds(2)
@@ -363,7 +365,12 @@ struct HerdrClient: Sendable {
 
     // MARK: Requests
 
-    func workspace() async throws -> Workspace { Self.offered(try await get("/api/workspace")) }
+    func workspace(useCache: Bool = false) async throws -> Workspace {
+        guard let readCache else { return Self.offered(try await get("/api/workspace")) }
+        return try await readCache.workspace(useCache: useCache) {
+            Self.offered(try await self.get("/api/workspace"))
+        }
+    }
 
     private struct ServerLoad: Decodable {
         let oneMinuteLoadAverage: Double?
@@ -382,8 +389,13 @@ struct HerdrClient: Sendable {
     }
 
     func workspaceWithHelperParents(preferLegacy: Bool) async throws -> (workspace: Workspace, prefersLegacy: Bool) {
+        let generation = await readCache?.currentGeneration()
         let (workspace, prefersLegacy) = try await workspaceWithHelperParentsAsSent(preferLegacy: preferLegacy)
-        return (Self.offered(workspace), prefersLegacy)
+        let offered = Self.offered(workspace)
+        if let generation {
+            await readCache?.recordWorkspace(offered, ifGeneration: generation)
+        }
+        return (offered, prefersLegacy)
     }
 
     private func workspaceWithHelperParentsAsSent(preferLegacy: Bool) async throws -> (workspace: Workspace, prefersLegacy: Bool) {
@@ -403,7 +415,12 @@ struct HerdrClient: Sendable {
         let legacy: Workspace = try await get(legacyPath)
         return (legacy, legacy.includesHelperParents && legacy.helperParentsQuery != true)
     }
-    func profiles() async throws -> [Profile] { try await get("/api/profiles") }
+    func profiles(useCache: Bool = false) async throws -> [Profile] {
+        guard let readCache else { return try await get("/api/profiles") }
+        return try await readCache.profiles(useCache: useCache) {
+            try await self.get("/api/profiles")
+        }
+    }
 
     struct HistoryPage: Decodable { let items: [Item]; let before: Int? }
     func historyPage(core: String, address: String, createdMs: UInt64, before: Int? = nil) async throws -> HistoryPage {
@@ -596,7 +613,7 @@ struct HerdrClient: Sendable {
             guard !reviews.contains(where: { $0.agent == agent.name }) else {
                 throw Failure.notDelivered("Review the existing session’s approval before switching.")
             }
-            let live = try await self.workspace()
+            let live = try await self.workspace(useCache: false)
             guard live.core == core, let current = liveAgent(named: agent.name, in: live),
                   current.ref == agent.ref, current.isIdleForRollover,
                   !unusedOnly || current.warm == true,
@@ -648,7 +665,7 @@ struct HerdrClient: Sendable {
     /// The Stop hook can save the last reply before Core releases the terminal. A bot ask or routine
     /// can also own it. Only poll the original session, before reading the history cursor or posting.
     func workspaceForDelivery(name: String, status: @Sendable (HerdrTurnStatus) -> Void) async throws -> Workspace {
-        let initial = try await workspace()
+        let initial = try await workspace(useCache: false)
         guard let agent = liveAgent(named: name, in: initial) else { return initial }
         if agent.status?.state == "blocked" { throw agent.promptFailure(program: initial.program(of: agent)) }
         guard agent.status?.state == "working" else { return initial }
@@ -660,7 +677,7 @@ struct HerdrClient: Sendable {
         if Self.queueWhenBusy, let core { throw BusySession(core: core, ref: agent.ref) }
         while true {
             try await Task.sleep(for: agentCheckInterval)
-            let current = try await workspace()
+            let current = try await workspace(useCache: false)
             guard core == current.core, let live = liveAgent(named: name, in: current), live.ref == agent.ref else {
                 throw Failure.notDelivered("The workspace session changed while the message was waiting.")
             }
@@ -703,7 +720,7 @@ struct HerdrClient: Sendable {
     }
 
     func warm(name: String, template: String?, model: String? = nil, projects: [HerdrBotProject] = [], workspaceID: UUID? = nil) async throws -> Warmed {
-        let current = try await workspace()
+        let current = try await workspace(useCache: false)
         guard current.core != nil else { throw Failure.http(503, "Herdr Core is not running on the server. Start it there, then try again.") }
         if let agent = liveAgent(named: name, in: current) {
             try checkLaunchRestrictions(of: agent)
@@ -722,7 +739,7 @@ struct HerdrClient: Sendable {
     /// can start as the bot is set up now (another agent program or model). An agent that has had a task keeps
     /// running: it holds a conversation. Returns whether one was ended.
     func endUnused(name: String) async throws -> Bool {
-        let current = try await workspace()
+        let current = try await workspace(useCache: false)
         guard let core = current.core, let agent = liveAgent(named: name, in: current), agent.warm == true else { return false }
         guard try await history(core: core, address: agent.address, createdMs: agent.createdMs).allSatisfy({ $0.kind != "task" }) else { return false }
         try await endIfIdle(agent, core: core, workspace: current, unusedOnly: true)
@@ -1112,7 +1129,7 @@ struct HerdrClient: Sendable {
                 if follower.wantsAgentNow { nextAgentCheck = clock.now; follower.wantsAgentNow = false }
                 if clock.now >= nextAgentCheck {
                     nextAgentCheck = clock.now + agentCheckInterval
-                    let agent = try await workspace().agents.first { $0.address == turn.address && $0.createdMs == turn.createdMs }
+                    let agent = try await workspace(useCache: false).agents.first { $0.address == turn.address && $0.createdMs == turn.createdMs }
                     guard let agent, agent.isLive else {
                         // One more read: the hook may have saved the reply as the session closed.
                         let finalRows = try await history(core: turn.core, address: turn.address, createdMs: turn.createdMs)
@@ -1244,9 +1261,12 @@ struct HerdrClient: Sendable {
     func raw(_ request: URLRequest) async throws -> (data: Data, status: Int) {
         let preparedRequest = try await prepared(request)
         try Task.checkCancellation()
+        let isMutation = preparedRequest.httpMethod != nil && preparedRequest.httpMethod != "GET"
         if preparedRequest.httpMethod == "POST" || preparedRequest.httpMethod == "PATCH", let beforeMutation { try await beforeMutation() }
+        if isMutation { await readCache?.invalidate() }
         do {
             let (data, response) = try await session.data(for: preparedRequest)
+            if isMutation { await readCache?.invalidate() }
             return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
         } catch where recover != nil && Self.isIdempotent(preparedRequest) && Self.isRetryableConnectionDrop(error) {
             try Task.checkCancellation()
@@ -1258,6 +1278,7 @@ struct HerdrClient: Sendable {
             retryRequest.setValue("close", forHTTPHeaderField: "Connection")
             try Task.checkCancellation()
             let (data, response) = try await session.data(for: retryRequest)
+            if isMutation { await readCache?.invalidate() }
             return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
         }
     }
