@@ -189,7 +189,7 @@ struct InfoTabBar: View {
             }
         }
         .padding(2).background(AppColor.selection, in: RoundedRectangle(cornerRadius: 7))
-        .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(AppColor.separator) }
+        .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(AppColor.separator).allowsHitTesting(false) }
 
     }
 }

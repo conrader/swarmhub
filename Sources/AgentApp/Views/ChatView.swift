@@ -131,13 +131,15 @@ struct PooledChatView: View {
                 ShowSidebarItem()
                 BotAvatar(bot: bot, size: 30, motion: .focus, isWorking: answering, probe: "chat_header",
                           hasActiveCodingAgent: coding, isBrowserBot: store.isBrowserBot(bot), mainBotLabel: store.herdrMainBotLabel(bot))
-                Button { if compact { store.compactPane = store.compactPane == .details ? nil : .details } else { store.showInfo = !(windowVisibility ?? store.showInfo) } } label: {
+                Button {
+                    store.toggleDetails(source: "chat_title", fallbackCompact: compact, fallbackVisible: windowVisibility, bot: bot)
+                } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(bot.name).font(.system(size: 14, weight: .semibold))
                         if !Bot.isHiddenTitle(bot.title) {
                             Text(verbatim: bot.title).font(.caption).foregroundStyle(.secondary)
                         }
-                    }.lineLimit(1)
+                    }.lineLimit(1).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel(bot.name)
                 if bot.backend == .herdr, !answering, let readiness = store.herdrReadiness[bot.id],
                    readiness != .ready || store.herdrPresence(for: bot)?.isActive != true {

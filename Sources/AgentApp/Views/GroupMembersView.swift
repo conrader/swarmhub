@@ -59,7 +59,7 @@ struct GroupInfoPanel: View {
         }
         .padding(2)
         .background(AppColor.selection, in: RoundedRectangle(cornerRadius: 6))
-        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(AppColor.separator) }
+        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(AppColor.separator).allowsHitTesting(false) }
     }
 
     private func groupTabButton(title: String, selected: Bool, action: @escaping () -> Void) -> some View {

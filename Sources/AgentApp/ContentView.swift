@@ -83,7 +83,7 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 Group {
                     if hasDetail {
-                        WorkspaceDetailContent(warmPool: warmPool)
+                        WorkspaceDetailContent(warmPool: warmPool, detailsVisible: detailsVisible, compact: compact)
                             .frame(minWidth: ChromeMetrics.chatWidthWithInspector)
                             .rightColumn(isPresented: inspectorPresented, expandable: selection.hasShowingTerminal) {
                                 inspector {
@@ -228,13 +228,20 @@ private struct ChatSSHLoginBanner: View {
 private struct WorkspaceDetailContent: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject var warmPool: WarmBotPoolController
+    let detailsVisible: Bool
+    let compact: Bool
 
     var body: some View {
         let selection = store.workspaceSelection
         let directActive = selection.hasDirectBot
         ZStack {
             if directActive || warmPool.hasChatHosts {
-                SelectionWarmChatPoolRepresentable(controller: warmPool, store: store)
+                SelectionWarmChatPoolRepresentable(
+                    controller: warmPool,
+                    store: store,
+                    detailsVisible: detailsVisible,
+                    compact: compact
+                )
                     .opacity(directActive ? 1 : 0)
                     .allowsHitTesting(directActive)
                     .accessibilityHidden(!directActive)
