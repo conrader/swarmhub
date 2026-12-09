@@ -117,6 +117,7 @@ struct PooledChatView: View {
         let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
         let shown = queue.transcript
         let _ = (activeBox?.chatViewport = viewport)
+        let _ = (activeBox?.messageSelection = selection)
         let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll, rows: shown, revision: bot.historyRevision)
         let commands = store.approvals(for: bot, in: nil, inboxes: approvalInboxes)
         let requests = store.pendingHerdrBots(for: bot)
@@ -230,7 +231,7 @@ struct PooledChatView: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).background(AppColor.chat)
                 // ⌘/⇧-click picks rows, ⌘C copies them; another conversation starts with none picked.
                 .messageSelection(selection, viewport: viewport).onChange(of: bot.id) { _, _ in selection.clear(); folds.state.foldAll() }
-                .onChange(of: shown.last?.content) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
+                .onChange(of: shown.last?.content) { _, _ in if activeBotID == bot.id, isHostActive, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .background {
                     if let streamingTail = shown.last, streamingTail.isStreaming {
                         StreamingTailScrollFollower(
@@ -242,7 +243,7 @@ struct PooledChatView: View {
                         )
                     }
                 }
-                .onChange(of: commands) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
+                .onChange(of: commands) { _, _ in if activeBotID == bot.id, isHostActive, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { _, new in viewport.observeShownCount(new, for: bot.id, follow: !selection.characters.holdsScroll) }
                 .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
                 }
@@ -554,6 +555,7 @@ private struct ChatComposerHost: View {
     @State private var draft: String
     @State private var activeBotID: UUID
     @State private var wantsFocus = false
+    @State private var focusRequestID: UInt64 = 0
 
     private var store: AppStore { relay.store }
     private var intake: AttachmentIntake { store.attachmentIntake(for: bot.id) }
@@ -587,6 +589,7 @@ private struct ChatComposerHost: View {
                          manageActions: store.createsHerdrBots(bot) ? [.newBot, .getToKnowMe] : [],
                          manage: { action in if let updated = action.insertingRequest(in: draft) { draft = updated } else if store.startHerdrIntro(for: bot, again: true) { store.chatScroll.personSent(bot.id) } },
                          wantsFocus: wantsFocus,
+                         focusRequestID: focusRequestID,
                          tookFocus: {
                              wantsFocus = false
                              if store.composerFocusSignal.target == bot.id { store.composerFocus = nil }
@@ -610,12 +613,20 @@ private struct ChatComposerHost: View {
                              }
                          })
         }
-        .background(ComposerFocusListener(chatID: bot.id, signal: store.composerFocusSignal) { wantsFocus = true })
+        .background(ComposerFocusListener(chatID: bot.id, signal: store.composerFocusSignal) {
+            wantsFocus = true
+            focusRequestID &+= 1
+        })
         .onChange(of: bot.id) { _, next in
             activeBotID = next
             let nextDraft = store.drafts.text(for: next)
             if draft != nextDraft { draft = nextDraft }
-            wantsFocus = (store.composerFocusSignal.target == next)
+            if store.composerFocusSignal.target == next {
+                wantsFocus = true
+                focusRequestID &+= 1
+            } else {
+                wantsFocus = false
+            }
             takePendingAttachment()
             takePendingInsertion()
         }
@@ -646,7 +657,10 @@ private struct ChatComposerHost: View {
         .onAppear {
             takePendingAttachment()
             takePendingInsertion()
-            if store.composerFocusSignal.target == bot.id { wantsFocus = true }
+            if store.composerFocusSignal.target == bot.id {
+                wantsFocus = true
+                focusRequestID &+= 1
+            }
         }
     }
 

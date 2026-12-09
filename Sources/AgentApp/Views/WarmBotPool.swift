@@ -136,15 +136,19 @@ import SwiftUI
                     host.frame = containerBounds
                 }
                 if host.isHidden { host.isHidden = false }
+                // Unfreeze BEFORE reactivating the viewport and store relay so
+                // `resyncScrollAttachmentAndLayout()` never drops layout while `isSlotFrozen == true`.
+                host.unfreezeAndRestoreLayout(frameChanged: frameChanged)
                 if pauseSignal.isPaused { pauseSignal.isPaused = false }
                 if !activeBox.isActive { activeBox.isActive = true }
+                activeBox.messageSelection?.setPoolActive(true)
                 activeBox.chatViewport?.setPoolActive(true)
                 relay.setActive(true)
-                host.unfreezeAndRestoreLayout(frameChanged: frameChanged)
             } else {
                 resignResponderIfInsideHost()
                 if !pauseSignal.isPaused { pauseSignal.isPaused = true }
                 if activeBox.isActive { activeBox.isActive = false }
+                activeBox.messageSelection?.setPoolActive(false)
                 relay.setActive(false)
                 if !host.isHidden { host.isHidden = true }
                 host.isSlotFrozen = true
@@ -174,6 +178,8 @@ import SwiftUI
             resignResponderIfInsideHost()
             host.isSlotFrozen = false
             activeBox.isActive = false
+            activeBox.messageSelection?.setPoolActive(false)
+            activeBox.chatViewport?.setPoolActive(false)
             pauseSignal.isPaused = true
             relay.tearDown()
             host.isHidden = true
