@@ -30,11 +30,54 @@ import SwiftUI
         var oldMinY: CGFloat
         /// A newly mounted row whose presence in `frames.rows` proves the updated range has laid out.
         let expectedRowID: UUID
+        /// All newly mounted rows in this batch whose layout completion we wait for in AppKit mode.
+        let expectedRowIDs: [UUID]
         /// An evicted row (when trimming beyond `maxWindowSize`) whose absence confirms old rows left layout.
         let evictedRowID: UUID?
+        /// All evicted rows in this batch whose teardown we wait for in AppKit mode.
+        let evictedRowIDs: [UUID]
+        /// Last observed clip-view vertical coordinate (`minY` if flipped, `-maxY` if unflipped)
+        /// so user scroll deltas update `oldMinY` without reading layout-shifted row frames.
+        var lastClipCoord: CGFloat? = nil
+        /// Last observed document-view height to distinguish AppKit shrink-clamping from user scroll.
+        var lastDocHeight: CGFloat? = nil
+        /// Cumulative compensation applied across incremental layout passes for this operation.
+        var appliedDelta: CGFloat = 0
         let createdAt: Date = .now
+
+        init(
+            rowID: UUID,
+            oldMinY: CGFloat,
+            expectedRowID: UUID,
+            expectedRowIDs: [UUID] = [],
+            evictedRowID: UUID? = nil,
+            evictedRowIDs: [UUID] = [],
+            lastClipCoord: CGFloat? = nil,
+            lastDocHeight: CGFloat? = nil,
+            appliedDelta: CGFloat = 0
+        ) {
+            self.rowID = rowID
+            self.oldMinY = oldMinY
+            self.expectedRowID = expectedRowID
+            self.expectedRowIDs = expectedRowIDs
+            self.evictedRowID = evictedRowID
+            self.evictedRowIDs = evictedRowIDs
+            self.lastClipCoord = lastClipCoord
+            self.lastDocHeight = lastDocHeight
+            self.appliedDelta = appliedDelta
+        }
+    }
+
+    struct SettlingAnchor {
+        let rowID: UUID
+        var targetMinY: CGFloat
+        var lastClipCoord: CGFloat
+        var lastDocHeight: CGFloat
+        var appliedDelta: CGFloat
+        var expiresAt: Date
     }
     private static let pendingAnchorTimeout: TimeInterval = 1.5
+    private static let settlingAnchorDuration: TimeInterval = 0.45
 
     struct PositionKey: Equatable {
         let id: UUID
@@ -100,6 +143,8 @@ import SwiftUI
     /// The revision whose destination is already scrolled to, in the layout that measured it.
     private var placed: Int?
     private(set) var pendingAnchor: PendingAnchor?
+    private(set) var settlingAnchor: SettlingAnchor?
+    private var settlingAnchorCleanupTask: Task<Void, Never>?
     private var proxy: (any ChatScrolling)?
     private weak var scrollAdjuster: (any ChatScrollOffsetAdjusting)?
     private weak var scrollObserver: ChatScrollObserverNSView?
@@ -244,7 +289,13 @@ import SwiftUI
             if let pending = pendingAnchor {
                 let mounted = Set(mountedRange.map { order[$0] })
                 if !mounted.contains(pending.rowID) || !mounted.contains(pending.expectedRowID) {
-                    pendingAnchor = nil
+                    clearPendingAnchor()
+                }
+            }
+            if let settling = settlingAnchor {
+                let mounted = Set(mountedRange.map { order[$0] })
+                if !mounted.contains(settling.rowID) {
+                    clearSettlingAnchor()
                 }
             }
             if walkthroughStart == nil { recordBuffer() }
@@ -360,6 +411,7 @@ import SwiftUI
         let nextUpgraded = desiredLower..<desiredUpper
         guard wasDeferred || upgradedRange != nextUpgraded else { return false }
         interactionUpgradedIDs.insert(id)
+        beginHeightSettlingAnchor(within: mountedRange)
         objectWillChange.send()
         upgradedRange = nextUpgraded
         deferNonTailTextViews = upgradedRange != mountedRange
@@ -394,6 +446,7 @@ import SwiftUI
         let target = desiredVisibleUpgradedRange()
         let nextDefer = target != mountedRange
         guard upgradedRange != target || deferNonTailTextViews != nextDefer else { return }
+        beginHeightSettlingAnchor(within: mountedRange)
         objectWillChange.send()
         upgradedRange = target
         deferNonTailTextViews = nextDefer
@@ -535,8 +588,22 @@ import SwiftUI
             if !mountedOverlap.isEmpty,
                let firstID = rowRegistry.firstVisibleRowID(in: order, range: mountedOverlap, clipView: clipView, viewportHeight: height),
                let firstIdx = order[mountedOverlap].firstIndex(of: firstID),
-               let frame = rowRegistry.frame(for: firstID, in: clipView) {
-                return (firstID, firstIdx, frame.minY)
+               let firstFrame = rowRegistry.frame(for: firstID, in: clipView) {
+                // Prefer the first visible row whose top edge is inside the viewport (`minY >= 0`) so even
+                // height growth of a clipped row partially scrolled off the top edge is compensated cleanly.
+                if firstFrame.minY < 0 {
+                    var nextIdx = firstIdx + 1
+                    while nextIdx < mountedOverlap.upperBound {
+                        let nextID = order[nextIdx]
+                        guard let nextFrame = rowRegistry.frame(for: nextID, in: clipView) else { break }
+                        if nextFrame.minY >= height { break }
+                        if nextFrame.minY >= 0 {
+                            return (nextID, nextIdx, nextFrame.minY)
+                        }
+                        nextIdx += 1
+                    }
+                }
+                return (firstID, firstIdx, firstFrame.minY)
             }
             var best: (id: UUID, index: Int, minY: CGFloat, distance: CGFloat)?
             for i in mountedOverlap {
@@ -584,11 +651,15 @@ import SwiftUI
 
         if let anchor = pickAnchor(within: newRange) {
             let evicted = newUpper < oldRange.upperBound ? order[oldRange.upperBound - 1] : nil
-            pendingAnchor = PendingAnchor(
+            let expectedIDs = Array(order[newLower..<oldRange.lowerBound])
+            let evictedIDs = newUpper < oldRange.upperBound ? Array(order[newUpper..<oldRange.upperBound]) : []
+            setPendingAnchor(
                 rowID: anchor.id,
                 oldMinY: anchor.minY,
                 expectedRowID: order[newLower],
-                evictedRowID: evicted
+                expectedRowIDs: expectedIDs,
+                evictedRowID: evicted,
+                evictedRowIDs: evictedIDs
             )
         }
         objectWillChange.send()
@@ -618,11 +689,15 @@ import SwiftUI
 
         if let anchor = pickAnchor(within: newRange) {
             let evicted = newLower > oldRange.lowerBound ? order[oldRange.lowerBound] : nil
-            pendingAnchor = PendingAnchor(
+            let expectedIDs = Array(order[oldRange.upperBound..<newUpper])
+            let evictedIDs = newLower > oldRange.lowerBound ? Array(order[oldRange.lowerBound..<newLower]) : []
+            setPendingAnchor(
                 rowID: anchor.id,
                 oldMinY: anchor.minY,
                 expectedRowID: order[newUpper - 1],
-                evictedRowID: evicted
+                expectedRowIDs: expectedIDs,
+                evictedRowID: evicted,
+                evictedRowIDs: evictedIDs
             )
         }
         objectWillChange.send()
@@ -662,16 +737,23 @@ import SwiftUI
         nextRange: Range<Int>,
         newMounted: Range<Int>,
         expectedRowID: UUID,
-        evictedRowID: UUID?
+        expectedRowIDs: [UUID],
+        evictedRowID: UUID?,
+        evictedRowIDs: [UUID]
     ) -> Bool {
         let oldMounted = mountedRange
         guard newMounted != oldMounted else { return false }
+        if let clipView = observedScrollView?.contentView {
+            _ = applySettlingAnchorFromRegistry(clipView: clipView)
+        }
         if let anchor = pickAnchor(within: newMounted) {
-            pendingAnchor = PendingAnchor(
+            setPendingAnchor(
                 rowID: anchor.id,
                 oldMinY: anchor.minY,
                 expectedRowID: expectedRowID,
-                evictedRowID: evictedRowID
+                expectedRowIDs: expectedRowIDs,
+                evictedRowID: evictedRowID,
+                evictedRowIDs: evictedRowIDs
             )
         }
         let prevUpgraded = deferNonTailTextViews ? upgradedRange : oldMounted
@@ -718,11 +800,15 @@ import SwiftUI
         }
         let newMounted = newMountedLower..<newMountedUpper
         let evicted = newMountedUpper < oldMounted.upperBound ? order[oldMounted.upperBound - 1] : nil
+        let expectedIDs = Array(order[newMountedLower..<oldMounted.lowerBound])
+        let evictedIDs = newMountedUpper < oldMounted.upperBound ? Array(order[newMountedUpper..<oldMounted.upperBound]) : []
         return commitMountedWindowSlide(
             nextRange: nextRange,
             newMounted: newMounted,
             expectedRowID: order[newMountedLower],
-            evictedRowID: evicted
+            expectedRowIDs: expectedIDs,
+            evictedRowID: evicted,
+            evictedRowIDs: evictedIDs
         )
     }
 
@@ -750,11 +836,15 @@ import SwiftUI
         }
         let newMounted = newMountedLower..<newMountedUpper
         let evicted = newMountedLower > oldMounted.lowerBound ? order[oldMounted.lowerBound] : nil
+        let expectedIDs = Array(order[oldMounted.upperBound..<newMountedUpper])
+        let evictedIDs = newMountedLower > oldMounted.lowerBound ? Array(order[oldMounted.lowerBound..<newMountedLower]) : []
         return commitMountedWindowSlide(
             nextRange: nextRange,
             newMounted: newMounted,
             expectedRowID: order[newMountedUpper - 1],
-            evictedRowID: evicted
+            expectedRowIDs: expectedIDs,
+            evictedRowID: evicted,
+            evictedRowIDs: evictedIDs
         )
     }
 
@@ -832,7 +922,8 @@ import SwiftUI
         fitting = false
         settled = false
         waitingForRow = nil
-        pendingAnchor = nil
+        clearPendingAnchor()
+        clearSettlingAnchor()
         if self.range != range || archivePage?.key != archive?.key { visible = ChatVisibleRows() }
         archivePage = archive
         destination = target
@@ -929,7 +1020,7 @@ import SwiftUI
         // Sent from a card, Retry or steering: the answered card collapses or a row changes in place; back to the newest.
         if returnIfSent() { return }
         // Apply pixel-exact scroll compensation as soon as a prepended/trimmed batch finishes layout.
-        if applyPendingAnchor(to: frames) { return }
+        if applyPendingAnchor(to: frames, previous: previous) { return }
         // Both in the same layout: a scroll already in place reports no new frames to grow the page on. Heights and
         // distances between rows are what the fit reads, and the scroll does not change them.
         let placedNow = placeInLayout(frames)
@@ -952,24 +1043,27 @@ import SwiftUI
         }
     }
 
-    private func applyPendingAnchor(to frames: ChatVisibleRows) -> Bool {
+    private func applyPendingAnchor(to frames: ChatVisibleRows, previous: ChatVisibleRows) -> Bool {
         guard var pending = pendingAnchor, frames.height > 0 else { return false }
         if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
-            pendingAnchor = nil
+            clearPendingAnchor()
             return false
         }
         let expectedPresent = frames.rows[pending.expectedRowID] != nil
         let evictedGone = pending.evictedRowID.map { frames.rows[$0] == nil } ?? true
         guard expectedPresent && evictedGone else {
-            // New range has not finished mounting yet; track any natural scroll movement of the anchor
-            // so we preserve the latest position once the new rows appear.
-            if let currentMinY = frames.rows[pending.rowID]?.minY {
+            // New range has not finished mounting yet: track user scroll ONLY when total content height
+            // has not changed (no intermediate layout shift has pushed rows yet).
+            if let curStart = frames.start, let prevStart = previous.start,
+               let curBottom = frames.bottom, let prevBottom = previous.bottom,
+               abs((curBottom - curStart) - (prevBottom - prevStart)) <= 1.0,
+               let currentMinY = frames.rows[pending.rowID]?.minY {
                 pending.oldMinY = currentMinY
                 pendingAnchor = pending
             }
             return false
         }
-        pendingAnchor = nil
+        clearPendingAnchor()
         guard let newMinY = frames.rows[pending.rowID]?.minY else { return false }
         let deltaY = newMinY - pending.oldMinY
         lastCompensationDelta = deltaY
@@ -1100,9 +1194,21 @@ import SwiftUI
     }
 
     private func rowDidLayout(_ id: UUID) {
-        if pendingAnchor?.expectedRowID == id || pendingAnchor?.rowID == id || waitingForRow == id || !settled || fitting {
+        let matchesPending = pendingAnchor.map {
+            $0.rowID == id || $0.expectedRowID == id || $0.expectedRowIDs.contains(id)
+        } ?? false
+        let matchesSettling = settlingAnchor?.rowID == id
+        if matchesPending || matchesSettling || waitingForRow == id || !settled || fitting {
             scrollGeometryChanged(source: .layout)
         }
+    }
+
+    func compensateAnchorBeforeDraw() {
+        guard pendingAnchor != nil || settlingAnchor != nil,
+              !isAdjustingScroll,
+              let clipView = observedScrollView?.contentView,
+              clipView.bounds.height > 0 else { return }
+        _ = applyPendingAnchorFromRegistry(clipView: clipView)
     }
 
     func scrollGeometryChanged(source: ScrollGeometrySource) {
@@ -1143,7 +1249,7 @@ import SwiftUI
         // so there is zero visual jump, while any SwiftUI ObservableObject mutations are deferred
         // to the next main-actor tick when triggered from AppKit layout/setFrameSize.
         if source == .layout {
-            if applyPendingAnchorFromRegistry(clipView: clipView) { return }
+            if applyPendingAnchorFromRegistry(clipView: clipView, source: source) { return }
             if placeInLayoutFromRegistry(height: height, bottom: bottom) { return }
             if !holds, !isActivelyScrolling, !inLiveScroll, destination == .latest,
                !(scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater),
@@ -1167,7 +1273,7 @@ import SwiftUI
             // Never compensate a pending anchor during user bounds scrolling (which would undo the
             // user's scroll); instead track the anchor's new viewport minY for the upcoming layout pass.
             updatePendingAnchorDuringUserScroll(clipView: clipView)
-        } else if applyPendingAnchorFromRegistry(clipView: clipView) {
+        } else if applyPendingAnchorFromRegistry(clipView: clipView, source: source) {
             return
         }
         let placedNow = placeInLayoutFromRegistry(height: height, bottom: bottom)
@@ -1200,59 +1306,287 @@ import SwiftUI
         }
     }
 
-    private func updatePendingAnchorDuringUserScroll(clipView: NSClipView) {
-        guard var pending = pendingAnchor else { return }
-        if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
-            pendingAnchor = nil
-            return
-        }
-        // Clear any already-laid-out upgrade anchor immediately so user scroll is never undone.
-        if pending.expectedRowID == pending.rowID, pending.evictedRowID == nil {
-            pendingAnchor = nil
-            return
-        }
-        if let currentMinY = rowRegistry.frame(for: pending.rowID, in: clipView)?.minY {
-            pending.oldMinY = currentMinY
-            pendingAnchor = pending
+    private static func clipCoord(of clipView: NSClipView) -> CGFloat {
+        clipView.isFlipped ? clipView.bounds.minY : -clipView.bounds.maxY
+    }
+
+    private static func isDocumentShrinkClamp(clipView: NSClipView, newDocHeight: CGFloat, lastDocHeight: CGFloat) -> Bool {
+        guard lastDocHeight - newDocHeight > 0.5 else { return false }
+        return abs(clipView.bounds.maxY - newDocHeight) <= 1.0 || clipView.bounds.origin.y <= 0.5
+    }
+
+    private func setPendingAnchor(
+        rowID: UUID,
+        oldMinY: CGFloat,
+        expectedRowID: UUID,
+        expectedRowIDs: [UUID],
+        evictedRowID: UUID?,
+        evictedRowIDs: [UUID]
+    ) {
+        clearSettlingAnchor()
+        let clipView = observedScrollView?.contentView
+        pendingAnchor = PendingAnchor(
+            rowID: rowID,
+            oldMinY: oldMinY,
+            expectedRowID: expectedRowID,
+            expectedRowIDs: expectedRowIDs,
+            evictedRowID: evictedRowID,
+            evictedRowIDs: evictedRowIDs,
+            lastClipCoord: clipView.map(Self.clipCoord(of:)),
+            lastDocHeight: observedScrollView?.documentView?.frame.height
+        )
+        if clipView != nil {
+            scrollObserver?.observeAnchorRow(rowRegistry.view(for: rowID))
+            scrollObserver?.needsLayout = true
         }
     }
 
-    private func applyPendingAnchorFromRegistry(clipView: NSClipView) -> Bool {
-        guard var pending = pendingAnchor else { return false }
-        if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
-            pendingAnchor = nil
-            return false
-        }
-        let expectedPresent = rowRegistry.isLaidOut(pending.expectedRowID)
-        let evictedGone = pending.evictedRowID.map { !rowRegistry.contains($0) } ?? true
-        guard expectedPresent && evictedGone else {
-            if let currentMinY = rowRegistry.frame(for: pending.rowID, in: clipView)?.minY {
-                pending.oldMinY = currentMinY
-                pendingAnchor = pending
-            }
-            return false
-        }
+    private func clearPendingAnchor() {
         pendingAnchor = nil
-        guard let newMinY = rowRegistry.frame(for: pending.rowID, in: clipView)?.minY else { return false }
-        let deltaY = newMinY - pending.oldMinY
-        lastCompensationDelta = deltaY
-        guard abs(deltaY) > 0.5 else { return false }
-        if let scrollAdjuster {
+        if settlingAnchor == nil {
+            scrollObserver?.clearAnchorRowObservation()
+        }
+    }
+
+    private func installSettlingAnchor(
+        rowID: UUID,
+        targetMinY: CGFloat,
+        appliedDelta: CGFloat,
+        clipView: NSClipView,
+        duration: TimeInterval = ChatViewport.settlingAnchorDuration
+    ) {
+        guard isPoolActive else {
+            clearSettlingAnchor()
+            return
+        }
+        let hasUnmountedTail = scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater
+        let followingTail = destination == .latest && !hasUnmountedTail
+            && conversation.flatMap({ model?.follows($0) }) == true
+        guard !followingTail else {
+            clearSettlingAnchor()
+            return
+        }
+        settlingAnchor = SettlingAnchor(
+            rowID: rowID,
+            targetMinY: targetMinY,
+            lastClipCoord: Self.clipCoord(of: clipView),
+            lastDocHeight: observedScrollView?.documentView?.frame.height ?? 0,
+            appliedDelta: appliedDelta,
+            expiresAt: Date.now.addingTimeInterval(duration)
+        )
+        scrollObserver?.observeAnchorRow(rowRegistry.view(for: rowID))
+        scheduleSettlingAnchorCleanup(after: duration)
+    }
+
+    private func beginHeightSettlingAnchor(within targetRange: Range<Int>, duration: TimeInterval = ChatViewport.settlingAnchorDuration) {
+        guard isPoolActive, scrollObserver != nil, pendingAnchor == nil,
+              let clipView = observedScrollView?.contentView, clipView.bounds.height > 0 else { return }
+        let hasUnmountedTail = mountedRange.upperBound < order.count
+        let followingTail = destination == .latest && !hasUnmountedTail
+            && conversation.flatMap({ model?.follows($0) }) == true
+        guard !followingTail else { return }
+        if var existing = settlingAnchor,
+           let idx = order.firstIndex(of: existing.rowID),
+           targetRange.contains(idx),
+           rowRegistry.frame(for: existing.rowID, in: clipView) != nil {
+            existing.expiresAt = max(existing.expiresAt, Date.now.addingTimeInterval(duration))
+            settlingAnchor = existing
+            scrollObserver?.observeAnchorRow(rowRegistry.view(for: existing.rowID))
+            scheduleSettlingAnchorCleanup(after: duration)
+            return
+        }
+        guard let anchor = pickAnchor(within: targetRange) else { return }
+        installSettlingAnchor(
+            rowID: anchor.id,
+            targetMinY: anchor.minY,
+            appliedDelta: 0,
+            clipView: clipView,
+            duration: duration
+        )
+    }
+
+    private func clearSettlingAnchor() {
+        settlingAnchor = nil
+        settlingAnchorCleanupTask?.cancel()
+        settlingAnchorCleanupTask = nil
+        if pendingAnchor == nil {
+            scrollObserver?.clearAnchorRowObservation()
+        }
+    }
+
+    private func scheduleSettlingAnchorCleanup(after duration: TimeInterval) {
+        settlingAnchorCleanupTask?.cancel()
+        let ms = max(50, Int(duration * 1000) + 50)
+        settlingAnchorCleanupTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(ms))
+            guard !Task.isCancelled, let self else { return }
+            if let settling = self.settlingAnchor, Date.now >= settling.expiresAt {
+                self.clearSettlingAnchor()
+            }
+        }
+    }
+
+    private func applyAnchorScrollDelta(_ deltaY: CGFloat, anchorRowID: UUID, clipView: NSClipView) -> CGFloat {
+        guard abs(deltaY) > 0.5 else { return 0 }
+        let adjuster = scrollAdjuster ?? observedScrollView ?? clipView.enclosingScrollView
+        if let adjuster {
             isAdjustingScroll = true
-            let applied = scrollAdjuster.adjustVerticalScroll(by: deltaY)
+            let applied = adjuster.adjustVerticalScroll(by: deltaY)
             isAdjustingScroll = false
             if abs(applied) > 0.5 {
                 metrics.start -= applied
                 metrics.bottom -= applied
                 visible.start = metrics.start
                 visible.bottom = metrics.bottom
-                return true
             }
-        } else if let proxy {
-            proxy.scrollTo(pending.rowID, anchor: .top)
-            return true
+            return applied
         }
-        return false
+        if let proxy {
+            proxy.scrollTo(anchorRowID, anchor: .top)
+            return deltaY
+        }
+        return 0
+    }
+
+    private func updatePendingAnchorDuringUserScroll(clipView: NSClipView) {
+        let currentClipCoord = Self.clipCoord(of: clipView)
+        let currentDocHeight = observedScrollView?.documentView?.frame.height ?? 0
+        if var pending = pendingAnchor {
+            if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
+                clearPendingAnchor()
+            } else if pending.expectedRowID == pending.rowID, pending.evictedRowID == nil, pending.evictedRowIDs.isEmpty {
+                // Clear any legacy already-laid-out upgrade anchor immediately so user scroll is never undone.
+                clearPendingAnchor()
+            } else {
+                if let prevClip = pending.lastClipCoord {
+                    let clipDelta = currentClipCoord - prevClip
+                    let shrinkClamped = Self.isDocumentShrinkClamp(
+                        clipView: clipView,
+                        newDocHeight: currentDocHeight,
+                        lastDocHeight: pending.lastDocHeight ?? currentDocHeight
+                    )
+                    if !shrinkClamped, abs(clipDelta) > 0.001 {
+                        pending.oldMinY -= clipDelta
+                    }
+                }
+                pending.lastClipCoord = currentClipCoord
+                pending.lastDocHeight = currentDocHeight
+                pendingAnchor = pending
+            }
+        }
+        if var settling = settlingAnchor {
+            if Date.now >= settling.expiresAt {
+                clearSettlingAnchor()
+            } else {
+                let clipDelta = currentClipCoord - settling.lastClipCoord
+                let shrinkClamped = Self.isDocumentShrinkClamp(
+                    clipView: clipView,
+                    newDocHeight: currentDocHeight,
+                    lastDocHeight: settling.lastDocHeight
+                )
+                if !shrinkClamped, abs(clipDelta) > 0.001 {
+                    settling.targetMinY -= clipDelta
+                }
+                settling.lastClipCoord = currentClipCoord
+                settling.lastDocHeight = currentDocHeight
+                settlingAnchor = settling
+            }
+        }
+    }
+
+    private func applySettlingAnchorFromRegistry(clipView: NSClipView) -> Bool {
+        guard var settling = settlingAnchor else { return false }
+        if Date.now >= settling.expiresAt {
+            clearSettlingAnchor()
+            return false
+        }
+        guard let newMinY = rowRegistry.frame(for: settling.rowID, in: clipView)?.minY else {
+            clearSettlingAnchor()
+            return false
+        }
+        let deltaY = newMinY - settling.targetMinY
+        var didAdjust = false
+        if abs(deltaY) > 0.5 {
+            let applied = applyAnchorScrollDelta(deltaY, anchorRowID: settling.rowID, clipView: clipView)
+            if abs(applied) > 0.5 {
+                settling.appliedDelta += applied
+                lastCompensationDelta = settling.appliedDelta
+                settling.expiresAt = max(settling.expiresAt, Date.now.addingTimeInterval(0.35))
+                didAdjust = true
+            }
+        }
+        settling.lastClipCoord = Self.clipCoord(of: clipView)
+        settling.lastDocHeight = observedScrollView?.documentView?.frame.height ?? settling.lastDocHeight
+        settlingAnchor = settling
+        return didAdjust
+    }
+
+    private func applyPendingAnchorFromRegistry(clipView: NSClipView, source: ScrollGeometrySource = .layout) -> Bool {
+        if var pending = pendingAnchor {
+            if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
+                clearPendingAnchor()
+                if rowRegistry.frame(for: pending.rowID, in: clipView) != nil {
+                    installSettlingAnchor(
+                        rowID: pending.rowID,
+                        targetMinY: pending.oldMinY,
+                        appliedDelta: pending.appliedDelta,
+                        clipView: clipView,
+                        duration: 0.3
+                    )
+                }
+                return applySettlingAnchorFromRegistry(clipView: clipView)
+            }
+
+            // Compensate immediately if the anchor row has already shifted in layout,
+            // NEVER overwriting `pending.oldMinY` while waiting for expected/evicted rows.
+            var didAdjust = false
+            if let newMinY = rowRegistry.frame(for: pending.rowID, in: clipView)?.minY {
+                let deltaY = newMinY - pending.oldMinY
+                if abs(deltaY) > 0.5 {
+                    let applied = applyAnchorScrollDelta(deltaY, anchorRowID: pending.rowID, clipView: clipView)
+                    if abs(applied) > 0.5 {
+                        pending.appliedDelta += applied
+                        lastCompensationDelta = pending.appliedDelta
+                        didAdjust = true
+                    }
+                }
+            }
+            pending.lastClipCoord = Self.clipCoord(of: clipView)
+            pending.lastDocHeight = observedScrollView?.documentView?.frame.height ?? pending.lastDocHeight
+
+            let expectedPresent = pending.expectedRowIDs.isEmpty
+                ? rowRegistry.isLaidOut(pending.expectedRowID)
+                : pending.expectedRowIDs.allSatisfy { rowRegistry.isLaidOut($0) }
+            let evictedGone = pending.evictedRowIDs.isEmpty
+                ? (pending.evictedRowID.map { !rowRegistry.contains($0) } ?? true)
+                : pending.evictedRowIDs.allSatisfy { !rowRegistry.contains($0) }
+
+            guard expectedPresent && evictedGone else {
+                pendingAnchor = pending
+                return didAdjust
+            }
+
+            // If documentView hadn't finished growing yet and constrainBoundsRect clamped our adjustment,
+            // keep `pendingAnchor` alive during `.layout` so the doc-resize pass finishes compensating.
+            if source == .layout,
+               let postMinY = rowRegistry.frame(for: pending.rowID, in: clipView)?.minY,
+               abs(postMinY - pending.oldMinY) > 1.0 {
+                pendingAnchor = pending
+                scheduleDeferredLayoutPublish()
+                return didAdjust
+            }
+
+            lastCompensationDelta = pending.appliedDelta
+            pendingAnchor = nil
+            installSettlingAnchor(
+                rowID: pending.rowID,
+                targetMinY: pending.oldMinY,
+                appliedDelta: pending.appliedDelta,
+                clipView: clipView
+            )
+            return didAdjust
+        }
+        return applySettlingAnchorFromRegistry(clipView: clipView)
     }
 
     private func scrollToBottomInAppKitOrProxy() {
@@ -1374,6 +1708,9 @@ import SwiftUI
         let hasUnmountedTail = scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater
         let atBottom = !hasUnmountedTail && bottom <= height + Self.bottomTolerance && bottom >= 0
         if atBottom, destination != .latest { destination = .latest }
+        if atBottom, destination == .latest, model?.follows(conversation) == true {
+            clearSettlingAnchor()
+        }
         guard let model else { return }
         switch model.observed(conversation, atBottom: atBottom,
                               following: destination == .latest && model.follows(conversation),
@@ -1463,6 +1800,7 @@ import SwiftUI
         isActivelyScrolling = false
         rowRegistry.isActivelyScrolling = false
         pendingAnchor = nil
+        clearSettlingAnchor()
         isAdjustingScroll = false
     }
 
@@ -1635,7 +1973,7 @@ import SwiftUI
                 let nextLower = max(targetLower, oldMounted.lowerBound - Self.openingExpandBatch)
                 guard nextLower < oldMounted.lowerBound else { break }
                 let newMounted = nextLower..<oldMounted.upperBound
-                self.recordOpeningAnchor(within: newMounted, expectedRowID: self.order[nextLower])
+                self.recordOpeningAnchor(within: newMounted, expectedRowID: self.order[nextLower], expectedRowIDs: Array(self.order[nextLower..<oldMounted.lowerBound]))
                 let prevUpgraded = self.deferNonTailTextViews ? self.upgradedRange : oldMounted
                 self.upgradedRange = prevUpgraded.clamped(to: newMounted)
                 if self.upgradedRange != newMounted {
@@ -1689,8 +2027,8 @@ import SwiftUI
                 }
                 let followingTail = self.destination == .latest
                     && targetConversation.flatMap({ self.model?.follows($0) }) == true
-                if !followingTail, let anchor = self.pickAnchor(within: self.mountedRange) {
-                    self.recordOpeningAnchor(within: self.mountedRange, expectedRowID: anchor.id)
+                if !followingTail {
+                    self.beginHeightSettlingAnchor(within: self.mountedRange)
                 }
                 self.objectWillChange.send()
                 self.upgradedRange = nextUpgraded
@@ -1725,13 +2063,15 @@ import SwiftUI
         return false
     }
 
-    private func recordOpeningAnchor(within newRange: Range<Int>, expectedRowID: UUID) {
+    private func recordOpeningAnchor(within newRange: Range<Int>, expectedRowID: UUID, expectedRowIDs: [UUID] = []) {
         guard let anchor = pickAnchor(within: newRange) else { return }
-        pendingAnchor = PendingAnchor(
+        setPendingAnchor(
             rowID: anchor.id,
             oldMinY: anchor.minY,
             expectedRowID: expectedRowID,
-            evictedRowID: nil
+            expectedRowIDs: expectedRowIDs,
+            evictedRowID: nil,
+            evictedRowIDs: []
         )
     }
 
