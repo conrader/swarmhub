@@ -560,6 +560,7 @@ import SwiftUI
         )
         let host = PoolableHostingView(rootView: AnyView(root))
         host.sizingOptions = []
+        host.safeAreaRegions = []
         return HostedSlot(bot: bot, relay: relay, activeBox: activeBox, pauseSignal: pauseSignal, envBox: envBox, host: host)
     }
 
@@ -578,6 +579,7 @@ import SwiftUI
         )
         let host = PoolableHostingView(rootView: AnyView(root))
         host.sizingOptions = []
+        host.safeAreaRegions = []
         return HostedSlot(bot: bot, relay: relay, activeBox: activeBox, pauseSignal: pauseSignal, envBox: envBox, host: host)
     }
 }
@@ -626,6 +628,7 @@ private struct PooledChatHostRoot: View {
             .environment(\.workspaceApprovals, envBox.workspaceApprovals)
             .tint(AppTheme.accentColor(for: accent))
             .defaultAppStorage(store.defaults)
+            .ignoresSafeArea(.container, edges: .top)
     }
 }
 
@@ -670,6 +673,7 @@ private struct PooledInspectorHostRoot: View {
             .environment(\.workspaceApprovals, envBox.workspaceApprovals)
             .tint(AppTheme.accentColor(for: accent))
             .defaultAppStorage(store.defaults)
+            .ignoresSafeArea(.container, edges: .top)
     }
 }
 
