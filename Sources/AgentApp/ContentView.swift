@@ -158,17 +158,6 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .onChange(of: store.showingCommandPalette) { _, shown in
-            if shown { store.collapseBrowserBox() }
-        }
-        .onChange(of: store.workspaceSelection.selectedBot?.id) { _, botID in
-            if let expanded = store.expandedBrowserBox, botID != expanded.bot {
-                store.collapseBrowserBox()
-            }
-        }
-        .onChange(of: store.workspaceSelection.selectedGroup?.id) { _, groupID in
-            if groupID != nil { store.collapseBrowserBox() }
-        }
         .preferredColorScheme(store.workspaceSelection.hasSampleBot ? (previewColorScheme ?? workspaceColorScheme) : workspaceColorScheme)
         .environment(\.timeZone, store.workspaceSelection.displayZone)
         .environment(\.appStoreRef, store.storeRef)

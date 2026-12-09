@@ -785,7 +785,7 @@ private func closedLoopbackPort() -> Int? {
 // MARK: Full-window expand, Escape collapse, and rendering optimizations
 
 @MainActor @Test func expandedBrowserBoxStateTransitionsAndHolderGuards() {
-    let store = AppStore(persistenceEnabled: false)
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let server = HerdrServer(id: "srv-1", name: "Studio", kind: .local, address: "")
     let botA = UUID()
     let botB = UUID()
@@ -929,10 +929,12 @@ private func closedLoopbackPort() -> Int? {
     #expect(monitor.handleKeyDown(cmdEsc) === cmdEsc)
     #expect(collapsed == 0)
 
-    // Escape in another window passes through.
-    let otherEsc = try keyDown(keyCode: BrowserBoxExpandEscapeMonitor.escapeKeyCode, windowNumber: otherWindow.windowNumber)
-    #expect(monitor.handleKeyDown(otherEsc) === otherEsc)
-    #expect(collapsed == 0)
+    // Escape in another window passes through (when a WindowServer connection assigns distinct window numbers).
+    if otherWindow.windowNumber != 0, otherWindow.windowNumber != window.windowNumber {
+        let otherEsc = try keyDown(keyCode: BrowserBoxExpandEscapeMonitor.escapeKeyCode, windowNumber: otherWindow.windowNumber)
+        #expect(monitor.handleKeyDown(otherEsc) === otherEsc)
+        #expect(collapsed == 0)
+    }
 
     // Plain Escape on the overlay's window is consumed, triggers collapse, and restores composer focus cleanly.
     let esc = try keyDown(keyCode: BrowserBoxExpandEscapeMonitor.escapeKeyCode, windowNumber: window.windowNumber)

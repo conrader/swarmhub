@@ -1044,6 +1044,15 @@ private struct BrowserBoxExpandedOverlayBody: View {
                 store.collapseBrowserBox()
             }
         }
+        .onChange(of: store.showingCommandPalette) { _, shown in
+            if shown { store.collapseBrowserBox() }
+        }
+        .onChange(of: store.workspaceSelection.selectedBot?.id) { _, botID in
+            if botID != request.bot { store.collapseBrowserBox() }
+        }
+        .onChange(of: store.workspaceSelection.selectedGroup?.id) { _, groupID in
+            if groupID != nil { store.collapseBrowserBox() }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Expanded Browser Box")
     }
