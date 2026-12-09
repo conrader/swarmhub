@@ -315,6 +315,16 @@ pub(crate) enum Service {
     Tool,
 }
 
+/// Soft lock held while Browser Box is waiting for the person to act (e.g. 2FA/CAPTCHA/login)
+/// before they click Take Control, preventing inter-bot tasks from yanking focus or mutating tabs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WaitingForPerson {
+    pub(crate) since_ms: i64,
+    pub(crate) handback_seq: u64,
+    pub(crate) reason: Option<String>,
+    pub(crate) tab_index: Option<u64>,
+}
+
 struct Running {
     port: u16,
     secrets: Secrets,
@@ -360,6 +370,8 @@ pub(crate) struct Boxes {
     mcp_tools_listed: Mutex<std::collections::HashSet<String>>,
     /// Live CDP WebAuthn authenticator supervisors per running Browser Box (`bot` -> handle).
     webauthn: Mutex<HashMap<String, keys::AuthenticatorHandle>>,
+    /// Soft 'waiting for person' locks per Browser Box (`bot` -> state).
+    waiting_for_person: Mutex<HashMap<String, WaitingForPerson>>,
     /// Optional CDP connector override for tests (`keys::CdpConnect`).
     #[cfg(test)]
     pub(crate) webauthn_connect: std::sync::OnceLock<keys::CdpConnect>,
@@ -387,6 +399,7 @@ impl Default for Boxes {
             chrome_tools: Mutex::default(),
             mcp_tools_listed: Mutex::default(),
             webauthn: Mutex::default(),
+            waiting_for_person: Mutex::default(),
             #[cfg(test)]
             webauthn_connect: std::sync::OnceLock::new(),
         }
@@ -829,6 +842,45 @@ impl Boxes {
 
     pub(crate) fn stop_webauthn(&self, bot: &str) {
         self.webauthn.lock().unwrap().remove(bot);
+    }
+
+    pub(crate) fn set_waiting_for_person(&self, bot: &str, state: WaitingForPerson) {
+        self.waiting_for_person
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bot.to_string(), state);
+    }
+
+    pub(crate) fn waiting_for_person(&self, bot: &str) -> Option<WaitingForPerson> {
+        self.waiting_for_person
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(bot)
+            .cloned()
+    }
+
+    pub(crate) fn clear_waiting_for_person(&self, bot: &str) -> bool {
+        self.waiting_for_person
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(bot)
+            .is_some()
+    }
+
+    pub(crate) fn clear_waiting_for_person_if(&self, bot: &str, since_ms: i64, handback_seq: u64) -> bool {
+        let mut map = self
+            .waiting_for_person
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(bot)
+            .is_some_and(|w| w.since_ms == since_ms && w.handback_seq == handback_seq)
+        {
+            map.remove(bot);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn remove_live_passkey(&self, bot: &str, cred_id: &str) {
@@ -1323,6 +1375,7 @@ impl Boxes {
     }
 
     async fn stop_on_binding(&self, data: &Path, bot: &str, remove_volume: bool) -> Result<(), String> {
+        self.clear_waiting_for_person(bot);
         let row = cleanup::record(data, bot)?;
         let set = read_settings(data).map_err(|why| why.to_string())?;
         if row.is_none() && !setup::has_binding(&set) {
@@ -1352,6 +1405,7 @@ impl Boxes {
     /// The caller holds the bot lock. Verify against the original daemon before releasing state.
     async fn reconcile(&self, data: &Path, bot: &str, runtime: &Runtime, force: bool) -> Result<(), String> {
         self.stop_webauthn(bot);
+        self.clear_waiting_for_person(bot);
         if cleanup::reconcile(data, bot, runtime, force).await?.is_some() {
             self.running.lock().unwrap().remove(bot);
         }
@@ -1860,6 +1914,7 @@ pub(crate) fn finish_bot_removal(w: Workspace, bot: String) {
         secrets::forget(data, &bot);
         keys::forget(data, &bot);
         boxes.stop_webauthn(&bot);
+        boxes.clear_waiting_for_person(&bot);
         // A re-registered bot may already have drained this exact obligation and started afresh.
         if matches!(cleanup::record(data, &bot), Ok(Some(r)) if r.pending && r.deleted)
             && let Err(why) = boxes.stop_locked(data, &bot, true).await
