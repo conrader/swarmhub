@@ -685,27 +685,55 @@ pub(crate) fn extract_sse_delta(provider: Provider, data: &str) -> Option<String
     }
 }
 
-/// Parses the structured first routing line:
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+}
+
+/// Parses the structured first routing line (and any inline reply/ack text on the same line):
 /// - `MODE: DIRECT`
 /// - `MODE: ESCALATE low|medium|high`
-pub(crate) fn parse_route_line(line: &str, fallback_effort: EffortHint) -> Option<Route> {
-    let trimmed = line.trim().trim_matches('`').trim();
-    let upper = trimmed.to_ascii_uppercase();
-    let rest = upper.strip_prefix("MODE:")?.trim();
-    if rest == "DIRECT" || rest.starts_with("DIRECT ") || rest.starts_with("DIRECT:") {
-        return Some(Route::Direct);
+fn parse_route_prefix<'a>(line: &'a str, fallback_effort: EffortHint) -> Option<(Route, &'a str)> {
+    let inner = line
+        .trim_end_matches(['\r', '\n'])
+        .trim_start()
+        .trim_start_matches('`')
+        .trim_start();
+    let after_mode = strip_ascii_prefix(inner, "MODE:")?.trim_start();
+    if let Some(after_direct) = strip_ascii_prefix(after_mode, "DIRECT") {
+        let tail = if after_direct.is_empty() {
+            ""
+        } else if let Some(rest) = after_direct.strip_prefix(':') {
+            rest.trim_start_matches(['`', ' ', '\t'])
+        } else if let Some(rest) = after_direct.strip_prefix('`') {
+            rest.trim_start_matches(['`', ':', ' ', '\t'])
+        } else if after_direct.starts_with([' ', '\t', '\r']) {
+            after_direct.trim_start_matches([' ', '\t', '\r'])
+        } else {
+            return None;
+        };
+        return Some((Route::Direct, tail));
     }
-    if rest == "ESCALATE" || rest.starts_with("ESCALATE ") || rest.starts_with("ESCALATE:") {
-        let tail = rest
-            .strip_prefix("ESCALATE")
-            .unwrap_or("")
-            .trim_start_matches([':', ' ', '\t', '<', '>']);
-        let token = tail
-            .split(|c: char| c.is_whitespace() || matches!(c, '>' | '<' | '|' | ',' | '.'))
-            .find(|s| !s.is_empty())
-            .unwrap_or("");
-        let effort = EffortHint::parse(token).unwrap_or(fallback_effort);
-        return Some(Route::Escalate(effort));
+    if let Some(after_esc) = strip_ascii_prefix(after_mode, "ESCALATE") {
+        let valid_boundary = after_esc.is_empty()
+            || after_esc.starts_with([' ', '\t', '\r', ':', '`']);
+        if valid_boundary {
+            let tail = after_esc.trim_start_matches(['`', ':', ' ', '\t', '<', '>']);
+            let token_end = tail
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '>' | '<' | '|' | ',' | '.' | '`')
+                })
+                .unwrap_or(tail.len());
+            let token = &tail[..token_end];
+            let (effort, rest) = match EffortHint::parse(token) {
+                Some(eff) => (
+                    eff,
+                    tail[token_end..].trim_start_matches(['`', '>', ':', ' ', '\t']),
+                ),
+                None => (fallback_effort, tail),
+            };
+            return Some((Route::Escalate(effort), rest));
+        }
     }
     None
 }
@@ -751,10 +779,16 @@ impl TriageStream {
             let first_line = self.header_buf[..nl].to_owned();
             let rest = self.header_buf[nl + 1..].to_owned();
             self.header_buf.clear();
-            if let Some(route) = parse_route_line(&first_line, self.fallback_effort) {
+            if let Some((route, inline_tail)) = parse_route_prefix(&first_line, self.fallback_effort) {
                 self.route = Some(route);
                 let trimmed_rest = rest.trim_start_matches(['\r', '\n']);
-                let take = remaining_capacity(self.body.len(), trimmed_rest);
+                let initial = match (inline_tail.is_empty(), trimmed_rest.is_empty()) {
+                    (true, true) => String::new(),
+                    (true, false) => trimmed_rest.to_owned(),
+                    (false, true) => inline_tail.to_owned(),
+                    (false, false) => format!("{inline_tail}\n{trimmed_rest}"),
+                };
+                let take = remaining_capacity(self.body.len(), &initial);
                 if !take.is_empty() {
                     self.body.push_str(take);
                     return Some(take.to_owned());
@@ -776,8 +810,13 @@ impl TriageStream {
         // Guard against a model emitting a long paragraph without any newline or MODE prefix.
         if self.header_buf.len() >= MAX_HEADER_BUFFER_BYTES {
             let buffered = std::mem::take(&mut self.header_buf);
-            if let Some(route) = parse_route_line(&buffered, self.fallback_effort) {
+            if let Some((route, inline_tail)) = parse_route_prefix(&buffered, self.fallback_effort) {
                 self.route = Some(route);
+                let take = remaining_capacity(self.body.len(), inline_tail);
+                if !take.is_empty() {
+                    self.body.push_str(take);
+                    return Some(take.to_owned());
+                }
                 return None;
             }
             self.route = Some(Route::Escalate(self.fallback_effort));
@@ -794,8 +833,10 @@ impl TriageStream {
     pub(crate) fn finish(mut self, api_key: &str) -> Option<Outcome> {
         if self.route.is_none() && !self.header_buf.trim().is_empty() {
             let buffered = std::mem::take(&mut self.header_buf);
-            if let Some(route) = parse_route_line(&buffered, self.fallback_effort) {
+            if let Some((route, inline_tail)) = parse_route_prefix(&buffered, self.fallback_effort) {
                 self.route = Some(route);
+                let take = remaining_capacity(self.body.len(), inline_tail);
+                self.body.push_str(take);
             } else {
                 self.route = Some(Route::Escalate(self.fallback_effort));
                 let take = remaining_capacity(self.body.len(), buffered.trim());
@@ -1080,16 +1121,24 @@ pub(crate) fn commit_direct_reply(
     let event_key = format!("fast-desk-{task_record}");
     let coherence = format_coherence_note(user_message, reply);
 
-    history.finish(task_record, DeliveryState::Sent, None, None)?;
-
-    bots::write(history, |ctx| {
-        let _ = crate::history::publish_reply_on(
+    bots::attempt(history, |ctx| {
+        let updated = ctx.db.execute(
+            "UPDATE journal SET state = ?2 WHERE id = ?1 AND state = 'pending'",
+            params![task_record, DeliveryState::Sent.as_str()],
+        )?;
+        if updated == 0 {
+            return Ok(Err(StoreError));
+        }
+        match crate::history::publish_reply_on(
             ctx.db,
             launch_key,
             "fast_desk",
             reply,
             Some(&event_key),
-        );
+        ) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return Ok(Err(StoreError)),
+        }
         rules::entry(
             ctx,
             bot_id,
@@ -1115,8 +1164,8 @@ pub(crate) fn commit_direct_reply(
             },
         )?;
         let _ = record_turn_effort(ctx.db, bot_id, EffortHint::Low, "fast_desk_direct");
-        Ok(())
-    })?;
+        Ok(Ok(()))
+    })??;
 
     // Saved rows go first so SSE readers receive the committed history row before the draft clears.
     history.notify_changed();
@@ -1269,6 +1318,16 @@ pub(crate) async fn quick_ack_sentence(
     user_prompt: &str,
 ) -> Option<String> {
     let config = FastDeskConfig::load(history.file())?;
+    quick_ack_sentence_with_config(&config, history, bot_id, system_prompt, user_prompt).await
+}
+
+pub(crate) async fn quick_ack_sentence_with_config(
+    config: &FastDeskConfig,
+    history: &History,
+    bot_id: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Option<String> {
     let mem = history
         .db()
         .ok()
@@ -1280,8 +1339,8 @@ pub(crate) async fn quick_ack_sentence(
     } else {
         format!("{mem}\n{user_prompt}")
     };
-    let body = build_request_body(&config, system_prompt, &full_user, 96);
-    let headers = build_headers(&config)?;
+    let body = build_request_body(config, system_prompt, &full_user, 96);
+    let headers = build_headers(config)?;
     let client = http_client(Duration::from_secs(8)).ok()?;
     let mut resp = client
         .post(config.endpoint_url())
@@ -1295,19 +1354,24 @@ pub(crate) async fn quick_ack_sentence(
     }
     let mut sse = SseParser::default();
     let mut out = String::new();
-    while let Some(chunk) = resp.chunk().await.ok()? {
+    'chunks: while let Some(chunk) = resp.chunk().await.ok()? {
         for payload in sse.push(&chunk) {
+            if let Some(delta) = extract_sse_delta(config.provider, &payload) {
+                out.push_str(&delta);
+                if out.len() >= 1024 {
+                    break 'chunks;
+                }
+            }
+        }
+    }
+    if out.len() < 1024 {
+        for payload in sse.finish() {
             if let Some(delta) = extract_sse_delta(config.provider, &payload) {
                 out.push_str(&delta);
                 if out.len() >= 1024 {
                     break;
                 }
             }
-        }
-    }
-    for payload in sse.finish() {
-        if let Some(delta) = extract_sse_delta(config.provider, &payload) {
-            out.push_str(&delta);
         }
     }
     let redacted = redact_output(&out, &config.api_key);
@@ -1733,5 +1797,129 @@ mod tests {
         assert!(!safe.contains(gh));
         assert!(safe.contains("[secret hidden: API key]"));
         assert!(safe.contains("[secret hidden: GitHub token"));
+    }
+
+    #[test]
+    fn triage_stream_preserves_direct_inline_text_without_newline_on_finish_and_overflow() {
+        // Case 1: EOF in finish() with no newline after `MODE: DIRECT `.
+        let mut eof_stream = TriageStream::new(EffortHint::Medium);
+        assert_eq!(eof_stream.push("MODE: DIRECT hello without newline"), None);
+        assert_eq!(eof_stream.route(), None);
+        assert_eq!(
+            eof_stream.finish("secret-key-9999"),
+            Some(Outcome::Direct {
+                reply: "hello without newline".into(),
+            })
+        );
+
+        // Case 2: Header buffer overflow (>= MAX_HEADER_BUFFER_BYTES) with no newline.
+        let mut overflow_stream = TriageStream::new(EffortHint::Medium);
+        let padding = "x".repeat(MAX_HEADER_BUFFER_BYTES);
+        let inline_text = format!("hello without newline {padding}");
+        let emitted = overflow_stream.push(&format!("MODE: DIRECT {inline_text}"));
+        assert_eq!(overflow_stream.route(), Some(Route::Direct));
+        assert_eq!(emitted.as_deref(), Some(inline_text.as_str()));
+        assert_eq!(overflow_stream.push(" tail."), Some(" tail.".into()));
+        assert_eq!(
+            overflow_stream.finish("secret-key-9999"),
+            Some(Outcome::Direct {
+                reply: format!("{inline_text} tail."),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn quick_ack_sentence_breaks_outer_chunk_loop_at_1024_bytes() {
+        let (_dir, history) = test_history();
+        let launch_key = "44444444444444444444444444444444";
+        let _task_id = seed_bot_and_launch(&history, "bot-ada", "Ada", launch_key);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = vec![0u8; 16_384];
+            let _ = socket.read(&mut req_buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(header.as_bytes()).await;
+            let chunk1 = format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"content": format!("Checking the build logs now.\n{}", "a".repeat(600))}}]})
+            );
+            let chunk2 = format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"content": "b".repeat(600)}}]})
+            );
+            let _ = socket.write_all(chunk1.as_bytes()).await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = socket.write_all(chunk2.as_bytes()).await;
+            let _ = socket.flush().await;
+            // Hold the stream open: if quick_ack_sentence failed to break out of the outer
+            // chunk loop at >= 1024 bytes, the caller would stall and hit the timeout below.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let cfg = FastDeskConfig {
+            provider: Provider::OpenAi,
+            api_key: "test-openai-ack-key-123456".into(),
+            base_url: format!("http://{addr}"),
+            model: "gpt-4o-mini".into(),
+            timeout: Duration::from_secs(5),
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            quick_ack_sentence_with_config(&cfg, &history, "bot-ada", "Be brief.", "Check logs"),
+        )
+        .await
+        .expect("quick_ack_sentence must stop reading SSE chunks once >= 1024 bytes arrive");
+
+        assert_eq!(result.as_deref(), Some("Checking the build logs now."));
+    }
+
+    #[test]
+    fn commit_direct_reply_returns_err_and_rolls_back_when_publish_fails() {
+        let (_dir, history) = test_history();
+        let drafts = Drafts::default();
+        let launch_key = "55555555555555555555555555555555";
+        let task_id = seed_bot_and_launch(&history, "bot-ada", "Ada", launch_key);
+
+        let err = commit_direct_reply(
+            &history,
+            &drafts,
+            "bot-ada",
+            "missing-launch-key-00000000000000",
+            task_id,
+            "What is the status?",
+            "All clear.",
+        );
+        assert!(err.is_err(), "commit_direct_reply must propagate publish_reply_on failure");
+
+        let db = history.db().unwrap();
+        let state: String = db
+            .query_row("SELECT state FROM journal WHERE id = ?1", [task_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "pending", "failed commit must not mark task sent");
+
+        let bh_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM bot_history WHERE bot = 'bot-ada' AND code = 'fast_desk'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bh_count, 0, "failed commit must roll back bot_history entry");
+
+        let outbox_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM bot_outbox WHERE bot = 'bot-ada' AND cause = 'note'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outbox_count, 0, "failed commit must roll back deferred coherence note");
     }
 }
