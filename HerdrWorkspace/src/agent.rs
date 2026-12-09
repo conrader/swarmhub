@@ -104,6 +104,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         Some("vault") => crate::vault::cli(),
         Some("drive-list") => crate::drive_access::cli(false),
         Some("drive-read") => crate::drive_access::cli(true),
+        Some("gdrive") => crate::gdrive_integration::cli(),
         Some("gmail") => crate::gmail_integration::cli(),
         Some("version" | "--version") => crate::update::cli_version(),
         Some("update-probe") => crate::update::cli_probe(),
@@ -149,6 +150,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", crate::helpers::cli::USAGE);
             println!("{}", crate::projects::cli::USAGE);
             println!("{}", crate::project_notes::CLI_USAGE);
+            println!("{}", crate::gdrive_integration::CLI_USAGE);
             println!("{}", crate::bots::cli::USAGE);
             println!("MCP server (stdio JSON-RPC 2.0): mcp");
             Ok(())

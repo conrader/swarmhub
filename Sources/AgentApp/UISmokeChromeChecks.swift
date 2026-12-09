@@ -125,5 +125,33 @@ enum ChromeChecks {
         return lookup == "title" ? [] : ["main window found by \(lookup ?? "nothing"), not by title"]
     }
 
+    /// UI Architecture parity gate: standard chrome siblings in sidebar_row, chat_header, and details_header
+    /// must measure 28pt ± 0.5pt, and chat_header/details_header must both measure 54pt ± 0.5pt.
+    static func heightParity(_ facts: [String: Any]) -> [String] {
+        let layout = object(facts, "layout")
+        var errors: [String] = []
+        let standardControlIDs = [
+            "meeting_recorder", "hide_sidebar", "new_bot", "show_sidebar",
+            "chat_model", "chat_mission", "chat_terminal", "chat_details",
+            "details_tabs", "details_close",
+        ]
+        for id in standardControlIDs {
+            if let rect = ChromeGeometry.rect(layout[id]), abs(Double(rect.height) - 28.0) > tolerance {
+                errors.append("\(id) height is \(rect.height) pt, expected 28 pt")
+            }
+        }
+        for headerID in ["chat_header", "details_header"] {
+            if let rect = ChromeGeometry.rect(layout[headerID]), abs(Double(rect.height) - 54.0) > tolerance {
+                errors.append("\(headerID) height is \(rect.height) pt, expected 54 pt")
+            }
+        }
+        if let chat = ChromeGeometry.rect(layout["chat_header"]),
+           let details = ChromeGeometry.rect(layout["details_header"]),
+           abs(Double(chat.height - details.height)) > tolerance {
+            errors.append("chat_header (\(chat.height) pt) and details_header (\(details.height) pt) heights differ")
+        }
+        return errors
+    }
+
     private static func object(_ facts: [String: Any], _ key: String) -> [String: Any] { facts[key] as? [String: Any] ?? [:] }
 }

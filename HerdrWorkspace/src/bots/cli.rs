@@ -124,6 +124,7 @@ pub(crate) enum Ask {
     List,
     DeliveryRead { id: i64 },
     ProjectNote { command: crate::project_notes::Command },
+    Gdrive { command: crate::gdrive_integration::Command },
     CompletionInbox { id: Option<String> },
     CompletionAck { id: String },
     Park { command: Box<crate::parks::Command> },
@@ -720,7 +721,7 @@ fn parse(
 }
 
 /// The road to the workspace speaks of helpers when it fails (`helpers::cli`). The same failures, said for bots.
-pub(super) fn worded(error: String) -> String {
+pub(crate) fn worded(error: String) -> String {
     let error = error.replacen(crate::helpers::UNREGISTERED, NOT_A_BOT, 1);
     match error.as_str() {
         road::OFFLINE => OFFLINE.into(),

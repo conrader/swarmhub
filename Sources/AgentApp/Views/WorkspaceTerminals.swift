@@ -54,34 +54,116 @@ struct TerminalBrowserRequest: Identifiable, Hashable, Codable {
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
-struct ChatTerminalPreviewButton: View {
+/// Single canonical Zone 2 Terminal split/menu control (`28pt` `.appleSecondary` grammar).
+/// Primary click opens the docked Live Preview in the right column; the trailing chevron menu offers
+/// Live Preview, Interactive Terminal (where supported), Floating Window, and All Fleet Terminals.
+struct ChatTerminalMenuButton: View {
     let server: HerdrServer
-    let target: LiveTerminal
-    var beforeOpening: () -> Void = {}
+    var target: LiveTerminal? = nil
+    var groupID: UUID? = nil
+    var label: String = "Terminal"
+    var beforePreview: () -> Void = {}
+    var openInteractive: (() -> Void)? = nil
 
     var body: some View {
         StoreAware { relay in
-            ChatTerminalPreviewButtonBody(store: relay.store, server: server, target: target, beforeOpening: beforeOpening)
+            ChatTerminalMenuButtonBody(
+                store: relay.store,
+                server: server,
+                target: target,
+                groupID: groupID,
+                label: label,
+                beforePreview: beforePreview,
+                openInteractive: openInteractive
+            )
         }
     }
 }
 
-private struct ChatTerminalPreviewButtonBody: View {
+private struct ChatTerminalMenuButtonBody: View {
+    @Environment(\.openWindow) private var openWindow
     let store: AppStore
     let server: HerdrServer
-    let target: LiveTerminal
-    var beforeOpening: () -> Void = {}
+    let target: LiveTerminal?
+    let groupID: UUID?
+    let label: String
+    let beforePreview: () -> Void
+    let openInteractive: (() -> Void)?
+    @State private var primaryHovered = false
+    @State private var menuHovered = false
+
+    private var anyHovered: Bool { primaryHovered || menuHovered }
+
+    private func previewDocked() {
+        beforePreview()
+        store.previewInInspector(TerminalBrowserRequest(server: server, target: target, groupID: groupID))
+    }
 
     var body: some View {
-        Button {
-            beforeOpening()
-            store.previewInInspector(.init(server: server, target: target))
-        } label: {
-            Image(systemName: "eye")
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        HStack(spacing: 0) {
+            Button(action: previewDocked) {
+                HStack(spacing: 5) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 13, weight: .medium))
+                    Text(label)
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .padding(.leading, 9)
+                .padding(.trailing, 7)
+                .frame(height: 28)
+                .background(primaryHovered ? Color.primary.opacity(0.055) : Color.clear)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { primaryHovered = $0 }
+            .help(target.map { "Preview \($0.title) live terminal in Details" } ?? "Preview live terminals in Details")
+            .accessibilityLabel(target.map { "Terminal for \($0.title)" } ?? label)
+            .accessibilityIdentifier("chat.terminal")
+
+            Rectangle()
+                .fill(AppColor.outline.opacity(0.55))
+                .frame(width: 1, height: 14)
+
+            Menu {
+                Button("Preview Live Output", systemImage: "sidebar.right", action: previewDocked)
+                if let openInteractive {
+                    Button("Open Interactive Terminal…", systemImage: "terminal", action: openInteractive)
+                }
+                Button("Pop Out Floating Window", systemImage: "pip.enter") {
+                    openWindow(value: TerminalBrowserRequest(server: server, target: target, groupID: groupID, floating: true))
+                }
+                Divider()
+                Button("All Fleet Terminals…", systemImage: "macwindow.on.rectangle") {
+                    openWindow(value: TerminalBrowserRequest(server: server))
+                }
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(menuHovered ? .primary : .secondary)
+                    .frame(width: 24, height: 28)
+                    .background(menuHovered ? Color.primary.opacity(0.055) : Color.clear)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .onHover { menuHovered = $0 }
+            .help("Terminal options (Interactive Terminal, Floating Window, All Fleet Terminals)")
+            .accessibilityLabel("Terminal options")
+            .accessibilityIdentifier("chat.terminal.menu")
         }
-        .buttonStyle(.bordered).controlSize(.small)
-        .help("Preview this terminal in Details")
-        .accessibilityLabel("Preview " + target.title + " in Details")
+        .frame(height: 28)
+        .background(AppColor.raised, in: shape)
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(anyHovered ? AppColor.outline : AppColor.outline.opacity(0.65), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .fixedSize()
+        .chromeProbe("chat_terminal")
     }
 }
 
@@ -121,77 +203,95 @@ struct WorkspaceTerminals: View {
     private var group: GroupChat? { store.groups.first { $0.id == request.groupID } }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
                 if selected != nil {
                     Button { navigate(to: nil, on: server) } label: { Image(systemName: "chevron.left") }
+                        .buttonStyle(.appleIcon)
+                        .help("All terminals")
                         .accessibilityLabel("All terminals")
                 }
-                Text(selected?.title ?? group.map { $0.name + " terminals" } ?? "Live terminals").font(.headline)
-                Spacer()
+                Text(selected?.title ?? group.map { $0.name + " terminals" } ?? "Live terminals")
+                    .font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
                 // One server: no workspace picker; the server's name says where these terminals are.
-                if !docked { Text(server.name).foregroundStyle(.secondary) }
+                if !docked { Text(server.name).font(.callout).foregroundStyle(.secondary) }
                 if docked {
                     Button {
                         openWindow(value: TerminalBrowserRequest(server: server, target: selected, groupID: request.groupID, floating: true))
                     } label: { Image(systemName: "pip.enter") }
+                        .buttonStyle(.appleIcon)
                         .help("Open terminal in a floating window").accessibilityLabel("Open floating terminal window")
                     Button {
                         openWindow(value: TerminalBrowserRequest(server: server, target: selected, groupID: request.groupID))
                     } label: { Image(systemName: "macwindow.on.rectangle") }
+                        .buttonStyle(.appleIcon)
                         .help("Open terminal preview in a window").accessibilityLabel("Open terminal preview in a window")
                     Button { store.inspectorTerminal = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.appleIcon)
                         .help("Back to Details").accessibilityLabel("Back to Details")
                 } else {
                     Button {
                         floating.toggle()
                     } label: {
                         Image(systemName: floating ? "pin.fill" : "pin")
-                            .foregroundStyle(floating ? Color.accentColor : Color.secondary)
                     }
+                    .buttonStyle(.appleIcon(active: floating))
                     .help(floating ? "Stop floating above other windows" : "Float above other windows")
                     .accessibilityLabel("Float terminal window")
                     .accessibilityValue(floating ? "On" : "Off")
-                    Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("Done") { dismiss() }
+                        .buttonStyle(.appleSecondary)
+                        .keyboardShortcut(.cancelAction)
                 }
             }
-            if let selected {
-                if let child = selected.id.child {
-                    NativeThreadOutput(server: server, runtime: child.runtime, core: child.core, owner: child.owner, thread: child.thread, detail: selected.detail, readable: false) {
-                        if docked { store.inspectorTerminal = nil } else { dismiss() }
-                    }.id(selected.id)
+            .padding(.horizontal, docked ? 10 : 16)
+            .frame(height: 54)
+            .windowDragStrip(probe: docked ? "details_header" : "terminals_header")
+
+            Rectangle().fill(AppColor.separator).frame(height: 0.5)
+
+            VStack(alignment: .leading, spacing: 10) {
+                if let selected {
+                    if let child = selected.id.child {
+                        NativeThreadOutput(server: server, runtime: child.runtime, core: child.core, owner: child.owner, thread: child.thread, detail: selected.detail, readable: false) {
+                            if docked { store.inspectorTerminal = nil } else { dismiss() }
+                        }.id(selected.id)
+                    } else {
+                        TerminalOutput(server: server, target: selected).id(selected.id)
+                    }
                 } else {
-                    TerminalOutput(server: server, target: selected).id(selected.id)
-                }
-            } else {
-                if let problem { Text(problem).foregroundStyle(.secondary) }
-                if terminals.isEmpty {
-                    if loaded { ContentUnavailableView("No live terminals", systemImage: "terminal") }
-                    else if problem == nil { ProgressView("Reading sessions…") }
-                } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(terminals) { terminal in
-                                Button {
-                                    navigate(to: terminal, on: server)
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "terminal")
-                                        VStack(alignment: .leading) {
-                                            Text(terminal.title)
-                                            Text(terminal.detail).font(.caption).foregroundStyle(.secondary)
-                                        }
-                                        Spacer()
-                                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                                    }.padding(7).contentShape(Rectangle())
-                                }.buttonStyle(.plain).accessibilityLabel("Preview " + terminal.title)
+                    if let problem { Text(problem).foregroundStyle(.secondary) }
+                    if terminals.isEmpty {
+                        if loaded { ContentUnavailableView("No live terminals", systemImage: "terminal") }
+                        else if problem == nil { ProgressView("Reading sessions…") }
+                    } else {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(terminals) { terminal in
+                                    Button {
+                                        navigate(to: terminal, on: server)
+                                    } label: {
+                                        HStack {
+                                            Image(systemName: "terminal")
+                                            VStack(alignment: .leading) {
+                                                Text(terminal.title)
+                                                Text(terminal.detail).font(.caption).foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                                        }.padding(7).contentShape(Rectangle())
+                                    }.buttonStyle(.plain).accessibilityLabel("Preview " + terminal.title)
+                                }
                             }
                         }
                     }
                 }
+                if selected == nil { Spacer(minLength: 0) }
             }
-            if selected == nil { Spacer(minLength: 0) }
-        }.padding(docked ? 10 : 16)
+            .padding(docked ? 10 : 16)
+        }
         .background {
             if !docked {
                 FloatingWindowLevel(floating: floating)

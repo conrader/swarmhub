@@ -21,7 +21,7 @@ import Testing
         "servers.helpers.defaultModels", "servers.helpers.fallbackModels", "servers.helpers.quietPeriod",
     ])
     #expect(SettingsLayout.ids(in: .fleetNotes) == ["fleetNotes.notes"])
-    #expect(SettingsLayout.ids(in: .integrations) == ["integrations.gmail"])
+    #expect(SettingsLayout.ids(in: .integrations) == ["integrations.gmail", "integrations.gdrive"])
     #expect(SettingsLayout.path(.integrations) == "Settings → Integrations")
     for pane in SettingsLayout.Pane.allCases { #expect(!SettingsLayout.ids(in: pane).isEmpty, "\(pane.rawValue) is reachable and not empty") }
     #expect(SettingsLayout.home(of: "servers.herdr") == .servers && SettingsLayout.home(of: "servers.projects") == .servers && SettingsLayout.home(of: "servers.grokBot") == .servers)

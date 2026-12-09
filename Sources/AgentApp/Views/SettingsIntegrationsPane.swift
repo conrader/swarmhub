@@ -6,6 +6,9 @@ struct SettingsIntegrationsPane: View {
     var body: some View {
         Form {
             GmailIntegrationSection()
+            Section {
+                GoogleDriveIntegrationSection()
+            }
         }
         .formStyle(.grouped)
     }

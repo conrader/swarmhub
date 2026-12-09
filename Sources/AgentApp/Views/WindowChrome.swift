@@ -119,6 +119,7 @@ struct WindowDragArea: NSViewRepresentable {
 final class ChromeProbeView: NSView {
     var probeID = "" { didSet { register() } }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func isAccessibilityElement() -> Bool { false }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); register() }
     private func register() { if window != nil, !probeID.isEmpty { ChromeProbes.register(self, id: probeID) } }
 }
@@ -144,8 +145,8 @@ struct HideSidebarButton: View {
         Button {
             if compact { store.compactPane = nil } else { store.sidebarHidden = true }
             UIClickDiagnostics.shared.recordChromeAction(action: "hide_sidebar", source: "hide_sidebar_button", compact: compact)
-        } label: { Image(systemName: "sidebar.left").font(.system(size: 12, weight: .medium)).frame(width: 24, height: 24).contentShape(Rectangle()) }
-            .buttonStyle(.plain).help("Hide sidebar").accessibilityLabel("Hide sidebar").chromeProbe("hide_sidebar")
+        } label: { Image(systemName: "sidebar.left") }
+            .buttonStyle(.appleIcon).help("Hide sidebar").accessibilityLabel("Hide sidebar").chromeProbe("hide_sidebar")
     }
 }
 
@@ -165,12 +166,15 @@ private struct ShowSidebarItemBody: View {
         if compact ? store.compactPane != .sidebar : store.sidebarHidden {
             HStack(spacing: 0) {
                 Color.clear.frame(width: ChromeMetrics.lightsClearance - ChromeMetrics.headerPadding, height: 1)
-                Button {
-                    if compact { store.compactPane = .sidebar } else { store.sidebarHidden = false }
-                    UIClickDiagnostics.shared.recordChromeAction(action: "show_sidebar", source: "show_sidebar_button", compact: compact)
-                } label: { Image(systemName: "sidebar.left").font(.system(size: 12, weight: .medium)).frame(width: 24, height: 24).contentShape(Rectangle()) }
-                    .buttonStyle(.plain).help("Show sidebar").accessibilityLabel("Show sidebar").chromeProbe("show_sidebar")
-                ReviewUpdatesButton(compact: true)
+                HStack(spacing: 6) {
+                    Button {
+                        if compact { store.compactPane = .sidebar } else { store.sidebarHidden = false }
+                        UIClickDiagnostics.shared.recordChromeAction(action: "show_sidebar", source: "show_sidebar_button", compact: compact)
+                    } label: { Image(systemName: "sidebar.left") }
+                        .buttonStyle(.appleIcon).help("Show sidebar").accessibilityLabel("Show sidebar").chromeProbe("show_sidebar")
+                    CollapsedSidebarRecordingPill(recorder: store.meetingRecorder, store: store)
+                    ReviewUpdatesButton(compact: true)
+                }
             }
         }
     }
@@ -191,9 +195,10 @@ private struct CloseDetailsItemBody: View {
         Button(InspectorCopy.close, systemImage: "xmark") {
             store.closeDetails(source: "close_details_button", fallbackCompact: compact)
         }
-            .labelStyle(.iconOnly).buttonStyle(.bordered).controlSize(.small)
-            .contentShape(Rectangle())
-            .help(InspectorCopy.close).accessibilityIdentifier("details.close")
+            .buttonStyle(.appleIcon)
+            .help(InspectorCopy.close)
+            .accessibilityIdentifier("details.close")
+            .chromeProbe("details_close")
             .chromeProbe("close_details")
     }
 }
@@ -235,11 +240,11 @@ private struct ShowDetailsItemBody: View {
                 bot: store.workspaceSelection.untrackedSelectedBot
             )
         }
-            .buttonStyle(.bordered).controlSize(.small).fixedSize()
-            .contentShape(Rectangle())
+            .buttonStyle(.appleSecondary).fixedSize()
             .help(visible ? "Hide details (⇧⌘I)" : "Show details (⇧⌘I)")
             .accessibilityValue(visible ? "Expanded" : "Collapsed")
             .accessibilityIdentifier("chat.showDetails")
+            .chromeProbe("chat_details")
             .chromeProbe("show_details")
     }
 }

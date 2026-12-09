@@ -338,8 +338,8 @@ struct NativeSessionView: View {
                 ShowSidebarItem()
                 Button {
                     store.open(back, of: bot)
-                } label: { Image(systemName: "chevron.left").frame(width: 22, height: 22) }
-                    .buttonStyle(.plain).help(backTitle).accessibilityLabel(backTitle)
+                } label: { Image(systemName: "chevron.left") }
+                    .buttonStyle(.appleIcon).help(backTitle).accessibilityLabel(backTitle)
                 BotAvatar(bot: bot, size: 26)
                 let title = thread.name + " · Helper of " + back.delegatorName(for: bot)
                 ViewThatFits(in: .horizontal) {
@@ -359,8 +359,10 @@ struct NativeSessionView: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.help(title)
-                ChatTerminalPreviewButton(server: native.server, target: target)
-                ShowDetailsItem()
+                HStack(spacing: 8) {
+                    ChatTerminalMenuButton(server: native.server, target: target)
+                    ShowDetailsItem()
+                }
             }.padding(.horizontal, ChromeMetrics.headerPadding).frame(height: 54).windowDragStrip(probe: "helper_header")
             Divider()
             NativeThreadOutput(server: native.server, runtime: native.thread.provider, core: native.core, owner: native.owner,

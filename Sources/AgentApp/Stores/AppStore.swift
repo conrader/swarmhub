@@ -146,13 +146,9 @@ import AppKit
         let targetBot = bot ?? workspaceSelection.untrackedSelectedBot
         var note: String?
 
-        if beforeVisible && isInspectorCollapsedInSplit {
+        if !isCompact && beforeVisible && isInspectorCollapsedInSplit {
             // Inspector was logically visible but collapsed to zero width in the split view: restore it visibly.
-            if isCompact {
-                compactPane = .details
-            } else {
-                showInfo = true
-            }
+            showInfo = true
             isInspectorCollapsedInSplit = false
             inspectorRestoreGeneration &+= 1
             note = "restored_collapsed_inspector"

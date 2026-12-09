@@ -79,6 +79,18 @@ import Testing
         let bindings = AppCommand.allCases.map { "\($0.modifiers.rawValue):\($0.key.character)" }
         #expect(Set(bindings).count == bindings.count)
     }
+
+    @Test func liveTerminalsCommandUsesOptionCommandTAndAppearsInQuickSwitcher() {
+        let store = store()
+        let bot = Bot(name: "Atlas", backend: .herdr)
+        store.bots = [bot]
+        store.open(bot)
+        #expect(AppCommand.liveTerminals.shortcutText == "⌥⌘T")
+        #expect(AppCommand.liveTerminals.section == "View")
+        #expect(AppCommand.liveTerminals.isEnabled(in: store))
+        let matches = QuickSwitcherModel.items(in: store, query: "Live Terminals")
+        #expect(matches.contains { $0.target == .command(.liveTerminals) && $0.shortcut == "⌥⌘T" })
+    }
 }
 
 @Suite @MainActor struct WorkspaceActivityTests {

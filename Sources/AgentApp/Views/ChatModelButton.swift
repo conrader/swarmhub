@@ -28,40 +28,74 @@ private struct ChatModelButtonBody: View {
         return choices[(index + 1) % choices.count]
     }
 
+    @State private var primaryHovered = false
+    @State private var menuHovered = false
+
+    private var anyHovered: Bool { primaryHovered || menuHovered }
+
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let usageEntry = store.usageEntry(for: bot)
         HStack(spacing: 0) {
             Button {
                 if let next { choose(next, model: HerdrModelChoice.recommended) }
                 else { store.openInfoTab(.model) }
             } label: {
-                caption.padding(.horizontal, 7).padding(.vertical, 3).contentShape(Rectangle())
+                ChatModelUsageCaption(reading: reading, usageEntry: usageEntry)
+                    .padding(.leading, 9)
+                    .padding(.trailing, templates.isEmpty ? 9 : 7)
+                    .frame(height: 28)
+                    .background(primaryHovered ? Color.primary.opacity(0.055) : Color.clear)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .onHover { primaryHovered = $0 }
             .accessibilityIdentifier("chat.bot.model")
-            .help([reading?.headerModel, next.map { "Switch \(bot.name) to \($0.pickerLabel)" } ?? "Open this bot’s model settings"]
-                .compactMap { $0 }.joined(separator: "\n"))
+            .help(tooltipText(usage: usageEntry.usage))
             if !templates.isEmpty {
-                Divider().frame(height: 13)
+                Rectangle()
+                    .fill(AppColor.outline.opacity(0.55))
+                    .frame(width: 1, height: 14)
                 Menu { choices } label: {
-                    Image(systemName: "chevron.down").font(.caption2)
-                        .frame(width: 23, height: 22).contentShape(Rectangle())
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(menuHovered ? .primary : .secondary)
+                        .frame(width: 24, height: 28)
+                        .background(menuHovered ? Color.primary.opacity(0.055) : Color.clear)
+                        .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .onHover { menuHovered = $0 }
                 .accessibilityLabel("Choose model for " + bot.name)
                 .accessibilityIdentifier("chat.bot.model.choices")
                 .help("Choose an AI or model for " + bot.name)
             }
         }
-        .background(AppColor.card, in: RoundedRectangle(cornerRadius: 6))
-        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(AppColor.separator).allowsHitTesting(false) }
+        .frame(height: 28)
+        .background(AppColor.raised, in: shape)
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(anyHovered ? AppColor.outline : AppColor.outline.opacity(0.65), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .chromeProbe("chat_model")
         .disabled(store.checkingHerdrModelChoices.contains(bot.id))
         .alert("Couldn’t switch model", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK") { failure = nil }
         } message: { Text(failure ?? "") }
     }
 
-    private var caption: some View {
-        ChatModelUsageCaption(reading: reading, usageEntry: store.usageEntry(for: bot))
+    private func tooltipText(usage: HerdrClient.SessionUsage?) -> String {
+        var lines: [String] = []
+        if let model = reading?.headerModel { lines.append(model) }
+        if let target = reading?.pendingTarget {
+            lines.append("Next direct turn · \(target)")
+        } else {
+            if let percent = usage?.contextPercent { lines.append("Context \(percent)%") }
+            if let cost = usage?.estimatedCost { lines.append("Est. \(cost)") }
+        }
+        lines.append(next.map { "Switch \(bot.name) to \($0.pickerLabel)" } ?? "Open this bot’s model settings")
+        return lines.joined(separator: "\n")
     }
 
     private struct ChatModelUsageCaption: View {
@@ -70,25 +104,32 @@ private struct ChatModelButtonBody: View {
 
         var body: some View {
             let usage = usageEntry.usage
-            VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
                 if let reading, let label = reading.confirmedModelLabel {
                     ViewThatFits(in: .horizontal) {
                         Text(reading.headerModel).fixedSize()
-                        Text(label.split(separator: "/").last.map(String.init) ?? label)
+                        Text(label.split(separator: "/").last.map(String.init) ?? label).fixedSize()
                     }
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(reading.headerModel)
                 } else {
                     Text(reading?.headerModel ?? "Model settings")
                 }
-                if let target = reading?.pendingTarget {
-                    Text("Next direct turn · \(target)")
+                if reading?.pendingTarget != nil {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 5, height: 5)
+                        .accessibilityHidden(true)
                 } else if let percent = usage?.contextPercent {
-                    Text("Context \(percent)%").foregroundStyle(.secondary).monospacedDigit()
-                } else if let cost = usage?.estimatedCost {
-                    Text("Est. \(cost)").foregroundStyle(.secondary).monospacedDigit()
+                    Text("\(percent)%")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
                 }
-            }.lineLimit(1).font(.caption)
+            }
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
         }
     }
 
