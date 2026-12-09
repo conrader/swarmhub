@@ -375,3 +375,139 @@ private final class _NSGlassEffectLookalike: NSView {}
         #expect(!contents.contains(".buttonStyle(.borderedProminent)"), "\(relativePath) must not use legacy .buttonStyle(.borderedProminent)")
     }
 }
+
+@MainActor @Test func warmPooledHeadersAlignToWindowTopEdgeWithHiddenTitlebar() async throws {
+    _ = NSApplication.shared
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let alpha = Bot(name: "Alpha", title: "Engineer", backend: .mock)
+    let orion = Bot(name: "Orion", title: "Reviewer", backend: .mock)
+    store.bots = [alpha, orion]
+    store.sidebarHidden = false
+    store.showInfo = true
+    store.infoTab = .overview
+    store.open(alpha, remember: false)
+
+    // 1. Direct WarmBotPool hosts in a hidden-titlebar .fullSizeContentView window:
+    //    PoolableHostingView must not inherit a 28-32pt top safe-area inset from the window.
+    let poolController = WarmBotPoolController()
+    let poolSize = NSSize(width: 1000, height: 640)
+    struct PoolHarness: View {
+        @ObservedObject var store: AppStore
+        let controller: WarmBotPoolController
+        var body: some View {
+            HStack(spacing: 0) {
+                SelectionWarmChatPoolRepresentable(controller: controller, store: store, detailsVisible: store.showInfo, compact: false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if store.showInfo {
+                    SelectionWarmInspectorPoolRepresentable(controller: controller, store: store, detailsVisible: store.showInfo)
+                        .frame(width: ChromeMetrics.infoWidth.ideal)
+                        .frame(maxHeight: .infinity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea(.container, edges: .top)
+        }
+    }
+    let poolHost = NSHostingView(
+        rootView: PoolHarness(store: store, controller: poolController)
+            .environmentObject(store)
+            .defaultAppStorage(store.defaults)
+            .frame(width: poolSize.width, height: poolSize.height)
+    )
+    poolHost.safeAreaRegions = []
+    let poolWindow = NSWindow(
+        contentRect: NSRect(origin: .zero, size: poolSize),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+        backing: .buffered,
+        defer: false
+    )
+    poolWindow.title = AppConstants.name
+    poolWindow.titleVisibility = .hidden
+    poolWindow.titlebarAppearsTransparent = true
+    poolWindow.isReleasedWhenClosed = false
+    poolWindow.contentView = poolHost
+    poolWindow.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+    poolWindow.orderFrontRegardless()
+    defer {
+        poolController.tearDownAll()
+        poolWindow.contentView = nil
+        poolWindow.close()
+    }
+
+    func pump(_ window: NSWindow, _ host: NSView, iterations: Int = 6) async {
+        for _ in 0..<iterations {
+            host.layoutSubtreeIfNeeded()
+            window.layoutIfNeeded()
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    func assertPoolTopZero(context: String, expectDetails: Bool = true) throws {
+        let frames = ChromeProbes.frames(in: poolWindow)
+        let chatHeader = try #require(frames["chat_header"], "\(context): chat_header missing")
+        #expect(abs(chatHeader.minY) <= 0.5, "\(context): chat_header starts at y=\(chatHeader.minY), expected 0")
+        #expect(abs(chatHeader.height - 54) <= 0.5, "\(context): chat_header height=\(chatHeader.height), expected 54")
+        if expectDetails {
+            let detailsHeader = try #require(frames["details_header"], "\(context): details_header missing")
+            #expect(abs(detailsHeader.minY) <= 0.5, "\(context): details_header starts at y=\(detailsHeader.minY), expected 0")
+            #expect(abs(detailsHeader.height - 54) <= 0.5, "\(context): details_header height=\(detailsHeader.height), expected 54")
+        }
+    }
+
+    await pump(poolWindow, poolHost, iterations: 8)
+    try assertPoolTopZero(context: "pool initial Alpha")
+
+    store.open(orion, remember: false)
+    await pump(poolWindow, poolHost)
+    try assertPoolTopZero(context: "pool switched to Orion")
+
+    store.open(alpha, remember: false)
+    await pump(poolWindow, poolHost)
+    try assertPoolTopZero(context: "pool switched back to Alpha")
+
+    store.showInfo = false
+    await pump(poolWindow, poolHost, iterations: 5)
+    try assertPoolTopZero(context: "pool inspector hidden", expectDetails: false)
+
+    store.showInfo = true
+    await pump(poolWindow, poolHost)
+    try assertPoolTopZero(context: "pool inspector reopened")
+
+    // 2. Full ContentView in a hidden-titlebar .fullSizeContentView window:
+    //    sidebar_row, chat_header, and details_header must share the exact same top edge.
+    let size = NSSize(width: 1220, height: 680)
+    let host = NSHostingView(
+        rootView: ContentView()
+            .environmentObject(store)
+            .defaultAppStorage(store.defaults)
+            .frame(width: size.width, height: size.height)
+    )
+    host.safeAreaRegions = []
+    let window = NSWindow(
+        contentRect: NSRect(origin: .zero, size: size),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+        backing: .buffered,
+        defer: false
+    )
+    window.title = AppConstants.name
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
+    window.isReleasedWhenClosed = false
+    window.contentView = host
+    window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+    window.orderFrontRegardless()
+    defer {
+        window.contentView = nil
+        window.close()
+    }
+
+    await pump(window, host, iterations: 8)
+    let frames = ChromeProbes.frames(in: window)
+    let sidebarRow = try #require(frames["sidebar_row"], "ContentView: sidebar_row missing")
+    let chatHeader = try #require(frames["chat_header"], "ContentView: chat_header missing")
+    let detailsHeader = try #require(frames["details_header"], "ContentView: details_header missing")
+    #expect(abs(chatHeader.minY - sidebarRow.minY) <= 0.5, "chat_header minY=\(chatHeader.minY) must match sidebar_row minY=\(sidebarRow.minY)")
+    #expect(abs(detailsHeader.minY - sidebarRow.minY) <= 0.5, "details_header minY=\(detailsHeader.minY) must match sidebar_row minY=\(sidebarRow.minY)")
+    #expect(abs(chatHeader.height - 54) <= 0.5, "chat_header height=\(chatHeader.height), expected 54")
+    #expect(abs(detailsHeader.height - 54) <= 0.5, "details_header height=\(detailsHeader.height), expected 54")
+}
