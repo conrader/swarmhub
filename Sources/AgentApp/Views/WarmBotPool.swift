@@ -3,17 +3,31 @@ import Combine
 import SwiftUI
 
 /// Hosting view subclass that skips SwiftUI layout passes while frozen in the warm pool,
-/// avoiding offscreen layout churn and superview invalidation during bot switches.
+/// avoiding offscreen layout churn and superview invalidation during bot switches, and
+/// replays any skipped layout pass once unfrozen.
 @MainActor final class PoolableHostingView: NSHostingView<AnyView> {
     var isSlotFrozen = false
+    private(set) var needsLayoutWhileFrozen = false
 
     override var intrinsicContentSize: CGSize {
         CGSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
     }
 
     override func layout() {
-        guard !isSlotFrozen else { return }
+        guard !isSlotFrozen else {
+            needsLayoutWhileFrozen = true
+            return
+        }
+        needsLayoutWhileFrozen = false
         super.layout()
+    }
+
+    func unfreezeAndRestoreLayout(frameChanged: Bool) {
+        isSlotFrozen = false
+        if needsLayoutWhileFrozen || frameChanged {
+            needsLayoutWhileFrozen = false
+            needsLayout = true
+        }
     }
 }
 
@@ -97,7 +111,6 @@ import SwiftUI
 
         func setActive(_ active: Bool, containerBounds: CGRect, env: EnvironmentValues?, infoTab: AgentInfoTab? = nil, in container: NSView? = nil) {
             if active {
-                host.isSlotFrozen = false
                 if let env { envBox.sync(from: env) }
                 if let infoTab, activeBox.infoTab != infoTab {
                     activeBox.infoTab = infoTab
@@ -105,14 +118,17 @@ import SwiftUI
                 if let container, host.superview !== container {
                     container.addSubview(host)
                 }
-                if !containerBounds.isEmpty, host.frame != containerBounds {
+                let frameChanged = !containerBounds.isEmpty && host.frame != containerBounds
+                if frameChanged {
                     host.frame = containerBounds
                 }
                 if host.isHidden { host.isHidden = false }
+                host.unfreezeAndRestoreLayout(frameChanged: frameChanged)
                 if pauseSignal.isPaused { pauseSignal.isPaused = false }
                 if !activeBox.isActive { activeBox.isActive = true }
                 relay.setActive(true)
             } else {
+                resignResponderIfInsideHost()
                 if !pauseSignal.isPaused { pauseSignal.isPaused = true }
                 if activeBox.isActive { activeBox.isActive = false }
                 relay.setActive(false)
@@ -122,6 +138,7 @@ import SwiftUI
         }
 
         func tearDown() {
+            resignResponderIfInsideHost()
             host.isSlotFrozen = false
             activeBox.isActive = false
             pauseSignal.isPaused = true
@@ -132,6 +149,17 @@ import SwiftUI
             host.needsLayout = true
             host.layoutSubtreeIfNeeded()
             host.removeFromSuperview()
+        }
+
+        private func resignResponderIfInsideHost() {
+            // Resign any active responder inside this slot before hiding or freezing its hosting view,
+            // so AppKit cleanly tears down text input context and editing state.
+            if let window = host.window,
+               let responder = window.firstResponder as? NSView,
+               responder !== window,
+               responder.isDescendant(of: host) {
+                window.makeFirstResponder(nil)
+            }
         }
     }
 

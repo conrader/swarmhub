@@ -261,8 +261,10 @@ import AppKit
     var composerFocus: UUID? {
         get { composerFocusSignal.target }
         set {
-            if composerFocusSignal.target != newValue {
-                composerFocusSignal.target = newValue
+            if let newValue {
+                composerFocusSignal.request(newValue)
+            } else if composerFocusSignal.target != nil {
+                composerFocusSignal.target = nil
             }
         }
     }
