@@ -19,17 +19,6 @@ struct DeadClickAndUIClickDiagnosticsTests {
         return store
     }
 
-    private func findButtons(in root: NSView) -> [NSButton] {
-        var found: [NSButton] = []
-        if let button = root as? NSButton, !button.isHiddenOrHasHiddenAncestor {
-            found.append(button)
-        }
-        for subview in root.subviews {
-            found.append(contentsOf: findButtons(in: subview))
-        }
-        return found
-    }
-
     private func findPoolableHost(in root: NSView) -> PoolableHostingView? {
         if let host = root as? PoolableHostingView, !host.isHiddenOrHasHiddenAncestor {
             return host
@@ -45,7 +34,7 @@ struct DeadClickAndUIClickDiagnosticsTests {
             window.displayIfNeeded()
             window.contentView?.layoutSubtreeIfNeeded()
             CATransaction.flush()
-            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(25))
         }
     }
 
@@ -198,21 +187,23 @@ struct DeadClickAndUIClickDiagnosticsTests {
         await pump(window, iterations: 8)
 
         let contentView = try #require(window.contentView)
-        let detailsButton = try #require(
-            findButtons(in: contentView).first(where: { $0.title == "Details" }),
-            "Expected visible Details button in warm-pooled Orion chat header"
-        )
 
         // Probe must resolve to the currently visible warm-pooled bot's show_details button.
         let frames = ChromeProbes.frames(in: window)
-        #expect(frames["show_details"] != nil, "ChromeProbes should track visible show_details across warm switches")
+        let detailsFrame = try #require(
+            frames["show_details"],
+            "ChromeProbes should track visible show_details across warm switches"
+        )
+        #expect(detailsFrame.width > 0 && detailsFrame.height > 0)
 
         // Hit-test across top, middle, and bottom of the Details button in the theme frame:
         // neither WindowDragView nor system titlebar chrome may intercept clicks on it.
         let themeFrame = try #require(contentView.superview)
         for fraction in [0.25, 0.5, 0.75] {
-            let localPt = NSPoint(x: detailsButton.bounds.midX, y: detailsButton.bounds.height * fraction)
-            let windowPt = detailsButton.convert(localPt, to: nil)
+            let windowPt = NSPoint(
+                x: detailsFrame.midX,
+                y: window.frame.height - (detailsFrame.minY + detailsFrame.height * fraction)
+            )
             let hit = themeFrame.hitTest(windowPt)
             #expect(hit != nil)
             #expect(!(hit is WindowDragView), "WindowDragView must not intercept Details button at fraction \(fraction)")
@@ -224,7 +215,10 @@ struct DeadClickAndUIClickDiagnosticsTests {
 
         // First-mouse click in the header must be accepted even when the window is inactive.
         if let poolHost = findPoolableHost(in: contentView) {
-            let buttonCenterInWindow = detailsButton.convert(NSPoint(x: detailsButton.bounds.midX, y: detailsButton.bounds.midY), to: nil)
+            let buttonCenterInWindow = NSPoint(
+                x: detailsFrame.midX,
+                y: window.frame.height - detailsFrame.midY
+            )
             let clickEvent = try #require(NSEvent.mouseEvent(
                 with: .leftMouseDown,
                 location: buttonCenterInWindow,
@@ -239,13 +233,45 @@ struct DeadClickAndUIClickDiagnosticsTests {
             #expect(poolHost.acceptsFirstMouse(for: clickEvent))
         }
 
-        // Clicking Details on Orion toggles store.showInfo cleanly on the very first click, and back off.
+        // Clicking Details on Orion via real window mouse events toggles store.showInfo cleanly on the first click, and back off.
+        let centerInWindow = NSPoint(
+            x: detailsFrame.midX,
+            y: window.frame.height - detailsFrame.midY
+        )
+        func sendClick(at point: NSPoint) throws {
+            let down = try #require(NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: point,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1
+            ))
+            let up = try #require(NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: point,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 2,
+                clickCount: 1,
+                pressure: 0
+            ))
+            window.sendEvent(down)
+            window.sendEvent(up)
+        }
+
         #expect(store.showInfo == false)
-        detailsButton.performClick(nil)
+        try sendClick(at: centerInWindow)
         await pump(window, iterations: 6)
         #expect(store.showInfo == true)
 
-        detailsButton.performClick(nil)
+        let updatedFrame = try #require(ChromeProbes.frames(in: window)["show_details"])
+        try sendClick(at: NSPoint(x: updatedFrame.midX, y: window.frame.height - updatedFrame.midY))
         await pump(window, iterations: 6)
         #expect(store.showInfo == false)
     }

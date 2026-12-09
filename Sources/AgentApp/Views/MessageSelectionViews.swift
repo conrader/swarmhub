@@ -138,21 +138,22 @@ import SwiftUI
         monitor = nil
         firstResponderObservation?.invalidate()
         firstResponderObservation = nil
-        if let resignKeyObserver {
-            NotificationCenter.default.removeObserver(resignKeyObserver)
-            resignKeyObserver = nil
-        }
+        clearResignKeyObserver()
         cachedWheelTranscriptHit = nil
         inTranscript = false
         clear()
     }
 
-    func windowDidChange(_ window: NSWindow?) {
-        firstResponderObservation?.invalidate()
-        if let resignKeyObserver {
-            NotificationCenter.default.removeObserver(resignKeyObserver)
+    private func clearResignKeyObserver() {
+        if let observer = resignKeyObserver {
+            NotificationCenter.default.removeObserver(observer)
             resignKeyObserver = nil
         }
+    }
+
+    func windowDidChange(_ window: NSWindow?) {
+        firstResponderObservation?.invalidate()
+        clearResignKeyObserver()
         firstResponderObservation = window?.observe(\.firstResponder, options: [.new]) { [weak self] window, _ in
             MainActor.assumeIsolated {
                 guard let self, self.isPoolActive, let reader = self.reader, reader.window === window, !reader.isHiddenOrHasHiddenAncestor else { return }
