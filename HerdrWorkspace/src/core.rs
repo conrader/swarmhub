@@ -176,6 +176,7 @@ pub struct LaunchEnv<'a> {
     pub approval_socket: &'a str,
     pub vault_session: Option<&'a str>,
     pub model: Option<&'a crate::runtimes::LaunchModel>,
+    pub effort: Option<&'a str>,
     pub results: Option<&'a str>,
     pub opencode_first_task: Option<&'a str>,
     /// A helper's parent terminal and starting folder (`helpers`); `None` for an agent a person starts.
@@ -733,6 +734,7 @@ impl Core {
                    (crate::bot_agent_settings::AUTO_ENV):if env.auto_mode { "1" } else { "" },
                    (crate::runtimes::MODEL_ENV):env.model.and_then(crate::runtimes::LaunchModel::builtin).unwrap_or_default(),
                    (crate::runtimes::CUSTOM_MODEL_ENV):env.model.and_then(crate::runtimes::LaunchModel::environment).unwrap_or_default(),
+                   (crate::runtimes::EFFORT_ENV):env.effort.unwrap_or_default(),
                    (crate::opencode_agent::first_task::ENV):env.opencode_first_task.unwrap_or_default(),
                    "SWARMHUB_RESULTS":env.results.unwrap_or_default(),
                    (crate::helpers::SPOOL_ENV):crate::helpers::spool_directory()
@@ -1762,7 +1764,7 @@ mod tests {
             let result = CONNECTIONS.scope(connect, core.launch("approved".into(),
                 LaunchSource::Reviewed { role: role.clone(), task: None }, LaunchEnv {
                     auto_mode: false, review_every_tool: true, key: "fixture", journal: "/fixture/journal",
-                    approval_socket: "/fixture/socket", vault_session: None, model: None, results: None,
+                    approval_socket: "/fixture/socket", vault_session: None, model: None, effort: None, results: None,
                     opencode_first_task: None, helper: None, workspace: Some("/fixture"),
                 })).await;
             assert_eq!(result.is_ok(), accepted);

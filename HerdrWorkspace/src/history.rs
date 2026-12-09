@@ -320,6 +320,13 @@ impl History {
         self.0.changed.subscribe()
     }
 
+    /// Immediately wakes live SSE watchers after an in-process journal commit (e.g. Fast Front Desk).
+    pub(crate) fn notify_changed(&self) {
+        self.0
+            .changed
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
     /// Tells `changes` when the journal moved. It reads two counters and no rows, and only while someone listens.
     pub(crate) fn watch_changes(&self) {
         let history = self.clone();
