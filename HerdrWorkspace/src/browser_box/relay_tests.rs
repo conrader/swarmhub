@@ -3276,3 +3276,369 @@ async fn hand_to_person_clears_on_box_stop_and_is_refused_in_chrome_mode() {
     );
     assert_eq!(r.chrome_spawns(), 0);
 }
+
+fn watch_page_call(id: u64, args: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": WATCH_PAGE,
+            "arguments": args
+        }
+    })
+}
+
+fn watch_cancel_call(id: u64) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": WATCH_CANCEL,
+            "arguments": {}
+        }
+    })
+}
+
+fn fake_page_tab(
+    target_id: &str,
+    url: &str,
+    title: &str,
+    text_appears_match: Option<bool>,
+    text_gone_present: Option<bool>,
+) -> crate::browser_box::keys::PageProbeOutcome {
+    crate::browser_box::keys::PageProbeOutcome::Tab(crate::browser_box::keys::PageTabSnapshot {
+        target_id: target_id.into(),
+        url: url.into(),
+        title: title.into(),
+        ready_state: "complete".into(),
+        time_origin: Some("1000".into()),
+        text_appears_match,
+        text_gone_present,
+    })
+}
+
+fn fast_watch_timings() -> crate::browser_box::watch::WatchTimings {
+    crate::browser_box::watch::WatchTimings {
+        poll_interval: Duration::from_millis(20),
+        settle_debounce: Duration::from_millis(30),
+        max_settle_wait: Duration::from_millis(120),
+    }
+}
+
+#[tokio::test]
+async fn watch_page_tools_advertised_cold_and_warm_and_refused_in_chrome_mode() {
+    let r = rig("relay-watch-tools").await;
+    let mut c = r.open().await;
+    c.start().await;
+
+    // Cold tools/list advertises browser_watch_page, browser_watch_cancel, and watch_for_change on hand_to_person.
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let cold = c.recv().await;
+    let cold_tools = cold["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        cold_tools.iter().filter(|t| t["name"] == WATCH_PAGE).count(),
+        1,
+        "{cold}"
+    );
+    let watch_tool = cold_tools.iter().find(|t| t["name"] == WATCH_PAGE).unwrap();
+    assert_eq!(
+        watch_tool["inputSchema"]["properties"]["on_reload"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        cold_tools.iter().filter(|t| t["name"] == WATCH_CANCEL).count(),
+        1,
+        "{cold}"
+    );
+    let hand_tool = cold_tools
+        .iter()
+        .find(|t| t["name"] == HAND_TO_PERSON)
+        .unwrap();
+    assert_eq!(
+        hand_tool["inputSchema"]["properties"]["watch_for_change"]["type"],
+        "boolean"
+    );
+
+    // Warm up the box and check live tools/list too.
+    c.send(call(3, "browser_navigate", "https://example.com")).await;
+    assert_eq!(text_of(&c.recv().await), "https://example.com");
+    c.send(json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})).await;
+    let warm = c.recv().await;
+    let warm_tools = warm["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        warm_tools.iter().filter(|t| t["name"] == WATCH_PAGE).count(),
+        1,
+        "{warm}"
+    );
+    assert_eq!(
+        warm_tools.iter().filter(|t| t["name"] == WATCH_CANCEL).count(),
+        1,
+        "{warm}"
+    );
+
+    // In Chrome mode, both watch tools are refused cleanly without spawning Chrome tool.
+    r.set_mode(Mode::Chrome);
+    let _chrome = r.chrome_connects();
+    c.send(watch_page_call(5, json!({"reason": "2FA"}))).await;
+    assert_eq!(c.recv().await, tool_error(&json!(5), NO_WATCH_CHROME));
+    c.send(watch_cancel_call(6)).await;
+    assert_eq!(c.recv().await, tool_error(&json!(6), NO_WATCH_CHROME));
+    assert_eq!(r.chrome_spawns(), 0);
+}
+
+#[tokio::test]
+async fn watch_page_wakes_once_with_redacted_url_and_cancels_on_subsequent_browser_call() {
+    let r = rig("relay-watch-e2e").await;
+    let _ = r.boxes.watch_timings.set(fast_watch_timings());
+    crate::browser_box::secrets::remember(&r.data(), "relay-watch-e2e", ["TopSecretPwd42"]).unwrap();
+
+    let page = Arc::new(StdMutex::new(fake_page_tab(
+        "T1",
+        "https://accounts.example.com/challenge?code=secret_code_1",
+        "Approve on phone",
+        None,
+        Some(true),
+    )));
+    {
+        let page = page.clone();
+        let _ = r
+            .boxes
+            .page_probe
+            .set(Arc::new(move |_, _| Ok(page.lock().unwrap().clone())));
+    }
+    let notices = Arc::new(StdMutex::new(Vec::<String>::new()));
+    {
+        let notices = notices.clone();
+        r.boxes.set_notify(Arc::new(move |_, text| {
+            notices.lock().unwrap().push(text.to_string());
+            true
+        }));
+    }
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    // Timeout clamping + explicit predicates + sanitized baseline URL in arm response.
+    c.send(watch_page_call(
+        2,
+        json!({
+            "reason": "Konrad approving 2FA on phone — continue Stripe checkout TopSecretPwd42",
+            "url_not_contains": "/challenge",
+            "text_gone": "Approve on phone",
+            "timeout_seconds": 5
+        }),
+    ))
+    .await;
+    let armed = c.recv().await;
+    assert!(armed["result"].get("isError").is_none(), "{armed}");
+    let body: Value = serde_json::from_str(text_of(&armed)).unwrap();
+    assert_eq!(body["watching"], true);
+    assert_eq!(body["mode"], "explicit");
+    assert_eq!(body["on_reload"], false);
+    assert_eq!(body["timeout_seconds"], 15, "timeout clamped to minimum 15s");
+    assert_eq!(body["baseline_url"], "https://accounts.example.com/challenge");
+    assert!(!text_of(&armed).contains("secret_code_1"));
+    assert!(r.boxes.has_page_watch("relay-watch-e2e"));
+
+    // Read-only browser_tabs(list) preserves the active watch.
+    c.send(tabs_call(3, "list", None)).await;
+    assert_eq!(text_of(&c.recv().await), "tabs:list");
+    assert!(r.boxes.has_page_watch("relay-watch-e2e"));
+
+    // Simulate Konrad approving on phone -> page leaves /challenge and prompt disappears.
+    *page.lock().unwrap() = fake_page_tab(
+        "T1",
+        "https://dashboard.stripe.com/payments?session_id=tok_super_secret",
+        "Payments",
+        None,
+        Some(false),
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while notices.lock().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "watch never woke bot");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let got = notices.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    assert!(got[0].starts_with("[From SwarmHub]"), "{got:?}");
+    assert!(got[0].contains("https://dashboard.stripe.com/payments"), "{got:?}");
+    assert!(!got[0].contains("tok_super_secret"), "{got:?}");
+    assert!(!got[0].contains("TopSecretPwd42"), "{got:?}");
+    assert!(got[0].contains("browser_snapshot"), "{got:?}");
+    assert!(!r.boxes.has_page_watch("relay-watch-e2e"));
+
+    // Arm another watch (timeout clamped to max 1800s), then cancel via normal browser_navigate call!
+    c.send(watch_page_call(4, json!({"timeout_seconds": 99999}))).await;
+    let armed2: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(armed2["timeout_seconds"], 1800);
+    assert_eq!(armed2["on_reload"], true);
+    assert!(r.boxes.has_page_watch("relay-watch-e2e"));
+
+    c.send(call(5, "browser_navigate", "https://next.example")).await;
+    assert_eq!(text_of(&c.recv().await), "https://next.example");
+    assert!(
+        !r.boxes.has_page_watch("relay-watch-e2e"),
+        "normal browser tool call must auto-cancel active watch"
+    );
+
+    // Explicit browser_watch_cancel reports cancelled=true when active, false when idle.
+    c.send(watch_page_call(6, json!({}))).await;
+    assert!(c.recv().await["result"].get("isError").is_none());
+    c.send(watch_cancel_call(7)).await;
+    let cancel1: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(cancel1["cancelled"], true);
+    c.send(watch_cancel_call(8)).await;
+    let cancel2: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(cancel2["cancelled"], false);
+
+    // Invalid parameter types return clear tool errors.
+    c.send(watch_page_call(9, json!({"timeout_seconds": -10}))).await;
+    assert_eq!(c.recv().await["result"]["isError"], true);
+    c.send(watch_page_call(10, json!({"notify_on_timeout": "yes"}))).await;
+    assert_eq!(c.recv().await["result"]["isError"], true);
+    c.send(watch_page_call(11, json!({"on_reload": "yes"}))).await;
+    assert_eq!(c.recv().await["result"]["isError"], true);
+}
+
+#[tokio::test]
+async fn hand_to_person_auto_watch_wakes_and_clears_hold_but_suppresses_during_take_control() {
+    let bot = "relay-hand-autowatch";
+    let r = rig(bot).await;
+    r.boxes
+        .set_asked(Arc::new(|_, _| ("Operator".into(), false)));
+    let _ = r.boxes.watch_timings.set(fast_watch_timings());
+    let key = crate::desktop::Screen::Box { bot: bot.into() }.key();
+
+    let page = Arc::new(StdMutex::new(fake_page_tab(
+        "T1",
+        "https://accounts.google.com/signin/v2/challenge/dp",
+        "2-Step Verification",
+        None,
+        None,
+    )));
+    {
+        let page = page.clone();
+        let _ = r
+            .boxes
+            .page_probe
+            .set(Arc::new(move |_, _| Ok(page.lock().unwrap().clone())));
+    }
+    let notices = Arc::new(StdMutex::new(Vec::<String>::new()));
+    {
+        let notices = notices.clone();
+        r.boxes.set_notify(Arc::new(move |_, text| {
+            notices.lock().unwrap().push(text.to_string());
+            true
+        }));
+    }
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    // 1. Hand to person with default watch_for_change=true: phone approval transitions page -> wakes bot & clears hold!
+    c.send(hand_to_person_call(2, Some("Approve Google prompt on phone"), Some(0)))
+        .await;
+    let handed: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(handed["waiting_for_person"], true);
+    assert_eq!(handed["watching"], true);
+    assert_eq!(
+        handed["baseline_url"],
+        "https://accounts.google.com/signin/v2/challenge/dp"
+    );
+
+    // Refused browser_navigate from another task while waiting MUST NOT cancel the active watch!
+    c.send(call(3, "browser_navigate", "hijack")).await;
+    assert_eq!(c.recv().await["result"]["isError"], true);
+    assert!(r.boxes.has_page_watch(bot));
+
+    // Konrad taps "Yes, it's me" on his phone (no Take Control clicked!) -> page redirects.
+    *page.lock().unwrap() = fake_page_tab(
+        "T1",
+        "https://myaccount.google.com/?pli=1&authuser=0",
+        "Google Account",
+        None,
+        None,
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while notices.lock().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "auto-watch never woke bot");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(r.boxes.waiting_for_person(bot).is_none(), "hold must be cleared on auto-wake");
+    assert!(!r.boxes.has_page_watch(bot));
+    let wake = notices.lock().unwrap().remove(0);
+    assert!(wake.contains("https://myaccount.google.com/"), "{wake}");
+    assert!(!wake.contains("pli=1"), "{wake}");
+    assert!(wake.contains("Approve Google prompt on phone"), "{wake}");
+
+    // Bot can immediately inspect/navigate now without hitting waiting_for_person!
+    c.send(call(4, "browser_snapshot", "after-2fa")).await;
+    let snap = c.recv().await;
+    assert!(snap["result"].get("isError").is_none(), "{snap}");
+    assert_eq!(text_of(&snap), "after-2fa");
+
+    // 2. Opt-out via watch_for_change: false arms no watcher.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": HAND_TO_PERSON,
+            "arguments": {"reason": "Manual form", "watch_for_change": false}
+        }
+    }))
+    .await;
+    let opt_out: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(opt_out["watching"], false);
+    assert!(!r.boxes.has_page_watch(bot));
+
+    // 3. Re-arm with watch_for_change=true, then person clicks Take Control:
+    //    auto-watch MUST stay suppressed while person holds control and cancel on manual handback!
+    *page.lock().unwrap() = fake_page_tab(
+        "T1",
+        "https://bank.example/login",
+        "Bank Login",
+        None,
+        None,
+    );
+    c.send(hand_to_person_call(6, Some("Bank login"), None)).await;
+    let rearmed: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(rearmed["watching"], true);
+
+    let held = crate::desktop::acquire(key.clone()).unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    *page.lock().unwrap() = fake_page_tab(
+        "T1",
+        "https://bank.example/accounts",
+        "Accounts",
+        None,
+        None,
+    );
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(
+        notices.lock().unwrap().is_empty(),
+        "auto-watch MUST NOT wake bot while person holds Take Control"
+    );
+
+    // Person finishes and hands back -> watch cancels cleanly without duplicate notice.
+    drop(held);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while r.boxes.has_page_watch(bot) {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(notices.lock().unwrap().is_empty());
+
+    // 4. Stopping Browser Box cancels any active watch cleanly.
+    c.send(watch_page_call(7, json!({"reason": "waiting"}))).await;
+    assert!(c.recv().await["result"].get("isError").is_none());
+    assert!(r.boxes.has_page_watch(bot));
+    r.boxes.stop(&r.data(), bot, false).await.unwrap();
+    assert!(
+        !r.boxes.has_page_watch(bot),
+        "box stop must cancel active page watch"
+    );
+}

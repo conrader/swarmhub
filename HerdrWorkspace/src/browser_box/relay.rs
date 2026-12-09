@@ -64,11 +64,17 @@ const HAND_TO_PERSON: &str = "browser_hand_to_person";
 const TOTP_CODE: &str = "browser_totp_code";
 /// Read-only MCP tool listing stored virtual WebAuthn passkeys (non-secret metadata only).
 const PASSKEYS_LIST: &str = "browser_passkeys_list";
+/// Non-blocking MCP tool arming a one-shot 2FA / page-change watcher on the Browser Box.
+const WATCH_PAGE: &str = "browser_watch_page";
+/// MCP tool cancelling an active Browser Box page-change watcher.
+const WATCH_CANCEL: &str = "browser_watch_cancel";
 const TOOK_BACK: &str = "You have the browser again; the person's take-over ended and they were told.";
 const WAITING_CLEARED: &str = "You have the browser again; the waiting-for-person hold ended.";
 const NOT_TAKEN: &str = "Nobody has taken over the browser; it is yours.";
 const NO_HAND_TO_PERSON_CHROME: &str =
     "browser_hand_to_person is only available in Browser Box (in Chrome mode, the person uses Chrome directly and can toggle Pause).";
+const NO_WATCH_CHROME: &str =
+    "browser_watch_page and browser_watch_cancel are only available in Browser Box (in Chrome mode, Chrome extension handles Pause/Resume directly).";
 /// An answer that could not be checked for imported passwords (`secrets::Redacted::Unreadable`).
 const HIDDEN: &str = "[answer hidden: could not check it for passwords]";
 /// Tools the box has but the agent is not offered: raw Playwright code could read and pass on anything.
@@ -91,18 +97,23 @@ fn take_back_tool() -> Value {
 fn hand_to_person_tool() -> Value {
     json!({
         "name": HAND_TO_PERSON,
-        "description": "Hold the Browser Box for the person while waiting for them to act (for example 2FA, CAPTCHA, or login), preventing other tasks from switching tabs or mutating the browser before they click Take Control. Clears automatically once the person replies to you or completes Take Control and hands it back.",
+        "description": "Hold the Browser Box for the person while waiting for them to act (for example phone 2FA, push approval, 3DS, CAPTCHA, or login), preventing other tasks from switching tabs or mutating the browser before they click Take Control. By default (watch_for_change: true), also arms an automatic page-change watcher so if the person approves on their phone without clicking Take Control, Browser Box clears the hold and wakes you automatically once the page transitions. If they click Take Control, auto-wake pauses until they hand back.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "reason": {
                     "type": "string",
-                    "description": "Optional short description of what the person needs to do (e.g. '2FA verification' or 'CAPTCHA')."
+                    "description": "Optional short description of what the person needs to do and what to resume afterward (e.g. '2FA verification on phone — continue checkout')."
                 },
                 "tab_index": {
                     "type": "integer",
                     "minimum": 0,
                     "description": "Optional 0-based index of the tab prepared for the person."
+                },
+                "watch_for_change": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Optional boolean (default true): automatically watch the tab for a URL/page transition (such as phone 2FA/push approval) and wake you if the person does not click Take Control. Set false to disable auto-watching."
                 }
             },
             "additionalProperties": false
@@ -185,8 +196,87 @@ fn passkeys_list_tool() -> Value {
     })
 }
 
+fn watch_page_tool() -> Value {
+    json!({
+        "name": WATCH_PAGE,
+        "description": "Non-blocking: arm a one-shot page-change watcher on the active Browser Box tab (e.g. while waiting for the person to approve 2FA, push notification, passkey, or 3DS on their phone) and return immediately so you can end your turn. Browser Box will automatically wake you once the condition triggers and settles. With no explicit URL/text conditions, wakes on URL change, settled title change, full-page reload (on_reload defaults to true), or watched popup close. Pauses automatically if the person clicks Take Control, and cancels automatically on manual Hand Back, box stop, or any normal browser action.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "Recommended short note of what you are waiting for and what to do when woken (e.g. 'Waiting for phone 2FA approval — continue Stripe checkout')."
+                },
+                "url_contains": {
+                    "type": "string",
+                    "description": "Optional case-insensitive substring that the watched tab URL must contain to trigger."
+                },
+                "url_not_contains": {
+                    "type": "string",
+                    "description": "Optional case-insensitive substring that must no longer appear in the watched tab URL (e.g. '/challenge' or 'two-factor')."
+                },
+                "text_appears": {
+                    "type": "string",
+                    "description": "Optional case-insensitive substring that must appear in visible page text to trigger."
+                },
+                "text_gone": {
+                    "type": "string",
+                    "description": "Optional case-insensitive substring that must disappear from visible page text (e.g. 'Check your phone' or 'Approve')."
+                },
+                "on_reload": {
+                    "type": "boolean",
+                    "description": "Optional boolean: wake on same-URL full-page reload / document navigation. Defaults to true when no narrower explicit filter (url_contains, url_not_contains, text_appears, text_gone) is set, and false when an explicit filter is set unless explicitly overridden."
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 15,
+                    "maximum": 1800,
+                    "default": 600,
+                    "description": "Optional auto-expiry timeout in seconds (default 600, clamped to 15..=1800)."
+                },
+                "notify_on_timeout": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Optional boolean (default false): if true, wake you when the watch times out without triggering."
+                },
+                "tab_index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional 0-based index of the tab to watch (defaults to the active tab)."
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Watch browser page for change",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+        }
+    })
+}
+
+fn watch_cancel_tool() -> Value {
+    json!({
+        "name": WATCH_CANCEL,
+        "description": "Cancel any active Browser Box page-change watcher armed by browser_watch_page or browser_hand_to_person.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Cancel browser page watcher",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+        }
+    })
+}
+
 /// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back`,
-/// `browser_hand_to_person`, `browser_stage_file`, `browser_totp_code`, and `browser_passkeys_list` (once each).
+/// `browser_hand_to_person`, `browser_stage_file`, `browser_totp_code`, `browser_passkeys_list`,
+/// `browser_watch_page`, and `browser_watch_cancel` (once each).
 fn with_take_back(mut result: Value) -> Value {
     if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
         tools.retain(|tool| !NOT_OFFERED.iter().any(|name| tool["name"] == *name));
@@ -204,6 +294,12 @@ fn with_take_back(mut result: Value) -> Value {
         }
         if !tools.iter().any(|tool| tool["name"] == PASSKEYS_LIST) {
             tools.push(passkeys_list_tool());
+        }
+        if !tools.iter().any(|tool| tool["name"] == WATCH_PAGE) {
+            tools.push(watch_page_tool());
+        }
+        if !tools.iter().any(|tool| tool["name"] == WATCH_CANCEL) {
+            tools.push(watch_cancel_tool());
         }
     }
     result
@@ -1297,11 +1393,15 @@ fn waiting_for_person_error(wait: &super::WaitingForPerson) -> String {
     text
 }
 
-/// Only read-only tab listing and `browser_hand_to_person` itself are allowed while waiting on the person.
+/// Only read-only tab listing, `browser_hand_to_person`, and page-watch controls are allowed while waiting on the person.
 fn allowed_while_waiting_for_person(tool: &str, message: &Value) -> bool {
-    if tool == HAND_TO_PERSON {
+    if matches!(tool, HAND_TO_PERSON | WATCH_PAGE | WATCH_CANCEL) {
         return true;
     }
+    is_tabs_list_call(tool, message)
+}
+
+fn is_tabs_list_call(tool: &str, message: &Value) -> bool {
     tool == "browser_tabs"
         && message
             .get("params")
@@ -1529,6 +1629,7 @@ impl Relay {
                 return refuse(PAUSED);
             }
             crate::desktop::take_back(&self.key, format!("{} took the browser back.", crate::bots::notes::line(&name)));
+            self.boxes.cancel_page_watch(&self.bot);
             self.boxes.clear_waiting_for_person(&self.bot);
             return if tool == TAKE_BACK { answer(TOOK_BACK) } else { None };
         }
@@ -1541,6 +1642,7 @@ impl Relay {
                 }
             }
             Some(Ok(())) => {
+                self.boxes.cancel_page_watch(&self.bot);
                 if tool == TAKE_BACK {
                     answer(WAITING_CLEARED)
                 } else {
@@ -1549,6 +1651,7 @@ impl Relay {
             }
             None => {
                 if tool == TAKE_BACK {
+                    self.boxes.cancel_page_watch(&self.bot);
                     answer(NOT_TAKEN)
                 } else {
                     None
@@ -1557,8 +1660,9 @@ impl Relay {
         }
     }
 
-    /// Records the soft waiting-for-person lock on the Browser Box without detaching CDP.
-    fn handle_hand_to_person(&self, id: &Value, message: &Value) -> Value {
+    /// Records the soft waiting-for-person lock on the Browser Box without detaching CDP,
+    /// and (unless `watch_for_change: false`) arms an automatic page-change watcher for phone 2FA.
+    async fn handle_hand_to_person(&self, id: &Value, message: &Value) -> Value {
         let args = match message.get("params").and_then(|p| p.get("arguments")) {
             None | Some(Value::Null) => None,
             Some(Value::Object(obj)) => Some(obj),
@@ -1604,6 +1708,16 @@ impl Relay {
                 );
             }
         };
+        let watch_for_change = match args.and_then(|a| a.get("watch_for_change")) {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return tool_error(
+                    id,
+                    "Cannot hand browser to person: 'watch_for_change' must be a boolean.",
+                );
+            }
+        };
         let since_ms = crate::history::now();
         let handback_seq = crate::desktop::handback_seq(&self.key);
         self.boxes.set_waiting_for_person(
@@ -1616,6 +1730,25 @@ impl Relay {
             },
         );
         self.boxes.touch(&self.bot);
+        // Replace or clear any prior watch cleanly.
+        self.boxes.cancel_page_watch(&self.bot);
+        let armed = if watch_for_change {
+            let spec = super::watch::WatchSpec {
+                reason: reason.clone(),
+                url_contains: None,
+                url_not_contains: None,
+                text_appears: None,
+                text_gone: None,
+                on_reload: None,
+                timeout: Duration::from_secs(super::watch::DEFAULT_TIMEOUT_SECS),
+                notify_on_timeout: false,
+                tab_index,
+                clear_waiting: Some((since_ms, handback_seq)),
+            };
+            self.boxes.arm_page_watch(&self.data, &self.bot, spec).await.ok()
+        } else {
+            None
+        };
         let mut summary = String::from("Browser Box is now held for the person");
         if let Some(reason) = &reason {
             summary.push_str(" for ");
@@ -1625,14 +1758,193 @@ impl Relay {
             summary.push_str(&format!(" on tab {tab_index}"));
         }
         summary.push_str(". Other mutating or focus-changing browser tasks will be deferred until the person replies or completes Take Control and hands it back.");
+        if armed.is_some() {
+            summary.push_str(" Auto-watch is armed: if the page transitions (e.g. after phone 2FA approval) while the person is not in Take Control, Browser Box will clear the hold and wake you automatically.");
+        }
         let body = json!({
             "waiting_for_person": true,
             "since_ms": since_ms,
             "reason": reason,
             "tab_index": tab_index,
+            "watching": armed.is_some(),
+            "baseline_url": armed.as_ref().map(|a| &a.baseline_url),
+            "timeout_seconds": armed.as_ref().map(|a| a.timeout_seconds),
             "message": summary,
         });
         let text = serde_json::to_string(&body).unwrap_or(summary);
+        json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
+    }
+
+    async fn handle_watch_page(&self, id: &Value, message: &Value) -> Value {
+        let args = match message.get("params").and_then(|p| p.get("arguments")) {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(obj)) => Some(obj),
+            Some(_) => {
+                return tool_error(
+                    id,
+                    "Cannot arm page watch: 'arguments' must be an object.",
+                );
+            }
+        };
+        let opt_str = |field: &str| -> Result<Option<String>, Value> {
+            match args.and_then(|a| a.get(field)) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(trimmed.to_string()))
+                    }
+                }
+                Some(_) => Err(tool_error(
+                    id,
+                    &format!("Cannot arm page watch: '{field}' must be a string."),
+                )),
+            }
+        };
+        let reason = match opt_str("reason") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let url_contains = match opt_str("url_contains") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let url_not_contains = match opt_str("url_not_contains") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let text_appears = match opt_str("text_appears") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let text_gone = match opt_str("text_gone") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let on_reload = match args.and_then(|a| a.get("on_reload")) {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => {
+                return tool_error(
+                    id,
+                    "Cannot arm page watch: 'on_reload' must be a boolean.",
+                );
+            }
+        };
+        let timeout_seconds = match args.and_then(|a| a.get("timeout_seconds")) {
+            None | Some(Value::Null) => super::watch::DEFAULT_TIMEOUT_SECS,
+            Some(Value::Number(n)) => match n.as_u64() {
+                Some(secs) => secs.clamp(
+                    super::watch::MIN_TIMEOUT_SECS,
+                    super::watch::MAX_TIMEOUT_SECS,
+                ),
+                None => {
+                    return tool_error(
+                        id,
+                        "Cannot arm page watch: 'timeout_seconds' must be a non-negative integer.",
+                    );
+                }
+            },
+            Some(_) => {
+                return tool_error(
+                    id,
+                    "Cannot arm page watch: 'timeout_seconds' must be a non-negative integer.",
+                );
+            }
+        };
+        let notify_on_timeout = match args.and_then(|a| a.get("notify_on_timeout")) {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return tool_error(
+                    id,
+                    "Cannot arm page watch: 'notify_on_timeout' must be a boolean.",
+                );
+            }
+        };
+        let tab_index = match args.and_then(|a| a.get("tab_index")) {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => match n.as_u64() {
+                Some(idx) => Some(idx),
+                None => {
+                    return tool_error(
+                        id,
+                        "Cannot arm page watch: 'tab_index' must be a non-negative integer.",
+                    );
+                }
+            },
+            Some(_) => {
+                return tool_error(
+                    id,
+                    "Cannot arm page watch: 'tab_index' must be a non-negative integer.",
+                );
+            }
+        };
+        let clear_waiting = self
+            .boxes
+            .waiting_for_person(&self.bot)
+            .map(|w| (w.since_ms, w.handback_seq));
+        let spec = super::watch::WatchSpec {
+            reason: reason.clone(),
+            url_contains,
+            url_not_contains,
+            text_appears,
+            text_gone,
+            on_reload,
+            timeout: Duration::from_secs(timeout_seconds),
+            notify_on_timeout,
+            tab_index,
+            clear_waiting,
+        };
+        match self.boxes.arm_page_watch(&self.data, &self.bot, spec).await {
+            Ok(armed) => {
+                self.boxes.touch(&self.bot);
+                let message = format!(
+                    "Page watcher armed on {} (timeout {}s). End your turn now — Browser Box will wake you automatically once the page changes.",
+                    armed.baseline_url, armed.timeout_seconds
+                );
+                let body = json!({
+                    "watching": true,
+                    "mode": armed.mode,
+                    "on_reload": armed.on_reload,
+                    "target_id": armed.target_id,
+                    "baseline_url": armed.baseline_url,
+                    "baseline_title": armed.baseline_title,
+                    "timeout_seconds": armed.timeout_seconds,
+                    "notify_on_timeout": armed.notify_on_timeout,
+                    "reason": reason,
+                    "message": message,
+                });
+                let text = serde_json::to_string(&body).unwrap_or(message);
+                json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
+            }
+            Err(why) => tool_error(id, &why),
+        }
+    }
+
+    fn handle_watch_cancel(&self, id: &Value, message: &Value) -> Value {
+        match message.get("params").and_then(|p| p.get("arguments")) {
+            None | Some(Value::Null) | Some(Value::Object(_)) => {}
+            Some(_) => {
+                return tool_error(
+                    id,
+                    "Cannot cancel page watch: 'arguments' must be an object.",
+                );
+            }
+        }
+        let cancelled = self.boxes.cancel_page_watch(&self.bot);
+        let message = if cancelled {
+            "Browser Box page watcher cancelled."
+        } else {
+            "No Browser Box page watcher was active."
+        };
+        let body = json!({
+            "cancelled": cancelled,
+            "message": message,
+        });
+        let text = serde_json::to_string(&body).unwrap_or_else(|_| message.to_string());
         json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
     }
 
@@ -1669,6 +1981,9 @@ impl Relay {
         }
         if tool == PASSKEYS_LIST {
             return refuse_with("Virtual WebAuthn passkeys are managed per Browser Box (in Chrome mode, Chrome uses its own passkeys).");
+        }
+        if tool == WATCH_PAGE || tool == WATCH_CANCEL {
+            return refuse_with(NO_WATCH_CHROME);
         }
         if !self.boxes.chrome.status().connected {
             return refuse_with(chrome::NOT_CONNECTED);
@@ -1868,18 +2183,15 @@ impl Relay {
                 return self.to_client(&answer(id)).await;
             }
             if mode == Mode::Box && tool == HAND_TO_PERSON {
-                let reply = self.handle_hand_to_person(id, &message);
+                let reply = self.handle_hand_to_person(id, &message).await;
                 return self.to_client(&reply).await;
             }
-            if mode == Mode::Box && tool == STAGE_FILE {
-                let reply = match self.stage_workspace_file(&message).await {
-                    Ok(staged) => {
-                        self.boxes.touch(&self.bot);
-                        let text = serde_json::to_string(&staged).unwrap_or_default();
-                        json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
-                    }
-                    Err(why) => tool_error(id, &why),
-                };
+            if mode == Mode::Box && tool == WATCH_PAGE {
+                let reply = self.handle_watch_page(id, &message).await;
+                return self.to_client(&reply).await;
+            }
+            if mode == Mode::Box && tool == WATCH_CANCEL {
+                let reply = self.handle_watch_cancel(id, &message);
                 return self.to_client(&reply).await;
             }
             if mode == Mode::Box
@@ -1903,6 +2215,22 @@ impl Relay {
                 return self
                     .to_client(&answer_passkeys_list(id, &self.data, &self.bot, rp_id))
                     .await;
+            }
+            // Any subsequent normal browser action from the bot automatically cancels an active watch
+            // so stale watches never fire later (read-only browser_tabs(list) preserves the watch).
+            if mode == Mode::Box && !is_tabs_list_call(&tool, &message) {
+                self.boxes.cancel_page_watch(&self.bot);
+            }
+            if mode == Mode::Box && tool == STAGE_FILE {
+                let reply = match self.stage_workspace_file(&message).await {
+                    Ok(staged) => {
+                        self.boxes.touch(&self.bot);
+                        let text = serde_json::to_string(&staged).unwrap_or_default();
+                        json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
+                    }
+                    Err(why) => tool_error(id, &why),
+                };
+                return self.to_client(&reply).await;
             }
             if mode == Mode::Box
                 && tool == FILE_UPLOAD
@@ -1936,9 +2264,12 @@ impl Relay {
             }
             if matches!(
                 tool,
-                STAGE_FILE | HAND_TO_PERSON | TAKE_BACK | TOTP_CODE | PASSKEYS_LIST
+                STAGE_FILE | HAND_TO_PERSON | TAKE_BACK | TOTP_CODE | PASSKEYS_LIST | WATCH_PAGE | WATCH_CANCEL
             ) {
                 return true;
+            }
+            if mode == Mode::Box && !is_tabs_list_call(tool, &message) {
+                self.boxes.cancel_page_watch(&self.bot);
             }
             if mode == Mode::Box
                 && tool == FILE_UPLOAD

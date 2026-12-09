@@ -1078,9 +1078,60 @@ pub(crate) fn forget(data: &Path, bot: &str) {
 
 // MARK: WebAuthn CDP Coordinator (pure state machine)
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PageProbeQuery {
+    pub(crate) target_id: Option<String>,
+    pub(crate) tab_index: Option<u64>,
+    pub(crate) text_appears_lower: Option<String>,
+    pub(crate) text_gone_lower: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PageTabSnapshot {
+    pub(crate) target_id: String,
+    pub(crate) url: String,
+    pub(crate) title: String,
+    pub(crate) ready_state: String,
+    pub(crate) time_origin: Option<String>,
+    pub(crate) text_appears_match: Option<bool>,
+    pub(crate) text_gone_present: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PageProbeOutcome {
+    Tab(PageTabSnapshot),
+    TargetClosed,
+}
+
+fn page_probe_expression(query: &PageProbeQuery) -> String {
+    let appears_expr = match &query.text_appears_lower {
+        Some(needle) => {
+            let lit = serde_json::to_string(needle).unwrap_or_else(|_| "\"\"".to_string());
+            format!("_t.includes({lit})")
+        }
+        None => "null".to_string(),
+    };
+    let gone_expr = match &query.text_gone_lower {
+        Some(needle) => {
+            let lit = serde_json::to_string(needle).unwrap_or_else(|_| "\"\"".to_string());
+            format!("_t.includes({lit})")
+        }
+        None => "null".to_string(),
+    };
+    let time_origin_expr = "(typeof performance === 'object' && performance ? (typeof performance.timeOrigin === 'number' && Number.isFinite(performance.timeOrigin) ? String(performance.timeOrigin) : (performance.timing && typeof performance.timing.navigationStart === 'number' ? String(performance.timing.navigationStart) : null)) : null)";
+    if query.text_appears_lower.is_some() || query.text_gone_lower.is_some() {
+        format!(
+            "(() => {{ const _t = (document.body && typeof document.body.innerText === 'string' ? document.body.innerText : '').toLowerCase(); return {{visible: document.visibilityState === 'visible', focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false, url: String(location.href || ''), title: String(document.title || ''), readyState: String(document.readyState || ''), timeOrigin: {time_origin_expr}, textAppears: {appears_expr}, textGonePresent: {gone_expr}}}; }})()"
+        )
+    } else {
+        format!(
+            "(() => ({{visible: document.visibilityState === 'visible', focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false, url: String(location.href || ''), title: String(document.title || ''), readyState: String(document.readyState || ''), timeOrigin: {time_origin_expr}, textAppears: null, textGonePresent: null}}))()"
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PageSession {
-    #[allow(dead_code)]
     target_id: String,
     authenticator_id: Option<String>,
     tried_without_ctap2_version: bool,
@@ -1104,6 +1155,11 @@ enum PendingRequest {
         batch_id: u64,
         session_id: String,
     },
+    ProbePage {
+        batch_id: u64,
+        session_id: String,
+        target_id: String,
+    },
 }
 
 struct FocusProbeBatch {
@@ -1114,6 +1170,21 @@ struct FocusProbeBatch {
     fallback: String,
 }
 
+struct PageProbeCandidate {
+    session_id: String,
+    visible: bool,
+    focused: bool,
+    snapshot: PageTabSnapshot,
+}
+
+struct PageProbeBatch {
+    reply: oneshot::Sender<Result<PageProbeOutcome, String>>,
+    remaining: usize,
+    candidates: Vec<PageProbeCandidate>,
+    fallback: String,
+    wanted_target_id: Option<String>,
+}
+
 pub(crate) enum CoordinatorCmd {
     RemovePasskey {
         credential_id: String,
@@ -1122,6 +1193,10 @@ pub(crate) enum CoordinatorCmd {
         code: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    ProbePage {
+        query: PageProbeQuery,
+        reply: oneshot::Sender<Result<PageProbeOutcome, String>>,
+    },
 }
 
 pub(crate) struct WebAuthnCoordinator {
@@ -1129,10 +1204,13 @@ pub(crate) struct WebAuthnCoordinator {
     bot: String,
     next_id: u64,
     next_batch: u64,
+    targets_ready: bool,
     sessions: HashMap<String, PageSession>,
     session_order: Vec<String>,
+    detached_targets: HashSet<String>,
     pending: HashMap<u64, PendingRequest>,
     probes: HashMap<u64, FocusProbeBatch>,
+    page_probes: HashMap<u64, PageProbeBatch>,
     known_replayed: HashMap<String, HashSet<String>>, // session_id -> set of credentialIds already added
 }
 
@@ -1143,10 +1221,13 @@ impl WebAuthnCoordinator {
             bot,
             next_id: 1,
             next_batch: 1,
+            targets_ready: false,
             sessions: HashMap::new(),
             session_order: Vec::new(),
+            detached_targets: HashSet::new(),
             pending: HashMap::new(),
             probes: HashMap::new(),
+            page_probes: HashMap::new(),
             known_replayed: HashMap::new(),
         }
     }
@@ -1291,6 +1372,8 @@ impl WebAuthnCoordinator {
                                 err["message"].as_str().unwrap_or("unknown")
                             );
                         }
+                    } else {
+                        self.targets_ready = true;
                     }
                 }
                 PendingRequest::AddVirtualAuth { session_id } => {
@@ -1400,6 +1483,80 @@ impl WebAuthnCoordinator {
                         }
                     }
                 }
+                PendingRequest::ProbePage {
+                    batch_id,
+                    session_id,
+                    target_id,
+                } => {
+                    if let Some(mut batch) = self.page_probes.remove(&batch_id) {
+                        let ok_val = msg
+                            .get("error")
+                            .is_none()
+                            .then(|| {
+                                msg.pointer("/result/exceptionDetails")
+                                    .is_none()
+                                    .then(|| msg.pointer("/result/result/value"))
+                                    .flatten()
+                            })
+                            .flatten();
+                        if let Some(val) = ok_val {
+                            let visible = val
+                                .get("visible")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let focused = val
+                                .get("focused")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let url = val
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let title = val
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let ready_state = val
+                                .get("readyState")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let time_origin = val.get("timeOrigin").and_then(|v| match v {
+                                Value::String(s) if !s.trim().is_empty() => {
+                                    Some(s.trim().to_string())
+                                }
+                                Value::Number(n) => Some(n.to_string()),
+                                _ => None,
+                            });
+                            let text_appears_match =
+                                val.get("textAppears").and_then(Value::as_bool);
+                            let text_gone_present =
+                                val.get("textGonePresent").and_then(Value::as_bool);
+                            batch.candidates.push(PageProbeCandidate {
+                                session_id,
+                                visible,
+                                focused,
+                                snapshot: PageTabSnapshot {
+                                    target_id,
+                                    url,
+                                    title,
+                                    ready_state,
+                                    time_origin,
+                                    text_appears_match,
+                                    text_gone_present,
+                                },
+                            });
+                        }
+                        batch.remaining = batch.remaining.saturating_sub(1);
+                        if batch.remaining == 0 {
+                            self.finalize_page_probe_batch(batch);
+                        } else {
+                            self.page_probes.insert(batch_id, batch);
+                        }
+                    }
+                }
             }
             return out;
         }
@@ -1425,6 +1582,7 @@ impl WebAuthnCoordinator {
                     .as_str()
                     .unwrap_or("")
                     .to_string();
+                self.detached_targets.remove(&target_id);
                 self.sessions.insert(
                     sid.to_string(),
                     PageSession {
@@ -1453,16 +1611,32 @@ impl WebAuthnCoordinator {
             }
             "Target.detachedFromTarget" => {
                 if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
-                    self.sessions.remove(sid);
+                    if let Some(removed) = self.sessions.remove(sid)
+                        && !removed.target_id.is_empty()
+                    {
+                        if self.detached_targets.len() >= 256 {
+                            self.detached_targets.clear();
+                        }
+                        self.detached_targets.insert(removed.target_id);
+                    }
                     self.session_order.retain(|s| s != sid);
                     self.known_replayed.remove(sid);
                     let mut affected_batches = Vec::new();
+                    let mut affected_page_batches = Vec::new();
                     self.pending.retain(|_, req| match req {
                         PendingRequest::ProbeFocus {
                             batch_id,
                             session_id,
                         } if session_id == sid => {
                             affected_batches.push(*batch_id);
+                            false
+                        }
+                        PendingRequest::ProbePage {
+                            batch_id,
+                            session_id,
+                            ..
+                        } if session_id == sid => {
+                            affected_page_batches.push(*batch_id);
                             false
                         }
                         PendingRequest::AddVirtualAuth { session_id }
@@ -1480,6 +1654,16 @@ impl WebAuthnCoordinator {
                                 self.finalize_focus_probe_batch(batch, &mut out);
                             } else {
                                 self.probes.insert(batch_id, batch);
+                            }
+                        }
+                    }
+                    for batch_id in affected_page_batches {
+                        if let Some(mut batch) = self.page_probes.remove(&batch_id) {
+                            batch.remaining = batch.remaining.saturating_sub(1);
+                            if batch.remaining == 0 {
+                                self.finalize_page_probe_batch(batch);
+                            } else {
+                                self.page_probes.insert(batch_id, batch);
                             }
                         }
                     }
@@ -1650,8 +1834,114 @@ impl WebAuthnCoordinator {
                     out.push(msg);
                 }
             }
+            CoordinatorCmd::ProbePage { query, reply } => {
+                let active: Vec<(String, String)> = self
+                    .session_order
+                    .iter()
+                    .filter_map(|sid| {
+                        self.sessions
+                            .get(sid)
+                            .map(|s| (sid.clone(), s.target_id.clone()))
+                    })
+                    .collect();
+                let targets: Vec<(String, String)> = if let Some(wanted_tid) = &query.target_id {
+                    if let Some(found) = active.iter().find(|(_, tid)| tid == wanted_tid) {
+                        vec![found.clone()]
+                    } else if self.detached_targets.contains(wanted_tid)
+                        || (self.targets_ready && !active.is_empty())
+                    {
+                        let _ = reply.send(Ok(PageProbeOutcome::TargetClosed));
+                        return out;
+                    } else {
+                        let _ = reply.send(Err(
+                            "Browser Box Chrome CDP session is reconnecting.".into(),
+                        ));
+                        return out;
+                    }
+                } else {
+                    if active.is_empty() {
+                        let _ = reply.send(Err(
+                            "No browser tab is currently open in the Browser Box.".into(),
+                        ));
+                        return out;
+                    }
+                    if let Some(idx) = query.tab_index
+                        && let Some(chosen) = active.get(idx as usize)
+                    {
+                        vec![chosen.clone()]
+                    } else {
+                        active
+                    }
+                };
+                let batch_id = self.next_batch;
+                self.next_batch += 1;
+                let fallback = targets.last().map(|(sid, _)| sid.clone()).unwrap_or_default();
+                let remaining = targets.len();
+                let expression = page_probe_expression(&query);
+                self.page_probes.insert(
+                    batch_id,
+                    PageProbeBatch {
+                        reply,
+                        remaining,
+                        candidates: Vec::with_capacity(remaining),
+                        fallback,
+                        wanted_target_id: query.target_id,
+                    },
+                );
+                for (sid, tid) in targets {
+                    let (id, msg) = self.send_cmd(
+                        Some(&sid),
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": expression,
+                            "returnByValue": true
+                        }),
+                    );
+                    self.pending.insert(
+                        id,
+                        PendingRequest::ProbePage {
+                            batch_id,
+                            session_id: sid,
+                            target_id: tid,
+                        },
+                    );
+                    out.push(msg);
+                }
+            }
         }
         out
+    }
+
+    fn finalize_page_probe_batch(&mut self, batch: PageProbeBatch) {
+        if batch.candidates.is_empty() {
+            if batch
+                .wanted_target_id
+                .as_ref()
+                .is_some_and(|tid| self.detached_targets.contains(tid))
+            {
+                let _ = batch.reply.send(Ok(PageProbeOutcome::TargetClosed));
+            } else {
+                let _ = batch
+                    .reply
+                    .send(Err("Page is navigating or unavailable.".into()));
+            }
+            return;
+        }
+        let chosen_idx = batch
+            .candidates
+            .iter()
+            .position(|c| c.visible && c.focused)
+            .or_else(|| batch.candidates.iter().position(|c| c.visible))
+            .or_else(|| {
+                batch
+                    .candidates
+                    .iter()
+                    .position(|c| c.session_id == batch.fallback)
+            })
+            .unwrap_or(0);
+        let mut candidates = batch.candidates;
+        let chosen = candidates.swap_remove(chosen_idx);
+        let _ = batch.reply.send(Ok(PageProbeOutcome::Tab(chosen.snapshot)));
     }
 
     fn finalize_focus_probe_batch(&mut self, batch: FocusProbeBatch, out: &mut Vec<Value>) {
@@ -1709,6 +1999,9 @@ impl WebAuthnCoordinator {
             }
         }
         for (_, batch) in self.probes.drain() {
+            let _ = batch.reply.send(Err(reason.to_string()));
+        }
+        for (_, batch) in self.page_probes.drain() {
             let _ = batch.reply.send(Err(reason.to_string()));
         }
     }
@@ -1900,6 +2193,17 @@ impl AuthenticatorHandle {
         Ok(rx)
     }
 
+    pub(crate) fn request_probe_page(
+        &self,
+        query: PageProbeQuery,
+    ) -> Result<oneshot::Receiver<Result<PageProbeOutcome, String>>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoordinatorCmd::ProbePage { query, reply: tx })
+            .map_err(|_| "Browser Box Chrome CDP session is not connected.".to_string())?;
+        Ok(rx)
+    }
+
     #[cfg(test)]
     pub(crate) async fn type_totp(&self, code: String) -> Result<(), String> {
         let rx = self.request_type_totp(code)?;
@@ -1913,6 +2217,15 @@ pub(crate) async fn await_type_totp(
     tokio::time::timeout(TYPE_PROBE_TIMEOUT + Duration::from_secs(3), rx)
         .await
         .map_err(|_| "Timed out typing 2FA code into Browser Box.".to_string())?
+        .map_err(|_| "Browser Box Chrome CDP session disconnected.".to_string())?
+}
+
+pub(crate) async fn await_probe_page(
+    rx: oneshot::Receiver<Result<PageProbeOutcome, String>>,
+) -> Result<PageProbeOutcome, String> {
+    tokio::time::timeout(TYPE_PROBE_TIMEOUT + Duration::from_secs(2), rx)
+        .await
+        .map_err(|_| "Timed out inspecting Browser Box page state.".to_string())?
         .map_err(|_| "Browser Box Chrome CDP session disconnected.".to_string())?
 }
 

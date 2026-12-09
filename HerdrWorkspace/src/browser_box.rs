@@ -10,6 +10,7 @@ mod routes;
 pub(crate) mod runtime;
 mod secrets;
 mod setup;
+pub(crate) mod watch;
 
 pub(crate) use routes::known;
 pub(crate) use setup::{RootfulApproval, disable, enable_selected, status as setup_status, stop_all};
@@ -258,6 +259,12 @@ pub(crate) type Present = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 pub(crate) type Asked = Arc<dyn Fn(&str, i64) -> (String, bool) + Send + Sync>;
 /// The server's configured time zone (bots Settings), read at each box start.
 pub(crate) type Zone = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+/// Delivers a `[From SwarmHub]` wake notice to the holder bot (`notify_holder`).
+pub(crate) type Notify = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// Optional read-only CDP page probe override (tests).
+#[cfg(test)]
+pub(crate) type PageProbeFn =
+    Arc<dyn Fn(&str, keys::PageProbeQuery) -> Result<keys::PageProbeOutcome, String> + Send + Sync>;
 /// Starts a Chrome-mode tool given the path of `cdp.sock`, with its stdin and stdout piped (tests).
 pub(crate) type ChromeSpawn = Arc<dyn Fn(&Path) -> io::Result<tokio::process::Child> + Send + Sync>;
 /// Resolves a bot's host workspace folder (tests).
@@ -355,6 +362,7 @@ pub(crate) struct Boxes {
     present: std::sync::OnceLock<Present>,
     asked: std::sync::OnceLock<Asked>,
     zone: std::sync::OnceLock<Zone>,
+    notify: std::sync::OnceLock<Notify>,
     /// The extension's connection to Konrad's Chrome (one per server).
     pub(crate) chrome: Arc<chrome::Link>,
     /// Which browser each bot uses; set by the bridge, unset reads as the box.
@@ -372,9 +380,18 @@ pub(crate) struct Boxes {
     webauthn: Mutex<HashMap<String, keys::AuthenticatorHandle>>,
     /// Soft 'waiting for person' locks per Browser Box (`bot` -> state).
     waiting_for_person: Mutex<HashMap<String, WaitingForPerson>>,
+    /// On-demand 2FA / page-change watchers per Browser Box (`bot` -> handle). Empty when idle.
+    page_watches: Mutex<HashMap<String, watch::WatchHandle>>,
+    watch_ids: AtomicU64,
     /// Optional CDP connector override for tests (`keys::CdpConnect`).
     #[cfg(test)]
     pub(crate) webauthn_connect: std::sync::OnceLock<keys::CdpConnect>,
+    /// Optional read-only page probe override for tests.
+    #[cfg(test)]
+    pub(crate) page_probe: std::sync::OnceLock<PageProbeFn>,
+    /// Optional watcher polling/debounce timings override for tests.
+    #[cfg(test)]
+    pub(crate) watch_timings: std::sync::OnceLock<watch::WatchTimings>,
 }
 
 impl Default for Boxes {
@@ -391,6 +408,7 @@ impl Default for Boxes {
             present: std::sync::OnceLock::new(),
             asked: std::sync::OnceLock::new(),
             zone: std::sync::OnceLock::new(),
+            notify: std::sync::OnceLock::new(),
             chrome: Arc::default(),
             mode_of: std::sync::OnceLock::new(),
             chrome_spawn: std::sync::OnceLock::new(),
@@ -400,8 +418,14 @@ impl Default for Boxes {
             mcp_tools_listed: Mutex::default(),
             webauthn: Mutex::default(),
             waiting_for_person: Mutex::default(),
+            page_watches: Mutex::default(),
+            watch_ids: AtomicU64::new(0),
             #[cfg(test)]
             webauthn_connect: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            page_probe: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            watch_timings: std::sync::OnceLock::new(),
         }
     }
 }
@@ -642,6 +666,20 @@ impl Boxes {
 
     pub(crate) fn set_zone(&self, zone: Zone) {
         let _ = self.zone.set(zone);
+    }
+
+    pub(crate) fn set_notify(&self, notify: Notify) {
+        let _ = self.notify.set(notify);
+    }
+
+    pub(crate) async fn notify_holder_async(&self, bot: &str, text: String) -> bool {
+        let Some(notify) = self.notify.get().cloned() else {
+            return false;
+        };
+        let bot = bot.to_string();
+        tokio::task::spawn_blocking(move || notify(&bot, &text))
+            .await
+            .unwrap_or(false)
     }
 
     pub(crate) fn mark_mcp_tools_listed(&self, launch_key: &str) {
@@ -898,6 +936,139 @@ impl Boxes {
             handle.request_type_totp(code)?
         };
         keys::await_type_totp(rx).await
+    }
+
+    pub(crate) async fn probe_page(
+        &self,
+        bot: &str,
+        query: keys::PageProbeQuery,
+    ) -> Result<keys::PageProbeOutcome, String> {
+        #[cfg(test)]
+        if let Some(probe) = self.page_probe.get() {
+            return probe(bot, query);
+        }
+        let rx = {
+            let guard = self.webauthn.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = guard.get(bot) else {
+                return Err(
+                    "Browser Box is not running or its Chrome CDP session is not connected. Open a page first before watching it."
+                        .into(),
+                );
+            };
+            handle.request_probe_page(query)?
+        };
+        keys::await_probe_page(rx).await
+    }
+
+    pub(crate) fn has_page_watch(&self, bot: &str) -> bool {
+        self.page_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(bot)
+    }
+
+    pub(crate) fn cancel_page_watch(&self, bot: &str) -> bool {
+        self.page_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(bot)
+            .is_some()
+    }
+
+    pub(crate) fn take_page_watch_if(&self, bot: &str, watch_id: u64) -> bool {
+        let mut map = self.page_watches.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(bot).is_some_and(|h| h.id == watch_id) {
+            if let Some(mut handle) = map.remove(bot) {
+                handle.disarm();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn watch_timings(&self) -> watch::WatchTimings {
+        #[cfg(test)]
+        if let Some(timings) = self.watch_timings.get() {
+            return *timings;
+        }
+        watch::WatchTimings::default()
+    }
+
+    /// Arms a one-shot page-change watcher for `bot`, replacing any prior watch.
+    /// Takes a baseline snapshot over the existing read-only CDP session before returning.
+    pub(crate) async fn arm_page_watch(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+        spec: watch::WatchSpec,
+    ) -> Result<watch::WatchArmed, String> {
+        let initial_query = spec.probe_query(None);
+        let baseline_tab = match self.probe_page(bot, initial_query).await? {
+            keys::PageProbeOutcome::Tab(tab) => tab,
+            keys::PageProbeOutcome::TargetClosed => {
+                return Err("No active browser tab is available to watch.".into());
+            }
+        };
+        let baseline = watch::Baseline {
+            target_id: baseline_tab.target_id.clone(),
+            url: baseline_tab.url.clone(),
+            title: baseline_tab.title.clone(),
+            time_origin: baseline_tab.time_origin.clone(),
+        };
+        let timings = self.watch_timings();
+        let on_reload = spec.watch_reload();
+        let mode = if spec.has_explicit_predicates() {
+            "explicit"
+        } else {
+            "page_change"
+        };
+        let timeout_seconds = spec.timeout.as_secs();
+        let notify_on_timeout = spec.notify_on_timeout;
+        let baseline_url = watch::redact_notice_text(
+            data,
+            bot,
+            watch::sanitize_url_for_notice(&baseline.url),
+            "(redacted)",
+        );
+        let baseline_title = watch::redact_notice_text(
+            data,
+            bot,
+            watch::clean_inline(&baseline.title, 120),
+            "(redacted)",
+        );
+
+        let screen_key = crate::desktop::Screen::Box {
+            bot: bot.to_string(),
+        }
+        .key();
+        let armed_handback_seq = crate::desktop::handback_seq(&screen_key);
+        let watch_id = self.watch_ids.fetch_add(1, Ordering::Relaxed) + 1;
+        let evaluator = watch::WatchEvaluator::new(spec, baseline.clone(), timings);
+        let handle = watch::spawn_watch(
+            self.clone(),
+            data.to_path_buf(),
+            bot.to_string(),
+            watch_id,
+            armed_handback_seq,
+            evaluator,
+            timings,
+        );
+        // Inserting replaces and drops any prior WatchHandle, cancelling the older task immediately.
+        self.page_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bot.to_string(), handle);
+
+        Ok(watch::WatchArmed {
+            target_id: baseline.target_id,
+            baseline_url,
+            baseline_title,
+            timeout_seconds,
+            notify_on_timeout,
+            on_reload,
+            mode,
+        })
     }
 
     async fn image_ready(&self, runtime: &Runtime) -> Result<(), String> {
@@ -1375,6 +1546,7 @@ impl Boxes {
     }
 
     async fn stop_on_binding(&self, data: &Path, bot: &str, remove_volume: bool) -> Result<(), String> {
+        self.cancel_page_watch(bot);
         self.clear_waiting_for_person(bot);
         let row = cleanup::record(data, bot)?;
         let set = read_settings(data).map_err(|why| why.to_string())?;
@@ -1404,6 +1576,7 @@ impl Boxes {
 
     /// The caller holds the bot lock. Verify against the original daemon before releasing state.
     async fn reconcile(&self, data: &Path, bot: &str, runtime: &Runtime, force: bool) -> Result<(), String> {
+        self.cancel_page_watch(bot);
         self.stop_webauthn(bot);
         self.clear_waiting_for_person(bot);
         if cleanup::reconcile(data, bot, runtime, force).await?.is_some() {
@@ -1566,11 +1739,15 @@ impl Boxes {
             eprintln!("Legacy Chrome tool cleanup is pending: {why}");
         }
         let off = !enabled(data);
-        let quiet = |r: &Running| off || (r.viewers == 0 && Instant::now().duration_since(r.last_use) > IDLE);
+        let quiet = |bot: &str, r: &Running| {
+            off || (r.viewers == 0
+                && !self.has_page_watch(bot)
+                && Instant::now().duration_since(r.last_use) > IDLE)
+        };
         // A bot that lost the browser (given to another bot, or the main role moved) has its box stopped too.
         let lost = |bot: &str| self.check_present(bot).is_err_and(|why| why != UNREADABLE);
         let running: Vec<(String, bool)> =
-            self.running.lock().unwrap().iter().map(|(bot, r)| (bot.clone(), quiet(r))).collect();
+            self.running.lock().unwrap().iter().map(|(bot, r)| (bot.clone(), quiet(bot, r))).collect();
         let candidates: Vec<String> =
             running.into_iter().filter(|(bot, quiet)| *quiet || lost(bot)).map(|(bot, _)| bot).collect();
         // The current Chrome session (the newest tool's) ends when its bot lost the browser by a path that did
@@ -1589,7 +1766,7 @@ impl Boxes {
             let lock = self.start_lock(&bot);
             let _stopping = lock.lock().await;
             // Earlier stops took time: a box that got a viewer or a use meanwhile stays.
-            let still = self.running.lock().unwrap().get(&bot).map(quiet);
+            let still = self.running.lock().unwrap().get(&bot).map(|r| quiet(&bot, r));
             if (still == Some(true) || (still.is_some() && lost(&bot)))
                 && let Err(e) = self.stop_locked(data, &bot, false).await
             {
@@ -1913,6 +2090,7 @@ pub(crate) fn finish_bot_removal(w: Workspace, bot: String) {
         let data = data(&w);
         secrets::forget(data, &bot);
         keys::forget(data, &bot);
+        boxes.cancel_page_watch(&bot);
         boxes.stop_webauthn(&bot);
         boxes.clear_waiting_for_person(&bot);
         // A re-registered bot may already have drained this exact obligation and started afresh.
@@ -1990,6 +2168,11 @@ pub(crate) fn start_serving(w: Workspace) {
     w.browser_boxes.set_zone(Arc::new(move || {
         let db = history.db().ok()?;
         crate::bots::Settings::load(&db).ok().map(|set| set.timezone)
+    }));
+    let notify_history = w.history.clone();
+    let notify_data = data(&w).to_path_buf();
+    w.browser_boxes.set_notify(Arc::new(move |bot, text| {
+        notify_holder(&notify_history, &notify_data, Some(bot), text)
     }));
     let _ = w.browser_boxes.mode_of.set(mode_of(w.history.clone()));
     // Taken before the socket opens: no start can run until the leftovers are gone.
