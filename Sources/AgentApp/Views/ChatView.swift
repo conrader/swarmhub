@@ -391,7 +391,7 @@ struct PooledChatView: View {
                 if let guidance = store.helperSteeringDrafts[bot.id] {
                     HelperSteeringComposer(draft: guidance, chatID: bot.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
                 } else {
-                    ChatComposerHost(relay: relay, bot: bot, initialDraft: initialDraft, viewport: viewport, jump: jumpToLatest)
+                    ChatComposerHost(relay: relay, bot: bot, initialDraft: initialDraft, viewport: viewport, jump: jumpToLatest, hasBlockingOverlay: terminal != nil, hasActiveSelection: { selection.hasActiveSelection })
                 }
             }
         }
@@ -552,6 +552,8 @@ private struct ChatComposerHost: View {
     let bot: Bot
     let viewport: ChatViewport
     let jump: JumpToLatestButton
+    let hasBlockingOverlay: Bool
+    let hasActiveSelection: () -> Bool
     @State private var draft: String
     @State private var activeBotID: UUID
     @State private var wantsFocus = false
@@ -560,11 +562,13 @@ private struct ChatComposerHost: View {
     private var store: AppStore { relay.store }
     private var intake: AttachmentIntake { store.attachmentIntake(for: bot.id) }
 
-    init(relay: StoreRelay, bot: Bot, initialDraft: String, viewport: ChatViewport, jump: JumpToLatestButton) {
+    init(relay: StoreRelay, bot: Bot, initialDraft: String, viewport: ChatViewport, jump: JumpToLatestButton, hasBlockingOverlay: Bool = false, hasActiveSelection: @escaping () -> Bool = { false }) {
         self.relay = relay
         self.bot = bot
         self.viewport = viewport
         self.jump = jump
+        self.hasBlockingOverlay = hasBlockingOverlay
+        self.hasActiveSelection = hasActiveSelection
         _draft = State(initialValue: initialDraft)
         _activeBotID = State(initialValue: bot.id)
     }
@@ -572,7 +576,12 @@ private struct ChatComposerHost: View {
     var body: some View {
         AttachmentComposer(intake: intake) { attachments in
             ComposerView(text: $draft, attachments: attachments, jump: jump, isStreaming: store.isStreaming(in: bot), canStop: store.canStop(in: bot), isStopping: store.isStopping(bot), canSteer: store.canSteer(in: bot), awaitingSteer: store.turn(in: bot)?.awaitingSteerCapability == true, hint: store.steerHint ?? store.herdrFirstReplyHint(for: bot),
-                         send: send, stop: { store.stop(bot) }, attach: attach, pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
+                         send: send, stop: { store.stop(bot) },
+                         hasQueuedChain: store.hasWaitingTurn(in: bot) || store.hasHeldBurst(in: bot),
+                         hasBlockingOverlay: hasBlockingOverlay,
+                         hasActiveSelection: hasActiveSelection,
+                         cancelChain: { store.cancelMessageChain(in: bot) },
+                         attach: attach, pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
                          reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
                          mentionMembers: store.directMentionMembers,
                          todoMentionItems: draft.contains("#") ? store.todoMentionItems(for: bot) : [],
