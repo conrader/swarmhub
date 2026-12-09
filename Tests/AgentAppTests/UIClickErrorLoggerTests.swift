@@ -129,6 +129,65 @@ struct UIClickErrorLoggerTests {
         #expect(deadC.fields["swallowed_by"] == "MessageSelection:characters_tracking_end")
     }
 
+    @Test func rapidInteractiveAndNonInteractiveClicksDoNotDropEarlierDeadClick() async throws {
+        _ = NSApplication.shared
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ui-click-rapid-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logURL = dir.appendingPathComponent("ui-diagnostics.log")
+        let diagnostics = UIClickDiagnostics(fileURL: logURL, maxFileBytes: 64 * 1024, deadClickDelayMs: 60)
+        diagnostics.ignorePressedMouseButtonsForTesting = true
+        diagnostics.ignoreGlobalAppWindowsForTesting = true
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = AppConstants.name
+        window.isReleasedWhenClosed = false
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 500))
+        let firstButton = NSButton(title: "First", target: nil, action: nil)
+        firstButton.setAccessibilityIdentifier("card.first")
+        firstButton.frame = NSRect(x: 100, y: 80, width: 100, height: 28)
+        let secondButton = NSButton(title: "Second", target: nil, action: nil)
+        secondButton.setAccessibilityIdentifier("card.second")
+        secondButton.frame = NSRect(x: 250, y: 80, width: 100, height: 28)
+        content.addSubview(firstButton)
+        content.addSubview(secondButton)
+        window.contentView = content
+        window.orderFrontRegardless()
+
+        let firstPt = firstButton.convert(NSPoint(x: 50, y: 14), to: nil)
+        let secondPt = secondButton.convert(NSPoint(x: 50, y: 14), to: nil)
+        let blankPt = NSPoint(x: 30, y: 30)
+
+        // Two rapid interactive clicks followed immediately by a non-interactive blank click within the delay window.
+        diagnostics.auditMouseEvent(try makeMouseEvent(type: .leftMouseDown, location: firstPt, window: window), in: window)
+        diagnostics.auditMouseEvent(try makeMouseEvent(type: .leftMouseUp, location: firstPt, window: window), in: window)
+        diagnostics.auditMouseEvent(try makeMouseEvent(type: .leftMouseDown, location: secondPt, window: window), in: window)
+        diagnostics.auditMouseEvent(try makeMouseEvent(type: .leftMouseUp, location: secondPt, window: window), in: window)
+        diagnostics.auditMouseEvent(try makeMouseEvent(type: .leftMouseDown, location: blankPt, window: window), in: window)
+        diagnostics.auditMouseEvent(try makeMouseEvent(type: .leftMouseUp, location: blankPt, window: window), in: window)
+
+        var deadClicks: [UIClickDiagnostics.Entry] = []
+        for _ in 0..<40 {
+            deadClicks = diagnostics.recent.filter { $0.kind == "dead_click" }
+            if deadClicks.count >= 2 { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+
+        #expect(deadClicks.count == 2)
+        #expect(deadClicks.contains(where: { $0.fields["ax_identifier"] == "card.first" }))
+        #expect(deadClicks.contains(where: { $0.fields["ax_identifier"] == "card.second" }))
+    }
+
     // MARK: 2. Session start, dropped actions, silent ui_error, redaction, JSONL schema & 2 MiB rotation
 
     @Test func loggerRecordsSessionStartDroppedActionsSilentErrorsRedactsSecretsAndRotates() throws {
@@ -380,11 +439,18 @@ struct UIClickErrorLoggerTests {
         container.addSubview(hostA)
         container.addSubview(hostB)
 
-        // Freeze hostB (even if isHidden were momentarily false, hitTest must refuse it).
+        // Freeze hostB (even if isHidden were momentarily false, hitTest must refuse it without log spam).
+        UIClickDiagnostics.shared.clearRecentForTesting()
         hostB.isSlotFrozen = true
         hostB.isHidden = false
+        let directHit = hostB.hitTest(NSPoint(x: 250, y: 200))
+        #expect(directHit == nil, "Frozen PoolableHostingView.hitTest must return nil")
         let hit = container.hitTest(NSPoint(x: 250, y: 200))
         #expect(hit !== hostB, "Frozen PoolableHostingView must never absorb hits")
+        #expect(
+            !UIClickDiagnostics.shared.recent.contains(where: { $0.fields["anomaly"] == "hit_test_on_frozen_or_hidden_slot" }),
+            "hitTest on frozen/hidden PoolableHostingView must not emit pointer-move log spam"
+        )
 
         // Bringing hostA to front reorders subviews in place.
         container.bringToFront(hostA)

@@ -33,17 +33,6 @@ import SwiftUI
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         if isSlotFrozen || isHidden {
-            if frame.contains(point) {
-                UIClickDiagnostics.shared.recordWarmPoolAnomaly(
-                    "hit_test_on_frozen_or_hidden_slot",
-                    details: [
-                        "bot_id": slotBotID.uuidString,
-                        "kind": slotKind == .chat ? "chat" : "inspector",
-                        "frozen": isSlotFrozen ? "true" : "false",
-                        "hidden": isHidden ? "true" : "false"
-                    ]
-                )
-            }
             return nil
         }
         return super.hitTest(point)

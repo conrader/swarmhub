@@ -169,7 +169,9 @@ import Foundation
     private var clickSequence: UInt64 = 0
     private var auditMonitor: Any?
     private var notificationTokens: [NSObjectProtocol] = []
-    private var pendingClick: PendingClick?
+    private var pendingClicks: [UInt64: PendingClick] = [:]
+    private var latestUnpairedClickID: UInt64?
+    private static let maxPendingClicks = 64
     private var recentEntries: [Entry] = []
     private static let recentLimit = 128
 
@@ -200,7 +202,8 @@ import Foundation
 
     func clearRecentForTesting() {
         recentEntries.removeAll()
-        pendingClick = nil
+        pendingClicks.removeAll()
+        latestUnpairedClickID = nil
     }
 
     func attach(store: AppStore) {
@@ -359,7 +362,9 @@ import Foundation
         modifiers: NSEvent.ModifierFlags,
         reason: String
     ) {
-        if let pending = pendingClick, !pending.evaluated {
+        if let clickID = latestUnpairedClickID,
+           let pending = pendingClicks[clickID],
+           !pending.evaluated {
             pending.swallowedBy = "\(monitor):\(reason)"
         }
         var fields: [String: String] = [
@@ -506,7 +511,8 @@ import Foundation
             center.removeObserver(token)
         }
         notificationTokens.removeAll()
-        pendingClick = nil
+        pendingClicks.removeAll()
+        latestUnpairedClickID = nil
     }
 
     /// Notes that AppKit opened a native menu, popover, sheet, or key window so the
@@ -599,13 +605,17 @@ import Foundation
             seqBefore: actionSequence,
             baseline: baseline
         )
-        pendingClick = pending
-
         if isInteractive || (warmPoolSnap?.hitSlotMismatch == true) {
             recordClickSummary(eventType: "leftMouseDown", pending: pending)
         }
 
         guard isInteractive else { return }
+
+        while pendingClicks.count >= Self.maxPendingClicks, let oldestID = pendingClicks.keys.min() {
+            pendingClicks.removeValue(forKey: oldestID)
+        }
+        pendingClicks[pending.id] = pending
+        latestUnpairedClickID = pending.id
 
         let delayMs = deadClickDelayMs
         let clickID = pending.id
@@ -615,8 +625,11 @@ import Foundation
     }
 
     private func handleLeftMouseUp(_ event: NSEvent, in window: NSWindow) {
-        guard let pending = pendingClick, pending.window === window else { return }
+        guard let clickID = latestUnpairedClickID,
+              let pending = pendingClicks[clickID],
+              pending.window === window else { return }
         pending.mouseUpReceived = true
+        latestUnpairedClickID = nil
     }
 
     private func handleRightMouseDown(_ event: NSEvent, in window: NSWindow) {
@@ -694,7 +707,10 @@ import Foundation
     }
 
     private func evaluatePendingClick(id: UInt64) {
-        guard let pending = pendingClick, pending.id == id, !pending.evaluated else { return }
+        if latestUnpairedClickID == id {
+            latestUnpairedClickID = nil
+        }
+        guard let pending = pendingClicks.removeValue(forKey: id), !pending.evaluated else { return }
         pending.evaluated = true
         guard let window = pending.window else { return }
         // Ignore held drags where the primary mouse button is still down.
@@ -1004,24 +1020,23 @@ import Foundation
         return cleaned
     }
 
+    private nonisolated static let secretRedactionRegexes: [NSRegularExpression] = [
+        "Bearer\\s+[A-Za-z0-9._\\-+/=]{12,}",
+        "gh[pousr]_[A-Za-z0-9]{20,}",
+        "github_pat_[A-Za-z0-9_]{20,}",
+        "sk-[A-Za-z0-9_\\-]{20,}",
+        "xox[abprs]-[A-Za-z0-9\\-]{10,}",
+        "AKIA[0-9A-Z]{16}"
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
     /// Strips obvious token/key patterns so diagnostic logs never persist credentials even if
     /// an error string unexpectedly embeds one.
     private static func redactSecrets(in text: String) -> String {
         guard !text.isEmpty else { return text }
         var output = text
-        let patterns = [
-            "Bearer\\s+[A-Za-z0-9._\\-+/=]{12,}",
-            "gh[pousr]_[A-Za-z0-9]{20,}",
-            "github_pat_[A-Za-z0-9_]{20,}",
-            "sk-[A-Za-z0-9_\\-]{20,}",
-            "xox[abprs]-[A-Za-z0-9\\-]{10,}",
-            "AKIA[0-9A-Z]{16}"
-        ]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(output.startIndex..<output.endIndex, in: output)
-                output = regex.stringByReplacingMatches(in: output, range: range, withTemplate: "[REDACTED]")
-            }
+        for regex in secretRedactionRegexes {
+            let range = NSRange(output.startIndex..<output.endIndex, in: output)
+            output = regex.stringByReplacingMatches(in: output, range: range, withTemplate: "[REDACTED]")
         }
         return output
     }
