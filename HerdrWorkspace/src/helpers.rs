@@ -1951,6 +1951,7 @@ async fn start(
     };
     // The brief names a private file the workspace writes once the helper is admitted.
     // Review helpers run in the sanitized reviews folder instead of the live checkout so unmasked secrets stay out of scope.
+    let is_review = review.is_some();
     let (task, review_file, review_check, cwd) = match review {
         Some((diff, check)) => {
             let Some(checkout) = cwd else {
@@ -1987,7 +1988,7 @@ async fn start(
     }
     let chain_review = match chain_review {
         Some(base) => {
-            if review.is_some() {
+            if is_review {
                 return Err("--chain-review cannot be combined with --review.".into());
             }
             if worktree.is_none() {
@@ -4051,25 +4052,18 @@ mod tests {
         let parent_key = crate::bots::testing::session(&history, "Jarvis", "t1");
 
         // Configure policy with Claude (author) and Codex (cross-provider reviewer).
-        let policy = Policy {
-            max_running: 1,
-            stop_after_seconds: 120,
-            stop_unanswered_after_seconds: 1800,
-            stop_unanswered_hard_after_seconds: 3600,
-            easy: Tier {
-                template: "codex".into(),
-                model: "gpt-5.4".into(),
+        let policy: Policy = serde_json::from_value(serde_json::json!({
+            "max_running": 1,
+            "stop_after_seconds": 120,
+            "stop_unanswered_after_seconds": 1800,
+            "stop_unanswered_hard_after_seconds": 3600,
+            "difficulties": {
+                "easy": {"template": "codex", "model": "gpt-5.4"},
+                "medium": {"template": "claude", "model": "claude-sonnet-4-6"},
+                "hard": {"template": "claude", "model": "claude-sonnet-4-6"},
             },
-            medium: Tier {
-                template: "claude".into(),
-                model: "claude-sonnet-4-6".into(),
-            },
-            hard: Tier {
-                template: "claude".into(),
-                model: "claude-sonnet-4-6".into(),
-            },
-            review: None,
-        };
+        }))
+        .unwrap();
         policy.save(history.file()).unwrap();
 
         // Create a real temp repo with commits on the helper's branch and its worktree dir.
@@ -4144,18 +4138,19 @@ mod tests {
                         let result = match method {
                             "templates.list" => serde_json::json!({
                                 "templates": [
-                                    {"name": "claude", "command": ["claude"], "description": "Claude"},
-                                    {"name": "codex", "command": ["codex"], "description": "Codex"}
+                                    {"name": "claude", "command": "/usr/bin/swarmhub-herdr run-claude", "description": "Claude"},
+                                    {"name": "codex", "command": "/usr/bin/swarmhub-herdr run-codex", "description": "Codex"}
                                 ]
                             }),
                             "terminal.run" => {
                                 launches.lock().unwrap().push(req["params"].clone());
                                 serde_json::json!({
-                                    "address": "t-review-1",
+                                    "address": "t3",
                                     "created_ms": 99,
                                     "name": req["params"]["name"].clone(),
                                     "state": "live",
-                                    "template": req["params"]["template"].clone(),
+                                    "template": req["params"]["argv"][0].clone(),
+                                    "labels": req["params"]["labels"].clone(),
                                     "first_message": {"sent": true}
                                 })
                             }
@@ -4214,7 +4209,7 @@ mod tests {
         // Chained review was spawned on Codex (cross-provider vs Claude author) inside the worktree!
         let launched = launches.lock().unwrap();
         assert_eq!(launched.len(), 1, "expected 1 chained review launch");
-        assert_eq!(launched[0]["template"], "codex");
+        assert_eq!(launched[0]["argv"][0], "codex");
         assert_eq!(launched[0]["cwd"], wt_path.to_string_lossy().as_ref());
 
         // DB state: chain is `running`, review helper has `is_review=1`, followup is wired,

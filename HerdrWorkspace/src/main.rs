@@ -2518,12 +2518,11 @@ async fn send_message(
             if agent_busy && bot_id.is_some() {
                 let w_preempt = w.clone();
                 let core_id = hello.core.id.clone();
-                let agent_preempt = agent.clone();
                 tokio::spawn(async move {
                     let _ = bots::turn_guard::preempt_background_turn_if_working(
                         &w_preempt,
                         &core_id,
-                        &agent_preempt,
+                        &agent,
                     )
                     .await;
                 });

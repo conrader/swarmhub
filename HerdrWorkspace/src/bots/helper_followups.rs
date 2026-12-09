@@ -1142,13 +1142,13 @@ mod tests {
             let db = history.db().unwrap();
             db.execute_batch(
                 "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
-                      (3,'review-key','core','t3',4,'review-2-t1','task','sent','review worktree',4);
+                      (10,'review-key','core','t3',4,'review-2-t1','task','sent','review worktree',4);
                  INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review)
-                      VALUES(3,'parent-key','review-2','easy','codex','gpt-5',1);",
+                      VALUES(10,'parent-key','review-2','easy','codex','gpt-5',1);",
             )
             .unwrap();
-            insert_for_launch(&db, 3, 3, "owner", "Merge branch if review PASS").unwrap();
-            assert!(mark_chain_review_running(&db, 2, 3, "review-2").unwrap());
+            insert_for_launch(&db, 10, 10, "owner", "Merge branch if review PASS").unwrap();
+            assert!(mark_chain_review_running(&db, 2, 10, "review-2").unwrap());
             db.execute(
                 "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
                  VALUES('core','review-key','review-2-t1','reply','received','PASS: Clean implementation and solid tests.',5)",
