@@ -786,10 +786,10 @@ mod tests {
         let initial = parse_json(client.get(&url).send().await.unwrap()).await;
         assert_eq!(initial["context_rotation_tokens"], serde_json::Value::Null);
 
-        // Invalid bounds are rejected with 400 and leave DB untouched.
+        // Invalid bounds are rejected with 422 (Failure::Input) and leave DB untouched.
         for bad in [0_i64, -1, 9_999, 150_001, 200_000] {
             let res = post_json(&client, &url, serde_json::json!({ "context_rotation_tokens": bad })).await;
-            assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST, "expected 400 for {bad}");
+            assert_eq!(res.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY, "expected 422 for {bad}");
         }
         assert_eq!(for_bot(&history.db().unwrap(), &bot_id).unwrap().context_rotation_tokens, None);
 
