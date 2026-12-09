@@ -1646,8 +1646,13 @@ async fn launch_agent(
     };
     let task = runtime_task(&body.task, body.turn_reference.as_deref())?;
     let first_task = staged.as_ref().map(|(_, suffix)| format!("{task}{suffix}"));
+    let dynamic_note = if body.warm {
+        None
+    } else {
+        bots::launch_dynamic_note(&w, &body.name)?
+    };
     // A warm agent reads the same words around its first message. Check now that a message still fits.
-    let message = warm::first_message(
+    let message = warm::first_message_with_dynamic(
         if body.warm {
             "A first message."
         } else {
@@ -1655,6 +1660,8 @@ async fn launch_agent(
         },
         &instructions,
         &hints,
+        dynamic_note.as_deref(),
+        false,
     )?;
     let (message, shown) = if body.warm {
         (message, person_profile::Shown::default())

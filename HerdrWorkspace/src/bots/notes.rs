@@ -13,6 +13,7 @@ pub(crate) const SERVER_LEAD: &str = "[From SwarmHub]";
 pub(crate) const CHECKIN_LEAD: &str = "[Planned check-in";
 pub(crate) const MAIN_LEAD: &str = "[SwarmHub note for the main bot]";
 pub(crate) const STANDING_LEAD: &str = "[SwarmHub notes for the bot";
+pub(crate) const DYNAMIC_LEAD: &str = "[SwarmHub current state]";
 /// How a hand-off given back after its receiver's session ended starts.
 pub(crate) const GIVEN_BACK_LEAD: &str = "[Open hand-off, from SwarmHub]";
 const PASSED_ON: &str = "passed on by SwarmHub]";
@@ -130,14 +131,15 @@ pub(crate) fn autonomy_changed(level: Autonomy) -> String {
 pub(crate) const SLEEP_NOTE: &str = "You are sleeping. Autonomous schedules and peer messages are paused. Answer this direct request only. Wait until woken before promising background follow-ups.";
 
 /// What a bot's agent reads once, with its first task: how to behave towards the person, and the commands.
+/// Kept free of volatile per-launch state (active/sleeping peers, Browser Box holder, standing mission)
+/// so Standing instructions + `notes::standing` stay byte-identical across rotated sessions for prompt caching.
+/// Volatile state is rendered separately by [`dynamic_context`] and appended at the tail of Turn 1.
 pub(crate) fn standing(
     bot: &Bot,
-    all: &[Bot],
     cmd: &str,
     fleet_configured: bool,
     level: Autonomy,
     connected_ais: &[String],
-    mission: &str,
 ) -> String {
     let rules = asking(level);
     let mut note = format!(
@@ -146,21 +148,8 @@ pub(crate) fn standing(
         approvals(level)
     );
     if bot.may_message {
-        let others: Vec<String> = all
-            .iter()
-            .filter(|other| other.id != bot.id && other.takes_messages && !other.sleeping)
-            .map(|other| format!("\"{}\"", line(&other.name)))
-            .collect();
-        let names = if others.is_empty() {
-            format!("No other bot takes messages right now (`{cmd} bot list` shows them).")
-        } else {
-            format!(
-                "Other bots here now: {} (`{cmd} bot list` shows them).",
-                others.join(", ")
-            )
-        };
         note.push_str(&format!(
-            "- {names} Use `swarmhub` MCP or shell. Messaging a bot is internal, never \"sending out\": it needs no yes from the person, nor does answering a bot.\n  \
+            "- Use `swarmhub` MCP or shell (`{cmd} bot list` shows peers). Messaging a bot is internal, never \"sending out\": it needs no yes from the person, nor does answering a bot.\n  \
              {cmd} bot ask NAME \"TEXT\"  ask; don't poll\n  \
              {cmd} bot tell NAME \"TEXT\"  FYI, no answer\n  \
              {cmd} bot handoff NAME \"TEXT\"  delegate; reports back\n  \
@@ -181,20 +170,10 @@ pub(crate) fn standing(
         "- Record promises via MCP `promise_record` or `{cmd} promise add --by 30m \"WHAT\"`; close: `{cmd} promise done ID`.\n\
          - Park deferrable/quota-delayed work: `{cmd} bot todo add [--eta \"10m\"] \"TITLE\"` (`list|start|done|fail|dismiss`); offer \"Add to Todo list for later\" when it can wait."
     ));
-    note.push_str(mission);
     if fleet_configured {
         note.push_str(&format!("\n- Queue fixture jobs with `{cmd} bot job submit KEY -`. Record reviews and reserve fixes with `bot job review -`. Escalate at the limit.\n- Recover completions with `bot completion inbox [JOB:ATTEMPT]`. Acknowledge with `bot completion ack JOB:ATTEMPT` and reuse its key.\n- File a park with `{cmd} bot park file ID -`."));
     }
     if bot.main {
-        let sleeping: Vec<_> = all.iter().filter(|peer| peer.id != bot.id && peer.sleeping).collect();
-        if !sleeping.is_empty() {
-            let shown: Vec<_> = sleeping.iter().take(8).map(|peer| format!("\"{}\"", line(&peer.name))).collect();
-            note.push_str(&format!("\n- Sleeping bots right now: {}", shown.join(", ")));
-            if sleeping.len() > shown.len() {
-                note.push_str(&format!(" and {} more", sleeping.len() - shown.len()));
-            }
-            note.push('.');
-        }
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
         note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals and peer messages. Direct person chats still work. `bot_list` marks sleepers.");
         note.push_str("\n- Hard brake (overrides Full/autonomy even with initiative off): unasked/peer actions that deploy, delete, spend, disclose secrets or send outside SwarmHub require the person's yes & tool gates.");
@@ -210,6 +189,86 @@ pub(crate) fn standing(
         }
     }
     note
+}
+
+/// Volatile per-launch state (active peers, sleeping peers, standing mission, Browser Box holder).
+/// Kept out of [`standing`] so the leading prompt prefix stays byte-identical across rotated
+/// sessions of the same bot; appended cleanly at the tail of Turn 1.
+pub(crate) fn dynamic_context(
+    bot: &Bot,
+    all: &[Bot],
+    cmd: &str,
+    browser_holder: Option<&Bot>,
+    mission: &str,
+) -> String {
+    let mut lines = Vec::new();
+    if bot.may_message {
+        let others: Vec<String> = all
+            .iter()
+            .filter(|other| other.id != bot.id && other.takes_messages && !other.sleeping)
+            .map(|other| format!("\"{}\"", line(&other.name)))
+            .collect();
+        let names = if others.is_empty() {
+            format!("No other bot takes messages right now (`{cmd} bot list` shows them).")
+        } else {
+            format!(
+                "Other bots here now: {} (`{cmd} bot list` shows them).",
+                others.join(", ")
+            )
+        };
+        lines.push(format!("- {names}"));
+    }
+    if bot.main {
+        let sleeping: Vec<_> = all
+            .iter()
+            .filter(|peer| peer.id != bot.id && peer.sleeping)
+            .collect();
+        if !sleeping.is_empty() {
+            let shown: Vec<_> = sleeping
+                .iter()
+                .take(8)
+                .map(|peer| format!("\"{}\"", line(&peer.name)))
+                .collect();
+            let mut row = format!("- Sleeping bots right now: {}", shown.join(", "));
+            if sleeping.len() > shown.len() {
+                row.push_str(&format!(" and {} more", sleeping.len() - shown.len()));
+            }
+            row.push('.');
+            lines.push(row);
+        }
+    }
+    let mission = mission.trim();
+    if !mission.is_empty() {
+        lines.push(mission.to_owned());
+    }
+    let browser = super::browser::standing(bot, browser_holder, cmd);
+    let browser = browser.trim();
+    if !browser.is_empty() {
+        lines.push(browser.to_owned());
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{DYNAMIC_LEAD}\n{}", lines.join("\n"))
+    }
+}
+
+/// Appends volatile Turn-1 context at the tail of a task while preserving any trailing
+/// `Before finishing your turn, ...` hand-off closing command as the very last line.
+pub(crate) fn append_dynamic(task: &str, dynamic: &str) -> String {
+    if dynamic.is_empty() {
+        return task.to_owned();
+    }
+    if task.starts_with("FIRST run: ")
+        && let Some(closing) = task
+            .lines()
+            .last()
+            .filter(|line| line.starts_with("Before finishing your turn, "))
+    {
+        format!("{task}\n\n{dynamic}\n\n{closing}")
+    } else {
+        format!("{task}\n\n{dynamic}")
+    }
 }
 
 /// What the workspace types when it is the first to write to an agent that has not read its bot's
@@ -503,7 +562,7 @@ mod tests {
     fn checkin_guidance_mentions_jobs_that_notify() {
         let (_scratch, history) = testing::journal(&["Jarvis"]);
         let bot = testing::bot(&history, "Jarvis");
-        let note = standing(&bot, &[bot.clone()], "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+        let note = standing(&bot, "swarmhub-herdr", false, Autonomy::Balanced, &[]);
         assert!(note.contains("Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job."));
         assert!(note.contains("checkin cancel ID"));
     }
@@ -515,7 +574,7 @@ mod tests {
         let mut alone = all[1].clone();
         alone.may_message = false;
         for bot in [&all[1], &alone] {
-            let note = standing(bot, &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+            let note = standing(bot, "swarmhub-herdr", false, Autonomy::Balanced, &[]);
             for said in [
                 FAN_OUT,
                 "Keep main turns lean (<20 tool calls)",
@@ -538,9 +597,9 @@ mod tests {
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
         let all: Vec<Bot> = ["Jarvis", "Infra"].iter().map(|name| testing::bot(&history, name)).collect();
         let line = "For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"swarmhub-herdr bot fleet-note set KEY TEXT\") instead of telling each bot.";
-        let main = standing(&all[0], &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+        let main = standing(&all[0], "swarmhub-herdr", false, Autonomy::Balanced, &[]);
         assert!(all[0].main && main.contains(line));
-        let other = standing(&all[1], &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+        let other = standing(&all[1], "swarmhub-herdr", false, Autonomy::Balanced, &[]);
         assert!(!other.contains("fleet note"));
     }
 
@@ -551,7 +610,8 @@ mod tests {
             .iter()
             .map(|name| testing::bot(&history, name))
             .collect();
-        let note = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Balanced, &[], "");
+        let note = standing(&all[1], "swarmhub-herdr", true, Autonomy::Balanced, &[]);
+        let dyn_note = dynamic_context(&all[1], &all, "swarmhub-herdr", Some(&all[0]), "");
         assert!(note.starts_with("[SwarmHub notes for the bot \"Infra\"]"));
         for said in [
             "Do what the person asks of you",
@@ -566,7 +626,6 @@ mod tests {
             "sending something out of this server to other people",
             "Ask once, with what you recommend",
             "look into it when looking only reads",
-            "\"Jarvis\", \"Shop\"",
             "swarmhub-herdr bot ask NAME",
             "swarmhub-herdr bot tell NAME",
             "swarmhub-herdr bot handoff NAME",
@@ -580,10 +639,12 @@ mod tests {
         ] {
             assert!(note.contains(said), "{said}");
         }
+        assert!(dyn_note.contains("\"Jarvis\", \"Shop\""));
         assert!(
-            !note.contains("\"Infra\","),
+            !dyn_note.contains("\"Infra\","),
             "a bot is not told to write to itself"
         );
+        assert!(!note.contains("Other bots here now"));
         assert!(!note.contains("You are the main bot"));
         // 4,500 until 0.8.155, 4,800 until 0.8.174, plus the lean main-turn reminder in FAN_OUT.
         assert!(note.len() < 4_900, "{} bytes", note.len());
@@ -597,7 +658,7 @@ mod tests {
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));
         // The careful level asks before deleting, sending, spending or deploying; the standing operational
         // approvals are its only exceptions.
-        let careful = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Careful, &[], "");
+        let careful = standing(&all[1], "swarmhub-herdr", true, Autonomy::Careful, &[]);
         for said in [
             "you only offer",
             "wait for the person's yes",
@@ -612,7 +673,7 @@ mod tests {
             assert!(asks.contains("tells you not to ask about a kind of action"));
         }
         // The person can turn asking off altogether, and back on. Then no note tells the bot to ask.
-        let full = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Full, &[], "");
+        let full = standing(&all[1], "swarmhub-herdr", true, Autonomy::Full, &[]);
         for said in [
             "The person chose that you do not ask for permission",
             "Deleting, sending, spending and deploying that the task calls for are yours to decide",
@@ -625,18 +686,16 @@ mod tests {
         let told = autonomy_changed(Autonomy::Full);
         assert!(told.starts_with("[From SwarmHub] The person changed how much you ask") && told.contains("do not ask for permission"));
         assert!(crate::core::validate_task(&note).is_ok());
-        let main = standing(&all[0], &all, "swarmhub-herdr", false, Autonomy::Balanced, &["Claude".into()], "");
+        let main = standing(&all[0], "swarmhub-herdr", false, Autonomy::Balanced, &["Claude".into()]);
         assert!(main.contains("You are the main bot") && main.contains("never ask whether you may look") && main.contains("coordinate one owner"));
         assert!(main.contains("Proactively look for ways to improve how work gets done"));
         assert!(!main.contains("Multiple AIs are connected here"));
         let main_multi = standing(
             &all[0],
-            &all,
             "swarmhub-herdr",
             false,
             Autonomy::Balanced,
             &["Claude".into(), "Codex".into()],
-            "",
         );
         assert!(
             main_multi.contains("Multiple AIs are connected here (Claude, Codex)")
@@ -645,12 +704,10 @@ mod tests {
         assert!(crate::core::validate_task(&main_multi).is_ok());
         let non_main_multi = standing(
             &all[1],
-            &all,
             "swarmhub-herdr",
             false,
             Autonomy::Balanced,
             &["Claude".into(), "Codex".into()],
-            "",
         );
         assert!(!non_main_multi.contains("Multiple AIs are connected here") && !non_main_multi.contains("Proactively look for ways to improve"));
         // The switches take the commands away, not only the permission.
@@ -659,7 +716,7 @@ mod tests {
             takes_initiative: false,
             ..all[0].clone()
         };
-        let note = standing(&silent, &all, "swarmhub-herdr", false, Autonomy::Careful, &["Claude".into(), "Codex".into()], "");
+        let note = standing(&silent, "swarmhub-herdr", false, Autonomy::Careful, &["Claude".into(), "Codex".into()]);
         assert!(note.contains("do not write to other bots, ask the person instead"));
         assert!(!note.contains("bot ask") && !note.contains("checkin in"));
         assert!(!note.contains("You are the main bot") && !note.contains("Multiple AIs are connected here"));
@@ -668,8 +725,8 @@ mod tests {
             takes_messages: false,
             ..all[2].clone()
         };
-        let note = standing(&all[1], &[all[0].clone(), all[1].clone(), closed], "x", false, Autonomy::Careful, &[], "");
-        assert!(note.contains("\"Jarvis\"") && !note.contains("\"Shop\""));
+        let dyn_closed = dynamic_context(&all[1], &[all[0].clone(), all[1].clone(), closed], "x", None, "");
+        assert!(dyn_closed.contains("\"Jarvis\"") && !dyn_closed.contains("\"Shop\""));
     }
 
     #[test]
@@ -679,7 +736,7 @@ mod tests {
         assert!(told.ends_with("No reply needed."), "{told}");
         let (_scratch, history) = testing::journal(&["Manager", "Writer"]);
         let all = super::super::all(&history.db().unwrap()).unwrap();
-        let note = standing(&all[1], &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+        let note = standing(&all[1], "swarmhub-herdr", false, Autonomy::Balanced, &[]);
         assert!(note.contains("Never answer a tell (FYI) — not even to say \"noted\"."), "{note}");
         assert!(!autonomy_changed(Autonomy::Full).contains("Answer with one short sentence"));
     }
@@ -690,12 +747,15 @@ mod tests {
         let mut all = super::super::all(&history.db().unwrap()).unwrap();
         all.iter_mut().find(|peer| peer.name == "Research").unwrap().sleeping = true;
         for bot in all.iter().filter(|bot| !bot.sleeping) {
-            let note = standing(bot, &all, "swarmhub-herdr", true, Autonomy::Balanced, &[], "");
-            assert!(!note.lines().find(|s| s.contains("Other bots here now")).unwrap().contains("Research"));
-            assert_eq!(note.contains("Sleeping bots right now: \"Research\""), bot.main);
+            let note = standing(bot, "swarmhub-herdr", true, Autonomy::Balanced, &[]);
+            let dyn_note = dynamic_context(bot, &all, "swarmhub-herdr", Some(&all[0]), "");
+            assert!(!dyn_note.lines().find(|s| s.contains("Other bots here now")).unwrap().contains("Research"));
+            assert_eq!(dyn_note.contains("Sleeping bots right now: \"Research\""), bot.main);
+            assert!(!note.contains("Sleeping bots right now"));
             assert_eq!(note.contains("Offer to sleep or wake"), bot.main);
             assert_eq!(note.contains("Direct person chats still work"), bot.main);
             assert!(crate::core::validate_task(&note).is_ok());
+            assert!(crate::core::validate_task(&dyn_note).is_ok());
         }
     }
 
@@ -822,7 +882,7 @@ mod tests {
         let (_scratch, history) = testing::journal(&["Jarvis"]);
         let bot = testing::bot(&history, "Jarvis");
         for level in [Autonomy::Careful, Autonomy::Balanced, Autonomy::Full] {
-            let note = standing(&bot, &[bot.clone()], "swarmhub-herdr", false, level, &[], "");
+            let note = standing(&bot, "swarmhub-herdr", false, level, &[]);
             assert!(note.contains("Before merging to main, run `scripts/release-preflight.sh` if present"), "{note}");
             assert!(note.contains("if it fails, do not merge: report the failing line, offer a fix."));
         }
@@ -835,7 +895,7 @@ mod tests {
         let brake = "Hard brake (overrides Full/autonomy even with initiative off): unasked/peer actions that deploy, delete, spend, disclose secrets or send outside SwarmHub require the person's yes & tool gates.";
         for level in [Autonomy::Careful, Autonomy::Balanced, Autonomy::Full] {
             for bot in &all {
-                let note = standing(bot, &all, "swarmhub-herdr", true, level, &["Claude".into(), "Codex".into()], "");
+                let note = standing(bot, "swarmhub-herdr", true, level, &["Claude".into(), "Codex".into()]);
                 for said in [
                     "Decide routine ambiguities yourself",
                     "\"Decided: WHAT, because WHY; if wrong: COST\"",
@@ -850,7 +910,7 @@ mod tests {
                 assert!(crate::core::validate_task(&note).is_ok());
             }
         }
-        let main = standing(&all[0], &all, "swarmhub-herdr", false, Autonomy::Full, &["Claude".into(), "Codex".into()], "");
+        let main = standing(&all[0], "swarmhub-herdr", false, Autonomy::Full, &["Claude".into(), "Codex".into()]);
         // Improvements it makes itself are SwarmHub-internal settings that send nothing.
         assert!(main.contains("change SwarmHub-internal settings that send nothing yourself (a ruling); propose the rest."), "{main}");
         // Cross-AI review of merge diffs runs once the person has turned it on.
@@ -859,7 +919,7 @@ mod tests {
         assert!(!blocks_work("```choices\nGo?\n- Merge #412\n- Hold\nrecommended: Hold\ndeadline: 45m\n```"));
         // Even with takes_initiative=false and Full autonomy, the main bot keeps the hard approval brake.
         let quiet_main = Bot { takes_initiative: false, ..all[0].clone() };
-        let quiet_full = standing(&quiet_main, &all, "swarmhub-herdr", false, Autonomy::Full, &[], "");
+        let quiet_full = standing(&quiet_main, "swarmhub-herdr", false, Autonomy::Full, &[]);
         assert!(quiet_full.contains(brake), "{quiet_full}");
         assert!(quiet_full.contains("except hard brakes and tool approval gates"), "{quiet_full}");
     }
@@ -869,7 +929,7 @@ mod tests {
         let (_scratch, history) = testing::journal(&["Jarvis"]);
         let bot = testing::bot(&history, "Jarvis");
         for level in [Autonomy::Careful, Autonomy::Balanced, Autonomy::Full] {
-            let note = standing(&bot, &[bot.clone()], "swarmhub-herdr", false, level, &[], "");
+            let note = standing(&bot, "swarmhub-herdr", false, level, &[]);
             assert!(note.contains("helper start --review") && note.contains("fix FAIL/CONCERNS"), "{note}");
             assert!(
                 note.contains("max 1/PR")
@@ -898,7 +958,7 @@ mod tests {
         }
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
         let all = [testing::bot(&history, "Jarvis"), testing::bot(&history, "Infra")];
-        let note = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Balanced, &[], "");
+        let note = standing(&all[1], "swarmhub-herdr", true, Autonomy::Balanced, &[]);
         assert!(note.contains("Escalate at the limit."));
         assert!(asking(Autonomy::Full).contains("a note from SwarmHub tells you"));
     }
@@ -947,5 +1007,55 @@ mod tests {
             remind_last.contains("swarmhub-herdr bot reply 99 \"YOUR ANSWER\""),
             "expected closing command on last line of reminder, got: {remind_last}"
         );
+    }
+
+    #[test]
+    fn standing_note_is_invariant_under_peer_sleep_wake_and_browser_holder_churn() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop", "Infra"]);
+        let data = history.file().parent().unwrap();
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shop = testing::bot(&history, "Shop");
+        let infra = testing::bot(&history, "Infra");
+
+        let snap = || -> (String, String) {
+            let db = history.db().unwrap();
+            let bot = testing::bot(&history, "Jarvis");
+            let all = super::super::all(&db).unwrap();
+            let holder = crate::browser_box::holder(&db, data).unwrap();
+            let mission = super::super::missions::standing(&db, &bot).unwrap();
+            let static_note = standing(&bot, "swarmhub-herdr", false, Autonomy::Balanced, &[]);
+            let dyn_note = dynamic_context(&bot, &all, "swarmhub-herdr", holder.as_ref(), &mission);
+            (static_note, dyn_note)
+        };
+
+        // Baseline: all peers awake, Jarvis holds Browser Box.
+        let (static_0, dyn_0) = snap();
+        assert!(dyn_0.starts_with(DYNAMIC_LEAD));
+        assert!(dyn_0.contains("Other bots here now: \"Infra\", \"Shop\"") || dyn_0.contains("Other bots here now: \"Shop\", \"Infra\""));
+        assert!(!dyn_0.contains("Sleeping bots right now"));
+        assert!(dyn_0.contains("You have a browser: the swarmhub_browser tools"));
+        assert!(dyn_0.contains("You have no standing mission"));
+        assert!(!static_0.contains("Other bots here now") && !static_0.contains("Sleeping bots right now") && !static_0.contains("swarmhub_browser") && !static_0.contains("standing mission"));
+
+        // Churn 1: Infra goes to sleep.
+        testing::set_sleeping(&history.db().unwrap(), &infra, true, 100).unwrap();
+        let (static_1, dyn_1) = snap();
+        assert_eq!(static_1, static_0, "peer sleep must not perturb static standing note");
+        assert!(dyn_1.contains("Other bots here now: \"Shop\""));
+        assert!(dyn_1.contains("Sleeping bots right now: \"Infra\"."));
+
+        // Churn 2: Browser Box moves from Jarvis to Shop.
+        super::super::write(&history, |ctx| super::super::browser::give_to(ctx, Some(&shop))).unwrap().unwrap();
+        let (static_2, dyn_2) = snap();
+        assert_eq!(static_2, static_0, "browser_box::holder change must not perturb static standing note");
+        assert!(dyn_2.contains("You have no browser. Shop holds the Browser Box"));
+        assert!(!dyn_2.contains("You have a browser: the swarmhub_browser tools"));
+
+        // Churn 3: Infra wakes up and Browser Box returns to Jarvis.
+        testing::set_sleeping(&history.db().unwrap(), &infra, false, 200).unwrap();
+        super::super::write(&history, |ctx| super::super::browser::give_to(ctx, Some(&jarvis))).unwrap().unwrap();
+        let (static_3, dyn_3) = snap();
+        assert_eq!(static_3, static_0, "peer wake + holder restore must leave static standing note byte-identical");
+        assert_eq!(dyn_3, dyn_0, "restored volatile state matches baseline dynamic context");
     }
 }
