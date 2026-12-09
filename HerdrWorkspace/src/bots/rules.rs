@@ -1204,6 +1204,19 @@ pub(crate) fn close(
             }
             let reply = back(ctx, &about, "reply", &text, via)?;
             close_message(ctx, id, "answered")?;
+            if handoff {
+                // A delegated hand-off answered back to its sender: if the sender still holds
+                // an accepted hand-off on this work, restore ownership so it can close or
+                // re-delegate the parent hand-off instead of leaving it stranded as reassigned.
+                ctx.db.execute(
+                    "UPDATE bot_work SET owner=?2 WHERE id=?1 AND owner=?3
+                     AND EXISTS (
+                         SELECT 1 FROM bot_messages
+                         WHERE work=?1 AND kind='handoff' AND receiver=?2 AND state='accepted'
+                     )",
+                    params![about.work, about.sender, bot.id],
+                )?;
+            }
             let typed = if handoff {
                 notes::report(&bot.name, id, &text, from_person)
             } else {
@@ -3718,6 +3731,149 @@ mod tests {
                     1
                 );
             }
+        }
+    }
+
+    #[test]
+    fn delegated_handoff_reply_restores_parent_owner_and_closes_cleanly() {
+        for accept_child in [true, false] {
+            let (_dir, history) = testing::journal(&["A", "B", "C"]);
+            let set = Settings::default();
+            let owner = |work: i64| -> String {
+                history
+                    .db()
+                    .unwrap()
+                    .query_row("SELECT owner FROM bot_work WHERE id=?1", [work], |row| {
+                        row.get(0)
+                    })
+                    .unwrap()
+            };
+            let parent = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Audit").unwrap();
+            let work_id = message(&history.db().unwrap(), parent).unwrap().unwrap().work;
+            let b_key = testing::session(&history, "B", "t1");
+            let b_task = type_into(&history, "B", &b_key, "t1", T0 + 1_000, &set);
+            closed(&history, T0 + 2_000, &set, "B", parent, Closing::Accept).unwrap();
+            assert_eq!(owner(work_id), "b-id");
+
+            let b = testing::bot(&history, "B");
+            let child = testing::at(&history, T0 + 3_000, &set, |ctx| {
+                send(ctx, &b, Some(b_task), Kind::Handoff, "C", "Check logs", "command")
+            })
+            .unwrap()
+            .id;
+            assert_eq!(
+                message(&history.db().unwrap(), child).unwrap().unwrap().work,
+                work_id
+            );
+            let c_key = testing::session(&history, "C", "t2");
+            type_into(&history, "C", &c_key, "t2", T0 + 4_000, &set);
+            if accept_child {
+                closed(&history, T0 + 5_000, &set, "C", child, Closing::Accept).unwrap();
+                assert_eq!(owner(work_id), "c-id");
+            }
+
+            closed(
+                &history,
+                T0 + 6_000,
+                &set,
+                "C",
+                child,
+                Closing::Reply("Logs are clean."),
+            )
+            .unwrap();
+            assert_eq!(state(&history, child), "answered");
+            assert_eq!(state(&history, parent), "accepted");
+            assert_eq!(
+                owner(work_id),
+                "b-id",
+                "answering a delegated child hand-off restores ownership to its sender (accept_child={accept_child})"
+            );
+
+            closed(
+                &history,
+                T0 + 7_000,
+                &set,
+                "B",
+                parent,
+                Closing::Reply("Audit complete."),
+            )
+            .unwrap();
+            assert_eq!(state(&history, parent), "answered");
+            assert_eq!(owner(work_id), "b-id");
+            for bot_id in ["a-id", "b-id", "c-id"] {
+                assert!(
+                    exchanges(&history.db().unwrap(), bot_id, true)
+                        .unwrap()
+                        .is_empty(),
+                    "no zombie hand-offs remain open for {bot_id}"
+                );
+            }
+            testing::at(&history, T0 + 8_000, &set, |ctx| give_back_all(ctx, &b));
+            assert_eq!(count(&history, "SELECT count(*) FROM bot_handoff_resume"), 0);
+        }
+    }
+
+    #[test]
+    fn nested_handoff_chain_unwinds_and_allows_redelegation() {
+        let (_dir, history) = testing::journal(&["A", "B", "C", "D"]);
+        let set = Settings::default();
+        let owner = |work: i64| -> String {
+            history
+                .db()
+                .unwrap()
+                .query_row("SELECT owner FROM bot_work WHERE id=?1", [work], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        let ab = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Ship release").unwrap();
+        let work_id = message(&history.db().unwrap(), ab).unwrap().unwrap().work;
+        let b_key = testing::session(&history, "B", "t1");
+        let b_task = type_into(&history, "B", &b_key, "t1", T0 + 1_000, &set);
+        closed(&history, T0 + 2_000, &set, "B", ab, Closing::Accept).unwrap();
+
+        let b = testing::bot(&history, "B");
+        let bc = testing::at(&history, T0 + 3_000, &set, |ctx| {
+            send(ctx, &b, Some(b_task), Kind::Handoff, "C", "Run checks", "command")
+        })
+        .unwrap()
+        .id;
+        let c_key = testing::session(&history, "C", "t2");
+        let c_task = type_into(&history, "C", &c_key, "t2", T0 + 4_000, &set);
+        closed(&history, T0 + 5_000, &set, "C", bc, Closing::Accept).unwrap();
+        assert_eq!(owner(work_id), "c-id");
+
+        let c = testing::bot(&history, "C");
+        let cd = testing::at(&history, T0 + 6_000, &set, |ctx| {
+            send(ctx, &c, Some(c_task), Kind::Handoff, "D", "Verify build", "command")
+        })
+        .unwrap()
+        .id;
+        let d_key = testing::session(&history, "D", "t3");
+        type_into(&history, "D", &d_key, "t3", T0 + 7_000, &set);
+        closed(&history, T0 + 8_000, &set, "D", cd, Closing::Accept).unwrap();
+        assert_eq!(owner(work_id), "d-id");
+
+        // Unwind D -> C -> B.
+        closed(&history, T0 + 9_000, &set, "D", cd, Closing::Reply("Build green")).unwrap();
+        assert_eq!(owner(work_id), "c-id");
+        closed(&history, T0 + 10_000, &set, "C", bc, Closing::Reply("Checks passed")).unwrap();
+        assert_eq!(owner(work_id), "b-id");
+
+        // B owns the work again and can re-delegate before closing ab.
+        let bd = testing::at(&history, T0 + 11_000, &set, |ctx| {
+            send(ctx, &b, Some(b_task), Kind::Handoff, "D", "Tag release", "command")
+        })
+        .unwrap()
+        .id;
+        type_into(&history, "D", &d_key, "t3", T0 + 12_000, &set);
+        closed(&history, T0 + 13_000, &set, "D", bd, Closing::Reply("Tagged")).unwrap();
+        assert_eq!(owner(work_id), "b-id");
+
+        closed(&history, T0 + 14_000, &set, "B", ab, Closing::Reply("Release shipped")).unwrap();
+        assert_eq!(state(&history, ab), "answered");
+        for bot_id in ["a-id", "b-id", "c-id", "d-id"] {
+            assert!(exchanges(&history.db().unwrap(), bot_id, true).unwrap().is_empty());
         }
     }
 
