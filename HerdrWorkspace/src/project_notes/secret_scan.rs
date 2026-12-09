@@ -793,6 +793,27 @@ pub(crate) fn find(text: &str) -> Vec<Hit> {
     out
 }
 
+/// Replaces every detected secret-shaped span in `text` with `[REDACTED]`.
+pub(crate) fn redact(text: &str) -> String {
+    let hits = find(text);
+    if hits.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for hit in hits {
+        if hit.start >= cursor && hit.end <= text.len() && text.is_char_boundary(hit.start) && text.is_char_boundary(hit.end) {
+            out.push_str(&text[cursor..hit.start]);
+            out.push_str("[REDACTED]");
+            cursor = hit.end;
+        }
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out
+}
+
 /// Scans `title`, `body`, and `source` for secret-shaped values, returning the first violation
 /// with safe metadata only (field, 1-based line, rule kind, keyword/prefix — never the secret).
 pub(crate) fn check_note(title: &str, body: &str, source: &str) -> Result<(), SecretViolation> {

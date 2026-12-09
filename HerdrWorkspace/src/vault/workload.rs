@@ -16,6 +16,7 @@ pub(crate) fn reserved_name(name: &str) -> bool {
         || prefixed("gdrive ")
         || prefixed("gdrive_oauth_")
         || prefixed("google_oauth_")
+        || prefixed("gmail ")
         || prefixed("google oauth ")
 }
 

@@ -37,7 +37,8 @@ use std::{
 pub(crate) const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub(crate) const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub(crate) const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
-pub(crate) const CALLBACK_PATH: &str = "/api/integrations/gdrive/oauth/callback";
+pub(crate) const CALLBACK_PATH: &str = "/api/integrations/google/oauth/callback";
+pub(crate) const LEGACY_CALLBACK_PATH: &str = "/api/integrations/gdrive/oauth/callback";
 
 pub(crate) const SCOPE_READONLY: &str =
     "https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/userinfo.email";
@@ -582,7 +583,7 @@ struct CallbackQuery {
 pub(crate) fn routes() -> Router<Workspace> {
     Router::new()
         .route("/api/integrations/gdrive/oauth/start", get(oauth_start))
-        .route(CALLBACK_PATH, get(oauth_callback))
+        .route(LEGACY_CALLBACK_PATH, get(oauth_callback))
 }
 
 fn parse_write_flag(raw: Option<&str>) -> Result<bool, ApiError> {
@@ -635,26 +636,23 @@ async fn oauth_start(
     })))
 }
 
-async fn oauth_callback(
-    State(w): State<Workspace>,
-    Query(query): Query<CallbackQuery>,
+pub(crate) fn take_pending(state: &str) -> Result<Option<PendingFlow>, ApiError> {
+    global_flows().take(state)
+}
+
+pub(crate) async fn finish_oauth_callback(
+    w: Workspace,
+    flow: PendingFlow,
+    code: Option<&str>,
+    error: Option<&str>,
 ) -> Response {
     let outcome: Result<String, String> = async {
-        if let Some(err) = query.error.filter(|e| !e.trim().is_empty()) {
+        if let Some(err) = error.filter(|e| !e.trim().is_empty()) {
             return Err(format!("Google authorization was not completed: {err}."));
         }
-        let state = query
-            .state
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Missing OAuth state parameter.".to_owned())?;
-        let code = query
-            .code
+        let code = code
             .filter(|c| !c.is_empty())
             .ok_or_else(|| "Missing OAuth authorization code.".to_owned())?;
-        let flow = global_flows()
-            .take(&state)
-            .map_err(|_| "Could not validate OAuth state.".to_owned())?
-            .ok_or_else(|| "This Google Drive sign-in link has expired or was already used. Start again from SwarmHub.".to_owned())?;
         let vault = w
             .vault
             .as_ref()
@@ -671,7 +669,7 @@ async fn oauth_callback(
             vault,
             &creds,
             flow,
-            &code,
+            code,
             &client,
             &token_url,
             &userinfo_url,
@@ -681,6 +679,37 @@ async fn oauth_callback(
     }
     .await;
 
+    render_callback_response(outcome)
+}
+
+async fn oauth_callback(
+    State(w): State<Workspace>,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
+    if let Some(err) = query.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        return render_callback_response(Err(format!(
+            "Google authorization was not completed: {err}."
+        )));
+    }
+    let Some(state) = query.state.as_deref().filter(|s| !s.is_empty()) else {
+        return render_callback_response(Err("Missing OAuth state parameter.".to_owned()));
+    };
+    let flow = match take_pending(state) {
+        Ok(Some(flow)) => flow,
+        Ok(None) => {
+            return render_callback_response(Err(
+                "This Google Drive sign-in link has expired or was already used. Start again from SwarmHub."
+                    .to_owned(),
+            ));
+        }
+        Err(_) => {
+            return render_callback_response(Err("Could not validate OAuth state.".to_owned()));
+        }
+    };
+    finish_oauth_callback(w, flow, query.code.as_deref(), query.error.as_deref()).await
+}
+
+fn render_callback_response(outcome: Result<String, String>) -> Response {
     let (status, html) = match outcome {
         Ok(email) => (
             StatusCode::OK,
@@ -726,7 +755,7 @@ mod tests {
         let ro_url = store
             .begin(
                 "client-123",
-                "http://127.0.0.1:8787/api/integrations/gdrive/oauth/callback".into(),
+                "http://127.0.0.1:8787/api/integrations/google/oauth/callback".into(),
                 "Work".into(),
                 false,
                 Some("folder_abc".into()),
@@ -763,7 +792,7 @@ mod tests {
         let rw_url = store
             .begin(
                 "client-123",
-                "http://127.0.0.1:8787/api/integrations/gdrive/oauth/callback".into(),
+                "http://127.0.0.1:8787/api/integrations/google/oauth/callback".into(),
                 "".into(),
                 true,
                 None,
@@ -819,7 +848,7 @@ mod tests {
         let url = store
             .begin(
                 "cid",
-                "http://127.0.0.1:8787/api/integrations/gdrive/oauth/callback".into(),
+                "http://127.0.0.1:8787/api/integrations/google/oauth/callback".into(),
                 "Work Drive".into(),
                 true,
                 Some("root123".into()),

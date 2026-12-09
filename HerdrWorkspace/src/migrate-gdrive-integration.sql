@@ -25,5 +25,5 @@ CREATE TABLE IF NOT EXISTS gdrive_bot_grants (
 CREATE INDEX IF NOT EXISTS gdrive_bot_grants_by_bot
     ON gdrive_bot_grants(bot_name, account_id);
 
-PRAGMA user_version = 131;
+PRAGMA user_version = 134;
 COMMIT;

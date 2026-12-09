@@ -2116,3 +2116,419 @@ fn multi_word_query_prefers_exact_lex_match_over_high_in_degree_hub() {
         "exact multi-word match must beat higher in-degree hub"
     );
 }
+
+#[test]
+fn note_events_logging_redaction_and_utf8_truncation() {
+    let p = Notes::new();
+    let now_ms = 1_700_000_000_000i64;
+    let prop_id = p.draft_body(
+        "ev-note-1",
+        "Deployment Checklist",
+        "## Overview\nSteps to deploy the staging build safely.",
+        None,
+    );
+    p.approve_at(1, prop_id, now_ms + 10).unwrap();
+
+    // Bot search, context pack, and read should all record telemetry with actor_name = "Writer".
+    let search_res = p
+        .call_at(
+            "note_search",
+            json!({"project": 1, "query": "Deployment Checklist"}),
+            now_ms + 20,
+        )
+        .unwrap();
+    assert!(!search_res["hits"].as_array().unwrap().is_empty());
+
+    let _pack = p
+        .call_at(
+            "note_context_pack",
+            json!({"project": 1, "query": "staging build"}),
+            now_ms + 30,
+        )
+        .unwrap();
+
+    let _note = p
+        .call_at(
+            "note_get",
+            json!({"project": 1, "note": prop_id}),
+            now_ms + 40,
+        )
+        .unwrap();
+
+    // Secret in search query MUST be redacted before persisting into note_events.
+    let fake_token = concat!("sk-", "proj1234567890abcdef123456");
+    let secret_query = format!("check api_key=TopSecret9876 and {fake_token}");
+    let _ = p
+        .call_at(
+            "note_search",
+            json!({"project": 1, "query": secret_query}),
+            now_ms + 50,
+        )
+        .unwrap();
+
+    // UTF-8 safe truncation to <= 256 chars with multibyte Polish + emoji characters.
+    let long_utf8 = "zażółć gęślą jaźń 🚀 ".repeat(30);
+    assert!(long_utf8.chars().count() > 256);
+    let sanitized = stats::sanitize_query_text(&long_utf8).unwrap();
+    assert_eq!(sanitized.chars().count(), 256);
+    assert!(sanitized.starts_with("zażółć gęślą jaźń 🚀"));
+
+    let db = p.history.db().unwrap();
+    let events: Vec<(String, String, Option<i64>, Option<String>, Option<String>, Option<i64>)> = {
+        let mut stmt = db
+            .prepare(
+                "SELECT event_type, actor_name, note_id, query_text, confidence, hit_count
+                 FROM note_events WHERE project = 1 ORDER BY id ASC",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+
+    // Expect: bot write (proposal), operator write (approval), search, context_pack, read, secret search.
+    assert_eq!(events.len(), 6, "events: {events:?}");
+    assert_eq!(events[0].0, "write");
+    assert_eq!(events[0].1, "Writer");
+    assert_eq!(events[0].2, Some(prop_id));
+
+    assert_eq!(events[1].0, "write");
+    assert_eq!(events[1].1, "operator");
+    assert_eq!(events[1].2, Some(prop_id));
+
+    assert_eq!(events[2].0, "search");
+    assert_eq!(events[2].1, "Writer");
+    assert_eq!(events[2].3.as_deref(), Some("Deployment Checklist"));
+    assert!(events[2].4.is_some());
+    assert!(events[2].5.unwrap_or(0) >= 1);
+
+    assert_eq!(events[3].0, "context_pack");
+    assert_eq!(events[3].1, "Writer");
+    assert_eq!(events[3].3.as_deref(), Some("staging build"));
+
+    assert_eq!(events[4].0, "read");
+    assert_eq!(events[4].1, "Writer");
+    assert_eq!(events[4].2, Some(prop_id));
+
+    let logged_secret_query = events[5].3.as_deref().unwrap_or("");
+    assert!(
+        logged_secret_query.contains("[REDACTED]"),
+        "expected [REDACTED] in logged query: {logged_secret_query}"
+    );
+    assert!(
+        !logged_secret_query.contains("TopSecret9876"),
+        "kv secret leaked into note_events: {logged_secret_query}"
+    );
+    assert!(
+        !logged_secret_query.contains(fake_token),
+        "vendor token leaked into note_events: {logged_secret_query}"
+    );
+}
+
+#[test]
+fn note_events_pruning_30d_and_row_cap_and_compact() {
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+    let now_ms = history::now();
+    let old_ms = now_ms - (35 * 86_400_000);
+
+    // Seed old and fresh events across project 1 and project 2.
+    for i in 0..4 {
+        stats::record_event(
+            &db,
+            &stats::OwnedNoteEvent {
+                project: 1,
+                event_type: "search",
+                actor_name: "Writer".into(),
+                note_id: None,
+                query_text: Some(format!("old query {i}")),
+                confidence: Some("weak".into()),
+                hit_count: Some(0),
+                latency_ms: Some(5),
+                created_ms: old_ms + i,
+            },
+        )
+        .unwrap();
+    }
+    for i in 0..10 {
+        stats::record_event(
+            &db,
+            &stats::OwnedNoteEvent {
+                project: 1,
+                event_type: "read",
+                actor_name: "Writer".into(),
+                note_id: Some(1),
+                query_text: None,
+                confidence: None,
+                hit_count: None,
+                latency_ms: Some(2),
+                created_ms: now_ms - 10_000 + i * 100,
+            },
+        )
+        .unwrap();
+    }
+    stats::record_event(
+        &db,
+        &stats::OwnedNoteEvent {
+            project: 2,
+            event_type: "read",
+            actor_name: "OtherBot".into(),
+            note_id: Some(99),
+            query_text: None,
+            confidence: None,
+            hit_count: None,
+            latency_ms: Some(1),
+            created_ms: old_ms,
+        },
+    )
+    .unwrap();
+
+    // Compact on project 1 prunes project 1's >30d events without touching project 2.
+    let compact_receipt = compact_archived_notes(&db, 1, None, false).unwrap();
+    assert_eq!(compact_receipt["pruned_events"], 4);
+
+    let p1_count: i64 = db
+        .query_row("SELECT count(*) FROM note_events WHERE project = 1", [], |r| r.get(0))
+        .unwrap();
+    let p2_count: i64 = db
+        .query_row("SELECT count(*) FROM note_events WHERE project = 2", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(p1_count, 10);
+    assert_eq!(p2_count, 1, "pruning project 1 must never delete project 2 events");
+
+    // Row-cap pruning keeps only the newest 4 rows for project 1.
+    let capped = stats::prune_events(&db, 1, now_ms, stats::EVENT_RETENTION_MS, 4).unwrap();
+    assert_eq!(capped, 6);
+    let remaining: Vec<i64> = {
+        let mut stmt = db
+            .prepare("SELECT created_ms FROM note_events WHERE project = 1 ORDER BY created_ms ASC")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(remaining.len(), 4);
+    assert_eq!(remaining[0], now_ms - 10_000 + 600);
+    assert_eq!(remaining[3], now_ms - 10_000 + 900);
+}
+
+#[test]
+fn note_stats_kpis_activity_weak_queries_hubs_graph_and_project_isolation() {
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+    let personal_project_id: i64 = 900_000_001;
+    db.execute(
+        "INSERT INTO projects(id,name,machine,folder,created_ms) VALUES(?1,'Personal','local','/personal',0)",
+        [personal_project_id],
+    )
+    .unwrap();
+
+    let now_ms = 1_750_000_000_000i64;
+    let day_ms = 86_400_000i64;
+
+    // Seed project 1 with 3 active notes (with wikilinks) + 1 archived note.
+    let items = vec![
+        BulkImportItem {
+            key: "hub".into(),
+            title: "Architecture Hub".into(),
+            body: "Overview linking to [[Service Alpha]] and [[Service Beta]].".into(),
+            source: "wiki/projects/hub.md".into(),
+            provenance: Some(test_prov("wiki/projects/hub.md")),
+        },
+        BulkImportItem {
+            key: "alpha".into(),
+            title: "Service Alpha".into(),
+            body: "Depends on [[Architecture Hub]].".into(),
+            source: "wiki/services/alpha.md".into(),
+            provenance: Some(test_prov("wiki/services/alpha.md")),
+        },
+        BulkImportItem {
+            key: "beta".into(),
+            title: "Service Beta".into(),
+            body: "Reports back to [[Architecture Hub]].".into(),
+            source: "wiki/services/beta.md".into(),
+            provenance: Some(test_prov("wiki/services/beta.md")),
+        },
+        BulkImportItem {
+            key: "retired".into(),
+            title: "Retired Spec".into(),
+            body: "Legacy spec.".into(),
+            source: "wiki/archive/retired.md".into(),
+            provenance: Some(test_prov("wiki/archive/retired.md")),
+        },
+    ];
+    let (_, p1_props) = bulk_import(&db, 1, &items, now_ms - 2 * day_ms)
+        .unwrap()
+        .unwrap();
+    let hub_id = p1_props[0];
+    let alpha_id = p1_props[1];
+    let retired_id = p1_props[3];
+    archive_note(&db, 1, retired_id, true, now_ms - day_ms)
+        .unwrap()
+        .unwrap();
+    links::rebuild_project_links(&db, 1).unwrap();
+
+    // Embed 2 of the 3 active notes in project 1 with the configured model.
+    let model = embedder::configured_model_name();
+    seed_chunk_vectors(&db, 1, hub_id, &model, |_| vec![1.0, 0.0, 0.0, 0.0]);
+    seed_chunk_vectors(&db, 1, alpha_id, &model, |_| vec![0.0, 1.0, 0.0, 0.0]);
+
+    // Seed project 1 events across 24h and 3-day window.
+    let p1_events = [
+        ("write", "BotA", Some(hub_id), None, None, None, 12, now_ms - 1_000),
+        ("read", "BotA", Some(hub_id), None, None, None, 4, now_ms - 2_000),
+        ("read", "BotB", Some(hub_id), None, None, None, 5, now_ms - 3_000),
+        ("read", "BotB", Some(alpha_id), None, None, None, 6, now_ms - 3 * day_ms),
+        ("search", "BotA", None, Some("architecture"), Some("strong"), Some(3), 18, now_ms - 4_000),
+        ("search", "BotB", None, Some("missing topic"), Some("weak"), Some(0), 22, now_ms - 5_000),
+        ("context_pack", "BotB", None, Some("another miss"), Some("weak"), Some(0), 30, now_ms - 2 * day_ms),
+        // Empty browse query must not appear in weak_queries.
+        ("search", "operator", None, Some(""), Some("weak"), Some(0), 3, now_ms - 6_000),
+    ];
+    for (et, actor, nid, q, conf, hits, lat, ts) in p1_events {
+        stats::record_event(
+            &db,
+            &stats::OwnedNoteEvent {
+                project: 1,
+                event_type: et,
+                actor_name: actor.into(),
+                note_id: nid,
+                query_text: q.map(str::to_owned),
+                confidence: conf.map(str::to_owned),
+                hit_count: hits,
+                latency_ms: Some(lat),
+                created_ms: ts,
+            },
+        )
+        .unwrap();
+    }
+
+    // Seed isolated high-ID personal project with its own note & event.
+    let (_, personal_props) = bulk_import(
+        &db,
+        personal_project_id,
+        &[BulkImportItem {
+            key: "priv".into(),
+            title: "Private Journal".into(),
+            body: "Strictly personal note.".into(),
+            source: "private/journal.md".into(),
+            provenance: Some(test_prov("private/journal.md")),
+        }],
+        now_ms - 1_000,
+    )
+    .unwrap()
+    .unwrap();
+    stats::record_event(
+        &db,
+        &stats::OwnedNoteEvent {
+            project: personal_project_id,
+            event_type: "search",
+            actor_name: "PersonalActor".into(),
+            note_id: None,
+            query_text: Some("private secret query".into()),
+            confidence: Some("weak".into()),
+            hit_count: Some(0),
+            latency_ms: Some(7),
+            created_ms: now_ms - 500,
+        },
+    )
+    .unwrap();
+    stats::record_event(
+        &db,
+        &stats::OwnedNoteEvent {
+            project: personal_project_id,
+            event_type: "read",
+            actor_name: "PersonalActor".into(),
+            note_id: Some(personal_props[0]),
+            query_text: None,
+            confidence: None,
+            hit_count: None,
+            latency_ms: Some(2),
+            created_ms: now_ms - 400,
+        },
+    )
+    .unwrap();
+
+    // Verify project 1 stats.
+    let s1 = stats::project_stats(&db, 1, 7, now_ms).unwrap();
+    assert_eq!(s1["project_id"], 1);
+    assert_eq!(s1["days"], 7);
+    assert_eq!(s1["active_notes"], 3);
+    assert_eq!(s1["archived_notes"], 1);
+    assert_eq!(s1["total_notes"], 4);
+    assert_eq!(s1["embedded_notes"], 2);
+    assert!(s1["embedded_chunks"].as_i64().unwrap() >= 2);
+    assert_eq!(s1["bge_m3_coverage_pct"], 66.7);
+    assert_eq!(s1["vector_coverage_pct"], 66.7);
+    assert!(s1["dbstat_total_mib"].as_f64().unwrap() >= 0.0);
+    assert!(s1["dbstat_tables"].is_array());
+
+    assert_eq!(s1["writes_24h"], 1);
+    assert_eq!(s1["reads_24h"], 2);
+    assert_eq!(s1["searches_24h"], 3); // architecture + missing topic + empty browse
+    assert_eq!(s1["writes_window"], 1);
+    assert_eq!(s1["reads_window"], 3);
+    assert_eq!(s1["searches_window"], 4);
+
+    // Top read notes: Architecture Hub (2 reads) before Service Alpha (1 read).
+    let top_reads = s1["top_read_notes"].as_array().unwrap();
+    assert_eq!(top_reads.len(), 2);
+    assert_eq!(top_reads[0]["note_id"], hub_id);
+    assert_eq!(top_reads[0]["title"], "Architecture Hub");
+    assert_eq!(top_reads[0]["read_count"], 2);
+    assert_eq!(top_reads[1]["note_id"], alpha_id);
+    assert_eq!(top_reads[1]["read_count"], 1);
+
+    // Weak queries: exactly the 2 non-empty weak/0-hit queries (never personal project's query!).
+    let weak = s1["weak_queries"].as_array().unwrap();
+    assert_eq!(weak.len(), 2);
+    assert_eq!(weak[0]["query_text"], "missing topic");
+    assert_eq!(weak[1]["query_text"], "another miss");
+
+    // Wikilink hubs & graph: Architecture Hub has 2 inbound + 2 outbound = degree 4.
+    let hubs = s1["top_hubs"].as_array().unwrap();
+    assert_eq!(hubs[0]["note_id"], hub_id);
+    assert_eq!(hubs[0]["title"], "Architecture Hub");
+    assert_eq!(hubs[0]["inbound_links"], 2);
+    assert_eq!(hubs[0]["outbound_links"], 2);
+    assert_eq!(hubs[0]["total_degree"], 4);
+
+    let g_nodes = s1["graph"]["nodes"].as_array().unwrap();
+    let g_edges = s1["graph"]["edges"].as_array().unwrap();
+    assert_eq!(g_nodes.len(), 3);
+    assert_eq!(g_edges.len(), 4);
+    assert_eq!(g_nodes[0]["folder"], "wiki/projects");
+
+    // Strict isolation: project 1 must contain ZERO personal project data.
+    let s1_str = s1.to_string();
+    assert!(!s1_str.contains("PersonalActor"));
+    assert!(!s1_str.contains("Private Journal"));
+    assert!(!s1_str.contains("private secret query"));
+
+    // Personal project sees ONLY its own counts and events, and zero project 1 data.
+    let sp = stats::project_stats(&db, personal_project_id, 7, now_ms).unwrap();
+    assert_eq!(sp["project_id"], personal_project_id);
+    assert_eq!(sp["active_notes"], 1);
+    assert_eq!(sp["reads_24h"], 1);
+    assert_eq!(sp["searches_24h"], 1);
+    assert_eq!(sp["writes_24h"], 0);
+    let sp_str = sp.to_string();
+    assert!(!sp_str.contains("Architecture Hub"));
+    assert!(!sp_str.contains("BotA"));
+    assert!(!sp_str.contains("missing topic"));
+
+    // Days clamping (1..=90).
+    assert_eq!(stats::project_stats(&db, 1, 0, now_ms).unwrap()["days"], 1);
+    assert_eq!(stats::project_stats(&db, 1, 999, now_ms).unwrap()["days"], 90);
+}

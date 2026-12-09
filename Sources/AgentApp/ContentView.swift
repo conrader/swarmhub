@@ -151,6 +151,13 @@ struct ContentView: View {
             if let notice = store.connectionNotice { ConnectionNoticeBar(text: notice) { store.dismissError() }.layoutPriority(1) }
         }
         .ignoresSafeArea(.container, edges: .top)
+        .overlay {
+            if let expanded = store.expandedBrowserBox {
+                BrowserBoxExpandedOverlay(request: expanded)
+                    .id(expanded.id)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
         .preferredColorScheme(store.workspaceSelection.hasSampleBot ? (previewColorScheme ?? workspaceColorScheme) : workspaceColorScheme)
         .environment(\.timeZone, store.workspaceSelection.displayZone)
         .environment(\.appStoreRef, store.storeRef)

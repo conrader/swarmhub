@@ -29,6 +29,8 @@ import AppKit
     var browserBoxHolderReads: [String: Date] = [:]
     /// Bots whose Browser Box window is open: their Desktop tab leaves the screen's one connection to the window.
     @Published var browserBoxWindows: Set<UUID> = []
+    /// The Browser Box currently expanded as a full-window overlay in the main SwarmHub window.
+    @Published var expandedBrowserBox: BrowserBoxWindowRequest?
     /// Window groups share chat selection. A headless store has no attached workspace.
     var focusedWorkspaceWindows: Set<UUID>?
     let workspaceSelection = WorkspaceSelection()

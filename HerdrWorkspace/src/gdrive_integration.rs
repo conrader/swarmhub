@@ -2584,6 +2584,10 @@ mod tests {
         assert!(!list_raw.contains("vault_token_key"));
         assert!(!list_raw.contains("1//refresh-acc_http_1"));
         let list_json: Value = serde_json::from_str(&list_raw).unwrap();
+        assert_eq!(
+            list_json["redirect_uri"],
+            format!("http://127.0.0.1:{port}/api/integrations/google/oauth/callback")
+        );
         assert_eq!(list_json["accounts"].as_array().unwrap().len(), 1);
         assert_eq!(list_json["accounts"][0]["email"], "ops@example.com");
 
@@ -2772,6 +2776,147 @@ mod tests {
             .unwrap();
         assert_eq!(row_count, 1);
         assert_eq!(bot_grant_for(&db, "acc_case", "PLANNER").unwrap(), "read_write");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shared_google_oauth_callback_dispatches_to_gmail_or_gdrive() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        vault
+            .put_connector(
+                &history,
+                "google oauth client",
+                r#"{"client_id":"shared-cid","client_secret":"shared-secret"}"#.into(),
+            )
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "test-bearer-token-shared-cb".to_owned();
+        let w = Workspace {
+            core: crate::core::Core(temp.path().join("core.sock")),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: Some(vault),
+            slack: None,
+            browser_boxes: Default::default(),
+            port,
+            token: token.clone(),
+        };
+        let app = crate::workspace_router(w);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let expected_redirect = format!("{base}/api/integrations/google/oauth/callback");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1. Both gdrive and gmail start endpoints advertise the single shared redirect URI.
+        let gdrive_start: Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/api/integrations/gdrive/oauth/start?label=Docs&write=0"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(gdrive_start["redirect_uri"], expected_redirect);
+        let gdrive_url = reqwest::Url::parse(gdrive_start["url"].as_str().unwrap()).unwrap();
+        let gdrive_state = gdrive_url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+
+        let gmail_start: Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/api/integrations/gmail/oauth/start?label=Mail&send=0"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(gmail_start["redirect_uri"], expected_redirect);
+        let gmail_url = reqwest::Url::parse(gmail_start["url"].as_str().unwrap()).unwrap();
+        let gmail_state = gmail_url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+
+        // 2. Shared callback dispatches Gmail state -> Gmail handler (303 -> /gmail/oauth/incomplete).
+        let gmail_cb = client
+            .get(format!("{expected_redirect}?state={gmail_state}&error=access_denied"))
+            .send()
+            .await
+            .unwrap();
+        assert!(gmail_cb.status().is_redirection());
+        assert_eq!(
+            gmail_cb.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/gmail/oauth/incomplete")
+        );
+        assert_eq!(
+            gmail_cb.headers().get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+
+        // 3. Shared callback dispatches Google Drive state -> Google Drive handler (200 HTML).
+        let gdrive_cb = client
+            .get(format!("{expected_redirect}?state={gdrive_state}&error=access_denied"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gdrive_cb.status(), StatusCode::OK);
+        assert_eq!(
+            gdrive_cb.headers().get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let gdrive_html = gdrive_cb.text().await.unwrap();
+        assert!(gdrive_html.contains("Google Drive connection incomplete"));
+
+        // 4. Unknown/replayed state hits generic no-referrer fallback.
+        let unknown_cb = client
+            .get(format!("{expected_redirect}?state={gdrive_state}&code=replay"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown_cb.status(), StatusCode::OK);
+        assert_eq!(
+            unknown_cb.headers().get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let unknown_html = unknown_cb.text().await.unwrap();
+        assert!(unknown_html.contains("Google sign-in incomplete"));
 
         server.abort();
     }

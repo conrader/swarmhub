@@ -369,7 +369,11 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 name: required_str(args, "name")?.to_owned(),
             });
         }
-        _ => {}
+        _ => {
+            if let Some(ask) = crate::gmail_integration::parse_mcp_call(name, args)? {
+                return Ok(Action::Gmail(ask));
+            }
+        }
     }
     let ask = match name {
         "note_search" | "note_get" | "note_propose" | "note_list" | "note_delta"
@@ -1302,6 +1306,7 @@ fn tool_definitions() -> Value {
     ]);
     tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
     tools.as_array_mut().unwrap().extend(crate::gdrive_integration::tool_definitions());
+    tools.as_array_mut().unwrap().extend(crate::gmail_integration::mcp_definitions());
     tools
 }
 
@@ -1432,7 +1437,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 55);
+        assert_eq!(tools.len(), 59);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "gdrive_list",
@@ -1440,6 +1445,10 @@ mod tests {
             "gdrive_read",
             "gdrive_create_file",
             "gdrive_create_folder",
+            "gmail_search",
+            "gmail_read",
+            "gmail_thread",
+            "gmail_wait_code",
             "note_search",
             "note_get",
             "note_propose",

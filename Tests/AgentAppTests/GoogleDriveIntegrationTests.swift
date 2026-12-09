@@ -7,7 +7,7 @@ import Testing
     {
       "oauth_configured": true,
       "vault_configured": true,
-      "redirect_uri": "http://127.0.0.1:8787/api/integrations/gdrive/oauth/callback",
+      "redirect_uri": "http://127.0.0.1:8787/api/integrations/google/oauth/callback",
       "bots": [
         { "id": "b1", "name": "ops_bot" },
         { "id": "b2", "name": "Planner" }
@@ -35,6 +35,7 @@ import Testing
     let decoded = try JSONDecoder().decode(GDriveAccountsResponse.self, from: Data(payload.utf8))
     #expect(decoded.oauthConfigured)
     #expect(decoded.vaultConfigured)
+    #expect(decoded.redirectUri == "http://127.0.0.1:8787/api/integrations/google/oauth/callback")
     #expect(decoded.accounts.count == 1)
     let account = try #require(decoded.accounts.first)
     #expect(account.email == "team@example.com")

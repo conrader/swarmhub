@@ -6,7 +6,7 @@ import Testing
 
 @Test @MainActor func everySettingHasOneHomeInOnePane() {
     // One Settings: General is what most people open it for, and each other pane is one thing. No "Advanced" behind it.
-    #expect(SettingsLayout.Pane.allCases == [.general, .servers, .fleetNotes, .integrations, .vault, .updates, .whatsNew, .about])
+    #expect(SettingsLayout.Pane.allCases == [.general, .servers, .fleetNotes, .vault, .integrations, .updates, .whatsNew, .about])
     #expect(HerdrSettingsSection.Part.allCases == [.connection, .ais, .helpers, .skills, .projects])
     #expect(SettingsLayout.home(of: "servers.ais") == .servers && SettingsLayout.home(of: "ais.localPrograms") == nil)
     #expect(SettingsLayout.path(.servers, HerdrSettingsSection.Part.ais.rawValue) == "Settings → Servers → AIs")
@@ -21,6 +21,8 @@ import Testing
         "servers.helpers.defaultModels", "servers.helpers.fallbackModels", "servers.helpers.quietPeriod",
     ])
     #expect(SettingsLayout.ids(in: .fleetNotes) == ["fleetNotes.notes"])
+    #expect(SettingsLayout.ids(in: .integrations) == ["integrations.gmail", "integrations.gdrive"])
+    #expect(SettingsLayout.path(.integrations) == "Settings → Integrations")
     for pane in SettingsLayout.Pane.allCases { #expect(!SettingsLayout.ids(in: pane).isEmpty, "\(pane.rawValue) is reachable and not empty") }
     #expect(SettingsLayout.home(of: "servers.herdr") == .servers && SettingsLayout.home(of: "servers.projects") == .servers && SettingsLayout.home(of: "servers.grokBot") == .servers)
     #expect(Set(SettingsLayout.entries.map(\.id)).count == SettingsLayout.entries.count, "every control has exactly one home")
@@ -62,4 +64,50 @@ private final class AttributesOnlyKeyStore: KeyStore, @unchecked Sendable {
     #expect(!notes.contains { $0.id == "0.8.17" }) // Superseded before publication.
     #expect(notes.map(\.version) == notes.map(\.version).sorted(by: >))
     #expect(notes.allSatisfy { !$0.body.isEmpty })
+}
+
+@Test func herdrGmailListingDecodesBackendPayload() throws {
+    let payload = Data("""
+    {
+      "oauth_configured": true,
+      "vault_configured": true,
+      "oauth_vault_key": "google oauth client",
+      "redirect_uri": "http://127.0.0.1:8787/api/integrations/google/oauth/callback",
+      "accounts": [
+        {
+          "id": "acc01",
+          "email": "ops@example.com",
+          "label": "Ops",
+          "scopes": "read_send",
+          "can_send": true,
+          "enabled": true,
+          "last_history_id": "12345",
+          "last_sync_ms": 1700000000000,
+          "last_error": null,
+          "created_ms": 1700000000000,
+          "updated_ms": 1700000000000,
+          "grants": [
+            { "bot_name": "Chief", "access": "read_draft" },
+            { "bot_name": "Scout", "access": "read" }
+          ]
+        }
+      ]
+    }
+    """.utf8)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let listing = try decoder.decode(HerdrGmail.Listing.self, from: payload)
+    #expect(listing.oauthConfigured)
+    #expect(listing.vaultConfigured)
+    #expect(listing.oauthVaultKey == "google oauth client")
+    #expect(listing.redirectUri == "http://127.0.0.1:8787/api/integrations/google/oauth/callback")
+    #expect(listing.accounts.count == 1)
+    let account = listing.accounts[0]
+    #expect(account.email == "ops@example.com")
+    #expect(account.scopeBadge == "Read + Send")
+    #expect(account.access(for: "chief") == .readDraft)
+    #expect(account.access(for: "Scout") == .read)
+    #expect(account.access(for: "Other") == .none)
+    #expect((try? HerdrGmail.validatedAccountId("acc_01-ok")) == "acc_01-ok")
+    #expect((try? HerdrGmail.validatedAccountId("../bad")) == nil)
 }
