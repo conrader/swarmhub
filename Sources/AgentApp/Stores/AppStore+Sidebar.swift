@@ -59,6 +59,9 @@ extension AppStore {
     func openAndFocusComposer(_ helper: HerdrHelperSelection, of bot: Bot) {
         let window = NSApp?.keyWindow
         let leaving = openHerdrHelper == helper ? nil : window?.firstResponder as? NSTextView
+        if let leaving, let window, window.firstResponder === leaving {
+            window.makeFirstResponder(nil)
+        }
         open(bot, helper: helper, revealInSidebar: false)
         composerFocus = nil
         helperComposerFocus = steeringTarget(helper, of: bot)?.id
@@ -72,6 +75,9 @@ extension AppStore {
         let window = NSApp?.keyWindow
         let switching = openHerdrHelper != nil || openConversation?.id != chat.id
         let leaving = switching ? window?.firstResponder as? NSTextView : nil
+        if let leaving, let window, window.firstResponder === leaving {
+            window.makeFirstResponder(nil)
+        }
         if helperComposerFocus != nil { helperComposerFocus = nil }
         open(chat)
         if case .bot(let bot) = chat, bot.isReadOnlyArchive {
@@ -79,7 +85,7 @@ extension AppStore {
             if composerFocus != nil { composerFocus = nil }
         } else {
             let id = chat.id
-            if composerFocus != id { composerFocus = id }
+            composerFocus = id
             composerKeyboard.begin(in: window, leavingEditor: leaving) { [weak self] in self?.openConversation?.id == id && self?.openHerdrHelper == nil }
         }
     }

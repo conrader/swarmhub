@@ -244,9 +244,16 @@ struct ComposerView: View {
         ComposerHostActiveObserver(activeBox: activeBox, envHostActive: envHostActive) { active in
             if active {
                 installEditorMonitor()
+                if wantsFocus {
+                    requestEditorFocus()
+                    DispatchQueue.main.async {
+                        if wantsFocus { tookFocus() }
+                    }
+                }
             } else {
                 focused = false
                 removeEditorMonitor()
+                if wantsFocus { tookFocus() }
             }
         }
     }
@@ -306,6 +313,11 @@ struct ComposerView: View {
                         }
                     }
                     .padding(.vertical, ComposerMetrics.textInset - ComposerMetrics.editorInset)
+                    .background {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { requestEditorFocus() }
+                    }
                     .onChange(of: wantsFocus, initial: true) { _, requested in
                         if requested { requestEditorFocus() }
                     }
@@ -559,6 +571,97 @@ private struct ComposerHostActiveObserver: View {
     }
 }
 
+/// Scoped `NSTextView` lookup for `ComposerEditorFocusBridge` that never crosses `NSHostingView`,
+/// `PoolableHostingView`, or `WarmPoolContainerNSView` boundaries and ignores hidden views.
+@MainActor enum ComposerFocusBridgeLookup {
+    static func isHostingBoundary(_ view: NSView) -> Bool {
+        view is PoolableHostingView || String(describing: type(of: view)).hasPrefix("NSHostingView<")
+    }
+
+    static func hostingBoundary(for view: NSView) -> NSView? {
+        var current: NSView? = view
+        while let node = current {
+            if node is WarmPoolContainerNSView { return nil }
+            if isHostingBoundary(node) { return node }
+            current = node.superview
+        }
+        return nil
+    }
+
+    static func isView(_ candidate: NSView, insideSameHostingBoundaryAs anchor: NSView) -> Bool {
+        if let anchorBoundary = hostingBoundary(for: anchor) {
+            return candidate.isDescendant(of: anchorBoundary)
+                && hostingBoundary(for: candidate) === anchorBoundary
+        }
+        var current: NSView? = candidate
+        while let node = current {
+            if node is WarmPoolContainerNSView || isHostingBoundary(node) { return false }
+            if node === anchor || anchor.isDescendant(of: node) { return true }
+            current = node.superview
+        }
+        return false
+    }
+
+    static func isValidCachedTextView(_ tv: NSTextView, for bridge: NSView) -> Bool {
+        guard let bridgeWindow = bridge.window,
+              tv.window === bridgeWindow,
+              tv.isEditable,
+              !tv.isFieldEditor,
+              !tv.isHiddenOrHasHiddenAncestor else {
+            return false
+        }
+        return isView(tv, insideSameHostingBoundaryAs: bridge)
+    }
+
+    static func findTextView(for bridge: NSView) -> NSTextView? {
+        guard bridge.window != nil, !bridge.isHiddenOrHasHiddenAncestor else { return nil }
+        var ancestor = bridge.superview
+        for _ in 0..<6 {
+            guard let current = ancestor else { break }
+            if current is WarmPoolContainerNSView { break }
+            if !current.isHidden, let tv = matchingEditableTextView(in: current, near: bridge) {
+                return tv
+            }
+            if isHostingBoundary(current) { break }
+            ancestor = current.superview
+        }
+        return nil
+    }
+
+    private static func matchingEditableTextView(in root: NSView, near bridge: NSView) -> NSTextView? {
+        var candidates: [NSTextView] = []
+        collectEditableTextViews(in: root, root: root, into: &candidates)
+        guard !candidates.isEmpty else { return nil }
+        if candidates.count == 1 { return candidates[0] }
+        let bridgeRect = bridge.convert(bridge.bounds, to: root)
+        if !bridgeRect.isEmpty {
+            if let overlapping = candidates.first(where: { tv in
+                let tvRect = (tv.enclosingScrollView ?? tv).convert((tv.enclosingScrollView ?? tv).bounds, to: root)
+                return tvRect.intersects(bridgeRect)
+            }) {
+                return overlapping
+            }
+        }
+        return candidates.last
+    }
+
+    private static func collectEditableTextViews(in node: NSView, root: NSView, into result: inout [NSTextView]) {
+        guard !node.isHidden, node.alphaValue > 0.01 else { return }
+        if node !== root, (node is WarmPoolContainerNSView || isHostingBoundary(node)) { return }
+        if let tv = node as? NSTextView,
+           tv.isEditable,
+           !tv.isFieldEditor,
+           tv.window != nil,
+           !tv.isHiddenOrHasHiddenAncestor {
+            result.append(tv)
+            return
+        }
+        for subview in node.subviews {
+            collectEditableTextViews(in: subview, root: root, into: &result)
+        }
+    }
+}
+
 /// Manages AppKit first-responder focus for `TextEditor` directly without SwiftUI `@FocusState`,
 /// preventing SwiftUI AttributeGraph focus cycles across pooled `NSHostingView`s and `NavigationSplitView`.
 private struct ComposerEditorFocusBridge: NSViewRepresentable {
@@ -606,6 +709,7 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
                         }
                     }
                 } else {
+                    resolvedTextView = nil
                     reportFocused(false)
                 }
             }
@@ -616,28 +720,39 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
 
         func update(focusRequestToken: Int, isHostActive: Bool, onFocusChange: @escaping (Bool) -> Void) {
             self.onFocusChange = onFocusChange
-            let becameInactive = lastHostActive && !isHostActive
+            let wasHostActive = lastHostActive
+            let becameInactive = wasHostActive && !isHostActive
+            let becameActive = !wasHostActive && isHostActive
             lastHostActive = isHostActive
 
             if focusRequestToken != lastFocusToken {
                 lastFocusToken = focusRequestToken
-                if isHostActive {
-                    pendingFocusRequest = true
-                }
+                pendingFocusRequest = true
             }
 
             if becameInactive {
                 pendingFocusRequest = false
-                if let tv = findTextView(), let window = tv.window, window.firstResponder === tv {
-                    Task { @MainActor [weak window, weak tv] in
-                        if let window, let tv, window.firstResponder === tv {
-                            window.makeFirstResponder(nil)
-                        }
+                if let bridge = bridgeView,
+                   let window = bridge.window,
+                   let responder = window.firstResponder as? NSView,
+                   responder !== window,
+                   ComposerFocusBridgeLookup.isView(responder, insideSameHostingBoundaryAs: bridge),
+                   (responder === resolvedTextView || ((responder as? NSTextView)?.isEditable == true && (responder as? NSTextView)?.isFieldEditor == false)) {
+                    Task { @MainActor [weak self, weak window, weak responder] in
+                        guard let self, !self.lastHostActive,
+                              let window, let responder,
+                              window.firstResponder === responder else { return }
+                        window.makeFirstResponder(nil)
                     }
                 }
                 reportFocused(false)
-            } else if pendingFocusRequest, isHostActive, bridgeView?.window != nil {
-                scheduleMakeFirstResponder()
+            } else if isHostActive {
+                if becameActive, let window = bridgeView?.window {
+                    syncFocusedState(in: window)
+                }
+                if pendingFocusRequest, bridgeView?.window != nil {
+                    scheduleMakeFirstResponder()
+                }
             }
         }
 
@@ -656,16 +771,16 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.focusScheduled = false
-                self.attemptFocus(allowRetry: true)
+                self.attemptFocus(retriesRemaining: 3)
             }
         }
 
-        private func attemptFocus(allowRetry: Bool) {
+        private func attemptFocus(retriesRemaining: Int) {
             guard pendingFocusRequest, lastHostActive, let window = bridgeView?.window else { return }
-            guard let tv = findTextView() else {
-                if allowRetry {
+            guard let tv = findTextView(), tv.acceptsFirstResponder else {
+                if retriesRemaining > 0 {
                     DispatchQueue.main.async { [weak self] in
-                        self?.attemptFocus(allowRetry: false)
+                        self?.attemptFocus(retriesRemaining: retriesRemaining - 1)
                     }
                 }
                 return
@@ -678,11 +793,11 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
         }
 
         private func syncFocusedState(in window: NSWindow) {
-            guard let tv = findTextView() else {
+            guard lastHostActive, let tv = findTextView() else {
                 reportFocused(false)
                 return
             }
-            reportFocused(lastHostActive && window.firstResponder === tv)
+            reportFocused(window.firstResponder === tv)
         }
 
         private func reportFocused(_ next: Bool) {
@@ -695,31 +810,16 @@ private struct ComposerEditorFocusBridge: NSViewRepresentable {
         }
 
         private func findTextView() -> NSTextView? {
-            if let tv = resolvedTextView, tv.window != nil || tv.superview != nil {
+            guard let bridge = bridgeView else { return nil }
+            if let tv = resolvedTextView, ComposerFocusBridgeLookup.isValidCachedTextView(tv, for: bridge) {
                 return tv
             }
-            var ancestor = bridgeView?.superview
-            for _ in 0..<6 {
-                guard let current = ancestor else { break }
-                if let tv = firstEditableTextView(in: current) {
-                    resolvedTextView = tv
-                    return tv
-                }
-                ancestor = current.superview
+            resolvedTextView = nil
+            guard let found = ComposerFocusBridgeLookup.findTextView(for: bridge) else {
+                return nil
             }
-            return nil
-        }
-
-        private func firstEditableTextView(in root: NSView) -> NSTextView? {
-            if let tv = root as? NSTextView, tv.isEditable, !tv.isFieldEditor {
-                return tv
-            }
-            for subview in root.subviews {
-                if let found = firstEditableTextView(in: subview) {
-                    return found
-                }
-            }
-            return nil
+            resolvedTextView = found
+            return found
         }
     }
 
