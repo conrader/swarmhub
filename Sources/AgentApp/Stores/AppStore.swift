@@ -89,16 +89,126 @@ import AppKit
     }
     enum CompactPane { case sidebar, details }
     @Published var compactPane: CompactPane?
+    /// Bumped when the inspector is logically presented (`showInfo == true`) but visually collapsed/zero-width
+    /// inside `RightColumn`'s `NSSplitView`, so `RightColumn` restores it instead of treating a Details click as a close.
+    @Published var inspectorRestoreGeneration = 0
+    /// Observed live width and collapsed state of the inspector pane (non-published to avoid layout feedback loops).
+    var lastObservedInspectorWidth: CGFloat = 0
+    var isInspectorCollapsedInSplit = false
 
     func revealDetails(at width: CGFloat? = nil) {
-        if let width = width ?? NSApp?.keyWindow?.contentView?.bounds.width, ChromeMetrics.usesCompactPanes(at: width) {
+        if let width = width ?? activeWorkspaceWindowWidth(), ChromeMetrics.usesCompactPanes(at: width) {
             compactPane = .details
-        } else { showInfo = true }
+        } else {
+            showInfo = true
+            if isInspectorCollapsedInSplit {
+                inspectorRestoreGeneration &+= 1
+            }
+        }
     }
 
     func showsInfo(at width: CGFloat) -> Bool {
         if ChromeMetrics.usesCompactPanes(at: width) { return compactPane == .details }
         return inspectorVisibilityChoice ?? ChromeMetrics.showsInspectorByDefault(at: width)
+    }
+
+    private func activeWorkspaceWindowWidth() -> CGFloat? {
+        guard let app = NSApp else { return nil }
+        if let key = app.keyWindow, key.title == AppConstants.name, let width = key.contentView?.bounds.width, width > 0 {
+            return width
+        }
+        if let main = app.mainWindow, main.title == AppConstants.name, let width = main.contentView?.bounds.width, width > 0 {
+            return width
+        }
+        if let width = app.keyWindow?.contentView?.bounds.width, width > 0 {
+            return width
+        }
+        return nil
+    }
+
+    /// Single source of truth for toggling Details from any chrome button, header title, or menu command.
+    /// Always consults live window width when available (preventing stale warm-pool environment closures from
+    /// issuing no-op toggles) and recovers a collapsed/zero-width `NSSplitView` inspector pane instead of closing it.
+    func toggleDetails(
+        source: String,
+        windowWidth: CGFloat? = nil,
+        fallbackCompact: Bool? = nil,
+        fallbackVisible: Bool? = nil,
+        bot: Bot? = nil,
+        diagnostics: UIClickDiagnostics = .shared
+    ) {
+        let effectiveWidth = windowWidth ?? activeWorkspaceWindowWidth()
+        let isCompact = effectiveWidth.map(ChromeMetrics.usesCompactPanes) ?? fallbackCompact ?? false
+        let beforeVisible = effectiveWidth.map { showsInfo(at: $0) } ?? fallbackVisible ?? (isCompact ? compactPane == .details : showInfo)
+        let staleEnvMismatch = (fallbackCompact != nil && fallbackCompact != isCompact)
+            || (fallbackVisible != nil && fallbackVisible != beforeVisible)
+
+        let targetBot = bot ?? workspaceSelection.untrackedSelectedBot
+        var note: String?
+
+        if !isCompact && beforeVisible && isInspectorCollapsedInSplit {
+            // Inspector was logically visible but collapsed to zero width in the split view: restore it visibly.
+            showInfo = true
+            isInspectorCollapsedInSplit = false
+            inspectorRestoreGeneration &+= 1
+            note = "restored_collapsed_inspector"
+        } else if isCompact {
+            compactPane = beforeVisible ? nil : .details
+        } else {
+            showInfo = !beforeVisible
+        }
+
+        let afterVisible = effectiveWidth.map { showsInfo(at: $0) } ?? (isCompact ? compactPane == .details : showInfo)
+        diagnostics.recordChromeAction(
+            action: "toggle_details",
+            source: source,
+            botID: targetBot?.id,
+            botName: targetBot?.name,
+            beforeVisible: beforeVisible,
+            afterVisible: afterVisible,
+            showInfo: showInfo,
+            compact: isCompact,
+            compactPane: compactPane.map { $0 == .sidebar ? "sidebar" : "details" } ?? "none",
+            windowWidth: effectiveWidth,
+            inspectorWidth: lastObservedInspectorWidth,
+            inspectorCollapsed: isInspectorCollapsedInSplit,
+            staleEnvMismatch: staleEnvMismatch,
+            note: note
+        )
+    }
+
+    func closeDetails(
+        source: String,
+        windowWidth: CGFloat? = nil,
+        fallbackCompact: Bool? = nil,
+        diagnostics: UIClickDiagnostics = .shared
+    ) {
+        let effectiveWidth = windowWidth ?? activeWorkspaceWindowWidth()
+        let isCompact = effectiveWidth.map(ChromeMetrics.usesCompactPanes) ?? fallbackCompact ?? false
+        let beforeVisible = effectiveWidth.map { showsInfo(at: $0) } ?? (isCompact ? compactPane == .details : showInfo)
+        let targetBot = workspaceSelection.untrackedSelectedBot
+
+        if isCompact {
+            compactPane = nil
+        } else {
+            showInfo = false
+        }
+
+        let afterVisible = effectiveWidth.map { showsInfo(at: $0) } ?? (isCompact ? compactPane == .details : showInfo)
+        diagnostics.recordChromeAction(
+            action: "close_details",
+            source: source,
+            botID: targetBot?.id,
+            botName: targetBot?.name,
+            beforeVisible: beforeVisible,
+            afterVisible: afterVisible,
+            showInfo: showInfo,
+            compact: isCompact,
+            compactPane: compactPane.map { $0 == .sidebar ? "sidebar" : "details" } ?? "none",
+            windowWidth: effectiveWidth,
+            inspectorWidth: lastObservedInspectorWidth,
+            inspectorCollapsed: isInspectorCollapsedInSplit
+        )
     }
 
     @Published var showingNewBot = false; @Published var showingTemplateImport = false; @Published var showingCommandPalette = false

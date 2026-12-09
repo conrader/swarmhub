@@ -53,12 +53,53 @@ enum WindowDragDecision: Equatable {
 final class WindowDragView: NSView {
     override var mouseDownCanMoveWindow: Bool { true }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard super.hitTest(point) != nil else { return nil }
+        // Never steal clicks that land on a visible sibling NSControl (e.g. bordered header buttons)
+        // regardless of AppKit subview ordering inside an NSHostingView.
+        if let parent = superview {
+            for sibling in parent.subviews where sibling !== self && !sibling.isHidden && sibling.alphaValue > 0.01 {
+                guard sibling.frame.contains(point) else { continue }
+                if Self.containsControl(sibling, atPointInSuperview: point) {
+                    return nil
+                }
+            }
+        }
+        return self
+    }
+
+    private static func containsControl(_ view: NSView, atPointInSuperview point: NSPoint) -> Bool {
+        guard !view.isHidden, view.alphaValue > 0.01, view.frame.contains(point) else { return false }
+        if view is NSControl { return true }
+        let local = view.convert(point, from: view.superview)
+        for child in view.subviews {
+            if containsControl(child, atPointInSuperview: local) { return true }
+        }
+        return false
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard let window else { return super.mouseDown(with: event) }
-        let decision = WindowDragDecision.decide(isFullScreen: window.styleMask.contains(.fullScreen), yFromTop: window.frame.height - event.locationInWindow.y,
-                                                 systemZone: window.frame.height - window.contentLayoutRect.maxY,
+        let yFromTop = window.frame.height - event.locationInWindow.y
+        let systemZone = window.frame.height - window.contentLayoutRect.maxY
+        let decision = WindowDragDecision.decide(isFullScreen: window.styleMask.contains(.fullScreen), yFromTop: yFromTop,
+                                                 systemZone: systemZone,
                                                  clickCount: event.clickCount,
                                                  doubleClickAction: WindowDragDecision.doubleClickSetting())
+        let topLeft = CGPoint(x: event.locationInWindow.x, y: yFromTop)
+        let trackedProbes = ["show_details", "close_details", "hide_sidebar", "show_sidebar", "new_bot", "search"]
+        let frames = ChromeProbes.frames(in: window)
+        let overlappedProbe = trackedProbes.first { frames[$0]?.contains(topLeft) == true }
+        if overlappedProbe != nil || event.clickCount == 1 {
+            UIClickDiagnostics.shared.recordDragStripClick(
+                decision: String(describing: decision),
+                location: event.locationInWindow,
+                yFromTop: yFromTop,
+                systemZone: systemZone,
+                clickCount: event.clickCount,
+                overlappedProbe: overlappedProbe
+            )
+        }
         switch decision {
         case .system: super.mouseDown(with: event)
         case .drag: window.performDrag(with: event)
@@ -101,7 +142,10 @@ struct HideSidebarButton: View {
     @Environment(\.compactWorkspace) private var compact
     @EnvironmentObject private var store: AppStore
     var body: some View {
-        Button { if compact { store.compactPane = nil } else { store.sidebarHidden = true } } label: { Image(systemName: "sidebar.left") }
+        Button {
+            if compact { store.compactPane = nil } else { store.sidebarHidden = true }
+            UIClickDiagnostics.shared.recordChromeAction(action: "hide_sidebar", source: "hide_sidebar_button", compact: compact)
+        } label: { Image(systemName: "sidebar.left") }
             .buttonStyle(.appleIcon).help("Hide sidebar").accessibilityLabel("Hide sidebar").chromeProbe("hide_sidebar")
     }
 }
@@ -123,7 +167,10 @@ private struct ShowSidebarItemBody: View {
             HStack(spacing: 0) {
                 Color.clear.frame(width: ChromeMetrics.lightsClearance - ChromeMetrics.headerPadding, height: 1)
                 HStack(spacing: 6) {
-                    Button { if compact { store.compactPane = .sidebar } else { store.sidebarHidden = false } } label: { Image(systemName: "sidebar.left") }
+                    Button {
+                        if compact { store.compactPane = .sidebar } else { store.sidebarHidden = false }
+                        UIClickDiagnostics.shared.recordChromeAction(action: "show_sidebar", source: "show_sidebar_button", compact: compact)
+                    } label: { Image(systemName: "sidebar.left") }
                         .buttonStyle(.appleIcon).help("Show sidebar").accessibilityLabel("Show sidebar").chromeProbe("show_sidebar")
                     CollapsedSidebarRecordingPill(recorder: store.meetingRecorder, store: store)
                     ReviewUpdatesButton(compact: true)
@@ -145,11 +192,14 @@ private struct CloseDetailsItemBody: View {
     @Environment(\.compactWorkspace) private var compact
     let store: AppStore
     var body: some View {
-        Button(InspectorCopy.close, systemImage: "xmark") { if compact { store.compactPane = nil } else { store.showInfo = false } }
+        Button(InspectorCopy.close, systemImage: "xmark") {
+            store.closeDetails(source: "close_details_button", fallbackCompact: compact)
+        }
             .buttonStyle(.appleIcon)
             .help(InspectorCopy.close)
             .accessibilityIdentifier("details.close")
             .chromeProbe("details_close")
+            .chromeProbe("close_details")
     }
 }
 
@@ -182,12 +232,20 @@ private struct ShowDetailsItemBody: View {
     let store: AppStore
     var body: some View {
         let visible = windowVisibility ?? store.showInfo
-        Button("Details", systemImage: "sidebar.right") { if compact { store.compactPane = visible ? nil : .details } else { store.showInfo = !visible } }
+        Button("Details", systemImage: "sidebar.right") {
+            store.toggleDetails(
+                source: "show_details_button",
+                fallbackCompact: compact,
+                fallbackVisible: windowVisibility,
+                bot: store.workspaceSelection.untrackedSelectedBot
+            )
+        }
             .buttonStyle(.appleSecondary).fixedSize()
             .help(visible ? "Hide details (⇧⌘I)" : "Show details (⇧⌘I)")
             .accessibilityValue(visible ? "Expanded" : "Collapsed")
             .accessibilityIdentifier("chat.showDetails")
             .chromeProbe("chat_details")
+            .chromeProbe("show_details")
     }
 }
 
@@ -222,6 +280,96 @@ struct InspectorWidthModel {
     }
 }
 
+/// Invisible observer inside the inspector column of `RightColumn` that reports live width/collapsed state
+/// back to `AppStore` and restores a collapsed inspector when `Details` is explicitly re-opened.
+private final class RightColumnSplitGuardView: NSView {
+    weak var store: AppStore?
+    var idealWidth: CGFloat = ChromeMetrics.infoWidth.ideal
+    var lastRestoreGeneration = 0
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        scheduleEnsureVisible(forceRestore: false)
+    }
+
+    override func layout() {
+        super.layout()
+        updateObservedState()
+    }
+
+    func restoreIfNeeded(generation: Int, idealWidth: CGFloat) {
+        self.idealWidth = idealWidth
+        let force = generation != lastRestoreGeneration
+        lastRestoreGeneration = generation
+        if force {
+            scheduleEnsureVisible(forceRestore: true)
+        }
+    }
+
+    private func enclosingRightSplit() -> (split: NSSplitView, pane: NSView)? {
+        var current: NSView? = self
+        while let node = current, let parent = node.superview {
+            if let split = parent as? NSSplitView, split.isVertical, split.arrangedSubviews.count >= 2,
+               split.arrangedSubviews.last === node {
+                return (split, node)
+            }
+            current = parent
+        }
+        return nil
+    }
+
+    private func updateObservedState() {
+        guard let store else { return }
+        if let (split, pane) = enclosingRightSplit() {
+            let collapsed = split.isSubviewCollapsed(pane) || pane.frame.width <= 1
+            store.lastObservedInspectorWidth = pane.frame.width
+            store.isInspectorCollapsedInSplit = collapsed
+        } else {
+            store.lastObservedInspectorWidth = bounds.width
+            store.isInspectorCollapsedInSplit = bounds.width <= 1
+        }
+    }
+
+    private func scheduleEnsureVisible(forceRestore: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let (split, pane) = self.enclosingRightSplit() else { return }
+            let collapsed = split.isSubviewCollapsed(pane) || pane.frame.width <= 1
+            if collapsed || forceRestore {
+                let totalWidth = split.bounds.width
+                let minTotal = ChromeMetrics.chatWidthWithInspector + ChromeMetrics.infoWidth.min
+                if totalWidth >= minTotal, (NSEvent.pressedMouseButtons & 1) == 0 {
+                    let targetInspector = min(max(self.idealWidth, ChromeMetrics.infoWidth.min), totalWidth - ChromeMetrics.chatWidthWithInspector)
+                    let dividerPosition = max(ChromeMetrics.chatWidthWithInspector, totalWidth - targetInspector)
+                    split.setPosition(dividerPosition, ofDividerAt: split.arrangedSubviews.count - 2)
+                }
+            }
+            self.updateObservedState()
+        }
+    }
+}
+
+private struct RightColumnSplitGuard: NSViewRepresentable {
+    let store: AppStore
+    let idealWidth: CGFloat
+    let restoreGeneration: Int
+
+    func makeNSView(context: Context) -> RightColumnSplitGuardView {
+        let view = RightColumnSplitGuardView()
+        view.store = store
+        view.idealWidth = idealWidth
+        view.lastRestoreGeneration = restoreGeneration
+        return view
+    }
+
+    func updateNSView(_ view: RightColumnSplitGuardView, context: Context) {
+        view.store = store
+        view.restoreIfNeeded(generation: restoreGeneration, idealWidth: idealWidth)
+    }
+}
+
 private struct RightColumn<Content: View, Panel: View>: View {
     @EnvironmentObject private var store: AppStore
     /// Refreshed every time the panel opens, so it is never a stale copy of the saved width.
@@ -232,22 +380,38 @@ private struct RightColumn<Content: View, Panel: View>: View {
     private var model: InspectorWidthModel { InspectorWidthModel(defaults: store.defaults) }
     private var dragging: Bool { NSEvent.pressedMouseButtons & 1 != 0 }
     var body: some View {
+        let targetIdeal = ideal ?? model.idealOnPresent()
         HSplitView {
             content.layoutPriority(1)
             if isPresented {
-                panel.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ideal ?? model.idealOnPresent(),
+                panel.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: targetIdeal,
                             maxWidth: InspectorWidth.range.upperBound)
+                    .background(RightColumnSplitGuard(store: store, idealWidth: targetIdeal, restoreGeneration: store.inspectorRestoreGeneration))
                     .background(GeometryReader { proxy in
-                        Color.clear.onChange(of: proxy.size.width) { _, width in
-                            var m = model
-                            m.observe(width: width, dragging: dragging, windowResizing: NSApp.keyWindow?.inLiveResize ?? false,
-                                      squeezedByWindow: width <= ChromeMetrics.infoWidth.min + 0.5)
-                        }
+                        Color.clear
+                            .onAppear {
+                                store.lastObservedInspectorWidth = proxy.size.width
+                                store.isInspectorCollapsedInSplit = proxy.size.width <= 1
+                            }
+                            .onChange(of: proxy.size.width) { _, width in
+                                store.lastObservedInspectorWidth = width
+                                store.isInspectorCollapsedInSplit = width <= 1
+                                var m = model
+                                m.observe(width: width, dragging: dragging, windowResizing: NSApp.keyWindow?.inLiveResize ?? false,
+                                          squeezedByWindow: width <= ChromeMetrics.infoWidth.min + 0.5)
+                            }
                     })
             }
         }.ignoresSafeArea(.container, edges: .top)
             .onAppear { ideal = model.idealOnPresent() }
-            .onChange(of: isPresented) { _, now in if now { ideal = model.idealOnPresent() } }
+            .onChange(of: isPresented) { _, now in
+                if now {
+                    ideal = model.idealOnPresent()
+                } else {
+                    store.lastObservedInspectorWidth = 0
+                    store.isInspectorCollapsedInSplit = false
+                }
+            }
     }
 }
 

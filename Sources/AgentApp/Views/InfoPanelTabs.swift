@@ -377,7 +377,7 @@ struct AdaptiveInfoTabBar<Tab: InspectorTabItem>: View {
         .padding(2)
         .frame(height: 28)
         .background(AppColor.selection, in: trackShape)
-        .overlay { trackShape.strokeBorder(AppColor.separator) }
+        .overlay { trackShape.strokeBorder(AppColor.separator).allowsHitTesting(false) }
     }
 }
 

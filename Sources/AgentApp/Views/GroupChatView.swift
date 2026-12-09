@@ -33,7 +33,11 @@ struct GroupChatView: View {
             HStack(spacing: 11) {
                 ShowSidebarItem()
                 GroupAvatarStack(group: group, members: members, size: 28, halo: AppColor.chat, probe: "group_header:\(group.id)")
-                Button { if compact { store.compactPane = store.compactPane == .details ? nil : .details } else { store.showInfo = !(windowVisibility ?? store.showInfo) } } label: { Text(group.name).font(.system(size: 14, weight: .semibold)).lineLimit(1) }.buttonStyle(.plain)
+                Button {
+                    store.toggleDetails(source: "group_title", fallbackCompact: compact, fallbackVisible: windowVisibility)
+                } label: {
+                    Text(group.name).font(.system(size: 14, weight: .semibold)).lineLimit(1).contentShape(Rectangle())
+                }.buttonStyle(.plain)
                 Text(members.isEmpty ? "No bots yet" : ([store.userName] + members.map(\.name)).joined(separator: ", ")).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 2)
                 HStack(spacing: 8) {

@@ -28,6 +28,7 @@ import SwiftUI
     private var cachedWheelTranscriptHit: (scrollView: ObjectIdentifier, location: NSPoint, result: Bool)?
     private var monitor: Any?, holders = 0
     private var firstResponderObservation: NSKeyValueObservation?
+    nonisolated(unsafe) private var resignKeyObserver: NSObjectProtocol?
     weak var viewport: ChatViewport? {
         didSet {
             cachedWheelTranscriptHit = nil
@@ -137,13 +138,22 @@ import SwiftUI
         monitor = nil
         firstResponderObservation?.invalidate()
         firstResponderObservation = nil
+        clearResignKeyObserver()
         cachedWheelTranscriptHit = nil
         inTranscript = false
         clear()
     }
 
+    private func clearResignKeyObserver() {
+        if let observer = resignKeyObserver {
+            NotificationCenter.default.removeObserver(observer)
+            resignKeyObserver = nil
+        }
+    }
+
     func windowDidChange(_ window: NSWindow?) {
         firstResponderObservation?.invalidate()
+        clearResignKeyObserver()
         firstResponderObservation = window?.observe(\.firstResponder, options: [.new]) { [weak self] window, _ in
             MainActor.assumeIsolated {
                 guard let self, self.isPoolActive, let reader = self.reader, reader.window === window, !reader.isHiddenOrHasHiddenAncestor else { return }
@@ -156,16 +166,35 @@ import SwiftUI
                 }
             }
         }
+        if let window {
+            resignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.characters.cancelTracking()
+                    self.inTranscript = false
+                }
+            }
+        }
     }
 
     private func isInsideTranscript(_ event: NSEvent, in window: NSWindow) -> Bool {
-        if inTranscript { return true }
         guard let reader, let content = window.contentView else { return false }
         let point = content.convert(event.locationInWindow, from: nil)
-        if let scroll = reader.enclosingScrollView {
-            return scroll.convert(scroll.bounds, to: content).contains(point)
+        if let scroll = reader.enclosingScrollView, !scroll.bounds.isEmpty {
+            let inside = scroll.convert(scroll.bounds, to: content).contains(point)
+            if !inside && inTranscript { inTranscript = false }
+            return inside
         }
-        return reader.convert(reader.bounds, to: content).contains(point)
+        if !reader.bounds.isEmpty {
+            let inside = reader.convert(reader.bounds, to: content).contains(point)
+            if !inside && inTranscript { inTranscript = false }
+            return inside
+        }
+        return inTranscript
     }
 
     /// The shown row under a click.
@@ -276,6 +305,14 @@ import SwiftUI
             return nil
         case .leftMouseUp where characters.tracking:
             characters.end(at: event.locationInWindow)
+            UIClickDiagnostics.shared.recordSwallowedClick(
+                monitor: "MessageSelection",
+                eventType: "leftMouseUp",
+                location: event.locationInWindow,
+                hitView: nil,
+                modifiers: flags,
+                reason: "characters_tracking_end"
+            )
             return nil
         case .keyDown:
             // Page Up, Home and the up arrow that reach the transcript scroll it towards older messages.
@@ -296,6 +333,20 @@ import SwiftUI
             return event
         case .rightMouseDown: return menu(event, in: window)
         case .leftMouseDown:
+            // A fresh leftMouseDown can never belong to a previous drag; always reset stale tracking
+            // BEFORE any NSButton exemption so a leaked earlier drag can never swallow the upcoming
+            // leftMouseUp on a header button such as "Details".
+            if characters.tracking {
+                UIClickDiagnostics.shared.recordSwallowedClick(
+                    monitor: "MessageSelection",
+                    eventType: "leftMouseDown_reset_stale_tracking",
+                    location: event.locationInWindow,
+                    hitView: nil,
+                    modifiers: flags,
+                    reason: "canceled_stale_tracking"
+                )
+                characters.cancelTracking()
+            }
             var hit = window.contentView.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
             if !(hit is TranscriptTextView),
                !(hit is NSControl || hit is NSTextInputClient || hit is NSScroller),
@@ -342,6 +393,14 @@ import SwiftUI
                 }
                 if isInsideTranscript(event, in: window) {
                     characters.extend(at: event.locationInWindow)
+                    UIClickDiagnostics.shared.recordSwallowedClick(
+                        monitor: "MessageSelection",
+                        eventType: "leftMouseDown",
+                        location: event.locationInWindow,
+                        hitView: hit,
+                        modifiers: flags,
+                        reason: "shift_extend_text"
+                    )
                     return nil
                 }
             }
@@ -351,6 +410,14 @@ import SwiftUI
             // A message-selection gesture moves keyboard focus out of the composer. The reader supplies native
             // Edit > Copy while it owns focus; clicking back into a text input restores its normal Copy command.
             window.makeFirstResponder(reader)
+            UIClickDiagnostics.shared.recordSwallowedClick(
+                monitor: "MessageSelection",
+                eventType: "leftMouseDown",
+                location: event.locationInWindow,
+                hitView: hit,
+                modifiers: flags,
+                reason: flags.contains(.shift) ? "shift_select_row" : "cmd_toggle_row"
+            )
             return nil
         default: return event
         }
@@ -358,11 +425,19 @@ import SwiftUI
 
     /// A right-click on a picked row: Copy and Deselect. Elsewhere the usual menu.
     private func menu(_ event: NSEvent, in window: NSWindow) -> NSEvent? {
-        guard inTranscript, let id = row(at: event), state.contains(id), let view = window.contentView else { return event }
+        guard isInsideTranscript(event, in: window), let id = row(at: event), state.contains(id), let view = window.contentView else { return event }
         let menu = NSMenu()
         menu.addItem(ActionMenuItem(MessageCopy.menuTitle(count: count), key: "c") { [weak self] in self?.copy() })
         menu.addItem(ActionMenuItem("Deselect Messages") { [weak self] in self?.clear() })
         NSMenu.popUpContextMenu(menu, with: event, for: view)
+        UIClickDiagnostics.shared.recordSwallowedClick(
+            monitor: "MessageSelection",
+            eventType: event.type == .rightMouseDown ? "rightMouseDown" : "ctrl_leftMouseDown",
+            location: event.locationInWindow,
+            hitView: nil,
+            modifiers: event.modifierFlags,
+            reason: "row_context_menu"
+        )
         return nil
     }
 }

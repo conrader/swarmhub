@@ -39,7 +39,7 @@ struct SidebarView: View {
                 Text(AppCommand.quickSwitcher.shortcutText).font(.caption.monospaced())
             }.font(.callout).foregroundStyle(.secondary).padding(.horizontal, 9).frame(height: 28)
                 .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 6))
-                .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(AppColor.separator) }
+                .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(AppColor.separator).allowsHitTesting(false) }
         }.buttonStyle(.plain).accessibilityLabel("Search").chromeProbe("search")
     }
 

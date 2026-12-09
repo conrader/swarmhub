@@ -202,8 +202,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
             if compact { store.compactPane = store.compactPane == .sidebar ? nil : .sidebar }
             else { store.sidebarHidden.toggle() }
         case .toggleInfo:
-            let visible = windowWidth.map { store.showsInfo(at: $0) } ?? store.showInfo
-            if compact { store.compactPane = visible ? nil : .details } else { store.showInfo = !visible }
+            store.toggleDetails(source: "app_command", windowWidth: windowWidth, fallbackCompact: compact)
         case .hiddenChats:
             if compact { store.compactPane = .sidebar } else { store.sidebarHidden = false }
             store.showingHiddenBots.toggle()
