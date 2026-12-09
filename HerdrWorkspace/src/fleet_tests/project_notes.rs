@@ -255,6 +255,44 @@ async fn project_notes_spool_to_operator_library_and_back() {
         .unwrap();
     assert_eq!(reindex_resp.status(), StatusCode::OK);
 
+    // Stats endpoint enforces bearer auth, returns 404 for unknown project, and isolates per project.
+    assert_eq!(
+        api.client
+            .get(format!("{ORIGIN}/api/projects/1/notes/stats"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        api.client
+            .get(format!("{ORIGIN}/api/projects/99999/notes/stats"))
+            .bearer_auth(AUTH)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let stats1 = api.status("/api/projects/1/notes/stats?days=7").await;
+    assert_eq!(stats1["project_id"], 1);
+    assert_eq!(stats1["days"], 7);
+    assert_eq!(stats1["active_notes"], 1);
+    assert_eq!(stats1["archived_notes"], 1);
+    assert!(stats1["writes_24h"].as_i64().unwrap() >= 3);
+    assert!(stats1["reads_24h"].as_i64().unwrap() >= 2);
+    assert!(stats1["searches_24h"].as_i64().unwrap() >= 4);
+    assert!(!stats1["recent_events"].as_array().unwrap().is_empty());
+
+    let stats2 = api.status("/api/projects/2/notes/stats?days=7").await;
+    assert_eq!(stats2["project_id"], 2);
+    assert_eq!(stats2["active_notes"], 0);
+    assert_eq!(stats2["writes_window"], 0);
+    assert_eq!(stats2["reads_window"], 0);
+    assert_eq!(stats2["searches_window"], 0);
+    assert!(stats2["recent_events"].as_array().unwrap().is_empty());
+
     listener.abort();
     let _ = listener.await;
 }

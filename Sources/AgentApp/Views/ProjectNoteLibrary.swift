@@ -80,7 +80,7 @@ struct ProjectNoteLibrary: View {
             } else { ProgressView("Loading projects…") }
             Spacer(minLength: 0)
         }
-        .padding().frame(minWidth: 480, idealWidth: 640, minHeight: 360, idealHeight: 480)
+        .padding().frame(minWidth: 620, idealWidth: 820, minHeight: 460, idealHeight: 620)
         .task(id: retry) {
             error = nil
             do {
@@ -95,7 +95,7 @@ struct ProjectNoteLibrary: View {
 
 private struct ProjectNoteList: View {
     private enum Section: Hashable {
-        case notes, pending, reviewed
+        case notes, pending, reviewed, stats
     }
 
     @EnvironmentObject private var store: AppStore
@@ -110,10 +110,11 @@ private struct ProjectNoteList: View {
     @FocusState private var searchFocused: Bool
 
     private var path: String { "/api/projects/\(project)" }
-    private var searchPath: String {
+    private var searchPath: String? {
         switch section {
         case .pending: return path + "/note-proposals"
         case .reviewed: return path + "/note-proposals?reviewed=true"
+        case .stats: return nil
         case .notes: break
         }
         var components = URLComponents()
@@ -126,6 +127,7 @@ private struct ProjectNoteList: View {
         case .notes: "No matching notes."
         case .pending: "No proposals to review."
         case .reviewed: "No reviewed proposals."
+        case .stats: ""
         }
     }
 
@@ -135,32 +137,48 @@ private struct ProjectNoteList: View {
                 Text("Approved notes").tag(Section.notes)
                 Text("Review proposals").tag(Section.pending)
                 Text("Reviewed proposals").tag(Section.reviewed)
+                Text("Stats & Activity").tag(Section.stats)
             }.pickerStyle(.segmented)
-            if section == .notes {
-                TextField("Search approved notes or enter a note ID", text: $query)
-                    .focused($searchFocused).accessibilityLabel("Search approved notes")
-                    .onCommand(Selector(("performTextFinderAction:"))) { searchFocused = true }
-            }
-            if let problem {
-                Text(problem).textSelection(.enabled)
-                Button("Retry") { retry += 1 }
-            } else if let rows {
-                if rows.isEmpty {
-                    Text(emptyMessage).foregroundStyle(.secondary)
-                } else {
-                    List(rows) { row in
-                        Button { selected = row } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(row.title).font(.headline)
-                                Text(row.caption).font(.caption).foregroundStyle(.secondary)
-                                if let snippet = row.snippet { Text(snippet).lineLimit(2) }
-                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                    }
+            if section == .stats {
+                ProjectNoteStatsView(server: server, project: project) { noteId, title in
+                    selected = NoteRow(
+                        note: noteId,
+                        revision: nil,
+                        proposal: nil,
+                        title: title,
+                        snippet: nil,
+                        authorName: nil,
+                        state: nil
+                    )
                 }
-            } else { ProgressView("Loading…") }
+            } else {
+                if section == .notes {
+                    TextField("Search approved notes or enter a note ID", text: $query)
+                        .focused($searchFocused).accessibilityLabel("Search approved notes")
+                        .onCommand(Selector(("performTextFinderAction:"))) { searchFocused = true }
+                }
+                if let problem {
+                    Text(problem).textSelection(.enabled)
+                    Button("Retry") { retry += 1 }
+                } else if let rows {
+                    if rows.isEmpty {
+                        Text(emptyMessage).foregroundStyle(.secondary)
+                    } else {
+                        List(rows) { row in
+                            Button { selected = row } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(row.title).font(.headline)
+                                    Text(row.caption).font(.caption).foregroundStyle(.secondary)
+                                    if let snippet = row.snippet { Text(snippet).lineLimit(2) }
+                                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                } else { ProgressView("Loading…") }
+            }
         }
-        .task(id: "\(retry)/\(searchPath)") {
+        .task(id: "\(retry)/\(searchPath ?? "stats")") {
+            guard let searchPath else { return }
             problem = nil
             rows = nil
             do {
@@ -192,7 +210,8 @@ private struct ProjectNoteReader: View {
     private var path: String {
         let root = "/api/projects/\(project)"
         if let id = row.proposal { return root + "/note-proposals/\(id)" }
-        return root + "/notes/\(row.note ?? 0)?revision=\(row.revision ?? 0)"
+        if let revision = row.revision { return root + "/notes/\(row.note ?? 0)?revision=\(revision)" }
+        return root + "/notes/\(row.note ?? 0)"
     }
 
     var body: some View {

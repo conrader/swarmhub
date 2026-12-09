@@ -7,11 +7,20 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::header,
+    http::{HeaderMap, header},
     routing::{get, post},
 };
 
 const BULK_IMPORT_BODY_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_PER_NOTE_IMPORT_EVENTS: usize = 25;
+
+fn actor_from_headers(headers: &HeaderMap) -> String {
+    headers
+        .get("x-swarmhub-actor")
+        .and_then(|v| v.to_str().ok())
+        .map(stats::sanitize_actor_name)
+        .unwrap_or_else(|| "operator".to_owned())
+}
 
 pub(crate) fn routes() -> Router<Workspace> {
     Router::new()
@@ -30,6 +39,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/projects/{id}/notes/list", get(list))
         .route("/api/projects/{id}/notes/delta", get(delta))
         .route("/api/projects/{id}/notes/context-pack", get(context_pack))
+        .route("/api/projects/{id}/notes/stats", get(project_stats_handler))
         .route("/api/projects/{id}/notes/reindex", post(reindex))
         .route("/api/projects/{id}/notes/compact", post(compact))
         .route("/api/projects/{id}/notes/export", get(export))
@@ -165,10 +175,31 @@ async fn run_http_search(
 async fn search(
     State(w): State<Workspace>,
     Path(project): Path<i64>,
+    headers: HeaderMap,
     Query(input): Query<SearchParams>,
 ) -> Result<Json<Value>, ApiError> {
+    let started = std::time::Instant::now();
     let include_meta = input.include_meta;
+    let query_for_log = input.q.clone();
+    let actor = actor_from_headers(&headers);
+    let history = w.history.clone();
     let res = run_http_search(w, project, input.q, input.limit, input.expand_links).await?;
+    let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    stats::record_event_best_effort(
+        history,
+        stats::OwnedNoteEvent {
+            project,
+            event_type: "search",
+            actor_name: actor,
+            note_id: None,
+            query_text: Some(query_for_log),
+            confidence: Some(res.meta.confidence.as_str().to_owned()),
+            hit_count: Some(res.hits.len() as i64),
+            latency_ms: Some(latency_ms),
+            created_ms: now(),
+        },
+    )
+    .await;
     if include_meta {
         Ok(Json(json!(res)))
     } else {
@@ -181,9 +212,30 @@ async fn search(
 async fn search_with_meta(
     State(w): State<Workspace>,
     Path(project): Path<i64>,
+    headers: HeaderMap,
     Query(input): Query<SearchParams>,
 ) -> Result<Json<Value>, ApiError> {
+    let started = std::time::Instant::now();
+    let query_for_log = input.q.clone();
+    let actor = actor_from_headers(&headers);
+    let history = w.history.clone();
     let res = run_http_search(w, project, input.q, input.limit, input.expand_links).await?;
+    let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    stats::record_event_best_effort(
+        history,
+        stats::OwnedNoteEvent {
+            project,
+            event_type: "search",
+            actor_name: actor,
+            note_id: None,
+            query_text: Some(query_for_log),
+            confidence: Some(res.meta.confidence.as_str().to_owned()),
+            hit_count: Some(res.hits.len() as i64),
+            latency_ms: Some(latency_ms),
+            created_ms: now(),
+        },
+    )
+    .await;
     Ok(Json(json!(res)))
 }
 
@@ -264,11 +316,15 @@ struct ContextPackParams {
 async fn context_pack(
     State(w): State<Workspace>,
     Path(project): Path<i64>,
+    headers: HeaderMap,
     Query(input): Query<ContextPackParams>,
 ) -> Result<Json<Value>, ApiError> {
+    let started = std::time::Instant::now();
     if !bounded(&input.q, 256) {
         return Err(Failure::Input("Use a query of 1–256 characters.").into());
     }
+    let actor = actor_from_headers(&headers);
+    let query_for_log = input.q.clone();
     let query_vec = super::maybe_embed_query_http(&w.history, project, &input.q)
         .await
         .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
@@ -309,13 +365,50 @@ async fn context_pack(
     .await
     .map_err(|_| ApiError::Storage(StoreError))?;
     match outcome {
-        Ok(Some(pack)) => Ok(Json(pack)),
+        Ok(Some(pack)) => {
+            let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+            let hit_count = pack["items"].as_array().map(|items| items.len() as i64);
+            let confidence = pack["meta"]["confidence"].as_str().map(str::to_owned);
+            stats::record_event_best_effort(
+                w.history.clone(),
+                stats::OwnedNoteEvent {
+                    project,
+                    event_type: "context_pack",
+                    actor_name: actor,
+                    note_id: None,
+                    query_text: Some(query_for_log),
+                    confidence,
+                    hit_count,
+                    latency_ms: Some(latency_ms),
+                    created_ms: now(),
+                },
+            )
+            .await;
+            Ok(Json(pack))
+        }
         Ok(None) => Err(ApiError::NotFound),
         Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
             Err(ApiError::Journal(crate::history_http::Error::ReadBusy))
         }
         Err(error) => Err(StoreError::from(error).into()),
     }
+}
+
+#[derive(Default, Deserialize)]
+struct StatsParams {
+    #[serde(default)]
+    days: Option<i64>,
+}
+
+async fn project_stats_handler(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+    Query(input): Query<StatsParams>,
+) -> Result<Json<Value>, ApiError> {
+    let days = input.days.unwrap_or(stats::DEFAULT_STATS_DAYS);
+    in_project(&w, project, false, |db| {
+        stats::project_stats(db, project, days, now()).map_err(|e| StoreError::from(e).into())
+    })
 }
 
 #[derive(Default, Deserialize)]
@@ -465,13 +558,33 @@ struct Version {
 async fn read(
     State(w): State<Workspace>,
     Path((project, note)): Path<(i64, i64)>,
+    headers: HeaderMap,
     Query(q): Query<Version>,
 ) -> Result<Json<Value>, ApiError> {
-    in_project(&w, project, false, |db| {
+    let started = std::time::Instant::now();
+    let actor = actor_from_headers(&headers);
+    let res = in_project(&w, project, false, |db| {
         super::get(db, project, note, q.revision, q.include_archived)
             .map_err(StoreError::from)?
             .ok_or(ApiError::NotFound)
-    })
+    })?;
+    let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    stats::record_event_best_effort(
+        w.history.clone(),
+        stats::OwnedNoteEvent {
+            project,
+            event_type: "read",
+            actor_name: actor,
+            note_id: Some(note),
+            query_text: None,
+            confidence: None,
+            hit_count: None,
+            latency_ms: Some(latency_ms),
+            created_ms: now(),
+        },
+    )
+    .await;
+    Ok(res)
 }
 
 fn default_true() -> bool {
@@ -488,11 +601,15 @@ struct ArchiveInput {
 async fn archive(
     State(w): State<Workspace>,
     Path((project, note)): Path<(i64, i64)>,
+    headers: HeaderMap,
     Json(input): Json<ArchiveInput>,
 ) -> Result<Json<Value>, ApiError> {
+    let started = std::time::Instant::now();
+    let actor = actor_from_headers(&headers);
     let mut unarchived_proposal: Option<i64> = None;
     let res = in_project(&w, project, true, |db| {
-        let out = archive_note(db, project, note, input.archived, now())
+        let ts = now();
+        let out = archive_note(db, project, note, input.archived, ts)
             .map_err(StoreError::from)?
             .ok_or(ApiError::NotFound)?;
         if !input.archived {
@@ -505,6 +622,20 @@ async fn archive(
                 .optional()
                 .map_err(StoreError::from)?;
         }
+        let _ = stats::record_event(
+            db,
+            &stats::OwnedNoteEvent {
+                project,
+                event_type: "archive",
+                actor_name: actor.clone(),
+                note_id: Some(note),
+                query_text: None,
+                confidence: None,
+                hit_count: None,
+                latency_ms: Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64),
+                created_ms: ts,
+            },
+        );
         Ok(out)
     })?;
     w.history.note_vectors().invalidate_project(project);
@@ -523,11 +654,15 @@ struct BulkImportRequest {
 async fn import_notes(
     State(w): State<Workspace>,
     Path(project): Path<i64>,
+    headers: HeaderMap,
     Json(input): Json<BulkImportRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let started = std::time::Instant::now();
+    let actor = actor_from_headers(&headers);
     let mut imported_proposals = Vec::new();
     let res = in_project(&w, project, true, |db| {
-        let (receipt, proposals) = bulk_import(db, project, &input.items, now())
+        let ts = now();
+        let (receipt, proposals) = bulk_import(db, project, &input.items, ts)
             .map_err(StoreError::from)?
             .map_err(|err| match err {
                 ImportError::Input(msg) => {
@@ -535,6 +670,42 @@ async fn import_notes(
                 }
                 ImportError::Conflict(msg) => ApiError::Conflict(msg),
             })?;
+        let elapsed_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        if !proposals.is_empty() {
+            if proposals.len() <= MAX_PER_NOTE_IMPORT_EVENTS {
+                for &note_id in &proposals {
+                    let _ = stats::record_event(
+                        db,
+                        &stats::OwnedNoteEvent {
+                            project,
+                            event_type: "import",
+                            actor_name: actor.clone(),
+                            note_id: Some(note_id),
+                            query_text: None,
+                            confidence: None,
+                            hit_count: Some(1),
+                            latency_ms: Some(elapsed_ms),
+                            created_ms: ts,
+                        },
+                    );
+                }
+            } else {
+                let _ = stats::record_event(
+                    db,
+                    &stats::OwnedNoteEvent {
+                        project,
+                        event_type: "import",
+                        actor_name: actor.clone(),
+                        note_id: None,
+                        query_text: None,
+                        confidence: None,
+                        hit_count: Some(proposals.len() as i64),
+                        latency_ms: Some(elapsed_ms),
+                        created_ms: ts,
+                    },
+                );
+            }
+        }
         imported_proposals = proposals;
         Ok(receipt)
     })?;
@@ -597,10 +768,12 @@ struct Decision {
 async fn decide(
     State(w): State<Workspace>,
     Path((project, id)): Path<(i64, i64)>,
+    headers: HeaderMap,
     Json(input): Json<Decision>,
 ) -> Result<Json<Value>, ApiError> {
+    let actor = actor_from_headers(&headers);
     let res = in_project(&w, project, true, |db| {
-        review(db, project, id, input.approve, now())
+        review_as(db, project, id, input.approve, now(), &actor)
             .map_err(StoreError::from)?
             .map_err(|why| match why {
                 ReviewError::Missing => ApiError::NotFound,
