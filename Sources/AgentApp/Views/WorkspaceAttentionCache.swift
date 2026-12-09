@@ -43,7 +43,7 @@ struct WorkspaceAttentionSnapshot {
     private var cachedStoreSignature: Int?
     private var cachedPresence: [UUID: AttentionPresenceStamp] = [:]
     private var cachedReadiness: [UUID: HerdrAgentReadiness] = [:]
-    private var cachedHelpers: [HerdrHelperParent: HerdrClient.Helpers] = [:]
+    private var cachedActiveCodingBots: Set<UUID> = []
     private var cachedPrompts: [UUID: HerdrPrompt] = [:]
     private var openCardsCache: [UUID: (revision: Int, minute: Int, sleeping: Bool, indexed: [OpenCard], cards: [OpenCard])] = [:]
     private var storeDirty = true
@@ -88,6 +88,10 @@ struct WorkspaceAttentionSnapshot {
     init(store: AppStore) {
         self.store = store
         storeChanges = store.objectWillChange.sink { [weak self] in self?.storeDirty = true }
+    }
+
+    func markPollingDirty() {
+        storeDirty = true
     }
 
     private func watch<P: Publisher>(_ publisher: P) -> AnyCancellable where P.Failure == Never {
@@ -328,21 +332,20 @@ struct WorkspaceAttentionSnapshot {
     }
 
     func snapshot(_ inboxes: [String: WorkspaceApprovalInbox]) -> WorkspaceAttentionSnapshot {
-        let sig: Int
+        if let cached, inboxes == inputs, !storeDirty {
+            return cached
+        }
+        let sig = storeSignature()
         let presenceStamps = store.herdrAgentPresence.mapValues(AttentionPresenceStamp.init)
-        if let cached, inboxes == inputs {
-            if !storeDirty { return cached }
-            sig = storeSignature()
-            if cachedStoreSignature == sig,
-               cachedPresence == presenceStamps,
-               cachedReadiness == store.herdrReadiness,
-               cachedHelpers == store.herdrHelpers,
-               cachedPrompts == store.herdrPrompts {
-                storeDirty = false
-                return cached
-            }
-        } else {
-            sig = storeSignature()
+        let activeCodingBots = store.activeCodingBotIDs()
+        if let cached, inboxes == inputs,
+           cachedStoreSignature == sig,
+           cachedPresence == presenceStamps,
+           cachedReadiness == store.herdrReadiness,
+           cachedActiveCodingBots == activeCodingBots,
+           cachedPrompts == store.herdrPrompts {
+            storeDirty = false
+            return cached
         }
         watchInputs()
         inputs = inboxes
@@ -355,7 +358,7 @@ struct WorkspaceAttentionSnapshot {
         cachedStoreSignature = sig
         cachedPresence = presenceStamps
         cachedReadiness = store.herdrReadiness
-        cachedHelpers = store.herdrHelpers
+        cachedActiveCodingBots = activeCodingBots
         cachedPrompts = store.herdrPrompts
         storeDirty = false
         builds += 1

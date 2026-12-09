@@ -377,6 +377,46 @@ enum HerdrTunnel {
     }
 }
 
+/// Process-wide PID tracker so child `ssh -N -L` forwards are reaped on `atexit` even if
+/// `NSApplication.willTerminateNotification` is bypassed (CLI exit, test teardown, or `deinit`).
+private final class HerdrTunnelPIDRegistry: @unchecked Sendable {
+    static let shared = HerdrTunnelPIDRegistry()
+    private let lock = NSLock()
+    private var pids: Set<pid_t> = []
+    private var registeredExitHook = false
+
+    func register(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        let shouldInstall: Bool = lock.withLock {
+            pids.insert(pid)
+            if !registeredExitHook {
+                registeredExitHook = true
+                return true
+            }
+            return false
+        }
+        if shouldInstall {
+            atexit { HerdrTunnelPIDRegistry.shared.killAll() }
+        }
+    }
+
+    func unregister(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        lock.withLock { _ = pids.remove(pid) }
+    }
+
+    func killAll() {
+        let active = lock.withLock { () -> [pid_t] in
+            let current = Array(pids)
+            pids.removeAll()
+            return current
+        }
+        for pid in active where pid > 0 {
+            kill(pid, SIGKILL)
+        }
+    }
+}
+
 /// The app's open forwards, one per `.ssh` server. `ensure` is called before every request to such a server
 /// (`HerdrClient.prepare`): it returns at once while the forward is up, and opens it again when ssh has ended (the
 /// Mac slept, the network changed). Nothing here is saved; closing the app closes its forwards.
@@ -408,6 +448,10 @@ final class HerdrTunnels: @unchecked Sendable {
 
     init(isPortFree: @escaping @Sendable (Int) -> Bool = HerdrTunnels.isFree) {
         self.isPortFree = isPortFree
+    }
+
+    deinit {
+        closeAll()
     }
     private struct Login: Hashable {
         let host: String
@@ -562,7 +606,11 @@ final class HerdrTunnels: @unchecked Sendable {
     /// would never see a polite one, so it is killed outright.
     func close(_ id: String) {
         let entry = lock.withLock { entries.removeValue(forKey: id) }
-        if let entry, entry.process.isRunning { kill(entry.process.processIdentifier, SIGKILL) }
+        if let entry {
+            let pid = entry.process.processIdentifier
+            if entry.process.isRunning { kill(pid, SIGKILL) }
+            HerdrTunnelPIDRegistry.shared.unregister(pid)
+        }
     }
 
     func release(_ id: String) {
@@ -571,7 +619,14 @@ final class HerdrTunnels: @unchecked Sendable {
     }
 
     func closeAll() {
-        lock.withLock { passwords.removeAll() }
+        let tasksToCancel: [Task<Int, Error>] = lock.withLock {
+            passwords.removeAll()
+            let tasks = Array(opening.values) + recovering.values.map(\.task)
+            opening.removeAll()
+            recovering.removeAll()
+            return tasks
+        }
+        for task in tasksToCancel { task.cancel() }
         for id in lock.withLock({ Array(entries.keys) }) { close(id) }
     }
 
@@ -586,26 +641,50 @@ final class HerdrTunnels: @unchecked Sendable {
         process.standardInput = FileHandle.nullDevice; process.standardOutput = out; process.standardError = err
         status.watch(out)
         tail.watch(err)
-        do { try process.run() } catch { throw HerdrTunnel.Failure.ended(error.localizedDescription) }
+        process.terminationHandler = { finished in
+            HerdrTunnelPIDRegistry.shared.unregister(finished.processIdentifier)
+        }
+        do { try process.run() } catch {
+            process.terminationHandler = nil
+            throw HerdrTunnel.Failure.ended(error.localizedDescription)
+        }
+        HerdrTunnelPIDRegistry.shared.register(process.processIdentifier)
         lock.withLock { entries[server.id] = Entry(process: process, arguments: arguments, ready: false) }
         let clock = ContinuousClock(), deadline = clock.now + .seconds(25)
-        while clock.now < deadline {
-            if !process.isRunning {
-                lock.withLock { if entries[server.id]?.process === process { entries[server.id] = nil } }
-                try? await Task.sleep(for: .milliseconds(100)) // the last line may still be on its way through the pipe
-                let stderr = tail.value
-                let line = HerdrTunnel.reason(stderr)
-                if HerdrTunnel.cannotBind(port, stderr: stderr) { throw PortBindFailure(line: line) }
-                let error = HerdrTunnel.Failure.ended(line)
-                discardRejected(attempted, for: server, error: error)
-                throw error
+        do {
+            while clock.now < deadline {
+                if !process.isRunning {
+                    lock.withLock { if entries[server.id]?.process === process { entries[server.id] = nil } }
+                    HerdrTunnelPIDRegistry.shared.unregister(process.processIdentifier)
+                    try? await Task.sleep(for: .milliseconds(100)) // the last line may still be on its way through the pipe
+                    let stderr = tail.value
+                    let line = HerdrTunnel.reason(stderr)
+                    if HerdrTunnel.cannotBind(port, stderr: stderr) { throw PortBindFailure(line: line) }
+                    let error = HerdrTunnel.Failure.ended(line)
+                    discardRejected(attempted, for: server, error: error)
+                    throw error
+                }
+                if status.value.split(whereSeparator: \.isNewline).contains(where: { $0 == HerdrTunnel.forwardReady }),
+                   await Self.answers(port: port), process.isRunning {
+                    lock.withLock { if entries[server.id]?.process === process { entries[server.id]?.ready = true } }
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(300))
             }
-            if status.value.split(whereSeparator: \.isNewline).contains(where: { $0 == HerdrTunnel.forwardReady }),
-               await Self.answers(port: port), process.isRunning {
-                lock.withLock { if entries[server.id]?.process === process { entries[server.id]?.ready = true } }
-                return
+        } catch {
+            let shouldKill = lock.withLock { () -> Bool in
+                if entries[server.id]?.process === process {
+                    entries[server.id] = nil
+                    return true
+                }
+                return false
             }
-            try await Task.sleep(for: .milliseconds(300))
+            if shouldKill || process.isRunning {
+                let pid = process.processIdentifier
+                if process.isRunning { kill(pid, SIGKILL) }
+                HerdrTunnelPIDRegistry.shared.unregister(pid)
+            }
+            throw error
         }
         close(server.id)
         throw HerdrTunnel.Failure.timedOut

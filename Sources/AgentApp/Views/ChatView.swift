@@ -109,8 +109,14 @@ struct PooledChatView: View {
 
     var body: some View {
         let _ = (ChatScrollProfiler.chatViewBodyCount &+= 1)
+        let isHostActive = activeBox?.isActive ?? envHostActive
+        let _ = isHostActive ? {
+            let box = store.herdrPolling.botBox(for: bot.id)
+            return (box.presenceRevision, box.readiness, box.reading, box.helpersRevision)
+        }() : nil
         let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
         let shown = queue.transcript
+        let _ = (activeBox?.chatViewport = viewport)
         let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll, rows: shown, revision: bot.historyRevision)
         let commands = store.approvals(for: bot, in: nil, inboxes: approvalInboxes)
         let requests = store.pendingHerdrBots(for: bot)
@@ -225,6 +231,17 @@ struct PooledChatView: View {
                 // ⌘/⇧-click picks rows, ⌘C copies them; another conversation starts with none picked.
                 .messageSelection(selection, viewport: viewport).onChange(of: bot.id) { _, _ in selection.clear(); folds.state.foldAll() }
                 .onChange(of: shown.last?.content) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
+                .background {
+                    if let streamingTail = shown.last, streamingTail.isStreaming {
+                        StreamingTailScrollFollower(
+                            message: streamingTail,
+                            isActive: activeBotID == bot.id && isHostActive,
+                            canFollow: { !selection.characters.holdsScroll },
+                            viewport: viewport,
+                            proxy: proxy
+                        )
+                    }
+                }
                 .onChange(of: commands) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { _, new in viewport.observeShownCount(new, for: bot.id, follow: !selection.characters.holdsScroll) }
                 .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
@@ -255,7 +272,9 @@ struct PooledChatView: View {
                 guard !files.isEmpty, !bot.isReadOnlyArchive else { return false }
                 store.attachmentIntake(for: bot.id).attach(files, store: store); return true
             }
-            .task(id: bot.id) { UISmokeProbe.renderedChats.insert(bot.id)
+            .task(id: bot.id) {
+                guard activeBox?.isActive ?? envHostActive else { return }
+                UISmokeProbe.renderedChats.insert(bot.id)
                 // The chat is on screen: its agent is started ahead of the first message when it has none.
                 if bot.backend == .herdr, store.launchWorkEnabled {
                     Task { await store.refreshHerdrAgentReading(for: bot) }
@@ -265,23 +284,26 @@ struct PooledChatView: View {
                     }
                     await store.herdrChatShown(bot)
                 }
-                store.refreshSuggestion(for: bot, opened: true) }
+                store.refreshSuggestion(for: bot, opened: true)
+            }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 if activeBox?.isActive ?? envHostActive, bot.backend == .herdr, store.launchWorkEnabled { store.herdrChatReturned(bot) }
             }
             .background {
-                PooledChatActiveObserver(activeBox: activeBox, envHostActive: envHostActive) { active in
+                PooledChatActiveObserver(activeBox: activeBox, envHostActive: envHostActive) { active, isTransition in
                     viewport.setPoolActive(active)
                     selection.setPoolActive(active)
                     if active {
                         let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
                         viewport.syncForPoolReveal(order: queue.order, model: store.chatScroll, rows: queue.transcript, revision: bot.historyRevision, follow: !selection.characters.holdsScroll)
                         UISmokeProbe.renderedChats.insert(bot.id)
-                        if bot.backend == .herdr, store.launchWorkEnabled {
-                            Task { await store.refreshHerdrAgentReading(for: bot) }
-                            Task { await store.herdrChatShown(bot) }
+                        if isTransition {
+                            if bot.backend == .herdr, store.launchWorkEnabled {
+                                Task { await store.refreshHerdrAgentReading(for: bot) }
+                                Task { await store.herdrChatShown(bot) }
+                            }
+                            store.refreshSuggestion(for: bot, opened: true)
                         }
-                        store.refreshSuggestion(for: bot, opened: true)
                     } else {
                         terminal = nil
                         highlightedMessageID = nil
@@ -340,8 +362,6 @@ struct PooledChatView: View {
                 jumpToLatest
                 Text(bot.retiredBackend.map { "Read-only chat from \($0)." } ?? "Read-only chat from Grok Bot.").font(.system(size: 12)).foregroundStyle(.secondary).padding(14).frame(maxWidth: .infinity)
             } else {
-                let helpers = store.herdrHelpers[bot.id]?.inChat ?? []
-                let liveSteps = store.liveSteps[bot.id] ?? []
                 // What needs the person waits here, above the message box: an agent that asks something in its
                 // terminal; and what the main bot asks: new bots (Create or Dismiss), additions to "About you"
                 // (Remember or Don't save), and, once, the offer to get to know them.
@@ -361,15 +381,8 @@ struct PooledChatView: View {
                         HerdrModelChangeCard(manager: bot)
                         HerdrSleepRequestCard(manager: bot)
                     }
-                    if bot.backend == .herdr, !helpers.isEmpty {
-                        HerdrHelperAgentsCard(helpers: helpers, tint: bot.colours, openTerminal: { helper in
-                            terminal = HerdrTerminalTarget(agent: helper.ref, title: "\(bot.name) · \(helper.name)")
-                        }, openDetails: { helper in store.open(helper, of: bot) })
-                    }
-                    if !liveSteps.isEmpty {
-                        LiveChecklistView(steps: liveSteps, tint: bot.colours)
-                    }
-                }.padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil || !helpers.isEmpty || !liveSteps.isEmpty ? 8 : 0).frame(maxWidth: .infinity)
+                    ChatBottomLiveCards(store: store, bot: bot, terminal: $terminal)
+                }.padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil ? 8 : 0).frame(maxWidth: .infinity)
                 if let goal = bot.goal, goal.showsStatus {
                     GoalStatusView(bot: bot, goal: goal)
                 }
@@ -383,6 +396,36 @@ struct PooledChatView: View {
         }
         .frame(maxWidth: .infinity).glassGroup(spacing: 4)
 
+    }
+}
+
+/// Scoped helper-agents and live-checklist cards above the composer, observing only this bot's
+/// `HerdrPollingState.BotBox` so helper ticks and streamed live steps never invalidate `ChatView.body`.
+private struct ChatBottomLiveCards: View {
+    let store: AppStore
+    let bot: Bot
+    @Binding var terminal: HerdrTerminalTarget?
+
+    var body: some View {
+        let box = store.herdrPolling.botBox(for: bot.id)
+        let _ = box.helpersRevision
+        let helpers = store.herdrHelpers[bot.id]?.inChat ?? []
+        let liveSteps = box.liveSteps
+        let hasCards = (bot.backend == .herdr && !helpers.isEmpty) || !liveSteps.isEmpty
+        if hasCards {
+            VStack(spacing: 8) {
+                if bot.backend == .herdr, !helpers.isEmpty {
+                    HerdrHelperAgentsCard(helpers: helpers, tint: bot.colours, openTerminal: { helper in
+                        terminal = HerdrTerminalTarget(agent: helper.ref, title: "\(bot.name) · \(helper.name)")
+                    }, openDetails: { helper in store.open(helper, of: bot) })
+                }
+                if !liveSteps.isEmpty {
+                    LiveChecklistView(steps: liveSteps, tint: bot.colours)
+                }
+            }
+            .padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil ? 0 : 8)
+            .frame(maxWidth: .infinity)
+        }
     }
 }
 
@@ -444,7 +487,7 @@ private struct ChatTranscriptRows: View {
                     .id(message.id)
                     .chatRow(message.id)
                     .selectableMessage(message.id, in: selection)
-                    .environment(\.deferTranscriptTextViews, viewport.isTextViewDeferred(at: index, lastShownIndex: lastShownIndex))
+                    .environment(\.deferTranscriptTextViews, viewport.isTextViewDeferred(at: index, id: message.id, lastShownIndex: lastShownIndex))
             }
             if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
             if bot.backend == .herdr, !bot.isReadOnlyArchive, !viewport.hasLater, !viewport.hasMountedLater, viewport.mountedRange.upperBound >= shown.count {
@@ -530,7 +573,7 @@ private struct ChatComposerHost: View {
                          send: send, stop: { store.stop(bot) }, attach: attach, pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
                          reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
                          mentionMembers: store.directMentionMembers,
-                         todoMentionItems: store.todoMentionItems(for: bot),
+                         todoMentionItems: draft.contains("#") ? store.todoMentionItems(for: bot) : [],
                          onTodoMentionTrigger: {
                              guard bot.backend == .herdr else { return }
                              let server = store.herdrServer(for: bot)
@@ -642,12 +685,12 @@ private struct ChatComposerHost: View {
 private struct PooledChatActiveObserver: View {
     let activeBox: PooledHostActiveBox?
     let envHostActive: Bool
-    let onChange: (Bool) -> Void
+    let onChange: (Bool, Bool) -> Void
 
     var body: some View {
         let active = activeBox?.isActive ?? envHostActive
-        Color.clear.onChange(of: active, initial: true) { _, next in
-            onChange(next)
+        Color.clear.onChange(of: active, initial: true) { old, next in
+            onChange(next, old != next)
         }
     }
 }

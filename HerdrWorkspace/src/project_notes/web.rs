@@ -31,6 +31,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/projects/{id}/notes/delta", get(delta))
         .route("/api/projects/{id}/notes/context-pack", get(context_pack))
         .route("/api/projects/{id}/notes/reindex", post(reindex))
+        .route("/api/projects/{id}/notes/compact", post(compact))
         .route("/api/projects/{id}/notes/export", get(export))
         .route(
             "/api/projects/{id}/notes/policy",
@@ -356,6 +357,54 @@ async fn reindex(
     };
     let receipt = reindex_project(&w.history, project, emb, opts).await?;
     Ok(Json(receipt))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompactInput {
+    #[serde(default)]
+    older_than_ms: Option<i64>,
+    #[serde(default)]
+    older_than_secs: Option<u64>,
+    #[serde(default = "default_true")]
+    optimize_fts: bool,
+}
+
+
+async fn compact(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let input: CompactInput = if body.is_empty() {
+        CompactInput {
+            older_than_ms: None,
+            older_than_secs: None,
+            optimize_fts: true,
+        }
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| Failure::Input("Invalid compact parameters."))?
+    };
+    let cutoff_ms = match (input.older_than_ms, input.older_than_secs) {
+        (Some(ms), _) => Some(ms),
+        (None, Some(secs)) => {
+            let delta = i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000);
+            Some(now().saturating_sub(delta))
+        }
+        (None, None) => None,
+    };
+    let mut purged_any = false;
+    let res = in_project(&w, project, true, |db| {
+        let receipt = compact_archived_notes(db, project, cutoff_ms, input.optimize_fts)
+            .map_err(StoreError::from)?;
+        purged_any = receipt["purged_revisions"].as_u64().unwrap_or(0) > 0;
+        Ok(receipt)
+    })?;
+    if purged_any {
+        w.history.note_vectors().invalidate_project(project);
+    }
+    Ok(res)
 }
 
 async fn export(

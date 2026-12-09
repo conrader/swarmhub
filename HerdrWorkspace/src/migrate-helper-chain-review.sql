@@ -23,5 +23,5 @@ CREATE INDEX IF NOT EXISTS helper_review_chains_review
     ON helper_review_chains(review_launch)
     WHERE review_launch IS NOT NULL;
 
-PRAGMA user_version = 129;
+PRAGMA user_version = 130;
 COMMIT;

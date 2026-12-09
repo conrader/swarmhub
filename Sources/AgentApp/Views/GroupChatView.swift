@@ -67,6 +67,17 @@ struct GroupChatView: View {
                 .messageSelection(selection, viewport: viewport).onChange(of: group.id) { _, _ in selection.clear() }
                 .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
                 .onChange(of: shown.last?.content) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
+                .background {
+                    if let streamingTail = shown.last, streamingTail.isStreaming {
+                        StreamingTailScrollFollower(
+                            message: streamingTail,
+                            isActive: true,
+                            canFollow: { !selection.characters.holdsScroll },
+                            viewport: viewport,
+                            proxy: proxy
+                        )
+                    }
+                }
                 .onChange(of: commands) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { old, new in viewport.arrived(new - old, follow: !selection.characters.holdsScroll) }
                 .onDisappear { viewport.cancelOpeningExpansion() }
@@ -90,7 +101,7 @@ struct GroupChatView: View {
                                  pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
                                  reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
                                  mentionMembers: GroupRouting.mentionable(store.routingMembers(of: group)),
-                                 todoMentionItems: store.todoMentionItems(for: group),
+                                 todoMentionItems: draft.contains("#") ? store.todoMentionItems(for: group) : [],
                                  onTodoMentionTrigger: { refreshMissingGroupTodos() },
                                  isGroupChat: true,
                                  wantsFocus: composerWantsFocus,
@@ -239,12 +250,15 @@ private struct GroupTranscriptRows: View {
                 Text("Message everyone, or address one bot with @name.").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
             }
             if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
-            ForEach(shown[viewport.mountedRange.clamped(to: 0..<shown.count)]) { message in
+            let page = shown[viewport.mountedRange.clamped(to: 0..<shown.count)]
+            let lastShownIndex = shown.isEmpty ? nil : shown.count - 1
+            ForEach(Array(zip(page.indices, page)), id: \.1.id) { index, message in
                 GroupMessageRow(message: message, author: message.authorID.flatMap { id in store.bots.first { $0.id == id } },
                                 repliedMessage: message.replyToID.flatMap { id in group.messages.first { $0.id == id } }, groupID: group.id)
                     .id(message.id)
                     .chatRow(message.id)
                     .selectableMessage(message.id, in: selection)
+                    .environment(\.deferTranscriptTextViews, viewport.isTextViewDeferred(at: index, id: message.id, lastShownIndex: lastShownIndex))
             }
             if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
             if !viewport.hasLater, !viewport.hasMountedLater, viewport.mountedRange.upperBound >= shown.count {

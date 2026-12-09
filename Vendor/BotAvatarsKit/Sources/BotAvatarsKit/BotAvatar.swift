@@ -253,13 +253,21 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
         }
 
         func attach(to model: BotAvatarModel?) {
+            model?.shouldAnimate = { [weak self] in
+                guard let self, let window = self.window, window.isVisible, !window.isMiniaturized,
+                      !self.isHiddenOrHasHiddenAncestor, !self.visibleRect.isEmpty else { return false }
+                if window.screen != nil && !window.occlusionState.contains(.visible) { return false }
+                return true
+            }
             model?.onTickDisplay = { [weak self] in
                 self?.requestTickRedraw()
             }
         }
 
         func requestTickRedraw() {
-            guard let window, window.isVisible, !isHiddenOrHasHiddenAncestor, !visibleRect.isEmpty else { return }
+            guard let window, window.isVisible, !window.isMiniaturized,
+                  !isHiddenOrHasHiddenAncestor, !visibleRect.isEmpty else { return }
+            if window.screen != nil && !window.occlusionState.contains(.visible) { return }
             needsDisplay = true
         }
 
@@ -283,6 +291,7 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
     func updateNSView(_ view: BotAvatarNSView, context: Context) {
         if view.model !== model || view.props != props || view.applyRevision != applyRevision {
             if view.model !== model {
+                view.model?.shouldAnimate = nil
                 view.model?.onTickDisplay = nil
                 view.model = model
                 view.attach(to: model)
@@ -294,6 +303,7 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ view: BotAvatarNSView, coordinator: ()) {
+        view.model?.shouldAnimate = nil
         view.model?.onTickDisplay = nil
         view.model = nil
     }
@@ -341,6 +351,10 @@ final class BotAvatarModel {
     private var restOnly = false
     private var lastDrawnFrame = -1
     private var tickFrame = 0
+    private var accumulatedDt = 0.0
+    private var hasDisplayedPose = false
+    private var lastDisplayedPose = BotAvatarPose()
+    var shouldAnimate: (() -> Bool)?
     var onTickDisplay: (() -> Void)?
     // TORVLI: (h) lock-protected draw snapshot so rendersAsynchronously: true never races with main-thread apply/tick.
     private let drawLock = NSLock()
@@ -414,7 +428,18 @@ final class BotAvatarModel {
         if p.shading == .plastic && !c.still {
             warmBotAvatarPlastic(p.type, devicePx: p.size * p.scale, depth: c.depth)
         }
-        if frozen || restOnly { stop() } else { start() }
+        if frozen || restOnly {
+            stop()
+        } else {
+            if first || old?.seed != p.seed {
+                // Stagger idle redraw phases across instances so rows never burst on the same frame.
+                let interval = p.size <= 44 ? 0.125 : 0.083
+                accumulatedDt = (p.seed ?? Double.random(in: 0..<1)) * interval
+            }
+            start()
+            BotAvatarClock.shared.setHighFPS(ObjectIdentifier(self), p.state == .working || sim.isHighMotion)
+        }
+        hasDisplayedPose = false
         // TORVLI: (h) publish immutable pose/config snapshot for async Canvas draws.
         let snapshotPose = restOnly ? (p.gaze?.restPose(p.state) ?? BotAvatarPose.rest(p.state)) : sim.pose
         drawLock.lock()
@@ -431,7 +456,8 @@ final class BotAvatarModel {
         drawLock.lock()
         drawRunning = true
         drawLock.unlock()
-        BotAvatarClock.shared.subscribe(ObjectIdentifier(self)) { [weak self] dt in self?.tick(dt) }
+        let high = props?.state == .working || sim.isHighMotion
+        BotAvatarClock.shared.subscribe(ObjectIdentifier(self), highFPS: high) { [weak self] dt in self?.tick(dt) }
     }
     func stop() {
         if !running { return }
@@ -442,13 +468,45 @@ final class BotAvatarModel {
         BotAvatarClock.shared.unsubscribe(ObjectIdentifier(self))
     }
 
+    private static func poseSignificantlyChanged(_ a: BotAvatarPose, _ b: BotAvatarPose, size: Double) -> Bool {
+        let scale = max(0.25, size / 100.0)
+        if abs(a.yaw - b.yaw) > 0.01 / scale { return true }
+        if abs(a.pitch - b.pitch) > 0.01 / scale { return true }
+        if abs(a.roll - b.roll) > 0.01 / scale { return true }
+        if abs(a.y - b.y) * scale > 0.2 { return true }
+        if abs(a.x - b.x) * scale > 0.2 { return true }
+        if abs(a.sx - b.sx) > 0.006 || abs(a.sy - b.sy) > 0.006 { return true }
+        if abs(a.blinkL - b.blinkL) > 0.03 || abs(a.blinkR - b.blinkR) > 0.03 { return true }
+        if abs(a.lookX - b.lookX) * scale > 0.15 || abs(a.lookY - b.lookY) * scale > 0.15 { return true }
+        if abs(a.laugh - b.laugh) > 0.03 || abs(a.whirl - b.whirl) > 0.02 { return true }
+        if abs(a.w[0] - b.w[0]) > 0.02 || abs(a.w[1] - b.w[1]) > 0.02 || abs(a.w[2] - b.w[2]) > 0.02 { return true }
+        return false
+    }
+
     private func tick(_ dt: Double) {
         guard let p = props else { return }
+        if let shouldAnimate, !shouldAnimate() {
+            accumulatedDt = 0
+            return
+        }
+        let pointerActive = p.interactive && BotAvatarPointer.shared.location != nil && globalFrame.width > 0
+        let highMotion = p.state == .working || sim.isHighMotion || pointerActive
+        let stepDt: Double
+        if highMotion {
+            stepDt = dt + accumulatedDt
+            accumulatedDt = 0
+        } else {
+            let idleInterval = p.size <= 44 ? 0.125 : 0.083
+            accumulatedDt += dt
+            guard accumulatedDt >= idleInterval else { return }
+            stepDt = accumulatedDt
+            accumulatedDt = 0
+        }
         let t0 = CFAbsoluteTimeGetCurrent()
         // TORVLI: a content target uses the same smoothed head/eye controls as a pointer.
         if let gaze = p.gaze {
             gaze.apply(to: sim)
-        } else if p.interactive, let ptr = BotAvatarPointer.shared.location, globalFrame.width > 0 {
+        } else if pointerActive, let ptr = BotAvatarPointer.shared.location {
             let box = globalFrame.width
             let dx = (ptr.x - globalFrame.midX) / box
             let dy = (ptr.y - globalFrame.midY) / box
@@ -459,10 +517,25 @@ final class BotAvatarModel {
         } else {
             sim.setPointer(x: 0, y: 0, strength: 0)
         }
-        sim.update(dt * p.speed)
-        if !restOnly {
+        var remaining = stepDt * p.speed
+        if remaining <= 0.05 {
+            sim.update(remaining)
+        } else {
+            while remaining > 0 {
+                let chunk = min(0.05, remaining)
+                sim.update(chunk)
+                remaining -= chunk
+            }
+        }
+        let nowHigh = p.state == .working || sim.isHighMotion || pointerActive
+        BotAvatarClock.shared.setHighFPS(ObjectIdentifier(self), nowHigh)
+        let newPose = sim.pose
+        let needsRedraw = !restOnly && (!hasDisplayedPose || highMotion || Self.poseSignificantlyChanged(newPose, lastDisplayedPose, size: p.size))
+        if needsRedraw {
+            lastDisplayedPose = newPose
+            hasDisplayedPose = true
             drawLock.lock()
-            drawPose = sim.pose
+            drawPose = newPose
             tickFrame &+= 1
             drawLock.unlock()
         }
@@ -471,7 +544,7 @@ final class BotAvatarModel {
         _lastTick = cost
         drawLock.unlock()
         BotAvatarClock.shared.recordTick(cost)
-        if !restOnly {
+        if needsRedraw {
             onTickDisplay?()
         }
     }

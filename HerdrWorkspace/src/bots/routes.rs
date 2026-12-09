@@ -43,6 +43,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/{id}/remove", post(remove))
         .route("/api/bots/{id}/stop", post(stop))
         .route("/api/bots/{id}/read", post(read))
+        .route("/api/bots/{id}/memory", get(memory))
         .route("/api/bots/{id}/exchanges", get(exchanges))
         .route("/api/bots/{id}/exchanges/{message}/cancel", post(cancel_exchange))
         .route("/api/bots/{id}/checkins", get(checkins).post(plan))
@@ -203,6 +204,16 @@ async fn list(State(w): State<Workspace>) -> Response {
     crate::history_http::read(&w.history, directory).await
         .map(|body| Json(body).into_response())
         .unwrap_or_else(IntoResponse::into_response)
+}
+
+async fn memory(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
+    answered(
+        crate::history_http::read(&w.history, move |db| super::memory::build(db, &id))
+            .await
+            .map_err(|_| storage(()))
+            .and_then(|snap| snap.ok_or_else(unknown))
+            .map(|snap| Json(snap).into_response()),
+    )
 }
 
 async fn fleet_policy(State(w): State<Workspace>) -> Response {

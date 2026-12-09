@@ -72,6 +72,9 @@ struct DraftState {
     /// The reply so far of an agent that sends the whole text on one connection: OpenCode's plugin and the
     /// Codex follower (`codex_agent::stream`). The number is the connection, so a newer one wins.
     streamed: HashMap<String, (u64, Draft)>,
+    /// Live streaming replies or contextual acknowledgements from Fast Front Desk (`fast_desk`).
+    /// Yields automatically as soon as the heavy lane emits its own `streamed` or `claude` preview.
+    fast_desk: HashMap<String, Draft>,
     claude: claude_preview::Previews,
     group: group_preview::Previews,
     tools: crate::tool_activity::Activity,
@@ -83,9 +86,10 @@ impl DraftState {
         Preview {
             tools: self.tools.snapshot(key),
             draft: self
-                .streamed
+                .fast_desk
                 .get(key)
-                .map(|(_, draft)| draft.clone())
+                .cloned()
+                .or_else(|| self.streamed.get(key).map(|(_, draft)| draft.clone()))
                 .or_else(|| {
                     self.claude.get(key).map(|(id, text)| Draft {
                         id: id.to_owned(),
@@ -225,6 +229,40 @@ impl Drafts {
     pub(crate) fn preview(&self, key: &str) -> Result<Preview, StoreError> {
         Ok(self.lock().map_err(|_| StoreError)?.preview(key))
     }
+
+    /// Publishes a live streaming draft delta from Fast Front Desk (`fast_desk`), waking SSE streams.
+    pub(crate) fn set_fast_draft(&self, key: &str, id: &str, text: &str) {
+        if let Ok(mut state) = self.lock() {
+            let trimmed = if text.len() > TEXT_LIMIT {
+                let mut end = TEXT_LIMIT;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &text[..end]
+            } else {
+                text
+            };
+            state.fast_desk.insert(
+                key.to_owned(),
+                Draft {
+                    id: id.to_owned(),
+                    text: trimmed.to_owned(),
+                },
+            );
+            drop(state);
+            self.announce();
+        }
+    }
+
+    /// Clears any live Fast Front Desk draft for `key` and notifies SSE streams.
+    pub(crate) fn clear_fast_draft(&self, key: &str) {
+        if let Ok(mut state) = self.lock()
+            && state.fast_desk.remove(key).is_some()
+        {
+            drop(state);
+            self.announce();
+        }
+    }
 }
 
 /// Local-only wake signal sent over `replies.sock` (0600); knowing a valid launch key only
@@ -361,6 +399,7 @@ async fn read_updates(w: Workspace, socket: UnixStream, source: u64) {
                 && launch_exists(&w, &update.key)
             {
                 let accepted = if let Ok(mut drafts) = w.drafts.lock() {
+                    drafts.fast_desk.remove(&update.key);
                     drafts.claude.apply(update);
                     true
                 } else {
@@ -427,6 +466,7 @@ async fn read_updates(w: Workspace, socket: UnixStream, source: u64) {
                 .get(&update.key)
                 .is_none_or(|(previous, _)| *previous <= source)
         {
+            drafts.fast_desk.remove(&update.key);
             drafts.streamed.insert(
                 update.key,
                 (

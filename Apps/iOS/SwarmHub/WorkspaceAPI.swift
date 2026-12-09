@@ -346,14 +346,14 @@ struct Profile: Decodable, Sendable {
     var sessions: [SessionRef] = []
 }
 
-struct HistoryTaskFile: Decodable, Sendable, Equatable, Identifiable {
+struct HistoryTaskFile: Codable, Sendable, Equatable, Identifiable {
     let id: Int
     let name: String
     let bytes: Int
 }
 
-struct HistoryPage: Decodable, Sendable, Equatable {
-    struct Item: Decodable, Sendable, Equatable, Identifiable {
+struct HistoryPage: Codable, Sendable, Equatable {
+    struct Item: Codable, Sendable, Equatable, Identifiable {
         let id: Int
         let kind: String
         let state: String
@@ -371,14 +371,127 @@ struct HistoryPage: Decodable, Sendable, Equatable {
 }
 
 struct BotHistory: Decodable, Sendable {
-    struct Entry: Decodable, Sendable, Equatable, Identifiable {
+    struct Party: Codable, Sendable, Equatable {
+        var id: String? = nil
+        let name: String
+    }
+
+    struct Exchange: Codable, Sendable, Equatable, Identifiable {
+        let id: Int
+        let from: Party
+        let to: Party
+        let kind: String
+        var state: String = ""
+        var text: String = ""
+        var about: Int? = nil
+        var wakes: Bool? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case id, from, to, kind, state, text, about, wakes
+        }
+
+        init(
+            id: Int,
+            from: Party,
+            to: Party,
+            kind: String,
+            state: String = "",
+            text: String = "",
+            about: Int? = nil,
+            wakes: Bool? = nil
+        ) {
+            self.id = id
+            self.from = from
+            self.to = to
+            self.kind = kind
+            self.state = state
+            self.text = text
+            self.about = about
+            self.wakes = wakes
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(Int.self, forKey: .id)
+            from = try c.decode(Party.self, forKey: .from)
+            to = try c.decode(Party.self, forKey: .to)
+            kind = try c.decode(String.self, forKey: .kind)
+            state = try c.decodeIfPresent(String.self, forKey: .state) ?? ""
+            text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+            about = try c.decodeIfPresent(Int.self, forKey: .about)
+            wakes = try c.decodeIfPresent(Bool.self, forKey: .wakes)
+        }
+
+        /// Whether this inter-bot message wakes the receiving bot vs is passive/informational.
+        /// Mirrors macOS `HerdrClient.TeamPage.Exchange.resolvedWakes`.
+        func resolvedWakes(notify: Bool = false) -> Bool {
+            if let wakes { return wakes }
+            return Self.inferredWakes(kind: kind, notify: notify)
+        }
+
+        static func inferredWakes(kind: String, notify: Bool = false) -> Bool {
+            switch kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "ask", "handoff", "hand-off", "reply", "decline": true
+            case "tell": notify
+            case "accept": false
+            default: false
+            }
+        }
+    }
+
+    struct Entry: Codable, Sendable, Equatable, Identifiable {
         let id: Int
         let kind: String
         let text: String
         let atMs: Int64
         let unread: Bool
+        var notify: Bool = false
         var code: String? = nil
         var journal: Int? = nil
+        var direction: String? = nil
+        var message: Exchange? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case id, kind, text, atMs, unread, notify, code, journal, direction, message
+        }
+
+        init(
+            id: Int,
+            kind: String,
+            text: String,
+            atMs: Int64,
+            unread: Bool,
+            code: String? = nil,
+            journal: Int? = nil,
+            notify: Bool = false,
+            direction: String? = nil,
+            message: Exchange? = nil
+        ) {
+            self.id = id
+            self.kind = kind
+            self.text = text
+            self.atMs = atMs
+            self.unread = unread
+            self.notify = notify
+            self.code = code
+            self.journal = journal
+            self.direction = direction
+            self.message = message
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(Int.self, forKey: .id)
+            kind = try c.decode(String.self, forKey: .kind)
+            text = try c.decode(String.self, forKey: .text)
+            atMs = try c.decode(Int64.self, forKey: .atMs)
+            unread = try c.decodeIfPresent(Bool.self, forKey: .unread) ?? false
+            notify = try c.decodeIfPresent(Bool.self, forKey: .notify) ?? false
+            code = try c.decodeIfPresent(String.self, forKey: .code)
+            journal = try c.decodeIfPresent(Int.self, forKey: .journal)
+            direction = try c.decodeIfPresent(String.self, forKey: .direction)
+            message = try c.decodeIfPresent(Exchange.self, forKey: .message)
+        }
     }
     let items: [Entry]
     let more: Bool

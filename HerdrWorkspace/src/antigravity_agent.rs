@@ -115,6 +115,7 @@ pub fn launch() -> Result<(), Error> {
     let plain = args.is_empty();
     let review_helper = is_helper && plain && crate::codex_agent::is_review_launch(&journal, &key);
     crate::runtimes::ModelAgent::Antigravity.add_model_arg(&mut args)?;
+    crate::runtimes::ModelAgent::Antigravity.add_effort_arg(&mut args, plain);
     apply_session_args(
         &mut args,
         &folder,
@@ -128,6 +129,7 @@ pub fn launch() -> Result<(), Error> {
         .env(WORKSPACE, &folder)
         .env(ROOT_PID_ENV, std::process::id().to_string())
         .env_remove(crate::runtimes::MODEL_ENV)
+        .env_remove(crate::runtimes::EFFORT_ENV)
         .env_remove(crate::TOKEN_ENV);
     if is_helper {
         cmd.env(HELPER_ENV, "1").env(HOOK_EXE_ENV, path);

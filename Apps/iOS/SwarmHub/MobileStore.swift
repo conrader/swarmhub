@@ -71,7 +71,15 @@ import SwiftUI
     @ObservationIgnored private var heldBurstTimers: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var activeRefresh: (connection: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var failedSendBots: Set<String> = []
+    @ObservationIgnored private var cachedProfiles: [Profile]?
+    @ObservationIgnored private var cachedProfilesAt: Date?
+    @ObservationIgnored private var profilesTask: (connection: UUID, task: Task<[Profile], Error>)?
+    @ObservationIgnored private var backfilledSessions: [String: SessionRef] = [:]
     private(set) var connectionID = UUID()
+
+    static let initialVisibleMessageTarget = 60
+    static let initialBackfillMaxPages = 3
+    private static let profilesCacheTTL: TimeInterval = 60
 
     private func api(for connection: UUID) -> WorkspaceAPI? {
         connection == connectionID ? api : nil
@@ -89,7 +97,13 @@ import SwiftUI
         heldBursts.removeAll()
         chats.removeAll()
         failedSendBots.removeAll()
+        cachedProfiles = nil
+        cachedProfilesAt = nil
+        profilesTask?.task.cancel()
+        profilesTask = nil
+        backfilledSessions.removeAll()
         journal = nil
+        historyCache = nil
         journalProblem = nil
         bots = []
         mainBot = nil
@@ -118,6 +132,8 @@ import SwiftUI
     @ObservationIgnored private let journalDirectory: URL
     @ObservationIgnored private var journal: ChatJournal?
     @ObservationIgnored private var journals: [URL: ChatJournal] = [:]
+    @ObservationIgnored private var historyCache: ChatHistoryCache?
+    @ObservationIgnored private var historyCaches: [URL: ChatHistoryCache] = [:]
     private(set) var journalProblem: String?
 
     private func openJournal(for api: WorkspaceAPI) {
@@ -135,6 +151,27 @@ import SwiftUI
         journals[file] = selected
         journal = selected
         restore(selected)
+
+        let cacheFile = ChatHistoryCache.file(for: api, directory: journalDirectory)
+        let cache = historyCaches[cacheFile] ?? ChatHistoryCache(file: cacheFile)
+        historyCaches[cacheFile] = cache
+        historyCache = cache
+        cache.load()
+        restoreHistoryCache(cache)
+    }
+
+    private func restoreHistoryCache(_ cache: ChatHistoryCache) {
+        for (id, saved) in cache.entries {
+            var chat = chats[id] ?? Chat()
+            if chat.session == nil || chat.session == saved.session {
+                chat.applyCached(saved)
+                chats[id] = chat
+            }
+        }
+    }
+
+    private func saveHistoryCache(_ chat: Chat, for id: String) {
+        historyCache?.save(chat.cachedHistorySnapshot(), for: id)
     }
 
     private func restore(_ journal: ChatJournal) {
@@ -170,6 +207,7 @@ import SwiftUI
 
     /// Synchronously flushes any dirty state and drains in-flight background journal writes (e.g. on backgrounding).
     func flushJournal() {
+        historyCache?.flush()
         guard let journal else { return }
         do {
             try journal.flush()
@@ -177,6 +215,10 @@ import SwiftUI
         } catch {
             journalProblem = Self.storageProblem
         }
+    }
+
+    func waitForHistoryCacheWrites() async {
+        await historyCache?.waitForPendingWrites()
     }
 
     @discardableResult
@@ -507,6 +549,20 @@ import SwiftUI
         return avatar
     }
 
+    /// Resolves a sender or receiver party on an inter-bot exchange card to its avatar look.
+    func partyLook(id: String?, name: String) -> BotExchangePartyLook? {
+        if let id = id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
+           let matched = bots.first(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame }) {
+            return BotExchangePartyLook(botID: matched.id, avatar: avatar(of: matched))
+        }
+        let target = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty,
+              let matched = bots.first(where: { $0.name.caseInsensitiveCompare(target) == .orderedSame }) else {
+            return nil
+        }
+        return BotExchangePartyLook(botID: matched.id, avatar: avatar(of: matched))
+    }
+
     /// A helper's conversation, read-only.
     func helperTranscript(_ session: SessionRef, in connection: UUID) async throws -> [ChatLine] {
         guard let api = api(for: connection) else { return [] }
@@ -644,11 +700,56 @@ import SwiftUI
         }
     }
 
-    private func resolveSession(_ bot: Bot, api: WorkspaceAPI, connection: UUID) async throws -> SessionRef? {
+    private func freshCachedProfiles(now: Date = .now) -> [Profile]? {
+        guard let cachedProfiles, let cachedProfilesAt,
+              now.timeIntervalSince(cachedProfilesAt) < Self.profilesCacheTTL else { return nil }
+        return cachedProfiles
+    }
+
+    private func fetchProfiles(api: WorkspaceAPI, connection: UUID, forceRefresh: Bool = false) async throws -> [Profile] {
+        if !forceRefresh, let cached = freshCachedProfiles() {
+            return cached
+        }
+        if !forceRefresh, let active = profilesTask, active.connection == connection {
+            return try await active.task.value
+        }
+        let task = Task<[Profile], Error> {
+            try await api.profiles()
+        }
+        profilesTask = (connection, task)
+        do {
+            let profiles = try await task.value
+            if profilesTask?.task == task { profilesTask = nil }
+            if connection == connectionID {
+                cachedProfiles = profiles
+                cachedProfilesAt = .now
+            }
+            return profiles
+        } catch {
+            if profilesTask?.task == task { profilesTask = nil }
+            throw error
+        }
+    }
+
+    private func resolveSession(
+        _ bot: Bot,
+        api: WorkspaceAPI,
+        connection: UUID,
+        preferCachedWorkspace: Bool = false,
+        allowCachedProfiles: Bool = false
+    ) async throws -> SessionRef? {
+        if preferCachedWorkspace, let existing = workspace {
+            if let live = liveSession(of: bot, in: existing) { return live }
+            let profiles = try await fetchProfiles(api: api, connection: connection, forceRefresh: !allowCachedProfiles)
+            guard connection == connectionID, !Task.isCancelled else { throw CancellationError() }
+            return Self.profile(of: bot, in: profiles)?.sessions.first
+        }
         let roster = try await api.workspace()
         guard connection == connectionID, !Task.isCancelled else { throw CancellationError() }
         if let live = liveSession(of: bot, in: roster) { return live }
-        return Self.profile(of: bot, in: try await api.profiles())?.sessions.first
+        let profiles = try await fetchProfiles(api: api, connection: connection, forceRefresh: !allowCachedProfiles)
+        guard connection == connectionID, !Task.isCancelled else { throw CancellationError() }
+        return Self.profile(of: bot, in: profiles)?.sessions.first
     }
 
     func loadChat(_ bot: Bot, in connection: UUID) async {
@@ -660,13 +761,26 @@ import SwiftUI
             let session: SessionRef?
             if let chat = chats[bot.id], chat.loaded || chat.session != nil { session = chat.session }
             else if let live = liveSession(of: bot, in: workspace) { session = live }
-            else { session = try await resolveSession(bot, api: api, connection: connection) }
+            else if let cached = freshCachedProfiles().flatMap({ Self.profile(of: bot, in: $0)?.sessions.first }) { session = cached }
+            else {
+                session = try await resolveSession(
+                    bot,
+                    api: api,
+                    connection: connection,
+                    preferCachedWorkspace: workspace != nil,
+                    allowCachedProfiles: true
+                )
+            }
             guard current() else { return }
             let page: HistoryPage?
             if let session { page = try await api.history(session) } else { page = nil }
             guard current() else { return }
             var chat = chats[bot.id] ?? Chat()
-            if chat.session != session { noticeReads[bot.id] = nil }
+            chat.botName = bot.name
+            if chat.session != session {
+                noticeReads[bot.id] = nil
+                backfilledSessions.removeValue(forKey: bot.id)
+            }
             chat.select(session)
             if let page { chat.apply(page) }
             chat.loaded = true
@@ -681,11 +795,40 @@ import SwiftUI
                 chats[bot.id] = chat
                 syncFailedSendBots()
                 save(chat, for: bot.id, immediately: false)
+                saveHistoryCache(chat, for: bot.id)
             }
         } catch {
             guard current() else { return }
             chats[bot.id, default: Chat()].clearStopProblem()
             chats[bot.id, default: Chat()].problem = error.localizedDescription
+        }
+    }
+
+    /// Backfills additional history pages after first paint so each bot opens with a generous
+    /// message window (e.g. 60+ visible lines) instead of a single 30-row server page.
+    func backfillInitialHistory(
+        _ bot: Bot,
+        in connection: UUID,
+        targetVisibleCount: Int = MobileStore.initialVisibleMessageTarget,
+        maxPages: Int = MobileStore.initialBackfillMaxPages
+    ) async {
+        guard connection == connectionID, !Task.isCancelled,
+              let initial = chats[bot.id], initial.loaded, let session = initial.session else { return }
+        guard backfilledSessions[bot.id] != session else { return }
+        backfilledSessions[bot.id] = session
+
+        var pagesFetched = 0
+        while pagesFetched < maxPages, !Task.isCancelled, connection == connectionID {
+            guard let current = chats[bot.id],
+                  current.session == session,
+                  let cursorBefore = current.before,
+                  current.lines.count < targetVisibleCount,
+                  current.loadingOlder == nil else { break }
+            await loadOlder(bot, in: connection)
+            pagesFetched += 1
+            if chats[bot.id]?.before == cursorBefore {
+                break
+            }
         }
     }
 
@@ -700,6 +843,8 @@ import SwiftUI
                   chat.session == previous.session, chat.session != session else { return }
             chatReads[bot.id] = nil
             noticeReads[bot.id] = nil
+            backfilledSessions.removeValue(forKey: bot.id)
+            chat.botName = bot.name
             chat.select(session)
             chat.loaded = session == nil
             chat.clearStopProblem()
@@ -707,6 +852,7 @@ import SwiftUI
             chats[bot.id] = chat
             syncFailedSendBots()
             save(chat, for: bot.id, immediately: false)
+            saveHistoryCache(chat, for: bot.id)
             if session != nil { await loadChat(bot, in: connection) }
         } catch { /* Continue reading the last known session. */ }
     }
@@ -715,11 +861,15 @@ import SwiftUI
         guard let api = api(for: connection), chats[bot.id]?.loaded == true else { return }
         let read = UUID()
         noticeReads[bot.id] = read
-        guard let feed = try? await api.botHistory(bot: bot.id, limit: 40),
+        guard let feed = try? await api.botHistory(bot: bot.id, limit: 150),
               !Task.isCancelled, noticeReads[bot.id] == read, var chat = chats[bot.id] else { return }
+        chat.botName = bot.name
         chat.applyNotices(feed.items)
         if let newest = feed.items.last?.id { chat.readTarget = max(chat.readTarget ?? 0, newest) }
-        if chats[bot.id] != chat { chats[bot.id] = chat }
+        if chats[bot.id] != chat {
+            chats[bot.id] = chat
+            saveHistoryCache(chat, for: bot.id)
+        }
     }
 
     var outstandingReceipts: [String: [Chat.Outgoing]] {
@@ -906,11 +1056,13 @@ import SwiftUI
         do {
             let page = try await api.history(session, before: cursor)
             guard current(), !Task.isCancelled, var updated = chats[bot.id] else { return }
+            updated.botName = bot.name
             updated.apply(page, before: cursor)
             updated.lastOlderPage = requestID
             chats[bot.id] = updated
             syncFailedSendBots()
             save(updated, for: bot.id, immediately: false)
+            saveHistoryCache(updated, for: bot.id)
         } catch {
             if current(), !Task.isCancelled { chats[bot.id]?.problem = error.localizedDescription }
         }

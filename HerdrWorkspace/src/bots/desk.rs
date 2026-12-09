@@ -1912,12 +1912,19 @@ async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result
     let templates = w.core.templates().await.map_err(crate::helpers::explain)?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
     // During a quota fallback the agent starts on the fallback's template and model; the saved ones stay.
-    let (template, model_id, expected_tool_review, reviewed) = {
+    let (template, model_id, expected_tool_review, reviewed, effort) = {
         let db = w.history.db().map_err(|_| STORAGE)?;
         let defaults = Settings::load(&db).map_err(|_| STORAGE)?.default_models;
         let (template, model) = launch_template_model(&db, bot, &templates, &catalog, &defaults)?;
         let settings = crate::bot_agent_settings::for_bot(&db, &bot.id).map_err(|_| STORAGE)?;
-        (template, model, settings.review_every_tool, settings.reviewed_role)
+        let effort = crate::fast_desk::latest_turn_effort(&db, &bot.id);
+        let model = match (effort, catalog.model_target(template)) {
+            (Some(eff), Some(crate::runtimes::ModelTarget::Builtin(agent))) => {
+                crate::fast_desk::map_model_for_effort(agent, model.as_deref(), eff).or(model)
+            }
+            _ => model,
+        };
+        (template, model, settings.review_every_tool, settings.reviewed_role, effort)
     };
     let (profile, name, projects) = {
         let db = w.history.db().map_err(|_| STORAGE)?;
@@ -1970,6 +1977,7 @@ async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result
         expected_reviewed_role: reviewed.is_some(),
         model_choice: None,
         model_id,
+        effort,
         expected_core: reviewed.as_ref().map(|role| role.core.clone()),
         workspace_id: (bot.id.len() == 36).then(|| bot.id.clone()),
         standing_instructions: None,

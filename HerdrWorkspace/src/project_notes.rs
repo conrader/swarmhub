@@ -40,7 +40,7 @@ const MISSING: &str = "Project or note unavailable.";
 const STALE: &str = "The note has changed. Read the current revision before proposing an edit.";
 
 pub(crate) const CLI_USAGE: &str =
-    "Notes: notes export --project <name|id> --dir <path> [--db <sqlite-path>]";
+    "Notes: notes export --project <name|id> --dir <path> [--db <sqlite-path>] | notes compact --project <name|id> [--older-than-days <N>] [--vacuum] [--db <sqlite-path>]";
 
 /// Source-system identities are distinct from the project/note/revision used for authorization.
 /// Links and digests are citations, never fetch instructions.
@@ -1761,44 +1761,90 @@ pub(super) fn export_project_to_dir(
     Ok(files.len())
 }
 
-/// CLI handler for `swarmhub-herdr notes export --project <name|id> --dir <path> [--db <sqlite-path>]`.
-pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args_os().skip(2);
-    let Some(sub) = args.next() else {
-        return Err(format!("Usage: swarmhub-herdr {CLI_USAGE}").into());
-    };
-    if sub != "export" {
-        return Err(format!("Unknown notes subcommand. Usage: swarmhub-herdr {CLI_USAGE}").into());
-    }
-    let mut project_spec: Option<String> = None;
-    let mut dir: Option<PathBuf> = None;
-    let mut db_path: Option<PathBuf> = None;
 
-    while let Some(flag) = args.next() {
-        match flag.to_str() {
-            Some("--project") => {
-                project_spec = Some(
-                    args.next()
-                        .and_then(|v| v.into_string().ok())
-                        .ok_or("Provide a project name or ID after --project.")?,
-                );
+/// Operator-only compaction: permanently purges archived notes (where every revision of the note
+/// is archived and `MAX(archived_ms) <= cutoff_ms`) from `note_proposals` (cascading to
+/// `note_revisions`, `note_chunk_vectors`, `note_links`) and optionally optimizes `note_fts`.
+/// Active notes remain strictly protected both by query predicates and by `note_revision_no_delete`.
+pub(crate) fn compact_archived_notes(
+    db: &Connection,
+    project: i64,
+    older_than_ms: Option<i64>,
+    optimize_fts: bool,
+) -> rusqlite::Result<Value> {
+    let cutoff_ms = older_than_ms.unwrap_or(i64::MAX);
+    let mut stmt = db.prepare(
+        "SELECT note, count(*) AS rev_count
+         FROM note_revisions
+         WHERE project = ?1
+         GROUP BY note
+         HAVING sum(CASE WHEN archived_ms IS NULL THEN 1 ELSE 0 END) = 0
+            AND max(archived_ms) <= ?2",
+    )?;
+    let purgeable: Vec<(i64, i64)> = stmt
+        .query_map(params![project, cutoff_ms], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut purged_notes: usize = 0;
+    let mut purged_revisions: usize = 0;
+    let mut purged_proposals: usize = 0;
+
+    if !purgeable.is_empty() {
+        let mut prop_stmt = db.prepare(
+            "SELECT proposal FROM note_revisions
+             WHERE project = ?1 AND note = ?2 AND archived_ms IS NOT NULL",
+        )?;
+        let mut del_prop_stmt = db.prepare(
+            "DELETE FROM note_proposals WHERE project = ?1 AND id = ?2",
+        )?;
+        for (note_id, rev_cnt) in &purgeable {
+            let proposals: Vec<i64> = prop_stmt
+                .query_map(params![project, note_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if proposals.is_empty() {
+                continue;
             }
-            Some("--dir") => {
-                dir = Some(PathBuf::from(
-                    args.next().ok_or("Provide an output directory after --dir.")?,
-                ));
+            for prop_id in proposals {
+                purged_proposals += del_prop_stmt.execute(params![project, prop_id])?;
             }
-            Some("--db") => {
-                db_path = Some(PathBuf::from(
-                    args.next().ok_or("Provide a SQLite path after --db.")?,
-                ));
-            }
-            _ => return Err(format!("Usage: swarmhub-herdr {CLI_USAGE}").into()),
+            purged_notes += 1;
+            purged_revisions += *rev_cnt as usize;
         }
     }
 
-    let project_spec = project_spec.ok_or(format!("Missing --project. Usage: swarmhub-herdr {CLI_USAGE}"))?;
-    let dir = dir.ok_or(format!("Missing --dir. Usage: swarmhub-herdr {CLI_USAGE}"))?;
+    let mut fts_optimized = false;
+    if optimize_fts && purged_revisions > 0 {
+        let has_fts: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'note_fts')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_fts {
+            db.execute("INSERT INTO note_fts(note_fts) VALUES('optimize')", [])?;
+            fts_optimized = true;
+        }
+    }
+
+    let remaining_archived_revisions: i64 = db.query_row(
+        "SELECT count(*) FROM note_revisions WHERE project = ?1 AND archived_ms IS NOT NULL",
+        [project],
+        |r| r.get(0),
+    )?;
+
+    Ok(json!({
+        "project": project,
+        "purged_notes": purged_notes,
+        "purged_revisions": purged_revisions,
+        "purged_proposals": purged_proposals,
+        "fts_optimized": fts_optimized,
+        "remaining_archived_revisions": remaining_archived_revisions,
+    }))
+}
+
+fn resolve_cli_db_and_project(
+    db_path: Option<PathBuf>,
+    project_spec: &str,
+) -> Result<(Connection, i64), Box<dyn std::error::Error>> {
     let sqlite_path = match db_path {
         Some(p) => p,
         None => match std::env::var_os("SWARMHUB_JOURNAL") {
@@ -1814,16 +1860,111 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         db.query_row(
             "SELECT id FROM projects WHERE lower(name) = lower(?1)",
-            [&project_spec],
+            [project_spec],
             |r| r.get(0),
         )
         .optional()?
         .ok_or_else(|| format!("No project found named '{project_spec}'."))?
     };
+    Ok((db, project_id))
+}
 
-    let count = export_project_to_dir(&db, project_id, &dir)?;
-    println!("Exported {count} notes from project '{project_spec}' to {}.", dir.display());
-    Ok(())
+/// CLI handler for `swarmhub-herdr notes export|compact ...`.
+pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(2);
+    let Some(sub) = args.next() else {
+        return Err(format!("Usage: swarmhub-herdr {CLI_USAGE}").into());
+    };
+    match sub.to_str() {
+        Some("export") => {
+            let mut project_spec: Option<String> = None;
+            let mut dir: Option<PathBuf> = None;
+            let mut db_path: Option<PathBuf> = None;
+
+            while let Some(flag) = args.next() {
+                match flag.to_str() {
+                    Some("--project") => {
+                        project_spec = Some(
+                            args.next()
+                                .and_then(|v| v.into_string().ok())
+                                .ok_or("Provide a project name or ID after --project.")?,
+                        );
+                    }
+                    Some("--dir") => {
+                        dir = Some(PathBuf::from(
+                            args.next().ok_or("Provide an output directory after --dir.")?,
+                        ));
+                    }
+                    Some("--db") => {
+                        db_path = Some(PathBuf::from(
+                            args.next().ok_or("Provide a SQLite path after --db.")?,
+                        ));
+                    }
+                    _ => return Err(format!("Usage: swarmhub-herdr {CLI_USAGE}").into()),
+                }
+            }
+
+            let project_spec = project_spec.ok_or(format!("Missing --project. Usage: swarmhub-herdr {CLI_USAGE}"))?;
+            let dir = dir.ok_or(format!("Missing --dir. Usage: swarmhub-herdr {CLI_USAGE}"))?;
+            let (db, project_id) = resolve_cli_db_and_project(db_path, &project_spec)?;
+            let count = export_project_to_dir(&db, project_id, &dir)?;
+            println!("Exported {count} notes from project '{project_spec}' to {}.", dir.display());
+            Ok(())
+        }
+        Some("compact") => {
+            let mut project_spec: Option<String> = None;
+            let mut older_than_days: Option<u64> = None;
+            let mut vacuum = false;
+            let mut db_path: Option<PathBuf> = None;
+
+            while let Some(flag) = args.next() {
+                match flag.to_str() {
+                    Some("--project") => {
+                        project_spec = Some(
+                            args.next()
+                                .and_then(|v| v.into_string().ok())
+                                .ok_or("Provide a project name or ID after --project.")?,
+                        );
+                    }
+                    Some("--older-than-days") => {
+                        let raw = args
+                            .next()
+                            .and_then(|v| v.into_string().ok())
+                            .ok_or("Provide a non-negative integer after --older-than-days.")?;
+                        older_than_days = Some(
+                            raw.parse::<u64>()
+                                .map_err(|_| "Provide a non-negative integer after --older-than-days.")?,
+                        );
+                    }
+                    Some("--vacuum") => {
+                        vacuum = true;
+                    }
+                    Some("--db") => {
+                        db_path = Some(PathBuf::from(
+                            args.next().ok_or("Provide a SQLite path after --db.")?,
+                        ));
+                    }
+                    _ => return Err(format!("Usage: swarmhub-herdr {CLI_USAGE}").into()),
+                }
+            }
+
+            let project_spec = project_spec.ok_or(format!("Missing --project. Usage: swarmhub-herdr {CLI_USAGE}"))?;
+            let (mut db, project_id) = resolve_cli_db_and_project(db_path, &project_spec)?;
+            let older_than_ms = older_than_days.map(|days| {
+                let delta_ms = (days as i64).saturating_mul(86_400_000);
+                history::now().saturating_sub(delta_ms)
+            });
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let receipt = compact_archived_notes(&tx, project_id, older_than_ms, true)?;
+            tx.commit()?;
+            if vacuum && receipt["purged_revisions"].as_u64().unwrap_or(0) > 0 {
+                db.execute_batch("VACUUM;")?;
+            }
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+            Ok(())
+        }
+        _ => Err(format!("Unknown notes subcommand. Usage: swarmhub-herdr {CLI_USAGE}").into()),
+    }
 }
 
 #[cfg(test)]

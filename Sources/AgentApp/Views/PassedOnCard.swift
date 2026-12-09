@@ -34,7 +34,6 @@ private struct PassedOnFold: View {
     let row: AppStore.PassedOnRow
     @ObservedObject var folds: ChatFolds
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var hovering = false
 
     private var isOpen: Bool { folds.state.isOpen(row.id) }
     private var colours: BotTint { row.sender?.colours ?? .app }
@@ -61,9 +60,8 @@ private struct PassedOnFold: View {
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 8).frame(maxWidth: PassedOnMetrics.width, alignment: .leading)
-        .background(colours.fill.opacity(BotTintPair.wash + (hovering && !open ? 0.05 : 0)), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(colours.fill.opacity(BotTintPair.wash), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(colours.border, lineWidth: 1))
-        .onHover { hovering = $0 }
     }
 
     /// The row that is always there: the face, who it is from over the first sentence, and the fold mark.

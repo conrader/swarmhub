@@ -338,6 +338,7 @@ struct WorkspaceActivityView: View {
     var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
 
     @ViewBuilder private var content: some View {
+        let _ = !attentionOnly ? (store.herdrPolling.fleet.presenceRevision, store.herdrPolling.fleet.helpersRevision) : (0, 0)
         let receipts = visibleDecisions
         // Keep Undo reachable after applying the last pending suggestion removes its activity row.
         let confirmed = attentionOnly ? snapshot.restoreManagers : []
