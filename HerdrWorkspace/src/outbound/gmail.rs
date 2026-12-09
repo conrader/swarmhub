@@ -1,13 +1,9 @@
 //! Gmail request and receipt contracts. The only transport is the executor fixture.
 use super::Email;
-use crate::email_drafts::mailbox;
-#[cfg(test)]
-use crate::email_drafts::{address_header, plain_eml};
-#[cfg(test)]
+use crate::email_drafts::{address_header, mailbox, plain_eml};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Message {
@@ -16,7 +12,6 @@ pub(crate) struct Message {
     pub thread_id: Option<String>,
 }
 
-#[cfg(test)]
 impl Message {
     pub(crate) fn from_snapshot(email: &Email, message_id: &str, reserved_ms: i64) -> Option<Self> {
         let date = chrono::DateTime::from_timestamp_millis(reserved_ms)?.to_rfc2822();

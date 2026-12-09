@@ -369,7 +369,11 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 name: required_str(args, "name")?.to_owned(),
             });
         }
-        _ => {}
+        _ => {
+            if let Some(ask) = crate::gmail_integration::parse_mcp_call(name, args)? {
+                return Ok(Action::Gmail(ask));
+            }
+        }
     }
     let ask = match name {
         "note_search" | "note_get" | "note_propose" | "note_list" | "note_delta"
@@ -1297,6 +1301,7 @@ fn tool_definitions() -> Value {
         }
     ]);
     tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
+    tools.as_array_mut().unwrap().extend(crate::gmail_integration::mcp_definitions());
     tools
 }
 

@@ -1234,6 +1234,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-helper-chain-review.sql"),
         include_str!("migrate-context-rotation.sql"),
         include_str!("migrate-note-events.sql"),
+        include_str!("migrate-gmail-integration.sql"),
     ]
 }
 
