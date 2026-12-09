@@ -2155,6 +2155,7 @@ async fn start(
                     approval_socket: approval_socket.to_str().unwrap_or_default(),
                     vault_session: vault_session.as_deref(),
                     model: Some(&model),
+                    effort: None,
                     results: None,
                     opencode_first_task: None,
                     workspace: None,

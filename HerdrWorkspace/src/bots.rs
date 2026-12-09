@@ -33,6 +33,7 @@ pub(crate) mod cli;
 pub(crate) mod desk;
 pub(crate) mod fleet_todos;
 pub(crate) mod goals;
+pub(crate) mod memory;
 pub(crate) mod missions;
 pub(crate) mod mcp;
 pub(crate) mod notes;
@@ -853,6 +854,10 @@ pub(crate) fn launch_note_for(
         &missions::standing(&db, &bot)?,
     );
     note.push_str(&browser::standing(&bot, holder.as_ref(), &command()));
+    if let Some(mem) = memory::compact_for_launch(&db, &bot.id)? {
+        note.push_str("\n\n");
+        note.push_str(&mem);
+    }
     Ok(Some((bot.id.clone(), note)))
 }
 

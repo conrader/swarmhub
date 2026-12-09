@@ -12,6 +12,7 @@ mod appearance;
 mod approval_rules;
 mod command_reviewer;
 mod quick_ack;
+mod fast_desk;
 mod project_command_rules;
 mod approvals;
 mod attention;
@@ -1349,6 +1350,8 @@ struct Launch {
     expected_runtime: Option<runtimes::Runtime>,
     model_choice: Option<runtimes::ModelChoice>,
     model_id: Option<String>,
+    #[serde(default)]
+    effort: Option<fast_desk::EffortHint>,
     workspace_id: Option<String>,
     expected_session_cap_cents: Option<i64>,
     #[serde(default)]
@@ -1527,7 +1530,7 @@ async fn launch_agent(
     let project_hint = projects::launch_hint(&launch_projects);
     // The agent of a registered bot reads the workspace's notes for bots with its first task (`bots`).
     let bot_note = bots::launch_note_for(&w, &body.name, &connected_ais)?;
-    let (owner, settings) = {
+    let (owner, settings, effective_effort) = {
         let db = w.history.db()?;
         let owner = resolve_launch_owner(
             &db,
@@ -1552,13 +1555,22 @@ async fn launch_agent(
             Some(id) => bot_agent_settings::for_bot(&db, id).map_err(StoreError::from)?,
             None => bot_agent_settings::Settings::default(),
         };
+        let effective_effort = fast_desk::resolve_effort_for_bot(
+            &db,
+            owner.as_deref(),
+            body.effort.or_else(|| owner.as_deref().and_then(|id| fast_desk::latest_turn_effort(&db, id))),
+            (!body.warm && !body.task.is_empty()).then_some(body.task.as_str()),
+        );
+        if let (Some(id), Some(eff)) = (owner.as_deref(), effective_effort) {
+            let _ = fast_desk::record_turn_effort(&db, id, eff, "launch");
+        }
         if let Some(role) = &settings.reviewed_role
             && (body.workspace_id.as_deref() != Some(role.bot.as_str())
                 || named.is_none_or(|bot| bot.id != role.bot || bot.agent_name != body.name || bot.template != role.template))
         {
             return Err(ApiError::Conflict(bot_agent_settings::ROLE_UNAVAILABLE));
         }
-        (owner, settings)
+        (owner, settings, effective_effort)
     };
     let auto_mode = settings.auto_mode;
     let review_every_tool = settings.review_every_tool;
@@ -1796,6 +1808,7 @@ async fn launch_agent(
                     approval_socket: approval_socket.to_str().unwrap_or_default(),
                     vault_session: vault_session.as_deref(),
                     model: model.as_ref(),
+                    effort: effective_effort.map(fast_desk::EffortHint::as_str),
                     results: results.as_deref().and_then(std::path::Path::to_str),
                     opencode_first_task: prepared.as_ref().and_then(|task| task.path().to_str()),
                     helper: None,
@@ -2479,6 +2492,29 @@ async fn send_message(
             prompt.insert_str(0, &tag);
         }
     }
+    let mut escalate_meta: Option<(Option<fast_desk::EffortHint>, Option<String>)> = None;
+    if let (Some(bid), Some(key)) = (bot_id.as_deref(), agent.launch_key())
+        && files.is_empty()
+        && quote.is_none()
+    {
+        match fast_desk::handle_bot_message(&w, bid, key, record, &body.text).await {
+            fast_desk::DispatchOutcome::Direct { reply } => {
+                return Ok(Json(json!({
+                    "task_id": record,
+                    "delivered": true,
+                    "fast_desk": true,
+                    "mode": "direct",
+                    "reply": reply,
+                    "effort": "low",
+                }))
+                .into_response());
+            }
+            fast_desk::DispatchOutcome::Escalate { effort, ack } => {
+                escalate_meta = Some((effort, ack));
+            }
+            fast_desk::DispatchOutcome::Fallback { .. } => {}
+        }
+    }
     if body.queue_if_busy {
         let agent_busy = agent
             .status
@@ -2516,11 +2552,13 @@ async fn send_message(
                 return Err(ApiError::Storage(err).recorded(record));
             }
             bots::desk::kick();
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({"task_id": record, "queued": true, "priority": "person"})),
-            )
-                .into_response());
+            let mut payload = json!({"task_id": record, "queued": true, "priority": "person"});
+            if let Some((effort, ack)) = escalate_meta {
+                payload["mode"] = json!("escalate");
+                payload["effort"] = json!(effort.map(fast_desk::EffortHint::as_str));
+                payload["ack"] = json!(ack);
+            }
+            return Ok((StatusCode::ACCEPTED, Json(payload)).into_response());
         }
     }
     // The journal keeps the person's own words; a bot's agent is typed the person's message first with any waiting quiet tells below a separator.

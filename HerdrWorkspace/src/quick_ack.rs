@@ -685,6 +685,21 @@ async fn acknowledge(
     if let Err(message) = request.validate() {
         return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response());
     }
+    // Prefer Direct-API Fast Front Desk acknowledgement when configured (sub-second, no CLI spawn).
+    let fast_desk_bot = w
+        .history
+        .db()
+        .ok()
+        .and_then(|db| bots::one(&db, &id.to_ascii_lowercase()).ok().flatten())
+        .map(|bot| (bot.id, bot.name));
+    if let Some((bot_id, bot_name)) = fast_desk_bot {
+        let (system, stdin) = prompt(&bot_name, &request);
+        if let Some(sentence) =
+            crate::fast_desk::quick_ack_sentence(&w.history, &bot_id, &system, &stdin).await
+        {
+            return Ok(Json(json!({ "sentence": sentence })).into_response());
+        }
+    }
     let resolved = resolve_bot_for_ack(&w, &id).await?;
     let sentence = answer(resolved, &request, &CACHE, async |r, system, stdin| spawn(r, system, stdin).await).await;
     Ok(Json(json!({ "sentence": sentence })).into_response())
