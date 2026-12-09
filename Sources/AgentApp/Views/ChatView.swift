@@ -109,6 +109,11 @@ struct PooledChatView: View {
 
     var body: some View {
         let _ = (ChatScrollProfiler.chatViewBodyCount &+= 1)
+        let isHostActive = activeBox?.isActive ?? envHostActive
+        let _ = isHostActive ? {
+            let box = store.herdrPolling.botBox(for: bot.id)
+            return (box.presenceRevision, box.readiness, box.reading, box.helpersRevision)
+        }() : nil
         let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
         let shown = queue.transcript
         let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll, rows: shown, revision: bot.historyRevision)
@@ -255,7 +260,9 @@ struct PooledChatView: View {
                 guard !files.isEmpty, !bot.isReadOnlyArchive else { return false }
                 store.attachmentIntake(for: bot.id).attach(files, store: store); return true
             }
-            .task(id: bot.id) { UISmokeProbe.renderedChats.insert(bot.id)
+            .task(id: bot.id) {
+                guard activeBox?.isActive ?? envHostActive else { return }
+                UISmokeProbe.renderedChats.insert(bot.id)
                 // The chat is on screen: its agent is started ahead of the first message when it has none.
                 if bot.backend == .herdr, store.launchWorkEnabled {
                     Task { await store.refreshHerdrAgentReading(for: bot) }
@@ -265,23 +272,26 @@ struct PooledChatView: View {
                     }
                     await store.herdrChatShown(bot)
                 }
-                store.refreshSuggestion(for: bot, opened: true) }
+                store.refreshSuggestion(for: bot, opened: true)
+            }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 if activeBox?.isActive ?? envHostActive, bot.backend == .herdr, store.launchWorkEnabled { store.herdrChatReturned(bot) }
             }
             .background {
-                PooledChatActiveObserver(activeBox: activeBox, envHostActive: envHostActive) { active in
+                PooledChatActiveObserver(activeBox: activeBox, envHostActive: envHostActive) { active, isTransition in
                     viewport.setPoolActive(active)
                     selection.setPoolActive(active)
                     if active {
                         let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
                         viewport.syncForPoolReveal(order: queue.order, model: store.chatScroll, rows: queue.transcript, revision: bot.historyRevision, follow: !selection.characters.holdsScroll)
                         UISmokeProbe.renderedChats.insert(bot.id)
-                        if bot.backend == .herdr, store.launchWorkEnabled {
-                            Task { await store.refreshHerdrAgentReading(for: bot) }
-                            Task { await store.herdrChatShown(bot) }
+                        if isTransition {
+                            if bot.backend == .herdr, store.launchWorkEnabled {
+                                Task { await store.refreshHerdrAgentReading(for: bot) }
+                                Task { await store.herdrChatShown(bot) }
+                            }
+                            store.refreshSuggestion(for: bot, opened: true)
                         }
-                        store.refreshSuggestion(for: bot, opened: true)
                     } else {
                         terminal = nil
                         highlightedMessageID = nil
@@ -642,12 +652,12 @@ private struct ChatComposerHost: View {
 private struct PooledChatActiveObserver: View {
     let activeBox: PooledHostActiveBox?
     let envHostActive: Bool
-    let onChange: (Bool) -> Void
+    let onChange: (Bool, Bool) -> Void
 
     var body: some View {
         let active = activeBox?.isActive ?? envHostActive
-        Color.clear.onChange(of: active, initial: true) { _, next in
-            onChange(next)
+        Color.clear.onChange(of: active, initial: true) { old, next in
+            onChange(next, old != next)
         }
     }
 }

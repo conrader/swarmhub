@@ -57,7 +57,7 @@ private struct HerdrHelperModelSectionBody: View {
                     }
                     if editingControls {
                         approvalSettings
-                    } else if store.autoSwitchPending(bot) || store.herdrAgentReadings[bot.id]?.autoRestartPending == true {
+                    } else if store.autoSwitchPending(bot) || store.herdrPolling.botBox(for: bot.id).reading?.autoRestartPending == true {
                         Label("Change pending until the session is idle", systemImage: "clock")
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -120,7 +120,7 @@ private struct HerdrHelperModelSectionBody: View {
                     if let reviewerError { Text(reviewerError).font(.callout).foregroundStyle(AppColor.caution) }
                 }
             }
-            let reading = store.herdrAgentReadings[bot.id]
+            let reading = store.herdrPolling.botBox(for: bot.id).reading
             VStack(alignment: .leading, spacing: 7) {
                 Text("Autonomy").font(.headline).foregroundStyle(.primary)
                 Picker("Autonomy", selection: Binding(get: { saved.effectiveAutonomy }, set: { level in Task { await setAutonomy(level) } })) {

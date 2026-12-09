@@ -1,20 +1,27 @@
 import Foundation
 
-/// Replies the app has already asked the workspace about in this run, by store and journal row.
-@MainActor private var publicationLookups = Set<String>()
-
 extension AppStore {
     /// A reply that reached the chat without following its turn (an answer to a message another bot passed on, read
     /// from the team history) carries no file cards: the history names the reply's journal row, not what its turn
     /// published. Reads the bot's session around that row and attaches the files the turn saved before it, so the
     /// reply shows them as previews and its `file://` links on the bot's machine open them.
     func attachJournalPublications(to row: ChatMessage, in bot: Bot) async {
-        guard row.role == .assistant, bot.backend == .herdr, !bot.isDemo, row.publishedResults?.files.isEmpty != false,
+        guard !checkedPublicationMessageIDs.contains(row.id),
+              row.role == .assistant, bot.backend == .herdr, !bot.isDemo, row.publishedResults?.files.isEmpty != false,
               let receipt = HerdrJournalReceipt(row), herdrServer(for: bot).id == receipt.serverID,
-              publicationLookups.insert("\(fileURL.path)|\(receipt.serverID):\(receipt.id)").inserted,
               let backend = try? herdrBackend(for: bot) else { return }
-        guard let files = try? await Self.journalPublications(forReply: receipt.id, client: backend.client, agentName: backend.agentName),
-              !files.isEmpty else { return }
+        checkedPublicationMessageIDs.insert(row.id)
+        let files: [HerdrPublishedResult]?
+        do {
+            files = try await Self.journalPublications(forReply: receipt.id, client: backend.client, agentName: backend.agentName)
+        } catch is CancellationError {
+            checkedPublicationMessageIDs.remove(row.id)
+            return
+        } catch {
+            if Task.isCancelled { checkedPublicationMessageIDs.remove(row.id) }
+            return
+        }
+        guard let files, !files.isEmpty else { return }
         // The row may have been removed, moved to another server or given its cards while the workspace answered.
         guard bots.contains(where: { $0 === bot }), bot.messages.contains(where: { $0 === row }),
               herdrServer(for: bot).id == receipt.serverID, row.publishedResults?.files.isEmpty != false,
