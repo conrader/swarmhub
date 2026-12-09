@@ -1107,11 +1107,30 @@ pub(crate) fn cli_watch() -> Done {
     if crate::platform::detach().is_err() {
         return Err("The watcher could not detach.".into());
     }
+    watch_trial(pid, seconds, Duration::from_secs(1))
+}
+
+fn port_accepting_connections(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(200),
+    )
+    .is_ok()
+}
+
+fn configured_port() -> u16 {
+    env::var("SWARMHUB_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8787)
+}
+
+fn watch_trial(pid: i32, ticks: u64, tick: Duration) -> Done {
     // SAFETY: signal 0 only asks whether the process is there.
     let alive = || unsafe { libc::kill(pid, 0) } == 0;
     let mut waited = 0;
     let why = loop {
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(tick);
         waited += 1;
         match Record::load() {
             Some(record) if record.state == "trial" && record.pid == pid as u32 => {}
@@ -1120,43 +1139,73 @@ pub(crate) fn cli_watch() -> Done {
         if !alive() {
             break "The new version ended while it was starting.";
         }
-        if waited >= seconds {
+        if waited >= ticks {
             break "The new version did not start serving in time.";
         }
     };
-    let Some(mut record) = Record::load().filter(|record| record.state == "trial") else {
+    if Record::load().is_none_or(|record| record.state != "trial" || record.pid != pid as u32) {
         return Ok(());
-    };
-    // A server that launchd keeps running is started by launchd, which would start the new program again the
-    // moment it ended. So that one is only held still while the previous program is put back, and then launchd
-    // is asked to end whatever it runs for the job and start the program that is back under the name.
+    }
+    // Always pause a live process BEFORE restoring the previous binary on disk, even when
+    // SWARMHUB_SERVICE_LABEL is unset: a custom launchd KeepAlive plist or systemd unit would
+    // otherwise respawn the *new* binary the instant SIGKILL lands, leaving the new binary running
+    // in memory while `undo()` overwrites the binary on disk with the previous version.
     let supervisor = crate::service::supervised();
+    let mut stopped = false;
     if alive() {
         // SAFETY: the process is the server this watcher was started for.
-        unsafe {
-            libc::kill(
-                pid,
-                if supervisor.is_some() {
-                    libc::SIGSTOP
-                } else {
-                    libc::SIGKILL
-                },
-            )
-        };
+        if unsafe { libc::kill(pid, libc::SIGSTOP) } == 0 {
+            stopped = true;
+        }
+    }
+    // Re-check once `pid` is paused: if it finished `update::started()` just before SIGSTOP,
+    // resume it and leave the successful update intact.
+    let Some(mut record) =
+        Record::load().filter(|record| record.state == "trial" && record.pid == pid as u32)
+    else {
+        if stopped {
+            // SAFETY: resume the process we just paused.
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+        }
+        return Ok(());
+    };
+    if let Err(err) = undo(&mut record, why) {
+        if stopped {
+            // Never leave the server frozen in SIGSTOP if rollback failed.
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+        }
+        return Err(err.into());
+    }
+    if let Some(label) = supervisor {
+        if crate::service::restart_job(&label) {
+            return Ok(());
+        }
+        // Fallback if launchctl kickstart failed: terminate the paused process so KeepAlive
+        // respawns the rolled-back binary we already placed on disk.
+        if alive() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        return Err("launchd did not restart the previous version.".into());
+    }
+    if alive() {
+        // SAFETY: the rolled-back binary is already in place on disk; now terminate the failed trial.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
         for _ in 0..50 {
-            if supervisor.is_some() || !alive() {
+            if !alive() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    undo(&mut record, why)?;
-    if let Some(label) = supervisor {
-        return if crate::service::restart_job(&label) {
-            Ok(())
-        } else {
-            Err("launchd did not restart the previous version.".into())
-        };
+    // If an external supervisor (e.g. a custom launchd KeepAlive plist or systemd unit without
+    // SWARMHUB_SERVICE_LABEL) immediately restarted the rolled-back binary and bound the port,
+    // do not spawn a conflicting second instance.
+    let port = configured_port();
+    for _ in 0..10 {
+        if port_accepting_connections(port) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
     let log = |name: &str| {
         fs::OpenOptions::new()
