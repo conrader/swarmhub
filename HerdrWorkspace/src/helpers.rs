@@ -3177,15 +3177,15 @@ mod tests {
         let msg_c = build_helper_message(task, Some(&plan_c));
 
         let marker = format!("Task: {task}");
-        let split_prefix = |msg: &str| -> (&str, &str) {
-            let at = msg.find(&marker).expect("prompt contains Task marker");
+        fn split_prefix<'a>(msg: &'a str, marker: &str) -> (&'a str, &'a str) {
+            let at = msg.find(marker).expect("prompt contains Task marker");
             let end = at + marker.len();
             (&msg[..end], &msg[end..])
-        };
+        }
 
-        let (prefix_a, tail_a) = split_prefix(&msg_a);
-        let (prefix_b, tail_b) = split_prefix(&msg_b);
-        let (prefix_c, tail_c) = split_prefix(&msg_c);
+        let (prefix_a, tail_a) = split_prefix(&msg_a, &marker);
+        let (prefix_b, tail_b) = split_prefix(&msg_b, &marker);
+        let (prefix_c, tail_c) = split_prefix(&msg_c, &marker);
 
         // Prefix up through `Task: {task}` is byte-identical across different helper names/keys/branches.
         assert_eq!(prefix_a, prefix_b);

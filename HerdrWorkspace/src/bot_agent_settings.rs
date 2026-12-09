@@ -764,33 +764,40 @@ mod tests {
             .build()
             .unwrap();
         let url = format!("http://localhost/api/bot-agent-settings/{bot_id}");
+        async fn parse_json(res: reqwest::Response) -> serde_json::Value {
+            let bytes = res.bytes().await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+        async fn post_json(
+            client: &reqwest::Client,
+            url: &str,
+            body: serde_json::Value,
+        ) -> reqwest::Response {
+            client
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap()
+        }
 
         // GET default returns null.
-        let initial: serde_json::Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+        let initial = parse_json(client.get(&url).send().await.unwrap()).await;
         assert_eq!(initial["context_rotation_tokens"], serde_json::Value::Null);
 
         // Invalid bounds are rejected with 400 and leave DB untouched.
         for bad in [0_i64, -1, 9_999, 150_001, 200_000] {
-            let res = client
-                .post(&url)
-                .json(&serde_json::json!({ "context_rotation_tokens": bad }))
-                .send()
-                .await
-                .unwrap();
+            let res = post_json(&client, &url, serde_json::json!({ "context_rotation_tokens": bad })).await;
             assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST, "expected 400 for {bad}");
         }
         assert_eq!(for_bot(&history.db().unwrap(), &bot_id).unwrap().context_rotation_tokens, None);
 
         // Valid lower, mid, and upper bounds persist in DB and return in GET/POST.
         for valid in [10_000_i64, 50_000, 150_000] {
-            let res = client
-                .post(&url)
-                .json(&serde_json::json!({ "context_rotation_tokens": valid }))
-                .send()
-                .await
-                .unwrap();
+            let res = post_json(&client, &url, serde_json::json!({ "context_rotation_tokens": valid })).await;
             assert_eq!(res.status(), reqwest::StatusCode::OK, "expected 200 for {valid}");
-            let body: serde_json::Value = res.json().await.unwrap();
+            let body = parse_json(res).await;
             assert_eq!(body["context_rotation_tokens"], serde_json::json!(valid));
             assert_eq!(
                 for_bot(&history.db().unwrap(), &bot_id).unwrap().context_rotation_tokens,
@@ -800,18 +807,13 @@ mod tests {
         }
 
         // Explicit null resets back to None (inherit workspace default).
-        let res = client
-            .post(&url)
-            .json(&serde_json::json!({ "context_rotation_tokens": null }))
-            .send()
-            .await
-            .unwrap();
+        let res = post_json(&client, &url, serde_json::json!({ "context_rotation_tokens": null })).await;
         assert_eq!(res.status(), reqwest::StatusCode::OK);
-        let reset: serde_json::Value = res.json().await.unwrap();
+        let reset = parse_json(res).await;
         assert_eq!(reset["context_rotation_tokens"], serde_json::Value::Null);
         assert_eq!(for_bot(&history.db().unwrap(), &bot_id).unwrap().context_rotation_tokens, None);
 
-        let after: serde_json::Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+        let after = parse_json(client.get(&url).send().await.unwrap()).await;
         assert_eq!(after["context_rotation_tokens"], serde_json::Value::Null);
         server.abort();
     }
