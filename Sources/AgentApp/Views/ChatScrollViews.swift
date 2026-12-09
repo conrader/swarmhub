@@ -157,7 +157,7 @@ import SwiftUI
                 upgradedRange = mountedRange.upperBound..<mountedRange.upperBound
             } else if heavy && order.count > 6 && mountedRange.count > 1 {
                 deferNonTailTextViews = true
-                upgradedRange = max(mountedRange.lowerBound, order.count - 1)..<order.count
+                upgradedRange = (mountedRange.upperBound - 1)..<mountedRange.upperBound
             } else if mountedRange.count > Self.visibleUpgradeBuffer * 2 + 1 {
                 deferNonTailTextViews = true
                 let seedCount = min(mountedRange.count, Self.visibleUpgradeBuffer * 2 + 1)

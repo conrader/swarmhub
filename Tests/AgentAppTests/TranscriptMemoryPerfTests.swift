@@ -314,4 +314,75 @@ struct TranscriptMemoryPerfTests {
         }
         #expect(!ChatMessage.renderedReplyCache.contains(tempID!))
     }
+
+    @Test func messageRenderLRUDoesNotRetainCycleOnRemoveAllOrDeinit() {
+        final class CachedBox {
+            let label: Int
+            init(_ label: Int) { self.label = label }
+        }
+
+        // 1. removeAll() must immediately release all cached objects (no prev/next retain cycle).
+        let lru = MessageRenderLRU<CachedBox>(capacity: 8)
+        weak var weakFirst: CachedBox?
+        weak var weakMiddle: CachedBox?
+        weak var weakLast: CachedBox?
+        do {
+            let boxes = (0..<5).map { CachedBox($0) }
+            for box in boxes {
+                lru.set(box, for: ObjectIdentifier(box))
+            }
+            weakFirst = boxes[0]
+            weakMiddle = boxes[2]
+            weakLast = boxes[4]
+        }
+        #expect(lru.count == 5)
+        #expect(weakFirst != nil && weakMiddle != nil && weakLast != nil)
+
+        lru.removeAll()
+        #expect(lru.count == 0)
+        #expect(weakFirst == nil, "removeAll() must break node links and release head/tail cached values")
+        #expect(weakMiddle == nil, "removeAll() must release interior cached values")
+        #expect(weakLast == nil, "removeAll() must release most-recently-used cached values")
+
+        // 2. Deallocating the LRU itself must immediately release all cached objects.
+        weak var deinitFirst: CachedBox?
+        weak var deinitMiddle: CachedBox?
+        weak var deinitLast: CachedBox?
+        do {
+            let transientLRU = MessageRenderLRU<CachedBox>(capacity: 8)
+            let boxes = (0..<5).map { CachedBox($0) }
+            for box in boxes {
+                transientLRU.set(box, for: ObjectIdentifier(box))
+            }
+            deinitFirst = boxes[0]
+            deinitMiddle = boxes[2]
+            deinitLast = boxes[4]
+            #expect(transientLRU.count == 5)
+        }
+        #expect(deinitFirst == nil, "Deallocating MessageRenderLRU must release oldest cached value")
+        #expect(deinitMiddle == nil, "Deallocating MessageRenderLRU must release interior cached value")
+        #expect(deinitLast == nil, "Deallocating MessageRenderLRU must release newest cached value")
+    }
+
+    @Test func heavyOpeningClampsUpgradedRangeInsideMountedRange() {
+        let model = ChatScrollModel()
+        let viewport = ChatViewport()
+        let botID = UUID()
+        let heavyBody = String(repeating: "Heavy markdown payload line for transcript perf check. ", count: 8)
+        let rows = (0..<80).map { i in
+            ChatMessage(role: .assistant, content: "Row \(i): \(heavyBody)")
+        }
+        let order = rows.map(\.id)
+
+        // Seed a remembered earlier buffer to exercise restoredOpeningRange on heavy opening.
+        model.rememberBuffer(botID, firstID: order[0], count: 60)
+
+        viewport.show(botID, order: order, model: model, rows: rows)
+
+        #expect(viewport.deferNonTailTextViews)
+        #expect(viewport.mountedRange.count > 1)
+        #expect(viewport.upgradedRange == (viewport.mountedRange.upperBound - 1)..<viewport.mountedRange.upperBound)
+        #expect(viewport.upgradedRange.lowerBound >= viewport.mountedRange.lowerBound)
+        #expect(viewport.upgradedRange.upperBound <= viewport.mountedRange.upperBound)
+    }
 }

@@ -53,7 +53,7 @@ final class MessageRenderLRU<Value>: @unchecked Sendable {
     private final class Node {
         let key: ObjectIdentifier
         var value: Value
-        var prev: Node?
+        weak var prev: Node?
         var next: Node?
 
         init(key: ObjectIdentifier, value: Value) {
@@ -118,9 +118,23 @@ final class MessageRenderLRU<Value>: @unchecked Sendable {
         removeNode(node)
     }
 
+    deinit {
+        unlinkAll()
+    }
+
     func removeAll() {
         lock.lock()
         defer { lock.unlock() }
+        unlinkAll()
+    }
+
+    private func unlinkAll() {
+        var cursor = head
+        while let node = cursor {
+            cursor = node.next
+            node.prev = nil
+            node.next = nil
+        }
         nodes.removeAll(keepingCapacity: false)
         head = nil
         tail = nil
