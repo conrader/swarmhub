@@ -2146,6 +2146,164 @@ pub(crate) fn helper_budget_metrics(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct MainTurnMetrics {
+    pub(crate) tool_calls: u32,
+    pub(crate) llm_calls: u32,
+    pub(crate) context_tokens: i64,
+    pub(crate) consecutive_polls: u32,
+}
+
+fn is_mid_turn_guard_steer(content: Option<&str>) -> bool {
+    let Some(text) = content else {
+        return false;
+    };
+    text.contains(crate::bots::turn_guard::MARATHON_STEER_PREFIX)
+        || text.contains("[From SwarmHub] Your main session has been running inline tools")
+        || text.contains("[From SwarmHub] A message from the person is waiting while this background turn runs")
+}
+
+fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> MainTurnMetrics {
+    let mut tool_calls: u32 = 0;
+    let mut llm_calls: u32 = 0;
+    let mut turn_context_tokens: i64 = 0;
+    let mut consecutive_polls: u32 = 0;
+    let mut pending_planner_calls: usize = 0;
+    let mut seen_planner_indices = std::collections::HashSet::new();
+    let mut seen_planner_tool_indices = std::collections::HashSet::new();
+    let mut seen_exec_indices = std::collections::HashSet::new();
+
+    for line in log.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(step) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let step_type = step["type"].as_str().unwrap_or("");
+        match step_type {
+            "USER_INPUT" => {
+                pending_planner_calls = 0;
+                if !is_mid_turn_guard_steer(step["content"].as_str()) {
+                    tool_calls = 0;
+                    llm_calls = 0;
+                    turn_context_tokens = 0;
+                    consecutive_polls = 0;
+                    seen_planner_indices.clear();
+                    seen_planner_tool_indices.clear();
+                    seen_exec_indices.clear();
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                let is_model = step["source"].as_str().is_none_or(|s| s == "MODEL");
+                if is_model {
+                    let counted = match step["step_index"].as_u64() {
+                        Some(idx) => seen_planner_indices.insert(idx),
+                        None => true,
+                    };
+                    if counted {
+                        llm_calls = llm_calls.saturating_add(1);
+                    }
+                    if let Some(ctx) = step["context_tokens"].as_i64().filter(|n| *n >= 0) {
+                        turn_context_tokens = turn_context_tokens.max(ctx);
+                    }
+                    let count = |field: &str| step[field].as_i64().filter(|n| *n >= 0);
+                    if let (Some(uncached), Some(output)) =
+                        (count("input_tokens"), count("output_tokens"))
+                    {
+                        let cached = count("cache_read_tokens").unwrap_or(0);
+                        let total = uncached.saturating_add(cached).saturating_add(output);
+                        turn_context_tokens = turn_context_tokens.max(total);
+                    }
+                }
+                if let Some(calls) = step["tool_calls"].as_array().filter(|c| !c.is_empty()) {
+                    let tools_unseen = match step["step_index"].as_u64() {
+                        Some(idx) => seen_planner_tool_indices.insert(idx),
+                        None => true,
+                    };
+                    if tools_unseen {
+                        tool_calls = tool_calls.saturating_add(calls.len() as u32);
+                        pending_planner_calls = calls.len();
+                        for call in calls {
+                            let name = call["name"]
+                                .as_str()
+                                .or_else(|| call["tool_name"].as_str())
+                                .unwrap_or("");
+                            if is_pure_poll_tool(name, &call["args"], None) {
+                                consecutive_polls = consecutive_polls.saturating_add(1);
+                            } else {
+                                consecutive_polls = 0;
+                            }
+                        }
+                    }
+                } else {
+                    pending_planner_calls = 0;
+                }
+            }
+            "TOOL_CALL" | "RUN_COMMAND" | "GENERIC" => {
+                let unseen = match step["step_index"].as_u64() {
+                    Some(idx) => seen_exec_indices.insert(idx),
+                    None => true,
+                };
+                if !unseen {
+                    continue;
+                }
+                if pending_planner_calls > 0 {
+                    pending_planner_calls -= 1;
+                    continue;
+                }
+                if let Some(name) = step["name"]
+                    .as_str()
+                    .or_else(|| step["tool_name"].as_str())
+                {
+                    tool_calls = tool_calls.saturating_add(1);
+                    if is_pure_poll_tool(name, &step["args"], step["content"].as_str()) {
+                        consecutive_polls = consecutive_polls.saturating_add(1);
+                    } else {
+                        consecutive_polls = 0;
+                    }
+                } else if step_type == "RUN_COMMAND" {
+                    tool_calls = tool_calls.saturating_add(1);
+                    let cmd = step["content"].as_str().unwrap_or("");
+                    if is_polling_command(cmd) {
+                        consecutive_polls = consecutive_polls.saturating_add(1);
+                    } else {
+                        consecutive_polls = 0;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    MainTurnMetrics {
+        tool_calls,
+        llm_calls,
+        context_tokens: turn_context_tokens.max(session_usage_ctx.unwrap_or(0).max(0)),
+        consecutive_polls,
+    }
+}
+
+/// Bounded, read-only inspection of an Antigravity main-chat session's `transcript.jsonl`
+/// for current-turn tool calls, LLM calls, context tokens, and trailing pure-poll calls.
+pub(crate) fn main_turn_metrics(
+    home: &Path,
+    conversation_id: &str,
+    session_usage_ctx: Option<i64>,
+) -> Option<MainTurnMetrics> {
+    let log = compact_path(home, conversation_id)
+        .and_then(|path| Transcript::read(&path, REPLY_LIMIT).ok().flatten());
+    match log {
+        Some(log) => Some(parse_main_turn_metrics(&log, session_usage_ctx)),
+        None => session_usage_ctx.map(|ctx| MainTurnMetrics {
+            tool_calls: 0,
+            llm_calls: 0,
+            context_tokens: ctx.max(0),
+            consecutive_polls: 0,
+        }),
+    }
+}
+
 #[cfg(test)]
 fn sync_live_steps_at(
     history: &history::History,
@@ -4203,5 +4361,62 @@ I started the dev server in the background.\n\
         // Transcript usage wins when larger than session_usage_ctx.
         let metrics2 = helper_budget_metrics(tmp.path(), conv, Some(100)).unwrap();
         assert_eq!(metrics2.context_tokens, 3_600);
+    }
+
+    #[test]
+    fn main_turn_metrics_resets_on_new_user_turn_but_preserves_counts_across_guard_steer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conv = "22222222-2222-2222-2222-222222222222";
+        let log_dir = tmp
+            .path()
+            .join(".gemini/antigravity-cli/brain")
+            .join(conv)
+            .join(LOGS);
+        fs::create_dir_all(&log_dir).unwrap();
+        let transcript = log_dir.join("transcript.jsonl");
+        let lines = [
+            // Prior turn (including huge pre-compaction context) must be ignored once new turn starts.
+            json!({"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Old turn"}),
+            json!({"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","context_tokens":240_000,"tool_calls":[
+                {"name":"read_file","args":{"Path":"a.rs"}},
+                {"name":"read_file","args":{"Path":"b.rs"}}
+            ]}),
+            // Current turn starts here.
+            json!({"step_index":3,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Audit module"}),
+            json!({"step_index":4,"type":"PLANNER_RESPONSE","source":"MODEL","status":"RUNNING","input_tokens":10_000,"output_tokens":200}),
+            json!({"step_index":4,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":10_000,"cache_read_tokens":40_000,"output_tokens":500,"tool_calls":[
+                {"name":"read_file","args":{"Path":"src/a.rs"}},
+                {"name":"run_command","args":{"CommandLine":"cargo check"}}
+            ]}),
+            // Execution steps matching PLANNER_RESPONSE.tool_calls and a nameless GENERIC result
+            // must not double-count tool_calls.
+            json!({"step_index":5,"type":"TOOL_CALL","source":"MODEL","name":"read_file","args":{"Path":"src/a.rs"}}),
+            json!({"step_index":6,"type":"RUN_COMMAND","source":"MODEL","status":"RUNNING","content":"cargo check"}),
+            json!({"step_index":6,"type":"RUN_COMMAND","source":"MODEL","status":"DONE","content":"cargo check"}),
+            json!({"step_index":7,"type":"GENERIC","source":"MODEL","status":"DONE","content":"Command exited with code 0."}),
+            // Mid-turn guardrail steer injected by TurnGuard must NOT reset current-turn counts.
+            json!({"step_index":8,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n[From SwarmHub] Main-turn guardrail: 25 tool calls.\n</USER_REQUEST>"}),
+            json!({"step_index":9,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","input_tokens":15_000,"cache_read_tokens":80_000,"output_tokens":400,"tool_calls":[
+                {"name":"manage_task","args":{"Action":"status","TaskId":"t1"}},
+                {"name":"read_file","args":{"Path":"/tmp/.system_generated/tasks/t1.log"}}
+            ]}),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&transcript, body).unwrap();
+
+        let metrics = main_turn_metrics(tmp.path(), conv, Some(50_000)).unwrap();
+        assert_eq!(metrics.tool_calls, 4);
+        assert_eq!(metrics.llm_calls, 2);
+        assert_eq!(metrics.context_tokens, 95_400);
+        assert_eq!(metrics.consecutive_polls, 2);
+
+        // session_usage_ctx wins when higher than current-turn transcript tokens.
+        let metrics_with_higher_usage = main_turn_metrics(tmp.path(), conv, Some(185_000)).unwrap();
+        assert_eq!(metrics_with_higher_usage.context_tokens, 185_000);
     }
 }

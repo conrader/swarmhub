@@ -27,8 +27,8 @@ pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks
 /// need the person, and name a `recommended:` option on every `choices` card (a mark only; SwarmHub never
 /// auto-answers cards).
 pub(crate) const RULINGS: &str = "- Decide routine ambiguities yourself; record each in one line (reply or `mission_note`): \"Decided: WHAT, because WHY; if wrong: COST\". Beyond the yeses above, ask only about the irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan.\n";
-/// Fan-out & helper-first rule, folded into the helper line: offload >30s work, parallelize, a worktree each, no stash, a build cap.
-const FAN_OUT: &str = "Offload >30s work (code/builds/tests/audits/research) via `helper start --worktree --after \"NEXT STEP\"` & end turn; avoid `helper wait` in chat. Parallel: --worktree for code, no git stash, ≤2 release builds/host.";
+/// Fan-out & helper-first rule, folded into the helper line: keep main turns lean, offload >30s work, parallelize, a worktree each, no stash, a build cap.
+const FAN_OUT: &str = "Keep main turns lean (<20 tool calls). Offload >30s work (code/builds/tests/audits/research) to parallel `--worktree` helpers (`helper start --worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. Parallel: --worktree for code, no git stash, ≤2 release builds/host.";
 
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, no re-review on CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME` (it checks your checkout). The merge still follows your autonomy rules; PASS is not permission to merge.\n\
 - Every `choices` card names `recommended: OPTION`. SwarmHub never clicks or auto-answers a card for the person — wait for their reply. When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply (incl. cancelled/replaced `draft`s): `bot card withdraw ID WHY` (`bot card list`); 24h expiry unless `bot card keep ID`.\n";
@@ -518,7 +518,9 @@ mod tests {
             let note = standing(bot, &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
             for said in [
                 FAN_OUT,
+                "Keep main turns lean (<20 tool calls)",
                 "Offload >30s work",
+                "parallel `--worktree` helpers",
                 "--worktree --after \"NEXT STEP\"",
                 "end turn",
                 "avoid `helper wait` in chat",
@@ -583,8 +585,8 @@ mod tests {
             "a bot is not told to write to itself"
         );
         assert!(!note.contains("You are the main bot"));
-        // 4,500 until 0.8.155, plus the rulings line every bot now reads.
-        assert!(note.len() < 4_800, "{} bytes", note.len());
+        // 4,500 until 0.8.155, 4,800 until 0.8.174, plus the lean main-turn reminder in FAN_OUT.
+        assert!(note.len() < 4_900, "{} bytes", note.len());
         // Bots are never told to add default:/deadline: 45m or expect SwarmHub to auto-answer cards.
         assert!(note.contains("Every `choices` card names `recommended: OPTION`"));
         assert!(note.contains("SwarmHub never clicks or auto-answers a card for the person — wait for their reply."));

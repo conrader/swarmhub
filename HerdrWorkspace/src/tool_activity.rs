@@ -309,6 +309,23 @@ impl Activity {
         self.counts.get(key).map(|count| count.calls)
     }
 
+    /// Number of retained recent tool calls for `key` whose timestamp is at or after `since_ms`.
+    pub(crate) fn recent_count_since(&self, key: &str, since_ms: i64) -> u64 {
+        let since = since_ms.max(0) as u64;
+        self.sessions.get(key).map_or(0, |calls| {
+            calls
+                .iter()
+                .filter(|call| {
+                    call.at.elapsed() < KEEP
+                        && call
+                            .started_ms
+                            .or(call.completed_ms)
+                            .is_some_and(|ms| ms >= since)
+                })
+                .count() as u64
+        })
+    }
+
     /// The count of a launch that ended; from now on it is among the first to go when room is needed.
     pub(crate) fn take_count(&mut self, key: &str) -> Option<u64> {
         let count = self.counts.get_mut(key)?;
