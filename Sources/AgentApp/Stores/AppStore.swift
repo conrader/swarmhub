@@ -706,32 +706,6 @@ import AppKit
         }
     }
 
-    /// Schedules an immediate write off the main thread without waiting for `saveDelay` or blocking MainActor
-    /// (falling back to synchronous `saveNow()` only when `saveDelay == .zero`, i.e., headless CLI / sync tests).
-    /// Runs `onComplete(succeeded)` on MainActor once the write finishes.
-    func saveAsync(onComplete: (@MainActor (Bool) -> Void)? = nil) {
-        guard persistenceEnabled else {
-            onComplete?(true)
-            return
-        }
-        guard saveDelay > .zero else {
-            let failure = saveNow()
-            onComplete?(failure == nil)
-            return
-        }
-        pendingSave?.cancel(); pendingSave = nil
-        watchForQuitWhileSaving()
-        saveSequence += 1; let sequence = saveSequence
-        let snapshot = storeSnapshot()
-        storeWriter.enqueue(snapshot) { [weak self] failure in
-            Task { @MainActor in
-                guard let self else { return }
-                self.applySaveOutcome(sequence, failure: failure)
-                onComplete?(failure == nil)
-            }
-        }
-    }
-
     /// Writes at once and waits synchronously. Reserved for genuine termination/relaunch/sleep hooks and callers
     /// that require synchronous disk state before returning.
     @discardableResult func saveNow() -> String? {

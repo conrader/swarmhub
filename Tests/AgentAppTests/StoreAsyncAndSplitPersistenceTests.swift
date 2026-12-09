@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Testing
 @testable import AgentApp
@@ -77,23 +78,157 @@ import Testing
         #expect(reloaded.bots.first?.messages.map(\.content) == ["hello async"])
     }
 
-    @Test func saveAsyncDoesNotBlockMainActorInProductionCoalescingMode() async throws {
+    @Test func commitPendingSaveDoesNotBlockMainActorInProductionCoalescingMode() async throws {
         let store = try makeStore(delay: .seconds(2))
         let bot = Bot(name: "QueuedBot", backend: .herdr)
-        let orphan = ChatMessage(role: .user, content: "steer", metadata: [SteerKey.steer: "sent"])
-        bot.messages = [orphan]
+        bot.messages = [ChatMessage(role: .user, content: "hello coalesced")]
         store.bots = [bot]
 
         store.storeWriter.pause()
-        // reconcileOrphanedSteers uses saveAsync (non-blocking when saveDelay > .zero).
-        store.reconcileOrphanedSteers()
-        #expect(orphan.metadata[SteerKey.steer] == "uncertain")
+        store.save()
+        store.commitPendingSave()
         #expect(store.storeWriter.writeCount == 0, "Returned immediately without blocking on paused writer")
 
         store.storeWriter.resume()
         try await waitUntil { store.storeWriter.writeCount == 1 }
         let loaded = try StoreFile.load(from: store.fileURL)
-        #expect(loaded.bots.first?.messages.first?.metadata[SteerKey.steer] == "uncertain")
+        #expect(loaded.bots.first?.messages.map(\.content) == ["hello coalesced"])
+    }
+
+    @Test func partialBotRenameFailureDoesNotPoisonAlreadyRenamedBotStamps() async throws {
+        let store = try makeStore()
+        let botA = Bot(name: "Alpha", backend: .herdr)
+        let botB = Bot(name: "Beta", backend: .herdr)
+        botA.messages = [ChatMessage(role: .user, content: "A-v1")]
+        botB.messages = [ChatMessage(role: .user, content: "B-v1")]
+        store.bots = [botA, botB]
+        #expect(await store.saveNowAsync() == nil)
+
+        let urlA = StoreWriter.botMessagesURL(for: botA.id, storeURL: store.fileURL)
+        let urlB = StoreWriter.botMessagesURL(for: botB.id, storeURL: store.fileURL)
+        let oldBBytes = try Data(contentsOf: urlB)
+
+        // Mutate both bots; let botA's rename succeed while botB's rename fails with EIO.
+        botA.messages.append(ChatMessage(role: .assistant, content: "A-v2"))
+        botB.messages.append(ChatMessage(role: .assistant, content: "B-v2"))
+        store.storeWriter.renameFile = { from, to in
+            if to == urlB.path {
+                errno = EIO
+                return -1
+            }
+            return Darwin.rename(from, to)
+        }
+        let firstFailure = await store.saveNowAsync()
+        store.storeWriter.renameFile = nil
+        #expect(firstFailure != nil)
+        #expect(store.turns.saveFailing)
+        // botA was already renamed on disk; botB remains untouched.
+        #expect(try Data(contentsOf: urlB) == oldBBytes)
+
+        // Retrying the save must NOT fail with StoreWriter.conflict on botA; botB commits cleanly.
+        let retryFailure = await store.saveNowAsync()
+        #expect(retryFailure == nil, "Already-renamed botA must not cause false StoreWriter.conflict: \(retryFailure ?? "")")
+        #expect(!store.turns.saveFailing)
+
+        // Subsequent edits to botA also succeed with zero conflict.
+        botA.messages.append(ChatMessage(role: .user, content: "A-v3"))
+        #expect(await store.saveNowAsync() == nil)
+
+        let loaded = try StoreFile.load(from: store.fileURL)
+        #expect(loaded.bots.first { $0.id == botA.id }?.messages.map(\.content) == ["A-v1", "A-v2", "A-v3"])
+        #expect(loaded.bots.first { $0.id == botB.id }?.messages.map(\.content) == ["B-v1", "B-v2"])
+    }
+
+    @Test func waitForTurnAndQueueDrainPreserveDurabilityOrderingOnSaveFailure() async throws {
+        // Production saveDelay > .zero: waitForTurn must still roll back synchronously on save failure.
+        let store = try makeStore(delay: .seconds(600))
+        let bot = Bot(name: "DurableBot", backend: .herdr)
+        bot.messages = [ChatMessage(role: .user, content: "initial")]
+        store.bots = [bot]
+        #expect(await store.saveNowAsync() == nil)
+
+        store.storeWriter.syncFileDescriptor = { _ in errno = EIO; return -1 }
+        let failedWaitUser = ChatMessage(role: .user, content: "should rollback")
+        bot.messages.append(failedWaitUser)
+        let accepted = store.waitForTurn(failedWaitUser, in: bot, reason: TurnWaitCopy.afterAnswer, predecessor: .unknown)
+        store.storeWriter.syncFileDescriptor = nil
+
+        #expect(!accepted, "waitForTurn must return false synchronously when persistence fails")
+        #expect(store.turns.nextMessages.isEmpty)
+        #expect(!bot.messages.contains { $0 === failedWaitUser })
+        let afterRollbackRecords = try store.journal().records(NextMessageRecord.self, kind: AppStore.nextMessageKind)
+        #expect(afterRollbackRecords.allSatisfy { $0.state == .removed })
+
+        // Enqueue a valid waiting turn with .unknown predecessor (so sendQueuedNextMessage takes the giveBack path).
+        #expect(await store.saveNowAsync() == nil)
+        let queuedUser = ChatMessage(role: .user, content: "queued turn")
+        bot.messages.append(queuedUser)
+        #expect(store.waitForTurn(queuedUser, in: bot, reason: TurnWaitCopy.afterAnswer, predecessor: .unknown))
+        let claimID = try #require(store.turns.nextMessages.first?.id)
+
+        // When save fails during sendQueuedNextMessage, do NOT remove from nextMessages or retire the ledger record.
+        store.storeWriter.syncFileDescriptor = { _ in errno = EIO; return -1 }
+        store.sendQueuedNextMessage()
+        store.storeWriter.syncFileDescriptor = nil
+        #expect(store.turns.nextMessages.contains { $0.id == claimID }, "Queue claim must stay pending when save fails")
+        let recordsWhileFailing = try store.journal().records(NextMessageRecord.self, kind: AppStore.nextMessageKind)
+        #expect(recordsWhileFailing.first { $0.id == claimID }?.state == .waiting,
+                "Ledger must not retire the claim before the store save succeeds")
+
+        // Once disk recovers, sendQueuedNextMessage persists first and then retires both queue and ledger.
+        store.sendQueuedNextMessage()
+        #expect(!store.turns.nextMessages.contains { $0.id == claimID })
+        let recordsAfterRecovery = try store.journal().records(NextMessageRecord.self, kind: AppStore.nextMessageKind)
+        #expect(recordsAfterRecovery.first { $0.id == claimID }?.state == .removed)
+    }
+
+    @Test func restoreNextMessagesDoesNotCommitJournalWhenStoreSaveFails() async throws {
+        let store = try makeStore(delay: .seconds(600))
+        let bot = Bot(name: "RecoveryBot", backend: .herdr)
+        let anchor = ChatMessage(role: .user, content: "in-flight queued turn", metadata: [TurnWaitCopy.key: "waiting"])
+        bot.messages = [anchor, ChatMessage(role: .system, content: TurnWaitCopy.afterAnswer, metadata: [TurnWaitCopy.key: "line"])]
+        store.bots = [bot]
+        #expect(await store.saveNowAsync() == nil)
+
+        // Inject a .submitting ledger record and simulate a store write failure during recovery.
+        let claimID = UUID()
+        let record = NextMessageRecord(id: claimID, anchorID: anchor.id, kind: .turn, text: anchor.content,
+                                       state: .submitting, predecessor: .independent)
+        try store.journal().put(record, kind: AppStore.nextMessageKind, id: claimID.uuidString)
+
+        store.storeWriter.syncFileDescriptor = { _ in errno = EIO; return -1 }
+        store.restoreNextMessages()
+        store.storeWriter.syncFileDescriptor = nil
+
+        let recordsAfterFailure = try store.journal().records(NextMessageRecord.self, kind: AppStore.nextMessageKind)
+        #expect(recordsAfterFailure.first { $0.id == claimID }?.state == .submitting,
+                "Journal must remain .submitting when the store save fails during recovery")
+
+        // Once saving succeeds, recovery persists the updated chat state first and then transitions the journal to .uncertain.
+        store.restoreNextMessages()
+        let recordsAfterSuccess = try store.journal().records(NextMessageRecord.self, kind: AppStore.nextMessageKind)
+        #expect(recordsAfterSuccess.first { $0.id == claimID }?.state == .uncertain)
+        let reloaded = try StoreFile.load(from: store.fileURL)
+        #expect(reloaded.bots.first?.messages.first { $0.id == anchor.id }?.metadata[SteerKey.steer] == "uncertain")
+    }
+
+    @Test func reconcileOrphanedSteersDoesNotOverwriteRestoreUndoWhenStoreRevisionIsNil() throws {
+        let store = try makeStore(delay: .seconds(600))
+        let bot = Bot(name: "UndoCheckBot", backend: .herdr)
+        let orphan = ChatMessage(role: .user, content: "orphan steer", metadata: [SteerKey.steer: "sent"])
+        bot.messages = [orphan]
+        store.bots = [bot]
+
+        // No store file has been saved or adopted yet, so storeRevision is nil.
+        let sentinel = Data(repeating: 0xAB, count: 32)
+        store.rememberRestoreUndo(sentinel)
+        #expect(store.storeRevision == nil)
+
+        store.reconcileOrphanedSteers()
+        #expect(orphan.metadata[SteerKey.steer] == "uncertain")
+        #expect(store.storeRevision != nil, "reconcileOrphanedSteers persisted the reconciled store")
+        #expect(store.restoreUndoRevision == sentinel,
+                "When previous storeRevision was nil, reconcileOrphanedSteers must NOT treat it as matching restoreUndoRevision")
     }
 
     // MARK: - 2. Per-bot dirty-tracked storage & legacy migration

@@ -73,6 +73,8 @@ final class StoreWriter: @unchecked Sendable {
     var afterRename: (() -> Void)?
     /// Tests: overrides the durability sync syscall (`0` on success, non-zero on failure).
     var syncFileDescriptor: ((Int32) -> Int32)?
+    /// Tests: overrides the `rename(from, to)` syscall (`0` on success, non-zero on failure).
+    var renameFile: ((String, String) -> Int32)?
 
     init(url: URL) { self.url = url }
 
@@ -377,13 +379,33 @@ final class StoreWriter: @unchecked Sendable {
                 // Publish dirty bot message files BEFORE lean store.json so a crash mid-commit never leaves
                 // store.json referencing missing bot message files.
                 if !stagedBots.isEmpty {
-                    for staged in stagedBots {
-                        guard rename(staged.tempURL.path, staged.targetURL.path) == 0 else {
-                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    var renamedAnyBot = false
+                    defer {
+                        if renamedAnyBot {
+                            syncDirectory(Self.botsDirectory(for: url))
                         }
-                        committedTempURLs.insert(staged.tempURL)
                     }
-                    syncDirectory(Self.botsDirectory(for: url))
+                    for staged in stagedBots {
+                        let rc = renameFile?(staged.tempURL.path, staged.targetURL.path)
+                            ?? rename(staged.tempURL.path, staged.targetURL.path)
+                        guard rc == 0 else {
+                            throw POSIXError(POSIXErrorCode(rawValue: errno == 0 ? EIO : errno) ?? .EIO)
+                        }
+                        renamedAnyBot = true
+                        committedTempURLs.insert(staged.tempURL)
+                        // Record each committed bot file immediately so a failure on a later bot or store.json
+                        // rename never leaves already-renamed bots causing false StoreWriter.conflict errors.
+                        if let botID = staged.botID {
+                            lock.withLock {
+                                self.expectedBotStamps[botID] = staged.stamp
+                                self.lastBotDigests[botID] = staged.digest
+                                if let snapshotIDs = staged.snapshotIDs {
+                                    self.lastBotSnapshotIDs[botID] = snapshotIDs
+                                }
+                                botFileWrites += 1
+                            }
+                        }
+                    }
                 }
 
                 if let stagedStore {
@@ -393,8 +415,10 @@ final class StoreWriter: @unchecked Sendable {
                             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                         }
                     } else {
-                        guard rename(stagedStore.tempURL.path, url.path) == 0 else {
-                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        let rc = renameFile?(stagedStore.tempURL.path, url.path)
+                            ?? rename(stagedStore.tempURL.path, url.path)
+                        guard rc == 0 else {
+                            throw POSIXError(POSIXErrorCode(rawValue: errno == 0 ? EIO : errno) ?? .EIO)
                         }
                     }
                     committedTempURLs.insert(stagedStore.tempURL)
@@ -409,14 +433,6 @@ final class StoreWriter: @unchecked Sendable {
                     self.expected = stagedStore.stamp
                     self.lastDigest = stagedStore.digest
                 }
-                for staged in stagedBots {
-                    guard let botID = staged.botID else { continue }
-                    self.expectedBotStamps[botID] = staged.stamp
-                    self.lastBotDigests[botID] = staged.digest
-                    if let snapshotIDs = staged.snapshotIDs {
-                        self.lastBotSnapshotIDs[botID] = snapshotIDs
-                    }
-                }
                 for (id, ids) in refreshedSnapshotIDs {
                     self.lastBotSnapshotIDs[id] = ids
                 }
@@ -426,7 +442,6 @@ final class StoreWriter: @unchecked Sendable {
                     self.lastBotSnapshotIDs.removeValue(forKey: id)
                 }
                 writes += 1
-                botFileWrites += stagedBots.count
                 writeFailed = false
             }
 
