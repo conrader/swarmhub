@@ -68,7 +68,7 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Vec::new()
     };
-    let (mut hooks, commands, remote_configs, server_only_configs, trusted_dir) = session_configs(
+    let (mut hooks, commands, mut remote_configs, server_only_configs, trusted_dir) = session_configs(
         path,
         approvals,
         auto_enabled,
@@ -81,6 +81,9 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     // trusted, so it does not stop to ask in a terminal nobody is looking at (`trust`).
     if let Some(trusted) = trust::flag(&journal, executable(), &hooks, &commands) {
         hooks.push(trusted);
+    }
+    if plain && let Some(effort) = crate::runtimes::ModelAgent::env_effort() {
+        remote_configs.push(format!("model_reasoning_effort=\"{}\"", effort.as_str()));
     }
     let mut server_configs = hooks;
     server_configs.extend(remote_configs.iter().cloned());
@@ -97,7 +100,9 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let mut cmd = executable();
     // The terminal may be unattended. Leave optional upgrades to interactive launches outside SwarmHub.
     cmd.args(["-c", "check_for_update_on_startup=false"]);
-    cmd.env_remove(crate::runtimes::MODEL_ENV).env_remove(crate::TOKEN_ENV);
+    cmd.env_remove(crate::runtimes::MODEL_ENV)
+        .env_remove(crate::runtimes::EFFORT_ENV)
+        .env_remove(crate::TOKEN_ENV);
     // Codex reads its state databases as it starts. Have them in memory by then (`prefetch`).
     prefetch::start();
     if !plain {

@@ -470,6 +470,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     );
     settings["statusLine"] = status_line;
     crate::runtimes::ModelAgent::Claude.add_model_arg(&mut args)?;
+    crate::runtimes::ModelAgent::Claude.add_effort_arg(&mut args, plain);
     // A one-time settings notice would hold the task at a dialog nobody sees (`first_time::NOTICES`).
     crate::first_time::answer_claude_notices(&journal);
     let mut command =
@@ -498,7 +499,9 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         .env("SWARMHUB_CLAUDE_CHILD_HOOKS", "1")
         .env(claude_control::ENABLED, "1")
         .env(CLAUDE_ROOT_PID_ENV, std::process::id().to_string())
-        .env_remove(crate::runtimes::MODEL_ENV).env_remove(crate::TOKEN_ENV)
+        .env_remove(crate::runtimes::MODEL_ENV)
+        .env_remove(crate::runtimes::EFFORT_ENV)
+        .env_remove(crate::TOKEN_ENV)
         .args(["--settings", &settings.to_string()])
         .args(args)
         .exec()

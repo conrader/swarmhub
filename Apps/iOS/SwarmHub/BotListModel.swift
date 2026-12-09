@@ -413,6 +413,12 @@ enum BotListModel {
             line = Transcript.line(BotHistory.Entry(id: 0, kind: last.kind, text: last.text, atMs: last.atMs, unread: false))
         }
         guard let line else { return nil }
+        if let exchange = line.exchange {
+            let route = exchange.routeTitle
+            let summary = exchange.summary
+            let combined = [route, summary].filter { !$0.isEmpty }.joined(separator: ": ")
+            if !combined.isEmpty { return combined }
+        }
         var text = line.text.isEmpty ? (line.choices?.prompt ?? "") : line.text
         let mine = line.role == .person
         text = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")

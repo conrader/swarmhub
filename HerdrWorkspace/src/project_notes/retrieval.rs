@@ -1789,6 +1789,59 @@ fn fetch_note_record(
     .optional()
 }
 
+struct NoteMeta {
+    proposal: i64,
+    note: i64,
+    revision: i64,
+    title: String,
+    source: String,
+    approved_ms: i64,
+    source_system: Option<String>,
+    source_id: Option<String>,
+    source_revision: Option<String>,
+    source_project: Option<String>,
+}
+
+fn fetch_note_meta(
+    db: &Connection,
+    project: i64,
+    proposal: i64,
+) -> rusqlite::Result<Option<NoteMeta>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT proposal,note,revision,title,source,approved_ms,
+         json_extract(provenance,'$.system'),json_extract(provenance,'$.record_id'),
+         json_extract(provenance,'$.revision'),json_extract(provenance,'$.source_project')
+         FROM current_project_notes WHERE project=?1 AND proposal=?2",
+    )?;
+    stmt.query_row(params![project, proposal], |r| {
+        Ok(NoteMeta {
+            proposal: r.get(0)?,
+            note: r.get(1)?,
+            revision: r.get(2)?,
+            title: r.get(3)?,
+            source: r.get(4)?,
+            approved_ms: r.get(5)?,
+            source_system: r.get(6)?,
+            source_id: r.get(7)?,
+            source_revision: r.get(8)?,
+            source_project: r.get(9)?,
+        })
+    })
+    .optional()
+}
+
+fn fetch_note_body(
+    db: &Connection,
+    project: i64,
+    proposal: i64,
+) -> rusqlite::Result<Option<String>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT body FROM current_project_notes WHERE project=?1 AND proposal=?2",
+    )?;
+    stmt.query_row(params![project, proposal], |r| r.get(0))
+        .optional()
+}
+
 fn fetch_current_proposal_by_note(
     db: &Connection,
     project: i64,
@@ -2083,10 +2136,11 @@ pub(crate) fn search_with_vector(
         c.best_chunk_idx = Some(chunk_idx);
     }
 
-    // Fetch NoteRecords for all candidates (capped to top pool if huge, always keeping all lexical & exact hits).
-    let mut records: HashMap<i64, NoteRecord> = HashMap::with_capacity(cands.len());
+    // Fetch lightweight NoteMeta (without full body blobs) for candidate ranking;
+    // bodies are only fetched for the final top-K returned hits.
+    let mut records: HashMap<i64, NoteMeta> = HashMap::with_capacity(cands.len());
     for &proposal in cands.keys() {
-        if let Some(rec) = fetch_note_record(db, project, proposal)? {
+        if let Some(rec) = fetch_note_meta(db, project, proposal)? {
             records.insert(proposal, rec);
         }
     }
@@ -2160,11 +2214,24 @@ pub(crate) fn search_with_vector(
             if cand.ident_verified {
                 rrf += 0.75 / RRF_K;
             }
-            if cand.canonical_hub {
-                rrf += 0.25 / RRF_K;
-            }
+            // Single-token entity/ID queries and broad/OR-fallback queries with no strict-AND
+            // lexical match get full canonical-hub and link-authority promotion to surface
+            // authoritative project/case pages above noisy task or mention hits.
+            // For multi-word queries with strict-AND lexical matches, cap the combined hub boost
+            // at 0.015 / RRF_K, below the first RRF rank step of (1/61) / RRF_K, so hub
+            // promotion cannot displace the top exact match.
+            let full_hub_boost = is_single_token_query || lex.strict_and_count == 0;
+            let hub_scale = if full_hub_boost { 1.0 } else { 0.015 };
+            let canonical_hub_weight = if cand.canonical_hub { 0.25 } else { 0.0 };
+            rrf += (canonical_hub_weight * hub_scale) / RRF_K;
             if cand.in_degree > 0 {
-                rrf += ((cand.in_degree as f64).ln_1p() / 4.0) * (0.30 / RRF_K);
+                let in_degree_factor = (cand.in_degree as f64).ln_1p() / 4.0;
+                if full_hub_boost {
+                    rrf += in_degree_factor * ((0.30 * hub_scale) / RRF_K);
+                } else {
+                    let in_degree_weight = in_degree_factor * 0.30;
+                    rrf += (in_degree_weight.min(1.0 - canonical_hub_weight) * hub_scale) / RRF_K;
+                }
             }
         }
         if cand.exact_lookup {
@@ -2210,8 +2277,9 @@ pub(crate) fn search_with_vector(
             .then_with(|| pa.cmp(pb))
     });
 
-    // Helper to build a Hit from a NoteRecord + Cand.
-    let build_hit = |rec: &NoteRecord, cand: &Cand, via_link: Option<i64>| -> Hit {
+    // Helper to build a Hit from a NoteMeta + Cand, fetching body lazily only for returned hits.
+    let build_hit = |rec: &NoteMeta, cand: &Cand, via_link: Option<i64>| -> rusqlite::Result<Hit> {
+        let body = fetch_note_body(db, project, rec.proposal)?.unwrap_or_default();
         let evidence = if cand.exact_lookup {
             Evidence::ExactLookup
         } else if cand.exact_title {
@@ -2232,20 +2300,20 @@ pub(crate) fn search_with_vector(
             if let (Some(cidx), Some(matrix)) = (cand.best_chunk_idx, matrix_ref) {
                 if let Some(chunk) = matrix.chunks.get(cidx)
                     && let Some(chunk_slice) =
-                        slice_body_span(&rec.body, chunk.byte_start, chunk.byte_end)
+                        slice_body_span(&body, chunk.byte_start, chunk.byte_end)
                 {
                     (
                         chunk_snippet(&chunk.heading, chunk_slice, &snippet_terms),
                         Some((chunk.byte_start, chunk.byte_end)),
                     )
                 } else {
-                    (query_snippet(&rec.body, &snippet_terms), None)
+                    (query_snippet(&body, &snippet_terms), None)
                 }
             } else {
-                (query_snippet(&rec.body, &snippet_terms), None)
+                (query_snippet(&body, &snippet_terms), None)
             };
 
-        Hit {
+        Ok(Hit {
             project,
             note: rec.note,
             revision: rec.revision,
@@ -2271,7 +2339,7 @@ pub(crate) fn search_with_vector(
             vector_profile: active_model.clone(),
             proposal: rec.proposal,
             best_chunk_span,
-        }
+        })
     };
 
     // Reserve at most 1 slot for 1-hop [[wikilink]] expansion when `expand_links && limit >= 4`
@@ -2301,7 +2369,7 @@ pub(crate) fn search_with_vector(
             continue;
         }
         if out.len() < primary_cap {
-            let hit = build_hit(rec, &cand, None);
+            let hit = build_hit(rec, &cand, None)?;
             if out.is_empty() {
                 top_primary_strict_and = cand.strict_and;
                 top_primary_title_phrase = cand.title_phrase;
@@ -2370,7 +2438,7 @@ pub(crate) fn search_with_vector(
             exp_cands.into_iter().next()
         {
             if let std::collections::hash_map::Entry::Vacant(e) = records.entry(nb_proposal)
-                && let Some(rec) = fetch_note_record(db, project, nb_proposal)?
+                && let Some(rec) = fetch_note_meta(db, project, nb_proposal)?
             {
                 e.insert(rec);
             }
@@ -2392,7 +2460,7 @@ pub(crate) fn search_with_vector(
                 rrf: last_rrf * 0.9,
             };
             if let Some(rec) = records.get(&nb_proposal) {
-                let hit = build_hit(rec, &graph_cand, Some(srcs[0]));
+                let hit = build_hit(rec, &graph_cand, Some(srcs[0]))?;
                 seen_notes.insert(nb_note);
                 out.push(hit);
             }
@@ -2410,20 +2478,22 @@ pub(crate) fn search_with_vector(
         if seen_notes.contains(&rec.note) {
             continue;
         }
-        let hit = build_hit(rec, &cand, None);
+        let hit = build_hit(rec, &cand, None)?;
         seen_notes.insert(hit.note);
         out.push(hit);
     }
 
     // 8. Zero-LLM response-level CRAG confidence grade (#3621 item 3).
     let confidence = grade_confidence(
+        db,
+        project,
         term,
         &out,
         top_primary_proposal.and_then(|p| records.get(&p)),
         top_primary_strict_and,
         top_primary_title_phrase,
         lex.used_or_fallback,
-    );
+    )?;
 
     Ok(SearchResponse {
         hits: out,
@@ -2436,17 +2506,19 @@ pub(crate) fn search_with_vector(
 }
 
 fn grade_confidence(
+    db: &Connection,
+    project: i64,
     raw_query: &str,
     hits: &[Hit],
-    top_rec: Option<&NoteRecord>,
+    top_rec: Option<&NoteMeta>,
     top_strict_and: bool,
     top_title_phrase: bool,
     used_or_fallback: bool,
-) -> Confidence {
+) -> rusqlite::Result<Confidence> {
     let Some(top) = hits.first() else {
-        return Confidence::Weak;
+        return Ok(Confidence::Weak);
     };
-    match top.ranking.evidence {
+    let confidence = match top.ranking.evidence {
         Evidence::ExactLookup | Evidence::ExactTitleMatch | Evidence::HighVectorMatch => {
             Confidence::Strong
         }
@@ -2466,20 +2538,23 @@ fn grade_confidence(
             if let Some(cos) = top.ranking.cosine
                 && cos >= MODERATE_VECTOR_COSINE_THRESHOLD
             {
-                return Confidence::Moderate;
+                return Ok(Confidence::Moderate);
             }
             // OR-fallback top hit is AT MOST `moderate` and ONLY if <=1 non-name term is missing
             // on a single corroborated hit (#3621 item 3).
             if used_or_fallback
                 && !top_strict_and
                 && let Some(rec) = top_rec
-                && relaxed_top_corroborated(raw_query, &rec.title, &rec.body)
             {
-                return Confidence::Moderate;
+                let body = fetch_note_body(db, project, rec.proposal)?.unwrap_or_default();
+                if relaxed_top_corroborated(raw_query, &rec.title, &body) {
+                    return Ok(Confidence::Moderate);
+                }
             }
             Confidence::Weak
         }
-    }
+    };
+    Ok(confidence)
 }
 
 /// Convenience lexical-only search helper (used by sync callers & tests without vectors).

@@ -48,9 +48,17 @@ import AppKit
     @Published var showingActivity = false
     @Published var showingTodos = false
     /// Live checklist steps for each bot's active turn, keyed by `bot.id`.
-    @Published var liveSteps: [UUID: [HerdrTodoStep]] = [:]
+    /// Stored in `herdrPolling` so streaming step updates only invalidate the active bot's scoped observers.
+    var liveSteps: [UUID: [HerdrTodoStep]] {
+        get { herdrPolling.liveSteps }
+        set { herdrPolling.setLiveSteps(newValue) }
+    }
     /// Latest `/api/fleet/todos` snapshot per server id, used for the sidebar open-count badge, right-panel Todos tab, and `#` autocomplete.
-    @Published var fleetTodosByServer: [String: FleetTodosResponse] = [:]
+    /// Stored in `herdrPolling.todos` so 15s polling ticks never broadcast `AppStore.objectWillChange`.
+    var fleetTodosByServer: [String: FleetTodosResponse] {
+        get { herdrPolling.todos.byServer }
+        set { herdrPolling.setFleetTodos(newValue) }
+    }
     var fleetTodosInFlight: Set<String> = []
     @Published var fleetTodosUnsupported: Set<String> = []
     @Published var fleetTodosErrors: [String: String] = [:]
@@ -60,12 +68,7 @@ import AppKit
     static let inspectorTodosScopeKey = "swarmhub.inspector.todosScope"
     private var restoringInspectorPreferences = false
 
-    var fleetTodoOpenCount: Int {
-        if !fleetTodosByServer.isEmpty {
-            return fleetTodosByServer.values.reduce(0) { $0 + $1.openBadgeCount }
-        }
-        return liveSteps.values.filter { !$0.isEmpty }.count
-    }
+    var fleetTodoOpenCount: Int { herdrPolling.todos.openBadgeCount }
     var inspectorTerminal: TerminalBrowserRequest? {
         get { workspaceSelection.inspectorTerminal }
         set { if workspaceSelection.inspectorTerminal != newValue { workspaceSelection.inspectorTerminal = newValue } }

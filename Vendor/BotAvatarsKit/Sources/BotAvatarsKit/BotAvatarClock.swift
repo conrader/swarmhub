@@ -27,6 +27,7 @@ public final class BotAvatarClock {
     public var subscriberCount: Int { subs.count }
     @ObservationIgnored private var last: CFTimeInterval = 0
     @ObservationIgnored private var subs: [ObjectIdentifier: (Double) -> Void] = [:]
+    @ObservationIgnored private var highFPSSubs: Set<ObjectIdentifier> = []
     @ObservationIgnored private var fpsCount = 0
     @ObservationIgnored private var fpsSince: CFTimeInterval = 0
     @ObservationIgnored private var proxy: LinkProxy?
@@ -34,13 +35,33 @@ public final class BotAvatarClock {
     private init() {}
 
     /// Called before each frame with the seconds since the last one.
-    func subscribe(_ id: ObjectIdentifier, _ tick: @escaping (Double) -> Void) {
+    func subscribe(_ id: ObjectIdentifier, highFPS: Bool = false, _ tick: @escaping (Double) -> Void) {
         subs[id] = tick
+        if highFPS { highFPSSubs.insert(id) } else { highFPSSubs.remove(id) }
         start()
+        updatePreferredFrameRate()
+    }
+    func setHighFPS(_ id: ObjectIdentifier, _ highFPS: Bool) {
+        let changed = highFPS ? highFPSSubs.insert(id).inserted : (highFPSSubs.remove(id) != nil)
+        if changed { updatePreferredFrameRate() }
     }
     func unsubscribe(_ id: ObjectIdentifier) {
         subs.removeValue(forKey: id)
-        if subs.isEmpty { stop() }
+        let changed = highFPSSubs.remove(id) != nil
+        if subs.isEmpty { stop() } else if changed { updatePreferredFrameRate() }
+    }
+
+    private func updatePreferredFrameRate() {
+        guard let link else { return }
+        #if canImport(UIKit)
+        link.preferredFrameRateRange = highFPSSubs.isEmpty
+            ? CAFrameRateRange(minimum: 10, maximum: 15, preferred: 12)
+            : CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
+        #else
+        link.preferredFrameRateRange = highFPSSubs.isEmpty
+            ? CAFrameRateRange(minimum: 8, maximum: 15, preferred: 10)
+            : CAFrameRateRange(minimum: 15, maximum: 30, preferred: 24)
+        #endif
     }
 
     private func start() {
@@ -48,17 +69,14 @@ public final class BotAvatarClock {
         let proxy = LinkProxy { [weak self] link in self?.step(link) }
         #if canImport(UIKit)
         let l = CADisplayLink(target: proxy, selector: #selector(LinkProxy.fire(_:)))
-        // TORVLI: (e) cap iPhone ProMotion display link to 20–30 Hz (preferred 30) so scrolling/UI animations do not promote list avatars to 60 Hz.
-        l.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
         #else
         // TORVLI: (a) macOS has no CADisplayLink(target:selector:); take the screen's link (macOS 14), none → do not start.
         guard let l = (NSScreen.main ?? NSScreen.screens.first)?.displayLink(target: proxy, selector: #selector(LinkProxy.fire(_:))) else { return }
-        // TORVLI: (i) cap macOS display link at 20–30 Hz (preferred 24) to keep ProMotion displays from driving 60–120 Hz canvas redraws.
-        l.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 24)
         #endif
         self.proxy = proxy
-        l.add(to: .main, forMode: .common)
         link = l
+        updatePreferredFrameRate()
+        l.add(to: .main, forMode: .common)
         last = 0
     }
     private func stop() {

@@ -9,6 +9,7 @@ pub mod model_discovery;
 
 const MAX_CATALOG: u64 = 64 * 1024;
 pub const MODEL_ENV: &str = "SWARMHUB_LAUNCH_MODEL";
+pub const EFFORT_ENV: &str = "SWARMHUB_EFFORT";
 pub(crate) const INVALID_API_TEMPLATE: &str =
     "Use a literal swarmhub-herdr run-opencode --api-first-task mini command for this template.";
 pub const CUSTOM_MODEL_ENV: &str = "SWARMHUB_MODEL_ID";
@@ -122,6 +123,27 @@ impl ModelAgent {
         }
         args.extend(["--model".into(), id.into()]);
         Ok(())
+    }
+
+    /// Reads an adaptive thinking effort hint from `EFFORT_ENV` (`low`/`medium`/`high`).
+    pub(crate) fn env_effort() -> Option<crate::fast_desk::EffortHint> {
+        let value = env::var(EFFORT_ENV).ok()?;
+        crate::fast_desk::EffortHint::parse(&value)
+    }
+
+    /// Appends harness-supported thinking effort flags when `plain` (no fixed template args)
+    /// and `EFFORT_ENV` carries a valid `EffortHint`.
+    pub(crate) fn add_effort_arg(self, args: &mut Vec<OsString>, plain: bool) {
+        if !plain {
+            return;
+        }
+        let Some(effort) = Self::env_effort() else {
+            return;
+        };
+        let extra = crate::fast_desk::harness_effort_args(self, effort);
+        if !extra.is_empty() {
+            args.extend(extra);
+        }
     }
 }
 

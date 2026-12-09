@@ -95,7 +95,9 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     command
-        .env_remove(crate::runtimes::MODEL_ENV).env_remove(crate::TOKEN_ENV)
+        .env_remove(crate::runtimes::MODEL_ENV)
+        .env_remove(crate::runtimes::EFFORT_ENV)
+        .env_remove(crate::TOKEN_ENV)
         // Only this session trusts the folder, and only because SwarmHub made it (`bridge_made`). Gemini CLI
         // runs no hook in a folder it does not trust, and would stop at a question nobody is there to answer.
         .env("GEMINI_CLI_TRUST_WORKSPACE", "true")

@@ -120,6 +120,7 @@ extension MobileStore {
         }
 
         var session: SessionRef?
+        var botName = ""
         var loaded = false
         var problem: String?
         var hasStopProblem = false
@@ -145,8 +146,10 @@ extension MobileStore {
         var before: Int? { ranges.last(where: { $0.lowerBound != Int.min })?.lowerBound }
         var newestID: Int? { ranges.last?.upperBound }
         private var history: [Int: ChatLine] = [:]
+        private var rawHistoryItems: [Int: HistoryPage.Item] = [:]
         private var taskStates: [Int: String] = [:]
         private var notices: [ChatLine] = []
+        private var rawNoticeEntries: [Int: BotHistory.Entry] = [:]
         private(set) var lines: [ChatLine] = []
         private(set) var entries: [ChatTimeline.Entry] = []
 
@@ -207,13 +210,57 @@ extension MobileStore {
             latestPage = nil
             ranges.removeAll()
             history.removeAll()
+            rawHistoryItems.removeAll()
             taskStates.removeAll()
             notices.removeAll()
             choiceSubmissions.removeAll()
             choiceErrors.removeAll()
             serverCardClosures.removeAll()
+            rawNoticeEntries.removeAll()
             loadingOlder = nil
             rebuild()
+        }
+
+        mutating func applyCached(_ saved: ChatHistoryCache.SavedBot) {
+            if let name = saved.botName, !name.isEmpty {
+                botName = name
+            }
+            select(saved.session)
+            apply(HistoryPage(items: saved.items, before: saved.before))
+            if !saved.notices.isEmpty {
+                applyNotices(saved.notices)
+            }
+            if let target = saved.readTarget {
+                readTarget = max(readTarget ?? 0, target)
+            }
+            loaded = true
+        }
+
+        func cachedHistorySnapshot() -> ChatHistoryCache.SavedBot? {
+            guard let session else { return nil }
+            let sortedItems = rawHistoryItems.values.sorted { $0.id < $1.id }
+            let keptItems: [HistoryPage.Item]
+            let cachedBefore: Int?
+            if sortedItems.count > ChatHistoryCache.maxItemsPerBot {
+                keptItems = Array(sortedItems.suffix(ChatHistoryCache.maxItemsPerBot))
+                cachedBefore = keptItems.first?.id
+            } else {
+                keptItems = sortedItems
+                cachedBefore = before
+            }
+            let sortedNotices = rawNoticeEntries.values.sorted { $0.id < $1.id }
+            let keptNotices = sortedNotices.count > ChatHistoryCache.maxNoticesPerBot
+                ? Array(sortedNotices.suffix(ChatHistoryCache.maxNoticesPerBot))
+                : sortedNotices
+            guard !keptItems.isEmpty || !keptNotices.isEmpty else { return nil }
+            return ChatHistoryCache.SavedBot(
+                session: session,
+                botName: botName.isEmpty ? nil : botName,
+                items: keptItems,
+                before: cachedBefore,
+                notices: keptNotices,
+                readTarget: readTarget
+            )
         }
 
         mutating func apply(_ page: HistoryPage, before cursor: Int? = nil) {
@@ -243,9 +290,10 @@ extension MobileStore {
                     if known == "sent", history[item.id]?.localID != nil, item.state != "sent" { continue }
                     if known == "not_sent", item.state != "not_sent", item.state != "sent" { continue }
                 }
-                var line = Transcript.line(item)
+                var line = Transcript.line(item, receiverName: botName)
                 line?.localID = history[item.id]?.localID
                 history[item.id] = line
+                rawHistoryItems[item.id] = item
                 taskStates[item.id] = item.kind == "task" ? item.state : nil
             }
             rebuild()
@@ -260,6 +308,10 @@ extension MobileStore {
                 }
             }
             let since = history.values.map(\.atMs).min() ?? 0
+            for entry in items where entry.atMs >= since && (entry.kind == "notice" || (entry.kind == "message" && entry.message != nil)) {
+                rawNoticeEntries[entry.id] = entry
+            }
+            rawNoticeEntries = rawNoticeEntries.filter { $0.value.atMs >= since }
             let fresh = items.filter { $0.atMs >= since }.compactMap(Transcript.line)
             let ids = Set(fresh.map(\.id))
             let merged = notices.filter { !ids.contains($0.id) && $0.atMs >= since } + fresh
@@ -373,9 +425,10 @@ extension MobileStore {
             guard let index = outbox.firstIndex(where: { $0.id == item.id }),
                   outbox[index].tracksReceipt, outbox[index].taskID == row.id, outbox[index].session == item.session else { return false }
             if item.session == session {
-                var line = Transcript.line(row)
+                var line = Transcript.line(row, receiverName: botName)
                 line?.localID = item.id
                 history[row.id] = line
+                rawHistoryItems[row.id] = row
                 taskStates[row.id] = row.state
             } else if row.state == "sent" {
                 clearAcknowledgedDraft(outbox[index])
@@ -487,7 +540,31 @@ extension MobileStore {
                 }
             }
             outbox = remaining
-            var visible = history.filter { !hiddenRefusals.contains($0.key) }.sorted { $0.key < $1.key }.map(\.value) + notices
+            var noticeExchangesByKey: [BotExchangeInfo.DedupeKey: (lineID: String, info: BotExchangeInfo)] = [:]
+            for notice in notices {
+                guard let info = notice.exchange else { continue }
+                for key in info.dedupeKeys {
+                    noticeExchangesByKey[key] = (notice.id, info)
+                }
+            }
+            var consumedNoticeIDs = Set<String>()
+            let historyLines: [ChatLine] = history
+                .filter { !hiddenRefusals.contains($0.key) }
+                .sorted { $0.key < $1.key }
+                .map { _, original in
+                    var line = original
+                    if let exchange = line.exchange {
+                        if let matched = exchange.dedupeKeys.compactMap({ noticeExchangesByKey[$0] }).first {
+                            line.exchange = matched.info
+                            consumedNoticeIDs.insert(matched.lineID)
+                        } else if !botName.isEmpty {
+                            line.exchange = exchange.withFallbackReceiver(botName)
+                        }
+                    }
+                    return line
+                }
+            let visibleNotices = notices.filter { !consumedNoticeIDs.contains($0.id) }
+            var visible = historyLines + visibleNotices
             visible += remaining.filter { !hidden.contains($0.id) }.map { item in
                 let split = Transcript.splitAnswerQuote(item.text)
                 return ChatLine(id: item.id, role: .person, text: split?.body ?? item.text, atMs: item.atMs,

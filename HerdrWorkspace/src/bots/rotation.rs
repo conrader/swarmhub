@@ -124,9 +124,13 @@ pub(crate) fn stage_handoff(
     let Some(text) = handoff(db, bot).map_err(StoreError::from)? else {
         return Ok(None);
     };
+    let full = match super::memory::compact_for_launch(db, bot).map_err(StoreError::from)? {
+        Some(mem) => format!("{mem}\n\n{text}"),
+        None => text,
+    };
     let file = crate::groups::Upload {
         name: "conversation-so-far.md".into(),
-        data: text.into_bytes().into(),
+        data: full.into_bytes().into(),
     };
     let (dir, attachment) = crate::task_files::stage_launch_files(folder, &[file])?;
     Ok(Some((

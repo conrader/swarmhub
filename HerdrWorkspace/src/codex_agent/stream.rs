@@ -340,7 +340,10 @@ pub async fn run() -> Result<(), Failed> {
     }
     let _ = fs::remove_file(&socket);
     let mut command = super::executable();
-    command.env_remove(crate::runtimes::MODEL_ENV).env_remove(crate::TOKEN_ENV);
+    command
+        .env_remove(crate::runtimes::MODEL_ENV)
+        .env_remove(crate::runtimes::EFFORT_ENV)
+        .env_remove(crate::TOKEN_ENV);
     for hook in &hooks {
         command.arg("-c").arg(hook);
     }

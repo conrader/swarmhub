@@ -362,8 +362,6 @@ struct PooledChatView: View {
                 jumpToLatest
                 Text(bot.retiredBackend.map { "Read-only chat from \($0)." } ?? "Read-only chat from Grok Bot.").font(.system(size: 12)).foregroundStyle(.secondary).padding(14).frame(maxWidth: .infinity)
             } else {
-                let helpers = store.herdrHelpers[bot.id]?.inChat ?? []
-                let liveSteps = store.liveSteps[bot.id] ?? []
                 // What needs the person waits here, above the message box: an agent that asks something in its
                 // terminal; and what the main bot asks: new bots (Create or Dismiss), additions to "About you"
                 // (Remember or Don't save), and, once, the offer to get to know them.
@@ -383,15 +381,8 @@ struct PooledChatView: View {
                         HerdrModelChangeCard(manager: bot)
                         HerdrSleepRequestCard(manager: bot)
                     }
-                    if bot.backend == .herdr, !helpers.isEmpty {
-                        HerdrHelperAgentsCard(helpers: helpers, tint: bot.colours, openTerminal: { helper in
-                            terminal = HerdrTerminalTarget(agent: helper.ref, title: "\(bot.name) · \(helper.name)")
-                        }, openDetails: { helper in store.open(helper, of: bot) })
-                    }
-                    if !liveSteps.isEmpty {
-                        LiveChecklistView(steps: liveSteps, tint: bot.colours)
-                    }
-                }.padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil || !helpers.isEmpty || !liveSteps.isEmpty ? 8 : 0).frame(maxWidth: .infinity)
+                    ChatBottomLiveCards(store: store, bot: bot, terminal: $terminal)
+                }.padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil ? 8 : 0).frame(maxWidth: .infinity)
                 if let goal = bot.goal, goal.showsStatus {
                     GoalStatusView(bot: bot, goal: goal)
                 }
@@ -405,6 +396,36 @@ struct PooledChatView: View {
         }
         .frame(maxWidth: .infinity).glassGroup(spacing: 4)
 
+    }
+}
+
+/// Scoped helper-agents and live-checklist cards above the composer, observing only this bot's
+/// `HerdrPollingState.BotBox` so helper ticks and streamed live steps never invalidate `ChatView.body`.
+private struct ChatBottomLiveCards: View {
+    let store: AppStore
+    let bot: Bot
+    @Binding var terminal: HerdrTerminalTarget?
+
+    var body: some View {
+        let box = store.herdrPolling.botBox(for: bot.id)
+        let _ = box.helpersRevision
+        let helpers = store.herdrHelpers[bot.id]?.inChat ?? []
+        let liveSteps = box.liveSteps
+        let hasCards = (bot.backend == .herdr && !helpers.isEmpty) || !liveSteps.isEmpty
+        if hasCards {
+            VStack(spacing: 8) {
+                if bot.backend == .herdr, !helpers.isEmpty {
+                    HerdrHelperAgentsCard(helpers: helpers, tint: bot.colours, openTerminal: { helper in
+                        terminal = HerdrTerminalTarget(agent: helper.ref, title: "\(bot.name) · \(helper.name)")
+                    }, openDetails: { helper in store.open(helper, of: bot) })
+                }
+                if !liveSteps.isEmpty {
+                    LiveChecklistView(steps: liveSteps, tint: bot.colours)
+                }
+            }
+            .padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil ? 0 : 8)
+            .frame(maxWidth: .infinity)
+        }
     }
 }
 
@@ -552,7 +573,7 @@ private struct ChatComposerHost: View {
                          send: send, stop: { store.stop(bot) }, attach: attach, pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
                          reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
                          mentionMembers: store.directMentionMembers,
-                         todoMentionItems: store.todoMentionItems(for: bot),
+                         todoMentionItems: draft.contains("#") ? store.todoMentionItems(for: bot) : [],
                          onTodoMentionTrigger: {
                              guard bot.backend == .herdr else { return }
                              let server = store.herdrServer(for: bot)
