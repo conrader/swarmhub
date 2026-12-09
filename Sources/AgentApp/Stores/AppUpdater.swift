@@ -119,8 +119,10 @@ import Sparkle
     @Published private(set) var lastCheck: Date?
     /// The version a check found; nil when the app is the newest, or nothing has been checked.
     @Published private(set) var available: String?
-    /// Why the last check or install could not finish, in Sparkle's words.
+    /// Why the last update check could not finish, in Sparkle's words.
     @Published private(set) var problem: String?
+    /// Why the last one-click install could not finish, in Sparkle's words.
+    @Published private(set) var installProblem: String?
 
     var isInstalling: Bool { installPhase != .idle }
     var canAutoInstall: Bool { oneClickInstallOverride != nil || (unavailableReason == nil && sparkleUpdater != nil) }
@@ -176,7 +178,7 @@ import Sparkle
         guard let sparkle = sparkleUpdater, !isInstalling else { return }
         if sparkle.canCheckForUpdates {
             clearQueuedCheck()
-            isChecking = true; problem = nil
+            isChecking = true; problem = nil; installProblem = nil
             sparkle.checkForUpdates()
         } else {
             queueManualCheck(readiness: $canCheckForUpdates.eraseToAnyPublisher(),
@@ -190,7 +192,7 @@ import Sparkle
         guard pendingManualCheck == nil else { return }
         manualCheckQueued = true
         UpdateNotice.shared.manualCheckQueued = true
-        problem = nil
+        problem = nil; installProblem = nil
         // Sparkle can briefly report ready before starting another phase of the same check.
         pendingManualCheck = readiness.receive(on: DispatchQueue.main)
             .filter { $0 && isReady() }.first()
@@ -224,7 +226,7 @@ import Sparkle
     /// Asks the feed without opening a window; `available`, `lastCheck` and `problem` say what came of it.
     func checkQuietly() {
         guard let updater = sparkleUpdater, !isInstalling, updater.canCheckForUpdates, !updater.sessionInProgress, !isChecking else { return }
-        isChecking = true; problem = nil
+        isChecking = true; problem = nil; installProblem = nil
         updater.checkForUpdateInformation()
     }
 
@@ -252,12 +254,26 @@ import Sparkle
         if let override = oneClickInstallOverride {
             let savedAvailable = available
             problem = nil
+            installProblem = nil
             installPhase = .checking
             let outcome = await override(gate)
             installPhase = .idle
-            if outcome == .abortedByWorkspace, let savedAvailable {
-                available = savedAvailable
-                UpdateNotice.shared.appVersion = savedAvailable
+            switch outcome {
+            case .abortedByWorkspace:
+                if let savedAvailable {
+                    available = savedAvailable
+                    UpdateNotice.shared.appVersion = savedAvailable
+                }
+            case .failed(let message):
+                if let savedAvailable, available == nil {
+                    available = savedAvailable
+                    UpdateNotice.shared.appVersion = savedAvailable
+                }
+                installProblem = message
+            case .noUpdate:
+                noUpdate()
+            case .launchedRelaunch, .fallbackToInteractive:
+                break
             }
             return outcome
         }
@@ -266,6 +282,7 @@ import Sparkle
         }
         clearQueuedCheck()
         problem = nil
+        installProblem = nil
         let savedAvailable = available
         installPhase = .checking
 
@@ -286,12 +303,17 @@ import Sparkle
                             UpdateNotice.shared.appVersion = version
                         }
                         self?.problem = nil
+                        self?.installProblem = nil
                     case .failed(let message):
-                        self?.problem = message
+                        if let version = rememberedVersion ?? savedAvailable, self?.available == nil {
+                            self?.available = version
+                            UpdateNotice.shared.appVersion = version
+                        }
+                        self?.installProblem = message
                     case .noUpdate:
                         self?.noUpdate()
                     case .launchedRelaunch, .fallbackToInteractive:
-                        break
+                        self?.installProblem = nil
                     }
                     continuation.resume(returning: outcome)
                 }
@@ -338,11 +360,13 @@ import Sparkle
 
     /// Test helper to configure observable updater state without a signed `.app` bundle.
     func setTestState(available: String? = nil, isChecking: Bool = false, lastCheck: Date? = nil,
-                      problem: String? = nil, unavailableReason: String? = nil, installPhase: InstallPhase = .idle) {
+                      problem: String? = nil, installProblem: String? = nil,
+                      unavailableReason: String? = nil, installPhase: InstallPhase = .idle) {
         self.available = available
         self.isChecking = isChecking
         self.lastCheck = lastCheck
         self.problem = problem
+        self.installProblem = installProblem
         self.unavailableReason = unavailableReason
         self.installPhase = installPhase
         if !isChecking { resumeCheckWaiters() }
@@ -369,19 +393,19 @@ import Sparkle
     }
 
     fileprivate func found(_ version: String) {
-        lastCheck = .now; problem = nil
+        lastCheck = .now; problem = nil; installProblem = nil
         available = version; UpdateNotice.shared.appVersion = version
         resumeCheckWaiters()
     }
     fileprivate func foundNone() { available = nil; UpdateNotice.shared.appVersion = nil }
-    fileprivate func noUpdate() { lastCheck = .now; problem = nil; foundNone(); resumeCheckWaiters() }
+    fileprivate func noUpdate() { lastCheck = .now; problem = nil; installProblem = nil; foundNone(); resumeCheckWaiters() }
     fileprivate func finished(_ failure: String?) {
         isChecking = false
         if let driver = userDriver, driver.hasActiveOneClick {
             driver.handleCycleFinished(failure: failure)
         } else {
             problem = failure
-            if failure != nil { foundNone() }
+            if failure != nil { installProblem = nil; foundNone() }
         }
         resumeCheckWaiters()
     }
@@ -431,6 +455,7 @@ extension AppUpdater {
     }
 
     struct PendingScheduledOffer {
+        let id = UUID()
         let version: String
         let stage: SPUUserUpdateStage
         let isInformationOnly: Bool
@@ -599,28 +624,51 @@ extension AppUpdater {
     }
 
     func showUpdateFound(with appcastItem: SUAppcastItem, state: SPUUserUpdateState, reply: @escaping (SPUUserUpdateChoice) -> Void) {
+        handleUpdateFound(
+            version: appcastItem.displayVersionString,
+            stage: state.stage,
+            userInitiated: state.userInitiated,
+            isInformationOnly: appcastItem.isInformationOnlyUpdate,
+            reply: reply
+        ) { [standard] forwardedReply in
+            standard.showUpdateFound(with: appcastItem, state: state, reply: forwardedReply)
+        }
+    }
+
+    /// Extracted from `showUpdateFound(with:state:reply:)` so takeover and reply-guarding behavior
+    /// can be tested without instantiating Sparkle's unavailable-init `SPUUserUpdateState`.
+    func handleUpdateFound(
+        version: String,
+        stage: SPUUserUpdateStage,
+        userInitiated: Bool,
+        isInformationOnly: Bool,
+        reply: @escaping (SPUUserUpdateChoice) -> Void,
+        forwardToStandard: @escaping (@escaping (SPUUserUpdateChoice) -> Void) -> Void
+    ) {
         let once = makeOnceReply(reply)
         if oneClick != nil {
-            handleOneClickFound(version: appcastItem.displayVersionString, stage: state.stage,
-                                isInformationOnly: appcastItem.isInformationOnlyUpdate, reply: once) {
-                self.standard.showUpdateFound(with: appcastItem, state: state, reply: once)
+            handleOneClickFound(version: version, stage: stage,
+                                isInformationOnly: isInformationOnly, reply: once) {
+                forwardToStandard(once)
             }
             return
         }
-        if !state.userInitiated {
-            pendingScheduled = PendingScheduledOffer(
-                version: appcastItem.displayVersionString,
-                stage: state.stage,
-                isInformationOnly: appcastItem.isInformationOnlyUpdate,
+        if !userInitiated {
+            let offer = PendingScheduledOffer(
+                version: version,
+                stage: stage,
+                isInformationOnly: isInformationOnly,
                 reply: once
             )
-            standard.showUpdateFound(with: appcastItem, state: state) { [weak self] choice in
-                self?.pendingScheduled = nil
+            pendingScheduled = offer
+            forwardToStandard { [weak self] choice in
+                guard let self, self.pendingScheduled?.id == offer.id else { return }
+                self.pendingScheduled = nil
                 once(choice)
             }
             return
         }
-        standard.showUpdateFound(with: appcastItem, state: state, reply: once)
+        forwardToStandard(once)
     }
 
     func showUpdateReleaseNotes(with downloadData: SPUDownloadData) {

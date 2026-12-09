@@ -18,6 +18,7 @@ struct SoftwareUpdatePane: View {
         var installing: AppUpdater.InstallPhase = .idle
         var lastCheck: Date? = nil
         var problem: String? = nil
+        var installProblem: String? = nil
         var queued = false
         /// Why this build cannot update itself (a development build); the switches are hidden with it.
         var unavailable: String? = nil
@@ -30,6 +31,7 @@ struct SoftwareUpdatePane: View {
             if checking { return .checking }
             if problem != nil { return .failed }
             if let available { return .available(available) }
+            if installProblem != nil { return .failed }
             return unavailable == nil && lastCheck != nil ? .upToDate : .unknown
         }
 
@@ -39,6 +41,10 @@ struct SoftwareUpdatePane: View {
             if queued { return "Update check queued. It will start when the updater is ready." }
             if checking { return "Checking…" }
             if let problem { return "Could not check: \(problem)" }
+            if let installProblem {
+                if let available { return "Version \(available) is available. Could not install update: \(installProblem)" }
+                return "Could not install update: \(installProblem)"
+            }
             if let available { return "Version \(available) is available. Installs automatically and relaunches \(AppConstants.name)." }
             guard let lastCheck else { return "Not checked yet." }
             return "Up to date. Last checked \(lastCheck.formatted(.relative(presentation: .named)))."
@@ -57,8 +63,8 @@ struct SoftwareUpdatePane: View {
     private var model: SoftwareUpdateModel { preset ?? live }
     private var app: AppLine {
         presetApp ?? AppLine(version: info.version + (info.build.map { " (\($0))" } ?? ""), available: updater.available, checking: updater.isChecking,
-                             installing: updater.installPhase, lastCheck: updater.lastCheck, problem: updater.problem, queued: updater.manualCheckQueued,
-                             unavailable: updater.unavailableReason, checksAutomatically: updater.automaticallyChecksForUpdates,
+                             installing: updater.installPhase, lastCheck: updater.lastCheck, problem: updater.problem, installProblem: updater.installProblem,
+                             queued: updater.manualCheckQueued, unavailable: updater.unavailableReason, checksAutomatically: updater.automaticallyChecksForUpdates,
                              installsAutomatically: updater.automaticallyDownloadsUpdates, mayInstallAutomatically: updater.automaticInstallPreferenceAvailable)
     }
 

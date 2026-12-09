@@ -256,7 +256,7 @@ import Foundation
     func summary(store: AppStore, updater: AppUpdater) -> SoftwareUpdateSummary {
         let app = SoftwareUpdatePane.AppLine(version: "", available: updater.available, checking: updater.isChecking,
             installing: updater.installPhase, lastCheck: updater.lastCheck, problem: updater.problem,
-            queued: updater.manualCheckQueued, unavailable: updater.unavailableReason).state
+            installProblem: updater.installProblem, queued: updater.manualCheckQueued, unavailable: updater.unavailableReason).state
         return SoftwareUpdateSummary(app: app, servers: Self.listed(store: store).map(state(for:)), isUpdatingAll: isUpdatingAll)
     }
 }

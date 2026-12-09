@@ -106,9 +106,14 @@ private var updateInfo: [String: Any] {
 
 @MainActor private final class SpyStandardUserDriver: NSObject, SPUUserDriver {
     var calls: [String] = []
+    var pendingShowUpdateFoundReply: ((SPUUserUpdateChoice) -> Void)?
+    var dismissInvokesShowUpdateFoundReplyWithDismiss = false
     func show(_ request: SPUUpdatePermissionRequest, reply: @escaping (SUUpdatePermissionResponse) -> Void) { calls.append("permission") }
     func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) { calls.append("check") }
-    func showUpdateFound(with appcastItem: SUAppcastItem, state: SPUUserUpdateState, reply: @escaping (SPUUserUpdateChoice) -> Void) { calls.append("found") }
+    func showUpdateFound(with appcastItem: SUAppcastItem, state: SPUUserUpdateState, reply: @escaping (SPUUserUpdateChoice) -> Void) {
+        calls.append("found")
+        pendingShowUpdateFoundReply = reply
+    }
     func showUpdateReleaseNotes(with downloadData: SPUDownloadData) { calls.append("notes") }
     func showUpdateReleaseNotesFailedToDownloadWithError(_ error: any Error) { calls.append("notesFailed") }
     func showUpdateNotFoundWithError(_ error: any Error, acknowledgement: @escaping () -> Void) { calls.append("notFound"); acknowledgement() }
@@ -121,7 +126,13 @@ private var updateInfo: [String: Any] {
     func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) { calls.append("ready") }
     func showInstallingUpdate(withApplicationTerminated applicationTerminated: Bool, retryTerminatingApplication: @escaping () -> Void) { calls.append("installing") }
     func showUpdateInstalledAndRelaunched(_ relaunched: Bool, acknowledgement: @escaping () -> Void) { calls.append("installed"); acknowledgement() }
-    func dismissUpdateInstallation() { calls.append("dismiss") }
+    func dismissUpdateInstallation() {
+        calls.append("dismiss")
+        if dismissInvokesShowUpdateFoundReplyWithDismiss, let reply = pendingShowUpdateFoundReply {
+            pendingShowUpdateFoundReply = nil
+            reply(.dismiss)
+        }
+    }
     func showUpdateInFocus() { calls.append("focus") }
 }
 
@@ -217,4 +228,100 @@ private var updateInfo: [String: Any] {
         driver.dismissUpdateInstallation()
         #expect(outcome == .abortedByWorkspace)
     }
+}
+
+@MainActor @Test func oneClickTakeoverIgnoresDismissFromStandardDriverAndStillRepliesInstall() {
+    // Regression: when beginOneClick takes over a pending scheduled offer and dismisses the
+    // standard driver, standard.dismissUpdateInstallation() may invoke its showUpdateFound reply
+    // closure with .dismiss. The guarded wrapper must ignore that stale dismiss so the real reply
+    // still receives .install.
+    do {
+        let spy = SpyStandardUserDriver()
+        spy.dismissInvokesShowUpdateFoundReplyWithDismiss = true
+        let driver = AppUpdaterUserDriver(standard: spy)
+
+        var realChoices: [SPUUserUpdateChoice] = []
+        driver.handleUpdateFound(
+            version: "0.8.175",
+            stage: .notDownloaded,
+            userInitiated: false,
+            isInformationOnly: false,
+            reply: { realChoices.append($0) },
+            forwardToStandard: { forwarded in
+                spy.calls.append("found")
+                spy.pendingShowUpdateFoundReply = forwarded
+            }
+        )
+        #expect(driver.hasPendingScheduledOffer)
+        #expect(spy.calls == ["found"] && realChoices.isEmpty)
+
+        var foundVersion: String?
+        let session = AppUpdaterUserDriver.OneClickSession(
+            gate: AppUpdater.RelaunchGate(initialDecision: .proceed),
+            initialVersion: nil,
+            onPhase: { _ in },
+            onFoundVersion: { foundVersion = $0 },
+            onComplete: { _, _ in }
+        )
+        let tookOver = driver.beginOneClick(session)
+        #expect(tookOver)
+        #expect(!driver.hasPendingScheduledOffer)
+        #expect(spy.calls == ["found", "dismiss"])
+        #expect(foundVersion == "0.8.175")
+        #expect(realChoices == [.install], "dismiss from standard driver must not consume once(.dismiss) and cancel takeover")
+    }
+
+    // Without takeover, the standard driver's reply closure still forwards the user's choice normally.
+    do {
+        let spy = SpyStandardUserDriver()
+        let driver = AppUpdaterUserDriver(standard: spy)
+        var realChoices: [SPUUserUpdateChoice] = []
+        driver.handleUpdateFound(
+            version: "0.8.175",
+            stage: .notDownloaded,
+            userInitiated: false,
+            isInformationOnly: false,
+            reply: { realChoices.append($0) },
+            forwardToStandard: { forwarded in
+                spy.pendingShowUpdateFoundReply = forwarded
+            }
+        )
+        #expect(driver.hasPendingScheduledOffer)
+        spy.pendingShowUpdateFoundReply?(.skip)
+        #expect(!driver.hasPendingScheduledOffer)
+        #expect(realChoices == [.skip])
+    }
+}
+
+@MainActor @Test func oneClickInstallFailureKeepsUpdateRetryableAndClearsOnRetry() async {
+    let updater = AppUpdater(environment: ["SWARMHUB_DISABLE_UPDATES": "1"])
+    updater.setTestState(available: "0.8.175", isChecking: false, lastCheck: .now, unavailableReason: nil)
+
+    updater.oneClickInstallOverride = { _ in .failed("The update archive could not be verified.") }
+    let failed = await updater.installUpdateNow()
+    #expect(failed == .failed("The update archive could not be verified."))
+    #expect(updater.available == "0.8.175")
+    #expect(updater.problem == nil, "install failure must not set check problem")
+    #expect(updater.installProblem == "The update archive could not be verified.")
+
+    let failedLine = SoftwareUpdatePane.AppLine(
+        version: "0.8.174",
+        available: updater.available,
+        lastCheck: updater.lastCheck,
+        problem: updater.problem,
+        installProblem: updater.installProblem
+    )
+    #expect(failedLine.state == .available("0.8.175"), "update must remain retryable after install failure")
+    #expect(failedLine.sentence.contains("Could not install update: The update archive could not be verified."))
+    #expect(!failedLine.sentence.contains("Could not check:"))
+
+    // Starting a retry clears installProblem immediately and leaves it cleared on success.
+    var problemClearedDuringRetry = false
+    updater.oneClickInstallOverride = { _ in
+        problemClearedDuringRetry = (updater.installProblem == nil)
+        return .launchedRelaunch
+    }
+    let retried = await updater.installUpdateNow()
+    #expect(retried == .launchedRelaunch)
+    #expect(problemClearedDuringRetry && updater.installProblem == nil)
 }

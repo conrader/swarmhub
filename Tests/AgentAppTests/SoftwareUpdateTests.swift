@@ -842,4 +842,20 @@ private final class ServiceDownloadFixture: URLProtocol, @unchecked Sendable {
     #expect(line.state == .updating && line.sentence.contains("Waiting for workspace update"))
     line.installing = .installing
     #expect(line.state == .updating && line.sentence.contains("relaunching"))
+
+    // Install failure keeps the update retryable (.available) and reports an install error rather than a check error.
+    line.installing = .idle
+    line.installProblem = "The archive signature could not be verified."
+    #expect(line.state == .available("0.8.175"))
+    #expect(line.sentence == "Version 0.8.175 is available. Could not install update: The archive signature could not be verified.")
+    #expect(!line.sentence.contains("Could not check:"))
+
+    let retrySummary = SoftwareUpdateSummary(app: line.state, servers: [current])
+    #expect(retrySummary.action == "Update Now" && retrySummary.appUpdate == "0.8.175")
+
+    // Without a known available version, installProblem still reports an install error (never "Could not check:").
+    let unknownInstallFailure = SoftwareUpdatePane.AppLine(version: "0.8.174", installProblem: "The updater stayed busy.")
+    #expect(unknownInstallFailure.state == .failed)
+    #expect(unknownInstallFailure.sentence == "Could not install update: The updater stayed busy.")
+    #expect(!unknownInstallFailure.sentence.contains("Could not check:"))
 }
