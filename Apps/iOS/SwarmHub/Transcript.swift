@@ -28,6 +28,8 @@ struct ChatLine: Identifiable, Equatable, Sendable {
     var attachments: [TaskAttachment] = []
     /// Attachment filenames parsed from server history when local image bytes are absent.
     var attachmentNames: [String] = []
+    /// Structured inter-bot exchange metadata rendered with `BotExchangeCardView`.
+    var exchange: BotExchangeInfo? = nil
     var displayID: String { localID ?? id }
 
     struct Choices: Equatable, Sendable {
@@ -53,16 +55,16 @@ enum Transcript {
         "In reply to “\(bot): \(prompt)”\n\(option)"
     }
 
-    static func lines(from items: [HistoryPage.Item]) -> [ChatLine] {
-        items.compactMap(line)
+    static func lines(from items: [HistoryPage.Item], receiverName: String = "") -> [ChatLine] {
+        items.compactMap { line($0, receiverName: receiverName) }
     }
 
-    static func line(_ item: HistoryPage.Item) -> ChatLine? {
+    static func line(_ item: HistoryPage.Item, receiverName: String = "") -> ChatLine? {
         let id = "h\(item.id)"
         switch item.kind {
         case "task":
             let fileNames = (item.files ?? []).map(\.name)
-            var line = task(item.text, id: id, at: item.atMs, state: item.state, fileNames: fileNames)
+            var line = task(item.text, id: id, at: item.atMs, state: item.state, fileNames: fileNames, receiverName: receiverName)
             line?.journalID = item.id
             if line?.role == .person {
                 line?.delivery = MessageDelivery(journalState: item.state, detail: item.detail)
@@ -80,7 +82,7 @@ enum Transcript {
         }
     }
 
-    static func task(_ raw: String, id: String, at: Int64, state: String, fileNames: [String] = []) -> ChatLine? {
+    static func task(_ raw: String, id: String, at: Int64, state: String, fileNames: [String] = [], receiverName: String = "") -> ChatLine? {
         var text = raw
         if text.hasPrefix(instructionsLead), let range = text.range(of: firstTaskMarker) {
             text = String(text[range.upperBound...])
@@ -96,8 +98,13 @@ enum Transcript {
         }
         // The workspace adds the person's time zone to what is typed; it is not part of what they wrote.
         text = stripProfile(text)
-        // A task the workspace typed by itself: another bot's message, a check-in, a goal step, a mission cycle.
-        if let lead = workspaceLead(text) {
+        let normalized = BotExchangeInfo.stripFirstRunPrefix(text)
+        if let exchange = BotExchangeInfo.parseJournalTask(normalized, receiverName: receiverName) {
+            let lead = workspaceLead(normalized) ?? exchange.routeTitle
+            return ChatLine(id: id, role: .system, text: lead, atMs: at, exchange: exchange)
+        }
+        // A task the workspace typed by itself: a check-in, a goal step, a mission cycle.
+        if let lead = workspaceLead(normalized) {
             return ChatLine(id: id, role: .system, text: lead, atMs: at)
         }
         let pending = ["pending", "not_sent", "start_not_observed", "unconfirmed"].contains(state)
@@ -276,6 +283,16 @@ enum Transcript {
         switch entry.kind {
         case "notice":
             return ChatLine(id: "b\(entry.id)", role: .system, text: entry.text, atMs: entry.atMs)
+        case "message":
+            guard let exchange = entry.message else { return nil }
+            let info = BotExchangeInfo(entry: entry, exchange: exchange)
+            return ChatLine(
+                id: "b\(entry.id)",
+                role: .system,
+                text: info.body.isEmpty ? info.routeTitle : info.body,
+                atMs: entry.atMs,
+                exchange: info
+            )
         default:
             return nil
         }
