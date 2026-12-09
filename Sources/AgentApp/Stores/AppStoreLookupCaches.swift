@@ -68,12 +68,17 @@ final class AppStoreLookupCaches: @unchecked Sendable {
 
     // MARK: Server cards (`applyServerCards`)
 
+    struct ServerCardSeenKey: Hashable {
+        let messageID: UUID
+        let key: String
+    }
+
     struct ServerCardsSnapshot {
         let cards: [HerdrServerCard]
         let botRevisions: [UUID: Int]
         let groupRevisions: [UUID: Int]
-        let seenHourBucket: Int
-        let nextSeenRefreshAt: TimeInterval
+        let seenKeys: [ServerCardSeenKey]
+        var lastSeenUpdatedAt: TimeInterval
         let generation: Int
     }
 
@@ -86,6 +91,9 @@ final class AppStoreLookupCaches: @unchecked Sendable {
 
     var serverCardsCache: [String: ServerCardsSnapshot] = [:]
     var serverBotJournalCache: [String: [UUID: BotJournalIndex]] = [:]
+    /// In-memory freshness timestamps for server-reported choice cards so `applyServerCards` does not rewrite
+    /// `row.metadata` (or trigger disk saves) hourly when no meaningful card state changed.
+    var serverCardSeenAt: [ServerCardSeenKey: Date] = [:]
     var serverCardsGeneration = 0
     /// How often `applyServerCards` scanned bots/cards instead of returning early (tests read it).
     var serverCardsEvaluations = 0

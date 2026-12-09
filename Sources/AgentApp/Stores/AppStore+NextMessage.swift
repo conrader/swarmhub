@@ -124,9 +124,12 @@ extension AppStore {
                     .contains { $0.role == .assistant && $0.metadata[TurnKey.forUser] == id }
                 if hasReply || next.bubble.metadata[TurnWaitCopy.key] != "waiting" {
                     endWait(next.bubble, in: next.conversation)
-                    objectWillChange.send(); saveNow()
-                    guard !turns.saveFailing, recordNextMessage(next, .removed) else { break }
+                    objectWillChange.send()
                     turns.nextMessages.remove(at: index)
+                    saveAsync { [weak self] ok in
+                        guard let self, ok else { return }
+                        _ = self.recordNextMessage(next, .removed)
+                    }
                     continue
                 }
             }
@@ -136,9 +139,11 @@ extension AppStore {
                         .flatMap { ChoiceLifecycle.draftClosure(for: $0, key: key) }
                 }?.reason(now: now())
                 giveBackBubble(next, warning: closureWarning ?? "Email draft held. Review it in the workspace for signed approval.")
-                saveNow()
-                guard !turns.saveFailing, recordNextMessage(next, .removed) else { return }
                 turns.nextMessages.remove(at: index)
+                saveAsync { [weak self] ok in
+                    guard let self, ok else { return }
+                    _ = self.recordNextMessage(next, .removed)
+                }
                 continue
             }
             switch resolvePredecessor(for: next) {
@@ -155,9 +160,11 @@ extension AppStore {
                 objectWillChange.send(); save()
             case .giveBack:
                 giveBackBubble(next, warning: TurnWaitCopy.predecessorNotConfirmed)
-                saveNow()
-                guard !turns.saveFailing, recordNextMessage(next, .removed) else { return }
                 turns.nextMessages.remove(at: index)
+                saveAsync { [weak self] ok in
+                    guard let self, ok else { return }
+                    _ = self.recordNextMessage(next, .removed)
+                }
                 continue
             }
             guard isIdle(next.conversation), turnCapacityProblem(for: waitingBots(next)) == nil else {
@@ -172,8 +179,10 @@ extension AppStore {
             if startNextMessage(next) {
                 // Retire the queue claim only after the local turn and its retry path are durable.
                 // A crash before the save leaves the submission uncertain.
-                saveNow()
-                guard !turns.saveFailing, recordNextMessage(next, .removed) else { continue }
+                saveAsync { [weak self] ok in
+                    guard let self, ok else { return }
+                    _ = self.recordNextMessage(next, .removed)
+                }
                 held.insert(key); continue
             }
             if turns.saveFailing {
@@ -296,8 +305,9 @@ extension AppStore {
             turns.nextMessages[follower].predecessor = .independent
             recordNextMessage(turns.nextMessages[follower], .waiting)
         }
-        objectWillChange.send(); saveNow()
-        if !turns.saveFailing { recordNextMessage(next, .removed) }
+        objectWillChange.send()
+        let saveFailure = await saveNowAsync()
+        if saveFailure == nil { recordNextMessage(next, .removed) }
     }
 
     private func startNextMessage(_ next: QueuedNextMessage) -> Bool {
@@ -381,14 +391,19 @@ extension AppStore {
         if let index = conversation.messages.firstIndex(where: { $0 === user }) {
             conversation.messages.insert(ChatMessage(role: .system, content: reason, metadata: [TurnWaitCopy.key: "line"]), at: index + 1)
         }
-        objectWillChange.send(); saveNow()
-        if turns.saveFailing {
-            turns.nextMessages.removeAll { $0.id == next.id }
-            endWait(user, in: conversation)
+        objectWillChange.send()
+        var rolledBackSynchronously = false
+        saveAsync { [weak self] ok in
+            guard let self, !ok else { return }
+            guard self.turns.nextMessages.contains(where: { $0.id == next.id }) else { return }
+            self.turns.nextMessages.removeAll { $0.id == next.id }
+            self.endWait(user, in: conversation)
             if !keepOnFailure { conversation.messages.removeAll { $0 === user } }
-            recordNextMessage(next, .removed)
-            return false
+            _ = self.recordNextMessage(next, .removed)
+            rolledBackSynchronously = true
+            self.objectWillChange.send()
         }
+        if rolledBackSynchronously { return false }
         draftReplyIDs[conversation.id] = nil
         return true
     }

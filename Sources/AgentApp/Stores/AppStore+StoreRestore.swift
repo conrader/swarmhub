@@ -16,7 +16,7 @@ extension AppStore {
         do {
             let data = try StoreRestore.backupData(at: offer.url)
             guard SHA256.hash(data: data) == offer.digest else { throw CocoaError(.fileReadCorruptFile) }
-            let file = try StoreRestore.snapshot(data, hideSamples: herdrConfigured)
+            let file = try StoreRestore.snapshot(data, storeURL: fileURL, hideSamples: herdrConfigured)
             guard StoreRestore.entries(in: file, history: grokHistory) == offer.entries else { throw CocoaError(.fileReadCorruptFile) }
             for bot in file.bots where bot.goal?.state.active == true {
                 bot.goal?.wait("This goal came from a backup. Review the workspace before resuming.")
@@ -37,6 +37,7 @@ extension AppStore {
             }
             let digest = Data(SHA256.hash(data: restored))
             storeWriter.adopt(restored, stamp: stamp, digest: digest)
+            storeWriter.adoptExistingBotStamps(for: file.bots.map(\.id))
             resolveStoreRecovery()
             defaults.set(true, forKey: Self.samplesMigrationKey)
             adoptRestoredStore(file)

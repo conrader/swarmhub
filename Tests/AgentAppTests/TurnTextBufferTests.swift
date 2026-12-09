@@ -42,7 +42,7 @@ import Testing
         #expect(row.content == "Final tail")
         #expect(storeUpdates == 1, "First visible content may reorder the sidebar; the tool status redraws only its chat")
         store.flushNow()
-        let disk = try StoreFile.decode(Data(contentsOf: store.fileURL))
+        let disk = try StoreFile.load(from: store.fileURL)
         #expect(disk.bots.first?.messages.first?.content == "Final tail")
     }
 
@@ -72,7 +72,7 @@ import Testing
             buffer.receive(bot.name, replacing: false, row: row, at: Date())
         }
         store.flushNow()
-        let disk = try StoreFile.decode(Data(contentsOf: store.fileURL))
+        let disk = try StoreFile.load(from: store.fileURL)
         #expect(disk.bots.map { $0.messages.first?.content } == [first.name, second.name])
     }
 }

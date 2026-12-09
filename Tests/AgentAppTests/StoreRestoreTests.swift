@@ -429,7 +429,7 @@ private func setup() throws -> (url: URL, defaults: UserDefaults) {
     store.saveDelay = .seconds(600)
     #expect(store.restoreSetAsideStore())
     // Published file on disk already has held rows converted to failed/unsent with zero burstHeld rows.
-    let published = try StoreFile.decode(Data(contentsOf: url))
+    let published = try StoreFile.load(from: url)
     let rows = published.bots.first?.messages ?? []
     #expect(!rows.contains { $0.isHeldForBurst })
     #expect(rows.contains { $0.role == .user && $0.content == "do not replay" && $0.metadata[SteerKey.steer] == "failed" })

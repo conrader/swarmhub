@@ -2,9 +2,9 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// store.json on disk, from one `stat`/`fstat`: enough to notice that someone else wrote it since this window did.
-/// Another writer's atomic save is a new file (inode); any other change moves its size or modification time.
-/// (The change time is left out: renaming our own temporary file over store.json moves it.)
+/// store.json (or a bot message file) on disk, from one `stat`/`fstat`: enough to notice that someone else wrote it
+/// since this window did. Another writer's atomic save is a new file (inode); any other change moves its size or
+/// modification time. (The change time is left out: renaming our own temporary file over the target moves it.)
 struct StoreDiskStamp: Equatable, Sendable {
     let device: Int32, inode: UInt64, size: Int64, modified: [Int]
 
@@ -31,31 +31,43 @@ struct StoreDiskStamp: Equatable, Sendable {
     }
 }
 
-/// Encodes and writes store.json off the main thread (audit #1).
+/// On-disk state captured when loading per-bot message files alongside `store.json`.
+struct LoadedBotMessagesState: Sendable {
+    var stamps: [UUID: StoreDiskStamp] = [:]
+    var digests: [UUID: Data] = [:]
+    var snapshotIDs: [UUID: [UInt64]] = [:]
+}
+
+/// Encodes and writes lean `store.json` and dirty-tracked per-bot `bots/<id>.json` files off the main thread.
 ///
-/// One serial queue does every write, so writes never overlap and land in order. A queued snapshot is replaced by a
-/// newer one before it is written: the latest always wins. `write(_:)` is the synchronous flush (terminate, an
-/// update relaunch, and saves whose outcome the caller needs at once); it supersedes anything still queued.
+/// One serial queue does every write, so writes never overlap and land in order. Queued snapshots coalesce so only
+/// the latest state is encoded and written, while every waiting continuation/callback is notified when that write
+/// completes. `writeAsync(_:)` suspends without blocking the caller; `write(_:)` is the synchronous flush reserved
+/// for termination, relaunch, sleep, and explicit synchronous flushes.
 ///
-/// Another writer (a second SwarmHub, a headless command, a restore) is caught without reading the file back:
-/// the file must still have the stamp this writer left, or the write is refused. The digest of the last bytes
-/// written replaces the copy of the whole file the store used to keep, and skips rewriting an unchanged store.
+/// Another writer (a second SwarmHub, a headless command, a restore) is caught without reading unchanged files back:
+/// `store.json` and every dirty `bots/<id>.json` must still have the stamp this writer left, or the write is refused.
 final class StoreWriter: @unchecked Sendable {
     typealias Completion = @Sendable (_ failure: String?) -> Void
+    private typealias ErrorCompletion = @Sendable (_ error: (any Error)?) -> Void
     static let conflict = "The store changed on disk. Reopen SwarmHub before saving."
 
     let url: URL
-    private let queue = DispatchQueue(label: "SwarmHub.store-writer", qos: .utility)
+    private let queue = DispatchQueue(label: "SwarmHub.store-writer", qos: .userInitiated)
     private let lock = NSLock()
     // Guarded by `lock`.
-    private var queued: (snapshot: StoreSnapshot, done: Completion)?
+    private var queued: (snapshot: StoreSnapshot, completions: [ErrorCompletion])?
     private var expected: StoreDiskStamp?
     private var lastDigest: Data?
+    private var expectedBotStamps: [UUID: StoreDiskStamp] = [:]
+    private var lastBotDigests: [UUID: Data] = [:]
+    private var lastBotSnapshotIDs: [UUID: [UInt64]] = [:]
     private var writes = 0
+    private var botFileWrites = 0
     private var writeFailed = false
     /// Bumped by `adopt`: a hash started for an older adopted file must not land after a newer one.
     private var generation = 0
-    /// Tests: runs right after staging/syncing the temp file and before the post-stage conflict check and rename.
+    /// Tests: runs right after staging/syncing the temp files and before the post-stage conflict check and rename.
     var beforeRename: (() -> Void)?
     /// Tests: runs right after the rename, where a stat-after-write would have taken someone else's file for ours.
     var afterRename: (() -> Void)?
@@ -64,14 +76,32 @@ final class StoreWriter: @unchecked Sendable {
 
     init(url: URL) { self.url = url }
 
-    /// SHA-256 of the bytes on disk as this window last wrote or loaded them (nil: no file).
+    static func botsDirectory(for storeURL: URL) -> URL {
+        storeURL.deletingLastPathComponent().appending(path: "bots", directoryHint: .isDirectory)
+    }
+
+    static func botMessagesURL(for botID: UUID, storeURL: URL) -> URL {
+        botsDirectory(for: storeURL).appending(path: "\(botID.uuidString.lowercased()).json")
+    }
+
+    /// SHA-256 of the `store.json` bytes on disk as this window last wrote or loaded them (nil: no file).
     var digest: Data? { lock.withLock { lastDigest } }
-    /// Files actually written (unchanged and refused saves are not counted).
+    /// Commit passes that actually wrote at least one file (unchanged and refused saves are not counted).
     var writeCount: Int { lock.withLock { writes } }
+    /// Number of individual per-bot `bots/<id>.json` files written (tests use this to assert dirty-tracking).
+    var botWriteCount: Int { lock.withLock { botFileWrites } }
     /// Whether the most recent write attempt failed (cleared by a later successful write or `adopt`).
     var lastWriteFailed: Bool { lock.withLock { writeFailed } }
-    /// store.json still looks the way this window left it.
-    var diskMatchesLastWrite: Bool { lock.withLock { (try? StoreDiskStamp.of(url)) == expected } }
+    /// `store.json` and tracked per-bot message files still look the way this window left them.
+    var diskMatchesLastWrite: Bool {
+        let (expectedStore, botStamps) = lock.withLock { (expected, expectedBotStamps) }
+        guard (try? StoreDiskStamp.of(url)) == expectedStore else { return false }
+        for (botID, expectedStamp) in botStamps {
+            let botURL = Self.botMessagesURL(for: botID, storeURL: url)
+            if (try? StoreDiskStamp.of(botURL)) != expectedStamp { return false }
+        }
+        return true
+    }
 
     /// Advisory lock coordinating cooperating writers and restores on `url`.
     static func withFileLock<T>(for url: URL, _ body: () throws -> T) throws -> T {
@@ -103,9 +133,21 @@ final class StoreWriter: @unchecked Sendable {
 
     /// The store as it is on disk now: `data` and its `stamp` (from `read`), or nil for both when there is none.
     /// `digest` saves hashing it again; without one it is hashed on the writer's queue, before any later write.
-    func adopt(_ data: Data?, stamp: StoreDiskStamp?, digest known: Data? = nil) {
-        let current = lock.withLock { () -> Int in
-            queued = nil; expected = stamp; lastDigest = known; writeFailed = false; generation += 1; return generation
+    func adopt(_ data: Data?, stamp: StoreDiskStamp?, digest known: Data? = nil, botState: LoadedBotMessagesState = .init()) {
+        let (current, dropped) = lock.withLock { () -> (Int, [ErrorCompletion]) in
+            let dropped = queued?.completions ?? []
+            queued = nil
+            expected = stamp
+            lastDigest = known
+            expectedBotStamps = botState.stamps
+            lastBotDigests = botState.digests
+            lastBotSnapshotIDs = botState.snapshotIDs
+            writeFailed = false
+            generation += 1
+            return (generation, dropped)
+        }
+        for completion in dropped {
+            completion(BackendError.unavailable(Self.conflict))
         }
         guard let data, known == nil else { return }
         queue.async { [self] in
@@ -114,21 +156,91 @@ final class StoreWriter: @unchecked Sendable {
         }
     }
 
-    /// Writes `snapshot` soon, unless a newer one arrives first. `done` runs on the writer's queue.
-    func enqueue(_ snapshot: StoreSnapshot, done: @escaping Completion) {
-        lock.withLock { queued = (snapshot, done) }
-        queue.async { [self] in
-            guard let next = lock.withLock({ () -> (snapshot: StoreSnapshot, done: Completion)? in defer { queued = nil }; return queued }) else { return }
-            do { try perform(next.snapshot); next.done(nil) }
-            catch { next.done(error.localizedDescription) }
+    /// Records the current on-disk stamps of pre-existing `bots/<id>.json` files for `botIDs` (used after restoring a
+    /// backup into a directory that may already contain older `bots/` files, while leaving digests/snapshotIDs empty so
+    /// the subsequent flush writes the restored messages).
+    func adoptExistingBotStamps(for botIDs: [UUID]) {
+        var stamps: [UUID: StoreDiskStamp] = [:]
+        for botID in botIDs {
+            let botURL = Self.botMessagesURL(for: botID, storeURL: url)
+            if let stamp = try? StoreDiskStamp.of(botURL) {
+                stamps[botID] = stamp
+            }
+        }
+        lock.withLock {
+            expectedBotStamps = stamps
+            lastBotDigests = [:]
+            lastBotSnapshotIDs = [:]
         }
     }
 
-    /// Writes `snapshot` now, after any write in progress; a snapshot still queued is older and is dropped.
+    /// Writes `snapshot` soon, coalescing with any already-queued snapshot so the latest always wins.
+    /// `done` runs on the writer's queue once a write containing at least this snapshot finishes.
+    func enqueue(_ snapshot: StoreSnapshot, done: @escaping Completion) {
+        enqueueInternal(snapshot) { error in
+            done(error?.localizedDescription)
+        }
+    }
+
+    /// Writes `snapshot` asynchronously on the writer's serial queue without blocking the calling thread/actor.
+    /// Concurrent queued snapshots coalesce cleanly; every awaiting caller resumes when the coalesced write finishes.
+    func writeAsync(_ snapshot: StoreSnapshot) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            enqueueInternal(snapshot) { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    private func enqueueInternal(_ snapshot: StoreSnapshot, done: @escaping ErrorCompletion) {
+        let shouldSchedule = lock.withLock { () -> Bool in
+            if var existing = queued {
+                existing.snapshot = snapshot
+                existing.completions.append(done)
+                queued = existing
+                return false
+            }
+            queued = (snapshot, [done])
+            return true
+        }
+        guard shouldSchedule else { return }
+        queue.async { [self] in
+            guard let next = lock.withLock({ () -> (snapshot: StoreSnapshot, completions: [ErrorCompletion])? in
+                defer { queued = nil }
+                return queued
+            }) else { return }
+            let failure: (any Error)?
+            do {
+                try perform(next.snapshot)
+                failure = nil
+            } catch {
+                failure = error
+            }
+            for completion in next.completions {
+                completion(failure)
+            }
+        }
+    }
+
+    /// Writes `snapshot` now, after any write in progress; any queued older snapshot is superseded and its waiters
+    /// are notified with the outcome of this write.
     func write(_ snapshot: StoreSnapshot) throws {
         try queue.sync {
-            lock.withLock { queued = nil }
-            try perform(snapshot)
+            let superseded = lock.withLock { () -> [ErrorCompletion] in
+                defer { queued = nil }
+                return queued?.completions ?? []
+            }
+            do {
+                try perform(snapshot)
+                for completion in superseded { completion(nil) }
+            } catch {
+                for completion in superseded { completion(error) }
+                throw error
+            }
         }
     }
 
@@ -138,43 +250,215 @@ final class StoreWriter: @unchecked Sendable {
     func pause() { queue.suspend() }
     func resume() { queue.resume() }
 
+    private struct DirtyBot {
+        let id: UUID
+        let url: URL
+        let data: Data
+        let digest: Data
+        let snapshotIDs: [UInt64]
+    }
+
+    private struct StagedFile {
+        let tempURL: URL
+        let targetURL: URL
+        let stamp: StoreDiskStamp
+        let botID: UUID?
+        let digest: Data
+        let snapshotIDs: [UInt64]?
+    }
+
     private func perform(_ snapshot: StoreSnapshot) throws {
         do {
-            let data = try snapshot.encoded()
-            let digest = Data(SHA256.hash(data: data))
-            var (expected, last) = lock.withLock { (self.expected, lastDigest) }
-            try verifyDisk(expected: &expected, last: last)
-            if expected != nil, digest == last {
-                lock.withLock { writeFailed = false }
+            var (expected, last, botStamps, botDigests, botSnapshotIDs) = lock.withLock {
+                (self.expected, self.lastDigest, self.expectedBotStamps, self.lastBotDigests, self.lastBotSnapshotIDs)
+            }
+            try verifyFile(at: url, expected: &expected, last: last, updateStoreExpected: true)
+
+            let currentBotIDs = Set(snapshot.bots.map(\.id))
+            var dirtyBots: [DirtyBot] = []
+            var refreshedSnapshotIDs: [UUID: [UInt64]] = [:]
+
+            for bot in snapshot.bots {
+                let ids = bot.messages.map(\.snapshotID)
+                if let knownIDs = botSnapshotIDs[bot.id], knownIDs == ids {
+                    continue
+                }
+                let botURL = Self.botMessagesURL(for: bot.id, storeURL: url)
+                if bot.messages.isEmpty, botStamps[bot.id] == nil, botDigests[bot.id] == nil {
+                    if !FileManager.default.fileExists(atPath: botURL.path) {
+                        refreshedSnapshotIDs[bot.id] = ids
+                        continue
+                    }
+                }
+                let botData = try bot.encodedMessages()
+                let botDigest = Data(SHA256.hash(data: botData))
+                if botStamps[bot.id] != nil, botDigest == botDigests[bot.id] {
+                    refreshedSnapshotIDs[bot.id] = ids
+                    continue
+                }
+                dirtyBots.append(DirtyBot(
+                    id: bot.id,
+                    url: botURL,
+                    data: botData,
+                    digest: botDigest,
+                    snapshotIDs: ids
+                ))
+            }
+
+            let removedBotIDs = Set(botStamps.keys)
+                .union(botDigests.keys)
+                .union(botSnapshotIDs.keys)
+                .subtracting(currentBotIDs)
+
+            let leanData = try snapshot.encodedLean()
+            let leanDigest = Data(SHA256.hash(data: leanData))
+            let storeNeedsWrite = (expected == nil) || (leanDigest != last)
+
+            if !storeNeedsWrite && dirtyBots.isEmpty {
+                lock.withLock {
+                    for (id, ids) in refreshedSnapshotIDs { self.lastBotSnapshotIDs[id] = ids }
+                    for id in removedBotIDs {
+                        self.expectedBotStamps.removeValue(forKey: id)
+                        self.lastBotDigests.removeValue(forKey: id)
+                        self.lastBotSnapshotIDs.removeValue(forKey: id)
+                    }
+                    writeFailed = false
+                }
                 return
             }
-            let stamp = try replace(with: data, expected: &expected, last: last)
-            lock.withLock { self.expected = stamp; lastDigest = digest; writes += 1; writeFailed = false }
+
+            var stagedBots: [StagedFile] = []
+            var stagedStore: StagedFile?
+            var committedTempURLs: Set<URL> = []
+            defer {
+                for staged in stagedBots where !committedTempURLs.contains(staged.tempURL) {
+                    unlink(staged.tempURL.path)
+                }
+                if let stagedStore, !committedTempURLs.contains(stagedStore.tempURL) {
+                    unlink(stagedStore.tempURL.path)
+                }
+            }
+
+            if !dirtyBots.isEmpty {
+                try FileManager.default.createDirectory(at: Self.botsDirectory(for: url), withIntermediateDirectories: true)
+                for dirty in dirtyBots {
+                    let staged = try stage(
+                        data: dirty.data,
+                        targetURL: dirty.url,
+                        botID: dirty.id,
+                        digest: dirty.digest,
+                        snapshotIDs: dirty.snapshotIDs
+                    )
+                    stagedBots.append(staged)
+                }
+            }
+
+            if storeNeedsWrite {
+                stagedStore = try stage(
+                    data: leanData,
+                    targetURL: url,
+                    botID: nil,
+                    digest: leanDigest,
+                    snapshotIDs: nil
+                )
+            }
+
+            beforeRename?()
+
+            try Self.withFileLock(for: url) {
+                try verifyFile(at: url, expected: &expected, last: last, updateStoreExpected: true)
+                for staged in stagedBots {
+                    guard let botID = staged.botID else { continue }
+                    var expectedBot = botStamps[botID]
+                    try verifyFile(at: staged.targetURL, expected: &expectedBot, last: botDigests[botID], updateStoreExpected: false)
+                    botStamps[botID] = expectedBot
+                }
+
+                // Publish dirty bot message files BEFORE lean store.json so a crash mid-commit never leaves
+                // store.json referencing missing bot message files.
+                if !stagedBots.isEmpty {
+                    for staged in stagedBots {
+                        guard rename(staged.tempURL.path, staged.targetURL.path) == 0 else {
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                        committedTempURLs.insert(staged.tempURL)
+                    }
+                    syncDirectory(Self.botsDirectory(for: url))
+                }
+
+                if let stagedStore {
+                    if expected == nil {
+                        guard renamex_np(stagedStore.tempURL.path, url.path, UInt32(RENAME_EXCL)) == 0 else {
+                            if errno == EEXIST { throw BackendError.unavailable(Self.conflict) }
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                    } else {
+                        guard rename(stagedStore.tempURL.path, url.path) == 0 else {
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                    }
+                    committedTempURLs.insert(stagedStore.tempURL)
+                    syncDirectory(url.deletingLastPathComponent())
+                }
+            }
+
+            afterRename?()
+
+            lock.withLock {
+                if let stagedStore {
+                    self.expected = stagedStore.stamp
+                    self.lastDigest = stagedStore.digest
+                }
+                for staged in stagedBots {
+                    guard let botID = staged.botID else { continue }
+                    self.expectedBotStamps[botID] = staged.stamp
+                    self.lastBotDigests[botID] = staged.digest
+                    if let snapshotIDs = staged.snapshotIDs {
+                        self.lastBotSnapshotIDs[botID] = snapshotIDs
+                    }
+                }
+                for (id, ids) in refreshedSnapshotIDs {
+                    self.lastBotSnapshotIDs[id] = ids
+                }
+                for id in removedBotIDs {
+                    self.expectedBotStamps.removeValue(forKey: id)
+                    self.lastBotDigests.removeValue(forKey: id)
+                    self.lastBotSnapshotIDs.removeValue(forKey: id)
+                }
+                writes += 1
+                botFileWrites += stagedBots.count
+                writeFailed = false
+            }
+
+            // Clean up orphaned per-bot files only AFTER store.json durably dropped those bots.
+            for id in removedBotIDs {
+                unlink(Self.botMessagesURL(for: id, storeURL: url).path)
+            }
         } catch {
             lock.withLock { writeFailed = true }
             throw error
         }
     }
 
-    private func verifyDisk(expected: inout StoreDiskStamp?, last: Data?) throws {
-        let found = try StoreDiskStamp.of(url)
+    private func verifyFile(at targetURL: URL, expected: inout StoreDiskStamp?, last: Data?, updateStoreExpected: Bool) throws {
+        let found = try StoreDiskStamp.of(targetURL)
         if found != expected {
             // Rare: the file was touched. Only the same bytes as this window last wrote are not a conflict.
-            guard found != nil, let last, let current = try? Self.read(url),
+            guard found != nil, let last, let current = try? Self.read(targetURL),
                   Data(SHA256.hash(data: current.data)) == last else { throw BackendError.unavailable(Self.conflict) }
             expected = current.stamp
-            lock.withLock { self.expected = current.stamp }
+            if updateStoreExpected {
+                lock.withLock { self.expected = current.stamp }
+            }
         }
     }
 
-    /// Writes a temporary file beside store.json, makes it durable, takes its stamp from the same descriptor, rechecks
-    /// disk state under the sibling file lock, and publishes atomically (exclusively when the target is vacant).
-    private func replace(with data: Data, expected: inout StoreDiskStamp?, last: Data?) throws -> StoreDiskStamp {
-        let temporary = url.deletingLastPathComponent().appending(path: ".\(url.lastPathComponent).saving-\(UUID().uuidString)")
+    private func stage(data: Data, targetURL: URL, botID: UUID?, digest: Data, snapshotIDs: [UInt64]?) throws -> StagedFile {
+        let temporary = targetURL.deletingLastPathComponent().appending(path: ".\(targetURL.lastPathComponent).saving-\(UUID().uuidString)")
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        var renamed = false
-        defer { if !renamed { unlink(temporary.path) } }
+        var kept = false
+        defer { if !kept { unlink(temporary.path) } }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         try handle.write(contentsOf: data)
         if let syncFileDescriptor {
@@ -190,27 +474,15 @@ final class StoreWriter: @unchecked Sendable {
             }
         }
         let stamp = try StoreDiskStamp.of(descriptor: fd)
-        beforeRename?()
-        try Self.withFileLock(for: url) {
-            try verifyDisk(expected: &expected, last: last)
-            if expected == nil {
-                guard renamex_np(temporary.path, url.path, UInt32(RENAME_EXCL)) == 0 else {
-                    if errno == EEXIST { throw BackendError.unavailable(Self.conflict) }
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-            } else {
-                guard rename(temporary.path, url.path) == 0 else {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-            }
-            let dirFD = open(url.deletingLastPathComponent().path, O_RDONLY)
-            if dirFD >= 0 {
-                _ = fsync(dirFD)
-                close(dirFD)
-            }
+        kept = true
+        return StagedFile(tempURL: temporary, targetURL: targetURL, stamp: stamp, botID: botID, digest: digest, snapshotIDs: snapshotIDs)
+    }
+
+    private func syncDirectory(_ directory: URL) {
+        let dirFD = open(directory.path, O_RDONLY)
+        if dirFD >= 0 {
+            _ = fsync(dirFD)
+            close(dirFD)
         }
-        renamed = true
-        afterRename?()
-        return stamp
     }
 }

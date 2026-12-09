@@ -34,7 +34,7 @@ enum StoreRestore {
             let modified = date(url)
             guard !declined.contains(url.lastPathComponent), resolvedThrough.map({ modified > $0 }) ?? true,
                   let data = try? backupData(at: url, maxBytes: maxBytes),
-                  let file = try? snapshot(data, hideSamples: hideSamples) else { continue }
+                  let file = try? snapshot(data, storeURL: store, hideSamples: hideSamples) else { continue }
             guard file.bots.contains(where: { !$0.isDemo }) || !file.groups.isEmpty else { continue }
             return Offer(url: url, digest: SHA256.hash(data: data), entries: entries(in: file, history: history), modified: modified)
         }
@@ -53,8 +53,11 @@ enum StoreRestore {
         }
     }
 
-    static func snapshot(_ data: Data, hideSamples: Bool) throws -> StoreFile {
+    static func snapshot(_ data: Data, storeURL: URL? = nil, hideSamples: Bool) throws -> StoreFile {
         var file = try StoreFile.decode(data)
+        if let storeURL {
+            _ = try? file.hydrateExternalMessages(from: storeURL, preferExternal: false)
+        }
         file.version = StoreFile.currentVersion
         _ = file.migrateArchivedGroups()
         if hideSamples { SampleWorkspace.hideConfiguredSamples(in: file.bots) }

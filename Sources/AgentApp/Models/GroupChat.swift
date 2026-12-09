@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 
 /// A group chat: the user plus several bots in one shared thread. Each member answers through its own agent; a backend
@@ -123,6 +124,49 @@ struct StoreFile: Codable {
         var file = StoreFile(bots: try JSONDecoder().decode([Bot].self, from: data), groups: [])
         file.version = 1
         return file
+    }
+
+    /// Reads `store.json` at `url` and hydrates per-bot messages from sibling `bots/<id>.json` files,
+    /// falling back seamlessly to inline `bot.messages` for legacy monolithic stores.
+    static func load(from url: URL) throws -> StoreFile {
+        let (data, _) = try StoreWriter.read(url)
+        var file = try StoreFile.decode(data)
+        _ = try file.hydrateExternalMessages(from: url)
+        return file
+    }
+
+    /// Loads per-bot messages from `bots/<id>.json` beside `storeURL`.
+    /// When `preferExternal` is true (normal live launch), an existing `bots/<id>.json` overrides inline messages
+    /// (ensuring crash-safe migration if a crash happened between writing `bots/<id>.json` and lean `store.json`).
+    /// When `preferExternal` is false (restoring a backup), inline messages in the backup win and `bots/<id>.json`
+    /// is only consulted when `bot.messages` is empty (a lean backup).
+    mutating func hydrateExternalMessages(from storeURL: URL, preferExternal: Bool = true) throws -> LoadedBotMessagesState {
+        var state = LoadedBotMessagesState()
+        for bot in bots {
+            if !preferExternal && !bot.messages.isEmpty { continue }
+            let botURL = StoreWriter.botMessagesURL(for: bot.id, storeURL: storeURL)
+            let readResult: (data: Data, stamp: StoreDiskStamp)
+            do {
+                readResult = try StoreWriter.read(botURL)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                continue
+            }
+            let decoded = try JSONDecoder().decode([ChatMessage].self, from: readResult.data)
+            let restored = TranscriptHistory.restoring(decoded)
+            let orderChanged = restored.count != decoded.count || zip(restored, decoded).contains { $0 !== $1 }
+            let beforeIDs = restored.map(\.saved.snapshotID)
+            TurnReplyText.repairSavedSteerCuts(restored)
+            for row in restored where row.role == .assistant { bot.recoverGoalResult(in: row) }
+            bot.messages = restored
+            bot.retireSavedGoalApprovals()
+            let afterIDs = bot.messages.map(\.saved.snapshotID)
+            state.stamps[bot.id] = readResult.stamp
+            state.digests[bot.id] = Data(SHA256.hash(data: readResult.data))
+            if !orderChanged && beforeIDs == afterIDs {
+                state.snapshotIDs[bot.id] = afterIDs
+            }
+        }
+        return state
     }
 
     mutating func migrateArchivedGroups() -> [String] {

@@ -97,7 +97,7 @@ extension AppStore {
                     var changed = anchor.metadata[TurnWaitCopy.key] == "waiting"
                     if changed { endWait(anchor, in: conversation) }
                     if ["delivered", "server"].contains(anchor.metadata[SteerKey.steer] ?? "") {
-                        if changed { saveNow() }
+                        if changed { saveAsync() }
                         try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString)
                         continue
                     }
@@ -119,7 +119,7 @@ extension AppStore {
                         conversation.messages.append(line)
                         changed = true
                     }
-                    if changed { saveNow() }
+                    if changed { saveAsync() }
                     if record.state == .submitting {
                         try journal().put(with(record, state: .uncertain), kind: Self.nextMessageKind, id: record.id.uuidString)
                     }
@@ -132,7 +132,7 @@ extension AppStore {
                     endWait(anchor, in: conversation)
                     anchor.metadata[SteerKey.steer] = "failed"
                     try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString)
-                    saveNow()
+                    saveAsync()
                     continue
                 }
                 let bubble: ChatMessage
@@ -163,10 +163,10 @@ extension AppStore {
                                 anchor.attachments += staged.attachments
                             }
                             conversation.messages.removeAll { heldSet.contains($0.id) }
-                            saveNow()
-                            if !turns.saveFailing {
-                                var cleaned = record; cleaned.foldedBaseText = nil; cleaned.foldedHeldIDs = nil
-                                try? journal().put(cleaned, kind: Self.nextMessageKind, id: record.id.uuidString)
+                            var cleaned = record; cleaned.foldedBaseText = nil; cleaned.foldedHeldIDs = nil
+                            saveAsync { [weak self] ok in
+                                guard let self, ok else { return }
+                                try? self.journal().put(cleaned, kind: Self.nextMessageKind, id: record.id.uuidString)
                             }
                         }
                     }
@@ -174,7 +174,7 @@ extension AppStore {
                         if anchor.metadata[TurnWaitCopy.key] == "waiting" {
                             giveBackBubble(QueuedNextMessage(id: record.id, conversation: conversation, bubble: anchor, kind: .turn),
                                            warning: "The queued message changed before it could be sent.")
-                            saveNow()
+                            saveAsync()
                         }
                         try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString); continue
                     }
@@ -219,11 +219,15 @@ extension AppStore {
             if reconcileUncertainSteers(in: conversation) { changed = true }
         }
         guard changed else { return }
-        storeWriter.drain()   // the loaded store's digest
-        let preserveRestoreUndo = restoreUndoRevision != nil && restoreUndoRevision == storeRevision
+        let previousUndo = restoreUndoRevision
+        let previousRevision = storeRevision
         objectWillChange.send()
-        saveNow()
-        if preserveRestoreUndo, !turns.saveFailing, let storeRevision { rememberRestoreUndo(storeRevision) }
+        saveAsync { [weak self] ok in
+            guard let self, ok, let previousUndo,
+                  previousRevision == nil || previousRevision == previousUndo,
+                  let revision = self.storeRevision else { return }
+            self.rememberRestoreUndo(revision)
+        }
     }
 
     /// Drop the launch barrier. The drain checks each direct predecessor again at dispatch time.
