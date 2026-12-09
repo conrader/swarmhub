@@ -81,10 +81,12 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
             }
             frame.frame = bitmap;
             frame.ready = true;
+            if (typeof display._scanRenderQ === "function") display._scanRenderQ();
           },
           () => {
             frame.frame = null;
             frame.ready = true;
+            if (!state.disposed && typeof display._scanRenderQ === "function") display._scanRenderQ();
           }
         );
         display._renderQPush({ type: "frame", frame, x, y, width, height });

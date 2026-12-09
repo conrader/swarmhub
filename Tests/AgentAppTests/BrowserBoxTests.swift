@@ -1080,3 +1080,203 @@ private func closedLoopbackPort() -> Int? {
     #expect(fbuCalls.count == 1)
     #expect(fbuCalls[0]["inc"] as? Bool == true)
 }
+
+@MainActor @Test func viewerImageRectScansRenderQAfterCreateImageBitmapResolvesAndRejects() async throws {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    let listener = try #require(closedLoopbackPort())
+    viewer.show(path: goodTicket, control: false, connection: URL(string: "http://127.0.0.1:\(listener)")!)
+    let deadline = Date().addingTimeInterval(10)
+    var ready = false
+    while Date() < deadline {
+        if (try? await viewer.webView.evaluateJavaScript("typeof window.swarmBox === 'object'") as? Bool) == true {
+            ready = true
+            break
+        }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(ready)
+
+    // Start async test inside the page: exercise real createImageBitmap fulfillment (1x1 PNG) and rejection (corrupt bytes).
+    _ = try await viewer.webView.evaluateJavaScript("""
+    (() => {
+      window.__bbScanTest = { done: false, error: null };
+      const origRAF = window.requestAnimationFrame;
+      window.requestAnimationFrame = (cb) => { cb(); return 1; };
+      let createdDisplay = null;
+      let scanCalls = 0;
+      let flipCalls = 0;
+      window.RFB = function() {
+        this._rfbConnectionState = 'connected';
+        this._fbWidth = 100;
+        this._fbHeight = 100;
+        this._sock = {};
+        this._display = {
+          _renderQ: [],
+          _renderQPush(item) { this._renderQ.push(item); },
+          _scanRenderQ() {
+            scanCalls++;
+            while (this._renderQ.length > 0) {
+              const head = this._renderQ[0];
+              if (head.type === 'frame') {
+                if (!head.frame.ready) break;
+                this._renderQ.shift();
+              } else if (head.type === 'flip') {
+                this._renderQ.shift();
+                this.flip(true);
+              } else {
+                this._renderQ.shift();
+              }
+            }
+          },
+          imageRect() {},
+          flip() { flipCalls++; }
+        };
+        createdDisplay = this._display;
+        this._updateClip = () => {};
+        this._updateScale = () => {};
+        this._saveExpectedClientSize = () => {};
+        this.addEventListener = () => {};
+        this.disconnect = () => {};
+      };
+      window.RFB.messages = { enableContinuousUpdates() {}, fbUpdateRequest() {} };
+      window.swarmBox.connect('/desktop/session/' + 'C'.repeat(43), false);
+
+      // 1x1 transparent PNG
+      const pngBytes = new Uint8Array([
+        0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00,0x00,0x0d,0x49,0x48,0x44,0x52,
+        0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1f,0x15,0xc4,
+        0x89,0x00,0x00,0x00,0x0a,0x49,0x44,0x41,0x54,0x78,0x9c,0x63,0x00,0x01,0x00,0x00,
+        0x05,0x00,0x01,0x0d,0x0a,0x2d,0xb4,0x00,0x00,0x00,0x00,0x49,0x45,0x4e,0x44,0xae,
+        0x42,0x60,0x82
+      ]);
+
+      (async () => {
+        try {
+          // 1. Valid PNG: decode resolves -> _scanRenderQ drains frame + queued flip.
+          createdDisplay.imageRect(0, 0, 1, 1, 'image/png', pngBytes);
+          const validFrame = createdDisplay._renderQ[0].frame;
+          createdDisplay.flip();
+          const scansBeforeResolve = scanCalls;
+          await validFrame.promise;
+          const scansAfterResolve = scanCalls;
+          const flipsAfterResolve = flipCalls;
+          const qLenAfterResolve = createdDisplay._renderQ.length;
+
+          // 2. Corrupt bytes: decode rejects -> _scanRenderQ drops failed frame + drains queued flip.
+          createdDisplay.imageRect(0, 0, 1, 1, 'image/png', new Uint8Array([1, 2, 3, 4]));
+          const badFrame = createdDisplay._renderQ[0].frame;
+          createdDisplay.flip();
+          await badFrame.promise;
+          const scansAfterReject = scanCalls;
+          const flipsAfterReject = flipCalls;
+          const qLenAfterReject = createdDisplay._renderQ.length;
+
+          window.__bbScanTest = {
+            done: true,
+            scansBeforeResolve,
+            scansAfterResolve,
+            flipsAfterResolve,
+            qLenAfterResolve,
+            scansAfterReject,
+            flipsAfterReject,
+            qLenAfterReject
+          };
+        } catch (err) {
+          window.__bbScanTest = { done: true, error: String(err) };
+        } finally {
+          window.requestAnimationFrame = origRAF;
+        }
+      })();
+      return true;
+    })()
+    """)
+
+    let testDeadline = Date().addingTimeInterval(5)
+    var testResult: [String: Any]?
+    while Date() < testDeadline {
+        if let res = try? await viewer.webView.evaluateJavaScript("window.__bbScanTest") as? [String: Any],
+           res["done"] as? Bool == true {
+            testResult = res
+            break
+        }
+        try await Task.sleep(for: .milliseconds(25))
+    }
+
+    let res = try #require(testResult)
+    #expect(res["error"] == nil)
+    #expect(res["scansBeforeResolve"] as? Int == 0)
+    #expect(res["scansAfterResolve"] as? Int == 1)
+    #expect(res["flipsAfterResolve"] as? Int == 1)
+    #expect(res["qLenAfterResolve"] as? Int == 0)
+    #expect(res["scansAfterReject"] as? Int == 2)
+    #expect(res["flipsAfterReject"] as? Int == 2)
+    #expect(res["qLenAfterReject"] as? Int == 0)
+}
+
+@MainActor @Test func expandAndCollapseKeepBrowserBoxModelAttachedAndDoubleClickIntact() throws {
+    _ = NSApplication.shared
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let server = HerdrServer(id: "srv-1", name: "Studio", kind: .local, address: "")
+    let botID = UUID()
+    let model = store.browserBoxSession(bot: botID, server: server)
+
+    func doubleClick() throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 40, y: 40),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 2,
+            pressure: 1
+        ))
+    }
+
+    model.viewer.received(["event": "ready"])
+    model.viewer.received(["event": "connect", "control": false])
+
+    // Inspector mounts and attaches.
+    model.attach()
+    #expect(model.attached == 1)
+    #expect(!model.hidden)
+    #expect(!model.viewer.paused)
+    #expect(model.viewer.onCanvasDoubleClick != nil)
+
+    // Double-click in watching mode expands.
+    #expect(model.viewer.handleCanvasMouseDown(try doubleClick()))
+    #expect(store.expandedBrowserBox?.bot == botID)
+
+    // Expanded overlay mounts and attaches; collapsing via double-click & unmounting overlay keeps inspector attached.
+    model.attach()
+    #expect(model.attached == 2)
+    #expect(model.viewer.handleCanvasMouseDown(try doubleClick()))
+    #expect(store.expandedBrowserBox == nil)
+
+    model.detach()
+    #expect(model.attached == 1)
+    #expect(!model.hidden)
+    #expect(model.hiddenSince == nil)
+    #expect(!model.viewer.paused)
+    #expect(model.viewer.onCanvasDoubleClick != nil)
+
+    // Inspector double-click still expands cleanly after overlay collapse.
+    #expect(model.viewer.handleCanvasMouseDown(try doubleClick()))
+    #expect(store.expandedBrowserBox?.bot == botID)
+    store.collapseBrowserBox()
+
+    // Floating window disables canvas double-click; closing it restores it.
+    model.setInWindow(true)
+    #expect(model.viewer.onCanvasDoubleClick == nil)
+    #expect(!model.viewer.handleCanvasMouseDown(try doubleClick()))
+    model.setInWindow(false)
+    #expect(model.viewer.onCanvasDoubleClick != nil)
+
+    // Inspector unmounts -> fully detached and paused.
+    model.detach()
+    #expect(model.attached == 0)
+    #expect(model.hidden)
+    #expect(model.viewer.paused)
+}

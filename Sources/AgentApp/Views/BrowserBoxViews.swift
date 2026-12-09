@@ -561,14 +561,18 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
     var client: @MainActor () throws -> HerdrClient = { throw HerdrClient.Failure.invalidURL }
     /// Whether the screen can open on a connection (`BrowserBox.screenReachable`); a test sets its own.
     var reachable: (URL) -> Bool = BrowserBox.screenReachable
-    /// Views showing the box now (the Desktop tab, the window).
-    private var attached = 0
+    /// Views showing the box now (the Desktop tab, the window, the expanded overlay).
+    private(set) var attached = 0
     /// Since when no view shows the box (nil while one does).
     private(set) var hiddenSince: Date?
     private var idleClose: Task<Void, Never>?
     var hidden: Bool { attached == 0 }
     /// Told when the idle close ended the connection, so the store lets this session (and its web view) go.
     var onClosed: (() -> Void)?
+    /// Toggles the full-window Browser Box overlay on canvas double-click when not shown in a separate window.
+    var onToggleExpand: (() -> Void)? {
+        didSet { syncCanvasDoubleClick() }
+    }
     /// How often a shown box's state is read.
     var pollInterval: Duration = .seconds(3)
     /// The views polling now (the Desktop tab, the window): only the first reads.
@@ -656,8 +660,13 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
     func setInWindow(_ shown: Bool) {
         guard shown != inWindow else { return }
         inWindow = shown
+        syncCanvasDoubleClick()
         // The window and the tab share this connection: only where it is drawn changes.
         if !shown { Task { await refresh() } }
+    }
+
+    private func syncCanvasDoubleClick() {
+        viewer.onCanvasDoubleClick = inWindow ? nil : onToggleExpand
     }
 
     func refresh() async { await refresh(readingChrome: false) }
@@ -1027,7 +1036,6 @@ private struct BrowserBoxExpandedOverlayBody: View {
         .background(BrowserBoxExpandEscapeHost(onEscape: { store.collapseBrowserBox() }))
         .onAppear {
             model.attach()
-            model.viewer.onCanvasDoubleClick = { store.collapseBrowserBox() }
         }
         .onDisappear {
             model.detach()
@@ -1367,13 +1375,10 @@ private struct BrowserBoxContentBody: View {
         }
         .onChange(of: store.browserBoxWindows.contains(bot), initial: true) { _, shown in
             model.setInWindow(shown)
-            syncCanvasDoubleClick()
         }
-        .onChange(of: store.expandedBrowserBox?.bot == bot) { _, _ in syncCanvasDoubleClick() }
         // Shown here: attached; leaving the chat keeps the connection (`BrowserBoxModel.detach`).
         .onAppear {
             model.attach()
-            syncCanvasDoubleClick()
         }
         .onDisappear { model.detach() }
         .sheet(item: $importing) { job in
@@ -1441,14 +1446,6 @@ private struct BrowserBoxContentBody: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
             if canExpandInline { toggleExpand?() }
-        }
-    }
-
-    private func syncCanvasDoubleClick() {
-        if compact && !model.inWindow {
-            model.viewer.onCanvasDoubleClick = toggleExpand
-        } else if !compact {
-            model.viewer.onCanvasDoubleClick = nil
         }
     }
 

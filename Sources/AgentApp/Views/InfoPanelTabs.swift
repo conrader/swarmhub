@@ -88,6 +88,12 @@ extension AppStore {
             guard let self else { throw HerdrClient.Failure.invalidURL }
             return try self.herdrClient(for: server)
         }
+        session.onToggleExpand = { [weak self, server] in
+            guard let self else { return }
+            let resolvedServer = self.bots.first(where: { $0.id == bot }).map { self.herdrServer(for: $0) } ?? server
+            let botName = self.bots.first(where: { $0.id == bot })?.name ?? "Agent"
+            self.toggleExpandedBrowserBox(BrowserBoxWindowRequest(server: resolvedServer, bot: bot, botName: botName))
+        }
         session.onClosed = { [weak self, weak session] in
             guard let self, let session, self.browserBoxSessions[key] === session else { return }
             self.browserBoxSessions[key] = nil
