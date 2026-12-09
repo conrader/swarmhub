@@ -554,7 +554,8 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
         || request.uri().path() == "/hooks/slack")
         && !request.headers().contains_key(header::ORIGIN);
     let gmail_oauth_callback = request.method() == axum::http::Method::GET
-        && request.uri().path() == gmail_oauth::CALLBACK_PATH;
+        && (request.uri().path() == gmail_oauth::CALLBACK_PATH
+            || request.uri().path() == gmail_oauth::LEGACY_CALLBACK_PATH);
     let api = request.uri().path().starts_with("/api/") && !gmail_oauth_callback;
     let authorized = api && request
         .headers()

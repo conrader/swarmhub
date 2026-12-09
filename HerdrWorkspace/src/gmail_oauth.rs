@@ -36,10 +36,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const OAUTH_CLIENT_VAULT_KEY: &str = "gmail oauth client";
-const OAUTH_CLIENT_VAULT_ALIAS: &str = "google oauth client";
+pub(crate) const OAUTH_CLIENT_VAULT_KEY: &str = "google oauth client";
+const OAUTH_CLIENT_VAULT_ALIAS: &str = "gmail oauth client";
 const CREDENTIALS_FILE_ENV: &str = "SWARMHUB_GMAIL_CREDENTIALS_FILE";
-pub(crate) const CALLBACK_PATH: &str = "/api/integrations/gmail/oauth/callback";
+pub(crate) const CALLBACK_PATH: &str = "/api/integrations/google/oauth/callback";
+pub(crate) const LEGACY_CALLBACK_PATH: &str = "/api/integrations/gmail/oauth/callback";
 pub(crate) const SCOPE_READONLY: &str = "readonly";
 pub(crate) const SCOPE_READ_SEND: &str = "read_send";
 
@@ -270,7 +271,7 @@ struct RawClientDoc {
 pub(crate) fn parse_client_config(raw: &str) -> Result<ClientConfig, ApiError> {
     let doc: RawClientDoc = serde_json::from_str(raw.trim()).map_err(|_| {
         Failure::Input(
-            "Invalid Gmail OAuth client credentials JSON. Store {\"client_id\":\"...\",\"client_secret\":\"...\"} (or Google Cloud Console OAuth JSON) in Vault under \"gmail oauth client\".",
+            "Invalid Google OAuth client credentials JSON. Store {\"client_id\":\"...\",\"client_secret\":\"...\"} (or Google Cloud Console OAuth JSON) in Vault under \"google oauth client\".",
         )
     })?;
     let (client_id, client_secret) = if let (Some(id), Some(secret)) = (doc.client_id, doc.client_secret) {
@@ -535,61 +536,34 @@ pub(crate) async fn complete_callback_with_endpoints(
         SCOPE_READONLY.to_owned()
     };
 
-    // 3. Upsert gmail_accounts row & persist token bundle in Vault.
+    // 3. Resolve account identity & refresh token, and persist Vault bundle BEFORE committing SQLite.
     let ts = now();
-    let (account_id, vault_token_key, existing_refresh) = {
-        let mut db = history.db()?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StoreError::from)?;
-        let existing: Option<(String, String, String)> = tx
-            .query_row(
-                "SELECT id, vault_token_key, label FROM gmail_accounts WHERE lower(email) = lower(?1)",
-                [&email],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(StoreError::from)?;
-
-        if let Some((id, token_key, old_label)) = existing {
-            let existing_refresh = load_token_bundle(vault, history, &token_key)
-                .ok()
-                .flatten()
-                .map(|b| b.refresh_token);
-            let next_label = if pending.label.is_empty() {
-                old_label
-            } else {
-                pending.label.clone()
-            };
-            tx.execute(
-                "UPDATE gmail_accounts
-                 SET email=?2, label=?3, scopes=?4, enabled=1, last_history_id=COALESCE(?5, last_history_id),
-                     last_sync_ms=?6, last_error=NULL, updated_ms=?6
-                 WHERE id=?1",
-                params![id, email, next_label, scopes, history_id, ts],
-            )
-            .map_err(StoreError::from)?;
-            tx.commit().map_err(StoreError::from)?;
-            (id, token_key, existing_refresh)
-        } else {
+    let existing: Option<(String, String)> = {
+        let db = history.db()?;
+        db.query_row(
+            "SELECT id, vault_token_key FROM gmail_accounts WHERE lower(email) = lower(?1)",
+            [&email],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(StoreError::from)?
+    };
+    let (account_id, vault_token_key, previous_bundle, is_new_account) = match existing {
+        Some((id, token_key)) => {
+            let prev = load_token_bundle(vault, history, &token_key).ok().flatten();
+            (id, token_key, prev, false)
+        }
+        None => {
             let id = random_hex_16()?;
             let token_key = format!("gmail token {id}");
-            tx.execute(
-                "INSERT INTO gmail_accounts
-                 (id, email, label, scopes, enabled, vault_token_key, last_history_id, last_sync_ms, last_error, created_ms, updated_ms)
-                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, NULL, ?7, ?7)",
-                params![id, email, pending.label, scopes, token_key, history_id, ts],
-            )
-            .map_err(StoreError::from)?;
-            tx.commit().map_err(StoreError::from)?;
-            (id, token_key, None)
+            (id, token_key, None, true)
         }
     };
 
     let refresh_token = grant
         .refresh_token
         .filter(|v| !v.is_empty())
-        .or(existing_refresh)
+        .or_else(|| previous_bundle.as_ref().map(|b| b.refresh_token.clone()))
         .ok_or(ApiError::ConnectedFiles(
             "Google did not return a refresh token. Revoke SwarmHub in Google Account permissions and connect again.",
         ))?;
@@ -598,9 +572,77 @@ pub(crate) async fn complete_callback_with_endpoints(
     let bundle = TokenBundle {
         refresh_token,
         access_token: Some(grant.access_token),
-        expires_at_ms: now() + (ttl_secs as i64) * 1000,
+        expires_at_ms: ts + (ttl_secs as i64) * 1000,
     };
     save_token_bundle(vault, history, &vault_token_key, &bundle)?;
+
+    // 4. Commit gmail_accounts row; roll back Vault entry if SQLite fails so they never drift.
+    let db_result: Result<(), ApiError> = (|| {
+        let mut db = history.db()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        let current: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT id, vault_token_key, label FROM gmail_accounts WHERE lower(email) = lower(?1)",
+                [&email],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(StoreError::from)?;
+
+        if let Some((id, _current_token_key, old_label)) = current {
+            let next_label = if pending.label.is_empty() {
+                old_label
+            } else {
+                pending.label.clone()
+            };
+            tx.execute(
+                "UPDATE gmail_accounts
+                 SET email=?2, label=?3, scopes=?4, enabled=1, vault_token_key=?5,
+                     last_history_id=COALESCE(?6, last_history_id), last_sync_ms=?7,
+                     last_error=NULL, updated_ms=?7
+                 WHERE id=?1",
+                params![
+                    id,
+                    email,
+                    next_label,
+                    scopes,
+                    vault_token_key,
+                    history_id,
+                    ts
+                ],
+            )
+            .map_err(StoreError::from)?;
+        } else {
+            tx.execute(
+                "INSERT INTO gmail_accounts
+                 (id, email, label, scopes, enabled, vault_token_key, last_history_id, last_sync_ms, last_error, created_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, NULL, ?7, ?7)",
+                params![
+                    account_id,
+                    email,
+                    pending.label,
+                    scopes,
+                    vault_token_key,
+                    history_id,
+                    ts
+                ],
+            )
+            .map_err(StoreError::from)?;
+        }
+        tx.commit().map_err(StoreError::from)?;
+        Ok(())
+    })();
+
+    if let Err(err) = db_result {
+        if let Some(prev) = previous_bundle {
+            let _ = save_token_bundle(vault, history, &vault_token_key, &prev);
+        } else if is_new_account {
+            let _ = vault.remove_connector(history, &vault_token_key);
+        }
+        return Err(err);
+    }
 
     Ok(ConnectedAccount {
         id: account_id,
@@ -677,6 +719,7 @@ pub(crate) fn routes() -> Router<Workspace> {
     Router::new()
         .route("/api/integrations/gmail/oauth/start", get(oauth_start))
         .route(CALLBACK_PATH, get(oauth_callback))
+        .route(LEGACY_CALLBACK_PATH, get(oauth_callback))
         .route("/gmail/oauth/connected", get(connected))
         .route("/gmail/oauth/incomplete", get(incomplete))
 }
@@ -690,7 +733,7 @@ async fn oauth_start(
     ))?;
     // Verify the vault is unlocked before sending the user through consent.
     let config = load_client_config(&w.history, Some(vault))?.ok_or(ApiError::Conflict(
-        "Gmail OAuth client credentials are not configured. Save {\"client_id\":\"...\",\"client_secret\":\"...\"} in Vault under \"gmail oauth client\".",
+        "Google OAuth client credentials are not configured. Save {\"client_id\":\"...\",\"client_secret\":\"...\"} in Vault under \"google oauth client\".",
     ))?;
     let send = parse_send_flag(query.send.as_deref())?;
     let redirect_uri = format!("http://127.0.0.1:{}{CALLBACK_PATH}", w.port);
@@ -809,7 +852,7 @@ mod tests {
             .begin(
                 &workspace,
                 &config,
-                "http://127.0.0.1:8787/api/integrations/gmail/oauth/callback",
+                "http://127.0.0.1:8787/api/integrations/google/oauth/callback",
                 "Work",
                 false,
                 GOOGLE_AUTH_URL,
@@ -845,7 +888,7 @@ mod tests {
             .begin(
                 &workspace,
                 &config,
-                "http://127.0.0.1:8787/api/integrations/gmail/oauth/callback",
+                "http://127.0.0.1:8787/api/integrations/google/oauth/callback",
                 "Alerts",
                 true,
                 GOOGLE_AUTH_URL,
@@ -946,7 +989,7 @@ mod tests {
             .begin(
                 history.file(),
                 &config,
-                "http://127.0.0.1:8787/api/integrations/gmail/oauth/callback",
+                "http://127.0.0.1:8787/api/integrations/google/oauth/callback",
                 "Work",
                 true,
                 &endpoints.auth_url,
@@ -981,6 +1024,7 @@ mod tests {
         assert_eq!(history_id.as_deref(), Some("998877"));
         assert!(crate::vault::workload::reserved_name(&token_key));
         assert!(crate::vault::workload::reserved_name(OAUTH_CLIENT_VAULT_KEY));
+        assert!(crate::vault::workload::reserved_name(OAUTH_CLIENT_VAULT_ALIAS));
 
         // Cached access token returned without hitting /token again.
         let cached = refresh_access_token(&history, &vault, &endpoints, &token_key, false)
@@ -995,6 +1039,144 @@ mod tests {
             .unwrap();
         assert_eq!(fresh, "refreshed-access-token");
         assert_eq!(refresh_calls.load(Ordering::Relaxed), 1);
+
+        server.abort();
+    }
+
+    #[test]
+    fn shared_google_oauth_vault_key_preferred_with_gmail_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+
+        vault
+            .put_connector(
+                &history,
+                OAUTH_CLIENT_VAULT_ALIAS,
+                r#"{"client_id":"legacy-id","client_secret":"legacy-secret"}"#.into(),
+            )
+            .unwrap();
+        let loaded = load_client_config(&history, Some(&vault)).unwrap().unwrap();
+        assert_eq!(loaded.client_id, "legacy-id");
+
+        vault
+            .put_connector(
+                &history,
+                OAUTH_CLIENT_VAULT_KEY,
+                r#"{"client_id":"shared-id","client_secret":"shared-secret"}"#.into(),
+            )
+            .unwrap();
+        let loaded = load_client_config(&history, Some(&vault)).unwrap().unwrap();
+        assert_eq!(loaded.client_id, "shared-id");
+    }
+
+    #[tokio::test]
+    async fn oauth_callback_missing_refresh_token_or_failed_vault_save_leaves_no_db_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        vault
+            .put_connector(
+                &history,
+                OAUTH_CLIENT_VAULT_KEY,
+                r#"{"client_id":"cid","client_secret":"csec"}"#.into(),
+            )
+            .unwrap();
+
+        let mock_app = Router::new()
+            .route(
+                "/token",
+                post(|Form(form): Form<HashMap<String, String>>| async move {
+                    match form.get("code").map(String::as_str) {
+                        Some("no-refresh") => Json(json!({
+                            "access_token": "acc-only",
+                            "expires_in": 3600
+                        })),
+                        Some("oversized-refresh") => Json(json!({
+                            "access_token": "acc-only",
+                            "expires_in": 3600,
+                            "refresh_token": "r".repeat(5000)
+                        })),
+                        other => panic!("unexpected code: {other:?}"),
+                    }
+                }),
+            )
+            .route(
+                "/profile",
+                get(|| async {
+                    Json(json!({
+                        "emailAddress": "broken@example.com",
+                        "historyId": "12345"
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let endpoints = OAuthEndpoints {
+            auth_url: format!("http://{addr}/auth"),
+            token_url: format!("http://{addr}/token"),
+            profile_url: format!("http://{addr}/profile"),
+            userinfo_url: format!("http://{addr}/userinfo"),
+            https_only: false,
+        };
+        let store = PendingStore::new();
+        let config = load_client_config(&history, Some(&vault)).unwrap().unwrap();
+
+        // 1. Missing refresh_token -> error and zero DB rows.
+        let (_, state1) = store
+            .begin(
+                history.file(),
+                &config,
+                "http://127.0.0.1:8787/api/integrations/google/oauth/callback",
+                "Work",
+                false,
+                &endpoints.auth_url,
+            )
+            .unwrap();
+        assert!(complete_callback_with_endpoints(
+            &history,
+            &vault,
+            &store,
+            &endpoints,
+            &state1,
+            "no-refresh",
+        )
+        .await
+        .is_err());
+
+        // 2. Vault save failure (oversized refresh_token rejected by Vault) -> error and zero DB rows.
+        let (_, state2) = store
+            .begin(
+                history.file(),
+                &config,
+                "http://127.0.0.1:8787/api/integrations/google/oauth/callback",
+                "Work",
+                false,
+                &endpoints.auth_url,
+            )
+            .unwrap();
+        assert!(complete_callback_with_endpoints(
+            &history,
+            &vault,
+            &store,
+            &endpoints,
+            &state2,
+            "oversized-refresh",
+        )
+        .await
+        .is_err());
+
+        let count: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM gmail_accounts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
 
         server.abort();
     }

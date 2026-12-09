@@ -71,8 +71,8 @@ private final class AttributesOnlyKeyStore: KeyStore, @unchecked Sendable {
     {
       "oauth_configured": true,
       "vault_configured": true,
-      "oauth_vault_key": "gmail oauth client",
-      "redirect_uri": "http://127.0.0.1:8787/api/integrations/gmail/oauth/callback",
+      "oauth_vault_key": "google oauth client",
+      "redirect_uri": "http://127.0.0.1:8787/api/integrations/google/oauth/callback",
       "accounts": [
         {
           "id": "acc01",
@@ -99,6 +99,8 @@ private final class AttributesOnlyKeyStore: KeyStore, @unchecked Sendable {
     let listing = try decoder.decode(HerdrGmail.Listing.self, from: payload)
     #expect(listing.oauthConfigured)
     #expect(listing.vaultConfigured)
+    #expect(listing.oauthVaultKey == "google oauth client")
+    #expect(listing.redirectUri == "http://127.0.0.1:8787/api/integrations/google/oauth/callback")
     #expect(listing.accounts.count == 1)
     let account = listing.accounts[0]
     #expect(account.email == "ops@example.com")

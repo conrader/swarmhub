@@ -27,46 +27,19 @@ struct GmailIntegrationSection: View {
 
     var body: some View {
         Group {
+            if let server, let listing {
+                sharedGoogleOAuthSection(server: server, listing: listing)
+            }
+
             Section {
             if server == nil {
                 Text("Connect a SwarmHub server in Settings → Servers to manage Gmail accounts.")
                     .foregroundStyle(.secondary)
             } else if let listing {
-                if !listing.vaultConfigured {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("Vault key required", systemImage: "lock.slash")
-                            .font(.headline)
-                        Text("Configure a Vault key on this workspace host before connecting Gmail. OAuth credentials and refresh tokens are stored exclusively in the Vault and are never readable by bots.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        SettingsPaneButton(title: "Open Vault…", pane: .vault)
-                    }
-                    .padding(.vertical, 4)
-                } else if !listing.oauthConfigured {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("Google OAuth client not configured", systemImage: "key.fill")
-                            .font(.headline)
-                        Text("Add your Google Cloud OAuth 2.0 Desktop/Web client JSON in Settings → Vault under the exact name \"\(listing.oauthVaultKey)\".")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        Text(verbatim: "{\"client_id\": \"...apps.googleusercontent.com\", \"client_secret\": \"...\"}")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                        if let redirect = listing.redirectUri, !redirect.isEmpty {
-                            Text("Authorized redirect URI: \(redirect)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                        }
-                        HStack {
-                            SettingsPaneButton(title: "Open Vault…", pane: .vault)
-                            Button("Refresh") {
-                                if let server { Task { await refresh(server) } }
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
+                if !listing.vaultConfigured || !listing.oauthConfigured {
+                    Text("Configure the shared Google Cloud App above to connect Gmail accounts.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 } else {
                     connectBar
                 }
@@ -139,6 +112,54 @@ struct GmailIntegrationSection: View {
             Button("Cancel", role: .cancel) { disconnectCandidate = nil }
         } message: {
             Text("This removes the account, revokes all bot grants for it, and deletes its OAuth token from the Vault.")
+        }
+    }
+
+    private func sharedGoogleOAuthSection(server: HerdrServer, listing: HerdrGmail.Listing) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    if !listing.vaultConfigured {
+                        Label("Vault key required", systemImage: "lock.slash")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.orange)
+                    } else if listing.oauthConfigured {
+                        Label("Configured", systemImage: "checkmark.circle.fill")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.green)
+                    } else {
+                        Label("Not configured", systemImage: "key.fill")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.orange)
+                    }
+                    Spacer()
+                    SettingsPaneButton(title: "Open Vault…", pane: .vault)
+                    Button("Refresh") {
+                        Task { await refresh(server) }
+                    }
+                }
+
+                Text("Vault entry: \"\(listing.oauthVaultKey)\" · Shared by Gmail, Google Drive, and Google Calendar.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if let redirect = listing.redirectUri, !redirect.isEmpty {
+                    Text("Redirect URI: \(redirect)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+
+                if listing.vaultConfigured && !listing.oauthConfigured {
+                    Text(verbatim: "{\"client_id\": \"...apps.googleusercontent.com\", \"client_secret\": \"...\"}")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text("Google Cloud App (Shared OAuth)")
         }
     }
 

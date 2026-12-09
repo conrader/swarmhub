@@ -1232,6 +1232,12 @@ enum ClassItem {
     Space(bool),
 }
 
+#[derive(Clone, Copy)]
+enum RegexCont<'a> {
+    Node(&'a RegexNode),
+    CloseGroup1 { start: usize },
+}
+
 pub(crate) struct MiniRegex {
     root: RegexNode,
     case_insensitive: bool,
@@ -1300,7 +1306,7 @@ impl MiniRegex {
     fn eval_with_cont(
         &self,
         node: &RegexNode,
-        cont: &[&RegexNode],
+        cont: &[RegexCont<'_>],
         chars: &[char],
         pos: usize,
         group1: &mut Option<(usize, usize)>,
@@ -1312,7 +1318,7 @@ impl MiniRegex {
         }
         match node {
             RegexNode::Seq(items) => {
-                let mut chain: Vec<&RegexNode> = items.iter().collect();
+                let mut chain: Vec<RegexCont<'_>> = items.iter().map(RegexCont::Node).collect();
                 chain.extend_from_slice(cont);
                 self.eval_chain(&chain, chars, pos, group1, steps)
             }
@@ -1331,20 +1337,10 @@ impl MiniRegex {
                 if !capture {
                     return self.eval_with_cont(inner, cont, chars, pos, group1, steps);
                 }
-                let mut inner_group = *group1;
-                // Find all candidate endings for the inner group, then test continuation.
-                let mut endings = Vec::new();
-                self.collect_endings(inner, chars, pos, &mut inner_group, steps, &mut endings);
-                for (end_pos, nested_g) in endings {
-                    let saved = *group1;
-                    *group1 = Some((pos, end_pos));
-                    if let Some(final_pos) = self.eval_chain(cont, chars, end_pos, group1, steps) {
-                        let _ = nested_g;
-                        return Some(final_pos);
-                    }
-                    *group1 = saved;
-                }
-                None
+                let mut next_cont = Vec::with_capacity(1 + cont.len());
+                next_cont.push(RegexCont::CloseGroup1 { start: pos });
+                next_cont.extend_from_slice(cont);
+                self.eval_with_cont(inner, &next_cont, chars, pos, group1, steps)
             }
             RegexNode::Repeat {
                 inner,
@@ -1361,7 +1357,7 @@ impl MiniRegex {
 
     fn eval_chain(
         &self,
-        chain: &[&RegexNode],
+        chain: &[RegexCont<'_>],
         chars: &[char],
         pos: usize,
         group1: &mut Option<(usize, usize)>,
@@ -1370,23 +1366,17 @@ impl MiniRegex {
         let Some((first, rest)) = chain.split_first() else {
             return Some(pos);
         };
-        self.eval_with_cont(first, rest, chars, pos, group1, steps)
-    }
-
-    fn collect_endings(
-        &self,
-        node: &RegexNode,
-        chars: &[char],
-        pos: usize,
-        group1: &mut Option<(usize, usize)>,
-        steps: &mut usize,
-        out: &mut Vec<(usize, Option<(usize, usize)>)>,
-    ) {
-        if out.len() >= 32 || *steps > MAX_REGEX_STEPS {
-            return;
-        }
-        if let Some(end) = self.eval_with_cont(node, &[], chars, pos, group1, steps) {
-            out.push((end, *group1));
+        match first {
+            RegexCont::Node(node) => self.eval_with_cont(node, rest, chars, pos, group1, steps),
+            RegexCont::CloseGroup1 { start } => {
+                let saved = *group1;
+                *group1 = Some((*start, pos));
+                if let Some(end) = self.eval_chain(rest, chars, pos, group1, steps) {
+                    return Some(end);
+                }
+                *group1 = saved;
+                None
+            }
         }
     }
 
@@ -1397,7 +1387,7 @@ impl MiniRegex {
         min: usize,
         max: Option<usize>,
         lazy: bool,
-        cont: &[&RegexNode],
+        cont: &[RegexCont<'_>],
         chars: &[char],
         start: usize,
         group1: &mut Option<(usize, usize)>,
@@ -2654,6 +2644,24 @@ mod tests {
         // Custom regex without capture group returns full match
         let re2 = MiniRegex::compile(r"\b[0-9]{5}\b").unwrap();
         assert_eq!(re2.extract("PIN is 90210!"), Some("90210".into()));
+
+        // Capture group backtracking for greedy repeat and alternation
+        let re_star = MiniRegex::compile(r"(.*)a").unwrap();
+        assert_eq!(re_star.extract("xxab"), Some("xx".into()));
+
+        let re_alt_b = MiniRegex::compile(r"(a|ab)b").unwrap();
+        assert_eq!(re_alt_b.extract("abb"), Some("a".into()));
+
+        let re_alt_c = MiniRegex::compile(r"(a|ab)c").unwrap();
+        assert_eq!(re_alt_c.extract("abc"), Some("ab".into()));
+
+        // OTP extraction with backtracking capture group
+        let re_otp = MiniRegex::compile(r"(?i)code:\s*([0-9]+)-[a-z]+").unwrap();
+        assert_eq!(re_otp.extract("Your code: 482910-done"), Some("482910".into()));
+
+        // Catastrophic backtracking remains strictly bounded by step budget
+        let re_evil = MiniRegex::compile(r"(a+)+b").unwrap();
+        assert_eq!(re_evil.extract(&"a".repeat(40)), None);
     }
 
     #[test]
