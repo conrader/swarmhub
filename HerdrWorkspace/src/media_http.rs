@@ -22,6 +22,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     pin::Pin,
+    sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll},
     time::Duration,
 };
@@ -457,8 +458,8 @@ pub(crate) fn serve_bytes(
 }
 
 /// Streams an already-verified disk `File` (such as a bot-linked file) with Range/206, ETag/304, and HEAD.
-pub(crate) fn stream_disk_file(
-    mut file: File,
+pub(crate) async fn stream_disk_file(
+    file: File,
     name: String,
     meta: &Metadata,
     headers: &HeaderMap,
@@ -493,13 +494,30 @@ pub(crate) fn stream_disk_file(
         None => (StatusCode::OK, 0, total, None),
     };
 
-    let content_type = if inline || has_range {
-        let mut head = [0u8; 64];
-        let n = file.read(&mut head).unwrap_or(0);
-        let _ = file.seek(SeekFrom::Start(0));
-        safe_media_content_type(&name, &head[..n]).unwrap_or("application/octet-stream")
+    let (mut file, content_type) = if inline || has_range {
+        let name_for_sniff = name.clone();
+        match tokio::task::spawn_blocking(move || {
+            let mut file = file;
+            let mut head = [0u8; 64];
+            let n = file.read(&mut head).unwrap_or(0);
+            let _ = file.seek(SeekFrom::Start(0));
+            let ct = safe_media_content_type(&name_for_sniff, &head[..n])
+                .unwrap_or("application/octet-stream");
+            (file, ct)
+        })
+        .await
+        {
+            Ok((f, ct)) => (f, ct),
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to read file header",
+                )
+                    .into_response();
+            }
+        }
     } else {
-        "application/octet-stream"
+        (file, "application/octet-stream")
     };
     let disposition = content_disposition(&name, inline);
 
@@ -681,6 +699,13 @@ fn thumb_cache_path(db_file: &Path, id: i64, total: u64, dim: u32) -> PathBuf {
         .join(format!("{id}-{total}-{dim}.png"))
 }
 
+static THUMB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn thumb_temp_path(path: &Path) -> PathBuf {
+    let seq = THUMB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("tmp-{}-{seq}", std::process::id()))
+}
+
 fn write_thumb_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let Some(dir) = path.parent() else {
         return Ok(());
@@ -690,7 +715,7 @@ fn write_thumb_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err),
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let tmp = thumb_temp_path(path);
     std::fs::write(&tmp, bytes)?;
     let _ = std::fs::rename(&tmp, path);
     // Prune oldest thumbnails if directory grows past MAX_CACHED_THUMBS.
@@ -1025,7 +1050,7 @@ mod tests {
         let meta = file.metadata().unwrap();
         let mut h = HeaderMap::new();
         h.insert(header::RANGE, "bytes=100-199".parse().unwrap());
-        let resp = stream_disk_file(file, "clip.mp4".into(), &meta, &h, &Method::GET, true);
+        let resp = stream_disk_file(file, "clip.mp4".into(), &meta, &h, &Method::GET, true).await;
         assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "video/mp4");
         assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "100");
@@ -1038,7 +1063,34 @@ mod tests {
         let meta2 = file2.metadata().unwrap();
         let mut cond = HeaderMap::new();
         cond.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
-        let resp304 = stream_disk_file(file2, "clip.mp4".into(), &meta2, &cond, &Method::GET, true);
+        let resp304 = stream_disk_file(file2, "clip.mp4".into(), &meta2, &cond, &Method::GET, true).await;
         assert_eq!(resp304.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[test]
+    fn thumb_temp_paths_are_unique_across_concurrent_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("media-thumbs").join("1-2048-840.png");
+
+        let p1 = thumb_temp_path(&target);
+        let p2 = thumb_temp_path(&target);
+        assert_ne!(p1, p2);
+        assert!(
+            p1.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(&format!("1-2048-840.tmp-{}-", std::process::id()))
+        );
+
+        std::thread::scope(|scope| {
+            for i in 0..8u8 {
+                let target = target.clone();
+                scope.spawn(move || {
+                    write_thumb_cache(&target, &[i; 64]).unwrap();
+                });
+            }
+        });
+        assert!(target.exists());
     }
 }

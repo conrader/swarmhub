@@ -140,7 +140,7 @@ async fn linked_file(
     .await;
     match opened {
         Ok(Ok((name, file, meta))) => {
-            crate::media_http::stream_disk_file(file, name, &meta, &headers, &method, inline)
+            crate::media_http::stream_disk_file(file, name, &meta, &headers, &method, inline).await
         }
         Ok(Err(refusal)) => refusal.into_response(),
         Err(_) => Refusal::Failed.into_response(),

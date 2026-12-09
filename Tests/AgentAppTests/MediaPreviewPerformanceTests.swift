@@ -84,6 +84,50 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(HerdrClient.parseContentRange(nil) == nil)
     }
 
+    @Test func publishedFileSliceRejects206WithoutValidContentRange() async throws {
+        let missingHeaderServer = RangeMockURLProtocol.serve { _ in
+            RangeMockURLProtocol.Reply(
+                status: 206,
+                headers: ["Content-Type": "video/mp4"],
+                body: Data("partial".utf8)
+            )
+        }
+        let missingClient = HerdrClient(
+            baseURL: URL(string: "http://\(missingHeaderServer.host)")!,
+            token: "tok",
+            session: missingHeaderServer.session
+        )
+        do {
+            _ = try await missingClient.publishedFileSlice(id: 7, range: 0...6)
+            Issue.record("Expected 206 without Content-Range to throw HerdrClient.Failure")
+        } catch let error as HerdrClient.Failure {
+            if case .http(206, _) = error {} else {
+                Issue.record("Unexpected Failure case: \(error)")
+            }
+        }
+
+        let malformedHeaderServer = RangeMockURLProtocol.serve { _ in
+            RangeMockURLProtocol.Reply(
+                status: 206,
+                headers: ["Content-Type": "video/mp4", "Content-Range": "bytes */100"],
+                body: Data("partial".utf8)
+            )
+        }
+        let malformedClient = HerdrClient(
+            baseURL: URL(string: "http://\(malformedHeaderServer.host)")!,
+            token: "tok",
+            session: malformedHeaderServer.session
+        )
+        do {
+            _ = try await malformedClient.publishedFileSlice(id: 7, range: 0...6)
+            Issue.record("Expected 206 with malformed Content-Range to throw HerdrClient.Failure")
+        } catch let error as HerdrClient.Failure {
+            if case .http(206, _) = error {} else {
+                Issue.record("Unexpected Failure case: \(error)")
+            }
+        }
+    }
+
     @Test func publishedMediaCacheCoalescesConcurrentFetchesUsesExtensionAndServesThumbnails() async throws {
         let store = temporaryStore()
         let dir = store.deletingLastPathComponent().appending(path: "media-cache")
