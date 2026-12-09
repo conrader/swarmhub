@@ -422,7 +422,7 @@ struct HerdrHelperAgentsCard: View {
                             .accessibilityLabel("Open terminal for \(helper.name)").accessibilityIdentifier("chat.helper.terminal.\(helper.id)")
                     }
                     Button("Details") { openDetails(helper) }.accessibilityLabel("Details for \(helper.name)")
-                }.buttonStyle(.bordered).controlSize(.small)
+                }.buttonStyle(.appleSecondary).controlSize(.small)
             }
         }
     }
@@ -545,12 +545,13 @@ struct HerdrHelperView: View {
             HStack(spacing: 11) {
                 if let closeOverviewDetails {
                     Button("Done", action: closeOverviewDetails)
+                        .buttonStyle(.appleSecondary)
                 } else {
                     ShowSidebarItem()
                     Button {
                         store.open(back, of: bot)
-                    } label: { Image(systemName: "chevron.left").frame(width: 22, height: 22).contentShape(Rectangle()) }
-                        .buttonStyle(.plain).help(backTitle).accessibilityLabel(backTitle)
+                    } label: { Image(systemName: "chevron.left") }
+                        .buttonStyle(.appleIcon).help(backTitle).accessibilityLabel(backTitle)
                 }
                 BotAvatar(bot: bot, size: 26)
                 VStack(alignment: .leading, spacing: 1) {
@@ -559,25 +560,29 @@ struct HerdrHelperView: View {
                     Text([stopped ? "Stopped" : unavailable ? "Status unavailable" : shown?.statusLine, groupName ?? store.helperGroupNames[selection.parent] ?? selection.groupRuntime].compactMap { $0 }.joined(separator: " · ")).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
-                if let shown {
-                    if !shown.runLine.isEmpty {
-                        FactChip(text: shown.runLine).help(shown.difficultyLine.map { "\(bot.name) called this an \($0.lowercased()), and helpers for those run on \(shown.runLine)." } ?? "The model this helper runs on")
-                    }
-                    if listed?.isLive == true && !unavailable && !stopped {
-                        ChatTerminalPreviewButton(server: store.herdrServer(for: bot),
-                                                  target: LiveTerminal(agent: shown.ref, title: shown.name, core: store.herdrHelpers[selection.parent]?.core ?? core)) {
-                            if let closeOverviewDetails {
-                                closeOverviewDetails()
-                                store.open(bot, helper: selection)
-                            }
+                HStack(spacing: 8) {
+                    if let shown {
+                        if !shown.runLine.isEmpty {
+                            FactChip(text: shown.runLine).help(shown.difficultyLine.map { "\(bot.name) called this an \($0.lowercased()), and helpers for those run on \(shown.runLine)." } ?? "The model this helper runs on")
                         }
-                        Button("Open terminal", systemImage: "terminal") {
-                            terminal = HerdrTerminalTarget(agent: shown.ref, title: "\(bot.name) · \(shown.name)")
-                        }.buttonStyle(.bordered).controlSize(.small).fixedSize()
-                            .accessibilityIdentifier("helper.terminal")
+                        if listed?.isLive == true && !unavailable && !stopped {
+                            ChatTerminalMenuButton(
+                                server: store.herdrServer(for: bot),
+                                target: LiveTerminal(agent: shown.ref, title: shown.name, core: store.herdrHelpers[selection.parent]?.core ?? core),
+                                beforePreview: {
+                                    if let closeOverviewDetails {
+                                        closeOverviewDetails()
+                                        store.open(bot, helper: selection)
+                                    }
+                                },
+                                openInteractive: {
+                                    terminal = HerdrTerminalTarget(agent: shown.ref, title: "\(bot.name) · \(shown.name)")
+                                }
+                            )
+                        }
                     }
+                    if closeOverviewDetails == nil { ShowDetailsItem() }
                 }
-                if closeOverviewDetails == nil { ShowDetailsItem() }
             }.padding(.horizontal, ChromeMetrics.headerPadding).frame(height: 54).windowDragStrip(probe: "helper_header").background(AppColor.chat)
             Rectangle().fill(AppColor.separator).frame(height: 0.5)
             ScrollView {
@@ -593,7 +598,7 @@ struct HerdrHelperView: View {
                                    detail: "It asked in its terminal and does nothing until you answer there.") {
                             Button(listed.status?.kind?.lowercased() == "auth" ? "Sign in here" : "Answer here") {
                                 terminal = HerdrTerminalTarget(agent: listed.ref, title: "\(bot.name) · \(listed.name)")
-                            }.controlSize(.small).accessibilityIdentifier("helper.answer")
+                            }.buttonStyle(.appleProminent).controlSize(.small).accessibilityIdentifier("helper.answer")
                         }
                     }
                     if showDetails || closeOverviewDetails != nil {
@@ -741,7 +746,7 @@ struct HerdrHelperView: View {
     private func stopButton(_ shown: HerdrClient.Helper) -> some View {
         Button("Stop helper", systemImage: "stop.circle") {
             triggerStop(shown)
-        }.buttonStyle(.bordered).controlSize(.large).accessibilityIdentifier("helper.stop")
+        }.buttonStyle(.appleDestructive).controlSize(.large).accessibilityIdentifier("helper.stop")
     }
 
     private func triggerStop(_ shown: HerdrClient.Helper) {

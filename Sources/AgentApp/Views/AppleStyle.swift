@@ -747,21 +747,21 @@ extension ToggleStyle where Self == AppleSwitchStyle {
     static var appleSwitchLabelled: AppleSwitchStyle { AppleSwitchStyle(labelled: true) }
 }
 
-/// Shared sizing metrics for SwarmHub's native button styles so prominent, secondary, destructive, and ghost
-/// buttons align cleanly on the same baseline at every control size without falling back to legacy grey bezels.
+/// Shared sizing metrics for SwarmHub's native button styles so prominent, secondary, destructive, ghost,
+/// and chrome icon buttons align cleanly on the same baseline at every control size without legacy grey bezels.
 private enum AppleButtonMetrics {
-    static func forSize(_ size: ControlSize) -> (font: CGFloat, padX: CGFloat, height: CGFloat, corner: CGFloat) {
+    static func forSize(_ size: ControlSize) -> (font: CGFloat, icon: CGFloat, padX: CGFloat, height: CGFloat, corner: CGFloat) {
         switch size {
-        case .mini: (11, 8, 20, 6)
-        case .small: (12, 10, 24, 7)
-        case .large, .extraLarge: (13, 18, 34, 9)
-        default: (13, 12, 28, 8)
+        case .mini: (11, 10, 8, 20, 6)
+        case .small: (12, 11.5, 10, 24, 6)
+        case .large, .extraLarge: (13, 13, 18, 34, 9)
+        default: (12.5, 13, 10, 28, 7)
         }
     }
 }
 
 /// Interactive hover wrapper for custom button styles so pointer feedback feels crisp and native.
-private struct HoverButtonSurface<Content: View>: View {
+struct HoverButtonSurface<Content: View>: View {
     @ViewBuilder let content: (_ hovered: Bool) -> Content
     @State private var hovered = false
     var body: some View {
@@ -786,7 +786,7 @@ struct AppleProminentButtonStyle: ButtonStyle {
                 .foregroundStyle(AppColor.onAccent)
                 .lineLimit(1)
                 .padding(.horizontal, m.padX)
-                .frame(minHeight: m.height)
+                .frame(height: m.height)
                 .background(TintShapeStyle(), in: shape)
                 .overlay {
                     shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
@@ -821,7 +821,7 @@ struct AppleSecondaryButtonStyle: ButtonStyle {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .padding(.horizontal, m.padX)
-                .frame(minHeight: m.height)
+                .frame(height: m.height)
                 .background(AppColor.raised, in: shape)
                 .overlay {
                     if configuration.isPressed {
@@ -855,7 +855,7 @@ struct AppleDestructiveButtonStyle: ButtonStyle {
                 .foregroundStyle(Color.red)
                 .lineLimit(1)
                 .padding(.horizontal, m.padX)
-                .frame(minHeight: m.height)
+                .frame(height: m.height)
                 .background(Color.red.opacity(configuration.isPressed ? 0.24 : (hovered && isEnabled ? 0.18 : 0.11)), in: shape)
                 .overlay {
                     shape.strokeBorder(Color.red.opacity(hovered && isEnabled ? 0.42 : 0.26), lineWidth: 1)
@@ -881,7 +881,7 @@ struct AppleGhostButtonStyle: ButtonStyle {
                 .foregroundStyle(hovered && isEnabled ? Color.primary : Color.secondary)
                 .lineLimit(1)
                 .padding(.horizontal, max(6, m.padX - 2))
-                .frame(minHeight: m.height)
+                .frame(height: m.height)
                 .background(
                     configuration.isPressed
                         ? Color.primary.opacity(0.11)
@@ -891,6 +891,45 @@ struct AppleGhostButtonStyle: ButtonStyle {
                 .opacity(isEnabled ? 1 : 0.45)
                 .contentShape(shape)
         }
+    }
+}
+
+/// Icon-only chrome button (`28×28` standard, `24×24` small) with continuous hover/press pill feedback and optional active tint.
+struct AppleChromeIconButtonStyle: ButtonStyle {
+    var active = false
+    var circular = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlSize) private var controlSize
+
+    func makeBody(configuration: Configuration) -> some View {
+        let m = AppleButtonMetrics.forSize(controlSize)
+        let shape = RoundedRectangle(cornerRadius: circular ? m.height / 2 : m.corner, style: .continuous)
+        HoverButtonSurface { hovered in
+            configuration.label
+                .labelStyle(.iconOnly)
+                .font(.system(size: m.icon, weight: .medium))
+                .foregroundStyle(
+                    active
+                        ? AnyShapeStyle(Color.accentColor)
+                        : (hovered && isEnabled ? AnyShapeStyle(Color.primary) : AnyShapeStyle(Color.secondary))
+                )
+                .frame(width: m.height, height: m.height)
+                .background(
+                    backgroundStyle(pressed: configuration.isPressed, hovered: hovered && isEnabled),
+                    in: shape
+                )
+                .opacity(isEnabled ? 1 : 0.45)
+                .contentShape(shape)
+        }
+    }
+
+    private func backgroundStyle(pressed: Bool, hovered: Bool) -> Color {
+        if active {
+            return Color.accentColor.opacity(pressed ? 0.22 : (hovered ? 0.18 : 0.14))
+        }
+        if pressed { return Color.primary.opacity(0.11) }
+        if hovered { return Color.primary.opacity(0.065) }
+        return Color.clear
     }
 }
 
@@ -908,6 +947,13 @@ extension ButtonStyle where Self == AppleDestructiveButtonStyle {
 
 extension ButtonStyle where Self == AppleGhostButtonStyle {
     static var appleGhost: AppleGhostButtonStyle { AppleGhostButtonStyle() }
+}
+
+extension ButtonStyle where Self == AppleChromeIconButtonStyle {
+    static var appleIcon: AppleChromeIconButtonStyle { AppleChromeIconButtonStyle() }
+    static func appleIcon(active: Bool = false, circular: Bool = false) -> AppleChromeIconButtonStyle {
+        AppleChromeIconButtonStyle(active: active, circular: circular)
+    }
 }
 
 /// A choice between a few words in a row, drawn by the app: the chosen one is filled with the accent and ticked.

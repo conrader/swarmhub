@@ -345,49 +345,67 @@ struct WorkspaceActivityView: View {
         let samples = attentionOnly ? snapshot.samples : []
         let cleared = coverage == .complete && items.isEmpty && servers.allSatisfy { ciFailures(on: $0).isEmpty && completions(on: $0).isEmpty }
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                if attentionOnly && store.sidebarHidden { ShowSidebarItem() }
-                if attentionOnly {
+            if attentionOnly {
+                HStack(spacing: 11) {
+                    ShowSidebarItem()
                     HStack(spacing: 8) {
-                        Image(systemName: "tray").foregroundStyle(.tint).accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Needs Attention").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                            Text("Choices, messages to send, approvals and failed checks across your bots").font(.caption).foregroundStyle(.secondary)
+                        Image(systemName: "tray")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.tint)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Needs Attention")
+                                .font(.system(size: 14, weight: .semibold))
+                                .accessibilityAddTraits(.isHeader)
+                            Text("Choices, messages to send, approvals and failed checks across your bots")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
+                        .lineLimit(1)
                     }
-                } else {
+                    Spacer(minLength: 4)
+                    HStack(spacing: 8) {
+                        if let clearedSummary {
+                            Text(clearedSummary).font(.callout).foregroundStyle(.secondary).accessibilityIdentifier("workspace.attention.cleared")
+                        }
+                        if lastClear != nil {
+                            Button("Undo") { undoClear() }
+                                .buttonStyle(.appleSecondary)
+                                .accessibilityIdentifier("workspace.attention.undoClear")
+                        }
+                        AttentionHiddenButton(inboxes: inboxes, readings: serverReadings, controlSize: .regular)
+                        if hasItems {
+                            Button("Clear All") { clearAll() }
+                                .buttonStyle(.appleSecondary)
+                                .disabled(!hasClearable)
+                                .help("Dismiss failed sends and checks, and hide the rest until it changes. Approvals waiting for you stay.")
+                                .accessibilityIdentifier("workspace.attention.clearAll")
+                        }
+                        if store.selectedGroup != nil || store.selectedBot != nil || store.inspectorTerminal != nil {
+                            ShowDetailsItem()
+                        }
+                        Button("Done") { close() }
+                            .buttonStyle(.appleProminent)
+                            .keyboardShortcut(.cancelAction)
+                    }
+                }
+                .padding(.horizontal, ChromeMetrics.headerPadding)
+                .frame(height: 54)
+                .windowDragStrip(probe: "chat_header")
+                .background(AppColor.chat)
+                Rectangle().fill(AppColor.separator).frame(height: 0.5)
+            } else {
+                HStack {
                     Text("Activity").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button("Done") { close() }
+                        .buttonStyle(.appleProminent)
+                        .controlSize(.small)
+                        .keyboardShortcut(.cancelAction)
                 }
-                Spacer()
-                if attentionOnly && (store.selectedGroup != nil || store.selectedBot != nil || store.inspectorTerminal != nil) {
-                    ShowDetailsItem()
-                }
-                if attentionOnly {
-                    if let clearedSummary {
-                        Text(clearedSummary).font(.callout).foregroundStyle(.secondary).accessibilityIdentifier("workspace.attention.cleared")
-                    }
-                    if lastClear != nil {
-                        Button("Undo") { undoClear() }
-                            .buttonStyle(.appleSecondary)
-                            .controlSize(.small)
-                            .accessibilityIdentifier("workspace.attention.undoClear")
-                    }
-                    AttentionHiddenButton(inboxes: inboxes, readings: serverReadings)
-                    if hasItems {
-                        Button("Clear All") { clearAll() }
-                            .buttonStyle(.appleSecondary)
-                            .controlSize(.small)
-                            .disabled(!hasClearable)
-                            .help("Dismiss failed sends and checks, and hide the rest until it changes. Approvals waiting for you stay.")
-                            .accessibilityIdentifier("workspace.attention.clearAll")
-                    }
-                }
-                Button("Done") { close() }
-                    .buttonStyle(.appleProminent)
-                    .controlSize(.small)
-                    .keyboardShortcut(.cancelAction)
-            }.padding()
-            Divider()
+                .padding()
+                Divider()
+            }
             if let detail = coverage.detail {
                 Text(detail).font(.callout).padding(.horizontal).padding(.top, 6)
             }

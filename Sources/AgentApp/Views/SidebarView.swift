@@ -48,7 +48,7 @@ struct SidebarView: View {
         let archives = store.bots.filter { $0.grokHistoryCount > 0 }.map(\.id) + store.groups.filter { $0.grokHistoryCount > 0 }.map(\.id)
         VStack(spacing: 0) {
             if !belowWorkflowBar {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Spacer(minLength: ChromeMetrics.lightsClearance)
                     MeetingRecorderToolbarButton()
                     HideSidebarButton()
@@ -158,34 +158,27 @@ struct SidebarView: View {
         if store.sidebar.section(id)?.chats.isEmpty ?? true { store.deleteSidebarSection(id) } else { sectionToDelete = id }
     }
 
-    /// The account and Settings button.
+    /// The account, Settings, Fleet Todos, and Workspace Activity footer bar (48 pt height, 28 pt controls).
     private var bottomBar: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             // One button: the person's initial and "Settings" (two buttons that opened the same window read as two things).
             SettingsLink {
                 HStack(spacing: 5) {
-                    Text(UserIdentity.initial(of: accountName)).font(.system(size: 12, weight: .bold)).foregroundStyle(AppColor.onAccent)
-                        .frame(width: 22, height: 22).background(Circle().fill(.tint))
-                    Text("Settings").font(.system(size: 13, weight: .medium)).fixedSize()
+                    Text(UserIdentity.initial(of: accountName)).font(.system(size: 11, weight: .bold)).foregroundStyle(AppColor.onAccent)
+                        .frame(width: 20, height: 20).background(Circle().fill(.tint))
+                    Text("Settings").font(.system(size: 12.5, weight: .medium)).fixedSize()
                         .foregroundStyle(colorScheme == .dark ? Color.white : Color.black)
-                }.padding(.leading, 5).padding(.trailing, 9)
+                }.padding(.leading, 4).padding(.trailing, 9)
                     .frame(height: SidebarMetrics.roundButton).glassSurface(in: Capsule(), interactive: true, fallback: Color.primary.opacity(0.08), border: Color.clear).contentShape(Capsule())
             }.buttonStyle(.plain).help("Settings (\(AppCommand.settings.shortcutText))").accessibilityLabel("Settings")
             Spacer(minLength: 2)
-            Button {
-                if let server = store.selectedBot.map({ store.herdrServer(for: $0) }) ?? store.herdrServers.first {
-                    openWindow(value: TerminalBrowserRequest(server: server))
-                }
-            } label: { Image(systemName: "terminal").frame(width: 24, height: SidebarMetrics.roundButton) }
-                .buttonStyle(.plain).accessibilityLabel("Live terminals").help("Preview agent and helper terminals")
             SidebarTodosButton(store: store)
             Button { store.showOnlyAttention = false; store.showingActivity = true } label: {
                 ViewThatFits(in: .horizontal) {
                     Label("Activity", systemImage: AppCommand.activity.icon).fixedSize()
-                    Image(systemName: AppCommand.activity.icon).frame(width: 24)
-                }.font(.system(size: 13, weight: .medium))
-                    .frame(height: SidebarMetrics.roundButton)
-            }.buttonStyle(.plain).accessibilityLabel("Workspace activity").help("Workspace activity (\(AppCommand.activity.shortcutText))")
+                    Image(systemName: AppCommand.activity.icon)
+                }
+            }.buttonStyle(.appleGhost).accessibilityLabel("Workspace activity").help("Workspace activity (\(AppCommand.activity.shortcutText))")
         }.padding(.horizontal, SidebarMetrics.listInset).frame(height: SidebarMetrics.bottomBar)
     }
 
@@ -261,14 +254,13 @@ private struct SidebarTodosButton: View {
                     }
                 }.fixedSize()
                 ZStack(alignment: .topTrailing) {
-                    Image(systemName: "checklist").frame(width: 24, height: SidebarMetrics.roundButton)
+                    Image(systemName: "checklist")
                     if todoCount > 0 {
-                        Circle().fill(Color.accentColor).frame(width: 6, height: 6).offset(x: -2, y: 4)
+                        Circle().fill(Color.accentColor).frame(width: 6, height: 6).offset(x: 4, y: -3)
                     }
                 }
-            }.font(.system(size: 13, weight: .medium))
-                .frame(height: SidebarMetrics.roundButton)
-        }.buttonStyle(.plain).accessibilityLabel("Todos")
+            }
+        }.buttonStyle(.appleGhost).accessibilityLabel("Todos")
             .accessibilityValue(todoCount == 0 ? "None" : "\(todoCount) open")
             .help("Fleet todos across all bots")
             .accessibilityIdentifier("sidebar.todos")

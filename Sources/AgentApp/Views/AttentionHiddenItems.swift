@@ -5,6 +5,7 @@ struct AttentionHiddenButton: View {
     @EnvironmentObject private var store: AppStore
     let inboxes: [String: WorkspaceApprovalInbox]
     let readings: [String: WorkspaceAttentionReading]
+    var controlSize: ControlSize = .small
     @State private var showing = false
 
     // A hidden reply that recovers publishes on the attention cache.
@@ -15,7 +16,7 @@ struct AttentionHiddenButton: View {
         if !hidden.isEmpty {
             Button("Hidden (\(hidden.count))") { showing.toggle() }
                 .buttonStyle(.appleSecondary)
-                .controlSize(.small)
+                .controlSize(controlSize)
                 .help("Items you dismissed or hid that are still waiting")
                 .popover(isPresented: $showing, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 8) {

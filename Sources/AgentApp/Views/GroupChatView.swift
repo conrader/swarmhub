@@ -35,13 +35,17 @@ struct GroupChatView: View {
                 GroupAvatarStack(group: group, members: members, size: 28, halo: AppColor.chat, probe: "group_header:\(group.id)")
                 Button { if compact { store.compactPane = store.compactPane == .details ? nil : .details } else { store.showInfo = !(windowVisibility ?? store.showInfo) } } label: { Text(group.name).font(.system(size: 14, weight: .semibold)).lineLimit(1) }.buttonStyle(.plain)
                 Text(members.isEmpty ? "No bots yet" : ([store.userName] + members.map(\.name)).joined(separator: ", ")).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-                Spacer()
-                if let bot = members.first(where: { $0.backend == .herdr }) {
-                    Button("Terminals", systemImage: "terminal") {
-                        store.previewInInspector(TerminalBrowserRequest(server: store.herdrServer(for: bot), groupID: group.id))
-                    }.controlSize(.small).accessibilityLabel("Group terminals")
+                Spacer(minLength: 2)
+                HStack(spacing: 8) {
+                    if let bot = members.first(where: { $0.backend == .herdr }) {
+                        ChatTerminalMenuButton(
+                            server: store.herdrServer(for: bot),
+                            groupID: group.id,
+                            label: "Terminals"
+                        )
+                    }
+                    ShowDetailsItem()
                 }
-                ShowDetailsItem()
             }.padding(.horizontal, ChromeMetrics.headerPadding).frame(height: 54).windowDragStrip(probe: "chat_header").background(AppColor.chat)
             Rectangle().fill(AppColor.separator).frame(height: 0.5)
             // Isolate ScrollView from VStack's sizeThatFits probes so StackLayout gives it the exact remaining frame.
@@ -114,7 +118,14 @@ struct GroupChatView: View {
                                      if store.composerFocusSignal.target == group.id { store.composerFocus = nil }
                                  },
                                  recipient: group.name,
-                                 goalCommand: { store.handleGoalCommand($0, in: group) })
+                                 goalCommand: { store.handleGoalCommand($0, in: group) },
+                                 voiceMemo: store.meetingRecorder.voiceMemo,
+                                 voiceMemoTargetBotID: group.id,
+                                 onDeliverVoiceMemo: { result in
+                                     Task { @MainActor in
+                                         _ = await store.deliverVoiceMemo(result, to: group, recorder: store.meetingRecorder)
+                                     }
+                                 })
                     }
                 }
             }
@@ -128,6 +139,10 @@ struct GroupChatView: View {
                 intake.attach(files, store: store); return true
             }
             .onChange(of: draft) { _, value in store.drafts.set(value, for: group.id) }
+            .onReceive(store.drafts.$texts.dropFirst()) { texts in
+                let stored = texts[group.id] ?? ""
+                if draft != stored { draft = stored }
+            }
             .onChange(of: store.pendingComposerInsertion) { _, _ in takePendingInsertion() }
             .onAppear { takePendingInsertion() }
             .task(id: group.id) {

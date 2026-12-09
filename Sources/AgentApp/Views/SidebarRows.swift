@@ -8,8 +8,8 @@ enum SidebarMetrics {
     static let selectionRadius: CGFloat = 7, nameSize: CGFloat = 13, fragmentSize: CGFloat = 12, badge: CGFloat = 12
     /// How strongly the open chat's row is washed with the accent.
     static let selectionWash = 0.22
-    /// The top row holds the 32 pt round search and + buttons; it is taller than the 28 pt title zone it covers.
-    static let topRow: CGFloat = 32, roundButton: CGFloat = 32, bottomBar: CGFloat = 56
+    /// The top utility row centers 28 pt controls cleanly across macOS's 28 pt title zone.
+    static let topRow: CGFloat = 36, roundButton: CGFloat = 28, bottomBar: CGFloat = 48
     /// Pinned strip: big marks, three to a line, the name under each. The tile's top inset leaves room for the mark's
     /// canvas, which is drawn larger than the mark and raised.
     static let pinnedMark: CGFloat = 56, pinnedColumns = 3, pinnedNameSize: CGFloat = 12, maxPinned = 9, pinnedTopInset: CGFloat = 20
@@ -233,14 +233,20 @@ private struct GroupRowBody: View {
     }
 }
 
-/// A 32 pt round button with a subtle filled circle (top row search and +, bottom user initial).
+/// A 28 pt round chrome button with a subtle filled circle and hover feedback (top row `+` menu).
 struct RoundSidebarLabel: View {
     let symbol: String?; var text: String? = nil
     var body: some View {
-        Group {
-            if let text { Text(text).font(.system(size: 14, weight: .semibold)) } else if let symbol { Image(systemName: symbol).font(.system(size: 13, weight: .semibold)) }
-        }.frame(width: SidebarMetrics.roundButton, height: SidebarMetrics.roundButton)
-            .background(Circle().fill(Color.primary.opacity(0.08))).contentShape(Circle())
+        HoverButtonSurface { hovered in
+            Group {
+                if let text { Text(text).font(.system(size: 13, weight: .semibold)) }
+                else if let symbol { Image(systemName: symbol).font(.system(size: 13, weight: .medium)) }
+            }
+            .foregroundStyle(hovered ? .primary : .secondary)
+            .frame(width: SidebarMetrics.roundButton, height: SidebarMetrics.roundButton)
+            .background(Circle().fill(Color.primary.opacity(hovered ? 0.13 : 0.08)))
+            .contentShape(Circle())
+        }
     }
 }
 

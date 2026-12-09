@@ -76,6 +76,7 @@ struct ChatView: View {
 struct PooledChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.compactWorkspace) private var compact
+    @Environment(\.openWindow) private var openWindow
     @Environment(\.pooledHostActive) private var envHostActive
     @Environment(\.pooledHostActiveBox) private var activeBox
     @ObservedObject var relay: StoreRelay
@@ -145,45 +146,31 @@ struct PooledChatView: View {
                 }
                 if let members = bot.archivedMembers { Text("Archived group · \(members.joined(separator: ", "))").font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
                 Spacer(minLength: 2)
-                if (compact || headerWidth < 410 || (session != nil && headerWidth < 590)),
-                   bot.sampleProfile != nil || (bot.backend == .herdr && !bot.isReadOnlyArchive) || session != nil {
-                    Menu("Actions") {
-                        if let profile = bot.sampleProfile {
-                            Menu("Model") {
-                                ForEach(profile.models, id: \.self) { model in
-                                    Button(model) { store.selectSampleModel(model, for: bot) }
-                                }
-                            }
+                HStack(spacing: 8) {
+                    let collapseLeading = compact || headerWidth < 410 || (session != nil && headerWidth < 540)
+                    let collapseTerminal = compact || headerWidth < 420
+                    let hasLeadingActions = bot.sampleProfile != nil
+                        || (bot.backend == .herdr && !bot.isReadOnlyArchive)
+                        || store.offersMissions(bot)
+                    if collapseLeading, hasLeadingActions || (collapseTerminal && session != nil) {
+                        narrowActionsMenu(session: collapseTerminal ? session : nil)
+                    } else {
+                        if let profile = bot.sampleProfile, let model = bot.sampleModelLabel {
+                            SampleModelPicker(bot: bot, profile: profile, selection: model)
                         } else if bot.backend == .herdr, !bot.isReadOnlyArchive {
-                            Button("Model settings…") { store.openInfoTab(.model) }
+                            ChatModelButton(bot: bot).id(bot.id)
                         }
-                        if store.offersMissions(bot) {
-                            Button("Mission…") { store.missionEditor = MissionEditorRequest(bot: bot.id) }
-                        }
-                        if let session {
-                            Button("Preview terminal in Details") {
-                                store.previewInInspector(.init(server: store.herdrServer(for: bot), target: LiveTerminal(agent: session, title: bot.name)))
-                            }
-                            Button("Open terminal…") { terminal = HerdrTerminalTarget(agent: session) }
-                        }
-                    }.controlSize(.small).fixedSize().accessibilityIdentifier("chat.actions")
-                } else {
-                    if let profile = bot.sampleProfile, let model = bot.sampleModelLabel {
-                        SampleModelPicker(bot: bot, profile: profile, selection: model)
-                    } else if bot.backend == .herdr, !bot.isReadOnlyArchive {
-                        ChatModelButton(bot: bot).id(bot.id)
+                        if store.offersMissions(bot) { missionButton }
                     }
-                    if store.offersMissions(bot) { missionButton }
-                    if let session {
-                        ChatTerminalPreviewButton(server: store.herdrServer(for: bot),
-                                                  target: LiveTerminal(agent: session, title: bot.name))
-                        Button("Terminal", systemImage: "terminal") { terminal = HerdrTerminalTarget(agent: session) }
-                            .buttonStyle(.bordered).controlSize(.small).fixedSize()
-                            .accessibilityLabel("Open terminal for \(bot.name)").accessibilityIdentifier("chat.bot.terminal")
+                    if let session, !collapseTerminal {
+                        ChatTerminalMenuButton(
+                            server: store.herdrServer(for: bot),
+                            target: LiveTerminal(agent: session, title: bot.name),
+                            openInteractive: { terminal = HerdrTerminalTarget(agent: session) }
+                        )
                     }
+                    ShowDetailsItem()
                 }
-                MeetingRecorderToolbarButton()
-                ShowDetailsItem()
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { headerWidth = $0 }
             .padding(.horizontal, ChromeMetrics.headerPadding).frame(height: 54).windowDragStrip(probe: "chat_header")
@@ -199,6 +186,8 @@ struct PooledChatView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Wake") { store.setSleeping(false, for: bot) }
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
                         .disabled(store.sleepChanges.contains(bot.id))
                 }.font(.callout).padding(.horizontal).padding(.vertical, 6)
             }
@@ -313,6 +302,62 @@ struct PooledChatView: View {
             }
             .onDisappear { viewport.cancelOpeningExpansion() }
     }
+    private func narrowActionsMenu(session: HerdrClient.AgentRef?) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        return HoverButtonSurface { hovered in
+            Menu {
+                if let profile = bot.sampleProfile {
+                    Menu("Model") {
+                        ForEach(profile.models, id: \.self) { model in
+                            Button(model) { store.selectSampleModel(model, for: bot) }
+                        }
+                    }
+                } else if bot.backend == .herdr, !bot.isReadOnlyArchive {
+                    Button("Model settings…", systemImage: AgentInfoTab.model.symbol) { store.openInfoTab(.model) }
+                }
+                if store.offersMissions(bot) {
+                    Button("Mission…", systemImage: "flag") { store.missionEditor = MissionEditorRequest(bot: bot.id) }
+                }
+                if let session {
+                    let server = store.herdrServer(for: bot)
+                    let target = LiveTerminal(agent: session, title: bot.name)
+                    Divider()
+                    Button("Preview Live Output", systemImage: "sidebar.right") {
+                        store.previewInInspector(.init(server: server, target: target))
+                    }
+                    Button("Open Interactive Terminal…", systemImage: "terminal") {
+                        terminal = HerdrTerminalTarget(agent: session)
+                    }
+                    Button("Pop Out Floating Window", systemImage: "pip.enter") {
+                        openWindow(value: TerminalBrowserRequest(server: server, target: target, floating: true))
+                    }
+                    Button("All Fleet Terminals…", systemImage: "macwindow.on.rectangle") {
+                        openWindow(value: TerminalBrowserRequest(server: server))
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(hovered ? .primary : .secondary)
+                    .frame(width: 28, height: 28)
+                    .background(AppColor.raised, in: shape)
+                    .overlay {
+                        if hovered { shape.fill(Color.primary.opacity(0.055)) }
+                    }
+                    .overlay {
+                        shape.strokeBorder(hovered ? AppColor.outline : AppColor.outline.opacity(0.65), lineWidth: 1)
+                    }
+                    .contentShape(shape)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("More actions")
+            .accessibilityLabel("More actions")
+            .accessibilityIdentifier("chat.actions")
+        }
+    }
+
     private var missionButton: some View {
         let mission = store.liveMission(for: bot)
         let help = mission.map { "Mission · \(MissionCopy.status($0, now: .now)) — \($0.objective)" }
@@ -330,7 +375,9 @@ struct PooledChatView: View {
                 Label("Mission", systemImage: "flag").fixedSize()
             }
         }
-        .buttonStyle(.bordered).controlSize(.small)
+        .buttonStyle(.appleSecondary)
+        .fixedSize()
+        .chromeProbe("chat_mission")
         .help(help)
         .accessibilityLabel(mission == nil ? "Set a mission for \(bot.name)" : "Mission for \(bot.name)")
         .accessibilityValue(mission.map { $0.isPaused ? "Paused" : "Active" } ?? "")
@@ -539,7 +586,8 @@ private struct ReleaseNotesExampleButton: View {
     var body: some View {
         if entry.text.isEmpty {
             Button("Draft release notes", action: activate)
-                .buttonStyle(.bordered)
+                .buttonStyle(.appleSecondary)
+                .controlSize(.small)
                 .help("Edit the example changes or send them as written.")
         }
     }

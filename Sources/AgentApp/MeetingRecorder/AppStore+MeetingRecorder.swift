@@ -65,10 +65,19 @@ extension AppStore {
 
     /// Inserts a voice memo transcript into `bot`'s draft composer and focuses it (without auto-sending).
     func insertVoiceMemoTranscript(_ transcript: String, into bot: Bot) {
-        let merged = MeetingVoiceMemoDraft.merge(transcript: transcript, into: drafts.text(for: bot.id))
-        guard merged != drafts.text(for: bot.id) else { return }
-        drafts.set(merged, for: bot.id)
-        composerFocus = bot.id
+        insertVoiceMemoTranscript(transcript, intoConversationID: bot.id)
+    }
+
+    /// Inserts a voice memo transcript into `group`'s draft composer and focuses it (without auto-sending).
+    func insertVoiceMemoTranscript(_ transcript: String, into group: GroupChat) {
+        insertVoiceMemoTranscript(transcript, intoConversationID: group.id)
+    }
+
+    private func insertVoiceMemoTranscript(_ transcript: String, intoConversationID conversationID: UUID) {
+        let merged = MeetingVoiceMemoDraft.merge(transcript: transcript, into: drafts.text(for: conversationID))
+        guard merged != drafts.text(for: conversationID) else { return }
+        drafts.set(merged, for: conversationID)
+        composerFocus = conversationID
     }
 
     /// Delivers a completed Quick Voice Memo to the snapshotted target bot's draft composer:
@@ -79,12 +88,32 @@ extension AppStore {
         to bot: Bot,
         recorder: MeetingRecorderController? = nil
     ) async -> Bool {
-        let targetBot: Bot
-        if let targetBotID = result.targetBotID {
-            if targetBotID == bot.id {
-                targetBot = bot
-            } else if let matched = bots.first(where: { $0.id == targetBotID }) {
-                targetBot = matched
+        await deliverVoiceMemo(result, toConversationID: bot.id, recorder: recorder)
+    }
+
+    /// Delivers a completed Quick Voice Memo to a group chat's draft composer:
+    /// inserts the local transcript when available, or gracefully attaches all `.m4a` chunks when unavailable.
+    @discardableResult
+    func deliverVoiceMemo(
+        _ result: QuickVoiceMemoResult,
+        to group: GroupChat,
+        recorder: MeetingRecorderController? = nil
+    ) async -> Bool {
+        await deliverVoiceMemo(result, toConversationID: group.id, recorder: recorder)
+    }
+
+    @discardableResult
+    private func deliverVoiceMemo(
+        _ result: QuickVoiceMemoResult,
+        toConversationID fallbackID: UUID,
+        recorder: MeetingRecorderController? = nil
+    ) async -> Bool {
+        let targetID: UUID
+        if let requestedID = result.targetBotID {
+            if requestedID == fallbackID
+                || bots.contains(where: { $0.id == requestedID })
+                || groups.contains(where: { $0.id == requestedID }) {
+                targetID = requestedID
             } else {
                 recorder?.voiceMemo.reportDeliveryFailure(
                     "Target chat is no longer available; voice memo kept at \(result.sessionDirectory.path).",
@@ -93,11 +122,11 @@ extension AppStore {
                 return false
             }
         } else {
-            targetBot = bot
+            targetID = fallbackID
         }
 
         if let transcript = result.transcript?.trimmingCharacters(in: .whitespacesAndNewlines), !transcript.isEmpty {
-            insertVoiceMemoTranscript(transcript, into: targetBot)
+            insertVoiceMemoTranscript(transcript, intoConversationID: targetID)
             recorder?.voiceMemo.clearDeliveryFailure()
             recorder?.voiceMemo.cleanupSession(result)
             return true
@@ -113,8 +142,8 @@ extension AppStore {
             return false
         }
 
-        attachmentIntake(for: targetBot.id).items.append(contentsOf: prepared)
-        composerFocus = targetBot.id
+        attachmentIntake(for: targetID).items.append(contentsOf: prepared)
+        composerFocus = targetID
 
         if prepared.count < sourceURLs.count {
             recorder?.voiceMemo.reportDeliveryFailure(
