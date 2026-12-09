@@ -58,7 +58,16 @@ struct OrderedReply: View {
     var body: some View {
         let layout = message.replyLayout
         let segments = layout.segments, projection = layout.text
+        let placeholder = message.liveQuickAckPlaceholder
         let _ = selection?.rendered(.message(message.id), text: projection.string)
+        if let placeholder {
+            Text(placeholder)
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("reply.quickAckPlaceholder")
+        }
         if let segments {
             let indexes = layout.indexes
             ForEach(Array(segments.enumerated()), id: \.offset) { position, segment in
@@ -71,7 +80,9 @@ struct OrderedReply: View {
             // Text arrived after the last steps: the live line moves below it.
             if case .text? = segments.last, message.isStreaming { ActivityRow(message: message, headerOnly: true) }
         } else {
-            MarkdownContent(message: message, actionTarget: actionTarget, renderedBlocks: projection.parts[0], summaryLines: layout.summaries[0])
+            if placeholder == nil {
+                MarkdownContent(message: message, actionTarget: actionTarget, renderedBlocks: projection.parts[0], summaryLines: layout.summaries[0])
+            }
             if let reviewer = message.commandReview { CommandReviewNote(reviewer: reviewer, sampleAssessment: true) }
             // P29: one row while streaming and after, so an open row stays open when the turn ends.
             ActivityRow(message: message, expanded: stepsExpanded)

@@ -1727,7 +1727,7 @@ import SwiftUI
     }
 
     func grew(proxy: any ChatScrolling) {
-        guard settled, let conversation, model?.follows(conversation) == true else { return }
+        guard settled, destination == .latest, !hasLater, let conversation, model?.follows(conversation) == true else { return }
         proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
     }
 }
@@ -1935,4 +1935,24 @@ private struct JumpToLatestLabel: View {
 /// Owns a `ChatViewport` across view updates without subscribing the enclosing chat view's body to scroll changes.
 @MainActor final class ChatViewportBox: ObservableObject {
     let viewport = ChatViewport()
+}
+
+/// Observes only the active streaming tail message so incremental token growth auto-follows the bottom
+/// (respecting `ChatPin`) without re-evaluating `ChatView`, `GroupChatView`, or unrelated transcript rows.
+struct StreamingTailScrollFollower: View {
+    @ObservedObject var message: ChatMessage
+    let isActive: Bool
+    let canFollow: () -> Bool
+    let viewport: ChatViewport
+    let proxy: ScrollViewProxy
+
+    var body: some View {
+        let revision = message.contentRevision
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: revision) { _, _ in
+                guard isActive, canFollow() else { return }
+                viewport.grew(proxy: proxy)
+            }
+    }
 }

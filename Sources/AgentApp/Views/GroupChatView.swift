@@ -67,6 +67,17 @@ struct GroupChatView: View {
                 .messageSelection(selection, viewport: viewport).onChange(of: group.id) { _, _ in selection.clear() }
                 .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
                 .onChange(of: shown.last?.content) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
+                .background {
+                    if let streamingTail = shown.last, streamingTail.isStreaming {
+                        StreamingTailScrollFollower(
+                            message: streamingTail,
+                            isActive: true,
+                            canFollow: { !selection.characters.holdsScroll },
+                            viewport: viewport,
+                            proxy: proxy
+                        )
+                    }
+                }
                 .onChange(of: commands) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { old, new in viewport.arrived(new - old, follow: !selection.characters.holdsScroll) }
                 .onDisappear { viewport.cancelOpeningExpansion() }

@@ -231,6 +231,17 @@ struct PooledChatView: View {
                 // ⌘/⇧-click picks rows, ⌘C copies them; another conversation starts with none picked.
                 .messageSelection(selection, viewport: viewport).onChange(of: bot.id) { _, _ in selection.clear(); folds.state.foldAll() }
                 .onChange(of: shown.last?.content) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
+                .background {
+                    if let streamingTail = shown.last, streamingTail.isStreaming {
+                        StreamingTailScrollFollower(
+                            message: streamingTail,
+                            isActive: activeBotID == bot.id && isHostActive,
+                            canFollow: { !selection.characters.holdsScroll },
+                            viewport: viewport,
+                            proxy: proxy
+                        )
+                    }
+                }
                 .onChange(of: commands) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { _, new in viewport.observeShownCount(new, for: bot.id, follow: !selection.characters.holdsScroll) }
                 .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }

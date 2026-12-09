@@ -253,7 +253,64 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     var deliveryReceipt: HerdrDeliveryReceipt? { didSet { savedCache = nil } }
     @Published var publishedResults: HerdrReplyResults? { didSet { savedCache = nil; mediaDidChange.send() } }
     /// P27: the tools this reply ran (bounded); encoded only when set. `lastTextAt` (memory only): when text last arrived.
-    @Published var activity: ToolActivity? { didSet { savedCache = nil; renderedReply = nil } }; @Published var lastTextAt: Date?
+    @Published var activity: ToolActivity? { didSet { savedCache = nil; renderedReply = nil } }
+    private var isBatchingStreamUpdate = false
+    /// Transient quick-ack placeholder shown inside an empty streaming assistant bubble until the first real token arrives.
+    var streamingPlaceholder: String? = nil {
+        willSet {
+            guard newValue != streamingPlaceholder, !isBatchingStreamUpdate else { return }
+            objectWillChange.send()
+        }
+        didSet {
+            guard oldValue != streamingPlaceholder else { return }
+            contentRevision &+= 1
+        }
+    }
+    var lastTextAt: Date? {
+        willSet {
+            guard newValue != lastTextAt, !isBatchingStreamUpdate else { return }
+            objectWillChange.send()
+        }
+    }
+
+    /// Quick-ack placeholder shown only while this assistant reply is actively streaming with no real tokens yet.
+    var liveQuickAckPlaceholder: String? {
+        guard role == .assistant, isStreaming, content.isEmpty else { return nil }
+        let raw = streamingPlaceholder ?? metadata[QuickAckKey.sentence]
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    /// Applies a coalesced streaming text update in a single `objectWillChange` broadcast,
+    /// atomically replacing any transient quick-ack/status placeholder once real text arrives.
+    @discardableResult
+    func applyStreamedText(_ value: String, replacing: Bool, at date: Date?) -> Bool {
+        let nextContent = replacing ? value : content + value
+        let contentChanged = nextContent != content
+        let clearingPlaceholder = !nextContent.isEmpty && streamingPlaceholder != nil
+        let clearingStatus = !nextContent.isEmpty && metadata["status"] != nil
+        let clearingQuickAckMeta = !nextContent.isEmpty && metadata[QuickAckKey.sentence] != nil
+        let dateChanged = lastTextAt != date
+        guard contentChanged || clearingPlaceholder || clearingStatus || clearingQuickAckMeta || dateChanged else {
+            return false
+        }
+        isBatchingStreamUpdate = true
+        defer { isBatchingStreamUpdate = false }
+        if clearingPlaceholder { streamingPlaceholder = nil }
+        if dateChanged { lastTextAt = date }
+        if clearingStatus || clearingQuickAckMeta {
+            var updated = metadata
+            if clearingStatus { updated["status"] = nil }
+            if clearingQuickAckMeta { updated[QuickAckKey.sentence] = nil }
+            metadata = updated
+        }
+        if contentChanged {
+            content = nextContent
+        } else {
+            objectWillChange.send()
+        }
+        return contentChanged
+    }
     init(id: UUID = UUID(), role: MessageRole, content: String, createdAt: Date = .now, isStreaming: Bool = false, presentation: MessagePresentation = .text, metadata: [String: String] = [:], reactions: [String] = [], replyToID: UUID? = nil, attachments: [ChatAttachment] = [], authorID: UUID? = nil, turnState: TurnState? = nil) {
         self.id = id; self.role = role; self.content = content; self.createdAt = createdAt; self.isStreaming = isStreaming
         self.presentation = presentation; self.metadata = metadata; self.reactions = reactions; self.replyToID = replyToID; self.attachments = attachments; self.authorID = authorID
