@@ -303,10 +303,12 @@ struct HerdrServerUpdate: Equatable, Sendable {
 /// The answer to "is everything up to date?" across the app and its servers, in one headline and one count.
 struct SoftwareUpdateSummary: Equatable, Sendable {
     /// The app's own state as the summary needs it.
-    enum App: Equatable, Sendable { case upToDate, available(String), checking, failed, unknown }
+    enum App: Equatable, Sendable { case upToDate, available(String), checking, updating, failed, unknown }
 
     var app: App
     var servers: [HerdrServerUpdate]
+    /// True while a coordinated "Update All" / hero "Update Now" run is in flight (including while awaiting checks).
+    var isUpdatingAll: Bool = false
 
     /// What one press of the main button would install: the servers with a release ready, and the app.
     var installableServers: Int { servers.filter { $0.installable != nil }.count }
@@ -315,7 +317,7 @@ struct SoftwareUpdateSummary: Equatable, Sendable {
     /// Behind in a way no button here fixes.
     var needsHand: Int { servers.filter { if case .manual = $0.phase { true } else { false } }.count }
     var isChecking: Bool { app == .checking || servers.contains { $0.phase == .checking } }
-    var isWorking: Bool { servers.contains { $0.isBusy && $0.phase != .checking } }
+    var isWorking: Bool { isUpdatingAll || app == .updating || servers.contains { $0.isBusy && $0.phase != .checking } }
     var unreachable: Int { servers.filter { if case .unreachable = $0.phase { true } else { false } }.count }
 
     var headline: String {
