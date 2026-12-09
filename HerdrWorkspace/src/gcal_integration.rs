@@ -600,6 +600,7 @@ async fn put_grants_route(
                 "INSERT INTO gcal_bot_grants (account_id, bot_name, access, updated_ms)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(account_id, bot_name) DO UPDATE SET
+                    bot_name = excluded.bot_name,
                     access = excluded.access,
                     updated_ms = excluded.updated_ms",
                 params![id, bot_name, level, ts],
@@ -717,16 +718,21 @@ impl GcalApi {
         let expires_at_ms = now().saturating_add(
             (parsed.expires_in.unwrap_or(3600) as i64).saturating_mul(1000),
         );
+        let rotated_refresh_token = parsed
+            .refresh_token
+            .filter(|t| valid_credential(t) && t != &bundle.refresh_token);
+        let refresh_rotated = rotated_refresh_token.is_some();
         let updated_bundle = TokenBundle {
-            refresh_token: parsed
-                .refresh_token
-                .filter(|t| valid_credential(t))
-                .unwrap_or(bundle.refresh_token),
+            refresh_token: rotated_refresh_token.unwrap_or(bundle.refresh_token),
             access_token: Some(parsed.access_token.clone()),
             expires_at_ms: Some(expires_at_ms),
             scopes: bundle.scopes,
         };
-        let _ = write_token_bundle(vault, history, &account.vault_token_key, &updated_bundle);
+        if write_token_bundle(vault, history, &account.vault_token_key, &updated_bundle).is_err()
+            && refresh_rotated
+        {
+            return Err("Could not save rotated Google Calendar refresh token to Vault.".to_owned());
+        }
         store_cached_token(&account.id, parsed.access_token.clone(), expires_at_ms);
         Ok(parsed.access_token)
     }
@@ -3164,6 +3170,125 @@ mod tests {
             .unwrap();
         assert_eq!(del.status(), StatusCode::OK);
         assert!(vault.lookup(&history, &vault_token_key("acc-http")).unwrap().is_none());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_access_token_propagates_vault_write_error_on_refresh_rotation() {
+        let app = axum::Router::new().route(
+            "/token",
+            axum::routing::post(|| async {
+                axum::Json(json!({
+                    "access_token": "ya29.new-access",
+                    "refresh_token": "1//rotated-refresh",
+                    "expires_in": 3600
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        seed_oauth_creds(&history, &vault);
+        seed_account(&history, &vault, "acc-rot", "rot@example.com", SCOPE_READONLY, true);
+
+        // Fail any Vault update to simulate a Vault write error during refresh-token rotation.
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER block_vault_secret_update
+                 BEFORE UPDATE ON vault_secrets
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated vault write failure');
+                 END;",
+            )
+            .unwrap();
+
+        let creds = load_client_credentials(&history, Some(&vault)).unwrap().unwrap();
+        let account = load_account_row(&history.db().unwrap(), "acc-rot").unwrap().unwrap();
+        let api = GcalApi::for_test(&format!("http://{addr}"));
+        let err = api
+            .refresh_access_token(&history, &vault, &creds, &account)
+            .await
+            .unwrap_err();
+        assert!(err.contains("rotated"), "unexpected error: {err}");
+        assert!(read_cached_token("acc-rot", now()).is_none());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn put_grants_treats_bot_name_case_insensitively_without_duplicates() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        seed_account(&history, &vault, "acc-case", "case@example.com", SCOPE_READ_WRITE, true);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "d".repeat(64);
+        let app = crate::workspace_router(crate::Workspace {
+            core: crate::Core(scratch.path().join("core.sock")),
+            history: history.clone(),
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            browser_boxes: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: Some(vault),
+            slack: None,
+            port,
+            token: token.clone(),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let first = client
+            .put(format!("{base}/api/integrations/gcal/accounts/acc-case/grants"))
+            .bearer_auth(&token)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(json!({"grants": {"Comms": "read"}}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let second = client
+            .put(format!("{base}/api/integrations/gcal/accounts/acc-case/grants"))
+            .bearer_auth(&token)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(json!({"grants": {"comms": "read_write"}}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let second_json: Value = serde_json::from_slice(&second.bytes().await.unwrap()).unwrap();
+        assert_eq!(second_json["grants"]["comms"], "read_write");
+        assert!(second_json["grants"].get("Comms").is_none());
+
+        let count: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM gcal_bot_grants WHERE account_id = 'acc-case'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
 
         server.abort();
     }

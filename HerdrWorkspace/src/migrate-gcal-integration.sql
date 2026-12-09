@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS gcal_accounts (
 
 CREATE TABLE IF NOT EXISTS gcal_bot_grants (
     account_id TEXT NOT NULL REFERENCES gcal_accounts(id) ON DELETE CASCADE,
-    bot_name TEXT NOT NULL,
+    bot_name TEXT NOT NULL COLLATE NOCASE,
     access TEXT NOT NULL CHECK(access IN ('none','read','read_write')),
     updated_ms INTEGER NOT NULL,
     PRIMARY KEY (account_id, bot_name)

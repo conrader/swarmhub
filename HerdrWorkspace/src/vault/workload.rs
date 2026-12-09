@@ -15,6 +15,7 @@ pub(crate) fn reserved_name(name: &str) -> bool {
         || prefixed("watch ")
         || prefixed("gcal ")
         || prefixed("google_oauth_")
+        || prefixed("google oauth ")
 }
 
 #[cfg(test)]

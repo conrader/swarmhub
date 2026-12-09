@@ -256,9 +256,43 @@ fn load_env_pair(id_var: &str, secret_var: &str) -> Option<ClientCredentials> {
 }
 
 #[derive(Deserialize)]
-struct DriveCredsPartial {
+struct OAuthClientJsonFields {
     client_id: String,
     client_secret: String,
+}
+
+#[derive(Deserialize)]
+struct GoogleOAuthClientJson {
+    #[serde(default)]
+    installed: Option<OAuthClientJsonFields>,
+    #[serde(default)]
+    web: Option<OAuthClientJsonFields>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+fn parse_google_oauth_client_json(raw: &str, source: &'static str) -> Option<ClientCredentials> {
+    let parsed: GoogleOAuthClientJson = serde_json::from_str(raw.trim()).ok()?;
+    let (id, secret) = if let Some(installed) = parsed.installed {
+        (installed.client_id, installed.client_secret)
+    } else if let Some(web) = parsed.web {
+        (web.client_id, web.client_secret)
+    } else {
+        (parsed.client_id?, parsed.client_secret?)
+    };
+    let id = id.trim().to_owned();
+    let secret = secret.trim().to_owned();
+    if valid_credential(&id) && valid_credential(&secret) {
+        Some(ClientCredentials {
+            client_id: id,
+            client_secret: secret,
+            source,
+        })
+    } else {
+        None
+    }
 }
 
 fn load_drive_credentials_file() -> Option<ClientCredentials> {
@@ -277,16 +311,8 @@ fn load_drive_credentials_file() -> Option<ClientCredentials> {
     if data.len() > 16_384 {
         return None;
     }
-    let parsed: DriveCredsPartial = serde_json::from_slice(&data).ok()?;
-    if valid_credential(&parsed.client_id) && valid_credential(&parsed.client_secret) {
-        Some(ClientCredentials {
-            client_id: parsed.client_id,
-            client_secret: parsed.client_secret,
-            source: "drive_file",
-        })
-    } else {
-        None
-    }
+    let text = std::str::from_utf8(&data).ok()?;
+    parse_google_oauth_client_json(text, "drive_file")
 }
 
 /// Resolves Google OAuth client credentials from env, Vault, or `SWARMHUB_DRIVE_CREDENTIALS_FILE`.
@@ -302,6 +328,11 @@ pub(crate) fn load_client_credentials(
         return Ok(Some(creds));
     }
     if let Some(vault) = vault {
+        if let Some(raw) = vault.lookup(history, "google oauth client")?
+            && let Some(creds) = parse_google_oauth_client_json(&raw, "vault")
+        {
+            return Ok(Some(creds));
+        }
         for &(id_key, secret_key) in VAULT_CREDENTIAL_PAIRS {
             if let (Some(id), Some(secret)) = (
                 vault.lookup(history, id_key)?,
@@ -407,7 +438,7 @@ async fn start_oauth(
     // Verify Vault is unlocked before starting browser consent.
     let _ = vault.lookup(&w.history, "gcal probe")?;
     let creds = load_client_credentials(&w.history, Some(vault))?.ok_or(Failure::Input(
-        "Google OAuth client credentials are not configured. Save google_oauth_client_id and google_oauth_client_secret in Settings -> Vault (or set SWARMHUB_GOOGLE_CLIENT_ID / SWARMHUB_GOOGLE_CLIENT_SECRET).",
+        "Google OAuth client credentials are not configured. Save \"google oauth client\" (or google_oauth_client_id and google_oauth_client_secret) in Settings -> Vault (or set SWARMHUB_GOOGLE_CLIENT_ID / SWARMHUB_GOOGLE_CLIENT_SECRET).",
     ))?;
     let label = sanitize_label(query.label.as_deref())?;
     let write = parse_write_flag(query.write.as_deref())?;
@@ -798,6 +829,9 @@ mod tests {
         assert!(crate::vault::workload::reserved_name("gcal oauth client_secret"));
         assert!(crate::vault::workload::reserved_name("google_oauth_client_secret"));
         assert!(crate::vault::workload::reserved_name("GOOGLE_OAUTH_CLIENT_ID"));
+        assert!(crate::vault::workload::reserved_name("Google OAuth Client ID"));
+        assert!(crate::vault::workload::reserved_name("Google OAuth Client Secret"));
+        assert!(crate::vault::workload::reserved_name("google oauth client"));
     }
 
     #[test]
@@ -811,6 +845,57 @@ mod tests {
         assert_eq!(loaded.client_id, "vault-cid");
         assert_eq!(loaded.client_secret, "vault-csec");
         assert_eq!(loaded.source, "vault");
+
+        // Shared "google oauth client" JSON is preferred over legacy pairs (installed, web, flat).
+        vault
+            .put_connector(
+                &history,
+                "google oauth client",
+                serde_json::json!({
+                    "installed": {
+                        "client_id": "shared-installed-cid",
+                        "client_secret": "shared-installed-csec"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let loaded = load_client_credentials(&history, Some(&vault)).unwrap().unwrap();
+        assert_eq!(loaded.client_id, "shared-installed-cid");
+        assert_eq!(loaded.client_secret, "shared-installed-csec");
+        assert_eq!(loaded.source, "vault");
+
+        vault
+            .put_connector(
+                &history,
+                "google oauth client",
+                serde_json::json!({
+                    "web": {
+                        "client_id": "shared-web-cid",
+                        "client_secret": "shared-web-csec"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let loaded = load_client_credentials(&history, Some(&vault)).unwrap().unwrap();
+        assert_eq!(loaded.client_id, "shared-web-cid");
+        assert_eq!(loaded.client_secret, "shared-web-csec");
+
+        vault
+            .put_connector(
+                &history,
+                "google oauth client",
+                serde_json::json!({
+                    "client_id": "shared-flat-cid",
+                    "client_secret": "shared-flat-csec"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let loaded = load_client_credentials(&history, Some(&vault)).unwrap().unwrap();
+        assert_eq!(loaded.client_id, "shared-flat-cid");
+        assert_eq!(loaded.client_secret, "shared-flat-csec");
     }
 
     #[tokio::test]
