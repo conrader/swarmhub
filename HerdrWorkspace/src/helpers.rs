@@ -86,7 +86,17 @@ pub(crate) const UNREGISTERED: &str =
     "This terminal is not a SwarmHub agent session, so it has no helpers. Do the task yourself.";
 const NESTED: &str = "Helpers cannot start helpers. Do the task yourself, or say in your answer that it should be split.";
 const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
-const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. Never end a turn with an interim status or \"waiting\" message while background commands or async tasks are still running; wait for them to finish first, and answer only when the whole task is done and nothing is left running in the background (you are stopped soon after you answer).\nNever poll `manage_task` in a loop on running commands.\nInstead, set `NotificationTimeoutSeconds` / `WaitMsBeforeAsync` (or run synchronously in one command) and wait for completion.";
+const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. You are stopped after your final answer (unless background tasks are still running in your session), so finish all work before giving your final answer.\nNever poll in a loop: no `manage_task(status/list)` loops, no repeated `read_file` on `task-*.log`, and no `grep`/`tail`/`ps`/`ssh ... ps` polling loops. Instead, pass `WaitMsBeforeAsync` + `NotificationTimeoutSeconds` (or run one bounded synchronous shell command) and end your turn with no tool calls to wait reactively for completion.\nBudget: aim for <80 calls and <150k context. You will be hard-stopped at 150 calls or 220k context—if approaching the limit, wrap up, save/commit your progress, and report cleanly so the parent can split follow-up work.";
+
+const SOFT_CALL_LIMIT: u32 = 80;
+const SOFT_CONTEXT_LIMIT: i64 = 150_000;
+const SOFT_POLL_LIMIT: u32 = 6;
+const HARD_CALL_LIMIT: u32 = 150;
+const HARD_CONTEXT_LIMIT: i64 = 220_000;
+const HARD_POLL_LIMIT: u32 = 15;
+
+static SOFT_WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 /// One line from `swarmhub-herdr helper …` to the workspace. The launch key says which agent is asking.
 #[derive(Serialize, Deserialize)]
@@ -350,6 +360,7 @@ pub(crate) async fn stop_answered(w: &Workspace) {
     if let Err(error) = crate::session_metrics::close_ended_helpers(&w.history, &hello.core.id, &agents, &w.drafts) {
         eprintln!("Could not record how long a helper ran: {error:?}");
     }
+    let hard_stopped = enforce_antigravity_budgets(w, &hello.core.id, &agents).await;
     let Ok(due) = record::overdue(
         &w.history,
         &hello.core.id,
@@ -361,6 +372,13 @@ pub(crate) async fn stop_answered(w: &Workspace) {
         return;
     };
     for item in due {
+        if item
+            .terminal
+            .launch_key()
+            .is_some_and(|key| hard_stopped.contains(key))
+        {
+            continue;
+        }
         if let Some((task, hard)) = item.unanswered_task {
             save_last_output(w, item.terminal, task, if hard { unanswered_hard } else { unanswered }).await;
         } else if item.antigravity && !item.past_unanswered_limit {
@@ -371,6 +389,155 @@ pub(crate) async fn stop_answered(w: &Workspace) {
         }
         let _ = w.core.end(item.terminal).await;
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BudgetAction {
+    None,
+    SoftWarn(String),
+    HardStop(String),
+}
+
+fn evaluate_helper_budget(
+    key: &str,
+    metrics: crate::antigravity_agent::HelperBudgetMetrics,
+    warned: &mut std::collections::HashSet<String>,
+) -> BudgetAction {
+    if metrics.llm_calls >= HARD_CALL_LIMIT {
+        return BudgetAction::HardStop(format!(
+            "hard call limit reached ({}/{HARD_CALL_LIMIT} calls)",
+            metrics.llm_calls
+        ));
+    }
+    if metrics.context_tokens >= HARD_CONTEXT_LIMIT {
+        return BudgetAction::HardStop(format!(
+            "hard context limit reached ({}k/{}k tokens)",
+            metrics.context_tokens / 1000,
+            HARD_CONTEXT_LIMIT / 1000
+        ));
+    }
+    if metrics.consecutive_polls >= HARD_POLL_LIMIT {
+        return BudgetAction::HardStop(format!(
+            "hard polling limit reached ({}/{HARD_POLL_LIMIT} consecutive polls)",
+            metrics.consecutive_polls
+        ));
+    }
+
+    let mut reasons = Vec::new();
+    if metrics.llm_calls >= SOFT_CALL_LIMIT {
+        reasons.push(format!("{} calls (hard stop at {HARD_CALL_LIMIT})", metrics.llm_calls));
+    }
+    if metrics.context_tokens >= SOFT_CONTEXT_LIMIT {
+        reasons.push(format!(
+            "{}k context tokens (hard stop at {}k)",
+            metrics.context_tokens / 1000,
+            HARD_CONTEXT_LIMIT / 1000
+        ));
+    }
+    if metrics.consecutive_polls >= SOFT_POLL_LIMIT {
+        reasons.push(format!(
+            "{} consecutive poll calls (hard stop at {HARD_POLL_LIMIT})",
+            metrics.consecutive_polls
+        ));
+    }
+    if !reasons.is_empty() && warned.insert(key.to_owned()) {
+        return BudgetAction::SoftWarn(format!(
+            "[SwarmHub budget warning: {}. Stop polling or exploring, save/commit your work, and give your final answer now.]",
+            reasons.join(", ")
+        ));
+    }
+    BudgetAction::None
+}
+
+fn prune_soft_warned(
+    agents: &[Terminal],
+    warned: &mut std::collections::HashSet<String>,
+) {
+    let live: std::collections::HashSet<&str> = agents
+        .iter()
+        .filter(|agent| agent.require_live().is_ok())
+        .filter_map(|agent| agent.launch_key())
+        .collect();
+    warned.retain(|key| live.contains(key.as_str()));
+}
+
+async fn enforce_antigravity_budgets(
+    w: &Workspace,
+    core_id: &str,
+    agents: &[Terminal],
+) -> std::collections::HashSet<String> {
+    {
+        let mut warned = SOFT_WARNED.lock().unwrap_or_else(|e| e.into_inner());
+        prune_soft_warned(agents, &mut warned);
+    }
+    let mut hard_stopped = std::collections::HashSet::new();
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return hard_stopped;
+    };
+    let Ok(live_agy) = record::live_unanswered_antigravity(&w.history, core_id, agents) else {
+        return hard_stopped;
+    };
+    for item in live_agy {
+        let metrics = match item.conversation_id.as_deref() {
+            Some(conv_id) => crate::antigravity_agent::helper_budget_metrics(
+                &home,
+                conv_id,
+                item.session_usage_ctx,
+            ),
+            None => item.session_usage_ctx.map(|ctx| {
+                crate::antigravity_agent::HelperBudgetMetrics {
+                    llm_calls: 0,
+                    context_tokens: ctx.max(0),
+                    consecutive_polls: 0,
+                }
+            }),
+        };
+        let Some(metrics) = metrics else {
+            continue;
+        };
+        let action = {
+            let mut warned = SOFT_WARNED.lock().unwrap_or_else(|e| e.into_inner());
+            evaluate_helper_budget(item.key, metrics, &mut warned)
+        };
+        match action {
+            BudgetAction::None => {}
+            BudgetAction::SoftWarn(steer) => {
+                let _ = w.core.send(item.terminal, &steer).await;
+            }
+            BudgetAction::HardStop(reason) => {
+                let (draft, screen, saved, edited) =
+                    collect_salvage(w, item.terminal, item.key, item.task).await;
+                let text = crate::secret_mask::mask(&salvage::budget_text(
+                    &reason,
+                    draft.as_deref(),
+                    screen.as_deref(),
+                    &saved,
+                    &edited,
+                ));
+                match salvage::save(&w.history, item.key, item.task, &text) {
+                    Ok(true) => {
+                        if let Ok(db) = w.history.db() {
+                            let _ = crate::bots::todos::on_helper_failed_by_key(
+                                &db,
+                                item.key,
+                                &reason,
+                                crate::history::now(),
+                            );
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!("Could not save a budget-stopped helper's last output: {error:?}");
+                    }
+                }
+                let _ = w.core.end(item.terminal).await;
+                let mut warned = SOFT_WARNED.lock().unwrap_or_else(|e| e.into_inner());
+                warned.remove(item.key);
+                hard_stopped.insert(item.key.to_owned());
+            }
+        }
+    }
+    hard_stopped
 }
 
 async fn collect_salvage(
@@ -2901,6 +3068,101 @@ mod tests {
         assert!(BRIEF.contains("manage_task"));
         assert!(BRIEF.contains("NotificationTimeoutSeconds"));
         assert!(BRIEF.contains("WaitMsBeforeAsync"));
+        assert!(BRIEF.contains("task-*.log"));
+        assert!(BRIEF.contains("80"));
+        assert!(BRIEF.contains("150k"));
+        assert!(BRIEF.contains("150"));
+        assert!(BRIEF.contains("220k"));
+    }
+
+    #[test]
+    fn helper_budget_soft_warn_dedupe_and_hard_stop_thresholds() {
+        use crate::antigravity_agent::HelperBudgetMetrics;
+        let mut warned = std::collections::HashSet::new();
+
+        // Below soft thresholds -> None.
+        assert_eq!(
+            evaluate_helper_budget(
+                "k1",
+                HelperBudgetMetrics {
+                    llm_calls: 79,
+                    context_tokens: 149_999,
+                    consecutive_polls: 5,
+                },
+                &mut warned,
+            ),
+            BudgetAction::None
+        );
+
+        // Soft thresholds -> SoftWarn once per launch key.
+        let warn = evaluate_helper_budget(
+            "k1",
+            HelperBudgetMetrics {
+                llm_calls: 80,
+                context_tokens: 150_000,
+                consecutive_polls: 6,
+            },
+            &mut warned,
+        );
+        match warn {
+            BudgetAction::SoftWarn(msg) => {
+                assert!(msg.contains("80 calls"));
+                assert!(msg.contains("150k context tokens"));
+                assert!(msg.contains("6 consecutive poll calls"));
+            }
+            other => panic!("expected SoftWarn, got {other:?}"),
+        }
+        // Second evaluation for same key is deduped.
+        assert_eq!(
+            evaluate_helper_budget(
+                "k1",
+                HelperBudgetMetrics {
+                    llm_calls: 85,
+                    context_tokens: 160_000,
+                    consecutive_polls: 7,
+                },
+                &mut warned,
+            ),
+            BudgetAction::None
+        );
+
+        // Hard thresholds -> HardStop.
+        assert!(matches!(
+            evaluate_helper_budget(
+                "k1",
+                HelperBudgetMetrics {
+                    llm_calls: 150,
+                    context_tokens: 10_000,
+                    consecutive_polls: 0,
+                },
+                &mut warned,
+            ),
+            BudgetAction::HardStop(r) if r.contains("150/150 calls")
+        ));
+        assert!(matches!(
+            evaluate_helper_budget(
+                "k2",
+                HelperBudgetMetrics {
+                    llm_calls: 10,
+                    context_tokens: 220_000,
+                    consecutive_polls: 0,
+                },
+                &mut warned,
+            ),
+            BudgetAction::HardStop(r) if r.contains("220k/220k tokens")
+        ));
+        assert!(matches!(
+            evaluate_helper_budget(
+                "k3",
+                HelperBudgetMetrics {
+                    llm_calls: 10,
+                    context_tokens: 10_000,
+                    consecutive_polls: 15,
+                },
+                &mut warned,
+            ),
+            BudgetAction::HardStop(r) if r.contains("15/15 consecutive polls")
+        ));
     }
 
     #[test]
