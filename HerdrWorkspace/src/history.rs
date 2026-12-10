@@ -1463,6 +1463,19 @@ pub(crate) fn migrate(
             } else {
                 db.execute_batch(script)?;
             }
+        } else if matches!(target, 137 | 138) {
+            // The FIFO migration can reset user_version without removing newer schema.
+            let sql = if target == 137 {
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bot_agent_settings') WHERE name='helper_review_model')"
+            } else {
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ai_accounts')"
+            };
+            let already_applied: bool = db.query_row(sql, [], |row| row.get(0))?;
+            if already_applied {
+                db.pragma_update(None, "user_version", target)?;
+            } else {
+                db.execute_batch(script)?;
+            }
         } else if matches!(target, 139 | 140) {
             // A historical migration may be replayed and reset user_version while keeping newer columns.
             let mut sql = String::new();

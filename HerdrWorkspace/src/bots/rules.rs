@@ -913,7 +913,7 @@ pub(crate) fn final_status(
         params![history_bot, line, ctx.now, work.id, bot.id],
         |row| row.get(0),
     )?;
-    if let Some(outcome) = WorkOutcome::classify(&summary, false, false) {
+    if let Some(outcome) = WorkOutcome::classify_for_work(ctx.db, Some(work.id), &summary, false)? {
         outcome.record_work(ctx, work.id)?;
     }
     Ok(Ok(format!("Recorded the final status for work #{} in history entry #{saved}.", work.id)))
@@ -1354,16 +1354,34 @@ impl WorkOutcome {
                 _ => {}
             }
         }
+        let expected_rejection = words.contains(&"expected") || words.contains(&"enforced");
+        let rejected = words.windows(2).any(|pair| matches!(pair, ["http" | "returned", "401" | "403"]));
+        if rejected && !expected_rejection {
+            return false;
+        }
         positive || evidence.contains("as expected") || words.iter().enumerate().any(|(index, &word)| {
             if word != "returned" {
                 return false;
             }
             match &words[index + 1..] {
-                ["http", "401" | "403", ..] => true,
+                ["http", "401" | "403", ..] | ["401" | "403", ..] => expected_rejection,
                 ["http", status, ..] | [status, ..] => matches!(status.parse::<u16>(), Ok(200..=299)),
                 [] => false,
             }
         })
+    }
+
+    fn classify_for_work(
+        db: &Connection, work: Option<i64>, text: &str, declined: bool,
+    ) -> rusqlite::Result<Option<Self>> {
+        let outcome = Self::classify(text, declined, false);
+        if outcome == Some(Self::CompletedVerified)
+            && let Some(work) = work
+            && work_is_rescued(db, work)?
+        {
+            return Ok(Some(Self::RescuedCompleted));
+        }
+        Ok(outcome)
     }
 
     pub(crate) fn record_work(self, ctx: &Ctx<'_>, work: i64) -> rusqlite::Result<()> {
@@ -1376,8 +1394,15 @@ impl WorkOutcome {
     }
 }
 
+fn work_is_rescued(db: &Connection, work: i64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_work_breaker WHERE work_id=?1 AND breaker_state='open_rescued')",
+        [work], |row| row.get(0),
+    )
+}
+
 fn record_exchange_outcome(ctx: &Ctx<'_>, about: &Message, message: i64, text: &str, declined: bool) -> rusqlite::Result<()> {
-    if let Some(outcome) = WorkOutcome::classify(text, declined, false) {
+    if let Some(outcome) = WorkOutcome::classify_for_work(ctx.db, Some(about.work), text, declined)? {
         ctx.db.execute("UPDATE bot_messages SET work_outcome=?2 WHERE id=?1", params![message, outcome.name()])?;
         // A probe may finish while its parent work is ongoing. Only a settled hand-off can settle work here.
         if about.kind == "handoff" {
@@ -2289,19 +2314,19 @@ pub(crate) fn on_reply(
     let only_ours = ours && typed.len() == tasks.len();
     let newest = typed.last();
     let visible = blocks::visible(text);
-    if let Some(task) = tasks.last()
-        && let Some(outcome) = WorkOutcome::classify(text, false, false)
-    {
-        db.execute(
-            "UPDATE journal SET work_outcome=?2,work_outcome_bot=?3 WHERE id=?1 AND work_outcome IS NULL",
-            params![reply, outcome.name(), bot.id],
-        )?;
+    if let Some(task) = tasks.last() {
         // Only the owner who started this turn's work can settle its root by replying in chat.
         let work: Option<i64> = db.query_row(
             "SELECT id FROM bot_work WHERE anchor=?1 AND started_by=?2 AND owner=?2 ORDER BY id DESC LIMIT 1",
             params![task, bot.id], |row| row.get(0),
         ).optional()?;
-        if let Some(work) = work { outcome.record_work(ctx, work)?; }
+        if let Some(outcome) = WorkOutcome::classify_for_work(db, work, text, false)? {
+            db.execute(
+                "UPDATE journal SET work_outcome=?2,work_outcome_bot=?3 WHERE id=?1 AND work_outcome IS NULL",
+                params![reply, outcome.name(), bot.id],
+            )?;
+            if let Some(work) = work { outcome.record_work(ctx, work)?; }
+        }
     }
     // A step of a goal that was typed into this turn: its report line says how the goal goes on.
     let step = match typed.iter().rev().find_map(|typed| typed.goal.map(|goal| (goal, typed.outbox))) {
@@ -3038,7 +3063,7 @@ mod tests {
         assert_eq!(WorkOutcome::classify("Verified: ffprobe reports H.264 and 10 seconds", false, false), Some(CompletedVerified));
         assert_eq!(WorkOutcome::classify("Verified: API returned 200", false, true), Some(RescuedCompleted));
         assert_eq!(WorkOutcome::classify("I ran the task.", false, false), None);
-        assert_eq!(WorkOutcome::classify("Verified: returned HTTP 401", false, false), Some(CompletedVerified));
+        assert_eq!(WorkOutcome::classify("Verified: returned HTTP 401", false, false), Some(BlockedAccess));
     }
 
     #[test]
@@ -3046,6 +3071,10 @@ mod tests {
         use WorkOutcome::*;
         assert_eq!(
             WorkOutcome::classify("Verified: unauthorized request returned 403 as expected", false, false),
+            Some(CompletedVerified),
+        );
+        assert_eq!(
+            WorkOutcome::classify("Verified: returned HTTP 401 (expected)", false, false),
             Some(CompletedVerified),
         );
         for blocked in ["Request returned 401", "Request returned 403", "Verified: verification failed with 403"] {
@@ -3087,6 +3116,45 @@ mod tests {
             [handoff], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
         assert_eq!(saved, ("blocked_access".into(), "blocked_access".into(), T0 + 2));
+    }
+
+    #[test]
+    fn rescued_work_records_verified_terminal_outcomes() {
+        let receipt = "Verified: API returned 200";
+        let set = Settings { pair_messages: 1, ..Settings::default() };
+        for completion in ["handoff", "final status", "chat reply"] {
+            let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+            let db = crate::history::connection(history.file()).unwrap();
+            let key = testing::session(&history, "Infra", "t1");
+            super::super::noted(&history, "infra-id", &key).unwrap();
+            let handoff = sent(&history, T0, &set, "Jarvis", Kind::Handoff, "Infra", "Check API access.").unwrap();
+            let work = message(&db, handoff).unwrap().unwrap().work;
+            if completion == "chat reply" {
+                let task = type_into(&history, "Infra", &key, "t1", T0 + 1, &set);
+                db.execute(
+                    "UPDATE bot_work SET anchor=?2,started_by=?3,owner=?3 WHERE id=?1",
+                    params![work, task, "infra-id"],
+                ).unwrap();
+            }
+            assert_eq!(db.execute(
+                "UPDATE bot_work_breaker SET breaker_state='open_rescued' WHERE work_id=?1", [work],
+            ).unwrap(), 1);
+            match completion {
+                "handoff" => {
+                    deliver(&history, T0 + 1, &set);
+                    closed(&history, T0 + 2, &set, "Infra", handoff, Closing::Reply(receipt)).unwrap();
+                }
+                "final status" => {
+                    testing::at(&history, T0 + 2, &set, |ctx| final_status(ctx, "core", &key, handoff, receipt)).unwrap();
+                }
+                _ => { replied(&history, "Infra", &key, receipt, T0 + 2, &set); }
+            }
+            let saved: (String, i64) = db.query_row(
+                "SELECT work_outcome,work_outcome_at_ms FROM bot_work WHERE id=?1",
+                [work], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(saved, ("rescued_completed".into(), T0 + 2), "{completion}");
+        }
     }
 
     #[test]

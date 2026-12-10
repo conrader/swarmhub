@@ -144,7 +144,7 @@ async fn merged_text_respects_the_task_limit() {
 
 #[tokio::test]
 async fn messages_and_checkins_are_not_merged() {
-    // A check-in (priority lane 4) preempts background wakes (lane 5) and is never merged with them.
+    // A background wake (lane 4) runs before a check-in (lane 5). The check-in breaks the merge run.
     let f = Fixture::new();
     let first = f.post("outcome", &wake(0));
     let checkin = f.post("checkin", "[From SwarmHub] Check-in: look at the queue.");
@@ -152,9 +152,9 @@ async fn messages_and_checkins_are_not_merged() {
     f.drain().await;
     let typed = f.typed();
     assert_eq!(typed.len(), 1);
-    assert!(typed[0].contains("Check-in: look at the queue.") && !typed[0].contains(&wake(0)) && !typed[0].contains(&wake(1)), "{}", typed[0]);
-    assert_eq!(f.row(checkin).0, "typed");
-    assert_eq!(f.row(first), ("pending".into(), None));
+    assert!(typed[0].contains(&wake(0)) && !typed[0].contains("Check-in: look at the queue.") && !typed[0].contains(&wake(1)), "{}", typed[0]);
+    assert_eq!(f.row(first).0, "typed");
+    assert_eq!(f.row(checkin), ("pending".into(), None));
     assert_eq!(f.row(second), ("pending".into(), None));
 
     // An ask is not a carrier for the wakes behind it.

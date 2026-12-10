@@ -182,6 +182,14 @@ fn task_part(typed: &str) -> &str {
     typed.rsplit_once("\n\n[SwarmHub person profile] ").map_or(typed, |(task, _)| task)
 }
 
+// Current-state notes and memory are appended after the riders fit.
+fn rider_task(typed: &str) -> &str {
+    let task = task_part(typed);
+    let dynamic = format!("\n\n{}", bots::notes::DYNAMIC_LEAD);
+    let task = task.split_once(&dynamic).map_or(task, |(required, _)| required);
+    task.split_once("\n\n[Bot Memory:").map_or(task, |(required, _)| required)
+}
+
 /// A big tell, then a second sized so the whole task is exactly `MAX_TASK_BYTES + over` bytes, then a small
 /// third. Gives the typed text and the three outbox states.
 async fn fill_to_the_cap(over: usize) -> (String, Vec<String>) {
@@ -189,7 +197,7 @@ async fn fill_to_the_cap(over: usize) -> (String, Vec<String>) {
     let alone = Fixture::new();
     alone.send(Kind::Ask, "Does the deploy pass?", &TellOptions::default());
     alone.drain().await;
-    let base = task_part(&alone.typed()[0]).len();
+    let base = rider_task(&alone.typed()[0]).len();
 
     let f = Fixture::new();
     let body = |n: usize, size: usize| format!("Tell {n}: {}", "x".repeat(size));
@@ -227,7 +235,8 @@ async fn deferred_tells_that_do_not_fit_wait_for_a_later_task() {
     let (typed, states) = fill_to_the_cap(1).await;
     assert!(task_part(&typed).len() <= crate::core::MAX_TASK_BYTES);
     assert_eq!(states, ["typed", "deferred", "deferred"]);
-    assert!(typed.contains("Tell 0:") && !typed.contains("Tell 1:") && !typed.contains("Tell 2:"));
+    let task = rider_task(&typed);
+    assert!(task.contains("Tell 0:") && !task.contains("Tell 1:") && !task.contains("Tell 2:"), "{task}");
 }
 
 #[tokio::test]
