@@ -197,29 +197,31 @@ enum LaunchRole {
 
 fn launch_role(journal: &Path, key: &str) -> LaunchRole {
     history::connection(journal)
-        .and_then(|db| {
-            db.query_row(
-                // Legacy review metadata also marks an isolated review, even if incomplete.
-                // Legacy review metadata also marks an isolated review, even if incomplete.
-                "SELECT
-                    EXISTS(SELECT 1 FROM bot_state WHERE key IN (
-                        'review_helper:' || ?1, 'review_check:' || ?1, 'review_dir:' || ?1
-                    )),
-                    (SELECT h.is_review FROM helpers h JOIN journal j ON j.id = h.launch
-                     WHERE j.launch_key = ?1)",
-                [key],
-                |row| {
-                    let has_review_metadata: bool = row.get(0)?;
-                    let review_flag: Option<i64> = row.get(1)?;
-                    Ok(match (has_review_metadata, review_flag) {
-                        (false, None) => LaunchRole::NotHelper,
-                        (false, Some(0)) => LaunchRole::CodingHelper,
-                        _ => LaunchRole::ReviewHelper,
-                    })
-                },
-            )
-        })
+        .map(|db| launch_role_from_db(&db, key))
         .unwrap_or_default()
+}
+
+fn launch_role_from_db(db: &rusqlite::Connection, key: &str) -> LaunchRole {
+    db.query_row(
+        // Legacy review metadata also marks an isolated review, even if incomplete.
+        "SELECT
+            EXISTS(SELECT 1 FROM bot_state WHERE key IN (
+                'review_helper:' || ?1, 'review_check:' || ?1, 'review_dir:' || ?1
+            )),
+            (SELECT h.is_review FROM helpers h JOIN journal j ON j.id = h.launch
+             WHERE j.launch_key = ?1)",
+        [key],
+        |row| {
+            let has_review_metadata: bool = row.get(0)?;
+            let review_flag: Option<i64> = row.get(1)?;
+            Ok(match (has_review_metadata, review_flag) {
+                (false, None) => LaunchRole::NotHelper,
+                (false, Some(0)) => LaunchRole::CodingHelper,
+                _ => LaunchRole::ReviewHelper,
+            })
+        },
+    )
+    .unwrap_or_default()
 }
 
 /// Whether this Codex session is a SwarmHub `--review` helper.

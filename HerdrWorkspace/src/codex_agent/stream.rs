@@ -762,17 +762,20 @@ pub(crate) fn launch_status(history: &crate::history::History, key: Option<&str>
     let Some(key) = key else { return LaunchStatus::default(); };
     let Ok(db) = history.db() else { return LaunchStatus::default(); };
     let Ok(settings) = crate::bot_agent_settings::for_launch(&db, key) else { return LaunchStatus::default(); };
+    let role = super::launch_role_from_db(&db, key);
     // Helper records lack launch_auto. Their observed full-access policy identifies an Auto
     // coding launch without changing the restart rules for legacy persistent bot sessions.
     db.query_row(
-        "SELECT coalesce(launch_auto != ?2,
+        "SELECT (?6 AND coalesce(codex_sandbox='danger-full-access', 0))
+                OR coalesce(launch_auto != ?2,
                     CASE WHEN codex_sandbox='danger-full-access' AND codex_policy='never'
-                              AND EXISTS(SELECT 1 FROM helpers WHERE launch=journal.id)
+                              AND ?5
                          THEN NOT ?2
                          ELSE ?2 OR coalesce(at_ms < ?3, 0) END) OR launch_tool_review != ?4,
                 codex_sandbox,codex_policy,codex_reviewer,codex_review_event,session_usage,codex_session_model,session_cap_cents,spend_refusals,spend_refusal_reason,document_read_only,launch_tool_review
          FROM journal WHERE launch_key=?1",
-        rusqlite::params![key, settings.auto_mode, settings.auto_changed_ms, settings.review_every_tool], |row| Ok(LaunchStatus {
+        rusqlite::params![key, settings.auto_mode, settings.auto_changed_ms, settings.review_every_tool,
+            role == super::LaunchRole::CodingHelper, role == super::LaunchRole::ReviewHelper], |row| Ok(LaunchStatus {
             session_usage: row.get::<_, Option<String>>(5)?.and_then(|value| serde_json::from_str(&value).ok()),
             auto_restart_pending: row.get(0)?,
             codex_session_model: row.get(6)?,
@@ -1719,6 +1722,38 @@ mod tests {
         assert_eq!(status.codex_sandbox.as_deref(), Some("danger-full-access"));
         assert_eq!(status.codex_policy.as_deref(), Some("never"));
         assert!(!status.auto_restart_pending);
+    }
+
+    #[test]
+    fn review_helper_observed_with_full_access_requires_restart() {
+        let (_dir, history) = crate::bots::testing::journal(&["Parent"]);
+        let parent = crate::bots::testing::session(&history, "Parent", "fixture");
+        let (launch, key) = history
+            .start_launch("core", "review-helper", "Helper", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model,is_review)
+             VALUES(?1,?2,'review-helper','easy','codex','fixture',1)",
+            rusqlite::params![launch, parent],
+        ).unwrap();
+        drop(db);
+        save_review(history.file(), &key, None, None, Some("danger-full-access"), Some("never"));
+
+        assert!(launch_status(&history, Some(&key)).auto_restart_pending);
+
+        let db = history.db().unwrap();
+        db.execute("UPDATE helpers SET is_review=0 WHERE launch=?1", [launch]).unwrap();
+        db.execute(
+            "INSERT INTO bot_state (key,value) VALUES ('review_helper:' || ?1,'1')",
+            [&key],
+        ).unwrap();
+        drop(db);
+        assert!(launch_status(&history, Some(&key)).auto_restart_pending);
+
+        history.db().unwrap().execute("UPDATE journal SET launch_auto=1 WHERE id=?1", [launch]).unwrap();
+        assert!(launch_status(&history, Some(&key)).auto_restart_pending);
     }
 
     #[test]
