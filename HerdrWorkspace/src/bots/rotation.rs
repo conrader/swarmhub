@@ -22,7 +22,8 @@ const LARGE_WINDOW_MIN_TOKENS: i64 = 900_000;
 const LARGE_WINDOW_FALLBACK_TOKENS: i64 = 1_000_000;
 const LARGE_WINDOW_CONTEXT_TOKENS: i64 = 350_000;
 const LARGE_WINDOW_IDLE_CONTEXT_TOKENS: i64 = 200_000;
-const LARGE_WINDOW_IDLE_MS: i64 = 900_000;
+const LARGE_WINDOW_IDLE_SECONDS: u64 = 900;
+const LEGACY_IDLE_SECONDS: u64 = 7_200;
 pub(crate) const POST_REPLY_GRACE_MS: i64 = 600_000;
 
 /// Age threshold (20 minutes) after which stale `session_active_task` rows for ended or idle
@@ -86,8 +87,11 @@ fn due(
     let Some((Some(tokens), window, model)) = db
         .query_row(
             "SELECT json_extract(session_usage,'$.context_tokens'),
-                    json_extract(session_usage,'$.window_tokens'),
-                    json_extract(session_usage,'$.model') FROM journal j
+                    CASE WHEN json_type(session_usage,'$.window_tokens') = 'integer'
+                              AND typeof(json_extract(session_usage,'$.window_tokens')) = 'integer'
+                         THEN json_extract(session_usage,'$.window_tokens') END,
+                    CASE WHEN json_type(session_usage,'$.model') = 'text'
+                         THEN json_extract(session_usage,'$.model') END FROM journal j
              WHERE launch_key=?1 AND core_id=?2 AND address=?3 AND created_ms=?4 AND json_valid(session_usage)
                AND NOT EXISTS(SELECT 1 FROM bot_context_rotations WHERE launch=j.id)",
             params![key, core, agent.address, agent.created_ms],
@@ -133,17 +137,22 @@ fn due(
         if idle_ms.is_some_and(|ms| ms < POST_REPLY_GRACE_MS) {
             return Ok(None);
         }
-        let (default_context_limit, idle_limit, idle_after_ms) = if large_window {
+        // Existing workspaces may have persisted the original two-hour default.
+        let idle_seconds = if large_window && set.auto_rotate_idle_seconds == LEGACY_IDLE_SECONDS {
+            LARGE_WINDOW_IDLE_SECONDS
+        } else {
+            set.auto_rotate_idle_seconds
+        };
+        let idle_after_ms = (idle_seconds as i64).saturating_mul(1000);
+        let (default_context_limit, idle_limit) = if large_window {
             (
                 (set.auto_rotate_context_tokens as i64).max(LARGE_WINDOW_CONTEXT_TOKENS),
                 (set.auto_rotate_idle_context_tokens as i64).max(LARGE_WINDOW_IDLE_CONTEXT_TOKENS),
-                LARGE_WINDOW_IDLE_MS,
             )
         } else {
             (
                 effective_context_limit(set),
                 effective_idle_context_limit(set),
-                (set.auto_rotate_idle_seconds as i64).saturating_mul(1000),
             )
         };
         let context_limit = per_bot.context_rotation_tokens.map_or(default_context_limit, |limit| {
@@ -151,7 +160,7 @@ fn due(
         });
         let idle_limit = idle_limit.min(context_limit.saturating_mul(9) / 10);
         let idle_due = set.auto_rotate_idle_context_tokens != 0
-            && set.auto_rotate_idle_seconds != 0
+            && idle_seconds != 0
             && tokens >= idle_limit
             && idle_ms.is_some_and(|ms| ms >= idle_after_ms);
         if tokens < context_limit && !idle_due {
@@ -841,6 +850,54 @@ mod tests {
             db.execute("UPDATE journal SET session_usage=?1 WHERE launch_key=?2", params![usage.to_string(), key]).unwrap();
             assert_eq!(due(&db, "core", &agent, &key, &settings, now).unwrap().is_some(), expected,
                 "tokens={tokens}, idle_seconds={idle_seconds}");
+        }
+    }
+
+    #[test]
+    fn large_window_honors_custom_idle_delay() {
+        let (_dir, history) = super::super::testing::journal(&["Infra"]);
+        let key = super::super::testing::session(&history, "Infra", "t1");
+        let db = history.db().unwrap();
+        let settings = Settings { auto_rotate_idle_seconds: 3_600, ..Settings::default() };
+        settings.save(&db).unwrap();
+        let settings = Settings::load(&db).unwrap();
+        db.execute(
+            "UPDATE journal SET session_usage=?1 WHERE launch_key=?2",
+            params![r#"{"context_tokens":220000,"window_tokens":1000000}"#, key],
+        ).unwrap();
+        let now = 100_000_000;
+        let mut agent: Terminal = serde_json::from_value(serde_json::json!({
+            "address": "t1", "created_ms": 42, "name": "infra",
+            "state": "live", "status": {"state": "done", "app": "codex", "msg": ""}
+        })).unwrap();
+
+        agent.status_ms = Some(now - 1_200_000);
+        assert!(due(&db, "core", &agent, &key, &settings, now).unwrap().is_none());
+        agent.status_ms = Some(now - 3_600_000);
+        assert!(due(&db, "core", &agent, &key, &settings, now).unwrap().is_some());
+
+        let disabled = Settings { auto_rotate_idle_seconds: 0, ..settings };
+        assert!(due(&db, "core", &agent, &key, &disabled, now).unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_optional_usage_fields_do_not_prevent_rotation() {
+        let (_dir, history) = super::super::testing::journal(&["Infra"]);
+        let key = super::super::testing::session(&history, "Infra", "t1");
+        let db = history.db().unwrap();
+        let now = 100_000_000;
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "address": "t1", "created_ms": 42, "name": "infra", "template": "swarmhub-codex",
+            "state": "live", "status": {"state": "done", "app": "codex", "msg": ""},
+            "status_ms": now - POST_REPLY_GRACE_MS
+        })).unwrap();
+
+        for usage in [
+            r#"{"context_tokens":100000,"window_tokens":"475000"}"#,
+            r#"{"context_tokens":100000,"window_tokens":475000,"model":42}"#,
+        ] {
+            db.execute("UPDATE journal SET session_usage=?1 WHERE launch_key=?2", params![usage, key]).unwrap();
+            assert!(due(&db, "core", &agent, &key, &Settings::default(), now).unwrap().is_some());
         }
     }
 
