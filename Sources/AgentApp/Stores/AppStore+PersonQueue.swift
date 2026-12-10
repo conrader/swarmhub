@@ -51,10 +51,15 @@ extension AppStore {
                 try HerdrClient.TaskFile.validate(files)
                 guard recordNextMessage(next, .submitting) else { return }
                 submitted = true
-                let result = try await backend.client.sendMessage(text, files: files, to: agent, core: receipt.core, queueIfBusy: true)
+                let harness = workspace.templates.first { $0.name == agent.template }?.runtime?.harness
+                let reference = workspace.codexTurnSteer == true && harness?.lowercased() == "codex"
+                    && text.utf8.count + HerdrClient.codexReferenceBytes <= (files.isEmpty ? HerdrClient.messageBytes : 12 * 1024)
+                    ? UUID().uuidString : nil
+                let result = try await backend.client.sendMessage(text, files: files, to: agent, core: receipt.core,
+                                                                  turnReference: reference, queueIfBusy: true)
                 guard let taskID = result.taskId else { throw HerdrClient.Failure.personQueueUnconfirmed }
                 let queuedTurn = HerdrClient.Turn(core: receipt.core, address: receipt.address, createdMs: receipt.createdMs,
-                                                after: receipt.after, launched: false, personQueued: true, taskID: taskID)
+                                                after: receipt.after, launched: false, codexReference: reference, personQueued: true, taskID: taskID)
                 assistant.deliveryReceipt = HerdrDeliveryReceipt(server: receipt.server, turn: queuedTurn, text: text)
                 user.metadata[Self.herdrTaskIDKey] = Self.herdrTaskIDValue(serverID: receipt.server, taskID: taskID)
                 delivery = result.queued == true ? .queued : .sent
@@ -90,15 +95,18 @@ extension AppStore {
     }
 
     @discardableResult func updateHerdrRuntimeWarning(_ status: HerdrTurnStatus, for assistant: ChatMessage) -> Bool {
-        let warning: String
+        let key = HerdrMessageDelivery.runtimeWarningKey
+        let warning: String?
         switch status {
         case .runtimeReconnecting:
             warning = [status.line, status.note].compactMap { $0 }.joined(separator: " ")
+        case .runtimeRecovered: warning = nil
+        case .runtimeFailed: warning = status.line
         case .failing(let program, let detail):
+            if program?.lowercased() == "codex", assistant.metadata[key] != nil { return false }
             warning = HerdrMessageDelivery.runtimeWarning(program: program, detail: detail)
         default: return false
         }
-        let key = HerdrMessageDelivery.runtimeWarningKey
         guard assistant.metadata[key] != warning else { return false }
         assistant.metadata[key] = warning
         return true
@@ -114,14 +122,9 @@ extension AppStore {
         let current = turn(in: bot)?.assistant
         let status = current?.metadata[TurnKey.agent].flatMap(HerdrTurnStatus.init(code:))
         let workspaceReconnect = status == .reconnecting || current?.metadata[TurnKey.reconnecting] == "1"
-        var runtimeWarning: String?
-        var offline = false
-        for reply in bot.messages.reversed() where reply.role == .assistant {
-            if reply.turnState == .finished { break }
-            offline = offline || reply.metadata[HerdrMessageDelivery.workspaceWarningKey] == "1"
-            runtimeWarning = runtimeWarning ?? reply.metadata[HerdrMessageDelivery.runtimeWarningKey]
-            if offline && runtimeWarning != nil { break }
-        }
+        let reply = current ?? bot.messages.last(where: { $0.role == .assistant })
+        let runtimeWarning = reply?.turnState == .finished ? nil : reply?.metadata[HerdrMessageDelivery.runtimeWarningKey]
+        let offline = reply?.turnState != .finished && reply?.metadata[HerdrMessageDelivery.workspaceWarningKey] == "1"
         let delivery = bot.messages.last(where: { $0.role == .user })
         let latest = delivery.flatMap(HerdrMessageDelivery.init)?.line
             ?? delivery.flatMap { $0.isSteer ? SteerCopy.caption($0) : ($0.isQueuedUserMessage ? "Queued on this Mac" : nil) }

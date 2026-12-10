@@ -14,6 +14,7 @@
 //! If the app server does not come up, `run-codex` starts Codex the way it did before and the reply appears whole.
 
 pub(super) mod children;
+pub(crate) mod health;
 
 use crate::session_usage as usage;
 
@@ -82,7 +83,6 @@ const UNUSED: &[&str] = &[
     "item/commandExecution/terminalInteraction",
     "item/fileChange/outputDelta",
     "item/fileChange/patchUpdated",
-    "item/reasoning/summaryTextDelta",
     "item/reasoning/summaryPartAdded",
     "item/reasoning/textDelta",
     "item/plan/delta",
@@ -385,6 +385,7 @@ pub async fn run() -> Result<(), Failed> {
             _ = &mut ended => return Ok(()),
             _ = alive.tick() => {
                 if orphaned() { return Ok(()); }
+                feed.flush_health(&mut follower).await;
                 if connection.is_some() {
                     let requests = follower.read_children();
                     send_all(&mut connection, requests).await;
@@ -394,6 +395,7 @@ pub async fn run() -> Result<(), Failed> {
                 let requests = match message {
                     Some(text) => {
                         let requests = follower.heard(&text);
+                        feed.flush_health(&mut follower).await;
                         if let Some(child) = follower.children.snapshot.take() {
                             child_writer.put(child);
                         }
@@ -428,7 +430,6 @@ pub async fn run() -> Result<(), Failed> {
                         connection = None;
                         reconnect_at = Instant::now() + RECONNECT;
                         flush_at = None;
-                        follower = Follower { launch_key: feed.key.clone(), ..Default::default() };
                         feed.show(None).await;
                         Vec::new()
                     }
@@ -449,6 +450,9 @@ pub async fn run() -> Result<(), Failed> {
                 reconnect_at = Instant::now() + connect_again;
                 if connection.is_some() {
                     connect_again = RECONNECT;
+                    follower.reset_connection();
+                    flush_at = None;
+                    feed.show(None).await;
                     let mut requests = follower.list_threads();
                     requests.extend(follower.read_quota());
                     send_all(&mut connection, requests).await;
@@ -714,6 +718,9 @@ struct Follower {
     // Keep it separate from the preview, which can also contain partial text or commentary.
     // Providers may omit `phase` (`null`), so track whether `final_answer` was explicit.
     final_by_thread: HashMap<String, (String, String, bool)>,
+    health_turns: HashMap<String, health::Turn>,
+    health_detached: HashSet<String>,
+    health_reads: HashMap<u64, (String, String)>,
     completed: Option<(String, String)>,
     reply: Option<Reply>,
     /// The reply changed since it was last shown.
@@ -907,6 +914,54 @@ impl Follower {
         }
     }
 
+    fn reset_connection(&mut self) {
+        let health_turns = std::mem::take(&mut self.health_turns);
+        *self = Self {
+            launch_key: std::mem::take(&mut self.launch_key),
+            health_detached: health_turns.keys().cloned().collect(),
+            health_turns,
+            ..Self::default()
+        };
+    }
+
+    fn observe_health(&mut self, method: &str, thread: &str, params: &Value) -> Option<Value> {
+        let turn = match method {
+            "turn/started" | "turn/completed" => params["turn"]["id"].as_str(),
+            "error" | "item/completed" | "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" => params["turnId"].as_str(),
+            _ => None,
+        }.filter(|id| super::valid_turn(id))?;
+        // The first event after subscribing again can belong to a turn that began while
+        // detached. Its identity still needs proof from the first user item or a turn read.
+        let rejoined = self.health_detached.remove(thread);
+        let replace = self.health_turns.get(thread).is_none_or(|old| {
+            old.id != turn && (method == "turn/started" || rejoined)
+        });
+        if replace {
+            if !self.health_turns.contains_key(thread) && self.health_turns.len() >= REMEMBERED {
+                self.health_turns.clear();
+                self.health_detached.clear();
+                self.health_reads.clear();
+            }
+            self.health_reads.retain(|_, (old_thread, _)| old_thread != thread);
+            self.health_turns.insert(thread.to_owned(), health::Turn::new(turn));
+        }
+        let current = self.health_turns.get_mut(thread)?;
+        if current.id != turn { return None; }
+        current.observe(method, params);
+        let may_have_input = matches!(method, "error" | "turn/completed")
+            || (method == "item/completed" && params["item"]["type"] == "userMessage");
+        if may_have_input && current.needs_input()
+            && !self.health_reads.values().any(|(old_thread, old_turn)| old_thread == thread && old_turn == turn)
+        {
+            let (id, request) = self.request("thread/turns/list", json!({
+                "threadId": thread, "limit": 1, "sortDirection": "desc", "itemsView": "full"
+            }));
+            self.health_reads.insert(id, (thread.to_owned(), turn.to_owned()));
+            return Some(request);
+        }
+        None
+    }
+
     /// Takes one message from the server and returns the requests to send in answer.
     fn heard(&mut self, text: &str) -> Vec<Value> {
         let Ok(message) = serde_json::from_str::<Heard>(text) else {
@@ -942,6 +997,8 @@ impl Follower {
                 });
             }
         }
+        let health_request = self.joined.contains(thread)
+            .then(|| self.observe_health(&method, thread, &params)).flatten();
         match method.as_str() {
             // Rolling updates omit accountId. Read the owner and limits in one response, including
             // after sign-in changes. Never attribute a notification to the last account we saw.
@@ -979,6 +1036,9 @@ impl Follower {
                     self.usage = Some(usage::Change::Close(thread.to_owned()));
                 }
                 self.final_by_thread.remove(thread);
+                self.health_turns.remove(thread);
+                self.health_detached.remove(thread);
+                self.health_reads.retain(|_, (old_thread, _)| old_thread != thread);
                 self.clear(thread);
             }
             "thread/tokenUsage/updated" if self.joined.contains(thread) => {
@@ -1102,7 +1162,7 @@ impl Follower {
             }
             _ => {}
         }
-        Vec::new()
+        health_request.into_iter().collect()
     }
 
     fn answered(
@@ -1114,6 +1174,15 @@ impl Follower {
         let Some(id) = id.as_ref().and_then(Value::as_u64) else {
             return Vec::new();
         };
+        if let Some((thread, turn)) = self.health_reads.remove(&id) {
+            if let Some(current) = self.health_turns.get_mut(&thread).filter(|current| current.id == turn)
+                && let Some(data) = result.as_ref().and_then(|r| r["data"].as_array()).and_then(|rows| rows.first())
+                && data["id"] == turn
+            {
+                current.read(data);
+            }
+            return Vec::new();
+        }
         if self.children.answer(id, result.as_ref()) { return Vec::new(); }
         if self.quota_read == Some(id) {
             self.quota_read = None;
@@ -1214,6 +1283,25 @@ fn reply_id(item: &str) -> String {
 }
 
 impl Feed {
+    async fn flush_health(&self, follower: &mut Follower) {
+        for turn in follower.health_turns.values_mut() {
+            if let Some(health) = turn.update() {
+                if !self.show_health(&health).await { break; }
+                turn.sent(health);
+            }
+        }
+    }
+
+    async fn show_health(&self, health: &health::Health) -> bool {
+        let Ok(mut line) = serde_json::to_vec(&json!({"key": self.key, "codex_health": health})) else { return false; };
+        line.push(b'\n');
+        matches!(timeout(FEED_WAIT, async {
+            let mut socket = UnixStream::connect(&self.path).await?;
+            socket.write_all(&line).await?;
+            socket.read(&mut [0]).await
+        }).await, Ok(Ok(1)))
+    }
+
     // The live socket accepts each activity frame on a separate connection.
     async fn show_command(&self, frame: &crate::tool_activity::Frame) {
         let Ok(mut line) = serde_json::to_vec(frame) else { return };
@@ -1273,6 +1361,100 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_provider_health_follows_only_the_marked_active_turn() {
+        use health::State;
+        let reference = "0b0c3f1e-1111-4222-8333-944455556666";
+        let next = "42f4cd5f-2222-4222-8333-944455556666";
+        let mut follower = Follower::default();
+        follower.joined.insert(THREAD.into());
+        let user = |reference| json!({"type":"userMessage","id":"user-1","content":[
+            {"type":"text","text":format!("[SwarmHub turn {reference}]\nprivate prompt"),"text_elements":[]}
+        ]});
+        let start = |id| json!({"threadId":THREAD,"turn":{"id":id,"status":"inProgress","items":[]}});
+        let retry = |thread, turn, message| json!({
+            "threadId":thread,"turnId":turn,"willRetry":true,"error":{
+                "message":message,"additionalDetails":"PRIVATE URL and token",
+                "codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}}
+            }
+        });
+        let take = |follower: &mut Follower| {
+            let turn = follower.health_turns.get_mut(THREAD).unwrap();
+            let update = turn.update()?;
+            turn.sent(update.clone());
+            Some(update)
+        };
+        follower.heard(&note("turn/started", start("t1")));
+        assert!(take(&mut follower).is_none());
+        follower.heard(&note("item/completed", json!({"threadId":THREAD,"turnId":"t1","item":user(reference)})));
+        assert_eq!(take(&mut follower).unwrap().state, State::Running);
+        follower.heard(&note("error", retry("helper", "t1", "Reconnecting... 1/5")));
+        follower.heard(&note("error", retry(THREAD, "other-turn", "Reconnecting... 1/5")));
+        assert!(take(&mut follower).is_none());
+        follower.heard(&note("error", retry(THREAD, "t1", "Reconnecting... 1/5")));
+        let update = take(&mut follower).unwrap();
+        assert_eq!(json!(update), json!({"reference":reference,"state":"reconnecting","attempt":[1,5]}));
+        follower.heard(&note("error", retry(THREAD, "t1", "Reconnecting... 1/5")));
+        follower.heard(&note("thread/status/changed", json!({"threadId":THREAD,"status":{"type":"active"}})));
+        follower.heard(&note("item/completed", json!({"threadId":THREAD,"turnId":"t1","item":{"type":"commandExecution","id":"old-tool"}})));
+        assert!(take(&mut follower).is_none());
+        follower.heard(&note("item/reasoning/summaryTextDelta", json!({
+            "threadId":THREAD,"turnId":"t1","itemId":"reasoning","summaryIndex":0,"delta":"PRIVATE reasoning"
+        })));
+        assert_eq!(take(&mut follower).unwrap().state, State::Recovered);
+
+        follower.heard(&note("error", retry(THREAD, "t1", "Reconnecting... waiting for network")));
+        assert_eq!(take(&mut follower).unwrap().attempt, None);
+        let failure = json!({"message":"PRIVATE response body","additionalDetails":null,
+            "codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":503}}});
+        follower.heard(&note("error", json!({"threadId":THREAD,"turnId":"t1","willRetry":false,"error":failure})));
+        assert!(take(&mut follower).is_none());
+        follower.heard(&note("turn/completed", json!({"threadId":THREAD,"turn":{"id":"t1","status":"failed","error":failure,"items":[]}})));
+        assert_eq!(json!(take(&mut follower).unwrap()), json!({"reference":reference,"state":"connection_failed"}));
+
+        follower.heard(&note("turn/started", start("t2")));
+        follower.heard(&note("item/completed", json!({"threadId":THREAD,"turnId":"t2","item":user(next)})));
+        assert_eq!(json!(take(&mut follower).unwrap()), json!({"reference":next,"state":"running"}));
+        follower.heard(&note("error", retry(THREAD, "t1", "Reconnecting... 2/5")));
+        assert!(take(&mut follower).is_none());
+    }
+
+    #[test]
+    fn codex_provider_health_binds_a_late_join_only_to_the_requested_turn() {
+        let reference = "0b0c3f1e-1111-4222-8333-944455556666";
+        let mut follower = Follower::default();
+        follower.joined.insert(THREAD.into());
+        let retry = note("error", json!({
+            "threadId":THREAD,"turnId":"t1","willRetry":true,
+            "error":{"message":"Reconnecting... 2/5","codexErrorInfo":"other"}
+        }));
+        let list = follower.heard(&retry);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["method"], "thread/turns/list");
+        let answer = |id: &Value, turn| json!({"id":id,"result":{"data":[{"id":turn,"status":"inProgress",
+            "items":[{"type":"userMessage","content":[{"type":"text","text":format!("[SwarmHub turn {reference}]")}]}]
+        }]}}).to_string();
+        follower.heard(&answer(&list[0]["id"], "newer"));
+        assert!(follower.health_turns[THREAD].update().is_none());
+        let list = follower.heard(&retry);
+        follower.heard(&answer(&list[0]["id"], "t1"));
+        assert_eq!(json!(follower.health_turns[THREAD].update().unwrap()),
+            json!({"reference":reference,"state":"reconnecting","attempt":[2,5]}));
+
+        follower.reset_connection();
+        follower.joined.insert(THREAD.into());
+        let next = note("error", json!({
+            "threadId":THREAD,"turnId":"t2","willRetry":true,"error":{"message":"Reconnecting... 1/5"}
+        }));
+        let list = follower.heard(&next);
+        assert_eq!(list.len(), 1);
+        assert!(follower.health_turns[THREAD].update().is_none());
+        let next_reference = "42f4cd5f-2222-4222-8333-944455556666";
+        follower.heard(&answer(&list[0]["id"], "t2").replace(reference, next_reference));
+        assert_eq!(json!(follower.health_turns[THREAD].update().unwrap()),
+            json!({"reference":next_reference,"state":"reconnecting","attempt":[1,5]}));
+    }
 
     #[test]
     fn rolling_quota_refetches_the_owner_instead_of_using_the_previous_account() {

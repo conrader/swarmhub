@@ -69,6 +69,32 @@ struct HerdrClient: Sendable {
         }
     }
 
+    static let codexReferenceBytes = "[SwarmHub turn ]\n".utf8.count + 36
+
+    struct CodexHealth: Decodable, Sendable, Equatable {
+        enum State: String, Decodable, Sendable {
+            case running, reconnecting, recovered, failed
+            case connectionFailed = "connection_failed"
+        }
+
+        let reference: String
+        let state: State
+        let attempt: [UInt32]?
+
+        var status: HerdrTurnStatus? {
+            switch state {
+            case .running: nil
+            case .recovered: .runtimeRecovered
+            case .failed, .connectionFailed: .runtimeFailed(connection: state == .connectionFailed)
+            case .reconnecting:
+                .runtimeReconnecting(program: "Codex", detail: attempt.flatMap {
+                    guard $0.count == 2, $0[0] > 0, $0[0] <= $0[1] else { return nil }
+                    return "Attempt \($0[0]) of \($0[1])."
+                })
+            }
+        }
+    }
+
     struct Agent: Decodable, Sendable, Equatable {
         struct Status: Decodable, Sendable, Equatable { let state: String?; var kind: String? = nil; var msg: String? = nil }
         /// Core types the first task only once the agent reports that it is ready; a start-up prompt leaves it unsent.
@@ -83,6 +109,11 @@ struct HerdrClient: Sendable {
         var sessionCapCents: Int? = nil, spendRefusals: Int? = nil, spendRefusalReason: String? = nil
         var sessionUsage: SessionUsage? = nil
         var codexSessionModel: String? = nil
+        var codexHealth: [CodexHealth]? = nil
+        func codexStatus(for reference: String?) -> HerdrTurnStatus? {
+            guard let reference else { return nil }
+            return codexHealth?.first { $0.reference == reference }?.status
+        }
         var codexSandbox: String?
         var codexPolicy: String?
         var codexReviewer: String?
@@ -264,6 +295,7 @@ struct HerdrClient: Sendable {
     struct Turn: Sendable, Equatable {
         let core: String; let address: String; let createdMs: UInt64; let after: Int; let launched: Bool
         var steerReference: String? = nil
+        var codexReference: String? = nil
         var submittedText: String? = nil
         var priorSpendRefusals: Int = 0
         var afterTool: UInt64 = 0
@@ -1021,7 +1053,7 @@ struct HerdrClient: Sendable {
             let personQueued = sent.queued == true && sent.priority == "person"
             if personQueued, sent.taskId == nil { throw Failure.personQueueUnconfirmed }
             return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: after, launched: false,
-                        steerReference: personQueued ? nil : steerReference, submittedText: body,
+                        steerReference: personQueued ? nil : steerReference, codexReference: harness == "codex" ? steerReference : nil, submittedText: body,
                         priorSpendRefusals: agent.spendRefusals ?? 0, afterTool: afterTool, program: current.program(of: agent),
                         queued: sent.queued == true, personQueued: personQueued,
                         allowsConcurrentPersonMessages: priority, taskID: sent.taskId)
@@ -1036,7 +1068,7 @@ struct HerdrClient: Sendable {
         if agent.openCodeFirstTask == "not_sent" { throw Failure.notDelivered("OpenCode did not accept the first task.") }
         if agent.firstMessage?.sent == false { throw agent.promptFailure(program: current.program(of: agent)) }
         return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: 0, launched: true, steerReference: steerReference,
-                    submittedText: first, program: current.program(of: agent),
+                    codexReference: harness == "codex" ? steerReference : nil, submittedText: first, program: current.program(of: agent),
                     allowsConcurrentPersonMessages: Self.allowsPersonQueue && current.supportsPersonQueue, taskID: agent.taskId)
     }
 
@@ -1123,6 +1155,7 @@ struct HerdrClient: Sendable {
         }
         var follower = HerdrTurnFollower(after: turn.after, afterTool: turn.afterTool, quietLimit: quietLimit,
                                         program: turn.program, starting: turn.starting, submittedText: turn.submittedText)
+        follower.codexReference = turn.codexReference
         follower.priorSpendRefusals = turn.priorSpendRefusals
         if turn.allowsConcurrentPersonMessages { follower.submittedTaskID = turn.taskID }
         func emit(_ steps: [HerdrTurnFollower.Step]) {
@@ -1181,12 +1214,17 @@ struct HerdrClient: Sendable {
                     let current = try await workspace(useCache: false)
                     let agent = current.agents.first { $0.address == turn.address && $0.createdMs == turn.createdMs && $0.isLive }
                     if let agent {
-                        let runtime = HerdrTurnStatus.of(agentState: agent.status?.state ?? "", program: turn.program,
-                                                         detail: agent.status?.msg, began: false, starting: false)
-                        switch runtime {
-                        case .failing, .runtimeReconnecting:
-                            if lastRuntimeWarning != runtime { status(runtime); lastRuntimeWarning = runtime }
-                        default: break
+                        let runtime = turn.codexReference == nil ? HerdrTurnStatus.of(
+                            agentState: agent.status?.state ?? "", program: turn.program,
+                            detail: agent.status?.msg, began: false, starting: false)
+                            : agent.codexStatus(for: turn.codexReference)
+                        if let runtime {
+                            switch runtime {
+                            case .failing, .runtimeReconnecting, .runtimeRecovered, .runtimeFailed:
+                                if lastRuntimeWarning != runtime { status(runtime); lastRuntimeWarning = runtime }
+                            default: break
+                            }
+                            if let failure = runtime.providerFailure { throw failure }
                         }
                     }
                     if let sentAt, clock.now - sentAt >= quietLimit,

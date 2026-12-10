@@ -459,6 +459,15 @@ impl Stream {
         let Ok(preview) = self.w.drafts.preview(key) else {
             return Ok(());
         };
+        // Provider updates arrive independently of Core's terminal status.
+        let health = self.w.drafts.codex_health(key);
+        if !health.is_empty() {
+            let health = serde_json::to_value(health).map_err(|_| Over)?;
+            if self.agent["codex_health"] != health {
+                self.agent["codex_health"] = health;
+                self.send(event("agent", &self.agent)).await?;
+            }
+        }
         for call in &preview.tools {
             let known = self.tools.iter().find(|(seq, _)| *seq == call.seq());
             if known.is_none_or(|(_, finished)| *finished != call.finished()) {
@@ -522,6 +531,44 @@ fn helper_update(listing: Option<Value>, failures: &mut u8) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codex_provider_health_wakes_chat_stream_and_survives_a_new_subscriber() {
+        use crate::steer_turn_tests::{spawn_mock_core, test_workspace};
+        use futures_util::StreamExt;
+        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::UnixStream};
+
+        let (root, history) = crate::bots::testing::journal(&["Main"]);
+        let key = crate::bots::testing::session(&history, "Main", "t1");
+        let core = root.path().join("core.sock");
+        let (_, core_task) = spawn_mock_core(&core, json!({
+            "address":"t1","created_ms":1,"name":"Main","state":"live","template":"fixture",
+            "status":{"state":"working"},"labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
+        }));
+        let workspace = test_workspace(core, history.clone());
+        live_reply::listen(workspace.clone()).unwrap();
+        let subscribe = || async {
+            follow(State(workspace.clone()), Path(("t1".into(), 1)), Query(Resume { after: None }))
+                .await.unwrap().into_body().into_data_stream()
+        };
+        let mut events = subscribe().await;
+        let snapshot = timeout(Duration::from_secs(3), events.next()).await.unwrap().unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&snapshot).contains("event: snapshot"));
+        let reference = "0b0c3f1e-1111-4222-8333-944455556666";
+        let update = json!({"key":key,"codex_health":{"reference":reference,"state":"reconnecting","attempt":[1,5]}});
+        let mut socket = UnixStream::connect(history.file().with_file_name("replies.sock")).await.unwrap();
+        socket.write_all(format!("{update}\n").as_bytes()).await.unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), 0);
+
+        let event = timeout(Duration::from_secs(3), events.next()).await.unwrap().unwrap().unwrap();
+        let event = String::from_utf8_lossy(&event);
+        assert!(event.contains("event: agent") && event.contains(reference) && event.contains("reconnecting"), "{event}");
+        let mut resumed = subscribe().await;
+        let snapshot = timeout(Duration::from_secs(3), resumed.next()).await.unwrap().unwrap().unwrap();
+        let snapshot = String::from_utf8_lossy(&snapshot);
+        assert!(snapshot.contains("event: snapshot") && snapshot.contains(reference) && snapshot.contains("reconnecting"), "{snapshot}");
+        core_task.abort();
+    }
 
     #[test]
     fn helper_updates_distinguish_transient_failure_from_empty_and_unavailable() {

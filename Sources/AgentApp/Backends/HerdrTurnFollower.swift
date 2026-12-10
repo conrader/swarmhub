@@ -37,6 +37,8 @@ struct HerdrTurnFollower: Sendable {
     private var repliesSeen = 0, settleSince: ContinuousClock.Instant?, quietSince: ContinuousClock.Instant?
     /// The agent's status as last heard; nil until it was.
     var priorSpendRefusals = 0
+    var codexReference: String?
+    private var providerStatus: HerdrTurnStatus?
     private var spendFailure: HerdrClient.Failure?
     private var agentState: String?
     private var agentMessage: String?
@@ -130,8 +132,12 @@ struct HerdrTurnFollower: Sendable {
                 : "OpenCode stopped before calling the model because it could not reserve the maximum cost within this session’s spending limit."
             spendFailure = .http(409, message)
         }
+        if let observed = agent.codexStatus(for: codexReference), providerStatus != observed {
+            providerStatus = observed
+            steps.append(.status(observed))
+        }
         agentState = agent.status?.state ?? ""
-        agentMessage = agent.status?.msg
+        agentMessage = codexReference != nil || program?.lowercased() == "codex" ? nil : agent.status?.msg
         if agentState == "error" {
             lastErrorDetail = HerdrTurnStatus.cleanDetail(agentMessage) ?? "The agent reported an error."
         } else if agentState?.isEmpty == false {
@@ -221,6 +227,7 @@ struct HerdrTurnFollower: Sendable {
     /// agent that saved nothing has been quiet for too long.
     mutating func judgeAgent(now: ContinuousClock.Instant) -> Verdict {
         if let spendFailure { return .failed(spendFailure) }
+        if let failure = providerStatus?.providerFailure { return .failed(failure) }
         guard let state = agentState else { return .waiting }
         // The bridge still keeps the turn's message for an agent that is starting: whatever the program reports
         // meanwhile is its own start-up (Codex's counts as a turn), not work on the message.
@@ -233,7 +240,8 @@ struct HerdrTurnFollower: Sendable {
         // Working again after a reply: the queued message is being answered, so keep waiting for it.
         if state == "working", settleSince != nil { settleSince = now }
         if state == "working" { began = true }
-        let status = HerdrTurnStatus.of(agentState: state, program: program, detail: agentMessage, began: began, starting: starting)
+        let status = HerdrTurnStatus.of(agentState: state, program: codexReference == nil ? program : "Codex",
+                                        detail: agentMessage, began: began, starting: starting)
         if status != lastStatus { steps.append(.status(status)); lastStatus = status }
         // "done" or "idle" with nothing saved: the hook may still be writing; stop waiting once it cannot be.
         guard state == "done" || state == "idle" else { quietSince = nil; return .waiting }
@@ -253,6 +261,7 @@ struct HerdrTurnFollower: Sendable {
     func ended() throws -> String {
         if let spendFailure { throw spendFailure }
         if replies.isEmpty, !memoryProposals.isEmpty { return "" }
+        if replies.isEmpty, let failure = providerStatus?.providerFailure { throw failure }
         if replies.isEmpty, let lastErrorDetail { throw HerdrClient.Failure.agentError(lastErrorDetail) }
         guard !replies.isEmpty else { throw HerdrClient.Failure.ended }
         return answered

@@ -154,22 +154,82 @@ import Testing
         #expect(store.canRetry(answer, in: bot))
     }
 
-    @Test @MainActor func composerKeepsRuntimeWarningUntilConfirmedAnswer() {
-        let (store, bot) = steerStore(ScriptedTurnBackend())
-        let status = HerdrTurnStatus.of(agentState: "working", program: "Codex", detail: "Reconnecting… 2/5", began: true, starting: false)
-        #expect(HerdrTurnStatus(code: status.code) == status)
-        #expect(status.note == "Reconnecting… 2/5")
-        let user = ChatMessage(role: .user, content: "follow-up", metadata: [HerdrMessageDelivery.key: "queued"])
-        let failure = ChatMessage(role: .assistant, content: "", metadata: [
-            HerdrMessageDelivery.runtimeWarningKey: status.line + " " + (status.note ?? "")
-        ], turnState: .incomplete)
-        bot.messages = [user, failure]
-        #expect(store.herdrComposerNotice(for: bot)?.contains("2/5") == true)
-        #expect(store.herdrComposerNotice(for: bot)?.contains("Queued on the workspace") == true)
-        bot.messages.append(ChatMessage(role: .assistant, content: "", turnState: .incomplete))
-        #expect(store.herdrComposerNotice(for: bot)?.contains("2/5") == true)
-        bot.messages.append(ChatMessage(role: .assistant, content: "answer", turnState: .finished))
-        #expect(store.herdrComposerNotice(for: bot) == "Queued on the workspace")
-        #expect(HerdrMessageDelivery.runtimeWarning(program: "Codex", detail: "Unrecognized error").contains("unknown"))
+    @Test @MainActor func composerShowsOnlyTheActiveCodexTurnsProviderHealth() async throws {
+        typealias Feed = AsyncThrowingStream<Data, Error>.Continuation
+        let feeds = AwaitableLog<Feed>(), references = AwaitableLog<String>()
+        let bot = Bot(name: "Codex chat", backend: .herdr, sessionID: "codex-fixture")
+        let idle: [String: any Sendable] = ["address": "t7", "created_ms": 9, "name": bot.herdrAgentName,
+                                            "state": "live", "template": "codex", "status": ["state": "idle"]]
+        let (host, session) = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                return (200, ["core": "c", "codex_turn_steer": true, "bridge": ["api": 5, "version": "0.2.86"],
+                              "templates": [["name": "codex", "runtime": ["harness": "Codex"]]], "agents": [idle]] as [String: Any])
+            case "/api/agents/t7/9/messages":
+                let fields = request.bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                if let reference = fields?["turn_reference"] as? String { references.append(reference) }
+                return (200, ["task_id": 10 + references.all.count, "queued": false] as [String: Any])
+            case "/api/history/c/t7/9":
+                return (200, ["items": []])
+            case "/api/history/c/t7/9/draft":
+                return (200, ["draft": NSNull()])
+            default: return (404, [:])
+            }
+        }
+        let url = try #require(URL(string: "http://\(host)"))
+        var client = HerdrClient(baseURL: url, token: "t", session: session)
+        client.byteSource = { _ in AsyncThrowingStream { feeds.append($0) } }
+        let backend = HerdrBackend(client: client, botName: bot.name, botID: bot.id, agentName: bot.herdrAgentName, template: "codex")
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { _ in backend },
+                             keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        store.bots = [bot]; store.selectedBot = bot
+        func send(_ event: String, _ payload: [String: Any], to feed: Feed) throws {
+            let json = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+            feed.yield(Data("event: \(event)\ndata: \(json)\n\n".utf8))
+        }
+        func agent(_ health: [[String: Any]], marker: String = "") -> [String: Any] {
+            var reading: [String: Any] = idle
+            reading["status"] = ["state": "working", "msg": marker]
+            reading["codex_health"] = health
+            return reading
+        }
+        func snapshot(_ health: [[String: Any]], id: Int, to feed: Feed) throws {
+            try send("snapshot", ["core": "c", "address": "t7", "created_ms": 9, "agent": agent(health),
+                                  "history": ["items": [["id": id, "kind": "task", "state": "sent", "text": "Question"]]],
+                                  "draft": NSNull(), "tools": [], "helpers": NSNull()], to: feed)
+        }
+        func notice(_ phrase: String) -> Bool { store.herdrComposerNotice(for: bot)?.contains(phrase) == true }
+
+        try #require(store.send(text: "Question"))
+        try await feeds.wait(ceiling: .seconds(8)) { !$0.isEmpty }
+        let first = try #require(references.all.first), feed = try #require(feeds.all.first)
+        try snapshot([["reference": first, "state": "running"]], id: 11, to: feed)
+        try await waitUntil(timeout: .seconds(8)) {
+            store.turn(in: bot)?.assistant?.metadata[TurnKey.agent] == HerdrTurnStatus.working(program: "Codex").code
+        }
+        #expect(!notice("reconnecting"))
+        try send("agent", agent([["reference": first, "state": "reconnecting", "attempt": [2, 5]]],
+                                marker: "private token"), to: feed)
+        try await waitUntil(timeout: .seconds(8)) { notice("Attempt 2 of 5") }
+        try send("agent", agent([], marker: "Reconnecting... PRIVATE"), to: feed)
+        try send("draft", ["id": "m1", "text": "Still a draft"], to: feed)
+        try await waitUntil(timeout: .seconds(8)) { store.turn(in: bot)?.assistant?.content == "Still a draft" }
+        #expect(notice("Attempt 2 of 5") && !notice("PRIVATE"))
+        try send("agent", agent([["reference": first, "state": "recovered"]]), to: feed)
+        try await waitUntil(timeout: .seconds(8)) { !notice("Attempt 2 of 5") }
+
+        let failure = ["reference": first, "state": "connection_failed"]
+        try send("agent", agent([failure]), to: feed)
+        try await waitUntil(timeout: .seconds(8)) { store.isIdle(bot) && notice("provider connection failure") }
+        try #require(store.send(text: "Next"))
+        try await feeds.wait(ceiling: .seconds(8)) { $0.count == 2 }
+        let second = try #require(references.all.last), next = try #require(feeds.all.last)
+        #expect(first != second)
+        try snapshot([failure, ["reference": second, "state": "running"]], id: 12, to: next)
+        try send("draft", ["id": "m2", "text": "New turn"], to: next)
+        try await waitUntil(timeout: .seconds(8)) { store.turn(in: bot)?.assistant?.content == "New turn" }
+        #expect(!notice("provider connection failure"))
+        try send("history", ["id": 13, "kind": "reply", "reply_to_id": 12, "text": "Answer"], to: next)
+        try await waitUntil(timeout: .seconds(8)) { store.isIdle(bot) && bot.messages.last?.content == "Answer" }
     }
 }

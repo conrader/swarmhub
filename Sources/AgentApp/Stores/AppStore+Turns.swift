@@ -201,6 +201,12 @@ extension AppStore {
                 }
                 autosaveIfDue()
             case .status(let value) where value == TurnErrorCopy.reconnecting: row.metadata[TurnKey.reconnecting] = "1"; chatChanged()
+            case .status(let value) where HerdrTurnStatus(code: value)?.isCodexHealth == true:
+                if group == nil, let status = HerdrTurnStatus(code: value),
+                   updateHerdrRuntimeWarning(status, for: assistant) {
+                    chatChanged()
+                    autosaveIfDue()
+                }
             case .status(let value) where HerdrTurnStatus(code: value) != nil:
                 agentStatus = value; row.metadata[TurnKey.agent] = value
                 if group == nil, let status = HerdrTurnStatus(code: value) {
@@ -443,6 +449,7 @@ extension AppStore {
         let waitingForPerson = slot.goalAttempt != nil && herdrWaits(bot).waits
         let outcome = finishTurn(end, assistant: assistant, bot: bot, in: conversation)
         if conversation === bot, activeBackend is HerdrBackend {
+            if outcome.state == .finished { assistant.metadata[HerdrMessageDelivery.runtimeWarningKey] = nil }
             var queueUnconfirmed = false
             if case .error(let error) = end {
                 let cause = (error as? StreamBreak)?.underlying ?? error

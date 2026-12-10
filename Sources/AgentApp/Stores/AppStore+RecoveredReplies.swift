@@ -10,6 +10,7 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
     let taskDigest: Data
     var taskID: Int? = nil
     var personQueued: Bool? = nil
+    var codexReference: String? = nil
 
     init(server: String, turn: HerdrClient.Turn, text: String) {
         self.server = server
@@ -20,6 +21,7 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
         taskDigest = Self.digest(text)
         taskID = turn.taskID
         personQueued = turn.personQueued ? true : nil
+        codexReference = turn.codexReference
     }
 
     private static func digest(_ text: String) -> Data { Data(SHA256.hash(data: Data(text.utf8))) }
@@ -161,10 +163,26 @@ extension AppStore {
             }
             guard current() else { return false }
             let agent = workspace.agents.first { $0.address == receipt.address && $0.createdMs == receipt.createdMs && $0.isLive }
-            if receipt.personQueued == true, workspace.core == receipt.core, let agent {
-                let status = HerdrTurnStatus.of(agentState: agent.status?.state ?? "", program: workspace.program(of: agent),
-                                                detail: agent.status?.msg, began: false, starting: false)
-                if updateHerdrRuntimeWarning(status, for: row) { bot.objectWillChange.send(); save() }
+            if workspace.core == receipt.core, let agent {
+                let status = if let reference = receipt.codexReference {
+                    agent.codexStatus(for: reference)
+                } else if receipt.personQueued == true {
+                    HerdrTurnStatus.of(agentState: agent.status?.state ?? "", program: workspace.program(of: agent),
+                                       detail: agent.status?.msg, began: false, starting: false)
+                } else {
+                    nil as HerdrTurnStatus?
+                }
+                if let status {
+                    let changed = updateHerdrRuntimeWarning(status, for: row)
+                    let failed = status.providerFailure != nil
+                    if failed {
+                        row.turnState = .incomplete
+                        row.metadata[TurnKey.why] = "error"
+                        row.deliveryReceipt = nil
+                    }
+                    if changed || failed { bot.objectWillChange.send(); save() }
+                    if failed { return false }
+                }
             }
             let sessionDead = workspace.core.map { $0 != receipt.core || agent == nil } ?? false
             if sessionDead {
@@ -210,6 +228,7 @@ extension AppStore {
                                     in bot: Bot, group: GroupChat?, serverID: String) {
         let conversation: any Conversation = group as (any Conversation)? ?? bot
         guard let index = conversation.messages.firstIndex(where: { $0 === row }) else { return }
+        row.metadata[HerdrMessageDelivery.runtimeWarningKey] = nil
         let origin = row.metadata[TurnReplyText.origin] ?? row.id.uuidString
         // Older receipts can predate explicit steer ownership. Only cross adjacent guidance
         // and status rows; an independent question or another reply starts a new turn.

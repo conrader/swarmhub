@@ -1,5 +1,6 @@
 use crate::{
     Workspace,
+    codex_agent::stream::health::Health,
     agent::claude_preview,
     group_preview,
     history::{History, StoreError},
@@ -26,6 +27,7 @@ use tokio::{
 const TEXT_LIMIT: usize = 32 * 1024;
 const FRAME_LIMIT: usize = TEXT_LIMIT * 6 + 1024;
 const STEPS_SESSIONS: usize = 256;
+const HEALTH_TURNS_PER_LAUNCH: usize = 8;
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Draft {
@@ -61,6 +63,13 @@ impl StepsUpdate {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HealthUpdate {
+    key: String,
+    codex_health: Health,
+}
+
+#[derive(Deserialize)]
 struct Update {
     key: String,
     id: String,
@@ -79,6 +88,7 @@ struct DraftState {
     group: group_preview::Previews,
     tools: crate::tool_activity::Activity,
     steps: HashMap<String, Vec<crate::todo_steps::TodoStep>>,
+    codex_health: HashMap<String, Vec<Health>>,
 }
 
 impl DraftState {
@@ -98,6 +108,23 @@ impl DraftState {
                 }),
             steps: self.steps.get(key).cloned().unwrap_or_default(),
         }
+    }
+
+    fn apply_health(&mut self, update: HealthUpdate) -> bool {
+        if self.codex_health.len() >= STEPS_SESSIONS && !self.codex_health.contains_key(&update.key)
+            && let Some(evict) = self.codex_health.keys().next().cloned()
+        {
+            self.codex_health.remove(&evict);
+        }
+        let turns = self.codex_health.entry(update.key).or_default();
+        let health = update.codex_health;
+        if let Some(index) = turns.iter().position(|old| old.reference == health.reference) {
+            if turns[index] == health { return false; }
+            turns.remove(index);
+        }
+        if turns.len() == HEALTH_TURNS_PER_LAUNCH { turns.remove(0); }
+        turns.push(health);
+        true
     }
 
     fn apply_steps(&mut self, key: &str, steps: Vec<crate::todo_steps::TodoStep>) -> bool {
@@ -223,6 +250,10 @@ impl Drafts {
     #[cfg(test)]
     pub(crate) fn apply_tool(&self, frame: crate::tool_activity::Frame) {
         self.lock().unwrap().tools.apply(frame, crate::history::now().max(0) as u64);
+    }
+
+    pub(crate) fn codex_health(&self, key: &str) -> Vec<Health> {
+        self.lock().ok().and_then(|state| state.codex_health.get(key).cloned()).unwrap_or_default()
     }
 
     /// The same reading `/draft` returns for this launch.
@@ -374,6 +405,16 @@ async fn read_updates(w: Workspace, socket: UnixStream, source: u64) {
                 }
                 drop(drafts);
                 w.drafts.announce();
+            }
+            break;
+        }
+        if let Ok(update) = serde_json::from_slice::<HealthUpdate>(&frame) {
+            if launch.is_none() && grouped.is_none() && update.codex_health.valid()
+                && launch_exists(&w, &update.key)
+            {
+                let changed = w.drafts.lock().ok().map(|mut drafts| drafts.apply_health(update));
+                if changed == Some(true) { w.drafts.announce(); }
+                if changed.is_some() { let _ = input.get_mut().write_all(&[0]).await; }
             }
             break;
         }

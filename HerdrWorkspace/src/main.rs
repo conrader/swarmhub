@@ -1298,6 +1298,8 @@ struct AgentView<'a> {
     #[serde(flatten)]
     terminal: &'a core::Terminal,
     opencode_api: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    codex_health: Vec<codex_agent::stream::health::Health>,
     /// Set for a helper: the agent that started it (`helpers`).
     #[serde(skip_serializing_if = "Option::is_none")]
     parent: Option<helpers::ParentRef>,
@@ -1335,6 +1337,7 @@ impl<'a> AgentView<'a> {
                 .then(|| bot_agent_settings::delivery(w, terminal, Some(&hello.core.id), None).ok().flatten())
                 .flatten(),
             opencode_api: terminal.uses_opencode_api(),
+            codex_health: terminal.launch_key().map(|key| w.drafts.codex_health(key)).unwrap_or_default(),
             bot: terminal.launch_key().and_then(|key| match bots::of_launch(&*history.db().ok()?, key) {
                 Ok(bots::Who::Bot(bot)) => Some(bot.id),
                 _ => None,
@@ -3295,7 +3298,7 @@ mod steer_turn_tests {
         net::UnixListener,
     };
 
-    fn test_workspace(socket: PathBuf, history: History) -> Workspace {
+    pub(super) fn test_workspace(socket: PathBuf, history: History) -> Workspace {
         Workspace {
             core: Core(socket),
             worker_core: None,
@@ -3316,7 +3319,7 @@ mod steer_turn_tests {
         }
     }
 
-    fn spawn_mock_core(
+    pub(super) fn spawn_mock_core(
         socket: &std::path::Path,
         agent: serde_json::Value,
     ) -> (Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {

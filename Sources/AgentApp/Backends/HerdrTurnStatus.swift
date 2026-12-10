@@ -12,6 +12,8 @@ enum HerdrTurnStatus: Equatable, Sendable {
     case reconnecting
     case personQueued, personSent
     case runtimeReconnecting(program: String?, detail: String?)
+    case runtimeRecovered
+    case runtimeFailed(connection: Bool)
     case waitingForIdle
     /// The agent program is starting: this turn launched it, or it was started ahead of time and is not ready yet.
     case starting(program: String?)
@@ -53,6 +55,8 @@ enum HerdrTurnStatus: Equatable, Sendable {
         let (name, program): (String, String?) = switch self {
         case .waitingForIdle: ("waitingForIdle", nil)
         case .reconnecting: ("reconnecting", nil)
+        case .runtimeRecovered: ("runtimeRecovered", nil)
+        case .runtimeFailed(let connection): (connection ? "providerConnectionFailed" : "providerTurnFailed", nil)
         case .personQueued: ("personQueued", nil)
         case .personSent: ("personSent", nil)
         case .runtimeReconnecting(let program, _): ("runtimeReconnecting", program)
@@ -78,6 +82,9 @@ enum HerdrTurnStatus: Equatable, Sendable {
         switch parts.first.map(String.init) {
         case "waitingForIdle": self = .waitingForIdle
         case "reconnecting": self = .reconnecting
+        case "runtimeRecovered": self = .runtimeRecovered
+        case "providerConnectionFailed": self = .runtimeFailed(connection: true)
+        case "providerTurnFailed": self = .runtimeFailed(connection: false)
         case "personQueued": self = .personQueued
         case "personSent": self = .personSent
         case "sending": self = .sending
@@ -103,6 +110,9 @@ enum HerdrTurnStatus: Equatable, Sendable {
         switch self {
         case .waitingForIdle: "Waiting for the current workspace task to finish…"
         case .reconnecting: "Reconnecting to the workspace…"
+        case .runtimeRecovered: "Codex resumed responding."
+        case .runtimeFailed(true): "Codex reported a provider connection failure."
+        case .runtimeFailed(false): "Codex ended the turn with an error. Provider connection status is unknown."
         case .personQueued: "Queued on the workspace"
         case .personSent: "Sent to the agent"
         case .runtimeReconnecting(let program, _): "\(program ?? "The agent") reported that it is reconnecting."
@@ -133,7 +143,7 @@ enum HerdrTurnStatus: Equatable, Sendable {
     /// reading, unless the agent program is still starting, waits at a prompt in its terminal, or reported an error.
     static func duringHandoff(_ status: HerdrTurnStatus) -> HerdrTurnStatus {
         switch status {
-        case .starting, .blocked, .failing, .waitingForIdle, .reconnecting, .personQueued, .personSent, .runtimeReconnecting: return status
+        case .starting, .blocked, .failing, .waitingForIdle, .reconnecting, .personQueued, .personSent, .runtimeReconnecting, .runtimeRecovered, .runtimeFailed: return status
         case .sending, .delivered, .working, .finishing, .summarising, .readingHistory: return .readingHistory
         }
     }
@@ -143,6 +153,18 @@ enum HerdrTurnStatus: Equatable, Sendable {
     var needsPerson: Bool { if case .blocked = self { true } else { false } }
 
     var isFailing: Bool { if case .failing = self { true } else { false } }
+
+    var isCodexHealth: Bool {
+        switch self {
+        case .runtimeRecovered, .runtimeFailed, .runtimeReconnecting(program: "Codex", detail: _): true
+        default: false
+        }
+    }
+
+    var providerFailure: HerdrClient.Failure? {
+        if case .runtimeFailed = self { return .agentError(line) }
+        return nil
+    }
 
     static func reportedReconnect(state: String?, program: String?, detail: String?) -> Self? {
         let signal = cleanDetail(detail)
@@ -157,11 +179,12 @@ enum HerdrTurnStatus: Equatable, Sendable {
     /// work in this turn (it said "working", ran a tool, or wrote text). `starting`: this turn started the agent, or
     /// found it still starting. An agent that is "done" or "idle" before it began has not taken the message yet.
     static func of(agentState state: String, program: String?, detail: String? = nil, began: Bool, starting: Bool) -> HerdrTurnStatus {
-        if let reconnecting = reportedReconnect(state: state, program: program, detail: detail) { return reconnecting }
+        let codex = program?.lowercased() == "codex"
+        if !codex, let reconnecting = reportedReconnect(state: state, program: program, detail: detail) { return reconnecting }
         return switch state {
         case "working": .working(program: program)
         case "blocked": .blocked(program: program)
-        case "error": .failing(program: program, detail: Self.cleanDetail(detail))
+        case "error": .failing(program: program, detail: codex ? nil : Self.cleanDetail(detail))
         case "done", "idle": began ? .finishing : (starting ? .starting(program: program) : .delivered(program: program))
         default: began ? .working(program: program) : (starting ? .starting(program: program) : .delivered(program: program))
         }
