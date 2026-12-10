@@ -1207,8 +1207,10 @@ struct HerdrClient: Sendable {
                     deliveryStatus = .personQueued
                 case .sent:
                     deliveryStatus = .personSent
-                    if sentAt == nil { status(.personSent) }
-                    sentAt = sentAt ?? clock.now
+                    if sentAt == nil {
+                        sentAt = clock.now
+                        if reconnectDeadline == nil { status(.personSent) }
+                    }
                 case .answered(let reply, _):
                     status(.personSent)
                     return reply

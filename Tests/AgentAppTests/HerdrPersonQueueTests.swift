@@ -48,8 +48,12 @@ import Testing
         #expect(MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "POST" }.count == 1)
     }
 
-    @Test(arguments: [false, true])
-    func queuedReceiptRemainsReadableDuringWorkspaceOutage(replySaved: Bool) async throws {
+    enum OutageReceipt: CaseIterable {
+        case waiting, sent, answered
+    }
+
+    @Test(arguments: OutageReceipt.allCases)
+    func queuedReceiptRemainsReadableDuringWorkspaceOutage(receipt: OutageReceipt) async throws {
         let workspaceReads = AwaitableLog<String>()
         let historyReads = AwaitableLog<String>()
         let (host, session) = MockHTTPProtocol.serve { request in
@@ -59,8 +63,10 @@ import Testing
                 return (503, ["error": "Workspace health unavailable"])
             case "/api/history/c/t7/9":
                 historyReads.append("history")
-                let answered = (replySaved && historyReads.all.count >= 2) || workspaceReads.all.count >= 4
-                let task: [String: Any] = ["id": 25, "kind": "task", "state": answered ? "sent" : "pending"]
+                let afterWorkspaceFailure = !workspaceReads.all.isEmpty
+                let sent = afterWorkspaceFailure && receipt != .waiting
+                let answered = afterWorkspaceFailure && receipt == .answered
+                let task: [String: Any] = ["id": 25, "kind": "task", "state": sent ? "sent" : "pending"]
                 let reply: [String: Any] = ["id": 27, "kind": "reply", "reply_to_id": 25, "text": "Follow-up answered"]
                 return (200, ["items": answered ? [task, reply] : [task]])
             default: return (404, [:])
@@ -73,7 +79,7 @@ import Testing
         let turn = HerdrClient.Turn(core: "c", address: "t7", createdMs: 9, after: 24,
                                   launched: false, personQueued: true, taskID: 25)
         let statuses = AwaitableLog<HerdrTurnStatus>()
-        if replySaved {
+        if receipt == .answered {
             let reply = try await client.reply(to: turn, status: statuses.append)
             #expect(reply == "Follow-up answered")
             #expect(statuses.all == [.reconnecting, .personSent])
