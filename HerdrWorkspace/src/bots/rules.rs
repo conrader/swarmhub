@@ -1304,9 +1304,11 @@ impl WorkOutcome {
     pub(crate) fn classify(text: &str, declined: bool, rescued: bool) -> Option<Self> {
         let lower = text.to_ascii_lowercase();
         let has = |phrases: &[&str]| phrases.iter().any(|phrase| lower.contains(phrase));
-        let receipt = lower.lines().any(|line| line.trim_start().strip_prefix("verified:")
-            .is_some_and(|evidence| !evidence.trim().is_empty()));
-        let verified = !declined && receipt && !has(&["blocked:", "not verified", "verification failed"]);
+        let verified = !declined
+            && !has(&["blocked:", "not verified", "verification failed"])
+            && lower.lines().any(|line| {
+                line.trim_start().strip_prefix("verified:").is_some_and(Self::positive_receipt)
+            });
         let status = lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| matches!(part, "401" | "403"));
         if (status && !verified) || has(&["authentication_required", "no access", "cannot retrieve", "please log in", "access denied"]) {
             Some(Self::BlockedAccess)
@@ -1319,6 +1321,49 @@ impl WorkOutcome {
         } else {
             None
         }
+    }
+
+    fn positive_receipt(evidence: &str) -> bool {
+        let words: Vec<_> = evidence.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty()).collect();
+        let mut positive = false;
+        for (index, &word) in words.iter().enumerate() {
+            let previous = index.checked_sub(1).map(|i| words[i]);
+            match word {
+                "fail" | "failed" | "failing" | "failure" | "failures" | "error" | "errors" => {
+                    if !matches!(previous, Some("0" | "no" | "zero")) {
+                        return false;
+                    }
+                }
+                "unable" | "cannot" | "couldn" | "not" | "unsuccessful" => return false,
+                "pass" | "passed" => {
+                    if matches!(previous, Some("0" | "no" | "zero"))
+                        || (matches!(previous, Some("test" | "tests" | "checks"))
+                            && index >= 2 && matches!(words[index - 2], "0" | "no" | "zero"))
+                    {
+                        return false;
+                    }
+                    positive = true;
+                }
+                "ok" | "success" | "successful" | "successfully" | "matches" | "matched" => {
+                    positive = true;
+                }
+                "reports" | "reported" | "shows" | "showed" | "confirmed" => {
+                    positive |= index + 1 < words.len();
+                }
+                _ => {}
+            }
+        }
+        positive || evidence.contains("as expected") || words.iter().enumerate().any(|(index, &word)| {
+            if word != "returned" {
+                return false;
+            }
+            match &words[index + 1..] {
+                ["http", "401" | "403", ..] => true,
+                ["http", status, ..] | [status, ..] => matches!(status.parse::<u16>(), Ok(200..=299)),
+                [] => false,
+            }
+        })
     }
 
     pub(crate) fn record_work(self, ctx: &Ctx<'_>, work: i64) -> rusqlite::Result<()> {
@@ -3006,6 +3051,26 @@ mod tests {
         for blocked in ["Request returned 401", "Request returned 403", "Verified: verification failed with 403"] {
             assert_eq!(WorkOutcome::classify(blocked, false, false), Some(BlockedAccess));
         }
+    }
+
+    #[test]
+    fn failed_verification_receipts_do_not_complete_work() {
+        for receipt in [
+            "Verified: 3 tests failed",
+            "Verified: 5 passed, 1 error",
+            "Verified: unable to check",
+            "Verified: tests not verified",
+            "Verified: 0 passed",
+            "Verified: 0 tests passed",
+            "Verified: failed tests",
+            "Verified: ran the tests",
+        ] {
+            assert_eq!(WorkOutcome::classify(receipt, false, false), None, "{receipt}");
+        }
+        assert_eq!(
+            WorkOutcome::classify("Verified: 3 passed, 0 failed", false, false),
+            Some(WorkOutcome::CompletedVerified),
+        );
     }
 
     #[test]

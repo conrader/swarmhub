@@ -1481,6 +1481,18 @@ pub(crate) fn migrate(
                 sql.push('\n');
             }
             db.execute_batch(&sql)?;
+        } else if target == 142 {
+            let has_recent_hops: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bot_work_breaker') WHERE name = 'recent_hops_json')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_recent_hops {
+                // The column, pair ledger and backfill were committed together.
+                db.pragma_update(None, "user_version", 142)?;
+            } else {
+                db.execute_batch(script)?;
+            }
         } else {
             db.execute_batch(script)?;
         }
@@ -2119,6 +2131,37 @@ mod tests {
         assert_eq!(state, (0, "[]".into(), "{}".into(), 0, 0, "closed".into()));
         let rows: i64 = db.query_row("SELECT count(*) FROM bot_circuit_breaker_shadow_log", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn migrations_replay_142_without_rebuilding_live_breaker_state() {
+        let db = Connection::open_in_memory().unwrap();
+        for script in migrations().iter().take(142) {
+            db.execute_batch(script).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO bot_work(id,started_by,owner,origin,chain,started_ms)
+             VALUES(1,'a','a','none','[]',0);
+             INSERT INTO bot_messages(work,kind,sender,receiver,text,state,sent_ms)
+             VALUES(1,'ask','a','b','check','open',1);
+             INSERT INTO bot_work_breaker(work_id,hop_count,recent_hops_json,updated_ms)
+             VALUES(1,7,'[9,8,7,6]',10);
+             INSERT INTO bot_work_breaker_pairs(work_id,first_bot,second_bot,forward,reverse)
+             VALUES(1,'a','b',4,3);
+             PRAGMA user_version=140;",
+        ).unwrap();
+
+        migrate(&db, None).unwrap();
+
+        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0)).unwrap(), latest_version());
+        let state = db.query_row(
+            "SELECT hop_count,recent_hops_json,updated_ms,forward,reverse
+             FROM bot_work_breaker JOIN bot_work_breaker_pairs USING(work_id) WHERE work_id=1",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)),
+        ).unwrap();
+        assert_eq!(state, (7, "[9,8,7,6]".into(), 10, 4, 3));
     }
 
     #[test]

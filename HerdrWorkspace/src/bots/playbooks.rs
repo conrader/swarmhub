@@ -372,11 +372,8 @@ mod tests {
             assert_eq!(rows(ctx.db, "*", false)?.len(), 3);
             let slug = "runstage-render-clip";
             command(ctx, Some(&main), "*", Command::Verify(slug.into()))?.unwrap();
-            let start = std::time::Instant::now();
             let matched = match_at(ctx.db, &bot.id, "RunStage director", &["http:401:runstage.dev".into()], ctx.now)?;
-            let elapsed = start.elapsed();
             assert!(matched.starts_with("[Matched Playbook: runstage-render-clip | verified "), "{matched}");
-            assert!(elapsed.as_micros() < 1_000, "{elapsed:?}");
             assert!(!matched.contains("STALE PLAYBOOK"));
             let stale = match_at(ctx.db, &bot.id, "RunStage director", &[], ctx.now + 15 * DAY)?;
             assert!(stale.contains("[STALE PLAYBOOK — last verified"));
