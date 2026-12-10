@@ -127,8 +127,8 @@ struct PooledChatView: View {
         let _ = selection.show(rows: shown, order: queue.order, conversation: bot.id, revision: bot.historyRevision, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: botName) }
         let actions = transcriptActions
         let chatViewport = viewport
-        let _ = (selection.onChatKey = { [weak selection] event, window in
-            guard let selection, terminal == nil else { return false }
+        let _ = (selection.onChatKey = { [weak selection, terminal = $terminal] event, window in
+            guard let selection, terminal.wrappedValue == nil else { return false }
             return actions.handleKey(event, window: window, selection: selection, viewport: chatViewport)
         })
         let _ = selection.configureQuote(in: bot.id, store: store, enabled: !bot.isReadOnlyArchive)
