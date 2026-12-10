@@ -537,3 +537,40 @@ private let listingJSON = """
     #expect(elapsed(1000, nil, nil, nil) == nil)
     #expect(elapsed(2400, nil, nil, 2300) == nil)
 }
+
+@Test func helperPolicyReviewerCanBeSetAndClearedOnSupportingServers() throws {
+    let settings = try decoded(HerdrHelperSettings.self, #"{"supports_review":true,"policy":null}"#)
+    var draft = HerdrHelperPolicyDraft(settings)
+    #expect(settings.supportsReview == true && draft.supportsReview)
+    #expect(draft.policy.body["review"] is NSNull)
+
+    draft.setReviewTemplate("codex", offered: [])
+    #expect(draft.problem == "Choose a model for the reviewer after helper.")
+    let offered = [HerdrClient.Template.Model(id: "gpt-5.4", label: nil),
+                   HerdrClient.Template.Model(id: "gpt-5.3-codex", label: nil)]
+    draft.setReviewTemplate("codex", offered: offered)
+    #expect(draft.review?.model == "gpt-5.4")
+    draft.setReviewModel("gpt-5.3-codex")
+    draft.setReviewTemplate("codex", offered: offered)
+    #expect(draft.problem == nil)
+    #expect(draft.policy.body["review"] as? [String: String] == ["template": "codex", "model": "gpt-5.3-codex"])
+
+    draft.setReviewTemplate("", offered: [])
+    #expect(draft.review == nil && draft.problem == nil)
+    #expect(draft.policy.body["review"] is NSNull)
+}
+
+@Test func helperPolicySendsReviewOnlyWhenSupported() throws {
+    let older = try decoded(HerdrHelperSettings.self, #"{"policy":{"max_running":1,"stop_after_seconds":60,"difficulties":{}}}"#)
+    let oldDraft = HerdrHelperPolicyDraft(older)
+    #expect(older.supportsReview == nil && !oldDraft.supportsReview)
+    #expect(oldDraft.policy.body["review"] == nil)
+
+    let withPin = try decoded(HerdrHelperSettings.self, #"{"policy":{"max_running":1,"stop_after_seconds":60,"difficulties":{},"review":{"template":"claude","model":"sonnet"}}}"#)
+    var pinnedDraft = HerdrHelperPolicyDraft(withPin)
+    #expect(withPin.supportsReview == nil && pinnedDraft.supportsReview)
+    #expect(pinnedDraft.review == .init(template: "claude", model: "sonnet"))
+    #expect(pinnedDraft.policy.body["review"] as? [String: String] == ["template": "claude", "model": "sonnet"])
+    pinnedDraft.setReviewTemplate("", offered: [])
+    #expect(pinnedDraft.policy.body["review"] is NSNull)
+}

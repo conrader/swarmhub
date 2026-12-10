@@ -25,6 +25,9 @@ private struct HerdrHelperModelSectionBody: View {
     @State private var saved: HerdrClient.BotAgentSettings?
     @State private var program = ""
     @State private var model = ""
+    @State private var reviewProgram = ""
+    @State private var reviewModel = ""
+    @State private var reviewProblem = ""
     @State private var approvalTemplates: [HerdrClient.Template] = []
     @State private var editingControls = false
     @State private var saving = false
@@ -35,6 +38,10 @@ private struct HerdrHelperModelSectionBody: View {
 
     private var programs: [HerdrClient.Template] { HerdrHelperPolicyDraft.templates(in: templates) }
     private var draft: HerdrHelperPolicy.Tier? { program.isEmpty ? nil : .init(template: program, model: model) }
+
+    private var reviewDraft: HerdrHelperPolicy.Tier? {
+        reviewProgram.isEmpty ? nil : .init(template: reviewProgram, model: reviewModel)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -68,6 +75,9 @@ private struct HerdrHelperModelSectionBody: View {
                 }
             } else {
                 helperModel
+                if let saved, saved.supportsReviewChoice == true || saved.reviewChoice != nil {
+                    helperReviewer(saved)
+                }
                 approvalSettings
             }
         }.task(id: "\(bot.id)-\(server.id)") { await load() }
@@ -97,6 +107,36 @@ private struct HerdrHelperModelSectionBody: View {
             if !problem.isEmpty {
                 Text(problem).font(.callout).foregroundStyle(.secondary)
                 if saved == nil { Button("Try again") { Task { await load() } } }
+            }
+        }
+    }
+
+    private func helperReviewer(_ saved: HerdrClient.BotAgentSettings) -> some View {
+        SettingBlock(title: "Reviewer after helper", detail: "") {
+            Picker("AI", selection: Binding(get: { reviewProgram }, set: {
+                reviewProgram = $0
+                reviewModel = ""
+                reviewProblem = ""
+            })) {
+                Text("Server settings").tag("")
+                if !reviewProgram.isEmpty && !programs.contains(where: { $0.name == reviewProgram }) {
+                    Text(reviewProgram).tag(reviewProgram)
+                }
+                ForEach(programs, id: \.name) { item in
+                    Text(HerdrProgramName.labels(for: programs)[item.name] ?? item.label).tag(item.name)
+                }
+            }.accessibilityLabel("Helper reviewer AI").tint(Color(nsColor: .secondaryLabelColor)).disabled(saving)
+            if let template = programs.first(where: { $0.name == reviewProgram }) {
+                HelperModelPicker(server: server, template: template, model: $reviewModel, preset: preset == nil ? nil : (template.models ?? []),
+                                  accessibilityName: "Helper reviewer model")
+                    .id("\(server.id)-\(reviewProgram)").disabled(saving)
+            }
+            if reviewDraft != saved.reviewChoice {
+                Button(saving ? "Saving…" : "Save reviewer model") { Task { await saveHelperReviewer() } }
+                    .disabled(saving || (!reviewProgram.isEmpty && reviewModel.isEmpty))
+            }
+            if !reviewProblem.isEmpty {
+                Text(reviewProblem).font(.callout).foregroundStyle(.secondary)
             }
         }
     }
@@ -200,6 +240,7 @@ private struct HerdrHelperModelSectionBody: View {
     private func load() async {
         problem = ""
         approvalTemplates = []
+        reviewProblem = ""
         do {
             let result: HerdrClient.BotAgentSettings
             if let preset { result = preset }
@@ -211,6 +252,8 @@ private struct HerdrHelperModelSectionBody: View {
             saved = result
             program = result.choice?.template ?? ""
             model = result.choice?.model ?? ""
+            reviewProgram = result.reviewChoice?.template ?? ""
+            reviewModel = result.reviewChoice?.model ?? ""
         } catch is CancellationError { return } catch HerdrClient.Failure.http(404, _) {
             problem = "Update this server’s SwarmHub workspace to choose a coding model and use Auto mode."
         } catch { problem = error.localizedDescription }
@@ -224,6 +267,18 @@ private struct HerdrHelperModelSectionBody: View {
             saved = try await store.herdrClient(for: server).setHelperModel(draft, for: bot.id, existingAgents: store.herdrExistingAgentNames(for: bot))
             problem = ""
         } catch { problem = error.localizedDescription }
+    }
+
+    private func saveHelperReviewer() async {
+        guard !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            saved = try await store.herdrClient(for: server).setHelperReviewModel(
+                reviewDraft, for: bot.id, existingAgents: store.herdrExistingAgentNames(for: bot)
+            )
+            reviewProblem = ""
+        } catch { reviewProblem = error.localizedDescription }
     }
 
     private func setReviewer(_ model: String) async {
@@ -295,10 +350,11 @@ private struct HelperModelPicker: View {
     let template: HerdrClient.Template
     @Binding var model: String
     var preset: [HerdrClient.Template.Model]? = nil
+    var accessibilityName = "Helper model"
 
     var body: some View {
         StoreAware { relay in
-            HelperModelPickerBody(store: relay.store, server: server, template: template, model: $model, preset: preset)
+            HelperModelPickerBody(store: relay.store, server: server, template: template, model: $model, preset: preset, accessibilityName: accessibilityName)
         }
     }
 }
@@ -309,6 +365,7 @@ private struct HelperModelPickerBody: View {
     let template: HerdrClient.Template
     @Binding var model: String
     var preset: [HerdrClient.Template.Model]? = nil
+    let accessibilityName: String
     @State private var models: [HerdrClient.Template.Model] = []
     @State private var problem = ""
 
@@ -317,7 +374,7 @@ private struct HelperModelPickerBody: View {
             Text("Choose a model").tag("")
             if !model.isEmpty && !models.contains(where: { $0.id == model }) { Text(model).tag(model) }
             ForEach(models, id: \.id) { Text(HerdrAgentReading.name($0)).tag($0.id) }
-        }.accessibilityLabel("Helper model").tint(Color(nsColor: .secondaryLabelColor))
+        }.accessibilityLabel(accessibilityName).tint(Color(nsColor: .secondaryLabelColor))
         .task(id: "\(server.id)-\(template.name)") { await load() }
         if !problem.isEmpty {
             Text(problem).font(.callout).foregroundStyle(.secondary)

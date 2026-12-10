@@ -326,14 +326,19 @@ struct HerdrHelperPolicy: Decodable, Sendable, Equatable {
     var stopUnansweredAfterSeconds: Int? = nil
     var difficulties: [String: Tier]
     var review: Tier? = nil
+    var sendReview = false
+
+    private enum CodingKeys: String, CodingKey {
+        case maxRunning, stopAfterSeconds, stopUnansweredAfterSeconds, difficulties, review
+    }
 
     /// The `POST` body, in the bridge's own field names.
     var body: [String: Any] {
         var body: [String: Any] = ["max_running": maxRunning, "stop_after_seconds": stopAfterSeconds,
                                    "difficulties": difficulties.mapValues { ["template": $0.template, "model": $0.model] }]
         body["stop_unanswered_after_seconds"] = stopUnansweredAfterSeconds
-        if let review {
-            body["review"] = ["template": review.template, "model": review.model]
+        if sendReview {
+            body["review"] = review.map { ["template": $0.template, "model": $0.model] as Any } ?? NSNull()
         }
         return body
     }
@@ -347,6 +352,7 @@ struct HerdrHelperSettings: Decodable, Sendable, Equatable {
     var policy: HerdrHelperPolicy? = nil
     var problem: String? = nil
     var bounds: Bounds? = nil
+    var supportsReview: Bool? = nil
 }
 
 extension HerdrClient {
@@ -362,6 +368,8 @@ extension HerdrClient {
 struct HerdrHelperPolicyDraft: Equatable, Sendable {
     /// Per difficulty; a difficulty with no template is not allowed.
     var tiers: [String: HerdrHelperPolicy.Tier] = [:]
+    var review: HerdrHelperPolicy.Tier? = nil
+    var supportsReview = false
     var maxRunning = 6
     var stopAfterSeconds = 60
     /// How long a helper may go without answering; nil when the server has no such setting (an older workspace).
@@ -373,6 +381,8 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
     init() {}
 
     init(_ settings: HerdrHelperSettings) {
+        review = settings.policy?.review
+        supportsReview = settings.supportsReview == true || review != nil
         if let range = settings.bounds?.maxRunning, range.min <= range.max { runningRange = range.min...range.max }
         if let range = settings.bounds?.stopAfterSeconds, range.min <= range.max { stopAfterRange = range.min...range.max }
         stopAfterSeconds = settings.policy?.stopAfterSeconds ?? settings.bounds?.stopAfterSeconds?.default ?? stopAfterSeconds
@@ -387,12 +397,16 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
 
     var policy: HerdrHelperPolicy {
         HerdrHelperPolicy(maxRunning: maxRunning, stopAfterSeconds: stopAfterSeconds, stopUnansweredAfterSeconds: stopUnansweredSeconds,
-                          difficulties: tiers.filter { !$0.value.template.isEmpty && !$0.value.model.isEmpty })
+                          difficulties: tiers.filter { !$0.value.template.isEmpty && !$0.value.model.isEmpty },
+                          review: review, sendReview: supportsReview)
     }
 
     /// A difficulty with a template but no model yet cannot be saved.
     var problem: String? {
-        HerdrHelperNote.difficulties.first { tiers[$0].map { !$0.template.isEmpty && $0.model.isEmpty } == true }.map { "Choose a model for \($0) helpers." }
+        if supportsReview, let review, !review.template.isEmpty, review.model.isEmpty {
+            return "Choose a model for the reviewer after helper."
+        }
+        return HerdrHelperNote.difficulties.first { tiers[$0].map { !$0.template.isEmpty && $0.model.isEmpty } == true }.map { "Choose a model for \($0) helpers." }
     }
 
     /// Chooses the template for a difficulty ("" turns the difficulty off). The model becomes the first one the server
@@ -401,6 +415,16 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
         guard !template.isEmpty else { tiers[difficulty] = nil; return }
         let current = tiers[difficulty]?.model ?? ""
         tiers[difficulty] = .init(template: template, model: offered.contains { $0.id == current } ? current : offered.first?.id ?? "")
+    }
+
+    mutating func setReviewTemplate(_ template: String, offered: [HerdrClient.Template.Model]) {
+        guard !template.isEmpty else { review = nil; return }
+        let current = review?.model ?? ""
+        review = .init(template: template, model: offered.contains { $0.id == current } ? current : offered.first?.id ?? "")
+    }
+
+    mutating func setReviewModel(_ model: String) {
+        review?.model = model
     }
 
     /// The templates a helper can run on: usable ones that start their agent on a chosen model.
@@ -437,6 +461,8 @@ extension HerdrClient {
         }
         let choice: HerdrHelperPolicy.Tier?
         let autoMode: Bool
+        var reviewChoice: HerdrHelperPolicy.Tier? = nil
+        var supportsReviewChoice: Bool? = nil
         struct ReviewedRole: Codable, Hashable, Sendable {
             let bot, template, program, core, commandSha256: String
         }
@@ -473,6 +499,11 @@ extension HerdrClient {
         let choice: Any = tier.map { ["template": $0.template, "model": $0.model] as Any } ?? NSNull()
         return try await post("/api/bot-agent-settings/\(bot.uuidString.lowercased())", ["choice": choice, "existing_agents": existingAgents])
     }
+    func setHelperReviewModel(_ tier: HerdrHelperPolicy.Tier?, for bot: UUID, existingAgents: [String]) async throws -> BotAgentSettings {
+        let choice: Any = tier.map { ["template": $0.template, "model": $0.model] as Any } ?? NSNull()
+        return try await post("/api/bot-agent-settings/\(bot.uuidString.lowercased())", ["review_choice": choice, "existing_agents": existingAgents])
+    }
+
     func setCommandReviewer(_ model: String, for bot: UUID, existingAgents: [String]) async throws -> BotAgentSettings {
         try await post("/api/bot-agent-settings/\(bot.uuidString.lowercased())", model.hasPrefix("bot:") ? ["reviewer_bot_id": String(model.dropFirst(4)), "existing_agents": existingAgents] : ["command_reviewer": model, "existing_agents": existingAgents])
     }

@@ -29,6 +29,7 @@ struct Shown {
     /// Why helpers cannot start as things are, in words for the workspace's owner.
     problem: Option<String>,
     bounds: Value,
+    supports_review: bool,
 }
 
 pub(super) fn routes() -> Router<Workspace> {
@@ -37,6 +38,13 @@ pub(super) fn routes() -> Router<Workspace> {
 
 /// The first choice in `policy` that could not be started now, in words for the workspace's owner.
 async fn unfit(w: &Workspace, policy: &Policy) -> Result<Option<String>, Failure> {
+    if let Some(problem) = policy
+        .review
+        .as_ref()
+        .and_then(|tier| super::review_model_problem(&tier.model))
+    {
+        return Ok(Some(problem.into()));
+    }
     let templates = w.core.templates().await?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
     Ok(policy
@@ -70,6 +78,7 @@ async fn shown(w: &Workspace) -> Shown {
     Shown {
         policy,
         problem,
+        supports_review: true,
         bounds: json!({
             "max_running": {"min": 0, "max": MAX_RUNNING, "default": DEFAULT_ON_DEMAND_MAX_RUNNING},
             "stop_after_seconds": {
@@ -209,9 +218,11 @@ mod tests {
         let shown_json = serde_json::to_value(Shown {
             policy: Some(saved),
             problem: None,
+            supports_review: true,
             bounds: json!({}),
         })
         .unwrap();
+        assert_eq!(shown_json["supports_review"], true);
         assert_eq!(
             shown_json["policy"]["review"],
             json!({"template": "swarmhub-antigravity", "model": "gemini-4-neon-medium"})

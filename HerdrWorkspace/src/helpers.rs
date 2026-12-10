@@ -1447,6 +1447,23 @@ fn is_opus_model(model: &str) -> bool {
     bare == "opus" || bare.starts_with("opus-") || bare.contains("claude-opus") || bare.contains("-opus")
 }
 
+pub(crate) fn review_model_problem(model: &str) -> Option<&'static str> {
+    if is_opus_model(model) {
+        Some("Choose a reviewer model other than Claude Opus.")
+    } else if crate::runtimes::is_banned_model(model) {
+        Some("This model is banned for review helpers. Choose a different reviewer model.")
+    } else {
+        None
+    }
+}
+
+fn pinned_review<'a>(
+    settings: &'a crate::bot_agent_settings::Settings,
+    policy: Option<&'a Policy>,
+) -> Option<&'a Tier> {
+    settings.review_choice.as_ref().or_else(|| policy.and_then(|p| p.review.as_ref()))
+}
+
 /// Whether `tier` spends Antigravity's Claude quota bucket.
 fn is_antigravity_claude(
     tier: &Tier,
@@ -1863,7 +1880,7 @@ async fn start(
             template: m.template.clone(),
             model: m.model.clone(),
         }));
-        let pinned_review = loaded_policy.as_ref().and_then(|p| p.review.as_ref());
+        let pinned_review = pinned_review(&settings, loaded_policy.as_ref());
         let needs_ag_discovery = ag_claude_tight
             && !review_every_tool
             && (allowed.iter().any(|t| is_antigravity_claude(t, &templates, &catalog))
@@ -2426,7 +2443,7 @@ async fn spawn_one_chained_review(
         template: m.template.clone(),
         model: m.model.clone(),
     }));
-    let pinned_review = loaded_policy.as_ref().and_then(|p| p.review.as_ref());
+    let pinned_review = pinned_review(&settings, loaded_policy.as_ref());
     let reviewer = review_tier_with_policy(
         pinned_review,
         author.as_deref(),
@@ -4102,7 +4119,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_chained_reviews_launches_cross_provider_review_in_worktree_without_waking_parent() {
+    async fn explicit_and_chained_reviews_automatically_choose_another_provider() {
+        check_explicit_and_chained_review_selection(None, None, "codex", "gpt-5.4").await;
+    }
+
+    #[tokio::test]
+    async fn explicit_and_chained_reviews_use_the_server_pin_without_a_bot_override() {
+        check_explicit_and_chained_review_selection(None, Some("sonnet"), "claude", "sonnet").await;
+    }
+
+    #[tokio::test]
+    async fn explicit_and_chained_reviews_prefer_the_bot_override_to_the_server_pin() {
+        check_explicit_and_chained_review_selection(Some("haiku"), Some("sonnet"), "claude", "haiku").await;
+    }
+
+    async fn check_explicit_and_chained_review_selection(
+        bot_pin: Option<&str>, server_pin: Option<&str>, expected_template: &str, expected_model: &str,
+    ) {
         use std::sync::{Arc, Mutex};
         use tokio::{
             io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -4114,7 +4147,7 @@ mod tests {
         let parent_key = crate::bots::testing::session(&history, "Jarvis", "t1");
 
         // Configure policy with Claude (author) and Codex (cross-provider reviewer).
-        let policy: Policy = serde_json::from_value(serde_json::json!({
+        let mut policy: Policy = serde_json::from_value(serde_json::json!({
             "max_running": 1,
             "stop_after_seconds": 120,
             "stop_unanswered_after_seconds": 1800,
@@ -4126,7 +4159,23 @@ mod tests {
             },
         }))
         .unwrap();
+        policy.review = server_pin.map(|model| Tier { template: "claude".into(), model: model.into() });
         policy.save(history.file()).unwrap();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE journal SET parent_bot_id=?1, launch_template='claude',
+                 launch_runtime='{\"model\":\"claude-sonnet-4-6\"}' WHERE launch_key=?2",
+                params![bot.id, parent_key],
+            ).unwrap();
+            if let Some(model) = bot_pin {
+                db.execute(
+                    "INSERT INTO bot_agent_settings(bot,helper_review_template,helper_review_model)
+                     VALUES(?1,'claude',?2)",
+                    params![bot.id, model],
+                ).unwrap();
+            }
+        }
 
         // Create a real temp repo with commits on the helper's branch and its worktree dir.
         let repo = scratch.path().join("repo");
@@ -4187,9 +4236,16 @@ mod tests {
         let socket = scratch.path().join("chain-review-core.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let launches_srv = launches.clone();
+        let parent = serde_json::json!({
+            "address": "t1", "created_ms": 42, "name": bot.agent_name, "state": "live",
+            "template": "claude",
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": parent_key}
+        });
+        let rpc_parent = parent.clone();
         let server = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let launches = launches_srv.clone();
+                let parent = rpc_parent.clone();
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
                     let mut lines = BufReader::new(reader).lines();
@@ -4198,6 +4254,12 @@ mod tests {
                         let id = req["id"].clone();
                         let method = req["method"].as_str().unwrap_or("");
                         let result = match method {
+                            "hello" => serde_json::json!({
+                                "generation": 1, "version": "test", "core": {"id": "core"},
+                                "methods": ["templates.list", "terminal.get", "terminal.list", "terminal.run",
+                                            "terminal.read", "terminal.send", "terminal.interrupt", "terminal.kill"]
+                            }),
+                            "terminal.list" => serde_json::json!({"terminals": [parent]}),
                             "templates.list" => serde_json::json!({
                                 "templates": [
                                     {"name": "claude", "command": "/usr/bin/swarmhub-herdr run-claude", "description": "Claude"},
@@ -4245,16 +4307,28 @@ mod tests {
             token: "test-token".into(),
         };
 
+        let (_, explicit) = start(
+            &w,
+            parent_key.clone(),
+            ("easy", Some("explicit".into()), "main".into(), Some(wt_path.to_str().unwrap().into()), None, None, None),
+            Some(("fixture diff".into(), "fixture fingerprint".into())),
+            true,
+        ).await.unwrap();
+        let explicit = explicit.unwrap();
+        {
+            let db = history.db().unwrap();
+            let selection: (String, String) = db.query_row(
+                "SELECT template,model FROM helpers WHERE launch=?1 AND is_review=1",
+                [explicit.record], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(selection, (expected_template.into(), expected_model.into()));
+        }
+        // Keep the explicit review's terminal out of the live set for the chain handoff.
+        explicit.cancel(&w);
+
         // Even with max_running = 1 and the finished coding helper still live, 1-for-1 handoff succeeds.
         let agents: Vec<Terminal> = vec![
-            serde_json::from_value(serde_json::json!({
-                "address": "t1",
-                "created_ms": 1,
-                "name": bot.agent_name,
-                "state": "live",
-                "labels": {"swarmhub.launch": parent_key}
-            }))
-            .unwrap(),
+            serde_json::from_value(parent).unwrap(),
             serde_json::from_value(serde_json::json!({
                 "address": "t2",
                 "created_ms": 2,
@@ -4268,10 +4342,10 @@ mod tests {
         spawn_chained_reviews(&w, "core", &agents).await;
         server.abort();
 
-        // Chained review was spawned on Codex (cross-provider vs Claude author) inside the worktree!
+        // The chained review uses the same selection and starts inside the worktree.
         let launched = launches.lock().unwrap();
         assert_eq!(launched.len(), 1, "expected 1 chained review launch");
-        assert_eq!(launched[0]["argv"][0], "codex");
+        assert_eq!(launched[0]["argv"][0], expected_template);
         assert_eq!(launched[0]["cwd"], wt_path.to_string_lossy().as_ref());
 
         // DB state: chain is `running`, review helper has `is_review=1`, followup is wired,
@@ -4287,10 +4361,11 @@ mod tests {
         assert_eq!(state, "running");
         let review_launch = review_launch.expect("review_launch recorded");
         assert!(review_name.is_some());
-        let is_rev: i64 = db
-            .query_row("SELECT is_review FROM helpers WHERE launch=?1", [review_launch], |r| r.get(0))
-            .unwrap();
-        assert_eq!(is_rev, 1);
+        let review: (bool, String) = db.query_row(
+            "SELECT is_review,model FROM helpers WHERE launch=?1",
+            [review_launch], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(review, (true, expected_model.into()));
         let followup_step: String = db
             .query_row(
                 "SELECT instruction FROM helper_followups WHERE launch=?1 AND cancelled=0",

@@ -273,7 +273,7 @@ import Testing
         }
     }
 
-    @Test func emptyAndFailedCatalogCanRetry() async throws {
+    @Test(arguments: [false, true]) func emptyAndFailedCatalogCanRetry(forReviewer: Bool) async throws {
         let attempts = AwaitableLog<String>()
         let fixture = ServerFixture { _ in
             attempts.append("read")
@@ -282,10 +282,15 @@ import Testing
         }
         let template = HerdrClient.Template(name: "fixture", description: nil, error: nil, runtime: nil,
                                             modelAgent: "fixture", discoverModels: true)
-        let policy = HerdrHelperPolicy(maxRunning: 1, stopAfterSeconds: 60, difficulties: ["easy": .init(template: "fixture", model: "")])
+        let tier = HerdrHelperPolicy.Tier(template: "fixture", model: "")
+        let policy = HerdrHelperPolicy(maxRunning: 1, stopAfterSeconds: 60,
+                                       difficulties: forReviewer ? [:] : ["easy": tier],
+                                       review: forReviewer ? tier : nil)
         let loaded = HerdrHelperPolicySection.Loaded(settings: .init(policy: policy), templates: [template], models: ["fixture": []])
         try await withAccessibleBlock(HerdrHelperPolicySection(server: fixture.server, preset: loaded), fixture: fixture) { host in
-            #expect(try await mountedText(host).contains("No models listed"))
+            let initial = try await mountedText(host)
+            #expect(initial.contains("No models listed"))
+            #expect(initial.contains("Reviewer after helper") == forReviewer)
             try await press("Retry models for fixture", in: host)
             #expect(try await mountedText(host).contains("load models"))
             try await press("Retry models for fixture", in: host)

@@ -21,6 +21,8 @@ use sha2::{Digest, Sha256};
 #[derive(Serialize)]
 pub(crate) struct Settings {
     pub choice: Option<Tier>,
+    pub review_choice: Option<Tier>,
+    pub supports_review_choice: bool,
     pub auto_mode: bool,
     pub session_cap_cents: Option<i64>,
     pub document_read_only: bool,
@@ -85,6 +87,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             choice: None,
+            review_choice: None,
+            supports_review_choice: true,
             auto_mode: true,
             session_cap_cents: None,
             document_read_only: false,
@@ -107,6 +111,7 @@ enum Edit {
     Autonomy(AutonomyEdit),
     GuardedAutonomy(GuardedAutonomyEdit),
     Model(ModelEdit),
+    ReviewChoice(ReviewChoiceEdit),
     Auto(AutoEdit),
     SessionCap(SessionCapEdit),
     DocumentReview(DocumentReviewEdit),
@@ -140,6 +145,14 @@ enum AutonomyChange {
 #[serde(deny_unknown_fields)]
 struct ModelEdit {
     choice: serde_json::Value,
+    #[serde(default)]
+    existing_agents: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewChoiceEdit {
+    #[serde(deserialize_with = "Option::deserialize")]
+    review_choice: Option<Tier>,
     #[serde(default)]
     existing_agents: Vec<String>,
 }
@@ -261,12 +274,19 @@ pub(crate) fn routes() -> Router<Workspace> {
 pub(crate) fn for_bot(db: &Connection, id: &str) -> rusqlite::Result<Settings> {
     let mut settings = db
         .query_row(
-            "SELECT helper_template,helper_model,auto_mode,auto_changed_ms,command_reviewer,reviewer_bot_id,review_every_tool,session_cap_cents,document_read_only,autonomy,context_rotation_tokens FROM bot_agent_settings WHERE bot=?1",
+            "SELECT helper_template,helper_model,auto_mode,auto_changed_ms,command_reviewer,reviewer_bot_id,review_every_tool,session_cap_cents,document_read_only,autonomy,context_rotation_tokens,helper_review_template,helper_review_model FROM bot_agent_settings WHERE bot=?1",
             [id],
             |r| {
                 let template: Option<String> = r.get(0)?;
                 let model: Option<String> = r.get(1)?;
+                let review_choice = match (r.get(11)?, r.get(12)?) {
+                    (Some(template), Some(model)) => Some(Tier { template, model }),
+                    (None, None) => None,
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                };
                 Ok(Settings {
+                    review_choice,
+                    supports_review_choice: true,
                     guarded_autonomy: true,
                     autonomy: Autonomy::stored(r.get::<_, Option<String>>(9)?.as_deref()),
                     context_rotation_tokens: r.get(10)?,
@@ -409,6 +429,7 @@ async fn save(
         | Edit::GuardedAutonomy(_)
         | Edit::ContextRotation(_) => &[],
         Edit::Model(e) => &e.existing_agents,
+        Edit::ReviewChoice(e) => &e.existing_agents,
         Edit::Auto(e) => &e.existing_agents,
         Edit::ToolReview(e) => &e.existing_agents,
         Edit::Reviewer(e) => &e.existing_agents,
@@ -442,6 +463,17 @@ async fn save(
                 Failure::Input("This helper AI and model cannot be started on this server.")
             })?;
         }
+    }
+    if let Edit::ReviewChoice(edit) = &body
+        && let Some(tier) = &edit.review_choice
+    {
+        if let Some(problem) = helpers::review_model_problem(&tier.model) {
+            return Err(Failure::Input(problem).into());
+        }
+        let templates = w.core.templates().await?;
+        helpers::fit(&templates, &Catalog::load(w.history.file()), tier).map_err(|_| {
+            Failure::Input("This reviewer AI and model cannot be started on this server.")
+        })?;
     }
     let templates = if let Edit::BotReviewer(edit) = &body {
         if edit.reviewer_bot_id == bot || !bots::valid_id(&edit.reviewer_bot_id) {
@@ -519,6 +551,15 @@ async fn save(
                 "INSERT INTO bot_agent_settings(bot,helper_template,helper_model,auto_mode) VALUES(?1,?2,?3,1)
                  ON CONFLICT(bot) DO UPDATE SET helper_template=excluded.helper_template,helper_model=excluded.helper_model",
                 params![bot, choice.as_ref().map(|c| &c.template), choice.as_ref().map(|c| &c.model)]),
+            Edit::ReviewChoice(edit) => {
+                let (template, model) = edit.review_choice.as_ref()
+                    .map_or((None, None), |tier| (Some(&tier.template), Some(&tier.model)));
+                tx.execute(
+                    "INSERT INTO bot_agent_settings(bot,helper_review_template,helper_review_model,auto_mode) VALUES(?1,?2,?3,1)
+                     ON CONFLICT(bot) DO UPDATE SET helper_review_template=excluded.helper_review_template,helper_review_model=excluded.helper_review_model",
+                    params![bot, template, model],
+                )
+            }
             Edit::Reviewer(edit) => tx.execute(
                 "INSERT INTO bot_agent_settings(bot,command_reviewer,auto_mode) VALUES(?1,?2,1)
                  ON CONFLICT(bot) DO UPDATE SET command_reviewer=excluded.command_reviewer,reviewer_bot_id=NULL",
@@ -712,8 +753,32 @@ mod tests {
         assert!(!for_bot(&db, &id("Infra")).unwrap().auto_mode);
     }
 
+    #[test]
+    fn reviewer_migration_preserves_existing_helper_settings_and_requires_a_pair() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::history::migrate(&db, Some("UTC")).unwrap();
+        db.execute_batch(
+            "ALTER TABLE bot_agent_settings DROP COLUMN helper_review_model;
+             ALTER TABLE bot_agent_settings DROP COLUMN helper_review_template;
+             INSERT INTO bot_agent_settings(bot,helper_template,helper_model) VALUES('bot','codex','gpt-5.4');
+             PRAGMA user_version=136;",
+        ).unwrap();
+        crate::history::migrate(&db, Some("UTC")).unwrap();
+        let row: (String, String, Option<String>, Option<String>) = db.query_row(
+            "SELECT helper_template,helper_model,helper_review_template,helper_review_model FROM bot_agent_settings",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!(row, ("codex".into(), "gpt-5.4".into(), None, None));
+        for column in ["helper_review_template", "helper_review_model"] {
+            assert!(db.execute(&format!("UPDATE bot_agent_settings SET {column}='value'"), []).is_err());
+        }
+    }
+
     #[tokio::test]
-    async fn context_rotation_tokens_round_trip_db_and_api_validation() {
+    async fn bot_settings_and_helper_policy_round_trip_and_validate() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use serde_json::json;
+
         let (scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
         let bot_id = crate::bots::testing::id_of("Jarvis");
 
@@ -735,8 +800,23 @@ mod tests {
                 .is_err()
         );
 
+        let core_socket = scratch.path().join("core.sock");
+        let core_listener = tokio::net::UnixListener::bind(&core_socket).unwrap();
+        let core = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = core_listener.accept().await {
+                let mut line = String::new();
+                BufReader::new(&mut stream).read_line(&mut line).await.unwrap();
+                let call: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(call["method"], "templates.list");
+                let response = json!({
+                    "jsonrpc": "2.0", "id": call["id"],
+                    "result": {"templates": [{"name": "claude", "description": "Claude", "command": "/usr/bin/swarmhub-herdr run-claude"}]}
+                });
+                stream.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+            }
+        });
         let w = Workspace {
-            core: crate::core::Core(scratch.path().join("core.sock")),
+            core: crate::core::Core(core_socket),
             history: history.clone(),
             worker_core: None,
             fleet_policy: Ok(None),
@@ -756,7 +836,7 @@ mod tests {
         let sock = scratch.path().join("settings-api.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let server = tokio::spawn(async move {
-            axum::serve(listener, routes().with_state(w)).await.unwrap();
+            axum::serve(listener, helpers::routes().with_state(w)).await.unwrap();
         });
         let client = reqwest::Client::builder()
             .unix_socket(sock)
@@ -815,6 +895,57 @@ mod tests {
 
         let after = parse_json(client.get(&url).send().await.unwrap()).await;
         assert_eq!(after["context_rotation_tokens"], serde_json::Value::Null);
+        let tier = json!({"template": "claude", "model": "sonnet"});
+        assert_eq!(initial["supports_review_choice"], true);
+        assert!(initial["review_choice"].is_null());
+        let res = post_json(&client, &url, json!({"review_choice": tier, "existing_agents": ["builder"]})).await;
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let saved = parse_json(res).await;
+        assert_eq!(saved["review_choice"], tier);
+        assert_eq!(saved["supports_review_choice"], true);
+        assert_eq!(for_bot(&history.db().unwrap(), &bot_id).unwrap().review_choice,
+            Some(Tier { template: "claude".into(), model: "sonnet".into() }));
+
+        let policy_url = "http://localhost/api/helper-policy";
+        let initial_policy = parse_json(client.get(policy_url).send().await.unwrap()).await;
+        assert_eq!(initial_policy["supports_review"], true);
+        let res = post_json(&client, policy_url, json!({"max_running": 4, "difficulties": {}, "review": tier})).await;
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let saved_policy = parse_json(res).await;
+        assert_eq!(saved_policy["supports_review"], true);
+        assert_eq!(saved_policy["policy"]["review"], tier);
+
+        for (invalid, message) in [
+            (json!({"template": "claude", "model": "anthropic/claude-opus-5-5"}), "Claude Opus"),
+            (json!({"template": "claude", "model": "google/gemini-4-carbon-test"}), "banned"),
+            (json!({"template": "missing", "model": "sonnet"}), "template"),
+        ] {
+            let res = post_json(&client, &url, json!({"review_choice": invalid})).await;
+            assert_eq!(res.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+            if message != "template" {
+                assert!(parse_json(res).await["error"].as_str().unwrap().contains(message));
+            }
+            let res = post_json(&client, policy_url,
+                json!({"max_running": 4, "difficulties": {}, "review": invalid})).await;
+            assert_eq!(res.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(parse_json(res).await["error"].as_str().unwrap().contains(message));
+        }
+
+        let unrelated = post_json(&client, &url, json!({"context_rotation_tokens": 50_000})).await;
+        assert_eq!(parse_json(unrelated).await["review_choice"], tier);
+        let omitted = post_json(&client, policy_url, json!({"max_running": 5, "difficulties": {}})).await;
+        assert_eq!(parse_json(omitted).await["policy"]["review"], tier);
+
+        let cleared = post_json(&client, &url, json!({"review_choice": null})).await;
+        assert_eq!(cleared.status(), reqwest::StatusCode::OK);
+        assert!(parse_json(cleared).await["review_choice"].is_null());
+        assert_eq!(for_bot(&history.db().unwrap(), &bot_id).unwrap().review_choice, None);
+        let cleared = post_json(&client, policy_url, json!({"max_running": 5, "difficulties": {}, "review": null})).await;
+        assert_eq!(cleared.status(), reqwest::StatusCode::OK);
+        assert!(parse_json(cleared).await["policy"]["review"].is_null());
+        let policy = crate::helpers::policy::Policy::load(history.file()).unwrap();
+        assert_eq!(policy.review, None);
+        core.abort();
         server.abort();
     }
 }

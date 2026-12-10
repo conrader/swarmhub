@@ -445,3 +445,28 @@ private struct SelectedBotDetails: View {
     #expect(choice(store, codex) == "tpl-codex|gpt-6.2-sol-mini")
     #expect(choice(store, claude) == "tpl-claude|claude-opus-5-5")
 }
+
+@Test func helperReviewerOverrideSendsTierOrExplicitNull() async throws {
+    let bot = UUID()
+    let path = "/api/bot-agent-settings/\(bot.uuidString.lowercased())"
+    let tier = HerdrHelperPolicy.Tier(template: "tpl-claude", model: "sonnet")
+    let (host, session) = MockHTTPProtocol.serve { request in
+        guard request.url?.path == path, request.httpMethod == "POST", let data = request.bodyData,
+              let edit = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(edit.keys) == ["review_choice", "existing_agents"],
+              edit["existing_agents"] as? [String] == ["builder"],
+              let choice = edit["review_choice"] else {
+            return (400, ["error": "Unexpected reviewer request"])
+        }
+        if !(choice is NSNull),
+           (choice as? [String: String]) != ["template": tier.template, "model": tier.model] {
+            return (400, ["error": "Unexpected reviewer tier"])
+        }
+        return (200, ["choice": NSNull(), "auto_mode": true, "review_choice": choice, "supports_review_choice": true])
+    }
+    let client = HerdrClient(baseURL: try #require(URL(string: "http://\(host)")), token: "test", session: session)
+    let saved = try await client.setHelperReviewModel(tier, for: bot, existingAgents: ["builder"])
+    #expect(saved.reviewChoice == tier && saved.supportsReviewChoice == true)
+    let cleared = try await client.setHelperReviewModel(nil, for: bot, existingAgents: ["builder"])
+    #expect(cleared.reviewChoice == nil && cleared.supportsReviewChoice == true)
+}

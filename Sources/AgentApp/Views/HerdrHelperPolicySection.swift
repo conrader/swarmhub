@@ -50,32 +50,12 @@ struct HerdrHelperPolicySection: View {
     /// and the two waits as galleries of round times. Save sends the whole policy.
     @ViewBuilder private var form: some View {
         ForEach(HerdrHelperNote.difficulties, id: \.self) { difficulty in
-            let tier = draft.tiers[difficulty]
-            SettingBlock(title: "\(difficulty.capitalized) tasks", detail: "") {
-                let unlisted = tier.flatMap { chosen in !chosen.template.isEmpty && !templates.contains(where: { $0.name == chosen.template }) ? [NamedChoice(id: chosen.template, name: chosen.template)] : nil } ?? []
-                let programs = [NamedChoice(id: "", name: "Not allowed")] + templates.map { NamedChoice(id: $0.name, name: HerdrProgramName.labels(for: templates)[$0.name] ?? $0.label) } + unlisted
-                TileGallery(items: programs, minimum: 150, isSelected: { $0.id == (tier?.template ?? "") }, name: { "\(difficulty.capitalized) tasks run on \($0.name)" }, select: { choose($0.id, for: difficulty) }) { choice in
-                    NameTile(name: choice.name, symbol: choice.id.isEmpty ? "nosign" : nil)
-                }
-                if let tier, !tier.template.isEmpty {
-                    let offered = models[tier.template] ?? []
-                    let extra = !tier.model.isEmpty && !offered.contains(where: { $0.id == tier.model }) ? [NamedChoice(id: tier.model, name: tier.model)] : []
-                    let choices = offered.map { NamedChoice(id: $0.id, name: $0.label ?? $0.id) } + extra
-                    if loadingModels.contains(tier.template) {
-                        ProgressView("Checking its models…").controlSize(.small)
-                    } else if let why = modelErrors[tier.template] {
-                        modelRecovery("Couldn’t load models. " + why, for: tier.template)
-                    } else if models[tier.template] == nil {
-                        modelRecovery("Models haven’t been loaded.", for: tier.template)
-                    } else if offered.isEmpty {
-                        modelRecovery("No models listed for this program.", for: tier.template)
-                    }
-                    if !choices.isEmpty {
-                        Text(tier.model.isEmpty ? "Choose a model" : "Model").font(.subheadline.weight(.medium)).foregroundStyle(.secondary).padding(.top, 4)
-                        TileGallery(items: choices, minimum: 150, isSelected: { $0.id == tier.model }, name: { "Model for \(difficulty) tasks: \($0.name)" }, select: { draft.tiers[difficulty]?.model = $0.id; note = "" }) { NameTile(name: $0.name) }
-                    }
-                }
-            }
+            tierBlock(tier: draft.tiers[difficulty], difficulty: difficulty,
+                      selectTemplate: { choose($0, for: difficulty) },
+                      selectModel: { draft.tiers[difficulty]?.model = $0 })
+        }
+        if draft.supportsReview {
+            tierBlock(tier: draft.review, selectTemplate: chooseReview, selectModel: { draft.setReviewModel($0) })
         }
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
@@ -106,6 +86,53 @@ struct HerdrHelperPolicySection: View {
         }.controlSize(.large)
     }
 
+    private func tierBlock(tier: HerdrHelperPolicy.Tier?, difficulty: String? = nil,
+                           selectTemplate: @escaping (String) -> Void,
+                           selectModel: @escaping (String) -> Void) -> some View {
+        let title = difficulty.map { "\($0.capitalized) tasks" } ?? "Reviewer after helper"
+        let defaultLabel = difficulty == nil ? "Automatic" : "Not allowed"
+        let defaultSymbol = difficulty == nil ? nil : "nosign"
+        return SettingBlock(title: title, detail: "") {
+            let unlisted = tier.flatMap { chosen in !chosen.template.isEmpty && !templates.contains(where: { $0.name == chosen.template }) ? [NamedChoice(id: chosen.template, name: chosen.template)] : nil } ?? []
+            let programs = [NamedChoice(id: "", name: defaultLabel)] + templates.map { NamedChoice(id: $0.name, name: HerdrProgramName.labels(for: templates)[$0.name] ?? $0.label) } + unlisted
+            TileGallery(items: programs, minimum: 150, isSelected: { $0.id == (tier?.template ?? "") }, name: { difficulty == nil ? "\(title): \($0.name)" : "\(title) run on \($0.name)" }, select: { selectTemplate($0.id) }) { choice in
+                NameTile(name: choice.name, symbol: choice.id.isEmpty ? defaultSymbol : nil)
+            }
+            if let tier, !tier.template.isEmpty {
+                let offered = models[tier.template] ?? []
+                let extra = !tier.model.isEmpty && !offered.contains(where: { $0.id == tier.model }) ? [NamedChoice(id: tier.model, name: tier.model)] : []
+                let choices = offered.map { NamedChoice(id: $0.id, name: $0.label ?? $0.id) } + extra
+                if loadingModels.contains(tier.template) {
+                    ProgressView("Checking its models…").controlSize(.small)
+                } else if let why = modelErrors[tier.template] {
+                    modelRecovery("Couldn’t load models. " + why, for: tier.template)
+                } else if models[tier.template] == nil {
+                    modelRecovery("Models haven’t been loaded.", for: tier.template)
+                } else if offered.isEmpty {
+                    modelRecovery("No models listed for this program.", for: tier.template)
+                }
+                if !choices.isEmpty {
+                    Text(tier.model.isEmpty ? "Choose a model" : "Model").font(.subheadline.weight(.medium)).foregroundStyle(.secondary).padding(.top, 4)
+                    TileGallery(items: choices, minimum: 150, isSelected: { $0.id == tier.model }, name: { choice in
+                        difficulty.map { "Model for \($0) tasks: \(choice.name)" } ?? "Reviewer model: \(choice.name)"
+                    }, select: { selectModel($0.id); note = "" }) { NameTile(name: $0.name) }
+                }
+            }
+        }
+    }
+
+    private func chooseReview(_ template: String) {
+        note = ""
+        draft.setReviewTemplate(template, offered: models[template] ?? [])
+        guard !template.isEmpty, models[template] == nil else { return }
+        Task {
+            await loadModels(for: [template])
+            if draft.review?.template == template, draft.review?.model.isEmpty == true {
+                draft.setReviewTemplate(template, offered: models[template] ?? [])
+            }
+        }
+    }
+
     /// Picks the agent program for a difficulty; its model becomes the first one the server lists for it, read now when
     /// it was not read before.
     private func choose(_ template: String, for difficulty: String) {
@@ -126,7 +153,9 @@ struct HerdrHelperPolicySection: View {
             templates = HerdrHelperPolicyDraft.templates(in: try await client.workspace().templates)
             show(settings)
             phase = .ready
-            await loadModels(for: Set(draft.tiers.values.map(\.template)))
+            var used = Set(draft.tiers.values.map(\.template))
+            if let review = draft.review { used.insert(review.template) }
+            await loadModels(for: used)
         } catch { phase = .unavailable(Self.reason(error)) }
     }
 

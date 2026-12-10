@@ -439,6 +439,8 @@ A helper is an ordinary session: its replies, tool activity, terminal and histor
 - In `/api/workspace`, a running helper carries `parent` with the address and creation time of the agent that started it.
 - `GET /api/helper-policy` returns `policy` (the file’s fields, or `null`), `problem` (why helpers cannot start as things are, or `null`) and `bounds` for the numbers, with their defaults.
 - `POST /api/helper-policy` takes the policy as its body and saves the file. It answers like `GET`, or with status 422 and an `error` when a number is out of bounds, Herdr has no such template, or the template cannot take the model.
+- `supports_review: true` on the GET and POST responses advertises the optional `review` tier. Send a `{ "template": "...", "model": "..." }` object to pin a reviewer, send `null` for automatic cross-AI selection, or omit `review` to keep the current value. Claude Opus and banned models are rejected.
+- `/api/bot-agent-settings/{bot}` advertises `supports_review_choice: true` and accepts an optional reviewer override as `review_choice`, with the same tier shape. Send `review_choice: null` to inherit the server policy. Explicit and chained reviews use the bot override first, then the server pin when there is no override, then automatic cross-AI selection when neither is set.
 
 ## Bots on the server
 
