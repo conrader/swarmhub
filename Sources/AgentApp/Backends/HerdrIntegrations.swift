@@ -56,6 +56,7 @@ struct IntegrationAccount: Identifiable, Sendable {
     let elevatedAccess: Bool
     let grants: [String: IntegrationAccess]
     var whatsapp: HerdrWhatsApp.Account?
+    var defaults: IntegrationDefaults?
 
     var isConnected: Bool { whatsapp?.isConnected ?? true }
 
@@ -71,6 +72,57 @@ extension IntegrationAccount {
                   grants: account.grants.reduce(into: [:]) { grants, grant in
             grants[grant.botName] = IntegrationAccess(rawValue: grant.access.rawValue)
         }, whatsapp: account)
+    }
+}
+
+enum IntegrationDefaults: Equatable, Sendable {
+    case calendar(id: String, timezone: String)
+    case drive(folderID: String?)
+
+    init?(calendarID: String, timezone: String) {
+        let id = calendarID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let zone = timezone.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !zone.isEmpty else { return nil }
+        self = .calendar(id: id, timezone: zone)
+    }
+
+    init(driveFolderID: String) {
+        let id = driveFolderID.trimmingCharacters(in: .whitespacesAndNewlines)
+        self = .drive(folderID: id.isEmpty ? nil : id)
+    }
+}
+
+enum IntegrationOAuthGoal: Equatable {
+    case newAccount(existingIDs: Set<String>)
+    case elevatedAccess(accountID: String)
+
+    func isComplete(in accounts: [IntegrationAccount]) -> Bool {
+        switch self {
+        case .newAccount(let existingIDs):
+            accounts.contains { $0.isConnected && !existingIDs.contains($0.id) }
+        case .elevatedAccess(let accountID):
+            accounts.contains { $0.id == accountID && $0.isConnected && $0.elevatedAccess }
+        }
+    }
+}
+
+struct IntegrationDraftDecisions {
+    private var awaitingRefresh: Set<String> = []
+    private var completed: Set<String> = []
+
+    func canDecide(_ draftID: String) -> Bool {
+        !awaitingRefresh.contains(draftID) && !completed.contains(draftID)
+    }
+
+    func isCompleted(_ draftID: String) -> Bool { completed.contains(draftID) }
+
+    mutating func recordResult(for draftID: String, succeeded: Bool) {
+        if succeeded { completed.insert(draftID) }
+        else { awaitingRefresh.insert(draftID) }
+    }
+
+    mutating func reconcile() {
+        awaitingRefresh.removeAll()
     }
 }
 
@@ -104,7 +156,8 @@ extension HerdrClient {
                                       accounts: listing.accounts.map { account in
                 IntegrationAccount(id: account.id, name: account.email, enabled: account.enabled,
                                    updatedMs: account.updatedMs, elevatedAccess: account.isReadWriteScope,
-                                   grants: account.grants.compactMapValues { IntegrationAccess(rawValue: $0.rawValue) })
+                                   grants: account.grants.compactMapValues { IntegrationAccess(rawValue: $0.rawValue) },
+                                   defaults: .drive(folderID: account.rootFolderId))
             })
         case .calendar:
             let listing = try await gcalAccounts()
@@ -113,7 +166,8 @@ extension HerdrClient {
                                       accounts: listing.accounts.map { account in
                 IntegrationAccount(id: account.id, name: account.email, enabled: account.enabled,
                                    updatedMs: account.updatedMs, elevatedAccess: account.scopeKind.allowsWrite,
-                                   grants: account.grants.compactMapValues { IntegrationAccess(rawValue: $0) })
+                                   grants: account.grants.compactMapValues { IntegrationAccess(rawValue: $0) },
+                                   defaults: .calendar(id: account.defaultCalendarId, timezone: account.timezone))
             })
         case .whatsapp:
             let listing = try await whatsappAccounts()
@@ -122,13 +176,13 @@ extension HerdrClient {
         }
     }
 
-    func integrationOAuthURL(_ provider: IntegrationProvider, elevated: Bool) async throws -> URL {
+    func integrationOAuthURL(_ provider: IntegrationProvider, elevated: Bool, driveFolderID: String?) async throws -> URL {
         let address: String
         switch provider {
         case .gmail:
             return try await gmailOAuthStart(label: "", send: elevated)
         case .drive:
-            address = try await gdriveOAuthStart(label: "", write: elevated, rootFolderId: nil).url
+            address = try await gdriveOAuthStart(label: "", write: elevated, rootFolderId: driveFolderID).url
         case .calendar:
             address = try await gcalStartOAuth(label: "", write: elevated).url
         case .whatsapp:
@@ -136,6 +190,32 @@ extension HerdrClient {
         }
         guard let url = URL(string: address) else { throw Failure.invalidURL }
         return url
+    }
+
+    func decideIntegrationDraft(_ draftID: String, approve: Bool) async -> (
+        decision: Result<HerdrWhatsApp.OutboundDraft, Error>,
+        listing: Result<IntegrationListing, Error>
+    ) {
+        let decision: Result<HerdrWhatsApp.OutboundDraft, Error>
+        do {
+            if approve { decision = .success(try await whatsappApproveDraft(draftId: draftID)) }
+            else { decision = .success(try await whatsappRejectDraft(draftId: draftID)) }
+        } catch {
+            decision = .failure(error)
+        }
+
+        // The broker may have processed the decision before the response was lost.
+        do { return (decision, .success(try await integrationAccounts(.whatsapp))) }
+        catch { return (decision, .failure(error)) }
+    }
+
+    func setIntegrationDefaults(_ defaults: IntegrationDefaults, id: String) async throws {
+        switch defaults {
+        case .calendar(let calendarID, let timezone):
+            _ = try await gcalUpdateAccount(id: id, defaultCalendarId: calendarID, timezone: timezone)
+        case .drive(let folderID):
+            _ = try await gdriveUpdate(id: id, label: nil, rootFolderId: .some(folderID))
+        }
     }
 
     func setIntegrationEnabled(_ provider: IntegrationProvider, id: String, enabled: Bool) async throws {

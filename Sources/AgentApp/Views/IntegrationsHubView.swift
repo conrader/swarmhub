@@ -25,14 +25,16 @@ private struct IntegrationsHubContent: View {
     @State private var flow: ConnectFlow?
     @State private var showOAuthSetup = false
     @State private var disconnectCandidate: IntegrationAccount?
+    @State private var defaultsAccount: IntegrationAccount?
+    @State private var draftDecisions = IntegrationDraftDecisions()
 
     private enum ConnectFlow: Equatable {
-        case google(IntegrationProvider, baseline: [String: Int64])
+        case google(IntegrationProvider, goal: IntegrationOAuthGoal, attemptID: UUID)
         case pairing(accountID: String)
 
         var provider: IntegrationProvider {
             switch self {
-            case .google(let provider, _): provider
+            case .google(let provider, _, _): provider
             case .pairing: .whatsapp
             }
         }
@@ -65,6 +67,14 @@ private struct IntegrationsHubContent: View {
                 let data = try JSONEncoder().encode(credentials)
                 try await client().vaultAdd(name: "google oauth client", value: String(decoding: data, as: UTF8.self))
                 await refresh()
+            }
+        }
+        .sheet(item: $defaultsAccount) { account in
+            if let defaults = account.defaults {
+                IntegrationDefaultsEditor(accountName: account.name, defaults: defaults) { defaults in
+                    try await client().setIntegrationDefaults(defaults, id: account.id)
+                    await refresh()
+                }
             }
         }
         .confirmationDialog("Disconnect account?", isPresented: Binding(
@@ -217,7 +227,7 @@ private struct IntegrationsHubContent: View {
             }
             if let notice = notices[provider] { Text(notice).foregroundStyle(.secondary) }
             if let issue = loadIssues[provider] { Text(issue).foregroundStyle(.secondary) }
-            if case .google(let current, _) = flow, current == provider {
+            if case .google(let current, _, _) = flow, current == provider {
                 HStack {
                     status("Waiting for Google authorization in your browser", color: .blue)
                     Button("Cancel") { flow = nil }
@@ -250,6 +260,11 @@ private struct IntegrationsHubContent: View {
                 pairingPanel(whatsapp)
             }
 
+            if let whatsapp = account.whatsapp {
+                whatsappSettings(whatsapp)
+                    .disabled(working)
+            }
+
             VStack(alignment: .leading, spacing: 8) {
                 Text("Bot Access").font(.subheadline.weight(.semibold))
                 let names = botNames(bots, granted: Array(account.grants.keys))
@@ -262,11 +277,14 @@ private struct IntegrationsHubContent: View {
             }
             .disabled(working)
 
-            if let whatsapp = account.whatsapp, !whatsapp.pendingDrafts.isEmpty {
-                Divider()
-                Text("Pending replies").font(.subheadline.weight(.semibold))
-                ForEach(whatsapp.pendingDrafts) { draft in
-                    draftRow(draft)
+            if let whatsapp = account.whatsapp {
+                let pending = whatsapp.pendingDrafts.filter { !draftDecisions.isCompleted($0.id) }
+                if !pending.isEmpty {
+                    Divider()
+                    Text("Pending replies").font(.subheadline.weight(.semibold))
+                    ForEach(pending) { draft in
+                        draftRow(draft)
+                    }
                 }
             }
 
@@ -283,9 +301,12 @@ private struct IntegrationsHubContent: View {
                         }
                     }
                 }
+                if account.defaults != nil {
+                    Button("Edit defaults…") { defaultsAccount = account }
+                }
                 if account.whatsapp == nil && !account.elevatedAccess {
                     Button(provider == .gmail ? "Authorize sending…" : "Authorize write access…") {
-                        connect(provider, elevated: true)
+                        connect(provider, upgrading: account.id)
                     }
                     .help("Choose \(account.name) when Google asks which account to authorize.")
                 }
@@ -298,6 +319,21 @@ private struct IntegrationsHubContent: View {
         }
         .padding(18)
         .modifier(IntegrationPanel())
+    }
+
+    private func whatsappSettings(_ account: HerdrWhatsApp.Account) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Ingest group chats", isOn: Binding(get: { account.ingestGroups }, set: { enabled in
+                perform(.whatsapp) {
+                    _ = try await $0.whatsappUpdateAccount(accountId: account.id, ingestGroups: enabled)
+                }
+            }))
+            Toggle("Allow self-chat draft previews", isOn: Binding(get: { account.selfChatDrafts }, set: { enabled in
+                perform(.whatsapp) {
+                    _ = try await $0.whatsappUpdateAccount(accountId: account.id, selfChatDrafts: enabled)
+                }
+            }))
+        }
     }
 
     private func botRow(_ bot: String, account: IntegrationAccount, provider: IntegrationProvider) -> some View {
@@ -332,18 +368,18 @@ private struct IntegrationsHubContent: View {
 
     private func draftRow(_ draft: HerdrWhatsApp.OutboundDraft) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("\(draft.botName) → \(draft.recipientName)").font(.callout.weight(.medium))
+            Text("\(draft.botName) → \(draft.recipientLabel)").font(.callout.weight(.medium))
             Text(draft.body).font(.callout).textSelection(.enabled)
             HStack {
                 Button("Approve & Send") {
-                    perform(.whatsapp) { _ = try await $0.whatsappApproveDraft(draftId: draft.id) }
+                    decideDraft(draft.id, approve: true)
                 }
                 .buttonStyle(.borderedProminent)
                 Button("Reject", role: .destructive) {
-                    perform(.whatsapp) { _ = try await $0.whatsappRejectDraft(draftId: draft.id) }
+                    decideDraft(draft.id, approve: false)
                 }
             }
-            .disabled(working)
+            .disabled(working || !draftDecisions.canDecide(draft.id))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
@@ -412,6 +448,7 @@ private struct IntegrationsHubContent: View {
     private func record(_ listing: IntegrationListing, for provider: IntegrationProvider) {
         listings[provider] = listing
         loadIssues[provider] = nil
+        if provider == .whatsapp { draftDecisions.reconcile() }
         if let server, !listing.connectedAccounts.isEmpty {
             store.integrationStatusServer = server
         } else if listings.count == IntegrationProvider.allCases.count,
@@ -420,7 +457,7 @@ private struct IntegrationsHubContent: View {
         }
     }
 
-    private func connect(_ provider: IntegrationProvider, reusing: HerdrWhatsApp.Account? = nil, elevated: Bool = false) {
+    private func connect(_ provider: IntegrationProvider, reusing: HerdrWhatsApp.Account? = nil, upgrading accountID: String? = nil) {
         guard !working else { return }
         busy = true
         notices[provider] = nil
@@ -429,7 +466,7 @@ private struct IntegrationsHubContent: View {
             do {
                 let client = try client()
                 var listing: IntegrationListing
-                if let current = listings[provider], loadIssues[provider] == nil { listing = current }
+                if provider == .whatsapp, let current = listings[provider], loadIssues[provider] == nil { listing = current }
                 else { listing = try await client.integrationAccounts(provider) }
                 guard isCurrentServer else { return }
                 record(listing, for: provider)
@@ -460,12 +497,26 @@ private struct IntegrationsHubContent: View {
                         notices[provider] = "This server can’t save Google connections yet."
                         return
                     }
-                    let url = try await client.integrationOAuthURL(provider, elevated: elevated)
+                    let goal: IntegrationOAuthGoal
+                    var driveFolderID: String?
+                    if let accountID {
+                        guard let account = listing.accounts.first(where: { $0.id == accountID }) else {
+                            notices[provider] = "This account is no longer connected."
+                            return
+                        }
+                        guard !account.elevatedAccess else { return }
+                        goal = .elevatedAccess(accountID: accountID)
+                        if case .drive(let folderID) = account.defaults { driveFolderID = folderID }
+                    } else {
+                        goal = .newAccount(existingIDs: Set(listing.accounts.map(\.id)))
+                    }
+                    let url = try await client.integrationOAuthURL(
+                        provider, elevated: accountID != nil, driveFolderID: driveFolderID
+                    )
                     guard isCurrentServer, url.scheme == "https", url.host != nil else {
                         throw HerdrClient.Failure.invalidURL
                     }
-                    let baseline = Dictionary(listing.accounts.map { ($0.id, $0.updatedMs) }, uniquingKeysWith: max)
-                    let attempt = ConnectFlow.google(provider, baseline: baseline)
+                    let attempt = ConnectFlow.google(provider, goal: goal, attemptID: UUID())
                     flow = attempt
                     openURL(url) { accepted in
                         guard !accepted, flow == attempt else { return }
@@ -493,8 +544,8 @@ private struct IntegrationsHubContent: View {
                 guard !Task.isCancelled, isCurrentServer, attempt == flow else { return }
                 record(listing, for: provider)
                 switch attempt {
-                case .google(_, let baseline):
-                    if listing.accounts.contains(where: { baseline[$0.id] != $0.updatedMs }) {
+                case .google(_, let goal, _):
+                    if goal.isComplete(in: listing.accounts) {
                         flow = nil
                         return
                     }
@@ -519,6 +570,31 @@ private struct IntegrationsHubContent: View {
             ? "Pairing expired. Choose Pair device to try again."
             : "Still waiting for Google. Refresh after completing authorization in your browser."
         flow = nil
+    }
+
+    private func decideDraft(_ draftID: String, approve: Bool) {
+        guard !working, draftDecisions.canDecide(draftID) else { return }
+        busy = true
+        notices[.whatsapp] = nil
+        Task {
+            defer { busy = false }
+            guard let client = try? client() else { return }
+            let result = await client.decideIntegrationDraft(draftID, approve: approve)
+            guard isCurrentServer else { return }
+            switch result.decision {
+            case .success:
+                draftDecisions.recordResult(for: draftID, succeeded: true)
+            case .failure(let error):
+                draftDecisions.recordResult(for: draftID, succeeded: false)
+                notices[.whatsapp] = error.localizedDescription
+            }
+            switch result.listing {
+            case .success(let listing):
+                record(listing, for: .whatsapp)
+            case .failure:
+                loadIssues[.whatsapp] = "Couldn’t refresh pending replies. Choose Refresh to check their status."
+            }
+        }
     }
 
     private func perform(_ provider: IntegrationProvider, action: @escaping (HerdrClient) async throws -> Void) {
@@ -550,6 +626,76 @@ private struct IntegrationPanel: ViewModifier {
                     .strokeBorder(AppColor.separator)
                     .allowsHitTesting(false)
             }
+    }
+}
+
+private struct IntegrationDefaultsEditor: View {
+    let accountName: String
+    let defaults: IntegrationDefaults
+    let save: (IntegrationDefaults) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var defaultID = ""
+    @State private var timezone = ""
+    @State private var saving = false
+    @State private var error: String?
+
+    private var editedDefaults: IntegrationDefaults? {
+        switch defaults {
+        case .calendar: IntegrationDefaults(calendarID: defaultID, timezone: timezone)
+        case .drive: IntegrationDefaults(driveFolderID: defaultID)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Edit defaults").font(.title2.weight(.semibold))
+            Text(accountName).foregroundStyle(.secondary)
+            switch defaults {
+            case .calendar:
+                TextField("Default calendar ID", text: $defaultID)
+                TextField("Time zone (e.g. UTC, Europe/Warsaw)", text: $timezone)
+            case .drive:
+                TextField("Default folder ID (leave blank for My Drive)", text: $defaultID)
+                    .help("Bots with access can still specify another folder ID.")
+            }
+            if let error { Text(error).font(.callout).foregroundStyle(.secondary) }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    guard !saving, let editedDefaults else { return }
+                    saving = true
+                    error = nil
+                    Task {
+                        defer { saving = false }
+                        do {
+                            try await save(editedDefaults)
+                            dismiss()
+                        } catch {
+                            self.error = error.localizedDescription
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(editedDefaults == nil)
+            }
+        }
+        .onAppear {
+            switch defaults {
+            case .calendar(let id, let zone):
+                defaultID = id
+                timezone = zone
+            case .drive(let folderID):
+                defaultID = folderID ?? ""
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
+        .padding(24)
+        .frame(width: 440)
     }
 }
 

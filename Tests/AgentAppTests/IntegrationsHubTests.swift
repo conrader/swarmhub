@@ -1,0 +1,121 @@
+import Foundation
+import Testing
+@testable import AgentApp
+
+struct IntegrationsHubTests {
+    @Test func upgradeRequiresSelectedAccountWithElevatedAccess() {
+        let goal = IntegrationOAuthGoal.elevatedAccess(accountID: "selected")
+        #expect(!goal.isComplete(in: [account("other", elevated: true), account("selected", updated: 2)]))
+        #expect(goal.isComplete(in: [account("selected", elevated: true)]))
+    }
+
+    @Test func connectAnotherRequiresAnAccountOutsideTheBaseline() {
+        let goal = IntegrationOAuthGoal.newAccount(existingIDs: ["known"])
+        #expect(!goal.isComplete(in: [account("known", elevated: true, updated: 2)]))
+        #expect(goal.isComplete(in: [account("known"), account("new")]))
+    }
+
+    @Test(arguments: ["", " \n ", "Test Recipient"])
+    func draftRecipientUsesChatIDWhenNameIsBlank(_ name: String) {
+        let draft = HerdrWhatsApp.OutboundDraft(
+            id: "draft", accountId: "account", botName: "Fixture", chatJid: "fixture@s.whatsapp.net",
+            recipientName: name, body: "Fixture reply", status: "pending", cardId: nil, providerMsgId: nil,
+            error: nil, createdMs: 1, updatedMs: 1
+        )
+        #expect(draft.recipientLabel == (name == "Test Recipient" ? name : draft.chatJid))
+    }
+
+    @Test(arguments: [true, false])
+    func draftDecisionReadsPendingListEvenWhenThePostResponseIsLost(_ approve: Bool) async throws {
+        let fixture = MockHTTPProtocol.serve { request in
+            if request.httpMethod == "POST" { return (0, URLError(.networkConnectionLost)) }
+            return (200, ["accounts": [], "bots": [], "bridge_ready": true, "bridge_dir": "/fixture"])
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let result = await client.decideIntegrationDraft("draft", approve: approve)
+        if case .success = result.decision { Issue.record("Expected a lost response") }
+        let listing = try result.listing.get()
+        #expect(listing.accounts.isEmpty)
+
+        let operation = approve ? "approve" : "reject"
+        let requests = MockHTTPProtocol.recorded(fixture.host)
+        #expect(requests.compactMap(\.httpMethod) == ["POST", "GET"])
+        #expect(requests.compactMap { $0.url?.path } == [
+            "/api/integrations/whatsapp/drafts/draft/\(operation)",
+            "/api/integrations/whatsapp/accounts",
+        ])
+    }
+
+    @Test func draftActionsStayBlockedUntilReconciledAndCompletedDraftsStayHidden() {
+        var decisions = IntegrationDraftDecisions()
+        #expect(decisions.canDecide("uncertain"))
+        decisions.recordResult(for: "uncertain", succeeded: false)
+        decisions.recordResult(for: "completed", succeeded: true)
+        #expect(!decisions.canDecide("uncertain"))
+        #expect(!decisions.isCompleted("uncertain"))
+        #expect(!decisions.canDecide("completed"))
+
+        decisions.reconcile()
+        #expect(decisions.canDecide("uncertain"))
+        #expect(!decisions.canDecide("completed"))
+        #expect(decisions.isCompleted("completed"))
+    }
+
+    @Test func defaultsEditorsNormalizeInputAndAllowClearingDriveFolder() {
+        #expect(IntegrationDefaults(calendarID: " primary ", timezone: " Europe/Warsaw\n")
+                == .calendar(id: "primary", timezone: "Europe/Warsaw"))
+        #expect(IntegrationDefaults(calendarID: "  ", timezone: "UTC") == nil)
+        #expect(IntegrationDefaults(calendarID: "primary", timezone: " ") == nil)
+        #expect(IntegrationDefaults(driveFolderID: " folder-id ") == .drive(folderID: "folder-id"))
+        #expect(IntegrationDefaults(driveFolderID: " \n ") == .drive(folderID: nil))
+    }
+
+    @Test func accountSettingChangesPatchOnlyTheirOwnFields() async throws {
+        let fixture = MockHTTPProtocol.serve { request in
+            let data = request.bodyData ?? Data()
+            let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            guard request.httpMethod == "PATCH" else { return (400, [:]) }
+            switch request.url?.path {
+            case "/api/integrations/whatsapp/accounts/fixture":
+                let key = body.keys.first
+                guard body.count == 1, key == "ingest_groups" || key == "self_chat_drafts",
+                      let key, body[key] as? Bool == false else { return (400, [:]) }
+                return (200, [
+                    "id": "fixture", "label": "Fixture", "status": "connected", "enabled": true,
+                    "ingest_groups": key != "ingest_groups", "self_chat_drafts": key != "self_chat_drafts",
+                    "created_ms": 1, "updated_ms": 2, "chat_count": 0, "message_count": 0,
+                    "grants": [], "pending_drafts": [],
+                ])
+            case "/api/integrations/gcal/accounts/fixture":
+                guard body as? [String: String] == ["default_calendar_id": "primary", "timezone": "UTC"] else {
+                    return (400, [:])
+                }
+                return (200, [
+                    "id": "fixture", "email": "fixture@example.test", "label": "", "scopes": "readonly",
+                    "default_calendar_id": "primary", "timezone": "UTC", "enabled": true,
+                    "created_ms": 1, "updated_ms": 2, "grants": [:],
+                ])
+            case "/api/integrations/gdrive/accounts/fixture":
+                guard body.count == 1, body["root_folder_id"] is NSNull else { return (400, [:]) }
+                return (200, [
+                    "id": "fixture", "email": "fixture@example.test", "label": "", "scopes": "readonly",
+                    "root_folder_id": NSNull(), "enabled": true, "created_ms": 1, "updated_ms": 2, "grants": [:],
+                ])
+            default:
+                return (404, [:])
+            }
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let groups = try await client.whatsappUpdateAccount(accountId: "fixture", ingestGroups: false)
+        #expect(!groups.ingestGroups && groups.selfChatDrafts)
+        let previews = try await client.whatsappUpdateAccount(accountId: "fixture", selfChatDrafts: false)
+        #expect(previews.ingestGroups && !previews.selfChatDrafts)
+        try await client.setIntegrationDefaults(.calendar(id: "primary", timezone: "UTC"), id: "fixture")
+        try await client.setIntegrationDefaults(.drive(folderID: nil), id: "fixture")
+    }
+
+    private func account(_ id: String, elevated: Bool = false, updated: Int64 = 1) -> IntegrationAccount {
+        IntegrationAccount(id: id, name: "\(id)@example.test", enabled: true, updatedMs: updated,
+                           elevatedAccess: elevated, grants: [:])
+    }
+}
