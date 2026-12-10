@@ -205,15 +205,43 @@ struct SummarizeBotButton: View {
     }
 }
 
-private struct SummarizeBotButtonBody: View {
+enum ChatSummaryActionState: Equatable {
+    case ready, unavailable, busy, preparing
+
+    init(available: Bool, busy: Bool, preparing: Bool) {
+        if preparing { self = .preparing }
+        else if !available { self = .unavailable }
+        else if busy { self = .busy }
+        else { self = .ready }
+    }
+}
+
+struct SummarizeBotButtonBody: View {
     let store: AppStore
     let bot: Bot
     var disabled = false
+    var compact = false
     let notice: (String) -> Void
 
+    private var hasCompletedReply: Bool {
+        bot.messages.reversed().contains { $0.role == .assistant && !$0.isStreaming && $0.presentation == .text }
+    }
+
+    private var state: ChatSummaryActionState {
+        ChatSummaryActionState(
+            available: !disabled && bot.backend == .herdr && !bot.isDemo && !bot.isReadOnlyArchive
+                && store.helperRosters[store.herdrServer(for: bot).id] != .unavailable
+                && hasCompletedReply,
+            busy: store.herdrBotIsBusy(bot),
+            preparing: store.summarizingChats.contains(bot.id)
+        )
+    }
+
     var body: some View {
-        if bot.messages.reversed().contains(where: { $0.role == .assistant && !$0.isStreaming && $0.presentation == .text }) {
-            Button(store.summarizingChats.contains(bot.id) ? "Preparing chat summary…" : "Summarize & start fresh") {
+        let state = state
+        if compact || hasCompletedReply {
+            Button(state == .preparing ? "Preparing chat summary…" : compact ? "Summarize / Compact chat" : "Summarize & start fresh") {
+                guard self.state == .ready else { return }
                 notice("")
                 Task {
                     do {
@@ -223,7 +251,7 @@ private struct SummarizeBotButtonBody: View {
                     } catch { notice(error.localizedDescription) }
                 }
             }
-            .disabled(disabled || store.herdrBotIsBusy(bot) || store.summarizingChats.contains(bot.id))
+            .disabled(state != .ready)
             .help("Keep your messages and give the new session a summary of this chat.")
         }
     }

@@ -712,6 +712,7 @@ private struct ChatComposerHost: View {
                      deliveryNotice: notice,
                      openDeliveryTerminal: decision == nil ? openDeliveryTerminal : nil,
                      dock: dock,
+                     contextUsage: ComposerContextUsage(store: store, bot: bot, usageEntry: store.usageEntry(for: bot)),
                      replyPreview: reply.map { "Replying to \($0.role == .user ? "you" : bot.name): \(store.displayLine($0))" },
                      clearReply: { store.draftReplyIDs[bot.id] = nil },
                      hasQueuedChain: store.hasWaitingTurn(in: bot) || store.hasHeldBurst(in: bot),

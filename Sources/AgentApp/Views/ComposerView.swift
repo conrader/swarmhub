@@ -16,6 +16,7 @@ struct ComposerView: View {
     var deliveryNotice: String? = nil
     var openDeliveryTerminal: (() -> Void)? = nil
     var dock: ChatComposerDock? = nil
+    var contextUsage: ComposerContextUsage? = nil
     var replyPreview: String? = nil
     var clearReply: () -> Void = {}
     var hasQueuedChain = false
@@ -319,7 +320,7 @@ struct ComposerView: View {
             toolbarRow(overflow: false, showHint: false)
             toolbarRow(overflow: true, showHint: false)
             VStack(alignment: .trailing, spacing: 4) {
-                HStack { attachmentButton; overflowMenu; Spacer(minLength: 0); jump }
+                HStack { attachmentButton; overflowMenu; Spacer(minLength: 0); contextUsage; jump }
                 primaryActions
             }
         }
@@ -334,6 +335,7 @@ struct ComposerView: View {
                 secondaryControls
             }
             Spacer(minLength: 4)
+            contextUsage
             jump.fixedSize()
             if showHint {
                 Text(actions.keyboardHint).font(.caption.monospaced()).foregroundStyle(AppColor.secondaryText).fixedSize()
