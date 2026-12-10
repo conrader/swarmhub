@@ -16,7 +16,7 @@ enum AgentInfoTab: String, CaseIterable {
 
 /// Menu items, the quick switcher and the shortcut reference share the same actions and bindings.
 enum AppCommand: String, CaseIterable, Identifiable {
-    case settings, newAgent, newGroup, importTemplate, quickSwitcher, activity
+    case settings, integrations, newAgent, newGroup, importTemplate, quickSwitcher, activity
     case toggleSidebar, toggleInfo, hiddenChats, liveTerminals
     case overview, todos, media, members, model, team, routines, skills
     case previousChat, nextChat, agentSettings, stopResponse, keyboardShortcuts
@@ -25,6 +25,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .settings: "Settings…"
+        case .integrations: "Integrations…"
         case .newAgent: "New Bot…"
         case .newGroup: "New Group…"
         case .importTemplate: "Import Template…"
@@ -52,6 +53,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .settings, .agentSettings: "gearshape"
+        case .integrations: "puzzlepiece.extension"
         case .newAgent: "plus"
         case .newGroup, .members: "person.3"
         case .importTemplate: "square.and.arrow.down"
@@ -75,7 +77,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
     }
     var section: String {
         switch self {
-        case .settings, .keyboardShortcuts: "App"
+        case .settings, .integrations, .keyboardShortcuts: "App"
         case .newAgent, .newGroup, .importTemplate: "File"
         case .toggleSidebar, .toggleInfo, .hiddenChats, .liveTerminals, .overview, .todos, .media, .members, .model, .team, .routines, .skills: "View"
         case .quickSwitcher, .activity, .previousChat, .nextChat: "Navigate"
@@ -85,6 +87,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
     var key: KeyEquivalent {
         switch self {
         case .settings, .agentSettings: ","
+        case .integrations: "j"
         case .newAgent, .newGroup: "n"
         case .importTemplate: "o"
         case .quickSwitcher: "k"
@@ -109,7 +112,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
     }
     var modifiers: EventModifiers {
         switch self {
-        case .activity, .newGroup, .importTemplate, .toggleInfo, .hiddenChats: [.command, .shift]
+        case .activity, .integrations, .newGroup, .importTemplate, .toggleInfo, .hiddenChats: [.command, .shift]
         case .toggleSidebar: [.command, .control]
         case .previousChat, .nextChat, .agentSettings, .liveTerminals: [.command, .option]
         default: .command
@@ -141,7 +144,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
 
     @MainActor func isEnabled(in store: AppStore) -> Bool {
         if self == .settings || self == .keyboardShortcuts { return true }
-        guard !store.showingActivity, !store.showingTodos, !store.showingNewBot, !store.showingNewGroup, !store.showingTemplateImport, !store.showingGrokImport,
+        guard !store.showingActivity, !store.showingTodos, !store.showingIntegrations, !store.showingNewBot, !store.showingNewGroup, !store.showingTemplateImport, !store.showingGrokImport,
               store.editingBot == nil, store.modalErrorMessage == nil else { return false }
         switch self {
         case .agentSettings: return store.selectedGroup == nil && store.selectedBot != nil
@@ -197,6 +200,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .newGroup: store.showingNewGroup = true
         case .importTemplate: store.showingTemplateImport = true
         case .quickSwitcher: store.showingCommandPalette = true
+        case .integrations: store.showingIntegrations = true
         case .activity: store.showOnlyAttention = false; store.showingActivity = true
         case .toggleSidebar:
             if compact { store.compactPane = store.compactPane == .sidebar ? nil : .sidebar }
@@ -253,6 +257,9 @@ struct AppCommands: Commands {
                 command(.media)
                 command(.members)
             }
+        }
+        CommandGroup(after: .appSettings) {
+            command(.integrations)
         }
         CommandMenu("Navigate") {
             command(.quickSwitcher)

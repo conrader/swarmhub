@@ -49,6 +49,8 @@ import AppKit
     }
     @Published var showingActivity = false
     @Published var showingTodos = false
+    @Published var showingIntegrations = false
+    @Published var integrationStatusServer: HerdrServer?
     /// Live checklist steps for each bot's active turn, keyed by `bot.id`.
     /// Stored in `herdrPolling` so streaming step updates only invalidate the active bot's scoped observers.
     var liveSteps: [UUID: [HerdrTodoStep]] {
