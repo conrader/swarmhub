@@ -670,9 +670,9 @@ fn deliver(
         };
         return Ok(Err(SendRefusal::Other(reason)));
     }
-    // Suppress identical rapid duplicate ride-only tells (same sender, receiver, normalized text) within 5 minutes.
-    // Urgent/wake tells (`options.alert`) bypass dedupe so they are never suppressed by an earlier ride-only tell.
-    if kind == Kind::Tell && !options.alert {
+    // Keyed tells use the durable event lookup above. The short text window is only for unkeyed quiet tells.
+    // An alert is intentionally independent of quiet traffic in either direction.
+    if kind == Kind::Tell && !options.alert && event.is_none() {
         let normalized = normalize_tell_text(&text);
         let mut stmt = ctx.db.prepare_cached(
             "SELECT m.id, m.text
@@ -680,6 +680,8 @@ fn deliver(
              JOIN bot_outbox o ON o.message=m.id AND o.cause='message'
              WHERE m.kind='tell' AND m.sender=?1 AND m.receiver=?2 AND m.sent_ms>=?3
                AND o.state NOT IN ('dropped','failed')
+               AND NOT EXISTS (SELECT 1 FROM bot_history h WHERE h.message=m.id AND h.bot=m.receiver
+                               AND h.kind='message' AND h.notify=1)
              ORDER BY m.id DESC LIMIT 32",
         )?;
         let rows = stmt.query_map(params![sender.id, receiver.id, ctx.now - TELL_DEDUPE_WINDOW_MS], |row| {
@@ -6551,6 +6553,11 @@ mod tests {
             .query_row("SELECT state FROM bot_outbox WHERE message=?1", [waking.id], |r| r.get(0))
             .unwrap();
         assert_eq!(waking_state, "pending");
+
+        let quiet_again = testing::at(&history, T0 + 61_001, &set, |ctx| {
+            send_with_options(ctx, &comms, None, Kind::Tell, "Reactor", "Build green now", "command", &TellOptions::default())
+        }).unwrap();
+        assert_eq!(quiet_again.id, first.id, "an alert is not a quiet dedupe match");
 
         // Dropped or failed tells do not suppress a subsequent identical tell.
         history

@@ -1,14 +1,37 @@
 //! A tell without `alert`/`wake`/`urgent` does not wake its receiver: it waits as a `deferred` outbox row
 //! and rides with the receiver's next natural turn (zero standalone cold wakes).
-use super::job_delivery::{FakeCore, session, terminal, workspace};
+use super::job_delivery::{FakeCore, TestApi, session, terminal, workspace};
 use crate::{
     Workspace,
     bots::{self, cli::TellOptions, desk, rules::Kind, testing},
     history,
 };
 use rusqlite::params;
+use serde_json::{Value, json};
 
 const INFRA: &str = "infra-id";
+const JARVIS: &str = "jarvis-id";
+
+async fn pilot_command(w: &Workspace, key: &str, request: Value) -> Result<String, String> {
+    let ask = serde_json::from_value(request).unwrap();
+    desk::answer(w, Ok("core".into()), key, ask).await
+}
+
+async fn jarvis_messages(w: &Workspace) -> Vec<Value> {
+    let socket_dir = tempfile::tempdir().unwrap();
+    TestApi::start(socket_dir.path(), w)
+        .status("/api/bots/history?bot=jarvis-id&kind=message")
+        .await["items"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+async fn drain(w: &Workspace) {
+    for task in desk::drain(w) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), task).await.unwrap().unwrap();
+    }
+}
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -40,9 +63,7 @@ impl Fixture {
     }
 
     async fn drain(&self) {
-        for task in desk::drain(&self.w) {
-            tokio::time::timeout(std::time::Duration::from_secs(10), task).await.unwrap().unwrap();
-        }
+        drain(&self.w).await;
     }
 
     fn typed(&self) -> Vec<String> {
@@ -76,6 +97,102 @@ impl Fixture {
             |r| Ok((r.get(0)?, r.get(1)?)),
         ).unwrap()
     }
+}
+
+#[tokio::test]
+async fn jarvis_keyed_fyi_is_visible_once_across_duplicate_and_restart() {
+    let (tmp, history) = testing::journal(&["Jarvis", "Sender"]);
+    let w = workspace(tmp.path(), history);
+    let core = FakeCore::start(&w.core.0);
+    core.agents(vec![session(&w.history, JARVIS, "t7", 42, "idle")]);
+    let sender = testing::session(&w.history, "Sender", "t8");
+    let text = "Fixture report ready.";
+    let plain = json!({"op":"send","kind":"tell","to":"Jarvis","text":text});
+    let keyed = json!({"op":"send","kind":"tell","to":"Jarvis","text":text,
+        "options":{"informational":true,"event_id":"pilot-report:1"}});
+    let earlier = pilot_command(&w, &sender, plain).await.unwrap();
+    let first = pilot_command(&w, &sender, keyed.clone()).await.unwrap();
+    assert_ne!(earlier, first, "a distinct keyed event must be recorded");
+    assert_eq!(pilot_command(&w, &sender, keyed.clone()).await.unwrap(), first);
+    drain(&w).await;
+    assert!(core.writes().is_empty());
+
+    // Close and reopen the same private journal after leaving the ordinary dedupe window.
+    w.history.db().unwrap().execute(
+        "UPDATE bot_messages SET sent_ms=sent_ms-?1-1",
+        [bots::rules::TELL_DEDUPE_WINDOW_MS],
+    ).unwrap();
+    drop(w);
+    let w = workspace(tmp.path(), crate::History::open_at(&tmp.path().join("workspace")).unwrap());
+    desk::recover_outbox(&w.history);
+    assert_eq!(pilot_command(&w, &sender, keyed.clone()).await.unwrap(), first);
+    let mut conflict = keyed;
+    conflict["text"] = json!("A different report.");
+    assert!(pilot_command(&w, &sender, conflict).await.unwrap_err().contains("conflict"));
+    drain(&w).await;
+    let rows = jarvis_messages(&w).await;
+    assert_eq!(rows.len(), 2, "one plain tell and one keyed FYI");
+    let event_message: i64 = w.history.db().unwrap().query_row(
+        "SELECT message FROM bot_fyi_events WHERE event_id='pilot-report:1'",
+        [], |row| row.get(0),
+    ).unwrap();
+    let matches: Vec<_> = rows.iter().filter(|row| row["message"]["id"] == event_message).collect();
+    assert_eq!(matches.len(), 1);
+    let keyed = matches[0];
+    assert_eq!(keyed["message"]["from"]["name"], "Sender");
+    assert_eq!(keyed["message"]["to"]["name"], "Jarvis");
+    assert_eq!(keyed["text"], text);
+    assert_eq!(keyed["notify"], false);
+    assert_eq!(keyed["message"]["wakes"], false);
+    assert_eq!(core.writes().len(), 0);
+    eprintln!("Jarvis keyed FYI after restart: displays=1, wakes=0, actions=0");
+}
+
+#[tokio::test]
+async fn jarvis_action_messages_reach_core_and_reconcile_without_replay() {
+    let (tmp, history) = testing::journal(&["Jarvis", "Sender"]);
+    let w = workspace(tmp.path(), history);
+    let core = FakeCore::start(&w.core.0);
+    let jarvis = session(&w.history, JARVIS, "t7", 42, "idle");
+    let sender = testing::session(&w.history, "Sender", "t8");
+    let actions = [
+        ("ask", "What did the fixture report find?", false),
+        ("handoff", "Decide whether to accept the fixture result.", false),
+        ("tell", "The fixture check failed. Investigate it.", true),
+        ("tell", "The fixture queue is blocked. Triage it.", true),
+    ];
+    for (index, (kind, text, alert)) in actions.into_iter().enumerate() {
+        core.agents(vec![jarvis.clone()]);
+        pilot_command(&w, &sender, json!({"op":"send","kind":kind,"to":"Jarvis","text":text,
+            "options":{"alert":alert}})).await.unwrap();
+        drain(&w).await;
+        let writes = core.writes();
+        assert_eq!(writes.len(), index + 1);
+        assert!(writes[index]["text"].as_str().unwrap().contains(text));
+    }
+    // Recreate the boundary after Core accepted the action but before the outbox was settled.
+    let db = w.history.db().unwrap();
+    assert_eq!(db.execute(
+        "UPDATE bot_outbox SET state='typing',delivery_receipt='uncertain'
+         WHERE bot=?1 AND cause='message' AND state='typed' AND task IS NOT NULL",
+        [JARVIS],
+    ).unwrap(), 4);
+    drop(db);
+    drop(w);
+    let w = workspace(tmp.path(), crate::History::open_at(&tmp.path().join("workspace")).unwrap());
+    desk::recover_outbox(&w.history);
+    drain(&w).await;
+    let receipts: i64 = w.history.db().unwrap().query_row(
+        "SELECT count(*) FROM bot_outbox WHERE bot=?1 AND cause='message'
+         AND state='typed' AND delivery_receipt='acknowledged'",
+        [JARVIS], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(receipts, 4);
+    let rows = jarvis_messages(&w).await;
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| row["message"]["wakes"] == true));
+    assert_eq!(core.writes().len(), 4);
+    eprintln!("Jarvis question, decision, failure and alert: displays=4, wakes=4, actions=4, recovery replays=0");
 }
 
 #[tokio::test]
