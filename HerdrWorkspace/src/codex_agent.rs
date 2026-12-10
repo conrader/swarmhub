@@ -127,17 +127,24 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     Err(cmd.args(args).exec().into())
 }
 
+// Codex filters the environment of stdio MCP servers. Forward the session identity by name
+// for both servers, and the optional spool directory for the helper transport fallback.
+const MCP_SESSION_ENV: [&str; 2] = ["SWARMHUB_JOURNAL", "SWARMHUB_LAUNCH_KEY"];
+
 pub(crate) fn mcp_config(path: &str) -> String {
-    format!("mcp_servers.swarmhub={{command={},args=[\"mcp\"]}}", json!(path))
+    let [journal, launch_key] = MCP_SESSION_ENV;
+    let env_vars = [journal, launch_key, "SWARMHUB_HELPER_SPOOL"];
+    format!("mcp_servers.swarmhub={{command={},args=[\"mcp\"],env_vars={}}}", json!(path), json!(env_vars))
 }
 
 /// The browser box's tool. Browser actions are never sent for approval: `default_tools_approval_mode="approve"`
 /// is Codex's per-server setting for that (one of `auto`, `prompt`, `writes`, `approve`).
 pub(crate) fn browser_mcp_config(path: &str) -> String {
     format!(
-        "mcp_servers.{}={{command={},args=[\"mcp-browser\"],default_tools_approval_mode=\"approve\"}}",
+        "mcp_servers.{}={{command={},args=[\"mcp-browser\"],env_vars={},default_tools_approval_mode=\"approve\"}}",
         crate::browser_box::SERVER,
-        json!(path)
+        json!(path),
+        json!(MCP_SESSION_ENV)
     )
 }
 
@@ -391,7 +398,7 @@ mod tests {
         // for an MCP server (`unknown variant ..., expected one of auto, prompt, writes, approve`).
         assert_eq!(
             super::browser_mcp_config("/opt/bin/swarmhub-herdr"),
-            r#"mcp_servers.swarmhub_browser={command="/opt/bin/swarmhub-herdr",args=["mcp-browser"],default_tools_approval_mode="approve"}"#
+            r#"mcp_servers.swarmhub_browser={command="/opt/bin/swarmhub-herdr",args=["mcp-browser"],env_vars=["SWARMHUB_JOURNAL","SWARMHUB_LAUNCH_KEY"],default_tools_approval_mode="approve"}"#
         );
     }
 
@@ -399,7 +406,7 @@ mod tests {
     fn mcp_and_subfolder_trust_configs_format_cleanly() {
         assert_eq!(
             super::mcp_config("/opt/bin/swarmhub-herdr"),
-            r#"mcp_servers.swarmhub={command="/opt/bin/swarmhub-herdr",args=["mcp"]}"#
+            r#"mcp_servers.swarmhub={command="/opt/bin/swarmhub-herdr",args=["mcp"],env_vars=["SWARMHUB_JOURNAL","SWARMHUB_LAUNCH_KEY","SWARMHUB_HELPER_SPOOL"]}"#
         );
         let scratch = tempfile::tempdir().unwrap();
         let plain = scratch.path().join("unmanaged");
