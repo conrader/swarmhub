@@ -3,11 +3,8 @@ import SwiftUI
 import Testing
 @testable import AgentApp
 
-// The composer row (0.6.0 report: the `+` sat lower than the paperclip, the send button lower than its neighbour, and
-// the placeholder off centre). The composer is rendered offscreen in dark mode at 2×, and the checks read where each
-// control's pixels land: the AppKit-drawn controls (the `+` menu, the round buttons) ignore their SwiftUI label frames,
-// so slot frames alone cannot catch the bug. Set SWARMHUB_COMPOSER_SHOTS=<folder> to also write the renders as PNGs.
-
+// Render the editor and toolbar offscreen at 2× and check the AppKit-backed controls and growing draft.
+// Set SWARMHUB_COMPOSER_SHOTS to a directory to save the renders.
 private let canvas = NSSize(width: 640, height: 300)
 private let scale: CGFloat = 2
 
@@ -25,9 +22,7 @@ private let scale: CGFloat = 2
 
     /// The top and bottom edges (points) of the pixels in `rect` that differ from the composer's background.
     func inkRows(in rect: CGRect) -> ClosedRange<CGFloat>? {
-        // The composer's own padding, above the row's first slot: never drawn on.
-        guard let input = slots["composer_input"], let attach = slots["composer_attach"],
-              let background = color(at: CGPoint(x: attach.minX + 2, y: input.minY - 4)) else { return nil }
+        guard let background = color(at: CGPoint(x: rect.maxX - 1, y: rect.minY)) else { return nil }
         var top: Int?, bottom: Int?
         let rows = Int((rect.minY * scale).rounded(.down))..<Int((rect.maxY * scale).rounded(.up))
         let columns = Int((rect.minX * scale).rounded(.down))..<Int((rect.maxX * scale).rounded(.up))
@@ -105,30 +100,31 @@ private let scale: CGFloat = 2
                             visibleHeight: editor?.enclosingScrollView?.contentView.bounds.height)
 }
 
-/// Every control slot is 28 × 28, shares the draft's bottom edge, and the gaps between neighbours are equal.
+/// The editor spans the width of the toolbar, with all controls in their own row below it.
 @MainActor private func expectRow(_ composer: RenderedComposer) throws {
     let input = try #require(composer.slots["composer_input"])
-    let order = ["composer_attach", "composer_manage", "composer_input", "composer_send"]
-    let frames = try order.map { id in try #require(composer.slots[id], "\(id) is missing: \(composer.slots.keys.sorted())") }
+    let attach = try #require(composer.slots["composer_attach"])
+    let send = try #require(composer.slots["composer_send"])
+    #expect(abs(input.minX - attach.minX) < 0.5)
+    #expect(abs(input.maxX - send.maxX) < 0.5)
+    #expect(attach.maxX < send.minX)
     for id in composer.controls {
         let slot = try #require(composer.slots[id])
-        #expect(abs(slot.width - ComposerMetrics.control) < 0.5 && abs(slot.height - ComposerMetrics.control) < 0.5, "\(id) slot is \(slot.size)")
-        #expect(abs(slot.maxY - input.maxY) < 0.5, "\(id) bottom \(slot.maxY) vs draft bottom \(input.maxY)")
+        #expect(abs(slot.width - ComposerMetrics.control) < 0.5 && abs(slot.height - ComposerMetrics.control) < 0.5)
+        #expect(abs(slot.midY - send.midY) < 0.5)
+        #expect(slot.minY > input.maxY)
     }
-    let gaps = zip(frames, frames.dropFirst()).map { $1.minX - $0.maxX }
-    #expect(gaps.allSatisfy { abs($0 - ComposerMetrics.spacing) < 0.5 }, "gaps \(gaps)")
 }
 
-/// Each control's pixels stay inside its slot and are centred on the last line's 28 pt band, within a point.
+/// Each control's pixels stay inside its slot and are centred vertically.
 @MainActor private func expectControlsCentred(_ composer: RenderedComposer) throws {
-    let input = try #require(composer.slots["composer_input"])
-    let band = input.maxY - ComposerMetrics.control / 2
+    let send = try #require(composer.slots["composer_send"])
     let ink = composer.controlInk()
     #expect(Set(ink.keys) == Set(composer.controls), "controls drawn: \(ink)")
     for (id, rows) in ink.sorted(by: { $0.key < $1.key }) {
         let mid = (rows.lowerBound + rows.upperBound) / 2
-        #expect(abs(mid - band) <= 1, "\(id) is drawn centred at \(mid), the row's centre is \(band) (all: \(ink))")
-        #expect(rows.upperBound - rows.lowerBound <= ComposerMetrics.control + 0.5, "\(id) is drawn \(rows.upperBound - rows.lowerBound) pt tall, over its slot")
+        #expect(abs(mid - send.midY) <= 1, "\(id) is drawn centred at \(mid), the row's centre is \(send.midY)")
+        #expect(rows.upperBound - rows.lowerBound <= ComposerMetrics.control + 0.5)
     }
 }
 
@@ -161,7 +157,7 @@ private let textTolerance: CGFloat = 2
         #expect(typed.textViewHeight.map { $0 <= (typed.visibleHeight ?? 0) + 0.5 } ?? false, "no scrolling: \(String(describing: typed.textViewHeight)) in \(String(describing: typed.visibleHeight))")
     }
 
-    @Test func multilineDraftGrowsAndKeepsControlsOnTheLastLine() async throws {
+    @Test func multilineDraftGrowsAboveTheToolbar() async throws {
         let composer = try await renderComposer("Line one\nLine two\nLine three\nLine four", shot: "four-lines")
         try expectRow(composer)
         try expectControlsCentred(composer)

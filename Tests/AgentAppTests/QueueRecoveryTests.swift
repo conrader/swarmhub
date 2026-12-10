@@ -215,7 +215,9 @@ import Testing
         let (original, bot) = steerStore(backend, url: url)
         let reads = AwaitableLog<String>()
         let http = MockHTTPProtocol.serve { request in
-            reads.append("\(request.httpMethod ?? "") \(request.url?.path ?? "")")
+            let path = request.url?.path ?? ""
+            reads.append("\(request.httpMethod ?? "") \(path)")
+            if path == "/api/workspace" { return (200, ["agents": [], "templates": []]) }
             return (200, ["items": [["id": 11, "kind": "task", "text": "First"]]])
         }
         let server = HerdrServer(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: "http://\(http.host)")
@@ -255,7 +257,10 @@ import Testing
         #expect(store.cancelQueuedSend(claim))
         #expect(!store.cancelQueuedSend(claim) && !store.hasWaitingTurn(in: chat))
         #expect(reply.deliveryReceipt == receipt && reply.turnState == .incomplete)
-        #expect(backend.calls.all == ["send:First"] && reads.all == Array(repeating: "GET /api/history/c/p/7", count: 2))
+        #expect(backend.calls.all == ["send:First"])
+        // An unanswered saved receipt checks workspace liveness after each history read.
+        let check = ["GET /api/history/c/p/7", "GET /api/workspace"]
+        #expect(reads.all == check + check)
         #expect(store.send(text: "Fresh"))
         try await backend.calls.wait { $0 == ["send:First", "send:Fresh"] }
         await backend.emit(.completed); await backend.end()
@@ -270,6 +275,57 @@ import Testing
             #expect(saved.messages.contains { $0.deliveryReceipt == receipt })
             #expect(backend.calls.all == ["send:First", "send:Fresh"])
         }
+    }
+
+    @Test func editingRetiresTheClaimBeforeTheDraftCanSend() async throws {
+        let url = temporaryStore(), backend = ScriptedTurnBackend(steerless: true)
+        let (store, bot) = steerStore(backend, url: url)
+        #expect(store.send(text: "First"))
+        try await backend.calls.wait { $0 == ["send:First"] }
+        #expect(store.send(text: "Edit me"))
+        let row = try #require(bot.messages.first { $0.content == "Edit me" })
+        let claim = try #require(store.waitingDirectClaim(for: row))
+        #expect(store.editableQueuedSend(claim))
+        #expect(store.queuedSteerTarget(for: claim) == nil)
+
+        let ledger = try store.journal()
+        store.runtime = RejectingRuntime(reading: ledger)
+        #expect(store.takeQueuedSendForEditing(claim) == nil)
+        #expect(store.waitingDirectClaim(for: row)?.id == claim.id)
+        store.runtime = ledger
+
+        #expect(store.takeQueuedSendForEditing(claim)?.isEmpty == true)
+        #expect(store.takeQueuedSendForEditing(claim) == nil)
+        #expect(!store.cancelQueuedSend(claim))
+        #expect(!store.steerQueuedSend(claim))
+        #expect(!store.canSendAsNextMessage(row))
+        await backend.emit(.completed)
+        await backend.end()
+        try await waitUntil { store.isIdle(bot) }
+        let (restored, chat) = reopen(url, backend)
+        restored.resumeRestoredNextMessages()
+        #expect(!restored.hasWaitingTurn(in: chat))
+        #expect(backend.calls.all == ["send:First"])
+    }
+
+    @Test func promotingTheWaitingHeadSteersOnlyOnce() async throws {
+        let backend = ScriptedTurnBackend()
+        let (store, bot) = steerStore(backend)
+        try await startSteerableTurn(store, backend, running: false)
+        let message = ChatMessage(role: .user, content: "Use metric")
+        bot.messages.append(message)
+        #expect(store.waitForTurn(message, in: bot, reason: TurnWaitCopy.afterAnswer, predecessor: .independent))
+        let claim = try #require(store.waitingDirectClaim(for: message))
+        #expect(store.queuedSteerTarget(for: claim) != nil)
+        #expect(store.steerQueuedSend(claim))
+        #expect(!store.steerQueuedSend(claim) && !store.cancelQueuedSend(claim))
+        try await backend.calls.wait { $0.contains("steer:Use metric") }
+        await backend.emit(.completed)
+        await backend.end()
+        try await waitUntil { store.isIdle(bot) }
+        #expect(!store.hasWaitingTurn(in: bot))
+        #expect(!store.canSendAsNextMessage(message))
+        #expect(backend.calls.all == ["send:go", "steer:Use metric"])
     }
 
     enum RetryClaim: CaseIterable { case retired, staleWaiting, submitting }

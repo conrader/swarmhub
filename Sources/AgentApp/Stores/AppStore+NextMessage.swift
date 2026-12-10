@@ -35,7 +35,60 @@ extension AppStore {
         return next
     }
 
-    @discardableResult func cancelQueuedSend(_ claim: QueuedNextMessage) -> Bool {
+    func editableQueuedSend(_ claim: QueuedNextMessage) -> Bool {
+        let row = claim.bubble
+        // Returning a predecessor would also return its dependent sends.
+        return waitingDirectClaim(for: row)?.id == claim.id && !row.isDraftSend
+            && row.metadata[GoalKey.attempt] == nil && row.metadata[HerdrBotRelay.Key.kind] == nil
+            && row.metadata[ChoiceReply.cardKey] == nil
+            && !turns.nextMessages.contains { $0.conversation === claim.conversation && $0.predecessor == .message(row.id) }
+    }
+
+    func takeQueuedSendForEditing(_ claim: QueuedNextMessage) -> [ChatAttachment]? {
+        guard editableQueuedSend(claim), let bot = claim.conversation as? Bot else { return nil }
+        let attachments: [ChatAttachment]
+        do {
+            attachments = try attachmentEncoder.copyForDraft(claim.bubble.attachments)
+        } catch {
+            presentError(error.localizedDescription, reason: .attachment, bot: bot)
+            return nil
+        }
+        guard cancelQueuedSend(claim, returnWarning: TurnWaitCopy.returnedToComposer) else {
+            discardAttachments(attachments)
+            return nil
+        }
+        return attachments
+    }
+
+    func queuedSteerTarget(for claim: QueuedNextMessage) -> ConversationTurn? {
+        guard editableQueuedSend(claim), let bot = claim.conversation as? Bot,
+              turns.nextMessages.first(where: { $0.conversation === bot })?.id == claim.id,
+              claim.bubble.replyToID == nil, claim.bubble.attachments.isEmpty,
+              claim.bubble.metadata[TurnWaitCopy.promptServer] == nil,
+              !claim.bubble.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !herdrMovingWork.contains(bot.id), !herdrWaits(bot).waits, let turn = turn(in: bot),
+              turn.steerAvailable, !turn.stopping, turn.backend != nil, turn.assistant != nil
+        else { return nil }
+        return turn
+    }
+
+    @discardableResult func steerQueuedSend(_ claim: QueuedNextMessage) -> Bool {
+        guard let turn = queuedSteerTarget(for: claim), let bot = claim.conversation as? Bot,
+              cancelQueuedSend(claim) else { return false }
+        let guidance = ChatMessage(role: .user, content: claim.bubble.content, authorID: claim.bubble.authorID)
+        guard steer(guidance, bot: bot, turn: turn) else { return false }
+        // The new steer now owns delivery and any retry. The cancelled row remains a receipt.
+        claim.bubble.metadata[SteerKey.steer] = "draftReturned"
+        let warningIndex = systemIndex(after: claim.bubble, in: bot) - 1
+        if bot.messages.indices.contains(warningIndex), bot.messages[warningIndex].role == .system,
+           bot.messages[warningIndex].content == TurnWaitCopy.cancelled {
+            bot.messages[warningIndex].content = TurnWaitCopy.promotedToSteer
+        }
+        save()
+        return true
+    }
+
+    @discardableResult func cancelQueuedSend(_ claim: QueuedNextMessage, returnWarning: String = TurnWaitCopy.cancelled) -> Bool {
         guard waitingDirectClaim(for: claim.bubble)?.id == claim.id else { return false }
         var returned = [claim], claimIDs: Set<UUID> = [claim.id], bubbleIDs: Set<UUID> = [claim.bubble.id]
         // Resolve only descendants. Cancelling a wait must never launch other ready work.
@@ -48,7 +101,7 @@ extension AppStore {
             bubbleIDs.insert(next.bubble.id)
         }
         func warning(for id: UUID) -> String {
-            id == claim.id ? TurnWaitCopy.cancelled : TurnWaitCopy.predecessorNotConfirmed
+            id == claim.id ? returnWarning : TurnWaitCopy.predecessorNotConfirmed
         }
         if persistenceEnabled {
             do {
@@ -538,6 +591,8 @@ enum TurnWaitCopy {
     }
     static let atPrompt = "Queued until the terminal is ready."
     static let afterAnswer = "Queued as the next message after this answer."
+    static let returnedToComposer = "Queued send moved to the composer for editing."
+    static let promotedToSteer = "Queued send moved into the current answer."
     static let cancelled = "Queued send cancelled. You can send this message again."
     static let behind = "Waiting: an earlier message in this chat goes first."
     static let predecessorNotConfirmed = "Not sent because the preceding message could not be confirmed. You can send this message again."

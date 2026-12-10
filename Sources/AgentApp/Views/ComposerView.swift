@@ -3,6 +3,8 @@ import SwiftUI
 
 /// The active composer submits guidance to its current turn. Stop is a separate control.
 struct ComposerView: View {
+    @State private var showOverflowBudget = false
+    @Environment(\.displayScale) private var displayScale
     @Binding var text: String; @Binding var attachments: [ChatAttachment]
     var jump: JumpToLatestButton? = nil
     let isStreaming: Bool; var canStop = false; var isStopping = false; var canSteer = false; var awaitingSteer = false
@@ -12,6 +14,10 @@ struct ComposerView: View {
     var queueFollowUp: (() -> Void)? = nil
     var workspaceQueued = false
     var deliveryNotice: String? = nil
+    var openDeliveryTerminal: (() -> Void)? = nil
+    var dock: ChatComposerDock? = nil
+    var replyPreview: String? = nil
+    var clearReply: () -> Void = {}
     var hasQueuedChain = false
     var hasBlockingOverlay = false
     var hasActiveSelection: () -> Bool = { false }
@@ -57,8 +63,17 @@ struct ComposerView: View {
     @State private var focusRequestToken = 0
     private func requestEditorFocus() { focusRequestToken &+= 1 }
     private var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
-    private var separatesFollowUps: Bool { isStreaming && queueFollowUp != nil }
-    private var showsStop: Bool { (isStreaming && !workspaceQueued) || canStop || isStopping }
+    private var actions: ComposerActions {
+        ComposerActions(streaming: isStreaming, hasQueue: queueFollowUp != nil, workspaceQueued: workspaceQueued,
+                        canStop: canStop, stopping: isStopping, canSteer: canSteer,
+                        hasContent: hasContent, reading: !reading.isEmpty)
+    }
+    private var separatesFollowUps: Bool { actions.separatesFollowUps }
+    private var showsStop: Bool { actions.showsStop }
+    private var dockState: ChatComposerDockState {
+        ChatComposerDockState(waitingCount: dock?.queue.waiting.count ?? 0,
+                              hasDecision: dock?.decision != nil, hasNotice: deliveryNotice != nil)
+    }
     var placeholder: String {
         if separatesFollowUps { return "Queue the next message…" }
         if isStreaming && canSteer { return SteerCopy.placeholder }
@@ -117,7 +132,11 @@ struct ComposerView: View {
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .accessibilityHint("Insert into message")
                     }
-                }.font(.callout).accessibilityElement(children: .contain).accessibilityLabel("Chat commands")
+                }.font(.callout).padding(4)
+                    .background(AppColor.card, in: RoundedRectangle(cornerRadius: 9))
+                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(AppColor.separator, lineWidth: 0.5))
+                    .frame(maxWidth: 420)
+                    .accessibilityElement(children: .contain).accessibilityLabel("Chat commands")
             } else if !suggestions.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(suggestions) { member in
@@ -173,154 +192,271 @@ struct ComposerView: View {
                 .accessibilityLabel("Todo mentions")
                 .accessibilityIdentifier("composer.todoMentions")
             }
+            VStack(spacing: 0) {
+                if dockState.isJoined {
+                    VStack(alignment: .leading, spacing: 0) {
+                        dock
+                        if let deliveryNotice {
+                            HStack(spacing: 8) {
+                                Label(deliveryNotice, systemImage: "info.circle")
+                                    .foregroundStyle(AppColor.secondaryText)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .accessibilityIdentifier("composer.deliveryStatus")
+                                if let openDeliveryTerminal {
+                                    Button("Open terminal", action: openDeliveryTerminal).buttonStyle(.link)
+                                }
+                            }
+                            .font(.caption).padding(.horizontal, 12).padding(.vertical, 7)
+                        }
+                    }
+                    .background(Color.primary.opacity(0.035), in: dockState.dockShape)
+                    Rectangle().fill(AppColor.separator).frame(height: 1 / displayScale)
+                        .accessibilityHidden(true)
+                }
+                composerCard
+            }
+            .glassSurface(in: RoundedRectangle(cornerRadius: 12, style: .continuous),
+                          tint: AppColor.raised.opacity(AppGlass.surfaceTint), border: Color.clear)
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(focused ? AppColor.separator.opacity(0.95) : AppColor.separator.opacity(0.72), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
+        .background {
+            ComposerHostActiveObserver(activeBox: activeBox, envHostActive: envHostActive) { active in
+                if active {
+                    installEditorMonitor()
+                    if wantsFocus {
+                        requestEditorFocus()
+                        DispatchQueue.main.async {
+                            if isHostActive, wantsFocus { tookFocus() }
+                        }
+                    }
+                } else {
+                    focused = false
+                    removeEditorMonitor()
+                    if wantsFocus { tookFocus() }
+                }
+            }
+        }
+        .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 14).frame(maxWidth: 768)
+        .fileImporter(isPresented: $importing, allowedContentTypes: imagePicker ? [.image] : [.item], allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result else { return }
+            let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
+            attach(urls); scoped.forEach { $0.stopAccessingSecurityScopedResource() }
+        }
+        .onAppear(perform: installEditorMonitor).onDisappear { removeEditorMonitor() }
+        .onChange(of: deliveryNotice) { _, notice in
+            guard isHostActive, focused, let notice, let editor = hostWindow?.firstResponder as? NSTextView else { return }
+            NSAccessibility.post(element: editor, notification: .announcementRequested,
+                                 userInfo: [.announcement: notice, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        }
+        .onChange(of: mentionMembers) { installEditorMonitor() }
+        .onChange(of: todoMentionItems) { installEditorMonitor() }
+        .onChange(of: text) { _, draft in
+            mentionMenu.reset()
+            todoMentionMenu.reset()
+            slashMenu.reset()
+            cancelNotice = nil
+            if draft != noticeDraft { commandNotice = nil }
+            if TodoMention.typedQuery(in: draft) != nil { onTodoMentionTrigger?() }
+        }
+        .task(id: cancelNotice) {
+            guard cancelNotice != nil else { return }
+            try? await Task.sleep(for: .milliseconds(2500))
+            guard !Task.isCancelled else { return }
+            cancelNotice = nil
+        }
+    }
+
+    private var composerCard: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let replyPreview {
+                HStack(spacing: 6) {
+                    Label(replyPreview, systemImage: "arrowshape.turn.up.left")
+                        .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    Button(action: clearReply) { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).accessibilityLabel("Cancel reply")
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                .padding(6).background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))
+            }
             if !attachments.isEmpty || !reading.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         ForEach(attachments) { attachment in
-                            AttachmentTile(attachment: attachment, imageBounds: CGSize(width: 80, height: 54)) { if let removeAttachment { removeAttachment(attachment) } else { attachments.removeAll { $0.id == attachment.id } } }
+                            AttachmentTile(attachment: attachment, imageBounds: CGSize(width: 80, height: 54)) {
+                                if let removeAttachment { removeAttachment(attachment) }
+                                else { attachments.removeAll { $0.id == attachment.id } }
+                            }
                         }
                         ForEach(reading) { item in ReadingChip(label: item.label) { cancelReading(item.id) } }
                     }
                 }
             }
-            // One row of 28 pt slots: each control is centred in its slot (the `+` menu is drawn by AppKit and ignores its
-            // label's frame), and the slots sit on the draft's last line as it grows.
-            HStack(alignment: .bottom, spacing: ComposerMetrics.spacing) {
-                Button { imagePicker = false; importing = true } label: { Image(systemName: "paperclip").frame(width: ComposerMetrics.control, height: ComposerMetrics.control).contentShape(Rectangle()) }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Attach files").help("Attach images, videos or documents")
-                    .composerSlot("composer_attach")
-                if !manageActions.isEmpty { ManageBotsMenu(actions: manageActions, perform: manage) { Image(systemName: "plus") }.composerSlot("composer_manage") }
-                input.chromeProbe("composer_input")
-                if separatesFollowUps && hasContent {
-                    if canSteer {
-                        Button("Steer now") { submit(steerNow: true) }
-                            .help("Send into the current answer (⌘↩)")
-                            .controlSize(.small).fixedSize().frame(height: ComposerMetrics.control)
-                            .disabled(!reading.isEmpty).chromeProbe("composer_steer")
-                    }
-                    if showsStop {
-                        Button("Queue") { submit() }
-                            .help("Queue as the next message (↩)")
-                            .controlSize(.small).fixedSize().frame(height: ComposerMetrics.control)
-                            .disabled(!reading.isEmpty).chromeProbe("composer_queue")
-                    }
-                } else if showsStop && hasContent {
-                    Button(action: { submit() }) { Image(systemName: "arrow.turn.down.right").font(.system(size: 11, weight: .semibold)) }
-                        .buttonStyle(ComposerRoundButtonStyle(prominent: false)).accessibilityLabel(followUpHelp).help(followUpHelp)
-                        .disabled(!reading.isEmpty).composerSlot("composer_steer")
-                }
-                if showsStop {
-                    Button(action: stop) { Image(systemName: "stop.fill").font(.system(size: 10, weight: .semibold)) }
-                        .buttonStyle(ComposerRoundButtonStyle(prominent: true)).accessibilityLabel("Stop response").help("Stop")
-                        .disabled(isStopping)
-                        .composerSlot("composer_send")
-                } else {
-                    Button(action: { submit() }) { Image(systemName: separatesFollowUps ? "text.badge.plus" : "arrow.up").font(.system(size: 12, weight: .semibold)) }
-                        .buttonStyle(ComposerRoundButtonStyle(prominent: true))
-                        .accessibilityLabel(separatesFollowUps ? "Queue message" : "Send message")
-                        .help(separatesFollowUps ? "Queue as the next message" : "Send message").disabled(!hasContent || !reading.isEmpty)
-                        .composerSlot("composer_send")
-                }
+            input.chromeProbe("composer_input")
+            if actions.reading {
+                Text("Preparing attachment…").font(.caption).foregroundStyle(.secondary)
             }
-            HStack(spacing: 6) {
-                let example = attachments.first { $0.id == sampleScreenshotID }
-                Button(example == nil ? "+ Screenshot" : "✓ ui-bug.png attached") {
-                    if let makeSampleScreenshot {
-                        if let example {
-                            removeAttachment?(example)
-                            sampleScreenshotID = nil
-                        } else if let image = makeSampleScreenshot() {
-                            attachments.append(image)
-                            sampleScreenshotID = image.id
-                            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = SampleScreenshot.prompt }
-                            requestEditorFocus()
-                        }
-                        return
-                    }
-                    imagePicker = true
-                    importing = true
-                }.help(sampleChat ? "Attach or remove the sample dialog screenshot" : "Choose a screenshot to attach")
-                if offersGoal {
-                    Button("/goal") {
-                        if !text.hasPrefix("/goal ") { text = "/goal " + text }
-                        requestEditorFocus()
-                    }.help("Start a goal with this draft")
-                    GoalBudgetButton(draft: $text, sample: sampleChat) { requestEditorFocus() }
-                }
-                if let voiceMemo {
-                    QuickVoiceMemoComposerControl(
-                        voiceMemo: voiceMemo,
-                        targetBotID: voiceMemoTargetBotID,
-                        onDeliver: onDeliverVoiceMemo
-                    )
-                }
-                Spacer(minLength: 4)
-                jump
-                Text("⌘↵ send").font(.caption.monospaced()).foregroundStyle(AppColor.secondaryText)
-            }.buttonStyle(.appleSecondary).controlSize(.small)
+            toolbar
             if let voiceMemo {
                 QuickVoiceMemoStatusBanner(voiceMemo: voiceMemo, onRetryDeliver: onDeliverVoiceMemo)
             }
             if let commandNotice, noticeDraft == text { Text(commandNotice).font(.callout).textSelection(.enabled) }
-            if let cancelNotice {
-                Text(cancelNotice).font(.caption).foregroundStyle(AppColor.secondaryText)
-                    .padding(.leading, ComposerMetrics.control + ComposerMetrics.spacing)
+            if let cancelNotice { Text(cancelNotice).font(.caption).foregroundStyle(AppColor.secondaryText) }
+            if let hint, hint != SteerCopy.hint || canSteer {
+                Text(hint).font(.caption).foregroundStyle(AppColor.secondaryText)
             }
-            if let deliveryNotice {
-                Label(deliveryNotice, systemImage: "info.circle")
-                    .font(.caption).foregroundStyle(AppColor.secondaryText)
-                    .padding(.leading, ComposerMetrics.control + ComposerMetrics.spacing)
-                    .accessibilityIdentifier("composer.deliveryStatus")
-            }
-            if let hint, hint != SteerCopy.hint || canSteer { Text(hint).font(.caption).foregroundStyle(AppColor.secondaryText).padding(.leading, ComposerMetrics.control + ComposerMetrics.spacing) }
-        }.padding(8)
-            .glassSurface(in: RoundedRectangle(cornerRadius: 10, style: .continuous), tint: AppColor.raised.opacity(AppGlass.surfaceTint))
-            .editorOutline(focused: focused, corner: 10)
-            .background {
-        ComposerHostActiveObserver(activeBox: activeBox, envHostActive: envHostActive) { active in
-            if active {
-                installEditorMonitor()
-                if wantsFocus {
-                    requestEditorFocus()
-                    DispatchQueue.main.async {
-                        if isHostActive, wantsFocus { tookFocus() }
-                    }
-                }
-            } else {
-                focused = false
-                removeEditorMonitor()
-                if wantsFocus { tookFocus() }
+        }
+        .padding(10)
+        .background(Color.primary.opacity(0.018), in: dockState.composerShape)
+    }
+
+    private var toolbar: some View {
+        ViewThatFits(in: .horizontal) {
+            toolbarRow(overflow: false, showHint: true)
+            toolbarRow(overflow: false, showHint: false)
+            toolbarRow(overflow: true, showHint: false)
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack { attachmentButton; overflowMenu; Spacer(minLength: 0); jump }
+                primaryActions
             }
         }
     }
-    .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 14).frame(maxWidth: 768)
-            .fileImporter(isPresented: $importing, allowedContentTypes: imagePicker ? [.image] : [.item], allowsMultipleSelection: true) { result in
-                guard case .success(let urls) = result else { return }
-                let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
-                attach(urls); scoped.forEach { $0.stopAccessingSecurityScopedResource() }
+
+    private func toolbarRow(overflow: Bool, showHint: Bool) -> some View {
+        HStack(spacing: ComposerMetrics.spacing) {
+            attachmentButton
+            if overflow {
+                overflowMenu
+            } else {
+                secondaryControls
             }
-            .onAppear(perform: installEditorMonitor).onDisappear { removeEditorMonitor() }
-            .onChange(of: deliveryNotice) { _, notice in
-                guard isHostActive, focused, let notice, let editor = hostWindow?.firstResponder as? NSTextView else { return }
-                NSAccessibility.post(element: editor, notification: .announcementRequested,
-                                     userInfo: [.announcement: notice, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+            Spacer(minLength: 4)
+            jump.fixedSize()
+            if showHint {
+                Text(actions.keyboardHint).font(.caption.monospaced()).foregroundStyle(AppColor.secondaryText).fixedSize()
             }
-            .onChange(of: mentionMembers) { installEditorMonitor() }
-            .onChange(of: todoMentionItems) { installEditorMonitor() }
-            .onChange(of: text) { _, draft in
-                mentionMenu.reset()
-                todoMentionMenu.reset()
-                slashMenu.reset()
-                cancelNotice = nil
-                if draft != noticeDraft { commandNotice = nil }
-                if TodoMention.typedQuery(in: draft) != nil { onTodoMentionTrigger?() }
+            primaryActions
+        }
+    }
+
+    private var attachmentButton: some View {
+        Button {
+            imagePicker = false
+            importing = true
+        } label: {
+            Image(systemName: "paperclip").frame(width: ComposerMetrics.control, height: ComposerMetrics.control)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Attach files")
+        .help("Attach images, videos or documents").composerSlot("composer_attach")
+    }
+
+    @ViewBuilder private var secondaryControls: some View {
+        Button(action: toggleScreenshot) {
+            Image(systemName: screenshotLabel == "Screenshot" ? "camera" : "checkmark.circle")
+        }.buttonStyle(.appleIcon).accessibilityLabel(screenshotLabel).help(screenshotLabel)
+        if !manageActions.isEmpty {
+            ManageBotsMenu(actions: manageActions, perform: manage) { Image(systemName: "plus") }
+                .composerSlot("composer_manage")
+        }
+        if offersGoal {
+            Button("/goal", action: insertGoal).buttonStyle(.appleSecondary).help("Start a goal with this draft")
+            GoalBudgetButton(draft: $text, sample: sampleChat) { requestEditorFocus() }
+                .buttonStyle(.appleSecondary)
+        }
+        if let voiceMemo {
+            QuickVoiceMemoComposerControl(voiceMemo: voiceMemo, targetBotID: voiceMemoTargetBotID, onDeliver: onDeliverVoiceMemo)
+        }
+    }
+
+    private var overflowMenu: some View {
+        Menu {
+            Button(screenshotLabel, systemImage: "camera", action: toggleScreenshot)
+            ForEach(manageActions) { action in Button(action.title, systemImage: action.systemImage) { manage(action) } }
+            if offersGoal {
+                Button("/goal", action: insertGoal)
+                if SlashCommand.editableGoal(in: text) != nil {
+                    Button("Budget…") { showOverflowBudget = true }
+                }
             }
-            .task(id: cancelNotice) {
-                guard cancelNotice != nil else { return }
-                try? await Task.sleep(for: .milliseconds(2500))
-                guard !Task.isCancelled else { return }
-                cancelNotice = nil
+            if let voiceMemo {
+                QuickVoiceMemoOverflowActions(voiceMemo: voiceMemo, targetBotID: voiceMemoTargetBotID, onDeliver: onDeliverVoiceMemo)
             }
+        } label: {
+            Image(systemName: "ellipsis")
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel("More composer actions")
+        .composerSlot(manageActions.isEmpty ? "composer_more" : "composer_manage")
+        .modifier(GoalBudgetPopover(draft: $text, sample: sampleChat, showing: $showOverflowBudget, focusComposer: requestEditorFocus))
+    }
+
+    private var screenshotLabel: String {
+        attachments.contains { $0.id == sampleScreenshotID } ? "Remove ui-bug.png" : "Screenshot"
+    }
+
+    private func toggleScreenshot() {
+        if let makeSampleScreenshot {
+            if let example = attachments.first(where: { $0.id == sampleScreenshotID }) {
+                if let removeAttachment { removeAttachment(example) } else { attachments.removeAll { $0.id == example.id } }
+                sampleScreenshotID = nil
+            } else if let image = makeSampleScreenshot() {
+                attachments.append(image)
+                sampleScreenshotID = image.id
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = SampleScreenshot.prompt }
+                requestEditorFocus()
+            }
+        } else {
+            imagePicker = true
+            importing = true
+        }
+    }
+
+    private func insertGoal() {
+        if !text.hasPrefix("/goal ") { text = "/goal " + text }
+        requestEditorFocus()
+    }
+
+    private func submitHelp(_ title: String) -> String {
+        actions.reading ? "Preparing attachment…" : title
+    }
+
+    private var primaryActions: some View {
+        HStack(spacing: ComposerMetrics.spacing) {
+            if actions.showsFollowUpChoices {
+                if canSteer {
+                    Button("Steer now") { submit(steerNow: true) }
+                        .help(submitHelp("Send into the current answer (⌘↩)"))
+                        .controlSize(.small).fixedSize().frame(height: ComposerMetrics.control)
+                        .disabled(actions.reading).chromeProbe("composer_steer")
+                }
+                if showsStop {
+                    Button("Queue") { submit() }
+                        .help(submitHelp("Queue as the next message (↩)"))
+                        .controlSize(.small).fixedSize().frame(height: ComposerMetrics.control)
+                        .disabled(actions.reading).chromeProbe("composer_queue")
+                }
+            } else if showsStop && hasContent {
+                Button(action: { submit() }) { Image(systemName: "arrow.turn.down.right").font(.system(size: 11, weight: .semibold)) }
+                    .buttonStyle(ComposerRoundButtonStyle(prominent: false)).accessibilityLabel(followUpHelp).help(submitHelp(followUpHelp))
+                    .disabled(actions.reading).composerSlot("composer_steer")
+            }
+            if showsStop {
+                Button(action: stop) { Image(systemName: "stop.fill").font(.system(size: 10, weight: .semibold)) }
+                    .buttonStyle(ComposerRoundButtonStyle(prominent: true)).accessibilityLabel("Stop response").help("Stop")
+                    .disabled(isStopping)
+                    .composerSlot("composer_send")
+            } else {
+                Button(action: { submit() }) { Image(systemName: separatesFollowUps ? "text.badge.plus" : "arrow.up").font(.system(size: 12, weight: .semibold)) }
+                    .buttonStyle(ComposerRoundButtonStyle(prominent: true))
+                    .accessibilityLabel(separatesFollowUps ? "Queue message" : "Send message")
+                    .help(submitHelp(separatesFollowUps ? "Queue as the next message" : "Send message")).disabled(!actions.canSubmit)
+                    .composerSlot("composer_send")
+            }
+        }.fixedSize()
     }
 
     /// The draft, sized by a hidden copy of its text (wrapped lines included): two lines of height by default, the first line
@@ -409,12 +545,13 @@ struct ComposerView: View {
     }
 
     private func submit(steerNow: Bool = false) {
+        guard !actions.reading else { return }
         if let choice = slashMenu.selection(for: text) { insert(choice); return }
         commandNotice = nil
         cancelNotice = nil
         switch ComposerSubmission(draft: text, hasAttachments: !attachments.isEmpty) {
         case .message:
-            if separatesFollowUps, !(steerNow && canSteer), let queueFollowUp { queueFollowUp() } else { send() }
+            if actions.routesToQueue(steerNow: steerNow), let queueFollowUp { queueFollowUp() } else { send() }
         case .edit(let draft, let hint):
             slashMenu.reset()
             text = draft
@@ -554,6 +691,27 @@ enum ComposerSuggestion {
 }
 
 /// The composer row's geometry (`ComposerLayoutTests` checks it on rendered pixels).
+struct ComposerActions {
+    let streaming: Bool
+    let hasQueue: Bool
+    let workspaceQueued: Bool
+    let canStop: Bool
+    let stopping: Bool
+    let canSteer: Bool
+    let hasContent: Bool
+    let reading: Bool
+
+    var separatesFollowUps: Bool { streaming && hasQueue }
+    var showsStop: Bool { (streaming && !workspaceQueued) || canStop || stopping }
+    var showsFollowUpChoices: Bool { separatesFollowUps && hasContent }
+    var canSubmit: Bool { hasContent && !reading }
+    var keyboardHint: String { separatesFollowUps && canSteer ? "↩ queue · ⌘↩ steer" : "↩ send" }
+
+    func routesToQueue(steerNow: Bool) -> Bool {
+        separatesFollowUps && !(steerNow && canSteer)
+    }
+}
+
 enum ComposerMetrics {
     /// Every control's slot, and the draft's height at one line.
     static let control: CGFloat = 28

@@ -757,6 +757,31 @@ struct QuickVoiceMemoComposerControl: View {
     }
 }
 
+struct QuickVoiceMemoOverflowActions: View {
+    @ObservedObject var voiceMemo: QuickVoiceMemoController
+    let targetBotID: UUID?
+    let onDeliver: ((QuickVoiceMemoResult) -> Void)?
+
+    var body: some View {
+        if voiceMemo.isRecording {
+            Button("Stop voice memo", systemImage: "stop.circle.fill") {
+                Task {
+                    if let result = await voiceMemo.stopRecording() { onDeliver?(result) }
+                }
+            }.accessibilityIdentifier("composer.voiceMemo.stop")
+            Button("Cancel voice memo", systemImage: "xmark") {
+                Task { await voiceMemo.cancelRecording() }
+            }.accessibilityIdentifier("composer.voiceMemo.cancel")
+        } else if case .transcribing = voiceMemo.state {
+            Button("Transcribing…") {}.disabled(true)
+        } else {
+            Button("Voice Note", systemImage: "mic") {
+                Task { await voiceMemo.startRecording(targetBotID: targetBotID) }
+            }.accessibilityIdentifier("composer.voiceMemo.start")
+        }
+    }
+}
+
 /// Compact banner rendered in `ComposerView` when a voice memo delivery fails,
 /// recording fails, or local transcription falls back to audio attachment(s).
 struct QuickVoiceMemoStatusBanner: View {

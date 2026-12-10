@@ -8,10 +8,11 @@ import SwiftUI
 struct HerdrPromptCard: View {
     let bot: Bot
     var group: GroupChat? = nil
+    var refreshesPrompt = true
 
     var body: some View {
         BotStoreAware(bot: bot) { relay in
-            HerdrPromptCardBody(store: relay.store, bot: bot, group: group)
+            HerdrPromptCardBody(store: relay.store, bot: bot, group: group, refreshesPrompt: refreshesPrompt)
         }
     }
 }
@@ -20,6 +21,7 @@ private struct HerdrPromptCardBody: View {
     let store: AppStore
     let bot: Bot
     var group: GroupChat? = nil
+    let refreshesPrompt: Bool
     @State private var terminal = false
     @State private var signIn: HerdrClient.SignInStart?
     @State private var starting = false
@@ -33,7 +35,7 @@ private struct HerdrPromptCardBody: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                     // Follow a second question while the card is on screen.
                     .task(id: prompt.since) {
-                        guard store.launchWorkEnabled else { return }
+                        guard refreshesPrompt, store.launchWorkEnabled else { return }
                         while !Task.isCancelled {
                             await store.refreshHerdrPrompt(for: bot, in: group)
                             do { try await Task.sleep(for: .seconds(4)) } catch { return }

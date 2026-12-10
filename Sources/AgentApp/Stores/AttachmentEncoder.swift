@@ -114,6 +114,30 @@ struct AttachmentEncoder {
 
     func fileURL(for attachment: ChatAttachment) -> URL? { attachment.fileName.map { directory.appending(path: $0) } }
 
+    /// Draft chips own their files. Give a returned queue item separate copies from its transcript row.
+    func copyForDraft(_ attachments: [ChatAttachment]) throws -> [ChatAttachment] {
+        var copies: [ChatAttachment] = []
+        do {
+            for attachment in attachments {
+                guard let url = fileURL(for: attachment) else {
+                    copies.append(attachment)
+                    continue
+                }
+                var copy = try store(Data(contentsOf: url), kind: attachment.kind, mime: attachment.mimeType,
+                                     name: attachment.name, ext: url.pathExtension)
+                copy.text = attachment.text
+                copy.pageCount = attachment.pageCount
+                copy.summary = attachment.summary
+                copy.sourceArtifactID = attachment.sourceArtifactID
+                copies.append(copy)
+            }
+            return copies
+        } catch {
+            discard(copies)
+            throw error
+        }
+    }
+
     func retryPayload(_ attachments: [ChatAttachment], workspace: Bool) throws -> (images: [String], files: [HerdrClient.TaskFile]) {
         if workspace {
             let files = try attachments.map(taskFile(for:))

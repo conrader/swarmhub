@@ -93,19 +93,19 @@ struct GroupChatView: View {
             }
             Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
             VStack(spacing: 0) {
-                if store.helperSteeringDrafts[group.id] == nil, let reply = store.replyTo {
-                    HStack { Image(systemName: "arrowshape.turn.up.left"); Text("Replying to \(authorName(reply)): \(store.displayLine(reply))").lineLimit(1); Spacer(); Button { store.replyTo = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }
-                        .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 28).padding(.top, 8).frame(maxWidth: 768)
-                }
                 reviewTray(members)
-                ChatQueueSummary(queue: queue).id(group.id)
                 if let guidance = store.helperSteeringDrafts[group.id] {
+                    ChatQueueSummary(queue: queue).id(group.id).frame(maxWidth: 720)
                     HelperSteeringComposer(draft: guidance, chatID: group.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
                 } else {
                     mentionFeedback.font(.callout).padding(.horizontal)
                     AttachmentComposer(intake: intake) { attachments in
+                     let reply = store.replyTo
                      ComposerView(text: $draft, attachments: attachments, jump: jumpToLatest, isStreaming: store.isStreaming(in: group), canStop: store.canStop(in: group), canSteer: store.canSteer(in: group), hint: store.steerHint,
                                  send: { send() }, stop: { store.stop(group) },
+                                 dock: ChatComposerDock(queue: queue, decision: nil, edit: nil),
+                                 replyPreview: reply.map { "Replying to \(authorName($0)): \(store.displayLine($0))" },
+                                 clearReply: { store.replyTo = nil },
                                  hasQueuedChain: store.hasWaitingTurn(in: group),
                                  hasActiveSelection: { selection.hasActiveSelection },
                                  cancelChain: { store.cancelMessageChain(in: group) },

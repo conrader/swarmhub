@@ -162,12 +162,82 @@ extension ChatMessage {
     var isQueuedUserMessage: Bool { role == .user && metadata[TurnWaitCopy.key] == "waiting" }
 }
 
+struct ChatComposerDockState: Equatable {
+    let waitingCount: Int
+    let hasDecision: Bool
+    let hasNotice: Bool
+
+    var isJoined: Bool { waitingCount > 0 || hasDecision || hasNotice }
+    var defaultQueueExpanded: Bool { (1...2).contains(waitingCount) }
+    var composerShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(topLeadingRadius: isJoined ? 0 : 12, bottomLeadingRadius: 12,
+                               bottomTrailingRadius: 12, topTrailingRadius: isJoined ? 0 : 12)
+    }
+    var dockShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(topLeadingRadius: 12, bottomLeadingRadius: 0,
+                               bottomTrailingRadius: 0, topTrailingRadius: 12)
+    }
+}
+
+struct ChatComposerDecision {
+    let summary: String
+    let deliveryBlocked: Bool
+    var actionTitle = "Review"
+    var action: (() -> Void)? = nil
+    var refreshPromptSince: Date? = nil
+    var refreshPrompt: (() async -> Void)? = nil
+    var details: AnyView? = nil
+}
+
+struct ChatComposerDock: View {
+    let queue: ChatQueuePresentation
+    let decision: ChatComposerDecision?
+    let edit: ((QueuedNextMessage) -> Void)?
+    @State private var reviewing = false
+
+    var body: some View {
+        if let decision {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "hand.raised.fill").foregroundStyle(AppColor.caution).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Needs your decision").fontWeight(.semibold).foregroundStyle(AppColor.caution)
+                        Text(decision.summary).lineLimit(1)
+                        Text(decision.deliveryBlocked
+                             ? "You can keep drafting. Answer the prompt to send."
+                             : "You can still draft and queue messages.")
+                            .foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    Button(reviewing && decision.action == nil ? "Hide details" : decision.actionTitle) {
+                        if let action = decision.action { action() } else { reviewing.toggle() }
+                    }.controlSize(.small)
+                }.font(.caption).padding(.horizontal, 12).padding(.vertical, 7)
+                if reviewing, let details = decision.details {
+                    ScrollView { details }.frame(maxHeight: 220)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 8).padding(.bottom, 6)
+                }
+            }
+            .background(AppColor.caution.opacity(0.06))
+            .task(id: decision.refreshPromptSince) {
+                guard let refresh = decision.refreshPrompt else { return }
+                while !Task.isCancelled {
+                    await refresh()
+                    do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                }
+            }
+        }
+        ChatQueueSummary(queue: queue, edit: edit)
+    }
+}
+
 struct ChatQueueSummary: View {
     let queue: ChatQueuePresentation
+    var edit: ((QueuedNextMessage) -> Void)? = nil
 
     var body: some View {
         StoreAware { relay in
-            ChatQueueSummaryBody(store: relay.store, queue: queue)
+            ChatQueueSummaryBody(store: relay.store, queue: queue, edit: edit)
         }
     }
 }
@@ -175,45 +245,82 @@ struct ChatQueueSummary: View {
 private struct ChatQueueSummaryBody: View {
     let store: AppStore
     let queue: ChatQueuePresentation
-    @State private var expanded = false
+    let edit: ((QueuedNextMessage) -> Void)?
+    @State private var expansion: Bool?
+
+    private var expanded: Bool {
+        expansion ?? ChatComposerDockState(waitingCount: queue.waiting.count, hasDecision: false, hasNotice: false).defaultQueueExpanded
+    }
 
     var body: some View {
         if !queue.waiting.isEmpty {
-            Button { expanded.toggle() } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "clock")
-                    Text("\(queue.waiting.count) queued").fontWeight(.semibold)
-                    if let reason = queue.reason {
-                        Text(reason).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Image(systemName: "chevron.up").imageScale(.small)
-                }
-                .font(.caption).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).help("View queued messages")
-            .padding(.horizontal, 20).padding(.vertical, 4)
-            .frame(maxWidth: 720, alignment: .leading)
-            .popover(isPresented: $expanded, arrowEdge: .top) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Queued messages").font(.headline)
-                    if let reason = queue.reason { Text(reason).font(.caption).foregroundStyle(.secondary) }
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 10) {
-                            ForEach(queue.waiting) { message in
-                                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                    Text(verbatim: SidebarFragment.preview(message))
-                                        .lineLimit(3).frame(maxWidth: .infinity, alignment: .leading)
-                                    if let claim = store.waitingDirectClaim(for: message) {
-                                        Button("Cancel") { store.cancelQueuedSend(claim) }
-                                            .controlSize(.small).accessibilityLabel("Cancel queued send")
-                                    }
-                                }
-                            }
+            VStack(spacing: 0) {
+                Button { expansion = !expanded } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock")
+                        Text("\(queue.waiting.count) queued").fontWeight(.semibold).fixedSize()
+                        if let reason = queue.reason {
+                            Text(reason).foregroundStyle(.secondary).lineLimit(1)
                         }
-                    }.frame(maxHeight: 240).fixedSize(horizontal: false, vertical: true)
-                }.padding(14).frame(width: 320)
+                        Spacer(minLength: 4)
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down").imageScale(.small)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(expanded ? "Collapse queued messages" : "Expand queued messages")
+                .padding(.vertical, 7)
+                if expanded {
+                    ScrollView {
+                        VStack(spacing: 4) {
+                            ForEach(queue.waiting) { message in queueRow(message) }
+                        }
+                    }.frame(maxHeight: 150).fixedSize(horizontal: false, vertical: true)
+                        .padding(.bottom, 7)
+                }
             }
-            .onDisappear { expanded = false }
+            .font(.caption).padding(.horizontal, 12)
+            .onDisappear { expansion = nil }
+        }
+    }
+
+    private func queueRow(_ message: ChatMessage) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                preview(message)
+                rowActions(message)
+            }
+            VStack(alignment: .trailing, spacing: 4) {
+                preview(message)
+                rowActions(message)
+            }
+        }
+        .padding(6).background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func preview(_ message: ChatMessage) -> some View {
+        HStack(spacing: 5) {
+            Text(verbatim: SidebarFragment.preview(message)).lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if !message.attachments.isEmpty {
+                Label("\(message.attachments.count)", systemImage: "paperclip")
+                    .foregroundStyle(.secondary).fixedSize()
+                    .accessibilityLabel("\(message.attachments.count) attachments")
+            }
+        }
+    }
+
+    @ViewBuilder private func rowActions(_ message: ChatMessage) -> some View {
+        if let claim = store.waitingDirectClaim(for: message) {
+            HStack(spacing: 6) {
+                if let edit, store.editableQueuedSend(claim) {
+                    Button("Edit") { edit(claim) }
+                }
+                if store.queuedSteerTarget(for: claim) != nil {
+                    Button("Steer now") { store.steerQueuedSend(claim) }
+                }
+                Button("Cancel") { store.cancelQueuedSend(claim) }.accessibilityLabel("Cancel queued send")
+            }.controlSize(.small).fixedSize()
         }
     }
 }

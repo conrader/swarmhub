@@ -345,7 +345,9 @@ extension AppStore {
                 source.metadata[key] = nil
                 // The card owns the retry. Keep this old row out of model history and the steer resend UI.
                 bubble.metadata[SteerKey.steer] = "draftReturned"
-            } else if next.predecessor != .conversation { bubble.metadata[SteerKey.steer] = "failed" }
+            } else if next.predecessor != .conversation {
+                bubble.metadata[SteerKey.steer] = warning == TurnWaitCopy.returnedToComposer ? "draftReturned" : "failed"
+            }
             TurnWaitCopy.clearDestination(of: next.bubble)
             endWait(next.bubble, in: next.conversation)
             addWarning(warning, in: next.conversation, after: next.bubble)

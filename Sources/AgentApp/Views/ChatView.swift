@@ -410,8 +410,6 @@ struct PooledChatView: View {
     /// that glass surfaces standing close together are drawn together.
     private func bottomBar(queue: ChatQueuePresentation, requests: [HerdrCreationProposal], hasCommands: Bool) -> some View {
         VStack(spacing: 0) {
-            ChatQueueSummary(queue: queue).id(bot.id)
-            if store.helperSteeringDrafts[bot.id] == nil, let reply = store.replyTo { HStack { Image(systemName: "arrowshape.turn.up.left"); Text("Replying to \(reply.role == .user ? "you" : bot.name): \(store.displayLine(reply))").lineLimit(1); Spacer(); Button { store.replyTo = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 28).padding(.top, 8).frame(maxWidth: 768) }
             if bot.isReadOnlyArchive {
                 jumpToLatest
                 Text(bot.retiredBackend.map { "Read-only chat from \($0)." } ?? "Read-only chat from Grok Bot.").font(.system(size: 12)).foregroundStyle(.secondary).padding(14).frame(maxWidth: .infinity)
@@ -420,18 +418,20 @@ struct PooledChatView: View {
                 // terminal; and what the main bot asks: new bots (Create or Dismiss), additions to "About you"
                 // (Remember or Don't save), and, once, the offer to get to know them.
                 VStack(spacing: 8) {
-                    if bot.backend == .herdr {
-                        if store.herdrTerminalSession(for: bot) == nil, store.herdrPrompts[bot.id] == nil, store.herdrReadiness[bot.id]?.isBlocked == true {
+                    if bot.backend == .herdr, store.helperSteeringDrafts[bot.id] != nil {
+                        if store.herdrTerminalSession(for: bot) == nil, store.herdrPrompts[bot.id] == nil,
+                           store.herdrReadiness[bot.id]?.isBlocked == true {
                             Button("View terminal") { Task { await store.viewHerdrTerminal(for: bot) } }
                                 .buttonStyle(.link).font(.caption)
                         }
-                        let server = store.herdrServer(for: bot)
-                        ChatBottomApprovals(bot: bot, server: server, hasCommands: hasCommands, viewport: viewport)
+                        ChatBottomApprovals(bot: bot, server: store.herdrServer(for: bot), hasCommands: hasCommands, viewport: viewport)
                     }
                     if store.createsHerdrBots(bot) {
                         if !bot.messages.isEmpty { HerdrIntroOffer(bot: bot) }
                         HerdrAboutYouCard(bot: bot)
-                        ChatBottomBotRequests(bot: bot, requests: requests, shown: queue.transcript, viewport: viewport)
+                        if store.helperSteeringDrafts[bot.id] != nil {
+                            ChatBottomBotRequests(bot: bot, requests: requests, shown: queue.transcript, viewport: viewport)
+                        }
                         HerdrModelChangeCard(manager: bot)
                         HerdrSleepRequestCard(manager: bot)
                     }
@@ -442,9 +442,12 @@ struct PooledChatView: View {
                 }
                 if bot.sampleProfile != nil, store.helperSteeringDrafts[bot.id] == nil { SampleWalkthroughBar(bot: bot) }
                 if let guidance = store.helperSteeringDrafts[bot.id] {
+                    ChatQueueSummary(queue: queue).id(bot.id).frame(maxWidth: 720)
                     HelperSteeringComposer(draft: guidance, chatID: bot.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
                 } else {
-                    ChatComposerHost(relay: relay, bot: bot, initialDraft: initialDraft, viewport: viewport, jump: jumpToLatest, hasBlockingOverlay: terminal != nil, hasActiveSelection: { selection.hasActiveSelection })
+                    ChatComposerHost(relay: relay, bot: bot, initialDraft: initialDraft, viewport: viewport,
+                                     jump: jumpToLatest, queue: queue, requests: requests, hasCommands: hasCommands,
+                                     hasBlockingOverlay: terminal != nil, hasActiveSelection: { selection.hasActiveSelection })
                 }
             }
         }
@@ -604,8 +607,11 @@ private struct ReleaseNotesExampleButton: View {
 private struct ChatComposerHost: View {
     @ObservedObject var relay: StoreRelay
     let bot: Bot
-    let viewport: ChatViewport
+    @ObservedObject var viewport: ChatViewport
     let jump: JumpToLatestButton
+    let queue: ChatQueuePresentation
+    let requests: [HerdrCreationProposal]
+    let hasCommands: Bool
     let hasBlockingOverlay: Bool
     let hasActiveSelection: () -> Bool
     @State private var draft: String
@@ -616,11 +622,16 @@ private struct ChatComposerHost: View {
     private var store: AppStore { relay.store }
     private var intake: AttachmentIntake { store.attachmentIntake(for: bot.id) }
 
-    init(relay: StoreRelay, bot: Bot, initialDraft: String, viewport: ChatViewport, jump: JumpToLatestButton, hasBlockingOverlay: Bool = false, hasActiveSelection: @escaping () -> Bool = { false }) {
+    init(relay: StoreRelay, bot: Bot, initialDraft: String, viewport: ChatViewport, jump: JumpToLatestButton,
+         queue: ChatQueuePresentation, requests: [HerdrCreationProposal], hasCommands: Bool,
+         hasBlockingOverlay: Bool, hasActiveSelection: @escaping () -> Bool) {
         self.relay = relay
         self.bot = bot
         self.viewport = viewport
         self.jump = jump
+        self.queue = queue
+        self.requests = requests
+        self.hasCommands = hasCommands
         self.hasBlockingOverlay = hasBlockingOverlay
         self.hasActiveSelection = hasActiveSelection
         _draft = State(initialValue: initialDraft)
@@ -628,63 +639,7 @@ private struct ChatComposerHost: View {
     }
 
     var body: some View {
-        AttachmentComposer(intake: intake) { attachments in
-            ComposerView(text: $draft, attachments: attachments, jump: jump, isStreaming: store.isStreaming(in: bot), canStop: store.canStop(in: bot), isStopping: store.isStopping(bot), canSteer: store.canSteer(in: bot), awaitingSteer: store.turn(in: bot)?.awaitingSteerCapability == true, hint: store.steerHint ?? store.herdrFirstReplyHint(for: bot),
-                         send: { send(queueFollowUp: !store.isStreaming(in: bot) && store.herdrPresence(for: bot)?.isActive == true) }, stop: {
-                             UIClickDiagnostics.shared.recordUIAction(action: "stop_turn", source: "composer_stop", botID: bot.id, botName: bot.name)
-                             store.stop(bot)
-                         },
-                         queueFollowUp: bot.backend == .herdr ? { send(queueFollowUp: true) } : nil,
-                         workspaceQueued: store.isWorkspaceQueued(in: bot),
-                         deliveryNotice: store.herdrComposerNotice(for: bot),
-                         hasQueuedChain: store.hasWaitingTurn(in: bot) || store.hasHeldBurst(in: bot),
-                         hasBlockingOverlay: hasBlockingOverlay,
-                         hasActiveSelection: hasActiveSelection,
-                         cancelChain: {
-                             UIClickDiagnostics.shared.recordUIAction(action: "cancel_chain", source: "composer_cancel_chain", botID: bot.id, botName: bot.name)
-                             return store.cancelMessageChain(in: bot)
-                         },
-                         attach: attach, pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
-                         reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
-                         mentionMembers: store.directMentionMembers,
-                         todoMentionItems: draft.contains("#") ? store.todoMentionItems(for: bot) : [],
-                         onTodoMentionTrigger: {
-                             guard bot.backend == .herdr else { return }
-                             let server = store.herdrServer(for: bot)
-                             if store.fleetTodosByServer[server.id] == nil,
-                                !store.fleetTodosUnsupported.contains(server.id),
-                                store.fleetTodosErrors[server.id] == nil {
-                                 Task { await store.refreshFleetTodos(for: server) }
-                             }
-                         },
-                         isGroupChat: false,
-                         manageActions: store.createsHerdrBots(bot) ? [.newBot, .getToKnowMe] : [],
-                         manage: { action in if let updated = action.insertingRequest(in: draft) { draft = updated } else if store.startHerdrIntro(for: bot, again: true) { store.chatScroll.personSent(bot.id) } },
-                         wantsFocus: wantsFocus,
-                         focusRequestID: focusRequestID,
-                         tookFocus: {
-                             wantsFocus = false
-                             if store.composerFocusSignal.target == bot.id { store.composerFocus = nil }
-                         },
-                         recipient: bot.name,
-                         offersGoal: bot.offersChatGoal, suggestion: store.suggestion(for: bot), sampleChat: bot.sampleProfile != nil,
-                         makeSampleScreenshot: bot.sampleProfile == nil ? nil : {
-                             SampleScreenshot.png.flatMap { store.prepareAttachment(imageData: $0, name: SampleScreenshot.name) }
-                         },
-                         goalCommand: { command in
-                             let notice = store.handleGoalCommand(command, in: bot, attachments: intake.items)
-                             if case .start = command, notice == nil { intake.items = []; store.replyTo = nil }
-                             if notice == nil { store.chatScroll.personSent(bot.id) }
-                             return notice
-                         },
-                         voiceMemo: store.meetingRecorder.voiceMemo,
-                         voiceMemoTargetBotID: bot.id,
-                         onDeliverVoiceMemo: { result in
-                             Task { @MainActor in
-                                 _ = await store.deliverVoiceMemo(result, to: bot, recorder: store.meetingRecorder)
-                             }
-                         })
-        }
+        AttachmentComposer(intake: intake, content: composer)
         .background(ComposerFocusListener(chatID: bot.id, signal: store.composerFocusSignal) {
             wantsFocus = true
             focusRequestID &+= 1
@@ -734,6 +689,146 @@ private struct ChatComposerHost: View {
                 focusRequestID &+= 1
             }
         }
+    }
+
+    private func composer(attachments: Binding<[ChatAttachment]>) -> ComposerView {
+        let decision = pendingDecision
+        let notice = store.herdrComposerNotice(for: bot)
+        let reply = store.draftReplyIDs[bot.id].flatMap { queue.byID[$0] }
+        let edit: ((QueuedNextMessage) -> Void)?
+        if canUseQueuedDraft {
+            edit = { claim in editQueuedSend(claim) }
+        } else {
+            edit = nil
+        }
+        let dock = ChatComposerDock(queue: queue, decision: decision, edit: edit)
+        return ComposerView(text: $draft, attachments: attachments, jump: jump, isStreaming: store.isStreaming(in: bot), canStop: store.canStop(in: bot), isStopping: store.isStopping(bot), canSteer: store.canSteer(in: bot), awaitingSteer: store.turn(in: bot)?.awaitingSteerCapability == true, hint: store.steerHint ?? store.herdrFirstReplyHint(for: bot),
+                     send: { send(queueFollowUp: !store.isStreaming(in: bot) && store.herdrPresence(for: bot)?.isActive == true) }, stop: {
+                         UIClickDiagnostics.shared.recordUIAction(action: "stop_turn", source: "composer_stop", botID: bot.id, botName: bot.name)
+                         store.stop(bot)
+                     },
+                     queueFollowUp: bot.backend == .herdr ? { send(queueFollowUp: true) } : nil,
+                     workspaceQueued: store.isWorkspaceQueued(in: bot),
+                     deliveryNotice: notice,
+                     openDeliveryTerminal: decision == nil ? openDeliveryTerminal : nil,
+                     dock: dock,
+                     replyPreview: reply.map { "Replying to \($0.role == .user ? "you" : bot.name): \(store.displayLine($0))" },
+                     clearReply: { store.draftReplyIDs[bot.id] = nil },
+                     hasQueuedChain: store.hasWaitingTurn(in: bot) || store.hasHeldBurst(in: bot),
+                     hasBlockingOverlay: hasBlockingOverlay,
+                     hasActiveSelection: hasActiveSelection,
+                     cancelChain: {
+                         UIClickDiagnostics.shared.recordUIAction(action: "cancel_chain", source: "composer_cancel_chain", botID: bot.id, botName: bot.name)
+                         return store.cancelMessageChain(in: bot)
+                     },
+                     attach: attach, pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
+                     reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
+                     mentionMembers: store.directMentionMembers,
+                     todoMentionItems: draft.contains("#") ? store.todoMentionItems(for: bot) : [],
+                     onTodoMentionTrigger: {
+                         guard bot.backend == .herdr else { return }
+                         let server = store.herdrServer(for: bot)
+                         if store.fleetTodosByServer[server.id] == nil,
+                            !store.fleetTodosUnsupported.contains(server.id),
+                            store.fleetTodosErrors[server.id] == nil {
+                             Task { await store.refreshFleetTodos(for: server) }
+                         }
+                     },
+                     isGroupChat: false,
+                     manageActions: store.createsHerdrBots(bot) ? [.newBot, .getToKnowMe] : [],
+                     manage: { action in if let updated = action.insertingRequest(in: draft) { draft = updated } else if store.startHerdrIntro(for: bot, again: true) { store.chatScroll.personSent(bot.id) } },
+                     wantsFocus: wantsFocus,
+                     focusRequestID: focusRequestID,
+                     tookFocus: {
+                         wantsFocus = false
+                         if store.composerFocusSignal.target == bot.id { store.composerFocus = nil }
+                     },
+                     recipient: bot.name,
+                     offersGoal: bot.offersChatGoal, suggestion: store.suggestion(for: bot), sampleChat: bot.sampleProfile != nil,
+                     makeSampleScreenshot: bot.sampleProfile == nil ? nil : {
+                         SampleScreenshot.png.flatMap { store.prepareAttachment(imageData: $0, name: SampleScreenshot.name) }
+                     },
+                     goalCommand: { command in
+                         let notice = store.handleGoalCommand(command, in: bot, attachments: intake.items)
+                         if case .start = command, notice == nil { intake.items = []; store.replyTo = nil }
+                         if notice == nil { store.chatScroll.personSent(bot.id) }
+                         return notice
+                     },
+                     voiceMemo: store.meetingRecorder.voiceMemo,
+                     voiceMemoTargetBotID: bot.id,
+                     onDeliverVoiceMemo: { result in
+                         Task { @MainActor in
+                             _ = await store.deliverVoiceMemo(result, to: bot, recorder: store.meetingRecorder)
+                         }
+                     })
+    }
+
+    private var openDeliveryTerminal: (() -> Void)? {
+        let reply = store.turn(in: bot)?.assistant ?? bot.messages.last { $0.role == .assistant }
+        guard reply?.turnState != .finished,
+              reply?.metadata[HerdrMessageDelivery.runtimeWarningKey] != nil,
+              store.herdrTerminalSession(for: bot) != nil else { return nil }
+        return { Task { await store.viewHerdrTerminal(for: bot) } }
+    }
+
+    private var pendingDecision: ChatComposerDecision? {
+        guard bot.backend == .herdr else { return nil }
+        let page = queue.transcript[viewport.mountedRange.clamped(to: 0..<queue.transcript.count)]
+        let (_, offPageRequests) = ChatView.splitRequests(requests, page: page)
+        let prompt = store.herdrPrompt(for: bot, in: nil)
+        let blocked = store.herdrReadiness[bot.id]?.isBlocked == true
+        let deliveryBlocked = store.herdrWaits(bot).waits
+        let offPageApproval = hasCommands && (viewport.hasLater || viewport.hasMountedLater
+                                              || viewport.mountedRange.upperBound < queue.transcript.count)
+        if hasCommands, !offPageApproval, prompt == nil, offPageRequests.isEmpty {
+            return ChatComposerDecision(summary: "A command is waiting for approval", deliveryBlocked: deliveryBlocked,
+                                        actionTitle: "Show approval", action: viewport.latest)
+        }
+        if hasCommands || prompt != nil || !offPageRequests.isEmpty {
+            let refresh: (() async -> Void)?
+            if prompt != nil, store.launchWorkEnabled {
+                refresh = { await store.refreshHerdrPrompt(for: bot) }
+            } else {
+                refresh = nil
+            }
+            return ChatComposerDecision(
+                summary: hasCommands ? "A command is waiting for approval" : prompt?.title ?? "A bot creation request is waiting",
+                deliveryBlocked: deliveryBlocked,
+                refreshPromptSince: prompt?.since,
+                refreshPrompt: refresh,
+                details: AnyView(VStack(spacing: 6) {
+                    if offPageApproval {
+                        HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot))
+                    } else if hasCommands {
+                        Button("Show approval", action: viewport.latest)
+                    }
+                    if prompt != nil { HerdrPromptCard(bot: bot, refreshesPrompt: false) }
+                    if !offPageRequests.isEmpty {
+                        HerdrBotRequestCard(manager: bot, proposals: offPageRequests)
+                    }
+                })
+            )
+        }
+        if blocked {
+            return ChatComposerDecision(summary: "The workspace terminal is waiting", deliveryBlocked: deliveryBlocked,
+                                        actionTitle: "Open terminal",
+                                        action: { Task { await store.viewHerdrTerminal(for: bot) } })
+        }
+        return nil
+    }
+
+    private var canUseQueuedDraft: Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && intake.items.isEmpty
+            && !intake.isReading && store.draftReplyIDs[bot.id] == nil
+    }
+
+    private func editQueuedSend(_ claim: QueuedNextMessage) {
+        guard canUseQueuedDraft, claim.conversation === bot, let items = store.takeQueuedSendForEditing(claim) else { return }
+        intake.items = items
+        store.draftReplyIDs[bot.id] = claim.bubble.replyToID
+        store.drafts.set(claim.bubble.content, for: bot.id)
+        draft = claim.bubble.content
+        store.composerFocus = bot.id
     }
 
     /// Media tab -> Attach puts a saved document into this chat's composer.
