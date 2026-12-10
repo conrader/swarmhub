@@ -51,6 +51,11 @@ enum HerdrWhatsApp {
         let createdMs: Int64
         let updatedMs: Int64
 
+        var recipientLabel: String {
+            let name = recipientName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty ? chatJid : name
+        }
+
         var createdAt: Date { Date(timeIntervalSince1970: Double(createdMs) / 1_000) }
     }
 
