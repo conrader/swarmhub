@@ -6,7 +6,7 @@ import Testing
 
 @Test @MainActor func everySettingHasOneHomeInOnePane() {
     // One Settings: General is what most people open it for, and each other pane is one thing. No "Advanced" behind it.
-    #expect(SettingsLayout.Pane.allCases == [.general, .servers, .fleetNotes, .vault, .integrations, .updates, .whatsNew, .about])
+    #expect(SettingsLayout.Pane.allCases == [.general, .servers, .fleetNotes, .vault, .updates, .whatsNew, .about])
     #expect(HerdrSettingsSection.Part.allCases == [.connection, .ais, .helpers, .skills, .projects])
     #expect(SettingsLayout.home(of: "servers.ais") == .servers && SettingsLayout.home(of: "ais.localPrograms") == nil)
     #expect(SettingsLayout.path(.servers, HerdrSettingsSection.Part.ais.rawValue) == "Settings → Servers → AIs")
@@ -21,8 +21,8 @@ import Testing
         "servers.helpers.defaultModels", "servers.helpers.fallbackModels", "servers.helpers.quietPeriod",
     ])
     #expect(SettingsLayout.ids(in: .fleetNotes) == ["fleetNotes.notes"])
-    #expect(SettingsLayout.ids(in: .integrations) == ["integrations.gmail", "integrations.gdrive", "integrations.gcal", "integrations.whatsapp"])
-    #expect(SettingsLayout.path(.integrations) == "Settings → Integrations")
+    #expect(SettingsLayout.Pane(rawValue: "Integrations") == nil)
+    #expect(SettingsLayout.home(of: "integrations.gmail") == nil)
     for pane in SettingsLayout.Pane.allCases { #expect(!SettingsLayout.ids(in: pane).isEmpty, "\(pane.rawValue) is reachable and not empty") }
     #expect(SettingsLayout.home(of: "servers.herdr") == .servers && SettingsLayout.home(of: "servers.projects") == .servers && SettingsLayout.home(of: "servers.grokBot") == .servers)
     #expect(Set(SettingsLayout.entries.map(\.id)).count == SettingsLayout.entries.count, "every control has exactly one home")

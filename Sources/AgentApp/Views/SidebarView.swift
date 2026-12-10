@@ -2,8 +2,7 @@ import SwiftUI
 
 /// The left column, like Grok Bot's (P20): round search and + at the top, one list: pinned chats as big marks first, then the chats in
 /// the user's named, foldable sections (newest conversations first inside each; with no sections and no pins it is one flat
-/// list), a Herdr bot's helper agents nested under it, then a quiet "Hidden chats" disclosure, and a bottom bar with the user's initial and a Settings pill. P47: Connect apps sits on its
-/// own row directly above that bar (beside it, the Settings pill would truncate in a 240 pt sidebar).
+/// list), a Herdr bot's helper agents nested under it, then a quiet "Hidden chats" disclosure, and a bottom bar with the user's initial and a Settings pill.
 struct SidebarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var store: AppStore
@@ -164,7 +163,7 @@ struct SidebarView: View {
         if store.sidebar.section(id)?.chats.isEmpty ?? true { store.deleteSidebarSection(id) } else { sectionToDelete = id }
     }
 
-    /// The account, Settings, Fleet Todos, and Workspace Activity footer bar (48 pt height, 28 pt controls).
+    /// Settings, Integrations, Fleet Todos, and Workspace Activity.
     private var bottomBar: some View {
         HStack(spacing: 6) {
             // One button: the person's initial and "Settings" (two buttons that opened the same window read as two things).
@@ -177,6 +176,7 @@ struct SidebarView: View {
                 }.padding(.leading, 4).padding(.trailing, 9)
                     .frame(height: SidebarMetrics.roundButton).glassSurface(in: Capsule(), interactive: true, fallback: Color.primary.opacity(0.08), border: Color.clear).contentShape(Capsule())
             }.buttonStyle(.plain).help("Settings (\(AppCommand.settings.shortcutText))").accessibilityLabel("Settings")
+            SidebarIntegrationsButton(store: store)
             Spacer(minLength: 2)
             SidebarTodosButton(store: store)
             Button {
@@ -240,6 +240,59 @@ private struct SidebarPinnedSection: View {
                 BotRow(bot: bot, drafts: store.drafts, botToDelete: $botToDelete, askNewSection: askNewSection, headerInset: headerInset)
             }
         }
+    }
+}
+
+private struct SidebarIntegrationsButton: View {
+    @ObservedObject var store: AppStore
+
+    private var server: HerdrServer? { store.herdrConfigured ? store.theHerdrServer : nil }
+    private var connected: Bool { server != nil && store.integrationStatusServer == server }
+
+    var body: some View {
+        Button {
+            AppCommand.integrations.performWorkspaceAction(in: store)
+        } label: {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    icon
+                    Text("Apps")
+                }.fixedSize()
+                icon
+            }
+        }
+        .buttonStyle(.appleGhost)
+        .disabled(!AppCommand.integrations.isEnabled(in: store))
+        .accessibilityLabel("Integrations")
+        .accessibilityValue(connected ? "Connected" : "")
+        .accessibilityIdentifier("sidebar.integrations")
+        .help("Integrations (\(AppCommand.integrations.shortcutText))")
+        .task(id: server) {
+            guard let server, let client = try? store.herdrClient(for: server) else { return }
+            await withTaskGroup(of: Bool.self) { group in
+                for provider in IntegrationProvider.allCases {
+                    group.addTask {
+                        guard let listing = try? await client.integrationAccounts(provider) else { return false }
+                        return !listing.connectedAccounts.isEmpty
+                    }
+                }
+                for await connected in group where connected {
+                    guard !Task.isCancelled, self.server == server, !store.showingIntegrations else { break }
+                    store.integrationStatusServer = server
+                    break
+                }
+                group.cancelAll()
+            }
+        }
+    }
+
+    private var icon: some View {
+        Image(systemName: AppCommand.integrations.icon)
+            .overlay(alignment: .topTrailing) {
+                if connected {
+                    Circle().fill(.green).frame(width: 6, height: 6).offset(x: 4, y: -3)
+                }
+            }
     }
 }
 
