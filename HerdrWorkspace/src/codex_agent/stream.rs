@@ -1421,6 +1421,36 @@ mod tests {
     }
 
     #[test]
+    fn codex_provider_health_ends_reconnecting_on_interruption() {
+        let reference = "0b0c3f1e-1111-4222-8333-944455556666";
+        let mut follower = Follower::default();
+        follower.joined.insert(THREAD.into());
+        follower.heard(&note("turn/started", json!({
+            "threadId":THREAD,"turn":{"id":"t1","status":"inProgress","items":[
+                {"type":"userMessage","content":[{"type":"text","text":format!("[SwarmHub turn {reference}]")}]}
+            ]}
+        })));
+        let retry = note("error", json!({
+            "threadId":THREAD,"turnId":"t1","willRetry":true,
+            "error":{"message":"Reconnecting... 2/5"}
+        }));
+        follower.heard(&retry);
+        let turn = follower.health_turns.get_mut(THREAD).unwrap();
+        let warning = turn.update().unwrap();
+        assert_eq!(json!(warning), json!({"reference":reference,"state":"reconnecting","attempt":[2,5]}));
+        turn.sent(warning);
+        follower.heard(&note("turn/completed", json!({
+            "threadId":THREAD,"turn":{"id":"t1","status":"interrupted","items":[]}
+        })));
+        let turn = follower.health_turns.get_mut(THREAD).unwrap();
+        let terminal = turn.update().unwrap();
+        assert_eq!(json!(terminal), json!({"reference":reference,"state":"failed"}));
+        turn.sent(terminal);
+        follower.heard(&retry);
+        assert!(follower.health_turns[THREAD].update().is_none());
+    }
+
+    #[test]
     fn codex_provider_health_binds_a_late_join_only_to_the_requested_turn() {
         let reference = "0b0c3f1e-1111-4222-8333-944455556666";
         let mut follower = Follower::default();

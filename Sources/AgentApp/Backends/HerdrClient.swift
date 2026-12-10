@@ -1213,6 +1213,27 @@ struct HerdrClient: Sendable {
                     nextRuntimeRead = clock.now + agentCheckInterval
                     let current = try await workspace(useCache: false)
                     let agent = current.agents.first { $0.address == turn.address && $0.createdMs == turn.createdMs && $0.isLive }
+                    if let core = current.core, core != turn.core || agent == nil {
+                        // The original journal may have changed while the workspace was reporting the session loss.
+                        let final: HerdrDeliveryReceipt.Outcome
+                        do {
+                            final = try await receipt.read(from: self)
+                        } catch Failure.http(let code, _) where code == 404 || code == 410 {
+                            final = .unresolved
+                        }
+                        try Task.checkCancellation()
+                        switch final {
+                        case .answered(let reply, _):
+                            status(.personSent)
+                            return reply
+                        case .notSent(let reason): throw Failure.notDelivered(reason)
+                        case .sent:
+                            status(.personSent)
+                            throw Failure.silent
+                        case .waiting, .unresolved:
+                            throw sentAt == nil ? Failure.personQueueUnconfirmed : Failure.silent
+                        }
+                    }
                     if let agent {
                         let runtime = turn.codexReference == nil ? HerdrTurnStatus.of(
                             agentState: agent.status?.state ?? "", program: turn.program,
@@ -1222,6 +1243,9 @@ struct HerdrClient: Sendable {
                             switch runtime {
                             case .failing, .runtimeReconnecting, .runtimeRecovered, .runtimeFailed:
                                 if lastRuntimeWarning != runtime { status(runtime); lastRuntimeWarning = runtime }
+                            case .working where lastRuntimeWarning != nil && turn.codexReference == nil:
+                                status(runtime)
+                                lastRuntimeWarning = nil
                             default: break
                             }
                             if let failure = runtime.providerFailure { throw failure }

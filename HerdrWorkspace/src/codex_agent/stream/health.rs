@@ -127,7 +127,11 @@ impl Turn {
                 let connection = self.terminal_connection_error || connection_error(&turn["error"]);
                 self.state = Some((if connection { State::ConnectionFailed } else { State::Failed }, None));
             }
-            Some("interrupted") => {}
+            Some("interrupted") => {
+                if self.state.is_some_and(|(state, _)| state == State::Reconnecting) {
+                    self.state = Some((State::Failed, None));
+                }
+            }
             _ => return,
         }
         self.finished = true;

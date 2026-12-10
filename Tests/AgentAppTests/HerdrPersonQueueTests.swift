@@ -101,6 +101,115 @@ import Testing
         #expect(follower.replyIDs == [13])
     }
 
+    @Test func existingTurnRejectsLinksToTasksBeforeItsCursor() {
+        var follower = HerdrTurnFollower(after: 10, submittedText: "Current")
+        follower.submittedTaskID = 11
+        follower.take(rows: [
+            .init(id: 9, kind: "task", text: "Earlier"),
+            .init(id: 11, kind: "task", text: "Current", state: "sent"),
+            .init(id: 12, kind: "reply", text: "Earlier answer", replyToId: 9),
+            .init(id: 13, kind: "reply", text: "Another earlier answer", replyToIds: [8, 9])
+        ])
+        #expect(follower.judgeSaved(now: .now) == .waiting)
+        #expect(follower.replyIDs.isEmpty)
+        follower.take(rows: [.init(id: 14, kind: "reply", text: "Unlinked current answer")])
+        #expect(follower.judgeSaved(now: .now) == .reply("Unlinked current answer"))
+        #expect(follower.replyIDs == [14])
+    }
+
+    @Test(arguments: [false, true], ["pending", "missing", "answered", "not_sent", "unavailable"])
+    func queuedReceiptGetsFinalOriginReadWhenSessionEnds(coreChanged: Bool, finalState: String) async throws {
+        let historyReads = AwaitableLog<String>()
+        let historyPath = "/api/history/origin/t7/9"
+        let pending: [String: any Sendable] = ["id": 25, "kind": "task", "state": "pending", "text": "Follow-up"]
+        let (host, session) = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                let matchingAgent = ["name": "bot", "address": "t7", "created_ms": 9, "state": "live"] as [String: Any]
+                return (200, ["core": coreChanged ? "replacement" : "origin", "agents": coreChanged ? [matchingAgent] : [], "templates": []])
+            case historyPath:
+                historyReads.append(historyPath)
+                switch historyReads.all.count {
+                case 1: return (200, ["items": coreChanged ? [] : [pending]])
+                case 2:
+                    var task = pending
+                    switch finalState {
+                    case "missing": return (200, ["items": []])
+                    case "unavailable": return (404, ["error": "Journal unavailable"])
+                    case "answered":
+                        task["state"] = "sent"
+                        return (200, ["items": [task, ["id": 26, "kind": "reply", "reply_to_id": 25, "text": "Saved at exit"]]])
+                    case "not_sent":
+                        task["state"] = "not_sent"
+                        task["detail"] = "Session ended before delivery"
+                    default: break
+                    }
+                    return (200, ["items": [task]])
+                default: return (403, ["error": "Unexpected extra read"])
+                }
+            default: return (404, [:])
+            }
+        }
+        var client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "t", session: session)
+        client.pollInterval = .milliseconds(5)
+        let turn = HerdrClient.Turn(core: "origin", address: "t7", createdMs: 9, after: 24, launched: false,
+                                   personQueued: true, taskID: 25)
+        switch finalState {
+        case "answered":
+            #expect(try await client.reply(to: turn) == "Saved at exit")
+        case "not_sent":
+            await #expect(throws: HerdrClient.Failure.notDelivered("Session ended before delivery")) {
+                try await client.reply(to: turn)
+            }
+        default:
+            await #expect(throws: HerdrClient.Failure.personQueueUnconfirmed) {
+                try await client.reply(to: turn)
+            }
+        }
+        #expect(MockHTTPProtocol.recorded(host).compactMap { $0.url?.path } == [historyPath, "/api/workspace", historyPath])
+    }
+
+    @Test @MainActor func queuedRuntimeWarningClearsOnWorkAndAnIdenticalRetryReappears() async throws {
+        let workspaceReads = AwaitableLog<String>()
+        let retry = "Reconnecting... 1/5"
+        let (host, session) = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                workspaceReads.append("status")
+                let detail = workspaceReads.all.count == 2 ? "" : retry
+                return (200, ["core": "c", "templates": [], "agents": [
+                    ["name": "bot", "address": "t7", "created_ms": 9, "state": "live",
+                     "status": ["state": "working", "msg": detail]]
+                ]])
+            case "/api/history/c/t7/9":
+                let task: [String: Any] = ["id": 25, "kind": "task", "state": "sent", "text": "Follow-up"]
+                let reply: [String: Any] = ["id": 26, "kind": "reply", "reply_to_id": 25, "text": "Answer"]
+                return (200, ["items": workspaceReads.all.count >= 3 ? [task, reply] : [task]])
+            default: return (404, [:])
+            }
+        }
+        var client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "t", session: session)
+        client.pollInterval = .milliseconds(5)
+        client.agentCheckInterval = .zero
+        let turn = HerdrClient.Turn(core: "c", address: "t7", createdMs: 9, after: 24, launched: false,
+                                   program: "OpenCode", personQueued: true, taskID: 25)
+        let statuses = AwaitableLog<HerdrTurnStatus>()
+        #expect(try await client.reply(to: turn, status: statuses.append) == "Answer")
+        let reconnecting = HerdrTurnStatus.runtimeReconnecting(program: "OpenCode", detail: retry)
+        let working = HerdrTurnStatus.working(program: "OpenCode")
+        #expect(statuses.all == [.personSent, reconnecting, working, reconnecting, .personSent])
+
+        let (store, _) = steerStore(ScriptedTurnBackend())
+        let row = ChatMessage(role: .assistant, content: "")
+        let key = HerdrMessageDelivery.runtimeWarningKey
+        #expect(store.updateHerdrRuntimeWarning(reconnecting, for: row))
+        let first = try #require(row.metadata[key])
+        #expect(store.updateHerdrRuntimeWarning(working, for: row))
+        #expect(row.metadata[key] == nil)
+        #expect(store.updateHerdrRuntimeWarning(reconnecting, for: row))
+        #expect(row.metadata[key] == first)
+    }
+
     @Test func missingAdmissionReceiptIsUnconfirmedAndIsNotPostedAgain() async throws {
         let (host, session) = MockHTTPProtocol.serve { request in
             switch request.url?.path {

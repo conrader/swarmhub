@@ -184,9 +184,11 @@ struct HerdrTurnFollower: Sendable {
         let others = independentTasks
         return rows.values.filter { row in
             guard row.kind == "reply", !row.isMemoryProposal else { return false }
-            guard let submittedTaskID, !others.isEmpty else { return true }
+            guard let submittedTaskID else { return true }
             let links = (row.replyToIds ?? []) + [row.replyToId, row.answerTo?.id].compactMap { $0 }
-            if links.contains(submittedTaskID) || links.contains(where: { rows[$0]?.detail == "steer" }) { return true }
+            if links.contains(submittedTaskID) || links.contains(where: { id in
+                rows[id].map(ownsTask) == true
+            }) { return true }
             if !links.isEmpty { return false }
             // An unlinked legacy reply can precede a later task, or arrive while it is still queued.
             return !others.contains { $0.id < row.id && $0.state != "pending" && !$0.wasNotSent }

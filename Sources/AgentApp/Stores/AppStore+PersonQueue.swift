@@ -101,6 +101,7 @@ extension AppStore {
         case .runtimeReconnecting:
             warning = [status.line, status.note].compactMap { $0 }.joined(separator: " ")
         case .runtimeRecovered: warning = nil
+        case .working(let program) where program?.lowercased() != "codex": warning = nil
         case .runtimeFailed: warning = status.line
         case .failing(let program, let detail):
             if program?.lowercased() == "codex", assistant.metadata[key] != nil { return false }
