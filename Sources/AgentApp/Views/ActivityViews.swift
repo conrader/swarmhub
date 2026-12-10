@@ -54,19 +54,13 @@ struct ActivityRow: View {
                     header(now: fixedNow ?? .now)
                 }
                 if expanded, let activity = message.activity, let shown, ActivityCopy.canUnfold(shown) {
-                    Divider()
+                    Rectangle().fill(AppColor.separator.opacity(0.65)).frame(height: 0.5)
                     VStack(alignment: .leading, spacing: 5) {
                         if (range?.lowerBound ?? 0) == 0, activity.total > activity.steps.count { Text("Earlier \(activity.total - activity.steps.count) steps not kept").font(.caption2).foregroundStyle(AppColor.secondaryText) }
                         ForEach(Array(shown.steps.enumerated()), id: \.offset) { _, step in
                             StepLine(step: step, number: activity.number(of: step), running: ActivityCopy.isRunning(step, streaming: message.isStreaming))
                         }
-                    }.padding(.horizontal, 10).padding(.vertical, 7)
-                }
-            }
-            .background {
-                if ActivityCopy.canUnfold(shown) {
-                    let card = RoundedRectangle(cornerRadius: 7)
-                    card.fill(AppColor.card).overlay { card.strokeBorder(AppColor.separator) }
+                    }.padding(.leading, 14).padding(.vertical, 6)
                 }
             }
         }
@@ -76,18 +70,24 @@ struct ActivityRow: View {
         if ActivityCopy.canUnfold(shown) {
             Button { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { expanded.toggle() } } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: "chevron.right").accessibilityHidden(true).rotationEffect(.degrees(expanded ? 90 : 0)).font(.system(size: 9, weight: .semibold))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .frame(width: 10)
+                        .accessibilityHidden(true)
                     status(now: now)
                 }
                 .font(.caption).foregroundStyle(AppColor.secondaryText)
-                .padding(.horizontal, 10)
-                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
                 .contentShape(Rectangle())
             }.buttonStyle(.plain)
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
             .help(ActivityCopy.toggleHelp(expanded: expanded, total: shown?.total ?? 0, streaming: streaming))
         } else {
-            HStack(spacing: 5) { status(now: now) }.font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 5) { status(now: now) }
+                .font(.caption).foregroundStyle(AppColor.secondaryText)
+                .lineLimit(1).frame(minHeight: 22)
         }
     }
 
@@ -107,13 +107,13 @@ struct ActivityRow: View {
             } else if said?.isFailing == true {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppColor.caution).accessibilityHidden(true)
             } else { ProgressView().controlSize(.mini) }
-            Text(ActivityCopy.liveLine(activity, since: message.createdAt, lastText: message.lastTextAt, now: now, status: reported)).monospacedDigit().fixedSize()
+            Text(ActivityCopy.liveLine(activity, since: message.createdAt, lastText: message.lastTextAt, now: now, status: reported)).monospacedDigit().layoutPriority(1)
                 .accessibilityIdentifier("reply.status")
             if said == nil, phase == .working, let preview = activity?.current?.preview {
                 Text(preview).font(.caption.monospaced()).foregroundStyle(AppColor.mark).lineLimit(1).truncationMode(.middle)
             }
         } else if let shown, let summary = ActivityCopy.summary(shown, since: range == nil ? message.createdAt : shown.steps.first?.startedAt ?? message.createdAt) {
-            Text(summary).monospacedDigit().fixedSize()
+            Text(summary).monospacedDigit().layoutPriority(1)
             if shown.steps.contains(where: \.failed) { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppColor.caution) }
             if !expanded, let command = ActivityCopy.lastCommand(in: shown) {
                 Text(verbatim: command).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
@@ -131,7 +131,7 @@ private struct StepLine: View {
             if running {
                 ProgressView().controlSize(.mini).frame(width: 12.5, height: 11).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
             } else {
-                Image(systemName: step.failed ? "xmark.circle.fill" : "checkmark.circle").font(.caption2).foregroundStyle(step.failed ? AppColor.failure : AppColor.good)
+                Image(systemName: step.failed ? "xmark.circle.fill" : "checkmark.circle").font(.caption2).foregroundStyle(step.failed ? AppColor.failure : AppColor.secondaryText)
             }
             Text(ActivityCopy.label(step.name)).font(.caption).help(step.name)
             if let preview = step.preview {

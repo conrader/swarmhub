@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// P16: the line under a reply row that did not simply finish: its state, Refresh (incomplete rows), Retry (not-sent rows),
-/// Plain, no animation.
+/// The status and recovery actions beneath an interrupted reply.
 struct TurnStateFooter: View {
     let message: ChatMessage
 
@@ -45,23 +44,24 @@ private struct TurnStateFooterBody: View {
     @ObservedObject var message: ChatMessage
 
     var body: some View {
-        let _ = TurnStateFooter.self
-        HStack(spacing: 10) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
             if let text = TurnStateFooter.text(for: message) {
                 if message.isConfirmedSendFailure {
-                    Label(text, systemImage: "exclamationmark.circle.fill").foregroundStyle(AppColor.failure)
+                    Label(text, systemImage: "exclamationmark.circle").foregroundStyle(AppColor.failure)
                 } else {
                     Text(text)
                 }
             }
             if store.canRetry(message) {
-                Button(TurnStateFooter.retryTitle(for: message)) { store.retry(message) }
+                Button { store.retry(message) } label: {
+                    Text(TurnStateFooter.retryTitle(for: message)).fontWeight(.medium).foregroundStyle(Color.accentColor)
+                }
                     .onChange(of: message.metadata[TurnKey.retry]) { _, step in
                         if step == "confirm" { AccessibilityNotification.Announcement(TurnStateFooter.retryTitle(for: message)).post() }
                     }
             }
         }
-        .buttonStyle(.plain).font(.caption2).foregroundStyle(.secondary)
+        .buttonStyle(.plain).font(.caption).foregroundStyle(AppColor.secondaryText)
     }
 }
 

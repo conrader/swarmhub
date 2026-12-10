@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Collapsible live checklist card pinned above the chat composer while a bot reports active steps.
+/// Collapsible live checklist pinned above the chat composer while a bot reports active steps.
 struct LiveChecklistView: View {
     let steps: [HerdrTodoStep]
     let tint: BotTint
@@ -18,13 +18,14 @@ struct LiveChecklistView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Image(systemName: allDone ? "checkmark.circle.fill" : "checklist")
-                    .foregroundStyle(allDone ? AppColor.good : Color.accentColor)
+                    .foregroundStyle(allDone ? AppColor.secondaryText : tint.ink)
+                    .font(.caption)
                     .accessibilityHidden(true)
                 Text("Checklist · \(steps.doneCount)/\(steps.totalCount)")
-                    .font(.subheadline.weight(.semibold))
-                    .monospacedDigit()
+                    .font(.caption.weight(.semibold))
+                    .monospacedDigit().lineLimit(1).layoutPriority(1)
                     .accessibilityAddTraits(.isHeader)
                 if !isExpanded, let active = steps.activeTitle {
                     Text(active)
@@ -38,13 +39,13 @@ struct LiveChecklistView: View {
                         userExpanded = !isExpanded
                     }
                 } label: {
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 22, height: 22)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .controlSize(.small)
                 .help(isExpanded ? "Collapse checklist" : "Expand checklist")
                 .accessibilityLabel(isExpanded ? "Collapse checklist" : "Expand checklist")
@@ -60,13 +61,19 @@ struct LiveChecklistView: View {
                 }
             }
         }
-        .chatCard(tint: tint)
+        .padding(.vertical, 4)
+        .overlay(alignment: .top) {
+            Rectangle().fill(AppColor.separator.opacity(0.65)).frame(height: 0.5)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 28)
+        .frame(maxWidth: 768)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.liveChecklist")
     }
 
     private var rows: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
                 LiveChecklistStepRow(step: step, reduceMotion: reduceMotion)
             }
@@ -81,11 +88,11 @@ struct LiveChecklistStepRow: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
             icon
-                .font(.callout)
+                .font(.caption)
                 .frame(width: 15, alignment: .center)
                 .accessibilityHidden(true)
             Text(verbatim: step.title)
-                .font(step.isInProgress ? .callout.weight(.medium) : .callout)
+                .font(step.isInProgress ? .caption.weight(.medium) : .caption)
                 .foregroundStyle(titleColor)
                 .strikethrough(step.isSkipped, color: .secondary)
                 .lineLimit(2)
@@ -98,8 +105,8 @@ struct LiveChecklistStepRow: View {
     @ViewBuilder private var icon: some View {
         switch step.parsedStatus {
         case .done:
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(AppColor.good)
+            Image(systemName: "checkmark")
+                .foregroundStyle(AppColor.secondaryText)
         case .inProgress:
             Image(systemName: "circle.dotted")
                 .foregroundStyle(Color.accentColor)

@@ -99,9 +99,11 @@ enum TranscriptFont: Equatable, Hashable {
         measureLayout.addTextContainer(container)
         return container
     }()
+    static let proseLineSpacing: CGFloat = 4
+
     @MainActor private static let defaultParagraph: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()
-        p.lineSpacing = 3
+        p.lineSpacing = proseLineSpacing
         return p.copy() as! NSParagraphStyle
     }()
     @MainActor private static let codeParagraph: NSParagraphStyle = {
@@ -222,7 +224,7 @@ private struct DeferredRunView: View {
     var body: some View {
         Text(run.value.highlightingInlineCode)
             .font(style.swiftUIFont)
-            .lineSpacing(style == .code ? 0 : 3)
+            .lineSpacing(style == .code ? 0 : TranscriptFont.proseLineSpacing)
             .foregroundStyle(style == .marker ? Color(nsColor: .controlAccentColor) : Color(nsColor: .labelColor))
             .fixedSize(horizontal: false, vertical: true)
             .allowsHitTesting(false)

@@ -186,7 +186,7 @@ struct MessageRowView: View, @MainActor Equatable {
             : nil
         return HStack(alignment: .top, spacing: 0) {
             if mine { Spacer(minLength: 110) }
-            VStack(alignment: mine ? .trailing : .leading, spacing: 7) {
+            VStack(alignment: mine ? .trailing : .leading, spacing: 8) {
                 let fallbackExcerpt = message.role == .assistant ? message.metadata[AppStore.herdrReplyToExcerptKey] : nil
                 if let quote = message.displayedChoiceQuote ?? repliedMessage.map(SidebarFragment.preview) ?? fallbackExcerpt {
                     if let target = repliedMessage, let onJump {
@@ -316,8 +316,10 @@ struct MessageRowView: View, @MainActor Equatable {
                 if TurnStateFooter.isShown(for: message) { TurnStateFooter(message: message) }
                 if !showsHeading && offersActions && !showsQueue && !message.isHeldForBurst { actions }
             }
-            if !mine { Spacer(minLength: 80) }
-        }.padding(.horizontal, 28).padding(.vertical, showsQueue ? 3 : 10)
+            if !mine { Spacer(minLength: 30) }
+        }.padding(.horizontal, 28)
+            .padding(.top, showsQueue ? 3 : mine ? 14 : 9)
+            .padding(.bottom, showsQueue ? 3 : 8)
             .background {
                 if isHighlighted {
                     RoundedRectangle(cornerRadius: 10)
@@ -425,19 +427,18 @@ struct MessageRowView: View, @MainActor Equatable {
                 Label("Guidance for " + helper, systemImage: "arrow.turn.down.right").font(.caption).foregroundStyle(.secondary)
             }
             if !message.content.isEmpty {
-                let bubble = UnevenRoundedRectangle(topLeadingRadius: 10, bottomLeadingRadius: 10,
-                                                    bottomTrailingRadius: 3, topTrailingRadius: 10)
                 let style = UserBubbleStyle(message)
+                let bubble = style.shape
                 MessageBubbleLayout { UserMessageText(projection: message.userText) }
                     .font(.body).lineSpacing(3)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .padding(.horizontal, 13).padding(.vertical, 9)
                     .background(userBubbleFill, in: bubble)
                     .background(AppColor.chat, in: bubble)
                     .overlay {
                         if style.outline == .failed {
                             bubble.strokeBorder(AppColor.caution, lineWidth: 1)
                         } else {
-                            bubble.strokeBorder(.tint.opacity(0.24), lineWidth: 1)
+                            bubble.strokeBorder(.tint.opacity(0.16), lineWidth: 0.5)
                         }
                     }
             }

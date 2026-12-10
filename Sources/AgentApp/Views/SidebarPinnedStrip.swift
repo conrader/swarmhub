@@ -16,7 +16,7 @@ struct SidebarPinnedStrip: View {
                 case .group(let group): PinnedGroupTile(group: group, askNewSection: askNewSection) { requestDelete(chat) }
                 }
             }
-        }.padding(.bottom, 6)
+        }.padding(.bottom, 4)
     }
 }
 
@@ -28,9 +28,9 @@ private struct PinnedTileFrame<Avatar: View>: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: SidebarMetrics.selectionRadius)
-        VStack(spacing: 6) {
+        VStack(spacing: 4) {
             avatar().frame(width: SidebarMetrics.pinnedMark, height: SidebarMetrics.pinnedMark)
-                .overlay(alignment: .topTrailing) { if unread { Circle().fill(.tint).frame(width: 8, height: 8).accessibilityHidden(true) } }
+                .overlay(alignment: .topTrailing) { if unread { SidebarStatusDot(unread: true) } }
             Text(name).font(.system(size: SidebarMetrics.pinnedNameSize, weight: unread ? .semibold : .medium)).foregroundStyle(.primary)
                 .lineLimit(1).truncationMode(.tail).multilineTextAlignment(.center).help(name)
         }.padding(.top, SidebarMetrics.pinnedTopInset).padding(.bottom, 6).padding(.horizontal, 4).frame(maxWidth: .infinity)
@@ -62,11 +62,11 @@ private struct PinnedBotTile: View {
                           probe: "sidebar", hasActiveCodingAgent: coding, isBrowserBot: store.isBrowserBot(bot), mainBotLabel: main)
                     .overlay(alignment: .topLeading) {
                         if store.isSleeping(bot) {
-                            Image(systemName: "moon.zzz.fill").foregroundStyle(.secondary).accessibilityHidden(true)
+                            Image(systemName: "moon.zzz.fill").font(.system(size: 10)).foregroundStyle(.secondary).accessibilityHidden(true)
                         }
                     }
                     .overlay(alignment: .bottomTrailing) {
-                        SidebarBotBadge(failed: failed, needsAttention: attention, attentionColor: AppColor.clay, selected: selected)
+                        SidebarBotBadge(failed: failed, needsAttention: attention)
                     }
             }.onHover { hovering = $0 }
         }.buttonStyle(.plain)

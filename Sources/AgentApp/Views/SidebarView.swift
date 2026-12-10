@@ -113,7 +113,7 @@ struct SidebarView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: store.showingHiddenBots ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
                                 Text("Hidden chats").font(.system(size: 12))
-                            }.foregroundStyle(.tertiary).padding(.horizontal, SidebarMetrics.rowPadding).frame(height: 32).contentShape(Rectangle())
+                            }.foregroundStyle(.tertiary).padding(.horizontal, SidebarMetrics.rowPadding).frame(height: SidebarMetrics.sectionHeader).contentShape(Rectangle())
                         }.buttonStyle(.plain).padding(.top, 6)
                     }
                     if store.showingHiddenBots {
@@ -352,10 +352,9 @@ struct SidebarAttentionButton: View {
                 Text(coverage.badge(count)).font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(count == 0 ? Color.secondary : Color.accentColor)
                     .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background((count == 0 ? Color.secondary : Color.accentColor).opacity(0.14), in: Capsule())
-            }.padding(.horizontal, 9).frame(height: 32)
+                    .background((count == 0 ? Color.secondary : Color.accentColor).opacity(0.10), in: Capsule())
+            }.padding(.horizontal, 9).frame(height: 28)
                 .background(store.showOnlyAttention ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-                .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(AppColor.separator) }
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("Needs Attention").accessibilityValue(coverage.accessibleCount(count))
             .help(coverage.detail ?? "Pending requests, interrupted replies and failed checks.")

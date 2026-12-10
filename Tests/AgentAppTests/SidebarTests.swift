@@ -79,6 +79,14 @@ private func archived(_ text: String, role: String = "assistant", author: String
     #expect(SidebarMetrics.initial(of: "") == "K" && SidebarMetrics.initial(of: "  ola ") == "O")
 }
 
+@Test func sidebarTimestampYieldsToRuntimeAndSessionDisclosure() {
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    #expect(SidebarMetrics.showsTimestamp(date, program: nil, headerInset: 0))
+    #expect(!SidebarMetrics.showsTimestamp(.distantPast, program: nil, headerInset: 0))
+    #expect(!SidebarMetrics.showsTimestamp(date, program: "Codex", headerInset: 0))
+    #expect(!SidebarMetrics.showsTimestamp(date, program: nil, headerInset: 24))
+}
+
 @Test func sidebarRendersNoSectionLabels() throws {
     for file in ["SidebarView.swift", "SidebarRows.swift"] {
         let source = try String(contentsOf: repoRoot.appending(path: "Sources/AgentApp/Views/\(file)"), encoding: .utf8)

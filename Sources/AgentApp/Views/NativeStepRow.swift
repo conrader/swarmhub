@@ -11,8 +11,8 @@ struct NativeStepRow: View {
         let running = sessionWorking && Self.isRunning(step.state)
         let parts = Self.parts(step, runtime: runtime, command: command, running: running)
         let style = Self.status(step.state)
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: style.0).font(.caption).foregroundStyle(style.1)
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: style.0).font(.caption2).foregroundStyle(style.1)
                 .frame(width: 14).help(step.state ?? "Status unavailable")
             HelperStepContent(label: parts.label, detail: parts.detail, start: step.startedMs, end: step.completedMs,
                               duration: step.durationMs, running: running)
@@ -42,7 +42,7 @@ struct NativeStepRow: View {
 
     static func status(_ state: String?) -> (String, Color) {
         switch state?.lowercased() {
-        case "finished", "completed", "success", "succeeded": ("checkmark.circle", AppColor.good)
+        case "finished", "completed", "success", "succeeded": ("checkmark.circle", AppColor.secondaryText)
         case "running", "working", "inprogress", "executing": ("circle.dotted", .accentColor)
         case "failed", "error", "declined": ("xmark.circle", AppColor.failure)
         case "cancelled", "canceled", "interrupted", "stopped": ("stop.circle", .secondary)
@@ -70,7 +70,7 @@ struct HelperStepContent: View {
 
     private var title: some View {
         HStack(spacing: 5) {
-            Text(verbatim: label).font(.callout).textSelection(.enabled)
+            Text(verbatim: label).font(.caption.weight(.medium)).textSelection(.enabled)
             HelperStepDuration(start: start, end: end, duration: duration, running: running)
         }
     }

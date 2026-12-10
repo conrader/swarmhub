@@ -23,12 +23,13 @@ struct SidebarSectionHeader: View {
         let count = bucket.chats.count
         Button { store.setSidebarSectionCollapsed(bucket.id, !bucket.isCollapsed) } label: {
             HStack(spacing: 6) {
-                Image(systemName: bucket.isCollapsed ? "chevron.right" : "chevron.down").font(.system(size: 9, weight: .semibold)).accessibilityHidden(true)
+                Image(systemName: bucket.isCollapsed ? "chevron.right" : "chevron.down").font(.system(size: 9, weight: .semibold))
+                    .frame(width: 10).accessibilityHidden(true)
                 Text(bucket.name).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 4)
                 if bucket.isCollapsed {
-                    Text("\(count)").font(.system(size: 11)).foregroundStyle(.tertiary)
-                    if bucket.hasUnread { Circle().fill(.tint).frame(width: 6, height: 6).accessibilityHidden(true) }
+                    Text("\(count)").font(.system(size: 10).monospacedDigit()).foregroundStyle(AppColor.secondaryText)
+                    if bucket.hasUnread { SidebarStatusDot(unread: true) }
                 }
             }.foregroundStyle(.secondary).padding(.horizontal, SidebarMetrics.rowPadding).frame(height: SidebarMetrics.sectionHeader).contentShape(Rectangle())
         }.buttonStyle(.plain)
@@ -54,7 +55,7 @@ struct SidebarSectionHeader: View {
 struct SidebarEmptySectionLine: View {
     var body: some View {
         Text("No chats yet").font(.system(size: 12)).foregroundStyle(.tertiary)
-            .padding(.horizontal, SidebarMetrics.rowPadding).frame(height: 28, alignment: .leading)
+            .padding(.horizontal, SidebarMetrics.rowPadding).frame(height: 24, alignment: .leading)
     }
 }
 
