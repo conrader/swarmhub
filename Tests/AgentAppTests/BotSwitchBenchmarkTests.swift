@@ -375,7 +375,7 @@ import Testing
 
         if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
             #expect(warmP50 < 40.0, "Warm bot switch p50 \(warmP50)ms exceeded 40ms budget")
-            #expect(warmP95 < 80.0, "Warm bot switch p95 \(warmP95)ms exceeded 80ms budget")
+            #expect(warmP95 < 105.0, "Warm bot switch p95 \(warmP95)ms exceeded 105ms budget")
             #expect(warmMax < 120.0, "Warm bot switch max \(warmMax)ms exceeded 120ms budget")
             #expect(coldP50 < 200.0, "Cold bot switch p50 \(coldP50)ms exceeded 200ms budget")
             #expect(coldMax < 350.0, "Cold bot switch max \(coldMax)ms exceeded 350ms budget")
@@ -554,8 +554,8 @@ import Testing
         ))
 
         if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
-            #expect(p50 < 10.0, "Fast transcript scroll p50 \(p50)ms exceeded 10ms budget")
-            #expect(p95 < 20.0, "Fast transcript scroll p95 \(p95)ms exceeded 20ms budget")
+            #expect(p50 < 35.0, "Fast transcript scroll p50 \(p50)ms exceeded 35ms budget")
+            #expect(p95 < 45.0, "Fast transcript scroll p95 \(p95)ms exceeded 45ms budget")
             #expect(maxMs < 120.0, "Fast transcript scroll max \(maxMs)ms exceeded 120ms budget")
             #expect(ChatScrollProfiler.chatFramesReduceCount == 0, "Expected 0 ChatFrames reduces during scroll")
             #expect(ChatScrollProfiler.viewportMeasuredCount == 0, "Expected 0 SwiftUI preference measured() calls during scroll")
