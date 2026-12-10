@@ -58,7 +58,14 @@ struct IntegrationAccount: Identifiable, Sendable {
     var whatsapp: HerdrWhatsApp.Account?
     var defaults: IntegrationDefaults?
 
-    var isConnected: Bool { whatsapp?.isConnected ?? true }
+    var lastError: String?
+
+    var connectionIssue: String? {
+        guard let lastError, !lastError.isEmpty else { return nil }
+        return lastError
+    }
+
+    var isConnected: Bool { whatsapp?.isConnected ?? (connectionIssue == nil) }
 
     func access(for bot: String) -> IntegrationAccess {
         grants.first { $0.key.caseInsensitiveCompare(bot) == .orderedSame }?.value ?? .none
@@ -147,7 +154,7 @@ extension HerdrClient {
                                    updatedMs: account.updatedMs, elevatedAccess: account.canSend,
                                    grants: account.grants.reduce(into: [:]) { grants, grant in
                     grants[grant.botName] = IntegrationAccess(rawValue: grant.access.rawValue)
-                })
+                }, lastError: account.lastError)
             })
         case .drive:
             let listing = try await gdriveAccounts()
@@ -157,7 +164,7 @@ extension HerdrClient {
                 IntegrationAccount(id: account.id, name: account.email, enabled: account.enabled,
                                    updatedMs: account.updatedMs, elevatedAccess: account.isReadWriteScope,
                                    grants: account.grants.compactMapValues { IntegrationAccess(rawValue: $0.rawValue) },
-                                   defaults: .drive(folderID: account.rootFolderId))
+                                   defaults: .drive(folderID: account.rootFolderId), lastError: account.lastError)
             })
         case .calendar:
             let listing = try await gcalAccounts()
@@ -167,12 +174,34 @@ extension HerdrClient {
                 IntegrationAccount(id: account.id, name: account.email, enabled: account.enabled,
                                    updatedMs: account.updatedMs, elevatedAccess: account.scopeKind.allowsWrite,
                                    grants: account.grants.compactMapValues { IntegrationAccess(rawValue: $0) },
-                                   defaults: .calendar(id: account.defaultCalendarId, timezone: account.timezone))
+                                   defaults: .calendar(id: account.defaultCalendarId, timezone: account.timezone),
+                                   lastError: account.lastError)
             })
         case .whatsapp:
             let listing = try await whatsappAccounts()
             return IntegrationListing(ready: listing.bridgeReady, bots: listing.bots,
                                       accounts: listing.accounts.map(IntegrationAccount.init(whatsapp:)))
+        }
+    }
+
+    func integrationConnectionStatus() async -> Bool? {
+        await withTaskGroup(of: Bool?.self) { group in
+            for provider in IntegrationProvider.allCases {
+                group.addTask {
+                    guard let listing = try? await self.integrationAccounts(provider) else { return nil }
+                    return !listing.connectedAccounts.isEmpty
+                }
+            }
+
+            var allSucceeded = true
+            for await connected in group {
+                if connected == true {
+                    group.cancelAll()
+                    return true
+                }
+                if connected == nil { allSucceeded = false }
+            }
+            return allSucceeded ? false : nil
         }
     }
 

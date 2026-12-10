@@ -3,6 +3,48 @@ import Testing
 @testable import AgentApp
 
 struct IntegrationsHubTests {
+    @Test func failedRefreshTakesPrecedenceOverCachedConnectedAccounts() {
+        let accounts = [account("cached")]
+        #expect(IntegrationCardStatus(accounts: accounts, loadIssue: nil) == .connected)
+        #expect(IntegrationCardStatus(accounts: accounts, loadIssue: "Refresh failed") == .loadIssue("Refresh failed"))
+    }
+
+    @Test(arguments: [IntegrationProvider.gmail, .drive, .calendar])
+    func googleListingsPreserveAccountErrors(_ provider: IntegrationProvider) async throws {
+        let fixture = MockHTTPProtocol.serve { _ in
+            var accounts = [
+                Self.googleAccount(id: "healthy", lastError: ""),
+                Self.googleAccount(id: "expired", lastError: "Authorization expired"),
+            ]
+            if provider != .gmail {
+                for index in accounts.indices { accounts[index]["grants"] = [String: String]() }
+            }
+            return (200, Self.integrationResponse(accounts: accounts))
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let listing = try await client.integrationAccounts(provider)
+        let expired = try #require(listing.accounts.first { $0.id == "expired" })
+        #expect(expired.lastError == "Authorization expired")
+        #expect(expired.connectionIssue == "Authorization expired")
+        #expect(!expired.isConnected)
+        #expect(listing.connectedAccounts.map(\.id) == ["healthy"])
+        #expect(IntegrationCardStatus(accounts: listing.accounts, loadIssue: nil) == .needsAttention)
+    }
+
+    @Test(arguments: [false, true])
+    func sidebarRefreshClearsBadgeOnlyAfterAllProvidersSucceed(_ failOneProvider: Bool) async {
+        let fixture = MockHTTPProtocol.serve { request in
+            if failOneProvider && request.url?.path == "/api/integrations/gmail/accounts" {
+                return (0, URLError(.networkConnectionLost))
+            }
+            return (200, Self.integrationResponse(accounts: []))
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let connected = await client.integrationConnectionStatus()
+        #expect(connected == (failOneProvider ? nil : false))
+        #expect(MockHTTPProtocol.recorded(fixture.host).count == IntegrationProvider.allCases.count)
+    }
+
     @Test func upgradeRequiresSelectedAccountWithElevatedAccess() {
         let goal = IntegrationOAuthGoal.elevatedAccess(accountID: "selected")
         #expect(!goal.isComplete(in: [account("other", elevated: true), account("selected", updated: 2)]))
@@ -112,6 +154,22 @@ struct IntegrationsHubTests {
         #expect(previews.ingestGroups && !previews.selfChatDrafts)
         try await client.setIntegrationDefaults(.calendar(id: "primary", timezone: "UTC"), id: "fixture")
         try await client.setIntegrationDefaults(.drive(folderID: nil), id: "fixture")
+    }
+
+    private static func integrationResponse(accounts: [[String: Any]]) -> [String: Any] {
+        [
+            "accounts": accounts, "bots": [], "oauth_configured": true, "vault_configured": true,
+            "oauth_vault_key": "fixture", "redirect_uri": "https://example.test/oauth",
+            "bridge_ready": true, "bridge_dir": "/fixture",
+        ]
+    }
+
+    private static func googleAccount(id: String, lastError: String) -> [String: Any] {
+        [
+            "id": id, "email": "\(id)@example.test", "label": "", "scopes": "readonly",
+            "enabled": true, "created_ms": 1, "updated_ms": 2, "last_error": lastError,
+            "can_send": false, "grants": [], "default_calendar_id": "primary", "timezone": "UTC",
+        ]
     }
 
     private func account(_ id: String, elevated: Bool = false, updated: Int64 = 1) -> IntegrationAccount {

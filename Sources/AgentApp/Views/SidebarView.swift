@@ -269,19 +269,12 @@ private struct SidebarIntegrationsButton: View {
         .help("Integrations (\(AppCommand.integrations.shortcutText))")
         .task(id: server) {
             guard let server, let client = try? store.herdrClient(for: server) else { return }
-            await withTaskGroup(of: Bool.self) { group in
-                for provider in IntegrationProvider.allCases {
-                    group.addTask {
-                        guard let listing = try? await client.integrationAccounts(provider) else { return false }
-                        return !listing.connectedAccounts.isEmpty
-                    }
-                }
-                for await connected in group where connected {
-                    guard !Task.isCancelled, self.server == server, !store.showingIntegrations else { break }
-                    store.integrationStatusServer = server
-                    break
-                }
-                group.cancelAll()
+            guard let connected = await client.integrationConnectionStatus(),
+                  !Task.isCancelled, self.server == server, !store.showingIntegrations else { return }
+            if connected {
+                store.integrationStatusServer = server
+            } else if store.integrationStatusServer == server {
+                store.integrationStatusServer = nil
             }
         }
     }

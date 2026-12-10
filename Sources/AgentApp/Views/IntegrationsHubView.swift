@@ -9,6 +9,20 @@ struct IntegrationsHubView: View {
     }
 }
 
+enum IntegrationCardStatus: Equatable {
+    case loadIssue(String)
+    case needsAttention
+    case connected
+    case disconnected
+
+    init(accounts: [IntegrationAccount], loadIssue: String?) {
+        if let loadIssue { self = .loadIssue(loadIssue) }
+        else if accounts.contains(where: { $0.connectionIssue != nil }) { self = .needsAttention }
+        else if accounts.contains(where: \.isConnected) { self = .connected }
+        else { self = .disconnected }
+    }
+}
+
 private struct IntegrationsHubContent: View {
     let server: HerdrServer?
 
@@ -138,9 +152,14 @@ private struct IntegrationsHubContent: View {
                 }
                 Spacer(minLength: 0)
             }
-            if connected.isEmpty {
-                cardStatus(provider)
-            } else {
+            switch IntegrationCardStatus(accounts: accounts, loadIssue: loadIssues[provider]) {
+            case .loadIssue(let issue):
+                status(issue, color: .orange)
+            case .needsAttention:
+                status("Needs attention", color: .orange)
+            case .disconnected:
+                disconnectedStatus(provider)
+            case .connected:
                 status("Connected", color: .green)
                 ForEach(connected.prefix(2)) { account in
                     Text(account.name)
@@ -183,10 +202,8 @@ private struct IntegrationsHubContent: View {
         .modifier(IntegrationPanel())
     }
 
-    @ViewBuilder private func cardStatus(_ provider: IntegrationProvider) -> some View {
-        if let issue = loadIssues[provider] {
-            status(issue, color: .orange)
-        } else if server == nil {
+    @ViewBuilder private func disconnectedStatus(_ provider: IntegrationProvider) -> some View {
+        if server == nil {
             status("Set up a workspace server to connect", color: .secondary)
         } else if listings[provider] == nil && refreshing {
             status("Checking connection…", color: .secondary)
@@ -246,6 +263,9 @@ private struct IntegrationsHubContent: View {
                     Text(account.name).font(.headline).textSelection(.enabled)
                     if let whatsapp = account.whatsapp {
                         status(whatsapp.statusLabel, color: whatsapp.isConnected ? .green : .secondary)
+                    } else if let issue = account.connectionIssue {
+                        status("Needs attention", color: .orange)
+                        Text(issue).font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
