@@ -277,7 +277,11 @@ async fn list(
     State(w): State<Workspace>,
     Path(program): Path<String>,
 ) -> Result<Json<Value>, Error> {
-    let rows = accounts(&history::connection(w.history.file())?, &program)?;
+    let _guard = MUTATION.lock().await;
+    let journal = w.history.file();
+    let db = history::connection(journal)?;
+    sweep_credentials(&db, journal);
+    let rows = accounts(&db, &program)?;
     Ok(Json(
         json!({"supports_multiple_accounts": supplier(&program).is_some(), "accounts": rows}),
     ))
@@ -322,7 +326,10 @@ impl Projection {
         let marker = URL_SAFE_NO_PAD.encode(account.cred_dir.as_os_str().as_encoded_bytes());
         text = text.replacen(
             "command: ",
-            &format!("command: {}={marker} ", supplier.template_home),
+            &format!(
+                "command: {}={marker} SWARMHUB_AI_ACCOUNT_TEMPLATE={} ",
+                supplier.template_home, account.template_name,
+            ),
             1,
         );
         text.truncate(text.len() - 4);
@@ -456,6 +463,7 @@ async fn create(
     let _guard = MUTATION.lock().await;
     let places = places()?;
     let journal = w.history.file();
+    sweep_credentials(&history::connection(journal)?, journal);
     let id = service::random_hex(6).map_err(|error| failed(error.message))?;
     let account = Account {
         template_name: format!("swarmhub-{program}-{id}"),
@@ -560,7 +568,19 @@ fn saved_references(
     {
         references.push("Fleet fallback models".into());
     }
-    if let Ok(policy) = crate::helpers::policy::Policy::load(journal) {
+    use crate::helpers::policy::{Policy, Unusable};
+    let policy = match Policy::load(journal) {
+        Ok(policy) => Some(policy),
+        Err(Unusable::Missing) => None,
+        Err(Unusable::Invalid) => {
+            return Err(Error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The workspace could not read helper-policy.json. Repair it before removing this AI account.".into(),
+                vec![],
+            ));
+        }
+    };
+    if let Some(policy) = policy {
         for (difficulty, tier) in policy.tiers() {
             if tier.template == template {
                 references.push(format!("Helper policy {difficulty:?}"));
@@ -583,18 +603,13 @@ async fn remove(
 ) -> Result<Json<Value>, Error> {
     let _guard = MUTATION.lock().await;
     let journal = w.history.file();
-    let account = find(&history::connection(journal)?, &program, &id)?;
-    let mut references = w.core.account_references(&account.template_name).await?;
     let db = history::connection(journal)?;
-    references.extend(saved_references(&db, journal, &account.template_name)?);
-    if !references.is_empty() {
-        return Err(Error(
-            StatusCode::CONFLICT,
-            format!("This account is in use by {}.", references.join(", ")),
-            references,
-        ));
-    }
-    delete_account(&db, journal, &places()?.templates, &account)?;
+    sweep_credentials(&db, journal);
+    let account = find(&db, &program, &id)?;
+    drop(db);
+    let references = w.core.account_references(&account.template_name).await?;
+    let db = history::connection(journal)?;
+    delete_account(&db, journal, &places()?.templates, &account, references)?;
     Ok(Json(json!({"removed": true})))
 }
 
@@ -603,18 +618,95 @@ fn delete_account(
     journal: &FilePath,
     templates: &FilePath,
     account: &Account,
+    mut references: Vec<String>,
 ) -> Result<(), Error> {
+    references.extend(saved_references(db, journal, &account.template_name)?);
+    if !references.is_empty() {
+        return Err(Error(
+            StatusCode::CONFLICT,
+            format!("This account is in use by {}.", references.join(", ")),
+            references,
+        ));
+    }
     let mut projection = Projection::new(templates, journal, &account.template_name)?;
+    // Record cleanup intent before changing the projection or committing the row deletion.
+    // The sweep checks the row before acting on the intent.
+    let pending = account.cred_dir.with_extension("delete-pending");
+    service::private_folder(pending.parent().unwrap())?;
+    service::write_private(&pending, "", 0o600)?;
     projection.update_catalog(account, None)?;
     remove_file(&projection.template)?;
-    let tombstone = account.cred_dir.with_extension("removing");
-    fs::rename(&account.cred_dir, &tombstone)?;
-    if let Err(error) = db.execute("DELETE FROM ai_accounts WHERE id=?1", [&account.id]) {
-        fs::rename(tombstone, &account.cred_dir)?;
-        return Err(error.into());
-    }
+    db.execute("DELETE FROM ai_accounts WHERE id=?1", [&account.id])?;
     projection.restore = false;
-    fs::remove_dir_all(tombstone)?;
+    if let Err(error) = cleanup_credentials(&account.cred_dir) {
+        eprintln!("Cleaning up deleted AI credentials: {error}");
+    }
+    Ok(())
+}
+
+fn cleanup_credentials(dir: &FilePath) -> io::Result<()> {
+    let tombstone = dir.with_extension("removing");
+    match fs::rename(dir, &tombstone) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    match fs::remove_dir_all(&tombstone) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    remove_file(&dir.with_extension("delete-pending"))
+}
+
+/// Called under MUTATION. A pending marker covers a crash before the rename, while a
+/// tombstone covers interrupted cleanup and removals started by older versions.
+fn sweep_credentials(db: &Connection, journal: &FilePath) {
+    if let Err(error) = recover_credentials(db, journal) {
+        eprintln!("Scanning AI credential cleanup markers: {}", error.1);
+    }
+}
+
+fn recover_credentials(db: &Connection, journal: &FilePath) -> Result<(), Error> {
+    let root = journal.with_file_name("ai-accounts");
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let Some((id, kind)) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.split_once('.'))
+        else {
+            continue;
+        };
+        if !matches!(kind, "removing" | "delete-pending")
+            || managed_id(&format!("swarmhub-codex-{id}")).is_none()
+        {
+            continue;
+        }
+        let registered: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ai_accounts WHERE id=?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        let dir = root.join(id);
+        let result = if !registered {
+            cleanup_credentials(&dir)
+        } else if kind == "delete-pending" {
+            remove_file(&path)
+        } else if !dir.exists() {
+            fs::rename(&path, &dir)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result {
+            eprintln!("Recovering AI credential cleanup: {error}");
+        }
+    }
     Ok(())
 }
 
@@ -717,7 +809,7 @@ mod tests {
         );
         assert!(crate::ai_sign_in::can_sign_in(&catalog, &template));
 
-        delete_account(&db, journal, &templates, &account).unwrap();
+        delete_account(&db, journal, &templates, &account, vec![]).unwrap();
         assert!(accounts(&db, "codex").unwrap().is_empty());
         assert!(!template_path.exists());
         assert!(!account.cred_dir.exists());
@@ -727,6 +819,194 @@ mod tests {
         .unwrap();
         assert!(catalog.get(&account.template_name).is_none());
         assert!(catalog.get("swarmhub-codex").is_some());
+    }
+
+    #[test]
+    fn invalid_or_unreadable_helper_policy_blocks_account_removal() {
+        let (scratch, history) = crate::bots::testing::journal(&[]);
+        let journal = history.file();
+        let db = history::connection(journal).unwrap();
+        let account = fixture(journal);
+        create_credentials(&account.cred_dir, &CODEX).unwrap();
+        insert(&db, &account).unwrap();
+        let templates = scratch.path().join("templates");
+        let policy = journal.with_file_name("helper-policy.json");
+        fs::write(&policy, "{").unwrap();
+        for bad_policy in ["invalid JSON", "directory instead of file"] {
+            let error = delete_account(&db, journal, &templates, &account, vec![]).unwrap_err();
+            assert_eq!(error.0, StatusCode::INTERNAL_SERVER_ERROR, "{bad_policy}");
+            assert!(error.1.contains("helper-policy.json"));
+            assert!(template_registered(&db, &account.template_name).unwrap());
+            assert!(account.cred_dir.join(CODEX.config_name).is_file());
+            if policy.is_file() {
+                fs::remove_file(&policy).unwrap();
+                fs::create_dir(&policy).unwrap();
+            }
+        }
+        fs::remove_dir(&policy).unwrap();
+        delete_account(&db, journal, &templates, &account, vec![]).unwrap();
+    }
+
+    #[test]
+    fn failed_row_delete_preserves_credentials_and_restores_projection() {
+        let (scratch, history) = crate::bots::testing::journal(&[]);
+        let journal = history.file();
+        let db = history::connection(journal).unwrap();
+        let account = fixture(journal);
+        insert(&db, &account).unwrap();
+        create_credentials(&account.cred_dir, &CODEX).unwrap();
+        let templates = scratch.path().join("templates");
+        let mut projection = Projection::new(&templates, journal, &account.template_name).unwrap();
+        projection
+            .write(FilePath::new("/usr/bin/swarmhub-herdr"), &CODEX, &account)
+            .unwrap();
+        projection.restore = false;
+        let old_template = fs::read_to_string(&projection.template).unwrap();
+        let old_catalog = fs::read_to_string(&projection.catalog).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_delete BEFORE DELETE ON ai_accounts
+            BEGIN SELECT RAISE(ABORT, 'delete failed'); END;",
+        )
+        .unwrap();
+
+        assert!(delete_account(&db, journal, &templates, &account, vec![]).is_err());
+        assert!(template_registered(&db, &account.template_name).unwrap());
+        assert_eq!(
+            fs::read_to_string(&projection.template).unwrap(),
+            old_template
+        );
+        assert_eq!(
+            fs::read_to_string(&projection.catalog).unwrap(),
+            old_catalog
+        );
+        assert!(account.cred_dir.join(CODEX.config_name).is_file());
+        assert!(!account.cred_dir.with_extension("removing").exists());
+
+        sweep_credentials(&db, journal);
+        assert!(!account.cred_dir.with_extension("delete-pending").exists());
+        assert!(account.cred_dir.join(CODEX.config_name).is_file());
+        db.execute_batch("DROP TRIGGER reject_delete").unwrap();
+        delete_account(&db, journal, &templates, &account, vec![]).unwrap();
+    }
+
+    #[test]
+    fn sweep_recovers_legacy_rename_and_post_commit_crash() {
+        let (_scratch, history) = crate::bots::testing::journal(&[]);
+        let journal = history.file();
+        let db = history::connection(journal).unwrap();
+        let account = fixture(journal);
+        let tombstone = account.cred_dir.with_extension("removing");
+        let pending = account.cred_dir.with_extension("delete-pending");
+        insert(&db, &account).unwrap();
+        create_credentials(&account.cred_dir, &CODEX).unwrap();
+
+        fs::rename(&account.cred_dir, &tombstone).unwrap();
+        sweep_credentials(&db, journal);
+        assert!(account.cred_dir.join(CODEX.config_name).is_file());
+        assert!(!tombstone.exists());
+
+        service::write_private(&pending, "", 0o600).unwrap();
+        db.execute("DELETE FROM ai_accounts WHERE id=?1", [&account.id])
+            .unwrap();
+        sweep_credentials(&db, journal);
+        assert!(!account.cred_dir.exists());
+        assert!(!pending.exists());
+
+        fs::create_dir(&tombstone).unwrap();
+        sweep_credentials(&db, journal);
+        assert!(!tombstone.exists());
+    }
+
+    #[test]
+    fn interrupted_credential_cleanup_is_retried_after_successful_delete() {
+        let (scratch, history) = crate::bots::testing::journal(&[]);
+        let journal = history.file();
+        let db = history::connection(journal).unwrap();
+        let account = fixture(journal);
+        insert(&db, &account).unwrap();
+        create_credentials(&account.cred_dir, &CODEX).unwrap();
+        let locked = account.cred_dir.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("secret"), "credential").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = delete_account(
+            &db,
+            journal,
+            &scratch.path().join("templates"),
+            &account,
+            vec![],
+        );
+        let tombstone = account.cred_dir.with_extension("removing");
+        let retained = tombstone.exists();
+        if retained {
+            fs::set_permissions(tombstone.join("locked"), fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        result.unwrap();
+        assert!(!template_registered(&db, &account.template_name).unwrap());
+        assert!(!account.cred_dir.exists());
+        // Root can unlink from the read-only directory, so only check the retained paths
+        // when the process lacks permission to remove the credential.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(retained);
+            assert!(account.cred_dir.with_extension("delete-pending").exists());
+        }
+        sweep_credentials(&db, journal);
+        assert!(!tombstone.exists());
+        assert!(!account.cred_dir.with_extension("delete-pending").exists());
+    }
+
+    #[test]
+    fn direct_template_command_attributes_codex_quota_to_managed_account() {
+        use crate::runtimes::{Catalog, ModelAgent, ModelTarget, model_discovery::Probe};
+
+        let (scratch, history) = crate::bots::testing::journal(&[]);
+        let journal = history.file();
+        let account = fixture(journal);
+        let templates = scratch.path().join("templates");
+        let mut projection = Projection::new(&templates, journal, &account.template_name).unwrap();
+        projection
+            .write(FilePath::new("/usr/bin/swarmhub-herdr"), &CODEX, &account)
+            .unwrap();
+        let text = fs::read_to_string(&projection.template).unwrap();
+        let template = crate::core::Template {
+            name: account.template_name.clone(),
+            description: String::new(),
+            error: None,
+            command: text
+                .lines()
+                .find_map(|line| line.strip_prefix("command: "))
+                .unwrap()
+                .into(),
+        };
+        assert!(matches!(
+            Catalog::load(journal).model_target(&template),
+            Some(ModelTarget::Builtin(ModelAgent::Codex))
+        ));
+        let probe = Probe::literal(&template, ModelAgent::Codex).unwrap();
+        assert_eq!(probe.helper, "/usr/bin/swarmhub-herdr");
+        let scope = probe.env.get("SWARMHUB_AI_ACCOUNT_TEMPLATE").copied();
+        assert_eq!(scope, Some(account.template_name.as_str()));
+
+        let now = history::now();
+        let reading = |used| {
+            json!({"accountId":"same-provider-id","rateLimits":{"primary":{
+                "usedPercent":used,"resetsAt":now / 1000 + 300
+            }}})
+        };
+        crate::ai_quota::save_codex_for_template(journal, "core", &reading(100), scope).unwrap();
+        crate::ai_quota::save_codex_for_core(journal, "core", &reading(5)).unwrap();
+        let db = history::connection(journal).unwrap();
+        assert_eq!(crate::ai_quota::readings(&db, "core").unwrap().len(), 2);
+        let exhausted = crate::ai_quota::exhausted(&db, now).unwrap();
+        assert_eq!(
+            exhausted
+                .into_iter()
+                .map(|(scope, _)| scope)
+                .collect::<Vec<_>>(),
+            [account.template_name]
+        );
     }
 
     #[test]
