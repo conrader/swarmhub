@@ -23,14 +23,15 @@ struct TranscriptRunView: View {
     @Environment(\.transcriptRow) private var row
     @Environment(\.transcriptSelection) private var selection
     @Environment(\.deferTranscriptTextViews) private var deferTextViews
+    @Environment(\.chatFindHighlights) private var find
     let run: TranscriptText.Run
     var style: TranscriptFont = .body
     var body: some View {
         if let row, let selection {
             if deferTextViews {
-                DeferredRunView(run: run, style: style)
+                DeferredRunView(run: run, style: style, find: find)
             } else {
-                NativeRun(run: run, style: style, row: row, selection: selection)
+                NativeRun(run: run, style: style, row: row, selection: selection, find: find)
             }
         } else {
             Text(run.value.highlightingInlineCode).textSelection(.enabled)
@@ -220,9 +221,21 @@ enum TranscriptFont: Equatable, Hashable {
 private struct DeferredRunView: View {
     let run: TranscriptText.Run
     let style: TranscriptFont
+    let find: ChatFindHighlights?
 
     var body: some View {
-        Text(run.value.highlightingInlineCode)
+        var value = run.value.highlightingInlineCode
+        if let find {
+            let text = String(value.characters)
+            for hit in find.inRun(offset: run.offset, length: text.utf16.count) {
+                guard let range = Range(hit.range, in: text),
+                      let start = AttributedString.Index(range.lowerBound, within: value),
+                      let end = AttributedString.Index(range.upperBound, within: value) else { continue }
+                value[start..<end].backgroundColor = Color(nsColor: findColor(current: hit.current))
+                if hit.current { value[start..<end].foregroundColor = .black }
+            }
+        }
+        return Text(value)
             .font(style.swiftUIFont)
             .lineSpacing(style == .code ? 0 : TranscriptFont.proseLineSpacing)
             .foregroundStyle(style == .marker ? Color(nsColor: .controlAccentColor) : Color(nsColor: .labelColor))
@@ -236,6 +249,7 @@ private struct NativeRun: NSViewRepresentable {
     let style: TranscriptFont
     let row: TranscriptRowID
     let selection: TranscriptSelection
+    let find: ChatFindHighlights?
 
     func makeNSView(context: Context) -> TranscriptTextView {
         let view = TranscriptTextView(usingTextLayoutManager: false)
@@ -265,13 +279,25 @@ private struct NativeRun: NSViewRepresentable {
     func updateNSView(_ view: TranscriptTextView, context: Context) {
         view.openLink = context.environment.openURL
         view.row = row
+        let findChanged = view.find != find || (find != nil && view.offset != run.offset)
         view.offset = run.offset
-        if view.value != run.value || view.style != style {
+        if view.value != run.value || view.style != style || findChanged {
+            view.find = find
             view.value = run.value
             view.style = style
             view.measuredSizes.removeAll(keepingCapacity: true)
             view.highlight(nil)
-            view.textStorage?.setAttributedString(style.render(run.value))
+            let rendered = style.render(run.value)
+            if let find {
+                let marked = NSMutableAttributedString(attributedString: rendered)
+                for hit in find.inRun(offset: run.offset, length: marked.length) {
+                    marked.addAttribute(.backgroundColor, value: findColor(current: hit.current), range: hit.range)
+                    if hit.current { marked.addAttribute(.foregroundColor, value: NSColor.black, range: hit.range) }
+                }
+                view.textStorage?.setAttributedString(marked)
+            } else {
+                view.textStorage?.setAttributedString(rendered)
+            }
         }
         if view.selection !== selection {
             view.selection?.detach(view)
@@ -314,7 +340,12 @@ private struct NativeRun: NSViewRepresentable {
     }
 }
 
+private func findColor(current: Bool) -> NSColor {
+    current ? NSColor(srgbRed: 1, green: 0.81, blue: 0.27, alpha: 1) : NSColor.systemYellow.withAlphaComponent(0.28)
+}
+
 final class TranscriptTextView: NSTextView {
+    fileprivate var find: ChatFindHighlights?
     weak var selection: TranscriptSelection?
     var openLink = ExternalLink.action()
     var row: TranscriptRowID?

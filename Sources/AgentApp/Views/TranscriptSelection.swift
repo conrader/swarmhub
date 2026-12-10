@@ -80,6 +80,18 @@ import SwiftUI
         else if range != nil { repaint() }
     }
 
+    func revealFindMatch(_ match: ChatFindMatches.Match) {
+        guard let view = views.allObjects.first(where: { view in
+            view.row == .message(match.row) && view.offset <= match.range.location
+                && match.range.location < view.offset + view.string.utf16.count
+        }), let layout = view.layoutManager, let container = view.textContainer else { return }
+        layout.ensureLayout(for: container)
+        let character = NSRange(location: match.range.location - view.offset, length: 1)
+        let glyph = layout.glyphRange(forCharacterRange: character, actualCharacterRange: nil)
+        let rect = layout.boundingRect(forGlyphRange: glyph, in: container)
+        view.scrollToVisible(rect.insetBy(dx: 0, dy: -45))
+    }
+
     func attach(_ view: TranscriptTextView) { views.add(view) }
     func detach(_ view: TranscriptTextView) { views.remove(view) }
 

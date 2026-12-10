@@ -1,0 +1,111 @@
+import AppKit
+import SwiftUI
+
+enum ChatChoiceKey: Equatable {
+    case option(Int), move(Int), submit, clear
+
+    static func route(character: String?, keyCode: UInt16, optionCount: Int, typing: Bool) -> Self? {
+        guard !typing, optionCount > 0 else { return nil }
+        switch keyCode {
+        case 125: return .move(1)
+        case 126: return .move(-1)
+        case 36, 76: return .submit
+        case 53: return .clear
+        default:
+            guard let character, character.count == 1, let digit = Int(character),
+                  (1...9).contains(digit), digit <= optionCount else { return nil }
+            return .option(digit - 1)
+        }
+    }
+}
+
+@MainActor final class ChatChoiceKeys {
+    private let cards = NSHashTable<ChatChoiceKeyAnchor>.weakObjects()
+
+    func attach(_ card: ChatChoiceKeyAnchor) { cards.add(card) }
+
+    func handle(_ event: NSEvent, in window: NSWindow) -> Bool {
+        let responder = window.firstResponder
+        let typing = !(responder is TranscriptTextView)
+            && (responder is NSText || responder is NSTextField || responder is NSTextInputClient
+                || (responder as? NSControl)?.currentEditor() != nil)
+        guard !typing else { return false }
+        let card = cards.allObjects.filter {
+            $0.window === window && !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty
+        }.min { $0.convert($0.bounds, to: nil).midY < $1.convert($1.bounds, to: nil).midY }
+        guard let card, let key = ChatChoiceKey.route(character: event.charactersIgnoringModifiers, keyCode: event.keyCode,
+                                                      optionCount: card.optionCount, typing: typing) else { return false }
+        return card.handle(key)
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var chatChoiceKeys: ChatChoiceKeys? = nil
+}
+
+final class ChatChoiceKeyAnchor: NSView {
+    var optionCount = 0
+    var handle: (ChatChoiceKey) -> Bool = { _ in false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct ChatChoiceKeyRegistration: NSViewRepresentable {
+    let keys: ChatChoiceKeys
+    let optionCount: Int
+    let handle: (ChatChoiceKey) -> Bool
+
+    func makeNSView(context: Context) -> ChatChoiceKeyAnchor {
+        let view = ChatChoiceKeyAnchor()
+        keys.attach(view)
+        return view
+    }
+
+    func updateNSView(_ view: ChatChoiceKeyAnchor, context: Context) {
+        view.optionCount = optionCount
+        view.handle = handle
+    }
+
+    static func dismantleNSView(_ view: ChatChoiceKeyAnchor, coordinator: ()) {
+        view.optionCount = 0
+        view.handle = { _ in false }
+    }
+}
+
+extension View {
+    func chatChoiceKeys(_ keys: ChatChoiceKeys?, count: Int, handle: @escaping (ChatChoiceKey) -> Bool) -> some View {
+        background {
+            if let keys, count > 0 {
+                ChatChoiceKeyRegistration(keys: keys, optionCount: count, handle: handle)
+            }
+        }
+    }
+}
+
+struct ChatChoiceKeycap: View {
+    let index: Int
+    var highlighted = false
+
+    var body: some View {
+        Text(index < 9 ? String(index + 1) : "↵")
+            .font(.caption.monospacedDigit())
+            .frame(minWidth: 18, minHeight: 18)
+            .foregroundStyle(highlighted ? Color.white : Color.secondary)
+            .background(highlighted ? Color.accentColor : Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+            .accessibilityHidden(true)
+    }
+}
+
+struct ChatChoiceCursor {
+    var index: Int?
+
+    mutating func move(_ step: Int, count: Int) {
+        guard count > 0 else { return }
+        index = ((index ?? (step > 0 ? -1 : 0)) + step + count) % count
+    }
+
+    mutating func clear() -> Bool {
+        guard index != nil else { return false }
+        index = nil
+        return true
+    }
+}

@@ -35,6 +35,9 @@ import SwiftUI
             syncScrollView()
         }
     }
+    var onChatKey: ((NSEvent, NSWindow) -> Bool)?
+    private var quoteInReply: ((String) -> Void)?
+    private let quotePopover = ChatQuotePopover()
     private let copyText: (String) -> Void
 
     init(copyText: @escaping (String) -> Void = copyToPasteboard) { self.copyText = copyText }
@@ -66,6 +69,7 @@ import SwiftUI
     func toggle(_ id: UUID) { state.toggle(id) }
     func extend(to id: UUID) { state.extend(to: id, order: rows.map(\.id)) }
     func clear() {
+        quotePopover.dismiss()
         characters.clear()
         if !state.isEmpty { state.clear() }
     }
@@ -113,6 +117,7 @@ import SwiftUI
         if active {
             syncScrollView()
         } else {
+            quotePopover.dismiss()
             characters.cancelTracking()
         }
     }
@@ -162,6 +167,7 @@ import SwiftUI
                     && !(responder is TranscriptTextView)
                     || (responder as? NSControl)?.currentEditor() != nil
                 if inOtherText {
+                    self.quotePopover.dismiss()
                     self.characters.clear()
                 }
             }
@@ -294,6 +300,7 @@ import SwiftUI
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
         switch event.type {
         case .scrollWheel:
+            quotePopover.dismiss()
             guard abs(event.scrollingDeltaY) > 0.001,
                   let clip = reader.enclosingScrollView,
                   isScrollWheelInTranscript(event, clip: clip, in: window) else { return event }
@@ -311,6 +318,12 @@ import SwiftUI
             return nil
         case .leftMouseUp where characters.tracking:
             characters.end(at: event.locationInWindow)
+            if let clip = reader.enclosingScrollView?.contentView, characters.hasText, quoteInReply != nil {
+                quotePopover.schedule(at: event.locationInWindow, in: clip,
+                                      delay: event.clickCount > 1 ? .milliseconds(500) : .milliseconds(120)) { [weak self] in
+                    self?.quoteSelectedText()
+                }
+            }
             let hit = window.contentView.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
             UIClickDiagnostics.shared.recordSwallowedClick(
                 monitor: "MessageSelection",
@@ -322,6 +335,7 @@ import SwiftUI
             )
             return nil
         case .keyDown:
+            if onChatKey?(event, window) == true { return nil }
             // Page Up, Home and the up arrow that reach the transcript scroll it towards older messages.
             if [116, 115, 126].contains(event.keyCode), let responder = window.firstResponder as? NSView,
                responder === reader || (responder.enclosingScrollView != nil && responder.enclosingScrollView === reader.enclosingScrollView) {
@@ -340,6 +354,7 @@ import SwiftUI
             return event
         case .rightMouseDown: return menu(event, in: window)
         case .leftMouseDown:
+            quotePopover.dismiss()
             // A fresh leftMouseDown can never belong to a previous drag; always reset stale tracking
             // BEFORE any NSButton exemption so a leaked earlier drag can never swallow the upcoming
             // leftMouseUp on a header button such as "Details".
@@ -437,13 +452,48 @@ import SwiftUI
         }
     }
 
-    /// A right-click on a picked row: Copy and Deselect. Elsewhere the usual menu.
+    func configureQuote(in conversation: UUID, store: AppStore, enabled: Bool = true) {
+        quoteInReply = enabled && store.helperSteeringDrafts[conversation] == nil ? { [weak store] text in
+            guard let store else { return }
+            let draft = store.drafts.text(for: conversation)
+            store.drafts.set(ChatQuote.appending(text, to: draft), for: conversation)
+            store.composerFocus = conversation
+        } : nil
+    }
+
+    func canRouteChoiceKeys(in window: NSWindow) -> Bool {
+        guard let responder = window.firstResponder else { return true }
+        if responder === window || responder === window.contentView || responder === reader { return true }
+        guard let view = responder as? NSView, let scroll = reader?.enclosingScrollView else { return false }
+        return view === scroll || view.isDescendant(of: scroll)
+    }
+
+    private func quoteSelectedText() {
+        guard let quoteInReply else { return }
+        let text = characters.copiedText
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        clear()
+        quoteInReply(text)
+    }
+
+    /// The transcript menu keeps Copy available for both character and row selection.
     private func menu(_ event: NSEvent, in window: NSWindow) -> NSEvent? {
         let hit = window.contentView.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
-        guard isHitInsideTranscript(hit), isInsideTranscript(event, in: window), let id = row(at: event), state.contains(id), let view = window.contentView else { return event }
+        guard isHitInsideTranscript(hit), isInsideTranscript(event, in: window), let view = window.contentView else { return event }
         let menu = NSMenu()
-        menu.addItem(ActionMenuItem(MessageCopy.menuTitle(count: count), key: "c") { [weak self] in self?.copy() })
-        menu.addItem(ActionMenuItem("Deselect Messages") { [weak self] in self?.clear() })
+        if characters.hasText, quoteInReply != nil {
+            quotePopover.dismiss()
+            menu.addItem(ActionMenuItem("Copy", key: "c") { [weak self] in
+                guard let self else { return }
+                self.copyText(self.characters.copiedText)
+            })
+            menu.addItem(ActionMenuItem("Quote in reply") { [weak self] in self?.quoteSelectedText() })
+        } else if let id = row(at: event), state.contains(id) {
+            menu.addItem(ActionMenuItem(MessageCopy.menuTitle(count: count), key: "c") { [weak self] in self?.copy() })
+            menu.addItem(ActionMenuItem("Deselect Messages") { [weak self] in self?.clear() })
+        } else {
+            return event
+        }
         NSMenu.popUpContextMenu(menu, with: event, for: view)
         UIClickDiagnostics.shared.recordSwallowedClick(
             monitor: "MessageSelection",

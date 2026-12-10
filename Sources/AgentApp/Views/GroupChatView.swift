@@ -9,6 +9,7 @@ struct GroupChatView: View {
     @StateObject private var viewportBox = ChatViewportBox()
     private var viewport: ChatViewport { viewportBox.viewport }
     @State private var selection = MessageSelection()
+    private var transcriptActions = ChatTranscriptActions()
     @State private var composerWantsFocus = false
     @Environment(\.visibleWorkspaceDetails) private var windowVisibility
     @Environment(\.grokHistoryExpanded) private var historyExpanded
@@ -29,6 +30,13 @@ struct GroupChatView: View {
         let commands = members.map { store.approvals(for: $0, in: group, inboxes: approvalInboxes) }
         let appStore = store, groupName = group.name
         let _ = selection.show(rows: shown, order: queue.order, conversation: group.id, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: groupName) }
+        let actions = transcriptActions
+        let chatViewport = viewport
+        let _ = (selection.onChatKey = { [weak selection] event, window in
+            guard let selection else { return false }
+            return actions.handleKey(event, window: window, selection: selection, viewport: chatViewport)
+        })
+        let _ = selection.configureQuote(in: group.id, store: store)
         VStack(spacing: 0) {
             HStack(spacing: 11) {
                 ShowSidebarItem()
@@ -66,7 +74,8 @@ struct GroupChatView: View {
                             selection: selection,
                             proxy: proxy,
                             shown: shown,
-                            historyExpanded: historyExpanded
+                            historyExpanded: historyExpanded,
+                            findMatches: actions.matches
                         )
                         ChatBottomMarker()
                     }.frame(maxWidth: 720).frame(maxWidth: .infinity).trackChatContent(viewport, follow: { !selection.characters.holdsScroll }).messageSelectionContent(selection)
@@ -90,6 +99,9 @@ struct GroupChatView: View {
                 .onChange(of: shown.count) { old, new in viewport.arrived(new - old, follow: !selection.characters.holdsScroll) }
                 .onDisappear { viewport.cancelOpeningExpansion() }
                 }
+            }
+            .overlay(alignment: .topTrailing) {
+                actions.bar(rows: shown, revision: group.historyRevision, store: store, viewport: viewport)
             }
             Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
             VStack(spacing: 0) {
@@ -136,6 +148,8 @@ struct GroupChatView: View {
             .frame(maxWidth: .infinity).glassGroup(spacing: 4).background(AppColor.chat).layoutPriority(1)
         }.background(AppColor.chat)
             .environment(\.appStoreRef, store.storeRef)
+            .environment(\.chatChoiceKeys, actions.choiceKeys)
+            .onChange(of: group.id) { _, _ in actions.dismiss() }
             .background(ComposerFocusListener(chatID: group.id, signal: store.composerFocusSignal) { composerWantsFocus = true })
             .dropDestination(for: URL.self) { urls, _ in
                 let files = urls.filter(\.isFileURL)
@@ -262,8 +276,11 @@ private struct GroupTranscriptRows: View {
     let proxy: ScrollViewProxy
     let shown: [ChatMessage]
     let historyExpanded: Bool
+    let findMatches: ChatFindMatches
 
     var body: some View {
+        let current = findMatches.current
+        let matchesByRow = Dictionary(grouping: findMatches.matches, by: \.row)
         Group {
             if !viewport.hasMountedEarlier, !viewport.hasEarlier, (group.grokHistoryCount > 0 || viewport.archivePage != nil) {
                 GrokHistoryView(archiveID: group.id, count: group.grokHistoryCount, ownerName: group.name, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
@@ -281,7 +298,8 @@ private struct GroupTranscriptRows: View {
                     .id(message.id)
                     .chatRow(message.id)
                     .selectableMessage(message.id, in: selection)
-                    .environment(\.deferTranscriptTextViews, viewport.isTextViewDeferred(at: index, id: message.id, lastShownIndex: lastShownIndex))
+                    .chatFindRow(message.id, matches: matchesByRow[message.id], current: current,
+                                 deferText: viewport.isTextViewDeferred(at: index, id: message.id, lastShownIndex: lastShownIndex))
             }
             if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
             if !viewport.hasLater, !viewport.hasMountedLater, viewport.mountedRange.upperBound >= shown.count {
@@ -293,7 +311,11 @@ private struct GroupTranscriptRows: View {
                 }
             }
         }
-        .task(id: ChatViewport.PositionKey(id: group.id, revision: viewport.revision)) { await viewport.position(proxy: proxy) }
+        .task(id: ChatViewport.PositionKey(id: group.id, revision: viewport.revision)) {
+            await viewport.position(proxy: proxy)
+            guard !Task.isCancelled, let current else { return }
+            selection.characters.revealFindMatch(current)
+        }
     }
 }
 

@@ -25,6 +25,8 @@ private struct HerdrPromptCardBody: View {
     @State private var terminal = false
     @State private var signIn: HerdrClient.SignInStart?
     @State private var starting = false
+    @State private var cursor = ChatChoiceCursor()
+    @Environment(\.chatChoiceKeys) private var keys
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -46,6 +48,23 @@ private struct HerdrPromptCardBody: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: prompt != nil)
     }
 
+    private func open(_ prompt: HerdrPrompt) {
+        cursor.index = nil
+        UIClickDiagnostics.shared.recordUIAction(
+            action: "prompt_card_action",
+            source: "herdr_prompt_card",
+            botID: bot.id,
+            botName: bot.name,
+            target: prompt.needsSignIn ? "sign_in" : "terminal"
+        )
+        guard prompt.needsSignIn else { terminal = true; return }
+        starting = true
+        Task {
+            defer { starting = false }
+            if let start = await store.serverSignIn(for: bot) { signIn = start } else { terminal = true }
+        }
+    }
+
     private func card(_ prompt: HerdrPrompt) -> some View {
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
@@ -60,20 +79,22 @@ private struct HerdrPromptCardBody: View {
                 }
                 Spacer(minLength: 8)
                 if let agent = prompt.agent {
-                    Button(prompt.actionTitle) {
-                        UIClickDiagnostics.shared.recordUIAction(
-                            action: "prompt_card_action",
-                            source: "herdr_prompt_card",
-                            botID: bot.id,
-                            botName: bot.name,
-                            target: prompt.needsSignIn ? "sign_in" : "terminal"
-                        )
-                        guard prompt.needsSignIn else { terminal = true; return }
-                        starting = true
-                        Task {
-                            defer { starting = false }
-                            if let start = await store.serverSignIn(for: bot) { signIn = start } else { terminal = true }
+                    Button { open(prompt) } label: {
+                        HStack(spacing: 5) {
+                            if keys != nil, !starting { ChatChoiceKeycap(index: 0, highlighted: cursor.index == 0) }
+                            Text(prompt.actionTitle)
                         }
+                    }
+                    .chatChoiceKeys(keys, count: starting || terminal || signIn != nil ? 0 : 1) { key in
+                        switch key {
+                        case .option: open(prompt)
+                        case .move(let step): cursor.move(step, count: 1)
+                        case .submit:
+                            guard cursor.index != nil else { return false }
+                            open(prompt)
+                        case .clear: return cursor.clear()
+                        }
+                        return true
                     }
                         .buttonStyle(.appleProminent).accessibilityIdentifier("chat.prompt.answer").disabled(starting)
                         .sheet(isPresented: $terminal) {

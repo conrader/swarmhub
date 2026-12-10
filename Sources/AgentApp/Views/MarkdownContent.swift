@@ -493,6 +493,8 @@ struct LinkPillRow: View {
 }
 
 struct MultipleChoiceCard: View {
+    @Environment(\.chatChoiceKeys) private var keys
+    @State private var cursor = ChatChoiceCursor()
     let prompt: String
     var promptRun: TranscriptText.Run? = nil
     let options: [String]
@@ -503,6 +505,9 @@ struct MultipleChoiceCard: View {
     @State private var selected: Set<String> = []
     @State private var other = ""
 
+    private var keyboardEnabled: Bool { keys != nil && enabled && picked == nil }
+    private var canSend: Bool { !selected.isEmpty || !other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             if let promptRun {
@@ -511,23 +516,54 @@ struct MultipleChoiceCard: View {
             if let picked {
                 Label(picked, systemImage: "checkmark")
             } else {
-                ForEach(options, id: \.self) { option in
-                    Toggle(option, isOn: Binding(get: { selected.contains(option) }, set: { checked in
-                        if checked { selected.insert(option) } else { selected.remove(option) }
-                    })).toggleStyle(.checkbox)
+                ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                    HStack {
+                        if keyboardEnabled && (index < 9 || cursor.index == index) {
+                            ChatChoiceKeycap(index: index, highlighted: cursor.index == index)
+                        }
+                        Toggle(option, isOn: Binding(get: { selected.contains(option) }, set: { _ in
+                            toggle(option)
+                        })).toggleStyle(.checkbox)
+                    }
                 }
                 TextField("Add your own answer (optional)", text: $other)
-                Button("Send") { answer(.multiple(selected, other: other)) }
+                Button("Send", action: send)
                     .buttonStyle(.appleProminent)
                     .controlSize(.small)
-                    .disabled(selected.isEmpty && other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canSend)
                 if let closed { ClosedChoiceReason(closure: closed) }
             }
         }.disabled(!enabled && picked == nil).opacity(closed != nil && picked == nil ? 0.55 : 1).appleCard(padding: 12)
+            .chatChoiceKeys(keys, count: keyboardEnabled ? options.count : 0, handle: handleKey)
+    }
+
+    private func toggle(_ option: String) {
+        if selected.remove(option) == nil { selected.insert(option) }
+    }
+
+    private func send() { answer(.multiple(selected, other: other)) }
+
+    private func handleKey(_ key: ChatChoiceKey) -> Bool {
+        switch key {
+        case .option(let index):
+            toggle(options[index])
+        case .move(let step):
+            cursor.move(step, count: options.count)
+        case .submit:
+            if !canSend, let index = cursor.index { selected.insert(options[index]) }
+            guard canSend else { return false }
+            cursor.index = nil
+            send()
+        case .clear:
+            return cursor.clear()
+        }
+        return true
     }
 }
 
 struct ChoicesCard: View {
+    @Environment(\.chatChoiceKeys) private var keys
+    @State private var cursor = ChatChoiceCursor()
     let prompt: String
     var promptRun: TranscriptText.Run? = nil
     let options: [ChatChoiceOption]
@@ -545,6 +581,10 @@ struct ChoicesCard: View {
     @FocusState private var otherFocused: Bool
 
     /// Greyed out: closed for a reason other than the person's own click here.
+    private var keyboardEnabled: Bool { keys != nil && enabled && picked == nil }
+    private var hasExtraOther: Bool { enabled && !options.contains(where: isOther) }
+    private var choiceCount: Int { options.count + (hasExtraOther ? 1 : 0) }
+
     private var greyed: Bool { closed != nil && picked == nil }
 
     var body: some View {
@@ -560,21 +600,22 @@ struct ChoicesCard: View {
                 }
             }
         }.padding(12).frame(maxWidth: 500, alignment: .leading).background(AppColor.card, in: RoundedRectangle(cornerRadius: 11)).overlay(RoundedRectangle(cornerRadius: 11).stroke(AppColor.separator, lineWidth: 0.5))
+            .chatChoiceKeys(keys, count: keyboardEnabled ? choiceCount : 0, handle: handleKey)
     }
 
     @ViewBuilder private var card: some View {
             if let promptRun {
                 TranscriptRunView(run: promptRun, style: .bold).font(.callout.weight(.semibold))
             } else if !prompt.isEmpty { Text(prompt).font(.callout.weight(.semibold)) }
-            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
-                optionButton(option.label, selected: picked == option.reply, recommended: option.reply == recommended) {
-                    if isOther(option) { openOther() } else { answer(.option(option.reply)) }
+            ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                optionButton(option.label, index: index, selected: picked == option.reply, recommended: option.reply == recommended) {
+                    choose(index)
                 }
             }
             if let picked, !options.contains(where: { $0.reply == picked }) {
                 Label(picked, systemImage: "checkmark")
             }
-            if enabled && !options.contains(where: isOther) { optionButton("Other", action: openOther) }
+            if hasExtraOther { optionButton("Other", index: options.count, action: openOther) }
             if enabled && writingOther {
                 HStack {
                     TextField("Write your reply", text: $other)
@@ -587,9 +628,12 @@ struct ChoicesCard: View {
             }
     }
 
-    private func optionButton(_ title: String, selected: Bool = false, recommended: Bool = false, action: @escaping () -> Void) -> some View {
+    private func optionButton(_ title: String, index: Int, selected: Bool = false, recommended: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack {
+                if keyboardEnabled && (index < 9 || cursor.index == index) {
+                    ChatChoiceKeycap(index: index, highlighted: cursor.index == index)
+                }
                 Text(title).multilineTextAlignment(.leading)
                 Spacer()
                 if recommended {
@@ -605,6 +649,27 @@ struct ChoicesCard: View {
     /// What VoiceOver reads for an option: the recommended one says so.
     static func accessibilityLabel(_ option: String, recommended: String?) -> String {
         option == recommended ? "\(option), recommended" : option
+    }
+
+    private func choose(_ index: Int) {
+        cursor.index = nil
+        if options.indices.contains(index), !isOther(options[index]) {
+            answer(.option(options[index].reply))
+        } else {
+            openOther()
+        }
+    }
+
+    private func handleKey(_ key: ChatChoiceKey) -> Bool {
+        switch key {
+        case .option(let index): choose(index)
+        case .move(let step): cursor.move(step, count: choiceCount)
+        case .submit:
+            guard let index = cursor.index else { return false }
+            choose(index)
+        case .clear: return cursor.clear()
+        }
+        return true
     }
 
     private func isOther(_ option: ChatChoiceOption) -> Bool { option.label.caseInsensitiveCompare("Other") == .orderedSame }

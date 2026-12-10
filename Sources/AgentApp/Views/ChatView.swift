@@ -89,6 +89,7 @@ struct PooledChatView: View {
     @State private var selection = MessageSelection()
     @State private var terminal: HerdrTerminalTarget?
     @State private var highlightedMessageID: UUID?
+    private var transcriptActions = ChatTranscriptActions()
     /// The messages between bots that are unfolded, while this chat is on screen.
     @StateObject private var folds: ChatFolds
     @Environment(\.workspaceApprovals) private var approvalInboxes
@@ -124,6 +125,13 @@ struct PooledChatView: View {
         let requests = store.pendingHerdrBots(for: bot)
         let appStore = store, botName = bot.name
         let _ = selection.show(rows: shown, order: queue.order, conversation: bot.id, revision: bot.historyRevision, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: botName) }
+        let actions = transcriptActions
+        let chatViewport = viewport
+        let _ = (selection.onChatKey = { [weak selection] event, window in
+            guard let selection, terminal == nil else { return false }
+            return actions.handleKey(event, window: window, selection: selection, viewport: chatViewport)
+        })
+        let _ = selection.configureQuote(in: bot.id, store: store, enabled: !bot.isReadOnlyArchive)
         let coding = store.hasActiveCodingAgent(bot)
         let answering = store.isAnswering(bot)
         let session = store.herdrTerminalSession(for: bot)
@@ -218,6 +226,7 @@ struct PooledChatView: View {
                             requests: requests,
                             highlightedMessageID: highlightedMessageID,
                             historyExpanded: historyExpanded,
+                            findMatches: actions.matches,
                             onJump: { jump(to: $0) }
                         )
                         ChatBottomMarker()
@@ -242,15 +251,20 @@ struct PooledChatView: View {
                 .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
                 }
             }
+            .overlay(alignment: .topTrailing) {
+                actions.bar(rows: shown, revision: bot.historyRevision, store: store, viewport: viewport)
+            }
             Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
             bottomBar(queue: queue, requests: requests, hasCommands: !commands.isEmpty)
                 .background(AppColor.chat)
                 .layoutPriority(1)
         }.background(AppColor.chat)
+            .environment(\.chatChoiceKeys, bot.isReadOnlyArchive ? nil : actions.choiceKeys)
             .environment(\.appStoreRef, store.storeRef)
             .sheet(item: $terminal) { target in HerdrTerminalSheet(bot: bot, agent: target.agent, title: target.title) }
             .onChange(of: bot.id) { _, next in
                 activeBotID = next
+                actions.dismiss()
                 terminal = nil
                 highlightedMessageID = nil
             }
@@ -300,6 +314,7 @@ struct PooledChatView: View {
                             store.refreshSuggestion(for: bot, opened: true)
                         }
                     } else {
+                        actions.dismiss()
                         terminal = nil
                         highlightedMessageID = nil
                     }
@@ -497,6 +512,7 @@ private struct ChatTranscriptRows: View {
     let requests: [HerdrCreationProposal]
     let highlightedMessageID: UUID?
     let historyExpanded: Bool
+    let findMatches: ChatFindMatches
     let onJump: (UUID) -> Void
 
     private var store: AppStore { relay.store }
@@ -509,6 +525,8 @@ private struct ChatTranscriptRows: View {
 
     var body: some View {
         let shown = queue.transcript
+        let current = findMatches.current
+        let matchesByRow = Dictionary(grouping: findMatches.matches, by: \.row)
         let page = shown[viewport.mountedRange.clamped(to: 0..<shown.count)]
         let (inlineRequests, _) = ChatView.splitRequests(requests, page: page)
         Group {
@@ -544,7 +562,8 @@ private struct ChatTranscriptRows: View {
                     .id(message.id)
                     .chatRow(message.id)
                     .selectableMessage(message.id, in: selection)
-                    .environment(\.deferTranscriptTextViews, viewport.isTextViewDeferred(at: index, id: message.id, lastShownIndex: lastShownIndex))
+                    .chatFindRow(message.id, matches: matchesByRow[message.id], current: current,
+                                 deferText: viewport.isTextViewDeferred(at: index, id: message.id, lastShownIndex: lastShownIndex))
             }
             if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
             if bot.backend == .herdr, !bot.isReadOnlyArchive, !viewport.hasLater, !viewport.hasMountedLater, viewport.mountedRange.upperBound >= shown.count {
@@ -552,7 +571,11 @@ private struct ChatTranscriptRows: View {
                     .padding(.horizontal, 16)
             }
         }
-        .task(id: ChatViewport.PositionKey(id: bot.id, revision: viewport.revision)) { await viewport.position(proxy: proxy) }
+        .task(id: ChatViewport.PositionKey(id: bot.id, revision: viewport.revision)) {
+            await viewport.position(proxy: proxy)
+            guard !Task.isCancelled, let current else { return }
+            selection.characters.revealFindMatch(current)
+        }
     }
 }
 
