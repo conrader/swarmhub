@@ -88,6 +88,7 @@ private struct HerdrPromptCardBody: View {
                     .chatChoiceKeys(keys, count: starting || terminal || signIn != nil ? 0 : 1) { key in
                         switch key {
                         case .option: open(prompt)
+                        case .toggleHighlighted: return false
                         case .move(let step): cursor.move(step, count: 1)
                         case .submit:
                             guard cursor.index != nil else { return false }

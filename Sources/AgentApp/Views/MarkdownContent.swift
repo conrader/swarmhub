@@ -494,7 +494,7 @@ struct LinkPillRow: View {
 
 struct MultipleChoiceCard: View {
     @Environment(\.chatChoiceKeys) private var keys
-    @State private var cursor = ChatChoiceCursor()
+    @State private var selection = ChatMultipleChoiceSelection()
     let prompt: String
     var promptRun: TranscriptText.Run? = nil
     let options: [String]
@@ -502,11 +502,10 @@ struct MultipleChoiceCard: View {
     let enabled: Bool
     var closed: ChoiceClosure? = nil
     let answer: (ChatChoiceAnswer) -> Void
-    @State private var selected: Set<String> = []
     @State private var other = ""
 
     private var keyboardEnabled: Bool { keys != nil && enabled && picked == nil }
-    private var canSend: Bool { !selected.isEmpty || !other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var canSend: Bool { !selection.selected.isEmpty || !other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -518,47 +517,29 @@ struct MultipleChoiceCard: View {
             } else {
                 ForEach(Array(options.enumerated()), id: \.offset) { index, option in
                     HStack {
-                        if keyboardEnabled && (index < 9 || cursor.index == index) {
-                            ChatChoiceKeycap(index: index, highlighted: cursor.index == index)
+                        if keyboardEnabled && (index < 9 || selection.cursor.index == index) {
+                            ChatChoiceKeycap(index: index, highlighted: selection.cursor.index == index, navigationLabel: "␣")
                         }
-                        Toggle(option, isOn: Binding(get: { selected.contains(option) }, set: { _ in
-                            toggle(option)
+                        Toggle(option, isOn: Binding(get: { selection.selected.contains(option) }, set: { _ in
+                            selection.toggle(option)
                         })).toggleStyle(.checkbox)
                     }
                 }
                 TextField("Add your own answer (optional)", text: $other)
-                Button("Send", action: send)
+                Button("Send") { send(selection.selected) }
                     .buttonStyle(.appleProminent)
                     .controlSize(.small)
                     .disabled(!canSend)
                 if let closed { ClosedChoiceReason(closure: closed) }
             }
         }.disabled(!enabled && picked == nil).opacity(closed != nil && picked == nil ? 0.55 : 1).appleCard(padding: 12)
-            .chatChoiceKeys(keys, count: keyboardEnabled ? options.count : 0, handle: handleKey)
+            .chatChoiceKeys(keys, count: keyboardEnabled ? options.count : 0) { key in
+                selection.handle(key, options: options, other: other, submit: send)
+            }
+            .onChange(of: options) { selection.cursor.index = nil }
     }
 
-    private func toggle(_ option: String) {
-        if selected.remove(option) == nil { selected.insert(option) }
-    }
-
-    private func send() { answer(.multiple(selected, other: other)) }
-
-    private func handleKey(_ key: ChatChoiceKey) -> Bool {
-        switch key {
-        case .option(let index):
-            toggle(options[index])
-        case .move(let step):
-            cursor.move(step, count: options.count)
-        case .submit:
-            if !canSend, let index = cursor.index { selected.insert(options[index]) }
-            guard canSend else { return false }
-            cursor.index = nil
-            send()
-        case .clear:
-            return cursor.clear()
-        }
-        return true
-    }
+    private func send(_ selected: Set<String>) { answer(.multiple(selected, other: other)) }
 }
 
 struct ChoicesCard: View {
@@ -663,6 +644,7 @@ struct ChoicesCard: View {
     private func handleKey(_ key: ChatChoiceKey) -> Bool {
         switch key {
         case .option(let index): choose(index)
+        case .toggleHighlighted: return false
         case .move(let step): cursor.move(step, count: choiceCount)
         case .submit:
             guard let index = cursor.index else { return false }

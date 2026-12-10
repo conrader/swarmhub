@@ -2,13 +2,14 @@ import AppKit
 import SwiftUI
 
 enum ChatChoiceKey: Equatable {
-    case option(Int), move(Int), submit, clear
+    case option(Int), move(Int), toggleHighlighted, submit, clear
 
     static func route(character: String?, keyCode: UInt16, optionCount: Int, typing: Bool) -> Self? {
         guard !typing, optionCount > 0 else { return nil }
         switch keyCode {
         case 125: return .move(1)
         case 126: return .move(-1)
+        case 49: return .toggleHighlighted
         case 36, 76: return .submit
         case 53: return .clear
         default:
@@ -84,9 +85,10 @@ extension View {
 struct ChatChoiceKeycap: View {
     let index: Int
     var highlighted = false
+    var navigationLabel = "↵"
 
     var body: some View {
-        Text(index < 9 ? String(index + 1) : "↵")
+        Text(index < 9 ? String(index + 1) : navigationLabel)
             .font(.caption.monospacedDigit())
             .frame(minWidth: 18, minHeight: 18)
             .foregroundStyle(highlighted ? Color.white : Color.secondary)
@@ -106,6 +108,39 @@ struct ChatChoiceCursor {
     mutating func clear() -> Bool {
         guard index != nil else { return false }
         index = nil
+        return true
+    }
+}
+
+struct ChatMultipleChoiceSelection {
+    var cursor = ChatChoiceCursor()
+    private(set) var selected: Set<String> = []
+
+    mutating func toggle(_ option: String) {
+        if selected.remove(option) == nil { selected.insert(option) }
+    }
+
+    mutating func handle(_ key: ChatChoiceKey, options: [String], other: String,
+                         submit: (Set<String>) -> Void) -> Bool {
+        switch key {
+        case .option(let index):
+            guard options.indices.contains(index) else { return false }
+            toggle(options[index])
+        case .toggleHighlighted:
+            guard let index = cursor.index, options.indices.contains(index) else { return false }
+            toggle(options[index])
+        case .move(let step):
+            cursor.move(step, count: options.count)
+        case .submit:
+            if selected.isEmpty && other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let index = cursor.index, options.indices.contains(index) else { return false }
+                selected.insert(options[index])
+            }
+            cursor.index = nil
+            submit(selected)
+        case .clear:
+            return cursor.clear()
+        }
         return true
     }
 }

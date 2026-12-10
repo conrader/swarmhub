@@ -1,6 +1,10 @@
 import Combine
 import SwiftUI
 
+func chatFindContentUpdates(_ content: Published<String>.Publisher) -> some Publisher<String, Never> {
+    content.dropFirst().throttle(for: .milliseconds(150), scheduler: RunLoop.main, latest: true)
+}
+
 struct ChatFindMatches: Equatable {
     struct Match: Equatable {
         let row: UUID
@@ -97,10 +101,10 @@ extension EnvironmentValues {
                 .onChange(of: query) { _, _ in update(rows, store: store, viewport: viewport, keepingCurrent: false) }
                 .onChange(of: revision) { _, _ in update(rows, store: store, viewport: viewport, keepingCurrent: true) }
                 .background {
-                    if let tail = rows.last, tail.isStreaming, !query.isEmpty {
-                        Color.clear.onReceive(tail.$content.dropFirst().debounce(for: .milliseconds(150), scheduler: RunLoop.main)) { _ in
+                    if let tail = rows.last, !query.isEmpty {
+                        Color.clear.onReceive(chatFindContentUpdates(tail.$content)) { _ in
                             update(rows, store: store, viewport: viewport, keepingCurrent: true)
-                        }
+                        }.id(tail.id)
                     }
                 }
         }

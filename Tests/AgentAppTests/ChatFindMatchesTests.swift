@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Testing
 @testable import AgentApp
@@ -41,5 +42,27 @@ struct ChatFindMatchesTests {
         find.step(1)
         find.update(query: "café", rows: [(row, "CAFÉ Café café")], keepingCurrent: true)
         #expect(find.countLabel == "2 of 3")
+    }
+
+    @MainActor @Test func refreshesMatchesDuringContinuousStreamingAndFlushesTheLastChunk() async throws {
+        let tail = ChatMessage(role: .assistant, content: "", isStreaming: true)
+        var find = ChatFindMatches()
+        var counts: [Int] = []
+        let subscription = chatFindContentUpdates(tail.$content).sink { _ in
+            find.update(query: "cat", rows: [(tail.id, tail.content)], keepingCurrent: true)
+            counts.append(find.matches.count)
+        }
+        defer { subscription.cancel() }
+
+        for _ in 0..<20 {
+            tail.content += "cat "
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(counts.contains { (2..<20).contains($0) })
+
+        tail.content += "cat"
+        tail.isStreaming = false
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(find.matches.count == 21)
     }
 }
