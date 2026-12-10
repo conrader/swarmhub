@@ -682,6 +682,7 @@ fn deliver(
                AND o.state NOT IN ('dropped','failed')
                AND NOT EXISTS (SELECT 1 FROM bot_history h WHERE h.message=m.id AND h.bot=m.receiver
                                AND h.kind='message' AND h.notify=1)
+               AND NOT EXISTS (SELECT 1 FROM bot_fyi_events e WHERE e.sender=?1 AND e.receiver=?2 AND e.message=m.id)
              ORDER BY m.id DESC LIMIT 32",
         )?;
         let rows = stmt.query_map(params![sender.id, receiver.id, ctx.now - TELL_DEDUPE_WINDOW_MS], |row| {
@@ -3191,11 +3192,12 @@ mod tests {
         assert_eq!(send("B", "status", &fyi), Ok(id));
         db.execute("UPDATE bots SET sleeping=0 WHERE id='b-id'", []).unwrap();
         let no_key = TellOptions { informational: true, ..Default::default() };
-        // Identical text without an event ID is suppressed within the 5-minute dedupe window;
-        // distinct text still sends a new deferred tell.
-        assert_eq!(send("B", "status", &no_key), Ok(id));
+        let unkeyed = send("B", "status", &no_key).unwrap();
+        assert_ne!(unkeyed, id);
+        assert_eq!(send("B", "status", &no_key), Ok(unkeyed));
+        assert_eq!(send("B", "status", &fyi), Ok(id));
         assert_ne!(send("B", "status update 2", &no_key).unwrap(), send("B", "status update 3", &no_key).unwrap());
-        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='deferred'"), 3);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='deferred'"), 4);
         // The same event ID is a different event for another recipient.
         let other = send("C", "status", &fyi).unwrap();
         assert_ne!(other, id);
@@ -3209,7 +3211,7 @@ mod tests {
             sent(&history, T0+1, &set, "A", kind, "B", "action").unwrap();
         }
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE bot='b-id' AND state='pending'"), 3);
-        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='deferred'"), 5);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='deferred'"), 6);
     }
 
     #[test]
