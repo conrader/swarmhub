@@ -1272,7 +1272,7 @@ pub(crate) fn close(
                 params![about.work, bot.id],
             )?;
             Ok(Ok(format!(
-                "Accepted hand-off #{id}: the work is yours now. Do it, then report the result to {asker} with: {cmd} bot reply {id} \"RESULT\".{}",
+                "Accepted hand-off #{id}: the work is yours now. Continue within the current user authorization and report the result or blocker to {asker} with: {cmd} bot reply {id} \"RESULT\".{}",
                 if from_person {
                     " It started with the person: say the result in your reply too."
                 } else {
@@ -4247,7 +4247,18 @@ mod tests {
         )
         .unwrap();
         let typed = deliver(&history, T0, &set);
-        assert!(typed[0].2.contains("hand-off #1") && typed[0].2.contains("bot accept 1"));
+        let (_, _, prompt) = &typed[0];
+        assert!(prompt.contains("hand-off #1") && prompt.contains("bot accept 1"));
+        for instruction in [
+            "recover the original user decision and check its exact scope and current status",
+            "continue without asking again even if an old choice card is open",
+            "a complaint about repeated questions, and accepting this hand-off do not confer consent",
+            "If evidence is missing, leave the card open and pause the affected action",
+            "New effects need their own approval",
+            "Respect any later revocation or hold",
+        ] {
+            assert!(prompt.contains(instruction), "Missing instruction: {instruction}");
+        }
         assert_eq!(
             message(&history.db().unwrap(), handoff)
                 .unwrap()
@@ -4285,6 +4296,7 @@ mod tests {
         )
         .unwrap();
         assert!(said.contains("the work is yours now") && said.contains("bot reply 1"));
+        assert!(said.contains("within the current user authorization"));
         assert_eq!(
             (state(&history, handoff), owner(1)),
             ("accepted".to_owned(), "infra-id".to_owned())

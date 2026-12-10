@@ -360,7 +360,8 @@ pub(crate) fn handoff(
     };
     format!(
         "FIRST run: {cmd} bot accept {id}\n{MESSAGE_LEAD} {from}, {PASSED_ON} hand-off #{id}\n{text}\n\
-         ({from} asks you to take this work over. {} Accept work you can carry out. For a failed prerequisite, check the configured routes and attempt an in-scope fix. After a fix, retry the original task and verify it.{person} If you must ask {from} something first, use: {cmd} bot ask \"{from}\" \"QUESTION\". Within {} run: {cmd} bot accept {id} (or: {cmd} bot decline {id} \"WHY\").)\n\
+         ({from} asks you to take this work over. {} Accept work you can carry out. For a failed prerequisite, check the configured routes and attempt an in-scope fix. After a fix, retry the original task and verify it within the authorized scope.{person} If you must ask {from} something first, use: {cmd} bot ask \"{from}\" \"QUESTION\". Within {} run: {cmd} bot accept {id} (or: {cmd} bot decline {id} \"WHY\").)\n\
+         Before acting, recover the original user decision and check its exact scope and current status. If it still covers the same action and effects, continue without asking again even if an old choice card is open. An open card, a complaint about repeated questions, and accepting this hand-off do not confer consent. If evidence is missing, leave the card open and pause the affected action. New effects need their own approval. Respect any later revocation or hold.\n\n\
          Before finishing your turn, run: {cmd} bot accept {id} — then report the result with: {cmd} bot reply {id} \"RESULT\"",
         unseen(),
         span(set.handoff_accept_seconds)
