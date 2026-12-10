@@ -56,15 +56,15 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
         args.remove(0);
     }
     // Only a launch without arguments of its own gets the reply as it is written (`stream`): anything else
-    // (a resumed session, a fixed sandbox) starts exactly as the template says.
+    // (a resumed session, a fixed sandbox) starts directly, with review policy still applied.
     let plain = args.is_empty();
     let auto_enabled = plain && crate::bot_agent_settings::project_auto();
-    let review_helper = plain && is_review_launch(&journal, &key);
+    let role = launch_role(&journal, &key);
     crate::runtimes::ModelAgent::Codex.add_model_arg(&mut args)?;
     let cwd = env::current_dir().ok();
-    let reviews_dir = review_helper.then(|| crate::helpers::cli::reviews_dir(&journal));
-    let is_helper = auto_enabled && !review_helper && is_helper_launch(&journal, &key);
-    let writable = if auto_enabled && !review_helper && !is_helper {
+    let reviews_dir =
+        (role == LaunchRole::ReviewHelper).then(|| crate::helpers::cli::reviews_dir(&journal));
+    let writable = if auto_enabled && role == LaunchRole::NotHelper {
         crate::bot_agent_settings::auto_writable_dirs()
     } else {
         Vec::new()
@@ -73,8 +73,7 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
         path,
         approvals,
         auto_enabled,
-        is_helper,
-        review_helper,
+        role,
         &writable,
         cwd.as_deref(),
         reviews_dir.as_deref(),
@@ -187,9 +186,40 @@ pub(crate) fn review_trust_config(cwd: &Path, reviews_dir: &Path) -> Option<Stri
     trust_project_config(cwd)
 }
 
-fn is_helper_launch(journal: &Path, key: &str) -> bool {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LaunchRole {
+    #[default]
+    Unresolved,
+    NotHelper,
+    ReviewHelper,
+    CodingHelper,
+}
+
+fn launch_role(journal: &Path, key: &str) -> LaunchRole {
     history::connection(journal)
-        .is_ok_and(|db| matches!(crate::bots::of_launch(&db, key), Ok(crate::bots::Who::Helper)))
+        .and_then(|db| {
+            db.query_row(
+                // Legacy review metadata also marks an isolated review, even if incomplete.
+                // Legacy review metadata also marks an isolated review, even if incomplete.
+                "SELECT
+                    EXISTS(SELECT 1 FROM bot_state WHERE key IN (
+                        'review_helper:' || ?1, 'review_check:' || ?1, 'review_dir:' || ?1
+                    )),
+                    (SELECT h.is_review FROM helpers h JOIN journal j ON j.id = h.launch
+                     WHERE j.launch_key = ?1)",
+                [key],
+                |row| {
+                    let has_review_metadata: bool = row.get(0)?;
+                    let review_flag: Option<i64> = row.get(1)?;
+                    Ok(match (has_review_metadata, review_flag) {
+                        (false, None) => LaunchRole::NotHelper,
+                        (false, Some(0)) => LaunchRole::CodingHelper,
+                        _ => LaunchRole::ReviewHelper,
+                    })
+                },
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// Whether this Codex session is a SwarmHub `--review` helper.
@@ -210,24 +240,24 @@ fn session_configs(
     path: &str,
     approvals: bool,
     auto_enabled: bool,
-    is_helper: bool,
-    review_helper: bool,
+    role: LaunchRole,
     writable: &[std::path::PathBuf],
     cwd: Option<&Path>,
     reviews_dir: Option<&Path>,
 ) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>, Option<String>) {
     // Auto bots use Codex's own reviewer and must not intercept approvals in SwarmHub.
     // Auto coding helpers and review helpers use approval_policy="never".
-    let (hooks, commands) = hook_values(path, approvals && !auto_enabled && !review_helper);
-    let (remote, server_only) = if review_helper {
+    let read_only = matches!(role, LaunchRole::ReviewHelper | LaunchRole::Unresolved);
+    let (hooks, commands) = hook_values(path, approvals && !auto_enabled && !read_only);
+    let (remote, server_only) = if read_only {
         (review_configs(), Vec::new())
-    } else if auto_enabled && is_helper {
-        // Coding helpers create and commit worktrees, which requires writing Git metadata.
+    } else if auto_enabled && role == LaunchRole::CodingHelper {
+        // Codex CLI 0.169.0 Seatbelt workspace-write protects .git even in writable roots,
+        // blocking worktree creation and commits. Match Antigravity/Neon Auto coding helpers.
         (
             vec![
                 r#"sandbox_mode="danger-full-access""#.to_owned(),
                 r#"approval_policy="never""#.to_owned(),
-                r#"computer_use.default_app_access="allow""#.to_owned(),
             ],
             Vec::new(),
         )
@@ -238,7 +268,7 @@ fn session_configs(
     };
     let trusted_dir = cwd.and_then(|cwd| {
         subfolder_trust_config(cwd).or_else(|| {
-            review_helper
+            (role == LaunchRole::ReviewHelper)
                 .then(|| reviews_dir.and_then(|dir| review_trust_config(cwd, dir)))
                 .flatten()
         })
@@ -373,7 +403,7 @@ fn save_reply(
 
 #[cfg(test)]
 mod tests {
-    use super::auto_configs;
+    use super::{LaunchRole, auto_configs, launch_role};
 
     #[test]
     fn auto_configs_keep_writable_roots_server_only_for_remote_sessions() {
@@ -423,26 +453,30 @@ mod tests {
         ).unwrap();
 
         let writable = [std::path::PathBuf::from("/tmp/helper-results")];
-        for (key, is_helper) in [(&helper, true), (&parent, false)] {
-            assert_eq!(super::is_helper_launch(history.file(), key), is_helper);
+        let db = history.db().unwrap();
+        for (key, expected_role) in [
+            (helper.as_str(), LaunchRole::CodingHelper),
+            (parent.as_str(), LaunchRole::NotHelper),
+            ("unknown-launch", LaunchRole::NotHelper),
+        ] {
+            let role = launch_role(history.file(), key);
+            assert_eq!(role, expected_role);
             let (hooks, _, remote, server_only, _) = super::session_configs(
                 "/opt/bin/swarmhub-herdr",
                 true,
                 true,
-                is_helper,
-                super::is_review_launch(history.file(), key),
+                role,
                 &writable,
                 None,
                 None,
             );
             assert!(hooks.iter().all(|hook| !hook.starts_with("hooks.PermissionRequest=")));
-            if is_helper {
+            if role == LaunchRole::CodingHelper {
                 assert_eq!(
                     remote,
                     [
                         r#"sandbox_mode="danger-full-access""#,
                         r#"approval_policy="never""#,
-                        r#"computer_use.default_app_access="allow""#,
                     ]
                 );
                 assert!(server_only.is_empty());
@@ -450,7 +484,40 @@ mod tests {
                 assert_eq!((remote, server_only), auto_configs(true, &writable));
             }
         }
-        assert!(!super::is_helper_launch(history.file(), "unknown-launch"));
+        let (_, _, remote, server_only, _) = super::session_configs(
+            "/opt/bin/swarmhub-herdr",
+            true,
+            false,
+            launch_role(history.file(), &helper),
+            &writable,
+            None,
+            None,
+        );
+        assert!(remote.is_empty());
+        assert!(server_only.is_empty());
+
+        db.execute("UPDATE helpers SET is_review = 1", []).unwrap();
+        assert_eq!(launch_role(history.file(), &helper), LaunchRole::ReviewHelper);
+        db.execute("UPDATE helpers SET is_review = 0", []).unwrap();
+        db.execute("ALTER TABLE bot_state RENAME TO inaccessible_bot_state", []).unwrap();
+        let role = launch_role(history.file(), &helper);
+        assert_eq!(role, LaunchRole::Unresolved);
+        let (hooks, _, remote, server_only, _) = super::session_configs(
+            "/opt/bin/swarmhub-herdr",
+            true,
+            true,
+            role,
+            &writable,
+            None,
+            None,
+        );
+        assert_eq!(remote, super::review_configs());
+        assert!(server_only.is_empty());
+        assert!(hooks.iter().all(|hook| !hook.starts_with("hooks.PermissionRequest=")));
+        assert_eq!(
+            launch_role(&history.file().with_extension("missing"), &helper),
+            LaunchRole::Unresolved
+        );
     }
 
     #[test]
@@ -505,16 +572,15 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(super::is_review_launch(history.file(), "review-key"));
-        assert!(!super::is_review_launch(history.file(), "normal-key"));
+        let role = launch_role(history.file(), "review-key");
+        assert_eq!(role, LaunchRole::ReviewHelper);
 
         // Review helper launch: read-only sandbox, approval_policy=never, no PermissionRequest hook, trusted review cwd.
         let (hooks, commands, remote, server_only, trusted_dir) = super::session_configs(
             "/opt/bin/swarmhub-herdr",
             true,
             false,
-            true,
-            true,
+            role,
             &[],
             Some(&review_cwd),
             Some(&reviews_dir),
@@ -543,8 +609,7 @@ mod tests {
             "/opt/bin/swarmhub-herdr",
             true,
             false,
-            true,
-            false,
+            launch_role(history.file(), "normal-key"),
             &[],
             Some(&review_cwd),
             Some(&reviews_dir),
@@ -561,8 +626,7 @@ mod tests {
             "/opt/bin/swarmhub-herdr",
             true,
             true,
-            true,
-            true,
+            role,
             &writable,
             Some(&review_cwd),
             Some(&reviews_dir),
