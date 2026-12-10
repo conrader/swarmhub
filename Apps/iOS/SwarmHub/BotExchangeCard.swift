@@ -565,13 +565,17 @@ struct BotExchangeCardView: View, Equatable {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         VStack(alignment: .leading, spacing: 3) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 0) {
                 Button {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                         toggle()
                     }
                 } label: {
                     header
+                        .padding(.leading, info.wakes ? 14 : 10)
+                        .padding(.trailing, 10)
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityElement(children: .ignore)
@@ -588,15 +592,12 @@ struct BotExchangeCardView: View, Equatable {
                         .foregroundStyle(.primary)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.leading, Self.avatarSize + Self.headerGap)
-                        .padding(.trailing, 6)
-                        .padding(.bottom, 2)
+                        .padding(.leading, Self.avatarSize + Self.headerGap + (info.wakes ? 14 : 10))
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 10)
                         .transition(.opacity)
                 }
             }
-            .padding(.leading, info.wakes ? 14 : 10)
-            .padding(.trailing, 10)
-            .padding(.vertical, 8)
             .frame(maxWidth: Self.maxCardWidth, alignment: .leading)
             .background(info.wakes ? BotExchangePalette.caution.opacity(0.08) : Color.clear, in: shape)
             .background(BotExchangePalette.card, in: shape)
@@ -607,6 +608,7 @@ struct BotExchangeCardView: View, Equatable {
                         .frame(width: 3)
                         .padding(.vertical, 8)
                         .padding(.leading, 5)
+                        .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
             }
@@ -615,6 +617,7 @@ struct BotExchangeCardView: View, Equatable {
                     info.wakes ? BotExchangePalette.caution.opacity(0.45) : BotExchangePalette.separator,
                     lineWidth: 1
                 )
+                .allowsHitTesting(false)
             )
 
             if !time.isEmpty {
@@ -685,7 +688,6 @@ struct BotExchangeCardView: View, Equatable {
                 )
                 .accessibilityHidden(true)
         }
-        .contentShape(Rectangle())
     }
 
     @ViewBuilder

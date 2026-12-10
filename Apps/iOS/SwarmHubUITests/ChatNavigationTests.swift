@@ -5,9 +5,11 @@ import XCTest
 private final class ChatServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "chat.ui.fixture")
     private let listener: NWListener
+    private let exchangeFixture: Bool
     private var revision = 0
 
-    init() throws {
+    init(exchangeFixture: Bool = false) throws {
+        self.exchangeFixture = exchangeFixture
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: parameters)
@@ -49,7 +51,7 @@ private final class ChatServer: @unchecked Sendable {
     }
 
     private func answer(_ path: String) -> [String: Any] {
-        let names = ["Alpha", "Beta"]
+        let names = exchangeFixture ? ["Admin", "Jarvis", "RunStage", "Operator"] : ["Alpha", "Beta"]
         if path == "/api/bots" {
             return ["bots": names.map { ["id": $0, "name": $0, "agent_name": $0, "main": false, "template": "", "model": "", "instructions": "", "projects": [], "unread": 0, "read_through": 0] as [String: Any] }]
         }
@@ -57,6 +59,7 @@ private final class ChatServer: @unchecked Sendable {
             return ["core": "fixture", "agents": names.map { ["address": $0, "name": $0, "state": "live", "created_ms": 1] as [String: Any] }, "templates": []]
         }
         if path.hasPrefix("/api/history/") {
+            if exchangeFixture { return ["items": [], "before": NSNull()] }
             let beta = path.contains("/Beta/")
             let older = path.contains("before=")
             let ids = older ? 1...20 : (beta ? 1...51 : 21...(revision >= 1 ? 51 : 50))
@@ -69,13 +72,73 @@ private final class ChatServer: @unchecked Sendable {
                 return ["id": id, "kind": "reply", "text": text, "at_ms": id, "state": "sent"] as [String: Any]
             }, "before": older || beta ? NSNull() as Any : 21]
         }
-        if path.hasPrefix("/api/bots/history") { return ["items": [], "more": false] }
+        if path.hasPrefix("/api/bots/history") {
+            if exchangeFixture {
+                let exchanges = [
+                    ("Admin", "Jarvis", "ask", true, "Review the staging account.\nAsk details on a second line."),
+                    ("Jarvis", "RunStage", "ask", true, "Verify the existing staging account before the next release."),
+                    ("Jarvis", "Operator", "tell", false, "I sent a request to verify the staging account."),
+                    ("Jarvis", "Admin", "reply", true, "The review is complete.")
+                ]
+                let items = exchanges.enumerated().map { index, exchange -> [String: Any] in
+                    let (from, to, kind, wakes, body) = exchange
+                    return [
+                        "id": index + 1, "kind": "message", "text": body, "at_ms": 1000 + index,
+                        "unread": false, "notify": false, "direction": from == "Jarvis" ? "out" : "in",
+                        "message": [
+                            "id": index + 1, "from": ["id": from, "name": from], "to": ["id": to, "name": to],
+                            "kind": kind, "text": body, "wakes": wakes
+                        ] as [String: Any]
+                    ]
+                }
+                return ["items": items, "more": false]
+            }
+            return ["items": [], "more": false]
+        }
         if path.hasPrefix("/api/approvals") { return ["pending": []] }
         return [:]
     }
 }
 
 final class ChatNavigationTests: XCTestCase {
+    @MainActor func testBotExchangeCardsOpenIndividually() throws {
+        continueAfterFailure = false
+        let server = try ChatServer(exchangeFixture: true)
+        defer { server.stop() }
+        let port = try server.start()
+        let app = XCUIApplication()
+        app.launchArguments = ["-ServerAddress", "http://127.0.0.1:\(port)", "-ServerToken", "fixture", "-OpenBot", "Jarvis"]
+        app.launch()
+        defer { app.terminate() }
+
+        let cards = app.buttons.matching(identifier: "chat.bot_exchange")
+        let labels = [
+            "Admin to Jarvis. Ask. Wakes bot",
+            "Jarvis to RunStage. Ask. Wakes bot",
+            "Jarvis to Operator. Tell. For bot info",
+            "Jarvis to Admin. Reply. Wakes bot"
+        ]
+        let expected = labels.map { cards.matching(NSPredicate(format: "label BEGINSWITH %@", $0)).firstMatch }
+        for card in expected {
+            XCTAssertTrue(card.wait(for: \.isHittable, toEqual: true, timeout: 12))
+            XCTAssertEqual(card.value as? String, "Folded")
+        }
+        XCTAssertEqual(cards.count, 4)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Inter-bot cards on iPhone"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+
+        let ask = expected[0]
+        ask.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 6, dy: ask.frame.height / 2)).tap()
+        XCTAssertEqual(ask.value as? String, "Unfolded")
+        for card in expected.dropFirst() {
+            XCTAssertEqual(card.value as? String, "Folded")
+        }
+        ask.tap()
+        XCTAssertEqual(ask.value as? String, "Folded")
+    }
+
     @MainActor func testReadingPagingJumpAndSwitchingBots() throws {
         continueAfterFailure = false
         let server = try ChatServer()
