@@ -129,14 +129,15 @@ final class ChatNavigationTests: XCTestCase {
         screenshot.lifetime = .keepAlways
         add(screenshot)
 
-        let ask = expected[0]
-        ask.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 6, dy: ask.frame.height / 2)).tap()
-        XCTAssertEqual(ask.value as? String, "Unfolded")
-        for card in expected.dropFirst() {
-            XCTAssertEqual(card.value as? String, "Folded")
+        for (index, card) in expected.enumerated() {
+            card.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 6, dy: card.frame.height / 2)).tap()
+            XCTAssertEqual(card.value as? String, "Unfolded", "Card \(index) should unfold on left-edge tap")
+            for (otherIndex, other) in expected.enumerated() where otherIndex != index {
+                XCTAssertEqual(other.value as? String, "Folded", "Card \(otherIndex) should stay folded when card \(index) opens")
+            }
+            card.tap()
+            XCTAssertEqual(card.value as? String, "Folded", "Card \(index) should fold again on tap")
         }
-        ask.tap()
-        XCTAssertEqual(ask.value as? String, "Folded")
     }
 
     @MainActor func testReadingPagingJumpAndSwitchingBots() throws {
