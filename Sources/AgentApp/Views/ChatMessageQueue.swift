@@ -142,7 +142,7 @@ struct ChatQueuePresentation {
             }
             previousWasWaiting = message.isQueuedUserMessage
             if previousWasWaiting { waiting.append(message) }
-            if !message.isSilent {
+            if !message.isSilent && !message.hidesQueuedReplyPlaceholder {
                 if message.role == .assistant { lastAssistantIndex = transcript.count }
                 transcript.append(message)
                 order.append(message.id)

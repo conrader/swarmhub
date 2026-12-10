@@ -150,7 +150,9 @@ extension AppStore {
         }
         if let last {
             if !attentionOnly, last.turnState == .stopped, last.metadata[TurnKey.why] == TurnKey.stopPending { return item(.working, "Waiting for stop confirmation…") }
-            if !attentionOnly && last.checkingSavedReply && last.turnState == .incomplete { return item(.working, "Checking for a saved reply") }
+            if !attentionOnly, last.checkingSavedReply, last.turnState == .incomplete, last.deliveryReceipt?.personQueued != true {
+                return item(.working, "Checking for a saved reply")
+            }
         }
         if attentionOnly { return nil }
         if isStreaming(in: conversation) {
@@ -167,6 +169,9 @@ extension AppStore {
             if hasActiveCodingAgent(bot) { return item(.working, "Coding activity") }
             if let goal = bot.goal, goal.state == .running { return item(.working, goal.objective) }
             if let goal = bot.goal, goal.state == .queued { return item(.queued, goal.objective) }
+        }
+        if let last, last.hidesQueuedReplyPlaceholder, let delivery = herdrDelivery(for: last, in: conversation), delivery == .queued {
+            return item(.queued, delivery.line)
         }
         if turns.nextMessages.contains(where: { $0.conversation === conversation }) { return item(.queued, "Message waiting to be sent") }
         guard chat.isUnread else { return nil }

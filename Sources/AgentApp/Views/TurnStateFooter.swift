@@ -11,7 +11,17 @@ struct TurnStateFooter: View {
     }
 
     static func text(for message: ChatMessage) -> String? {
-        if message.checkingSavedReply && message.turnState == .incomplete { return "Checking the workspace for your reply…" }
+        if message.hidesQueuedReplyPlaceholder { return nil }
+        if message.turnState == .incomplete {
+            if message.deliveryReceipt?.personQueued == true {
+                if let warning = message.metadata[HerdrMessageDelivery.runtimeWarningKey] { return warning }
+                if message.metadata[HerdrMessageDelivery.workspaceWarningKey] == "1" {
+                    return "Workspace connection was interrupted. Provider connection status is unknown."
+                }
+            } else if message.checkingSavedReply {
+                return "Checking the workspace for your reply…"
+            }
+        }
         let empty = message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let base = TurnOutcome.footer(state: message.turnState, why: message.metadata[TurnKey.why], ambiguous: message.metadata[TurnKey.ambiguous] == "1", empty: empty)
         return base

@@ -87,3 +87,90 @@ import Testing
     #expect(store.trigger(of: failure, in: bot)?.content == "Keep this message")
     #expect(bot.messages.contains { $0.role == .system && $0.content.contains(StoreWriter.conflict) })
 }
+
+private func savedReplyPlaceholder(personQueued: Bool) -> ChatMessage {
+    let turn = HerdrClient.Turn(core: "core", address: "t1", createdMs: 1, after: 0, launched: false,
+                                personQueued: personQueued, taskID: 1)
+    let reply = ChatMessage(role: .assistant, content: " \n", turnState: .incomplete)
+    reply.deliveryReceipt = HerdrDeliveryReceipt(server: "server", turn: turn, text: "Follow-up")
+    return reply
+}
+
+@MainActor @Test func pendingWorkspaceQueueHidesTheAssistantRowUntilItsStateChanges() {
+    let user = ChatMessage(role: .user, content: "Follow-up", metadata: [HerdrMessageDelivery.key: "queued"])
+    let reply = savedReplyPlaceholder(personQueued: true)
+    let cache = ChatTranscriptCache()
+    func projection() -> ChatQueuePresentation { cache.projection([user, reply], revision: 1) }
+
+    #expect(projection().order == [user.id, reply.id])
+    reply.checkingSavedReply = true
+    let waiting = projection()
+    #expect(waiting.order == [user.id])
+    #expect(waiting.byID[reply.id] === reply)
+    #expect(TurnStateFooter.text(for: reply) == nil)
+    #expect(!reply.needsTurnAttention)
+
+    reply.content = "Answer"
+    #expect(projection().order == [user.id, reply.id])
+    reply.content = ""
+    #expect(projection().order == [user.id])
+    reply.turnState = .finished
+    #expect(projection().order == [user.id, reply.id])
+
+    reply.turnState = .incomplete
+    reply.metadata[HerdrMessageDelivery.runtimeWarningKey] = "Provider disconnected"
+    #expect(projection().order == [user.id, reply.id])
+    #expect(TurnStateFooter.text(for: reply) == "Provider disconnected")
+    reply.metadata[HerdrMessageDelivery.runtimeWarningKey] = nil
+    reply.metadata[HerdrMessageDelivery.workspaceWarningKey] = "1"
+    #expect(projection().order == [user.id, reply.id])
+    #expect(TurnStateFooter.text(for: reply)?.contains("Workspace connection was interrupted") == true)
+    reply.metadata[HerdrMessageDelivery.workspaceWarningKey] = nil
+    #expect(projection().order == [user.id])
+
+    reply.metadata[TurnKey.why] = "error"
+    #expect(projection().order == [user.id, reply.id])
+    reply.turnState = .notSent
+    #expect(projection().order == [user.id, reply.id])
+    #expect(reply.needsTurnAttention)
+    #expect(TurnStateFooter.retryTitle(for: reply) == "Retry")
+
+    reply.metadata[TurnKey.why] = TurnKey.stopUnconfirmed
+    reply.turnState = .stopped
+    #expect(projection().order == [user.id, reply.id])
+    #expect(reply.needsTurnAttention)
+    #expect(TurnStateFooter.text(for: reply)?.contains("Stop unconfirmed") == true)
+
+    reply.metadata[TurnKey.why] = nil
+    reply.turnState = .incomplete
+    #expect(projection().order == [user.id])
+    reply.checkingSavedReply = false
+    #expect(projection().order == [user.id, reply.id])
+    #expect(reply.needsTurnAttention)
+    #expect(TurnStateFooter.text(for: reply) == "No reply received")
+}
+
+@MainActor @Test func workspaceQueueAndDisconnectedReplyHaveDifferentActivityAndTranscriptStatus() {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Echo", backend: .mock)
+    store.bots = [bot]
+    let user = ChatMessage(role: .user, content: "Follow-up", metadata: [HerdrMessageDelivery.key: "queued"])
+    let queued = savedReplyPlaceholder(personQueued: true)
+    queued.checkingSavedReply = true
+    bot.messages = [user, queued]
+    #expect(store.workspaceActivity().first?.detail == "Queued on the workspace")
+    #expect(store.workspaceActivity(attentionOnly: true).isEmpty)
+    #expect(!store.canRetry(queued))
+
+    queued.turnState = .notSent
+    user.metadata[HerdrMessageDelivery.key] = "failed"
+    #expect(store.canRetry(queued))
+    #expect(store.workspaceActivity(attentionOnly: true).first?.detail == TurnKey.notSentLabel)
+
+    let recovering = savedReplyPlaceholder(personQueued: false)
+    recovering.checkingSavedReply = true
+    bot.messages = [user, recovering]
+    #expect(ChatQueuePresentation(bot.messages).order == [user.id, recovering.id])
+    #expect(TurnStateFooter.text(for: recovering) == "Checking the workspace for your reply…")
+    #expect(store.workspaceActivity().first?.detail == "Checking for a saved reply")
+}

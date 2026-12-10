@@ -104,6 +104,7 @@ extension AppStore {
     func recoverAcceptedReply(in bot: Bot, row: ChatMessage, group: GroupChat? = nil) {
         guard let receipt = row.deliveryReceipt, !row.checkingSavedReply, canRecoverSavedReply(row, in: bot) else { return }
         row.checkingSavedReply = true
+        if row.hidesQueuedReplyPlaceholder { bot.objectWillChange.send() }
         Task { [weak self, weak bot, weak row] in
             defer {
                 row?.checkingSavedReply = false

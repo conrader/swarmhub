@@ -185,6 +185,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
             cachedUserText = nil
             contentRevision &+= 1
             mediaDidChange.send()
+            updateQueuedPlaceholderVisibility()
             if role != .user, attachments.isEmpty,
                SilentReply.isSilent(oldValue) != isSilent || metadata[TurnWaitCopy.key] == "line" {
                 structureDidChange.send()
@@ -230,6 +231,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
             savedCache = nil
             contentRevision &+= 1
             historyPlacement = TranscriptHistory.placement(in: metadata)
+            updateQueuedPlaceholderVisibility()
             if oldValue[TurnWaitCopy.key] != metadata[TurnWaitCopy.key] { structureDidChange.send() }
         }
     }
@@ -246,11 +248,37 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     /// Group chats: the bot that wrote an assistant message (nil = the user, or a one-bot chat).
     var authorID: UUID? { didSet { savedCache = nil; contentRevision &+= 1 } }
     /// P16: the state of the turn whose reply this row holds (nil = written before P16); encoded only when set.
-    @Published var turnState: TurnState? { didSet { savedCache = nil; contentRevision &+= 1 } }
+    @Published var turnState: TurnState? {
+        didSet {
+            savedCache = nil
+            contentRevision &+= 1
+            updateQueuedPlaceholderVisibility()
+        }
+    }
     @Published var runSummary: RunSummary? { didSet { savedCache = nil } }
-    @Published var checkingSavedReply = false
+    @Published var checkingSavedReply = false {
+        didSet { updateQueuedPlaceholderVisibility() }
+    }
     var commandReview: HerdrClient.Approval.Reviewer? { didSet { savedCache = nil } }
-    var deliveryReceipt: HerdrDeliveryReceipt? { didSet { savedCache = nil } }
+    var deliveryReceipt: HerdrDeliveryReceipt? {
+        didSet {
+            savedCache = nil
+            updateQueuedPlaceholderVisibility()
+        }
+    }
+
+    private(set) var hidesQueuedReplyPlaceholder = false
+
+    private func updateQueuedPlaceholderVisibility() {
+        let hidden = role == .assistant && deliveryReceipt?.personQueued == true && turnState == .incomplete
+            && checkingSavedReply && !stopUnconfirmed
+            && metadata[TurnKey.why] != "error" && metadata[HerdrMessageDelivery.runtimeWarningKey] == nil
+            && metadata[HerdrMessageDelivery.workspaceWarningKey] != "1"
+            && content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard hidden != hidesQueuedReplyPlaceholder else { return }
+        hidesQueuedReplyPlaceholder = hidden
+        structureDidChange.send()
+    }
     @Published var publishedResults: HerdrReplyResults? { didSet { savedCache = nil; mediaDidChange.send() } }
     /// P27: the tools this reply ran (bounded); encoded only when set. `lastTextAt` (memory only): when text last arrived.
     @Published var activity: ToolActivity? { didSet { savedCache = nil; renderedReply = nil } }
