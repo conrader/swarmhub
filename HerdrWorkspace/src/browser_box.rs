@@ -2044,8 +2044,18 @@ pub(crate) fn notify_holder(
     }
 }
 
-pub(crate) async fn ensure(w: &Workspace, bot: &str) -> Result<(u16, Secrets), String> {
-    w.browser_boxes.ensure(data(w), bot).await
+async fn prepare_screen(w: &Workspace, bot: &str) -> Result<(), String> {
+    let data = data(w);
+    // Warm tickets need no Docker probe. The upgrade rechecks the runtime and
+    // cleanup journal in connect before using the door.
+    if w.browser_boxes.running.lock().unwrap().contains_key(bot) {
+        if !enabled(data) {
+            return Err(OFF.into());
+        }
+        w.browser_boxes.touch(bot);
+        return Ok(());
+    }
+    w.browser_boxes.ensure(data, bot).await.map(|_| ())
 }
 
 pub(crate) async fn connect(w: &Workspace, bot: &str, service: Service) -> Result<TcpStream, String> {

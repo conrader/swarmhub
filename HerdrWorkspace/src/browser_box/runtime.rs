@@ -38,6 +38,7 @@ pub(crate) struct Runtime {
     pub kind: Kind,
     pub program: PathBuf,
     pub rootless: bool,
+    docker_ncpu: Option<u32>,
     /// Whether discovery established the security mode.
     pub known: bool,
     /// Why a Docker probe failed, when `known` is false.
@@ -341,7 +342,7 @@ async fn docker_probe(
     config: &Path,
     saved: Option<&DockerSelection>,
     pinned: bool,
-) -> Result<(DockerSelection, bool, String), (DockerProbeError, ProbeIssue)> {
+) -> Result<(DockerSelection, bool, String, Option<u32>), (DockerProbeError, ProbeIssue)> {
     let bad_context = (DockerProbeError::Context(ProbeError::MalformedOutput), ProbeIssue::Unavailable);
     let unsupported = (DockerProbeError::UnsupportedSelection, ProbeIssue::Unavailable);
     if !config.is_absolute() || !program.is_absolute() {
@@ -403,14 +404,14 @@ async fn docker_probe(
         return Err(unsupported);
     }
     let selection = DockerSelection { program: program.into(), config: config.into(), context, host };
-    let (rootless, fingerprint) = docker_identity(&selection).await?;
-    Ok((selection, rootless, fingerprint))
+    let (rootless, fingerprint, ncpu) = docker_identity(&selection).await?;
+    Ok((selection, rootless, fingerprint, ncpu))
 }
 
-async fn docker_identity(selection: &DockerSelection) -> Result<(bool, String), (DockerProbeError, ProbeIssue)> {
+async fn docker_identity(selection: &DockerSelection) -> Result<(bool, String, Option<u32>), (DockerProbeError, ProbeIssue)> {
     let info = output_of(
         &selection.program,
-        &["info", "--format", "{{.ID}}{{println}}{{json .SecurityOptions}}"],
+        &["info", "--format", "{{.ID}}{{println}}{{json .SecurityOptions}}{{println}}{{.NCPU}}"],
         Some(&DockerTarget::Host(selection.host.clone())),
         Some(&selection.config),
     )
@@ -424,12 +425,14 @@ async fn docker_identity(selection: &DockerSelection) -> Result<(bool, String), 
     })?;
     let bad_info = || (DockerProbeError::Info(ProbeError::MalformedOutput), ProbeIssue::Unavailable);
     let info = std::str::from_utf8(&info).map_err(|_| bad_info())?;
-    let (id, options) = info.trim().split_once('\n').ok_or_else(bad_info)?;
+    let (id, details) = info.trim().split_once('\n').ok_or_else(bad_info)?;
+    let (options, ncpu) = details.split_once('\n').unwrap_or((details, ""));
     if id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(bad_info());
     }
     let options: Vec<String> = serde_json::from_str(options).map_err(|_| bad_info())?;
-    Ok(identity(selection, id, &options))
+    let (rootless, fingerprint) = identity(selection, id, &options);
+    Ok((rootless, fingerprint, ncpu.trim().parse().ok()))
 }
 
 fn identity(selection: &DockerSelection, id: &str, options: &[String]) -> (bool, String) {
@@ -498,6 +501,7 @@ pub(super) async fn find_bound(
             program,
             known: false,
             rootless: false,
+            docker_ncpu: None,
             probe_issue: None,
             daemon: None,
             selection: None,
@@ -529,7 +533,8 @@ pub(super) async fn find_bound(
                     _ => Err((DockerProbeError::UnsupportedSelection, ProbeIssue::Unavailable)),
                 };
                 match probe {
-                    Ok((selection, rootless, daemon)) => {
+                    Ok((selection, rootless, daemon, ncpu)) => {
+                        runtime.docker_ncpu = ncpu;
                         runtime.known = true;
                         runtime.rootless = rootless;
                         runtime.daemon = Some(daemon);
@@ -720,13 +725,16 @@ impl Runtime {
         args.extend(owner.labels("box"));
         args.push("--network".into());
         args.push(owner.network_name().into());
+        let cpus = self.docker_ncpu.unwrap_or(2).clamp(2, 4).to_string();
         args.extend(os(&[
             "--network-alias",
             "box",
             "--memory",
             "2g",
             "--cpus",
-            "2",
+            &cpus,
+            "--shm-size",
+            "256m",
             "--read-only",
             "--tmpfs",
             "/tmp:size=256m",
@@ -904,7 +912,7 @@ impl Runtime {
     /// commands also verify every connection through the transport before forwarding.
     pub(super) async fn verify_binding(&self) -> Result<(), String> {
         if let Some(selection) = &self.selection {
-            let (_, observed) = docker_identity(selection).await.map_err(|(error, _)| error.message())?;
+            let (_, observed, _) = docker_identity(selection).await.map_err(|(error, _)| error.message())?;
             if self.daemon.as_deref() != Some(observed.as_str()) {
                 return Err("The Docker daemon or security mode has changed. Reconnect the original daemon before continuing.".into());
             }
@@ -1042,6 +1050,7 @@ mod tests {
             program: "/nonexistent/docker".into(),
             rootless: false,
             known: true,
+            docker_ncpu: None,
             probe_issue: None,
             daemon: None,
             selection: None,
@@ -1091,6 +1100,20 @@ mod tests {
         // A zone that is not a real one never reaches the box's environment.
         let c = strs(&rt(Kind::Docker).create_box(&owner, IMG, &Locale::for_zone("x;rm -rf /")));
         assert!(has_pair(&c, "-e", "TZ=UTC"));
+    }
+
+    #[test]
+    fn box_cpu_limit_scales_with_the_docker_daemon() {
+        let owner = owner();
+        for (ncpu, cpus) in [
+            (None, "2"), (Some(0), "2"), (Some(1), "2"), (Some(2), "2"),
+            (Some(3), "3"), (Some(4), "4"), (Some(16), "4"),
+        ] {
+            let runtime = Runtime { docker_ncpu: ncpu, ..rt(Kind::Docker) };
+            let args = strs(&runtime.create_box(&owner, IMG, &Locale::default()));
+            assert!(has_pair(&args, "--cpus", cpus), "{ncpu:?}: {args:?}");
+            assert!(has_pair(&args, "--shm-size", "256m"));
+        }
     }
 
     #[test]
@@ -1294,6 +1317,7 @@ mod tests {
             program,
             rootless: false,
             known: true,
+            docker_ncpu: None,
             probe_issue: None,
             daemon: None,
             selection: None,
@@ -1341,6 +1365,7 @@ mod tests {
             program,
             rootless: false,
             known: true,
+            docker_ncpu: None,
             probe_issue: None,
             daemon: None,
             selection: None,
@@ -1361,6 +1386,7 @@ mod tests {
             program: ok,
             rootless: false,
             known: true,
+            docker_ncpu: None,
             probe_issue: None,
             daemon: None,
             selection: None,
@@ -1373,6 +1399,7 @@ mod tests {
             program: bad,
             rootless: false,
             known: true,
+            docker_ncpu: None,
             probe_issue: None,
             daemon: None,
             selection: None,
@@ -1467,15 +1494,16 @@ mod tests {
         test -f "$(dirname "$0")/retargeted" || exit 2
         test "$DOCKER_HOST" = unix:///named.sock && test -z "${DOCKER_CONTEXT+x}" || exit 3
         test "$DOCKER_CONFIG" = "$(dirname "$0")/auth" || exit 4
-        if [ "$1" = info ]; then printf 'fixture\n["name=rootless"]\n'; fi
+        if [ "$1" = info ]; then printf 'fixture\n["name=rootless"]\n8\n'; fi
         ;;
     *) exit 99 ;;
 esac"#,
         );
         let config = dir.path().join("auth");
         let requested = DockerTarget::Context("named".into());
-        let (_, rootless, daemon) = docker_probe(&program, Some(&requested), &config, None, false).await.unwrap();
+        let (_, rootless, daemon, ncpu) = docker_probe(&program, Some(&requested), &config, None, false).await.unwrap();
         assert!(rootless);
+        assert_eq!(ncpu, Some(8));
         assert_eq!(daemon, daemon_fingerprint("named", "unix:///named.sock", "fixture", true));
     }
 
@@ -1506,6 +1534,7 @@ esac"#,
                 program,
                 rootless: true,
                 known: true,
+                docker_ncpu: None,
                 probe_issue: None,
                 daemon: None,
                 selection: None,
@@ -1527,6 +1556,7 @@ esac"#,
                 program,
                 rootless: true,
                 known: true,
+                docker_ncpu: None,
                 probe_issue: None,
                 daemon: None,
                 selection: None,
@@ -1550,6 +1580,7 @@ esac"#,
                 program,
                 rootless: true,
                 known: true,
+                docker_ncpu: None,
                 probe_issue: None,
                 daemon: None,
                 selection: None,

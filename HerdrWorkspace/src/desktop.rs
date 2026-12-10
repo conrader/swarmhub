@@ -43,7 +43,7 @@ use tokio::{
 const UNAVAILABLE: ApiError =
     ApiError::Conflict("This session has no available graphical desktop.");
 const TICKET_AGE: Duration = Duration::from_secs(20);
-/// The ticket request started the box; this only covers a box that went away in between.
+/// The ticket request prepares the box. Connecting verifies it and can recover a lost box.
 const BOX_WAIT: Duration = Duration::from_secs(10);
 const LIMIT: usize = 64 * 1024;
 pub(crate) const BOX_HANDBACK_NOTICE: &str =

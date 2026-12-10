@@ -57,15 +57,16 @@ BOX_IP="$(hostname -i | tr ' ' '\n' | grep -E '^[0-9]+\.' | head -1)"
 # TigerVNC Xvnc is both the isolated X11 server (:1) and the interactive control VNC server (:5901).
 # Native RFB ContinuousUpdates + Fence streaming avoids x11vnc's 1-frame-per-RTT lock-step cap and
 # LR_DIALUP throttling over high-latency WAN links, while eliminating Xvfb framebuffer scraping.
+# Leave encoder and compositor headroom during sustained motion.
 Xvnc :1 -geometry 1280x800 -depth 24 -nolisten tcp -auth "$XAUTHORITY" \
   -rfbport 5901 -interface "$BOX_IP" -UseIPv6=0 \
   -SecurityTypes None -AlwaysShared=1 \
   -AcceptCutText=1 -SendCutText=1 -SetPrimary=0 -SendPrimary=0 \
-  -FrameRate=60 -CompareFB=2 &
+  -FrameRate=45 -CompareFB=2 &
 pids+=($!)
-for _ in $(seq 1 600); do
+for _ in $(seq 1 1200); do
   [ -S /tmp/.X11-unix/X1 ] && break
-  sleep 0.1
+  sleep 0.05
 done
 [ -S /tmp/.X11-unix/X1 ] || { echo "box-init: Xvnc did not open its display within 60 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
 
@@ -92,9 +93,9 @@ run_openbox() {
 }
 run_openbox &
 pids+=($!)
-for _ in $(seq 1 50); do
+for _ in $(seq 1 100); do
   xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id #' && break
-  sleep 0.1
+  sleep 0.05
 done
 
 CHROME_FLAGS=(
@@ -110,7 +111,6 @@ CHROME_FLAGS=(
   --proxy-bypass-list='<-loopback>'
   --window-size=1280,800
   --start-maximized
-  --disable-dev-shm-usage
   # Chrome's own sandbox needs user namespaces, which `--cap-drop ALL` and the
   # default seccomp profile refuse (checked: "Failed to move to new namespace").
   # The container itself is the isolation boundary.

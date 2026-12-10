@@ -189,7 +189,7 @@ async fn ticket(
     Json(open): Json<Open>,
 ) -> Result<Response, ApiError> {
     let bot = known(&w, &bot)?;
-    if let Err(why) = super::ensure(&w, &bot).await {
+    if let Err(why) = super::prepare_screen(&w, &bot).await {
         return Ok((StatusCode::CONFLICT, Json(json!({"error":why}))).into_response());
     }
     let path = desktop::issue(desktop::Target::Box { bot }, open.control)?;

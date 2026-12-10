@@ -189,6 +189,24 @@ async fn status_says_off_until_enabled() {
 }
 
 #[tokio::test]
+async fn a_warm_ticket_defers_docker_verification_to_the_upgrade() {
+    let r = rig("box-warm", true).await;
+    r.ticket(false).await;
+    let cli = r._cli.path().join("bin/docker");
+    let unavailable = cli.with_extension("unavailable");
+    std::fs::rename(&cli, &unavailable).unwrap();
+
+    let ticket = r.ticket(true).await;
+    assert_eq!(r.upgrade(&ticket).await.err(), Some(409));
+    assert_eq!(r.upgrade(&ticket).await.err(), Some(401));
+    assert!(!crate::desktop::controlled(&r.key()));
+    assert_eq!(r.w.browser_boxes.viewers_for_test(&r.bot), 0);
+
+    std::fs::rename(unavailable, cli).unwrap();
+    assert!(r.upgrade(&r.ticket(true).await).await.is_ok());
+}
+
+#[tokio::test]
 async fn a_second_controller_is_refused() {
     let r = rig("box-second", true).await;
     let (first, second) = (r.ticket(true).await, r.ticket(true).await);
