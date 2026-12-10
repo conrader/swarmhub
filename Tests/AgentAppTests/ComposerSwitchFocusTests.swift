@@ -382,13 +382,17 @@ struct ComposerSwitchFocusTests {
         #expect(!poolHostA.isHidden)
         #expect(!poolHostA.isSlotFrozen)
 
+        let readHostState: @MainActor @Sendable () -> (hidden: Bool, frozen: Bool) = {
+            (poolHostA.isHidden, poolHostA.isSlotFrozen)
+        }
         var hostHiddenAtResign: Bool?
         var hostFrozenAtResign: Bool?
         let observation = window.observe(\.firstResponder, options: [.old, .new]) { window, _ in
             MainActor.assumeIsolated {
                 if hostHiddenAtResign == nil, window.firstResponder !== tvA {
-                    hostHiddenAtResign = poolHostA.isHidden
-                    hostFrozenAtResign = poolHostA.isSlotFrozen
+                    let state = readHostState()
+                    hostHiddenAtResign = state.hidden
+                    hostFrozenAtResign = state.frozen
                 }
             }
         }
