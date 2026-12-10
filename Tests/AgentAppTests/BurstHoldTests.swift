@@ -508,10 +508,12 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
 
     // Clearing the composer switches back to burstQuiet (60ms) and flushes promptly.
     store.noteComposerTyping(bot, hasDraft: false)
-    #expect(store.turns.bursts[bot.id]?.isComposingFollowUp == false)
+    let cleared = try #require(store.turns.bursts[bot.id])
+    #expect(!cleared.isComposingFollowUp)
+    #expect(cleared.deadline.timeIntervalSince(store.now()) < 0.1)
     #expect(store.deliveryStatusLine(for: heldRow, now: heldRow.createdAt)?.hasPrefix("Preparing to send") == true)
 
-    try await waitUntil(timeout: .seconds(2)) { !turnPosts(bridge).isEmpty }
+    try await waitUntil { !turnPosts(bridge).isEmpty }
     #expect(turnPosts(bridge).count == 1)
     #expect(turnPosts(bridge)[0].text.contains("only line"))
     try await waitUntil { store.runningTurns.isEmpty }

@@ -73,19 +73,14 @@ extension AppStore {
     }
 
     @discardableResult func steerQueuedSend(_ claim: QueuedNextMessage) -> Bool {
-        guard let turn = queuedSteerTarget(for: claim), let bot = claim.conversation as? Bot,
-              cancelQueuedSend(claim) else { return false }
+        guard let turn = queuedSteerTarget(for: claim), let bot = claim.conversation as? Bot else { return false }
         let guidance = ChatMessage(role: .user, content: claim.bubble.content, authorID: claim.bubble.authorID)
-        guard steer(guidance, bot: bot, turn: turn) else { return false }
-        // The new steer now owns delivery and any retry. The cancelled row remains a receipt.
-        claim.bubble.metadata[SteerKey.steer] = "draftReturned"
-        let warningIndex = systemIndex(after: claim.bubble, in: bot) - 1
-        if bot.messages.indices.contains(warningIndex), bot.messages[warningIndex].role == .system,
-           bot.messages[warningIndex].content == TurnWaitCopy.cancelled {
-            bot.messages[warningIndex].content = TurnWaitCopy.promotedToSteer
+        return steer(guidance, bot: bot, turn: turn) { [self] in
+            guard cancelQueuedSend(claim, returnWarning: TurnWaitCopy.promotedToSteer) else { return false }
+            claim.bubble.metadata[SteerKey.steer] = "draftReturned"
+            save()
+            return true
         }
-        save()
-        return true
     }
 
     @discardableResult func cancelQueuedSend(_ claim: QueuedNextMessage, returnWarning: String = TurnWaitCopy.cancelled) -> Bool {

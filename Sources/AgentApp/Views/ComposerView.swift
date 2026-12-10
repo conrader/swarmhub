@@ -707,7 +707,10 @@ struct ComposerActions {
     var showsStop: Bool { (streaming && !workspaceQueued) || canStop || stopping }
     var showsFollowUpChoices: Bool { separatesFollowUps && hasContent }
     var canSubmit: Bool { hasContent && !reading }
-    var keyboardHint: String { separatesFollowUps && canSteer ? "↩ queue · ⌘↩ steer" : "↩ send" }
+    var keyboardHint: String {
+        guard routesToQueue(steerNow: false) else { return "↩ send" }
+        return routesToQueue(steerNow: true) ? "↩ queue" : "↩ queue · ⌘↩ steer"
+    }
 
     func routesToQueue(steerNow: Bool) -> Bool {
         separatesFollowUps && !(steerNow && canSteer)

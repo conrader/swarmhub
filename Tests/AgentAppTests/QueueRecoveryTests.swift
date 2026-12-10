@@ -308,6 +308,45 @@ import Testing
         #expect(backend.calls.all == ["send:First"])
     }
 
+    @Test func rejectedSteerLeavesTheOriginalClaimInQueueOrder() async throws {
+        let backend = ScriptedTurnBackend()
+        let (store, bot) = steerStore(backend)
+        try await startSteerableTurn(store, backend, running: false)
+        for text in ["Use metric", "Use Celsius"] {
+            let message = ChatMessage(role: .user, content: text)
+            bot.messages.append(message)
+            try #require(store.waitForTurn(message, in: bot, reason: TurnWaitCopy.afterAnswer, predecessor: .independent))
+        }
+        let claims = store.turns.nextMessages
+        let head = try #require(claims.first)
+        bot.archivedMembers = []
+        try #require(store.queuedSteerTarget(for: head) != nil)
+        #expect(!store.steerQueuedSend(head))
+        bot.archivedMembers = nil
+
+        #expect(store.turns.nextMessages.map(\.id) == claims.map(\.id))
+        #expect(store.waitingDirectClaim(for: head.bubble)?.id == head.id)
+        let ledger = try store.journal()
+        #expect(try ledger.records(NextMessageRecord.self, kind: AppStore.nextMessageKind).first { $0.id == head.id }?.state == .waiting)
+        let messages = bot.messages.map(\.id)
+        store.runtime = RejectingRuntime(reading: ledger)
+        #expect(!store.steerQueuedSend(head))
+        store.runtime = ledger
+        #expect(bot.messages.map(\.id) == messages)
+        #expect(store.turns.nextMessages.map(\.id) == claims.map(\.id))
+
+        for (stream, text) in [(1, "Use metric"), (2, "Use Celsius")] {
+            await backend.emit(.completed)
+            await backend.end(stream: stream)
+            try await backend.calls.wait { $0.contains("send:" + text) }
+        }
+        await backend.emit(.completed)
+        await backend.end(stream: 3)
+        try await waitUntil { store.isIdle(bot) }
+        #expect(await backend.calls.all == ["send:go", "send:Use metric", "send:Use Celsius"])
+        #expect(store.turns.nextMessages.isEmpty)
+    }
+
     @Test func promotingTheWaitingHeadSteersOnlyOnce() async throws {
         let backend = ScriptedTurnBackend()
         let (store, bot) = steerStore(backend)

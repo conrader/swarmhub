@@ -33,6 +33,11 @@ import Testing
         #expect(busy.routesToQueue(steerNow: false) && !busy.routesToQueue(steerNow: true))
         #expect(busy.keyboardHint == "↩ queue · ⌘↩ steer")
 
+        let queueOnly = ComposerActions(streaming: true, hasQueue: true, workspaceQueued: false,
+                                        canStop: true, stopping: false, canSteer: false, hasContent: true, reading: false)
+        #expect(queueOnly.routesToQueue(steerNow: false) && queueOnly.routesToQueue(steerNow: true))
+        #expect(queueOnly.keyboardHint == "↩ queue")
+
         let reading = ComposerActions(streaming: true, hasQueue: true, workspaceQueued: true,
                                       canStop: false, stopping: false, canSteer: false, hasContent: true, reading: true)
         #expect(!reading.canSubmit && !reading.showsStop)

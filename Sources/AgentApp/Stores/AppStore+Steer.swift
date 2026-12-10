@@ -53,7 +53,8 @@ struct PendingSteer {
 extension AppStore {
     // MARK: Entry
 
-    func steer(_ message: ChatMessage, bot: Bot, turn: ConversationTurn) -> Bool {
+    func steer(_ message: ChatMessage, bot: Bot, turn: ConversationTurn,
+               retireQueuedSend: (() -> Bool)? = nil) -> Bool {
         if herdrMovingWork.contains(bot.id) {
             presentError("The bot is switching servers. Your message is still in the composer.", reason: .send, bot: bot)
             return false
@@ -68,6 +69,7 @@ extension AppStore {
         } catch { presentError(error.localizedDescription, reason: .attachment, bot: bot); return false }
         captureAttachments(message, readers: [bot.id])
         guard turn.steerAvailable, !turn.stopping, let backend = turn.backend, turn.assistant != nil else {
+            guard retireQueuedSend == nil else { return false }
             conversation.messages.append(message)
             let target = turn.awaitingSteerCapability && !turn.stopping ? turn.startupTarget : nil
             if !waitForTurn(message, in: conversation, reason: target == nil ? TurnWaitCopy.afterAnswer : SteerCopy.startupWait,
@@ -85,10 +87,11 @@ extension AppStore {
         noteFirstSteer()
         message.metadata[SteerKey.steer] = "sent"
         objectWillChange.send(); saveNow()
-        if turns.saveFailing {
+        if turns.saveFailing || retireQueuedSend?() == false {
             conversation.messages.removeAll { $0 === message }
             message.metadata[SteerKey.steer] = nil
             objectWillChange.send()
+            if !turns.saveFailing { saveNow() }
             return false
         }
         deliverSteer(message.modelText.trimmingCharacters(in: .whitespacesAndNewlines), into: conversation,
