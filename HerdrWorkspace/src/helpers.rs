@@ -1589,7 +1589,8 @@ fn review_tier_with_guard(
 
 /// Resolves `--review` using an explicitly pinned `policy.review` tier first (allowing same-provider
 /// review while still enforcing banned-model, Opus, quota, tool-review, AG-Claude-tight, and fit checks),
-/// falling back to cross-provider `review_tier_with_guard` if `pinned` is unset or unsafe/unavailable.
+/// falling back to cross-provider selection when the pin is unset or fails a non-quota check.
+/// A known quota outage for a runnable pinned tier is reported instead of dispatching another model.
 #[allow(clippy::too_many_arguments)]
 fn review_tier_with_policy(
     pinned: Option<&Tier>,
@@ -1601,12 +1602,18 @@ fn review_tier_with_policy(
     tool_review: bool,
     ag_claude_tight: bool,
     ag_discovered: Option<&[String]>,
-) -> Option<Tier> {
+) -> Result<Tier, String> {
     if let Some(pinned) = pinned
-        && let Some(resolved) = safe_review_candidate(pinned, templates, catalog, out, tool_review)
+        && let Some(resolved) = safe_review_candidate(pinned, templates, catalog, &[], tool_review)
         && !(ag_claude_tight && is_antigravity_claude(&resolved, templates, catalog))
     {
-        return Some(resolved);
+        if crate::bots::quota_fallback::is_out(out, &resolved.template) {
+            return Err(format!(
+                "No review helper was started: the provider for the pinned reviewer {} / {} is out of quota. Say so in your report; whether to merge unreviewed is the person's decision, whatever your autonomy rules say.",
+                resolved.template, resolved.model
+            ));
+        }
+        return Ok(resolved);
     }
     review_tier_with_guard(
         author,
@@ -1618,6 +1625,7 @@ fn review_tier_with_policy(
         ag_claude_tight,
         ag_discovered,
     )
+    .ok_or_else(|| no_reviewer(author, tool_review))
 }
 
 /// True when `out` (from `quota_fallback::out_of_quota`) contains an Antigravity Claude quota-pool entry.
@@ -1890,8 +1898,7 @@ async fn start(
             review_every_tool,
             ag_claude_tight,
             ag_discovered.as_deref(),
-        )
-        .ok_or_else(|| no_reviewer(author.as_deref(), review_every_tool))?;
+        )?;
         policy = loaded_policy.unwrap_or_else(|| Policy::on_demand_default(reviewer.clone()));
         &reviewer
     } else {
@@ -2448,8 +2455,7 @@ async fn spawn_one_chained_review(
         review_every_tool,
         ag_claude_tight,
         None,
-    )
-    .ok_or_else(|| no_reviewer(author.as_deref(), review_every_tool))?;
+    )?;
     let policy = loaded_policy.unwrap_or_else(|| Policy::on_demand_default(reviewer.clone()));
     let (template, target) = fit(&templates, &catalog, &reviewer)
         .map_err(|_| format!("reviewer template {} / model {} is unavailable", reviewer.template, reviewer.model))?;
@@ -4015,7 +4021,7 @@ mod tests {
                 false,
                 None,
             ),
-            Some(pinned_neon.clone())
+            Ok(pinned_neon.clone())
         );
 
         // (b) An unavailable pinned review tier gives way to an eligible cross-provider tier.
@@ -4031,7 +4037,7 @@ mod tests {
                 false,
                 None,
             ),
-            Some(codex_gpt5.clone())
+            Ok(codex_gpt5.clone())
         );
         assert_eq!(
             review_tier_with_policy(
@@ -4045,7 +4051,7 @@ mod tests {
                 false,
                 None,
             ),
-            Some(codex_gpt5.clone())
+            Ok(codex_gpt5.clone())
         );
         assert_eq!(
             review_tier_with_policy(
@@ -4059,7 +4065,7 @@ mod tests {
                 false,
                 None,
             ),
-            None
+            Err(no_reviewer(Some("google"), false))
         );
         assert_eq!(
             review_tier_with_policy(
@@ -4073,7 +4079,7 @@ mod tests {
                 false,
                 None,
             ),
-            Some(codex_gpt5.clone())
+            Ok(codex_gpt5.clone())
         );
         assert_eq!(
             review_tier_with_policy(
@@ -4087,7 +4093,7 @@ mod tests {
                 false,
                 None,
             ),
-            None
+            Err(no_reviewer(Some("google"), false))
         );
 
         // (c) Unset policy.review (None) preserves existing cross-provider selection.
@@ -4103,27 +4109,70 @@ mod tests {
                 false,
                 None,
             ),
-            Some(codex_gpt5)
+            Ok(codex_gpt5)
         );
+    }
+
+    #[test]
+    fn pinned_astra_refuses_known_codex_quota_exhaustion_even_with_an_eligible_fallback() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let claude: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-claude",
+            "command": "/usr/bin/swarmhub-herdr run-claude",
+            "description": "Claude",
+        }))
+        .unwrap();
+        let templates = [codex, claude];
+        let policy = Policy::parse(br#"{
+            "max_running": 1,
+            "review": {"template": "swarmhub-codex", "model": "gpt-6.2-astra"},
+            "difficulties": {
+                "easy": {"template": "swarmhub-codex", "model": "gpt-6.2-sol"},
+                "medium": {"template": "swarmhub-codex", "model": "gpt-6.2-sol"},
+                "hard": {"template": "swarmhub-codex", "model": "gpt-6.2-sol"}
+            }
+        }"#)
+        .unwrap();
+        policy.save(history.file()).unwrap();
+        let policy = Policy::load(history.file()).unwrap();
+        for (_, tier) in policy.tiers() {
+            assert_eq!(tier.model, "gpt-6.2-sol");
+        }
+        let fallback = Tier {
+            template: "swarmhub-claude".into(),
+            model: "haiku".into(),
+        };
+        let allowed = [policy.tier(Difficulty::Easy).unwrap().clone(), fallback.clone()];
+        let pick = |pinned, out: &[(String, i64)]| {
+            review_tier_with_policy(
+                pinned, Some("openai"), &allowed, &templates, &catalog, out, false, false, None,
+            )
+        };
+        assert_eq!(pick(policy.review.as_ref(), &[]).unwrap().model, "gpt-6.2-astra");
+        let out = [("Codex".into(), 1)];
+        let reason = pick(policy.review.as_ref(), &out).unwrap_err();
+        assert!(reason.contains("pinned reviewer swarmhub-codex / gpt-6.2-astra is out of quota"), "{reason}");
+        assert_eq!(pick(None, &out), Ok(fallback));
     }
 
     #[tokio::test]
     async fn explicit_and_chained_reviews_automatically_choose_another_provider() {
-        check_explicit_and_chained_review_selection(None, None, "codex", "gpt-5.4").await;
+        check_explicit_and_chained_review_selection(false, None, None, "codex", "gpt-5.4").await;
     }
 
     #[tokio::test]
     async fn explicit_and_chained_reviews_use_the_server_pin_without_a_bot_override() {
-        check_explicit_and_chained_review_selection(None, Some("sonnet"), "claude", "sonnet").await;
+        check_explicit_and_chained_review_selection(true, None, Some("gpt-6.2-astra"), "codex", "gpt-6.2-astra").await;
     }
 
     #[tokio::test]
     async fn explicit_and_chained_reviews_prefer_the_bot_override_to_the_server_pin() {
-        check_explicit_and_chained_review_selection(Some("haiku"), Some("sonnet"), "claude", "haiku").await;
+        check_explicit_and_chained_review_selection(false, Some("haiku"), Some("gpt-6.2-astra"), "claude", "haiku").await;
     }
 
     async fn check_explicit_and_chained_review_selection(
-        bot_pin: Option<&str>, server_pin: Option<&str>, expected_template: &str, expected_model: &str,
+        codex_author: bool, bot_pin: Option<&str>, server_pin: Option<&str>, expected_template: &str, expected_model: &str,
     ) {
         use std::sync::{Arc, Mutex};
         use tokio::{
@@ -4135,7 +4184,12 @@ mod tests {
         let bot = crate::bots::testing::bot(&history, "Jarvis");
         let parent_key = crate::bots::testing::session(&history, "Jarvis", "t1");
 
-        // Configure policy with Claude (author) and Codex (cross-provider reviewer).
+        let (author_template, author_model) = if codex_author {
+            ("codex", "gpt-6.2-sol")
+        } else {
+            ("claude", "haiku")
+        };
+        let author_runtime = serde_json::json!({"model": author_model}).to_string();
         let mut policy: Policy = serde_json::from_value(serde_json::json!({
             "max_running": 1,
             "stop_after_seconds": 120,
@@ -4143,19 +4197,19 @@ mod tests {
             "stop_unanswered_hard_after_seconds": 3600,
             "difficulties": {
                 "easy": {"template": "codex", "model": "gpt-5.4"},
-                "medium": {"template": "claude", "model": "haiku"},
-                "hard": {"template": "claude", "model": "haiku"},
+                "medium": {"template": author_template, "model": author_model},
+                "hard": {"template": author_template, "model": author_model},
             },
         }))
         .unwrap();
-        policy.review = server_pin.map(|model| Tier { template: "claude".into(), model: model.into() });
+        policy.review = server_pin.map(|model| Tier { template: "codex".into(), model: model.into() });
         policy.save(history.file()).unwrap();
         {
             let db = history.db().unwrap();
             db.execute(
-                "UPDATE journal SET parent_bot_id=?1, launch_template='claude',
-                 launch_runtime='{\"model\":\"claude-sonnet-4-6\"}' WHERE launch_key=?2",
-                params![bot.id, parent_key],
+                "UPDATE journal SET parent_bot_id=?1, launch_template=?3,
+                 launch_runtime=?4 WHERE launch_key=?2",
+                params![bot.id, parent_key, author_template, author_runtime],
             ).unwrap();
             if let Some(model) = bot_pin {
                 db.execute(
@@ -4190,16 +4244,16 @@ mod tests {
             let launch: i64 = db
                 .query_row(
                     "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,launch_template,launch_runtime)
-                     VALUES('coder-key','core','t2',2,'coder-t1','task','sent','implement feature',2,'claude','{\"model\":\"haiku\"}')
+                     VALUES('coder-key','core','t2',2,'coder-t1','task','sent','implement feature',2,?1,?2)
                      RETURNING id",
-                    [],
+                    params![author_template, author_runtime],
                     |r| r.get(0),
                 )
                 .unwrap();
             db.execute(
                 "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review,chain_review_base)
-                 VALUES(?1,?2,'coder','medium','claude','haiku',0,'main')",
-                rusqlite::params![launch, parent_key],
+                 VALUES(?1,?2,'coder','medium',?3,?4,0,'main')",
+                rusqlite::params![launch, parent_key, author_template, author_model],
             )
             .unwrap();
             worktree::remember(
@@ -4227,7 +4281,7 @@ mod tests {
         let launches_srv = launches.clone();
         let parent = serde_json::json!({
             "address": "t1", "created_ms": 42, "name": bot.agent_name, "state": "live",
-            "template": "claude",
+            "template": author_template,
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": parent_key}
         });
         let rpc_parent = parent.clone();
