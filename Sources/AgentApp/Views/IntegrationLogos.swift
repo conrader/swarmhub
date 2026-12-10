@@ -1,0 +1,105 @@
+import SwiftUI
+
+struct IntegrationLogo: View {
+    let provider: IntegrationProvider
+    var size: CGFloat = 48
+
+    var body: some View {
+        Canvas { context, canvas in
+            var context = context
+            context.scaleBy(x: canvas.width / 48, y: canvas.height / 48)
+            switch provider {
+            case .gmail: gmail(in: context)
+            case .drive: drive(in: context)
+            case .calendar: calendar(in: context)
+            case .whatsapp: whatsapp(in: context)
+            }
+        }
+        .frame(width: size, height: size)
+        .background(.white, in: RoundedRectangle(cornerRadius: size * 0.23))
+        .overlay {
+            RoundedRectangle(cornerRadius: size * 0.23)
+                .strokeBorder(.black.opacity(0.10))
+        }
+        .accessibilityHidden(true)
+    }
+
+    private let blue = Color(red: 0.259, green: 0.522, blue: 0.957)
+    private let red = Color(red: 0.918, green: 0.263, blue: 0.208)
+    private let green = Color(red: 0.204, green: 0.659, blue: 0.325)
+    private let yellow = Color(red: 0.984, green: 0.737, blue: 0.016)
+    private let darkRed = Color(red: 0.773, green: 0.133, blue: 0.122)
+    private let darkGreen = Color(red: 0.094, green: 0.502, blue: 0.220)
+    private let darkBlue = Color(red: 0.102, green: 0.451, blue: 0.910)
+
+    private func fill(_ context: GraphicsContext, _ color: Color, _ points: [(CGFloat, CGFloat)]) {
+        let path = Path { path in
+            guard let start = points.first else { return }
+            path.move(to: CGPoint(x: start.0, y: start.1))
+            for (x, y) in points.dropFirst() { path.addLine(to: CGPoint(x: x, y: y)) }
+            path.closeSubpath()
+        }
+        context.fill(path, with: .color(color))
+    }
+
+    private func gmail(in context: GraphicsContext) {
+        fill(context, blue, [(8, 17), (14, 21), (14, 35), (9.5, 35), (8, 33.5)])
+        fill(context, green, [(34, 21), (40, 17), (40, 33.5), (38.5, 35), (34, 35)])
+        fill(context, red, [(14, 13.5), (24, 21), (34, 13.5), (34, 21), (24, 28.5), (14, 21)])
+        fill(context, darkRed, [(8, 15), (10, 12.5), (12.5, 12.5), (14, 13.5), (14, 21), (8, 17)])
+        fill(context, yellow, [(34, 13.5), (35.5, 12.5), (38, 12.5), (40, 15), (40, 17), (34, 21)])
+    }
+
+    private func drive(in context: GraphicsContext) {
+        fill(context, green, [(17.8, 10), (24, 20.5), (17.7, 31), (6.2, 31)])
+        fill(context, yellow, [(17.8, 10), (30.2, 10), (41.8, 31), (30.3, 31)])
+        fill(context, blue, [(6.2, 31), (41.8, 31), (36.2, 40), (11.8, 40)])
+        fill(context, darkGreen, [(17.8, 10), (30.2, 10), (24, 20.5)])
+        fill(context, darkBlue, [(6.2, 31), (17.7, 31), (11.8, 40)])
+        fill(context, red, [(30.3, 31), (41.8, 31), (36.2, 40)])
+    }
+
+    private func calendar(in context: GraphicsContext) {
+        let outer = Path(roundedRect: CGRect(x: 9, y: 9, width: 30, height: 30), cornerRadius: 3)
+        var clipped = context
+        clipped.clip(to: outer)
+        fill(clipped, darkBlue, [(9, 9), (33, 9), (33, 16), (16, 16), (16, 32), (9, 32)])
+        fill(clipped, blue, [(33, 9), (39, 9), (39, 32), (32, 32), (32, 16), (33, 16)])
+        fill(clipped, green, [(16, 32), (32, 32), (32, 39), (16, 39)])
+        fill(clipped, darkGreen, [(9, 32), (16, 32), (16, 39), (9, 39)])
+        fill(clipped, yellow, [(32, 16), (39, 16), (39, 32), (32, 32)])
+        fill(clipped, red, [(32, 32), (39, 32), (32, 39)])
+        let numerals = Path { path in
+            path.move(to: CGPoint(x: 18.5, y: 21))
+            path.addQuadCurve(to: CGPoint(x: 23, y: 22), control: CGPoint(x: 22.5, y: 18.5))
+            path.addQuadCurve(to: CGPoint(x: 21, y: 23.8), control: CGPoint(x: 23.1, y: 23.4))
+            path.addQuadCurve(to: CGPoint(x: 23.4, y: 25.9), control: CGPoint(x: 23.5, y: 24))
+            path.addQuadCurve(to: CGPoint(x: 18.4, y: 27.1), control: CGPoint(x: 23.2, y: 29.5))
+            path.move(to: CGPoint(x: 25.5, y: 21.7))
+            path.addLine(to: CGPoint(x: 28, y: 20))
+            path.addLine(to: CGPoint(x: 28, y: 28))
+        }
+        context.stroke(numerals, with: .color(darkBlue), style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round))
+    }
+
+    private func whatsapp(in context: GraphicsContext) {
+        let whatsappGreen = Color(red: 37.0 / 255, green: 211.0 / 255, blue: 102.0 / 255)
+        let bubble = Path(ellipseIn: CGRect(x: 8, y: 8, width: 32, height: 32))
+        context.fill(bubble, with: .color(whatsappGreen))
+        fill(context, whatsappGreen, [(11, 29), (7.5, 40.5), (20, 37)])
+        let handset = Path { path in
+            path.move(to: CGPoint(x: 18, y: 15.5))
+            path.addQuadCurve(to: CGPoint(x: 15.5, y: 21), control: CGPoint(x: 14.5, y: 16.5))
+            path.addQuadCurve(to: CGPoint(x: 27, y: 32.2), control: CGPoint(x: 18.1, y: 28.9))
+            path.addQuadCurve(to: CGPoint(x: 32.9, y: 29), control: CGPoint(x: 32, y: 34))
+            path.addQuadCurve(to: CGPoint(x: 28.4, y: 25.7), control: CGPoint(x: 33.1, y: 27.9))
+            path.addQuadCurve(to: CGPoint(x: 25.7, y: 27.5), control: CGPoint(x: 27.5, y: 25.2))
+            path.addQuadCurve(to: CGPoint(x: 20.1, y: 22.2), control: CGPoint(x: 22.2, y: 26.4))
+            path.addQuadCurve(to: CGPoint(x: 21.4, y: 19.8), control: CGPoint(x: 21.8, y: 21))
+            path.addQuadCurve(to: CGPoint(x: 19.5, y: 15.7), control: CGPoint(x: 20.5, y: 17.3))
+            path.addQuadCurve(to: CGPoint(x: 18, y: 15.5), control: CGPoint(x: 19, y: 15.2))
+            path.closeSubpath()
+        }
+        context.fill(handset, with: .color(.white))
+    }
+}
