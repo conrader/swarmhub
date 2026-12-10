@@ -242,7 +242,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
             savedCache = nil
             contentRevision &+= 1
             mediaDidChange.send()
-            if oldValue.isEmpty != attachments.isEmpty { structureDidChange.send() }
+            updateQueuedPlaceholderVisibility(structureChanged: oldValue.isEmpty != attachments.isEmpty)
         }
     }
     /// Group chats: the bot that wrote an assistant message (nil = the user, or a one-bot chat).
@@ -269,13 +269,13 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
 
     private(set) var hidesQueuedReplyPlaceholder = false
 
-    private func updateQueuedPlaceholderVisibility() {
+    private func updateQueuedPlaceholderVisibility(structureChanged: Bool = false) {
         let hidden = role == .assistant && deliveryReceipt?.personQueued == true && turnState == .incomplete
             && checkingSavedReply && !stopUnconfirmed
             && metadata[TurnKey.why] != "error" && metadata[HerdrMessageDelivery.runtimeWarningKey] == nil
             && metadata[HerdrMessageDelivery.workspaceWarningKey] != "1"
-            && content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard hidden != hidesQueuedReplyPlaceholder else { return }
+            && attachments.isEmpty && content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard structureChanged || hidden != hidesQueuedReplyPlaceholder else { return }
         hidesQueuedReplyPlaceholder = hidden
         structureDidChange.send()
     }

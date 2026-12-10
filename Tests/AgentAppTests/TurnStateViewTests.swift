@@ -150,6 +150,21 @@ private func savedReplyPlaceholder(personQueued: Bool) -> ChatMessage {
     #expect(TurnStateFooter.text(for: reply) == "No reply received")
 }
 
+@MainActor @Test func addingAnAttachmentRestoresAPendingWorkspaceQueuedReply() {
+    let user = ChatMessage(role: .user, content: "Follow-up")
+    let reply = savedReplyPlaceholder(personQueued: true)
+    reply.checkingSavedReply = true
+    let cache = ChatTranscriptCache()
+    func projection() -> ChatQueuePresentation { cache.projection([user, reply], revision: 1) }
+
+    #expect(projection().order == [user.id])
+    reply.attachments.append(ChatAttachment(id: UUID(), kind: .text, name: "answer.txt",
+                                            mimeType: "text/plain", byteCount: 6, text: "Answer"))
+    #expect(projection().order == [user.id, reply.id])
+    reply.attachments.removeAll()
+    #expect(projection().order == [user.id])
+}
+
 @MainActor @Test func workspaceQueueAndDisconnectedReplyHaveDifferentActivityAndTranscriptStatus() {
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let bot = Bot(name: "Echo", backend: .mock)
