@@ -99,7 +99,8 @@ struct HerdrHelperPolicySection: View {
                 NameTile(name: choice.name, symbol: choice.id.isEmpty ? defaultSymbol : nil)
             }
             if let tier, !tier.template.isEmpty {
-                let offered = models[tier.template] ?? []
+                let listed = models[tier.template] ?? []
+                let offered = difficulty == nil ? HerdrHelperPolicyDraft.reviewEligibleModels(listed) : listed
                 let extra = !tier.model.isEmpty && !offered.contains(where: { $0.id == tier.model }) ? [NamedChoice(id: tier.model, name: tier.model)] : []
                 let choices = offered.map { NamedChoice(id: $0.id, name: $0.label ?? $0.id) } + extra
                 if loadingModels.contains(tier.template) {
@@ -109,7 +110,7 @@ struct HerdrHelperPolicySection: View {
                 } else if models[tier.template] == nil {
                     modelRecovery("Models haven’t been loaded.", for: tier.template)
                 } else if offered.isEmpty {
-                    modelRecovery("No models listed for this program.", for: tier.template)
+                    modelRecovery(difficulty == nil ? "No reviewer models listed for this program." : "No models listed for this program.", for: tier.template)
                 }
                 if !choices.isEmpty {
                     Text(tier.model.isEmpty ? "Choose a model" : "Model").font(.subheadline.weight(.medium)).foregroundStyle(.secondary).padding(.top, 4)

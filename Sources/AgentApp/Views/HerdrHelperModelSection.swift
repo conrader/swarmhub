@@ -127,7 +127,7 @@ private struct HerdrHelperModelSectionBody: View {
                 }
             }.accessibilityLabel("Helper reviewer AI").tint(Color(nsColor: .secondaryLabelColor)).disabled(saving)
             if let template = programs.first(where: { $0.name == reviewProgram }) {
-                HelperModelPicker(server: server, template: template, model: $reviewModel, preset: preset == nil ? nil : (template.models ?? []),
+                HelperModelPicker(server: server, template: template, model: $reviewModel, preset: preset == nil ? nil : (template.models ?? []), reviewer: true,
                                   accessibilityName: "Helper reviewer model")
                     .id("\(server.id)-\(reviewProgram)").disabled(saving)
             }
@@ -350,11 +350,12 @@ private struct HelperModelPicker: View {
     let template: HerdrClient.Template
     @Binding var model: String
     var preset: [HerdrClient.Template.Model]? = nil
+    var reviewer = false
     var accessibilityName = "Helper model"
 
     var body: some View {
         StoreAware { relay in
-            HelperModelPickerBody(store: relay.store, server: server, template: template, model: $model, preset: preset, accessibilityName: accessibilityName)
+            HelperModelPickerBody(store: relay.store, server: server, template: template, model: $model, preset: preset, reviewer: reviewer, accessibilityName: accessibilityName)
         }
     }
 }
@@ -365,9 +366,14 @@ private struct HelperModelPickerBody: View {
     let template: HerdrClient.Template
     @Binding var model: String
     var preset: [HerdrClient.Template.Model]? = nil
+    let reviewer: Bool
     let accessibilityName: String
-    @State private var models: [HerdrClient.Template.Model] = []
+    @State private var listedModels: [HerdrClient.Template.Model] = []
     @State private var problem = ""
+
+    private var models: [HerdrClient.Template.Model] {
+        reviewer ? HerdrHelperPolicyDraft.reviewEligibleModels(listedModels) : listedModels
+    }
 
     var body: some View {
         Picker("Model", selection: $model) {
@@ -384,11 +390,11 @@ private struct HelperModelPickerBody: View {
 
     private func load() async {
         do {
-            if let preset { models = preset }
-            else { models = try await store.herdrClient(for: server).models(for: template) }
-            problem = models.isEmpty ? "This AI lists no models." : ""
+            if let preset { listedModels = preset }
+            else { listedModels = try await store.herdrClient(for: server).models(for: template) }
+            problem = models.isEmpty ? (reviewer ? "This AI lists no reviewer models." : "This AI lists no models.") : ""
         } catch {
-            models = template.models ?? []
+            listedModels = template.models ?? []
             problem = error.localizedDescription
         }
     }

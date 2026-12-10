@@ -337,8 +337,10 @@ struct HerdrHelperPolicy: Decodable, Sendable, Equatable {
         var body: [String: Any] = ["max_running": maxRunning, "stop_after_seconds": stopAfterSeconds,
                                    "difficulties": difficulties.mapValues { ["template": $0.template, "model": $0.model] }]
         body["stop_unanswered_after_seconds"] = stopUnansweredAfterSeconds
-        if sendReview {
-            body["review"] = review.map { ["template": $0.template, "model": $0.model] as Any } ?? NSNull()
+        if let review {
+            body["review"] = ["template": review.template, "model": review.model]
+        } else if sendReview {
+            body["review"] = NSNull()
         }
         return body
     }
@@ -364,7 +366,7 @@ extension HerdrClient {
 }
 
 /// The helper settings as a form edits them. Everything offered comes from the server: its templates, each
-/// template's models, and its ranges. The app names no model.
+/// template's models, and its ranges.
 struct HerdrHelperPolicyDraft: Equatable, Sendable {
     /// Per difficulty; a difficulty with no template is not allowed.
     var tiers: [String: HerdrHelperPolicy.Tier] = [:]
@@ -420,7 +422,20 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
     mutating func setReviewTemplate(_ template: String, offered: [HerdrClient.Template.Model]) {
         guard !template.isEmpty else { review = nil; return }
         let current = review?.model ?? ""
+        let offered = Self.reviewEligibleModels(offered)
         review = .init(template: template, model: offered.contains { $0.id == current } ? current : offered.first?.id ?? "")
+    }
+
+    static func reviewEligibleModels(_ models: [HerdrClient.Template.Model]) -> [HerdrClient.Template.Model] {
+        models.filter { isReviewEligibleModel($0.id) }
+    }
+
+    /// Matches the model restrictions in helpers.rs (is_opus_model) and runtimes.rs (is_banned_model).
+    static func isReviewEligibleModel(_ id: String) -> Bool {
+        let bare = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .split(separator: "/", omittingEmptySubsequences: false).last ?? ""
+        return bare != "opus" && !bare.hasPrefix("opus-") && !bare.contains("claude-opus")
+            && !bare.contains("-opus") && !bare.hasPrefix("gemini-4-carbon")
     }
 
     mutating func setReviewModel(_ model: String) {
