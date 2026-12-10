@@ -63,7 +63,8 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     crate::runtimes::ModelAgent::Codex.add_model_arg(&mut args)?;
     let cwd = env::current_dir().ok();
     let reviews_dir = review_helper.then(|| crate::helpers::cli::reviews_dir(&journal));
-    let writable = if auto_enabled && !review_helper {
+    let is_helper = auto_enabled && !review_helper && is_helper_launch(&journal, &key);
+    let writable = if auto_enabled && !review_helper && !is_helper {
         crate::bot_agent_settings::auto_writable_dirs()
     } else {
         Vec::new()
@@ -72,6 +73,7 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
         path,
         approvals,
         auto_enabled,
+        is_helper,
         review_helper,
         &writable,
         cwd.as_deref(),
@@ -185,6 +187,11 @@ pub(crate) fn review_trust_config(cwd: &Path, reviews_dir: &Path) -> Option<Stri
     trust_project_config(cwd)
 }
 
+fn is_helper_launch(journal: &Path, key: &str) -> bool {
+    history::connection(journal)
+        .is_ok_and(|db| matches!(crate::bots::of_launch(&db, key), Ok(crate::bots::Who::Helper)))
+}
+
 /// Whether this Codex session is a SwarmHub `--review` helper.
 pub(crate) fn is_review_launch(journal: &Path, key: &str) -> bool {
     crate::history::connection(journal).is_ok_and(|db| crate::helpers::is_review(&db, key))
@@ -203,18 +210,27 @@ fn session_configs(
     path: &str,
     approvals: bool,
     auto_enabled: bool,
+    is_helper: bool,
     review_helper: bool,
     writable: &[std::path::PathBuf],
     cwd: Option<&Path>,
     reviews_dir: Option<&Path>,
 ) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>, Option<String>) {
-    // In Auto mode, Codex's own `auto_review` guardian reviews escalated requests; registering
-    // `PermissionRequest` here would intercept them first and stall for 45 s waiting in chat.
-    // Review helpers run read-only in an isolated diff folder with `approval_policy="never"`, so
-    // registering `PermissionRequest` would stall on terminal approval prompts.
+    // Auto bots use Codex's own reviewer and must not intercept approvals in SwarmHub.
+    // Auto coding helpers and review helpers use approval_policy="never".
     let (hooks, commands) = hook_values(path, approvals && !auto_enabled && !review_helper);
     let (remote, server_only) = if review_helper {
         (review_configs(), Vec::new())
+    } else if auto_enabled && is_helper {
+        // Coding helpers create and commit worktrees, which requires writing Git metadata.
+        (
+            vec![
+                r#"sandbox_mode="danger-full-access""#.to_owned(),
+                r#"approval_policy="never""#.to_owned(),
+                r#"computer_use.default_app_access="allow""#.to_owned(),
+            ],
+            Vec::new(),
+        )
     } else if auto_enabled {
         auto_configs(true, writable)
     } else {
@@ -393,6 +409,51 @@ mod tests {
     }
 
     #[test]
+    fn auto_launch_only_gives_full_access_to_a_registered_coding_helper() {
+        let (_dir, history) = crate::bots::testing::journal(&["Parent"]);
+        let parent = crate::bots::testing::session(&history, "Parent", "fixture");
+        let (_, helper) = history
+            .start_launch("core", "coding-helper", "Helper", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        history.db().unwrap().execute(
+            "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+             SELECT id,?2,'coding-helper','easy','codex','fixture' FROM journal WHERE launch_key=?1",
+            rusqlite::params![helper, parent],
+        ).unwrap();
+
+        let writable = [std::path::PathBuf::from("/tmp/helper-results")];
+        for (key, is_helper) in [(&helper, true), (&parent, false)] {
+            assert_eq!(super::is_helper_launch(history.file(), key), is_helper);
+            let (hooks, _, remote, server_only, _) = super::session_configs(
+                "/opt/bin/swarmhub-herdr",
+                true,
+                true,
+                is_helper,
+                super::is_review_launch(history.file(), key),
+                &writable,
+                None,
+                None,
+            );
+            assert!(hooks.iter().all(|hook| !hook.starts_with("hooks.PermissionRequest=")));
+            if is_helper {
+                assert_eq!(
+                    remote,
+                    [
+                        r#"sandbox_mode="danger-full-access""#,
+                        r#"approval_policy="never""#,
+                        r#"computer_use.default_app_access="allow""#,
+                    ]
+                );
+                assert!(server_only.is_empty());
+            } else {
+                assert_eq!((remote, server_only), auto_configs(true, &writable));
+            }
+        }
+        assert!(!super::is_helper_launch(history.file(), "unknown-launch"));
+    }
+
+    #[test]
     fn codex_registers_browser_and_approves_its_tools() {
         // `default_tools_approval_mode` and its `approve` value are what the installed Codex (0.171.0) accepts
         // for an MCP server (`unknown variant ..., expected one of auto, prompt, writes, approve`).
@@ -453,6 +514,7 @@ mod tests {
             true,
             false,
             true,
+            true,
             &[],
             Some(&review_cwd),
             Some(&reviews_dir),
@@ -481,6 +543,7 @@ mod tests {
             "/opt/bin/swarmhub-herdr",
             true,
             false,
+            true,
             false,
             &[],
             Some(&review_cwd),
@@ -496,6 +559,7 @@ mod tests {
         let writable = [scratch.path().join("auto-writable")];
         let (hooks, _commands, remote, server_only, trusted_dir) = super::session_configs(
             "/opt/bin/swarmhub-herdr",
+            true,
             true,
             true,
             true,

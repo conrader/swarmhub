@@ -762,9 +762,14 @@ pub(crate) fn launch_status(history: &crate::history::History, key: Option<&str>
     let Some(key) = key else { return LaunchStatus::default(); };
     let Ok(db) = history.db() else { return LaunchStatus::default(); };
     let Ok(settings) = crate::bot_agent_settings::for_launch(&db, key) else { return LaunchStatus::default(); };
+    // Helper records lack launch_auto. Their observed full-access policy identifies an Auto
+    // coding launch without changing the restart rules for legacy persistent bot sessions.
     db.query_row(
         "SELECT coalesce(launch_auto != ?2,
-                    ?2 OR coalesce(at_ms < ?3, 0)) OR launch_tool_review != ?4,
+                    CASE WHEN codex_sandbox='danger-full-access' AND codex_policy='never'
+                              AND EXISTS(SELECT 1 FROM helpers WHERE launch=journal.id)
+                         THEN NOT ?2
+                         ELSE ?2 OR coalesce(at_ms < ?3, 0) END) OR launch_tool_review != ?4,
                 codex_sandbox,codex_policy,codex_reviewer,codex_review_event,session_usage,codex_session_model,session_cap_cents,spend_refusals,spend_refusal_reason,document_read_only,launch_tool_review
          FROM journal WHERE launch_key=?1",
         rusqlite::params![key, settings.auto_mode, settings.auto_changed_ms, settings.review_every_tool], |row| Ok(LaunchStatus {
@@ -1687,6 +1692,33 @@ mod tests {
         let off = launch_status(&history, Some(&key));
         assert!(!off.auto_restart_pending);
         assert_eq!(off.codex_reviewer.as_deref(), Some("auto_review"));
+    }
+
+    #[test]
+    fn auto_coding_helper_reports_full_access_without_a_pending_restart() {
+        let (_dir, history) = crate::bots::testing::journal(&["Parent"]);
+        let parent = crate::bots::testing::session(&history, "Parent", "fixture");
+        let (launch, key) = history
+            .start_launch("core", "coding-helper", "Helper", None, "{}", "")
+            .unwrap()
+            .unwrap();
+
+        let mut follower = Follower::default();
+        let join = follower.join(THREAD, 0);
+        follower.heard(&json!({"id":join[0]["id"],"result":{"thread":{"id":THREAD},
+            "sandbox":{"type":"dangerFullAccess"},"approvalPolicy":"never","approvalsReviewer":"user"}}).to_string());
+        save_review(history.file(), &key, follower.reviewer, follower.review_event, follower.sandbox, follower.policy);
+        assert!(launch_status(&history, Some(&key)).auto_restart_pending);
+
+        history.db().unwrap().execute(
+            "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+             VALUES(?1,?2,'coding-helper','easy','codex','fixture')",
+            rusqlite::params![launch, parent],
+        ).unwrap();
+        let status = launch_status(&history, Some(&key));
+        assert_eq!(status.codex_sandbox.as_deref(), Some("danger-full-access"));
+        assert_eq!(status.codex_policy.as_deref(), Some("never"));
+        assert!(!status.auto_restart_pending);
     }
 
     #[test]
