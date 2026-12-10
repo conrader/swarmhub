@@ -1441,7 +1441,7 @@ async fn a_bot_that_lost_the_browser_is_refused_at_its_next_call() {
     {
         let has = has.clone();
         r.boxes.set_present(Arc::new(move |_| {
-            if has.load(std::sync::atomic::Ordering::SeqCst) { Ok(()) } else { Err("Shop holds the Browser Box; hand browser work to Shop.".into()) }
+            if has.load(std::sync::atomic::Ordering::SeqCst) { Ok(()) } else { Err("Shop holds the Browser Box. Hand off interactive Browser Box actions to Shop.".into()) }
         }));
     }
     let mut c = r.open().await;
@@ -1452,7 +1452,7 @@ async fn a_bot_that_lost_the_browser_is_refused_at_its_next_call() {
     c.send(call(3, "browser_navigate", "still mine?")).await;
     let reply = c.recv().await;
     assert_eq!(reply["result"]["isError"], true);
-    assert_eq!(reply["result"]["content"][0]["text"], "Shop holds the Browser Box; hand browser work to Shop.");
+    assert_eq!(reply["result"]["content"][0]["text"], "Shop holds the Browser Box. Hand off interactive Browser Box actions to Shop.");
     assert_eq!(r.seen().iter().filter(|m| *m == "tools/call").count(), 1, "the refused call never reached the box");
     // Its box goes at the next sweep, the profile stays.
     r.boxes.sweep(&r.data()).await;
@@ -2514,7 +2514,7 @@ async fn non_holder_helper_is_refused() {
     let mut c = r.open_as("jarvis-helper-key").await;
     assert_eq!(
         c.line().await.as_deref(),
-        Some("{\"refused\":\"Operator holds the Browser Box; hand browser work to Operator.\"}")
+        Some("{\"refused\":\"Operator holds the Browser Box. Hand off interactive Browser Box actions to Operator.\"}")
     );
     assert_eq!(c.line().await, None);
 }
@@ -2556,7 +2556,7 @@ async fn switching_holder_immediately_revokes_previous_holders_helper() {
     assert_eq!(reply["result"]["isError"], true);
     assert_eq!(
         reply["result"]["content"][0]["text"],
-        "Jarvis holds the Browser Box; hand browser work to Jarvis."
+        "Jarvis holds the Browser Box. Hand off interactive Browser Box actions to Jarvis."
     );
     assert_eq!(r.seen().iter().filter(|m| *m == "tools/call").count(), 1);
 
@@ -2564,7 +2564,7 @@ async fn switching_holder_immediately_revokes_previous_holders_helper() {
     let mut fresh = r.open_as("op-helper-key").await;
     assert_eq!(
         fresh.line().await.as_deref(),
-        Some("{\"refused\":\"Jarvis holds the Browser Box; hand browser work to Jarvis.\"}")
+        Some("{\"refused\":\"Jarvis holds the Browser Box. Hand off interactive Browser Box actions to Jarvis.\"}")
     );
     assert_eq!(fresh.line().await, None);
 }

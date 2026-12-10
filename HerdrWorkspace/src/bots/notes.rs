@@ -1130,7 +1130,7 @@ mod tests {
         super::super::write(&history, |ctx| super::super::browser::give_to(ctx, Some(&shop))).unwrap().unwrap();
         let (static_2, dyn_2) = snap();
         assert_eq!(static_2, static_0, "browser_box::holder change must not perturb static standing note");
-        assert!(dyn_2.contains("You have no browser. Shop holds the Browser Box"));
+        assert!(dyn_2.contains("Use native read-only tools for public website reads when available. Shop holds the Browser Box"));
         assert!(!dyn_2.contains("You have a browser: the swarmhub_browser tools"));
 
         // Churn 3: Infra wakes up and Browser Box returns to Jarvis.

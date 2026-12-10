@@ -12,10 +12,12 @@ pub(crate) const MAIN_ONLY: &str = "Only the main bot (on the person's demand) o
 pub(crate) const BY_PERSON: &str = "the person (POST /api/browser-box/bot)";
 const BY_REMOVAL: &str = "the workspace (the browser bot was removed)";
 
-/// The one line every bot reads about the browser: in its standing note, the fleet note and a refused call.
+pub(crate) const PUBLIC_WEB_READS: &str = "Use native read-only tools for public website reads when available.";
+
+/// The holder and handoff guidance shared by standing notes, fleet notes, and refused calls.
 pub(crate) fn holds(name: &str) -> String {
     let name = notes::line(name);
-    format!("{name} holds the Browser Box; hand browser work to {name}")
+    format!("{name} holds the Browser Box. Hand off interactive Browser Box actions to {name}")
 }
 
 /// The workspace's data folder: the journal's.
@@ -38,7 +40,7 @@ pub(crate) fn given_note() -> String {
 
 fn taken_note(holder: &Bot) -> String {
     format!(
-        "{} You no longer have this server's browser. {}. (The person did not write this now. Answer with one short sentence.)",
+        "{} You no longer hold this server's Browser Box. {PUBLIC_WEB_READS} {}. (The person did not write this now. Answer with one short sentence.)",
         notes::SERVER_LEAD,
         holds(&holder.name)
     )
@@ -131,7 +133,7 @@ pub(super) fn give(ctx: &Ctx<'_>, caller: &Bot, to: Option<&str>) -> rusqlite::R
 }
 
 /// The lines about the browser in a bot's standing note: how to use it for the bot that has it, and whom to
-/// hand browser work to for every other bot. Nothing while no bot has it.
+/// hand interactive Browser Box actions to for every other bot. Nothing while no bot has it.
 pub(crate) fn standing(bot: &Bot, holder: Option<&Bot>, cmd: &str) -> String {
     let main_move = format!(
         " On the person's demand (and only when the person asks), you can move the Browser Box to another bot with `{cmd} bot browser give \"NAME\"` or take it back with `{cmd} bot browser take`."
@@ -146,7 +148,7 @@ pub(crate) fn standing(bot: &Bot, holder: Option<&Bot>, cmd: &str) -> String {
         }
         Some(holder) => {
             let name = notes::line(&holder.name);
-            let mut line = format!("\n- You have no browser. {}: `{cmd} bot handoff \"{name}\" \"TEXT\"`.", holds(&holder.name));
+            let mut line = format!("\n- {PUBLIC_WEB_READS} {}. Use `{cmd} bot handoff \"{name}\" \"TEXT\"`.", holds(&holder.name));
             if bot.main {
                 line.push_str(&main_move);
             } else {
@@ -194,7 +196,7 @@ mod tests {
         assert_eq!(holder(&history).as_deref(), Some("Shop"));
         assert_eq!(notices(&history, "Shop"), vec![given_note()]);
         let taken = &notices(&history, "Jarvis")[0];
-        assert!(taken.contains("You no longer have this server's browser. Shop holds the Browser Box; hand browser work to Shop."), "{taken}");
+        assert!(taken.contains("You no longer hold this server's Browser Box. Use native read-only tools for public website reads when available. Shop holds the Browser Box. Hand off interactive Browser Box actions to Shop."), "{taken}");
         // Choosing the bot that has it tells nobody again.
         choose(&history, Some("Shop")).unwrap();
         assert_eq!(notices(&history, "Shop").len(), 1);
@@ -211,7 +213,7 @@ mod tests {
 
     #[test]
     fn the_holder_line_is_the_same_everywhere() {
-        assert_eq!(holds("Jarvis"), "Jarvis holds the Browser Box; hand browser work to Jarvis");
+        assert_eq!(holds("Jarvis"), "Jarvis holds the Browser Box. Hand off interactive Browser Box actions to Jarvis");
         assert!(MAIN_ONLY.contains("Only the main bot"));
     }
 
@@ -235,7 +237,7 @@ mod tests {
         assert_eq!(set.bot.as_deref(), Some(testing::id_of("Shop").as_str()));
         assert_eq!(set.bot_by.as_deref(), Some("the main bot (Jarvis) on the person's demand"));
         assert_eq!(notices(&history, "Shop"), vec![given_note()]);
-        assert!(notices(&history, "Jarvis")[0].contains("Shop holds the Browser Box; hand browser work to Shop."));
+        assert!(notices(&history, "Jarvis")[0].contains("Shop holds the Browser Box. Hand off interactive Browser Box actions to Shop."));
 
         run("Jarvis", None).unwrap();
         assert_eq!(holder(&history).as_deref(), Some("Jarvis"));
@@ -274,12 +276,12 @@ mod tests {
         assert!(!shop_own.contains("bot browser give"));
         // Main bot when another bot holds it gets both handoff and move instructions.
         let main_other = standing(&jarvis, Some(&shop), "swarmhub-herdr");
-        assert!(main_other.contains("Shop holds the Browser Box; hand browser work to Shop"));
+        assert!(main_other.contains("Shop holds the Browser Box. Hand off interactive Browser Box actions to Shop"));
         assert!(main_other.contains("swarmhub-herdr bot browser give \"NAME\"") && main_other.contains("swarmhub-herdr bot browser take"));
         let other = standing(&shop, Some(&jarvis), "swarmhub-herdr");
         assert_eq!(
             other,
-            "\n- You have no browser. Jarvis holds the Browser Box; hand browser work to Jarvis: `swarmhub-herdr bot handoff \"Jarvis\" \"TEXT\"`. Only the person or the main bot on the person's demand can move it."
+            "\n- Use native read-only tools for public website reads when available. Jarvis holds the Browser Box. Hand off interactive Browser Box actions to Jarvis. Use `swarmhub-herdr bot handoff \"Jarvis\" \"TEXT\"`. Only the person or the main bot on the person's demand can move it."
         );
         assert_eq!(standing(&shop, None, "swarmhub-herdr"), "");
     }

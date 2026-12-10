@@ -2745,7 +2745,7 @@ exec python3 -S '{fixture}' "$@"
         let is_lost = lost.clone();
         f.boxes.set_present(Arc::new(move |_: &str| {
             if is_lost.load(Ordering::SeqCst) {
-                Err("Shop holds the Browser Box; hand browser work to Shop.".into())
+                Err("Shop holds the Browser Box. Hand off interactive Browser Box actions to Shop.".into())
             } else {
                 Ok(())
             }

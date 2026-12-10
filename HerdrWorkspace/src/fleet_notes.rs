@@ -67,11 +67,15 @@ fn synthetic(db: &Connection) -> rusqlite::Result<Vec<Note>> {
     Ok(notes)
 }
 
-/// While the Browser Box is on: which bot holds it, so every bot hands browser work there. Its time changes
-/// only when the holder does (the person chose another bot, or a new main bot holds it by default).
+/// While the Browser Box is on: guidance on public website reads and which bot handles interactive Browser Box actions.
+/// Its timestamp tracks changes to the generated note.
 fn browser(db: &Connection) -> rusqlite::Result<Option<Note>> {
     let Some(holder) = browser_holder(db)? else { return Ok(None) };
-    let text = crate::bots::browser::holds(&holder.name);
+    let text = format!(
+        "{} {}.",
+        crate::bots::browser::PUBLIC_WEB_READS,
+        crate::bots::browser::holds(&holder.name)
+    );
     let updated_ms = stamped(db, "browser_note", &text)?;
     Ok(Some(Note { key: "browser".into(), text, author: "workspace".into(), updated_ms }))
 }
@@ -271,7 +275,7 @@ pub(crate) fn unseen(db: &Connection, launch: &str, main: bool) -> rusqlite::Res
         .optional()?;
     let mut notes = list(db)?;
     notes.retain(|note| main || note.key != "quota");
-    // The holder is not told to hand browser work to itself.
+    // The holder is not told to hand off interactive Browser Box actions to itself.
     if notes.iter().any(|note| note.key == "browser")
         && let crate::bots::Who::Bot(bot) = crate::bots::of_launch(db, launch)?
         && browser_holder(db)?.is_some_and(|holder| holder.id == bot.id)
@@ -428,16 +432,16 @@ mod tests {
         assert!(line(&db).is_none_or(|line| !line.contains("browser")), "off: no note");
         crate::browser_box::save(data, &crate::browser_box::Settings { enabled: true, ..Default::default() }).unwrap();
         let seen = line(&db).unwrap();
-        assert!(seen.contains("browser: Jarvis holds the Browser Box; hand browser work to Jarvis"), "{seen}");
+        assert!(seen.contains("browser: Use native read-only tools for public website reads when available. Jarvis holds the Browser Box. Hand off interactive Browser Box actions to Jarvis"), "{seen}");
         assert!(line(&db).is_none(), "shown once while it does not change");
         crate::browser_box::set_holder(data, Some(&testing::id_of("Shop")), "test").unwrap();
         let moved = line(&db).unwrap();
-        assert!(moved.contains("browser: Shop holds the Browser Box; hand browser work to Shop"), "{moved}");
+        assert!(moved.contains("browser: Use native read-only tools for public website reads when available. Shop holds the Browser Box. Hand off interactive Browser Box actions to Shop"), "{moved}");
         // The workspace's own: nobody sets it.
         assert_eq!(refused(&db, "browser", "mine"), RESERVED);
-        // The holder itself is not told to hand browser work to itself; every other bot is.
+        // The holder itself is not told to hand off interactive Browser Box actions to itself; every other bot is.
         assert!(changed_for(&db, &shop, false).unwrap().is_none_or(|line| !line.contains("browser:")));
-        assert!(changed_for(&db, &jarvis, true).unwrap().unwrap().contains("browser: Shop holds the Browser Box"));
+        assert!(changed_for(&db, &jarvis, true).unwrap().unwrap().contains("browser: Use native read-only tools for public website reads when available. Shop holds the Browser Box"));
     }
 
     #[test]

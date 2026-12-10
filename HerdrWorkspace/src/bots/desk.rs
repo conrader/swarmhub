@@ -3506,7 +3506,7 @@ mod tests {
         // Main bot gives the browser to Shop: holder switches, audit bot_by recorded, fleet note updates.
         crate::browser_box::save(data, &crate::browser_box::Settings { enabled: true, ..Default::default() }).unwrap();
         let before_note = crate::fleet_notes::changed_for(&history.db().unwrap(), "L1", false).unwrap().unwrap();
-        assert!(before_note.contains("browser: Jarvis holds the Browser Box; hand browser work to Jarvis"), "{before_note}");
+        assert!(before_note.contains("browser: Use native read-only tools for public website reads when available. Jarvis holds the Browser Box. Hand off interactive Browser Box actions to Jarvis"), "{before_note}");
 
         let said = run(&jarvis, Ask::Browser { to: Some("Shop".into()) }).unwrap();
         assert!(said.starts_with("\"Shop\" has the browser now."), "{said}");
@@ -3515,7 +3515,7 @@ mod tests {
         assert_eq!(saved.bot_by.as_deref(), Some("the main bot (Jarvis) on the person's demand"));
         assert_eq!(crate::browser_box::holder(&history.db().unwrap(), data).unwrap().map(|bot| bot.name).as_deref(), Some("Shop"));
         let after_note = crate::fleet_notes::changed_for(&history.db().unwrap(), "L1", false).unwrap().unwrap();
-        assert!(after_note.contains("browser: Shop holds the Browser Box; hand browser work to Shop"), "{after_note}");
+        assert!(after_note.contains("browser: Use native read-only tools for public website reads when available. Shop holds the Browser Box. Hand off interactive Browser Box actions to Shop"), "{after_note}");
 
         // Main bot takes the browser back: settings.bot returns to None.
         run(&jarvis, Ask::Browser { to: None }).unwrap();
