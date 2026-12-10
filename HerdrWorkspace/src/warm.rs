@@ -485,6 +485,17 @@ async fn ready_with_mcp_timeout(
     }
 }
 
+fn person_playbook(history: &History, key: &str, record: Option<i64>) -> Option<String> {
+    let record = record?;
+    let db = history.db().ok()?;
+    let crate::bots::Who::Bot(bot) = crate::bots::of_launch(&db, key).ok()? else { return None };
+    let task: String = db.query_row(
+        "SELECT text FROM journal WHERE id=?1 AND task_origin='user' AND kind='task'",
+        [record], |row| row.get(0),
+    ).ok()?;
+    crate::bots::playbooks::match_turn(&db, &bot.id, &task, &[]).ok().filter(|text| !text.is_empty())
+}
+
 /// Keep the first-task envelope and readiness check across terminal and structured API delivery.
 pub(crate) async fn send(
     w: &Workspace,
@@ -500,27 +511,38 @@ pub(crate) async fn send(
     };
     let lookup =
         |_| Failure::Input("The workspace could not read this session. The task was not sent.");
+    let playbook = person_playbook(&w.history, key, record);
+    let without_envelope = |mut prompt: String| {
+        if let Some(playbook) = &playbook {
+            crate::bots::playbooks::prepend(&mut prompt, playbook, 0);
+        }
+        prompt
+    };
     if waiting(&w.history, key).map_err(lookup)?.is_none() {
-        return send_prompt(w, agent, prompt, group, None, record, wait).await;
+        return send_prompt(w, agent, without_envelope(prompt), group, None, record, wait).await;
     }
     let gate = gate(key);
     let _one = gate.lock().await;
     // Another task may have been the first while this one waited its turn.
     let Some(waiting) = waiting(&w.history, key).map_err(lookup)? else {
-        return send_prompt(w, agent, prompt, group, None, record, wait).await;
+        return send_prompt(w, agent, without_envelope(prompt), group, None, record, wait).await;
     };
     core::validate_task(&prompt)?;
     let hints: Vec<&str> = waiting.hints.iter().map(String::as_str).collect();
     let dynamic = (!prompt.contains(crate::bots::notes::DYNAMIC_LEAD))
         .then(|| crate::bots::launch_dynamic_note(w, agent.display_name()).ok().flatten())
         .flatten();
-    let prompt = first_message_with_dynamic(
-        &prompt,
-        &waiting.instructions,
-        &hints,
-        dynamic.as_deref(),
-        matches!(wait, Wait::Outbox { .. }),
-    )?;
+    let build = |text: &str| first_message_with_dynamic(
+        text, &waiting.instructions, &hints, dynamic.as_deref(), matches!(wait, Wait::Outbox { .. }),
+    );
+    let base = build(&prompt)?;
+    let prompt = if let Some(playbook) = playbook {
+        build(&format!("{playbook}{prompt}")).ok().filter(|message| {
+            !base.contains(NOTE_LEAD) || message.contains(NOTE_LEAD)
+        }).unwrap_or(base)
+    } else {
+        base
+    };
     let agent = ready(w, agent, wait).await?;
     // From here on the agent may have been written to, so it is never ended for being idle.
     mark(&w.history, waiting.launch, "tried_ms").map_err(lookup)?;

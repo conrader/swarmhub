@@ -141,6 +141,9 @@ struct HerdrBackend: AgentBackend {
     ```
     """
 
+    private struct EffectivePermissions: Decodable { let autonomy: String }
+    var hasFullEffectivePermissions = false
+
     static let operationalMarker = "Standing operational approvals:"
     static let operationalApprovals: String? = {
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
@@ -158,7 +161,7 @@ struct HerdrBackend: AgentBackend {
 
     /// The app's notes for this bot, each with the phrase that shows an agent has read it.
     var notes: [(marker: String, note: String)] {
-        [(Self.operationalMarker, serverID != nil && !client.expectsDocumentReview ? Self.operationalApprovals : nil),
+        [(Self.operationalMarker, serverID != nil && !client.expectsDocumentReview && !hasFullEffectivePermissions ? Self.operationalApprovals : nil),
          (HerdrModelRequest.marker, modelBrief), (HerdrSleepRequest.marker, sleepBrief), (Self.choiceMarker, Self.choiceNote), (Self.draftMarker, Self.draftNote),
          (HerdrBotRequest.marker, creationNote), (HerdrBotAsk.marker, askNote), (HerdrHelperNote.marker, helperNote), (messageNote == Self.teamNote ? "After fixing a blocker, resume the authorized task" : (client.expectsDocumentReview ? Self.documentReviewNote : HerdrBotMessage.marker), messageNote),
          (HerdrAboutYou.marker, aboutHow), (Self.publishMarker, serverID == nil || client.expectsDocumentReview ? nil : Self.publishNote)].compactMap { marker, note in
@@ -259,6 +262,10 @@ struct HerdrBackend: AgentBackend {
         if name == agentName, try await coordinate?() == true {
             configured.roster = nil
             configured.messageNote = client.expectsDocumentReview ? Self.documentReviewNote : Self.teamNote
+        }
+        if name == agentName, serverID != nil, !client.expectsDocumentReview {
+            let policy: EffectivePermissions? = try? await client.get("/api/bot-effective-policy/\(botID.uuidString.lowercased())")
+            configured.hasFullEffectivePermissions = policy?.autonomy == "full"
         }
         try Task.checkCancellation()
         let backend = configured

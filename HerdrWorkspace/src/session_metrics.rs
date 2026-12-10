@@ -276,7 +276,35 @@ async fn list(State(w): State<Workspace>, Query(filter): Query<Filter>) -> Resul
     let mut sessions = sessions;
     let truncated = sessions.len() > LIMIT as usize;
     sessions.truncate(LIMIT as usize);
-    Ok(Json(json!({ "sessions": sessions, "truncated": truncated })))
+    let turn_outcomes = count_outcomes(&db, &filter, from, to,
+        "SELECT work_outcome,count(*) FROM journal
+         WHERE work_outcome IS NOT NULL AND at_ms>=?2 AND at_ms<?3
+           AND (?1 IS NULL OR work_outcome_bot=?1) GROUP BY work_outcome").map_err(StoreError::from)?;
+    let work_outcomes = count_outcomes(&db, &filter, from, to,
+        "SELECT work_outcome,count(*) FROM bot_work
+         WHERE work_outcome IS NOT NULL AND work_outcome_at_ms>=?2 AND work_outcome_at_ms<?3
+           AND (?1 IS NULL OR started_by=?1) GROUP BY work_outcome").map_err(StoreError::from)?;
+    Ok(Json(json!({
+        "sessions": sessions, "truncated": truncated,
+        "turn_outcomes": turn_outcomes, "work_outcomes": work_outcomes,
+    })))
+}
+
+fn count_outcomes(
+    db: &rusqlite::Connection, filter: &Filter, from: i64, to: i64, sql: &str,
+) -> rusqlite::Result<std::collections::BTreeMap<String, i64>> {
+    use crate::bots::rules::WorkOutcome::*;
+    let mut outcomes = std::collections::BTreeMap::new();
+    for outcome in [CompletedVerified, BlockedAccess, BlockedPolicy, EscalatedHuman, RescuedCompleted] {
+        outcomes.insert(outcome.name().to_owned(), 0_i64);
+    }
+    let mut statement = db.prepare_cached(sql)?;
+    let counts = statement.query_map(params![filter.bot, from, to], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    for count in counts {
+        let (name, count) = count?;
+        outcomes.insert(name, count);
+    }
+    Ok(outcomes)
 }
 
 #[cfg(test)]

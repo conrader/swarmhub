@@ -67,13 +67,181 @@ impl Autonomy {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Careful => "careful",
             Self::Balanced => "balanced",
             Self::Full => "full",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HardBrake {
+    ExternalOutboundSend,
+    CustomerBillingOrCharge,
+    ProdSecretMutation,
+    IrreversibleUniqueDataLoss,
+}
+
+impl HardBrake {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::ExternalOutboundSend => "external_outbound_send",
+            Self::CustomerBillingOrCharge => "customer_billing_or_charge",
+            Self::ProdSecretMutation => "prod_secret_mutation",
+            Self::IrreversibleUniqueDataLoss => "irreversible_unique_data_loss",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct EffectivePolicy {
+    pub autonomy: Autonomy,
+    pub internal_spend_cap_usd: f64,
+    pub internal_spend_scope: Vec<String>,
+    pub ephemeral_internal_tokens: bool,
+    pub deploy_targets: Vec<String>,
+    pub hard_brakes: Vec<HardBrake>,
+}
+
+impl From<Autonomy> for EffectivePolicy {
+    fn from(autonomy: Autonomy) -> Self {
+        Self {
+            autonomy,
+            internal_spend_cap_usd: 0.0,
+            internal_spend_scope: Vec::new(),
+            ephemeral_internal_tokens: false,
+            deploy_targets: Vec::new(),
+            hard_brakes: vec![
+                HardBrake::ExternalOutboundSend,
+                HardBrake::CustomerBillingOrCharge,
+                HardBrake::ProdSecretMutation,
+                HardBrake::IrreversibleUniqueDataLoss,
+            ],
+        }
+    }
+}
+
+// Store the decimal argument as text for CLI/local-action serialization. It is validated at the write boundary.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PolicyEdit {
+    pub internal_spend_cap: Option<String>,
+    pub internal_spend_scope: Option<Vec<String>>,
+    pub ephemeral_tokens: Option<bool>,
+    pub deploy: Option<Vec<String>>,
+    pub hard_brakes: Option<Vec<HardBrake>>,
+}
+
+impl EffectivePolicy {
+    pub(crate) fn load(db: &Connection, bot: &str) -> rusqlite::Result<Self> {
+        let autonomy = for_bot(db, bot)?.effective_autonomy();
+        let mut policy = db.query_row(
+            "SELECT policy_json FROM bot_effective_policy WHERE bot_id=?1",
+            [bot],
+            |row| {
+                serde_json::from_str::<Self>(&row.get::<_, String>(0)?)
+                    .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))
+            },
+        ).optional()?.unwrap_or_else(|| autonomy.into());
+        // The existing person-controlled autonomy setting also applies to live sessions.
+        policy.autonomy = autonomy;
+        Ok(policy)
+    }
+
+    pub(crate) fn update(
+        ctx: &bots::Ctx<'_>, target: &bots::Bot, actor: Option<&bots::Bot>, edit: PolicyEdit,
+    ) -> rusqlite::Result<Result<Self, String>> {
+        let mut policy = Self::load(ctx.db, &target.id)?;
+        if actor.is_some_and(|bot| !bot.main) {
+            return Ok(Err("Only the main bot or the person can edit permissions.".into()));
+        }
+        let cap = match edit.internal_spend_cap {
+            Some(cap) => match cap.parse::<f64>() {
+                Ok(cap) if cap.is_finite() && cap >= 0.0 && cap * 100.0 < (1u64 << 53) as f64
+                    && ((cap * 100.0).round() - cap * 100.0).abs() < 0.000001 => (cap * 100.0).round() / 100.0,
+                _ => return Ok(Err("Use a finite nonnegative USD amount in whole cents.".into())),
+            },
+            None => policy.internal_spend_cap_usd,
+        };
+        if actor.is_some() && (cap > policy.internal_spend_cap_usd || edit.hard_brakes.is_some()
+            || (cap > 0.0 && edit.internal_spend_scope.as_ref().is_some_and(|scope| {
+                scope.iter().any(|entry| !policy.internal_spend_scope.contains(entry))
+            })))
+        {
+            return Ok(Err("Only the person can raise spend exposure or edit hard brakes.".into()));
+        }
+        let before = serde_json::to_string(&policy).expect("policy serializes");
+        policy.internal_spend_cap_usd = cap;
+        if let Some(scope) = edit.internal_spend_scope {
+            policy.internal_spend_scope = scope;
+        }
+        if let Some(targets) = edit.deploy {
+            policy.deploy_targets = targets;
+        }
+        if let Some(tokens) = edit.ephemeral_tokens {
+            policy.ephemeral_internal_tokens = tokens;
+        }
+        if let Some(brakes) = edit.hard_brakes {
+            policy.hard_brakes = brakes;
+        }
+        for entries in [&mut policy.internal_spend_scope, &mut policy.deploy_targets] {
+            if entries.len() > 8 || entries.iter().any(|entry| entry.is_empty() || entry.len() > 96
+                || !entry.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:@/".contains(&b)))
+            {
+                return Ok(Err("Use up to eight scope or target identifiers (96 bytes each).".into()));
+            }
+            entries.sort_unstable();
+            entries.dedup();
+        }
+        if cap > 0.0 && policy.internal_spend_scope.is_empty() {
+            return Ok(Err("A positive spend cap requires an internal spend scope.".into()));
+        }
+        policy.hard_brakes.sort_by_key(|brake| brake.name());
+        policy.hard_brakes.dedup();
+        let after = serde_json::to_string(&policy).expect("policy serializes");
+        if before == after {
+            return Ok(Ok(policy));
+        }
+        ctx.db.execute(
+            "INSERT INTO bot_effective_policy(bot_id,policy_json) VALUES (?1,?2)
+             ON CONFLICT(bot_id) DO UPDATE SET policy_json=excluded.policy_json",
+            params![target.id, after],
+        )?;
+        let who = actor.map_or("person", |bot| bot.id.as_str());
+        ctx.db.execute(
+            "INSERT INTO bot_history(bot,kind,code,text,at_ms,unread,notify)
+             VALUES (?1,'notice','effective_policy',?2,?3,0,0)",
+            params![target.id, format!("{who} updated permissions: {before} → {after}"), ctx.now],
+        )?;
+        bots::rules::post(ctx, bots::rules::Post {
+            bot: &target.id,
+            text: &bots::notes::autonomy_changed(policy.clone()),
+            cause: "notice",
+            deferred: true,
+            ..bots::rules::Post::default()
+        })?;
+        Ok(Ok(policy))
+    }
+}
+
+async fn read_policy(
+    State(w): State<Workspace>, Path(bot): Path<String>,
+) -> Result<Json<EffectivePolicy>, ApiError> {
+    let db = w.history.db()?;
+    let bot = bots::one(&db, &bot).map_err(StoreError::from)?.ok_or(ApiError::NotFound)?;
+    Ok(Json(EffectivePolicy::load(&db, &bot.id).map_err(StoreError::from)?))
+}
+
+async fn save_policy(
+    State(w): State<Workspace>, Path(bot): Path<String>, Json(edit): Json<PolicyEdit>,
+) -> Result<Json<EffectivePolicy>, ApiError> {
+    let result = bots::write(&w.history, |ctx| {
+        bots::one(ctx.db, &bot)?.map(|bot| EffectivePolicy::update(ctx, &bot, None, edit)).transpose()
+    })?.ok_or(ApiError::NotFound)?;
+    result.map(Json).map_err(|error| Failure::Rejected("blocked".into(), error).into())
 }
 
 impl Settings {
@@ -268,7 +436,9 @@ impl ReviewedRole {
 }
 
 pub(crate) fn routes() -> Router<Workspace> {
-    Router::new().route("/api/bot-agent-settings/{bot}", get(read).post(save))
+    Router::new()
+        .route("/api/bot-agent-settings/{bot}", get(read).post(save))
+        .route("/api/bot-effective-policy/{bot}", get(read_policy).post(save_policy))
 }
 
 pub(crate) fn for_bot(db: &Connection, id: &str) -> rusqlite::Result<Settings> {
@@ -761,12 +931,12 @@ mod tests {
     #[test]
     fn reviewer_migration_preserves_existing_helper_settings_and_requires_a_pair() {
         let db = Connection::open_in_memory().unwrap();
-        crate::history::migrate(&db, Some("UTC")).unwrap();
-        db.execute_batch(
-            "ALTER TABLE bot_agent_settings DROP COLUMN helper_review_model;
-             ALTER TABLE bot_agent_settings DROP COLUMN helper_review_template;
-             INSERT INTO bot_agent_settings(bot,helper_template,helper_model) VALUES('bot','codex','gpt-5.4');
-             PRAGMA user_version=136;",
+        for script in crate::history::migrations().iter().take(136) {
+            db.execute_batch(script).unwrap();
+        }
+        db.execute(
+            "INSERT INTO bot_agent_settings(bot,helper_template,helper_model) VALUES('bot','codex','gpt-5.4')",
+            [],
         ).unwrap();
         crate::history::migrate(&db, Some("UTC")).unwrap();
         let row: (String, String, Option<String>, Option<String>) = db.query_row(
@@ -777,6 +947,34 @@ mod tests {
         for column in ["helper_review_template", "helper_review_model"] {
             assert!(db.execute(&format!("UPDATE bot_agent_settings SET {column}='value'"), []).is_err());
         }
+    }
+
+    #[test]
+    fn guidance_policy_round_trip_and_guards() {
+        let (_scratch, history) = bots::testing::journal(&["Jarvis", "RunStage"]);
+        let main = bots::testing::bot(&history, "Jarvis");
+        let bot = bots::testing::bot(&history, "RunStage");
+        bots::write(&history, |ctx| {
+            let edit = || PolicyEdit {
+                internal_spend_cap: Some("1.00".into()),
+                internal_spend_scope: Some(vec!["runstage_prod:usr_runstage_dogfood".into()]),
+                ephemeral_tokens: Some(true),
+                deploy: Some(vec!["ovh".into()]),
+                ..Default::default()
+            };
+            assert!(EffectivePolicy::update(ctx, &bot, Some(&main), edit())?.is_err());
+            assert!(EffectivePolicy::update(ctx, &bot, Some(&bot), edit())?.is_err());
+            let saved = EffectivePolicy::update(ctx, &bot, None, edit())?.unwrap();
+            assert_eq!(EffectivePolicy::load(ctx.db, &bot.id)?, saved);
+            assert_eq!(saved.internal_spend_cap_usd, 1.0);
+            let raise_scope = PolicyEdit { internal_spend_scope: Some(vec!["different".into()]), ..Default::default() };
+            assert!(EffectivePolicy::update(ctx, &bot, Some(&main), raise_scope)?.is_err());
+            let brakes = PolicyEdit { hard_brakes: Some(vec![]), ..Default::default() };
+            assert!(EffectivePolicy::update(ctx, &bot, Some(&main), brakes)?.is_err());
+            let lines: i64 = ctx.db.query_row("SELECT count(*) FROM bot_history WHERE code='effective_policy'", [], |row| row.get(0))?;
+            assert_eq!(lines, 1);
+            Ok(())
+        }).unwrap();
     }
 
     #[tokio::test]

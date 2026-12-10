@@ -910,6 +910,9 @@ pub(crate) fn final_status(
         params![history_bot, line, ctx.now, work.id, bot.id],
         |row| row.get(0),
     )?;
+    if let Some(outcome) = WorkOutcome::classify(&summary, false, false) {
+        outcome.record_work(ctx, work.id)?;
+    }
     Ok(Ok(format!("Recorded the final status for work #{} in history entry #{saved}.", work.id)))
 }
 
@@ -1204,6 +1207,7 @@ pub(crate) fn close(
             }
             let reply = back(ctx, &about, "reply", &text, via)?;
             close_message(ctx, id, "answered")?;
+            record_exchange_outcome(ctx, &about, reply, &text, false)?;
             if handoff {
                 // A delegated hand-off answered back to its sender: if the sender still holds
                 // an accepted hand-off on this work, restore ownership so it can close or
@@ -1237,6 +1241,7 @@ pub(crate) fn close(
             };
             let decline = back(ctx, &about, "decline", &reason, via)?;
             close_message(ctx, id, "declined")?;
+            record_exchange_outcome(ctx, &about, decline, &reason, true)?;
             // A hand-off that was accepted and is given back: the work is the sender's again.
             ctx.db.execute(
                 "UPDATE bot_work SET owner=?2 WHERE id=?1 AND owner=?3",
@@ -1268,6 +1273,71 @@ pub(crate) fn close(
             )))
         }
     }
+}
+
+/// A verification receipt names the check and result. Untyped prose remains unclassified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkOutcome {
+    CompletedVerified,
+    BlockedAccess,
+    BlockedPolicy,
+    EscalatedHuman,
+    RescuedCompleted,
+}
+
+impl WorkOutcome {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::CompletedVerified => "completed_verified",
+            Self::BlockedAccess => "blocked_access",
+            Self::BlockedPolicy => "blocked_policy",
+            Self::EscalatedHuman => "escalated_human",
+            Self::RescuedCompleted => "rescued_completed",
+        }
+    }
+
+    pub(crate) fn classify(text: &str, declined: bool, rescued: bool) -> Option<Self> {
+        let lower = text.to_ascii_lowercase();
+        let has = |phrases: &[&str]| phrases.iter().any(|phrase| lower.contains(phrase));
+        let receipt = lower.lines().any(|line| line.trim_start().strip_prefix("verified:")
+            .is_some_and(|evidence| !evidence.trim().is_empty()));
+        let status = lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| matches!(part, "401" | "403"));
+        if status || has(&["authentication_required", "no access", "cannot retrieve", "please log in", "access denied"]) {
+            Some(Self::BlockedAccess)
+        } else if has(&["blocked_policy", "policy prevents", "waiting for approval", "approval required", "spend cap exceeded"]) {
+            Some(Self::BlockedPolicy)
+        } else if notes::blocks_work(text) || has(&["escalated_human", "escalated to the person", "needs your decision"]) {
+            Some(Self::EscalatedHuman)
+        } else if !declined && receipt && !has(&["blocked:", "not verified", "verification failed"]) {
+            Some(if rescued { Self::RescuedCompleted } else { Self::CompletedVerified })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn record_work(self, ctx: &Ctx<'_>, work: i64) -> rusqlite::Result<()> {
+        ctx.db.execute(
+            "UPDATE bot_work SET work_outcome=?2,work_outcome_at_ms=?3 WHERE id=?1
+             AND (work_outcome IS NULL OR work_outcome NOT IN ('completed_verified','rescued_completed'))",
+            params![work, self.name(), ctx.now],
+        )?;
+        Ok(())
+    }
+}
+
+fn record_exchange_outcome(ctx: &Ctx<'_>, about: &Message, message: i64, text: &str, declined: bool) -> rusqlite::Result<()> {
+    if let Some(outcome) = WorkOutcome::classify(text, declined, false) {
+        ctx.db.execute("UPDATE bot_messages SET work_outcome=?2 WHERE id=?1", params![message, outcome.name()])?;
+        // A probe may finish while its parent work is ongoing. Only a settled hand-off can settle work here.
+        if about.kind == "handoff" {
+            let pending: bool = ctx.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_messages WHERE work=?1 AND kind='handoff' AND state IN ('open','accepted'))",
+                [about.work], |row| row.get(0),
+            )?;
+            if !pending { outcome.record_work(ctx, about.work)?; }
+        }
+    }
+    Ok(())
 }
 
 /// Ends an ask or a hand-off that got no answer: in time (`why` is `None`), or because it never reached the
@@ -2168,6 +2238,20 @@ pub(crate) fn on_reply(
     let only_ours = ours && typed.len() == tasks.len();
     let newest = typed.last();
     let visible = blocks::visible(text);
+    if let Some(task) = tasks.last()
+        && let Some(outcome) = WorkOutcome::classify(text, false, false)
+    {
+        db.execute(
+            "UPDATE journal SET work_outcome=?2,work_outcome_bot=?3 WHERE id=?1 AND work_outcome IS NULL",
+            params![reply, outcome.name(), bot.id],
+        )?;
+        // Only the owner who started this turn's work can settle its root by replying in chat.
+        let work: Option<i64> = db.query_row(
+            "SELECT id FROM bot_work WHERE anchor=?1 AND started_by=?2 AND owner=?2 ORDER BY id DESC LIMIT 1",
+            params![task, bot.id], |row| row.get(0),
+        ).optional()?;
+        if let Some(work) = work { outcome.record_work(ctx, work)?; }
+    }
     // A step of a goal that was typed into this turn: its report line says how the goal goes on.
     let step = match typed.iter().rev().find_map(|typed| typed.goal.map(|goal| (goal, typed.outbox))) {
         Some((goal, outbox)) => goals::settle(ctx, bot, goal, outbox, text)?,
@@ -2817,6 +2901,34 @@ mod tests {
         testing::at(history, now, set, |ctx| {
             close(ctx, &bot, id, closing, "command")
         })
+    }
+
+    #[test]
+    fn guidance_outcome_classification() {
+        use WorkOutcome::*;
+        assert_eq!(WorkOutcome::classify("HTTP 401: authentication_required", false, false), Some(BlockedAccess));
+        assert_eq!(WorkOutcome::classify("waiting for approval", false, false), Some(BlockedPolicy));
+        assert_eq!(WorkOutcome::classify("escalated to the person", false, false), Some(EscalatedHuman));
+        assert_eq!(WorkOutcome::classify("Verified: ffprobe reports H.264 and 10 seconds", false, false), Some(CompletedVerified));
+        assert_eq!(WorkOutcome::classify("Verified: API returned 200", false, true), Some(RescuedCompleted));
+        assert_eq!(WorkOutcome::classify("I ran the task.", false, false), None);
+        assert_eq!(WorkOutcome::classify("Verified: returned HTTP 401", false, false), Some(BlockedAccess));
+    }
+
+    #[test]
+    fn guidance_records_exchange_outcomes_with_work_receipt() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let set = Settings::default();
+        let handoff = sent(&history, T0, &set, "Jarvis", Kind::Handoff, "Infra", "Check API access.").unwrap();
+        deliver(&history, T0 + 1, &set);
+        closed(&history, T0 + 2, &set, "Infra", handoff, Closing::Reply("HTTP 401: no access")).unwrap();
+        let db = history.db().unwrap();
+        let saved: (String, String, i64) = db.query_row(
+            "SELECT m.work_outcome,w.work_outcome,w.work_outcome_at_ms FROM bot_messages m
+             JOIN bot_work w ON w.id=m.work WHERE m.about=?1 AND m.kind='reply'",
+            [handoff], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(saved, ("blocked_access".into(), "blocked_access".into(), T0 + 2));
     }
 
     #[test]

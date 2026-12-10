@@ -3,7 +3,7 @@
 //! bot. They are kept short: the standing note costs tokens on every start.
 
 use super::{Bot, Settings};
-use crate::bot_agent_settings::Autonomy;
+use crate::bot_agent_settings::{Autonomy, EffectivePolicy};
 
 /// How a message from another bot starts, as the Mac app wrote it, so an agent can tell it from the person.
 pub(crate) const MESSAGE_LEAD: &str = "[Message from the bot";
@@ -27,7 +27,8 @@ pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks
 /// release build). Decide what is routine, leave a one-line record of it, ask only about the kinds of thing that
 /// need the person, and name a `recommended:` option on every `choices` card (a mark only; SwarmHub never
 /// auto-answers cards).
-pub(crate) const RULINGS: &str = "- Decide routine ambiguities yourself; record each in one line (reply or `mission_note`): \"Decided: WHAT, because WHY; if wrong: COST\". Beyond the yeses above, ask only about the irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan.\n";
+pub(crate) const DECISION_LOG: &str = "- Decide routine ambiguities yourself; record each in one line (reply or `mission_note`): \"Decided: WHAT, because WHY; if wrong: COST\".\n";
+pub(crate) const RULINGS: &str = "- Beyond the yeses above, ask only about the irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan.\n";
 /// Fan-out & helper-first rule, folded into the helper line: keep main turns lean, offload >30s work, parallelize, a worktree each, no stash, a build cap.
 const FAN_OUT: &str = "Keep main turns lean (<20 tool calls). Offload >30s work (code/builds/tests/audits/research) to parallel `--worktree` helpers (`helper start --worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. Parallel: --worktree for code, no git stash, ≤2 release builds/host.";
 
@@ -120,11 +121,38 @@ pub(crate) fn approvals(level: Autonomy) -> String {
 }
 
 /// What a bot whose level the person just changed is told at once: a session keeps the notes it started with.
-pub(crate) fn autonomy_changed(level: Autonomy) -> String {
+pub(crate) fn autonomy_changed(policy: impl Into<EffectivePolicy>) -> String {
+    let policy = policy.into();
+    let level = policy.autonomy;
+    let guidance = if level == Autonomy::Full {
+        "For authorized work, do not ask for permission. The compiled hard brakes and tool approval gates apply.\n".to_owned()
+    } else {
+        format!("{}{}", asking(level), approvals(level))
+    };
     format!(
         "{SERVER_LEAD} The person changed how much you ask before you act. These replace the earlier notes about asking, from now on:\n{}{}(The person did not write this now.)",
-        asking(level),
-        approvals(level)
+        effective_permissions(&policy),
+        guidance
+    )
+}
+
+pub(super) fn effective_permissions(policy: &EffectivePolicy) -> String {
+    let brakes = policy.hard_brakes.iter().map(|brake| brake.name()).collect::<Vec<_>>().join(", ");
+    let tokens = if policy.ephemeral_internal_tokens {
+        "ALLOWED for scoped internal testing; revoke after the run"
+    } else {
+        "No standing authorization"
+    };
+    format!(
+        "[Effective Permissions (authoritative — supersedes generic consent notes)]\n\
+         - Mode: {:?}\n\
+         - Pre-authorized internal spend: up to ${:.2} USD per task on [{}]; no additional approval within scope and cap.\n\
+         - Ephemeral internal tokens: {tokens}.\n\
+         - Pre-authorized deploy targets: [{}]; no additional approval for these targets.\n\
+         - Hard brakes requiring the person's decision: [{brakes}].\n\
+         {DECISION_LOG}",
+        policy.autonomy, policy.internal_spend_cap_usd,
+        policy.internal_spend_scope.join(", "), policy.deploy_targets.join(", "),
     )
 }
 
@@ -138,15 +166,29 @@ pub(crate) fn standing(
     bot: &Bot,
     cmd: &str,
     fleet_configured: bool,
-    level: Autonomy,
+    policy: impl Into<EffectivePolicy>,
     connected_ais: &[String],
 ) -> String {
-    let rules = asking(level);
+    let policy = policy.into();
+    let level = policy.autonomy;
+    let full = level == Autonomy::Full;
+    let consent = if full {
+        String::from("- Do authorized work to the end. After fixing a blocker, resume the authorized task, verify the result and report back. Report irreversible actions afterward. Tool approval gates still apply.\n")
+    } else {
+        format!("{}{RULINGS}", approvals(level))
+    };
+    let merging = if full {
+        MERGING.replace(" The merge still follows your autonomy rules; PASS is not permission to merge.", "")
+    } else {
+        MERGING.to_owned()
+    };
+    let rules = if full { "" } else { asking(level) };
+    let permissions = effective_permissions(&policy);
     let mut note = format!(
-        "{STANDING_LEAD} \"{}\"] These hold for this whole conversation.\n{rules}{}{RULINGS}{MERGING}",
+        "{STANDING_LEAD} \"{}\"] These hold for this whole conversation.\n{permissions}{rules}{consent}{merging}",
         line(&bot.name),
-        approvals(level)
     );
+    note.push_str("- For a completed task, include a line beginning `Verified:` with the concrete check and result.\n");
     if bot.may_message {
         note.push_str(&format!(
             "- Use `swarmhub` MCP or shell (`{cmd} bot list` shows peers). Messaging a bot is internal, never \"sending out\": it needs no yes from the person, nor does answering a bot.\n  \
@@ -176,10 +218,12 @@ pub(crate) fn standing(
     if bot.main {
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
         note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals and peer messages. Direct person chats still work. `bot_list` marks sleepers.");
-        note.push_str("\n- Hard brake (overrides Full/autonomy even with initiative off): unasked/peer actions that deploy, delete, spend, disclose secrets or send outside SwarmHub require the person's yes & tool gates.");
+        if !full {
+            note.push_str("\n- Hard brake (overrides Full/autonomy even with initiative off): unasked/peer actions that deploy, delete, spend, disclose secrets or send outside SwarmHub require the person's yes & tool gates.");
+        }
     }
     if bot.main && bot.takes_initiative {
-        note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent stuck at a prompt, a helper that stopped silent, an unaccepted hand-off, an unreachable server, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply standing approvals, coordinate one owner and report the verified result. Only one bot asks the person per decision: never duplicate a peer's `choices` card; tell the peer when you put it in your chat.");
+        note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent stuck at a prompt, a helper that stopped silent, an unaccepted hand-off, an unreachable server, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply Effective Permissions, coordinate one owner and report the verified result. Only one bot asks the person per decision: never duplicate a peer's `choices` card; tell the peer when you put it in your chat.");
         note.push_str("\n- Proactively look for ways to improve how work gets done here (bot splits, check-ins, automation): change SwarmHub-internal settings that send nothing yourself (a ruling); propose the rest.");
         if connected_ais.len() >= 2 {
             let ais = connected_ais.iter().map(|name| line(name)).collect::<Vec<_>>().join(", ");
@@ -651,8 +695,8 @@ mod tests {
         );
         assert!(!note.contains("Other bots here now"));
         assert!(!note.contains("You are the main bot"));
-        // 4,500 until 0.8.155, 4,800 until 0.8.174, plus the lean main-turn reminder in FAN_OUT.
-        assert!(note.len() < 4_900, "{} bytes", note.len());
+        // Allow for the compiled permissions while keeping standing guidance compact.
+        assert!(note.len() < 5_800, "{} bytes", note.len());
         // Bots are never told to add default:/deadline: 45m or expect SwarmHub to auto-answer cards.
         assert!(note.contains("Every `choices` card names `recommended: OPTION`"));
         assert!(note.contains("SwarmHub never clicks or auto-answers a card for the person — wait for their reply."));
@@ -679,12 +723,7 @@ mod tests {
         }
         // The person can turn asking off altogether, and back on. Then no note tells the bot to ask.
         let full = standing(&all[1], "swarmhub-herdr", true, Autonomy::Full, &[]);
-        for said in [
-            "The person chose that you do not ask for permission",
-            "Deleting, sending, spending and deploying that the task calls for are yours to decide",
-            "Say in your report what you did that cannot be undone",
-            "Never do what the person told you not to do",
-        ] {
+        for said in ["Mode: Full", "Report irreversible actions afterward", "irreversible_unique_data_loss"] {
             assert!(full.contains(said), "{said}");
         }
         assert!(!full.contains("wait for their yes") && !full.contains("you only offer") && !full.contains("Standing operational approvals"));
@@ -883,6 +922,32 @@ mod tests {
     }
 
     #[test]
+    fn guidance_compiled_permissions_and_prefix_stability() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        for level in [Autonomy::Careful, Autonomy::Balanced, Autonomy::Full] {
+            let policy = EffectivePolicy {
+                internal_spend_cap_usd: 1.0,
+                internal_spend_scope: vec!["runstage_prod:usr_runstage_dogfood".into()],
+                deploy_targets: vec!["ovh".into()],
+                ephemeral_internal_tokens: true,
+                ..level.into()
+            };
+            let render = || standing(&bot, "swarmhub-herdr", true, policy.clone(), &[]);
+            let prompt = render();
+            assert_eq!(prompt, render());
+            assert_eq!(prompt.matches("[Effective Permissions").count(), 1);
+            assert!(prompt.contains("up to $1.00 USD per task on [runstage_prod:usr_runstage_dogfood]"));
+            assert!(prompt.contains("Pre-authorized deploy targets: [ovh]"));
+            assert!(prompt.contains("ALLOWED for scoped internal testing"));
+            assert!(prompt.contains("customer_billing_or_charge"));
+            for legacy in ["Standing operational approvals:", "Beyond the yeses above", "PASS is not permission", "spending money, or deploying"] {
+                if level == Autonomy::Full { assert!(!prompt.contains(legacy), "{legacy}"); }
+            }
+        }
+    }
+
+    #[test]
     fn the_standing_note_asks_for_a_preflight_before_merging() {
         let (_scratch, history) = testing::journal(&["Jarvis"]);
         let bot = testing::bot(&history, "Jarvis");
@@ -905,13 +970,12 @@ mod tests {
                     "Decide routine ambiguities yourself",
                     "\"Decided: WHAT, because WHY; if wrong: COST\"",
                     "`mission_note`",
-                    "irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan",
                     "`recommended: OPTION`",
                 ] {
                     assert!(note.contains(said), "{level:?} {said}");
                 }
-                // The main bot keeps a brake on unasked outward work at every level of autonomy.
-                assert_eq!(note.contains(brake), bot.main, "{level:?} {}", bot.name);
+                // Full uses the compiled brakes, including for the main bot.
+                assert_eq!(note.contains(brake), bot.main && level != Autonomy::Full, "{level:?} {}", bot.name);
                 assert!(crate::core::validate_task(&note).is_ok());
             }
         }
@@ -922,11 +986,11 @@ mod tests {
         assert!(main.contains("once the person has turned cross-AI review on, run it on merge diffs") && !main.contains("actively propose"), "{main}");
         // A recommendation is no default, so it does not make a card block work.
         assert!(!blocks_work("```choices\nGo?\n- Merge #412\n- Hold\nrecommended: Hold\ndeadline: 45m\n```"));
-        // Even with takes_initiative=false and Full autonomy, the main bot keeps the hard approval brake.
+        // The compiled hard brakes also apply with initiative off.
         let quiet_main = Bot { takes_initiative: false, ..all[0].clone() };
         let quiet_full = standing(&quiet_main, "swarmhub-herdr", false, Autonomy::Full, &[]);
-        assert!(quiet_full.contains(brake), "{quiet_full}");
-        assert!(quiet_full.contains("except hard brakes and tool approval gates"), "{quiet_full}");
+        assert!(!quiet_full.contains(brake), "{quiet_full}");
+        assert!(quiet_full.contains("irreversible_unique_data_loss"), "{quiet_full}");
     }
 
     #[test]
@@ -942,7 +1006,7 @@ mod tests {
                     && note.contains("re-review only FAIL"),
                 "{note}"
             );
-            assert!(note.contains("still follows your autonomy rules") && note.contains("PASS is not permission to merge"));
+            assert_eq!(note.contains("PASS is not permission to merge"), level != Autonomy::Full);
             // Only a verdict read through the CLI, which checks the checkout, is trusted.
             assert!(note.contains("trust only a verdict read with `helper read NAME`"), "{note}");
             let line = note.lines().find(|line| line.contains("helper start --review")).unwrap().to_lowercase();

@@ -138,6 +138,50 @@ pub(crate) async fn answer(
     said
 }
 
+fn guidance(ctx: &super::Ctx<'_>, actor: Option<&Bot>, ask: Ask) -> rusqlite::Result<Result<String, String>> {
+    let lookup = |name: &str| -> rusqlite::Result<Option<Bot>> {
+        if let Some(target) = super::one(ctx.db, name)? {
+            return Ok(Some(target));
+        }
+        Ok(super::all(ctx.db)?.into_iter().find(|target| target.name.eq_ignore_ascii_case(name)))
+    };
+    Ok(match ask {
+        Ask::PolicyShow { bot: target } => {
+            let target = match target { Some(name) => lookup(&name)?, None => actor.cloned() };
+            let Some(target) = target else { return Ok(Err("Unknown bot.".into())); };
+            let policy = crate::bot_agent_settings::EffectivePolicy::load(ctx.db, &target.id)?;
+            Ok(serde_json::to_string_pretty(&policy).expect("policy serializes"))
+        }
+        Ask::PolicySet { bot: target, edit } => {
+            let Some(target) = lookup(&target)? else { return Ok(Err("Unknown bot.".into())); };
+            crate::bot_agent_settings::EffectivePolicy::update(ctx, &target, actor, edit)?
+                .map(|policy| serde_json::to_string_pretty(&policy).expect("policy serializes"))
+        }
+        Ask::Playbook { scope, command } => {
+            let scope = match scope.as_deref() {
+                None => match actor {
+                    Some(bot) => bot.id.clone(),
+                    None => return Ok(Err("Specify --bot BOT or --bot *.".into())),
+                },
+                Some("*") => "*".into(),
+                Some(name) => {
+                    let Some(target) = lookup(name)? else { return Ok(Err("Unknown bot.".into())); };
+                    target.id
+                }
+            };
+            super::playbooks::command(ctx, actor, &scope, command)?
+        }
+        _ => Err("Expected a permissions or playbook command.".into()),
+    })
+}
+
+pub(super) async fn person_guidance(
+    axum::extract::State(w): axum::extract::State<Workspace>,
+    axum::Json(ask): axum::Json<Ask>,
+) -> Result<axum::Json<Result<String, String>>, crate::ApiError> {
+    Ok(axum::Json(super::write(&w.history, |ctx| guidance(ctx, None, ask))?))
+}
+
 /// What a command of the agent with this launch key does, as rows. A helper and an agent of no registered bot
 /// are refused here, whatever they ask.
 fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result<String, String>> {
@@ -148,6 +192,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
     };
     let cmd = ctx.cmd;
     Ok(match ask {
+        ask @ (Ask::PolicyShow { .. } | Ask::PolicySet { .. } | Ask::Playbook { .. }) => guidance(ctx, Some(&bot), ask)?,
         Ask::List => Ok(rules::list_text(ctx, &bot)?),
         Ask::ProjectNote { command } => crate::project_notes::bot_command(ctx.db, key, &bot, command, ctx.now)?,
         Ask::DeliveryRead { id } => ctx.db.query_row(
@@ -2025,10 +2070,13 @@ fn uninstructed(history: &crate::history::History, key: &str) -> bool {
     })
 }
 
-fn compact_notes(bot: &Bot, auto: crate::bot_agent_settings::Autonomy, needs_instructions: bool, context: &str) -> String {
+fn compact_notes(bot: &Bot, policy: impl Into<crate::bot_agent_settings::EffectivePolicy>, needs_instructions: bool, context: &str) -> String {
+    let policy = policy.into();
+    let auto = policy.autonomy;
+    let asking = if auto == crate::bot_agent_settings::Autonomy::Full { "" } else { notes::asking(auto) };
     let messaging = if bot.may_message { "Use MCP to contact teammates." } else { "The person turned off messages to other bots." };
-    let notes = format!("{} \"{}\"]\n{}{}{messaging} Use MCP to read the {context} context.\n\n",
-        notes::STANDING_LEAD, notes::line(&bot.name), notes::asking(auto), notes::approvals(auto));
+    let notes = format!("{} \"{}\"]\n{}{asking}{}{messaging} Use MCP to read the {context} context.\n\n",
+        notes::STANDING_LEAD, notes::line(&bot.name), notes::effective_permissions(&policy), notes::approvals(auto));
     if needs_instructions { notes::instructed(&bot.instructions, &notes) } else { notes }
 }
 
@@ -2151,9 +2199,10 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     // An agent that started before its bot was registered has not read the notes: they go in front, once.
     let unread = bot.noted_launch.as_deref() != Some(key.as_str());
     // A setting that cannot be read gets the strictest rules.
-    let auto = w.history.db().ok()
-        .and_then(|db| crate::bot_agent_settings::for_bot(&db, &bot.id).ok())
-        .map_or(crate::bot_agent_settings::Autonomy::Careful, |settings| settings.effective_autonomy());
+    let policy = w.history.db().ok()
+        .and_then(|db| crate::bot_agent_settings::EffectivePolicy::load(&db, &bot.id).ok())
+        .unwrap_or_else(|| crate::bot_agent_settings::Autonomy::Careful.into());
+    let auto = policy.autonomy;
     let (mut prefix, dynamic_note) = if unread {
         let connected_ais = w
             .core
@@ -2172,7 +2221,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
                     &bot,
                     &super::command(),
                     w.fleet_authority().configured().is_ok(),
-                    auto,
+                    policy.clone(),
                     &connected_ais,
                 ),
             ),
@@ -2214,7 +2263,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     {
         if prefix.len() + super::missions::MIN_REQUEST_BYTES > super::missions::REQUEST_BYTES {
             sent_full_notes = false;
-            prefix = compact_notes(&bot, auto, needs_instructions, "mission");
+            prefix = compact_notes(&bot, policy.clone(), needs_instructions, "mission");
         }
         let budget = super::missions::REQUEST_BYTES.saturating_sub(prefix.len());
         match super::write(&w.history, |ctx| super::missions::resize_request(ctx, &bot, id, item.id, budget)) {
@@ -2232,7 +2281,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     }
     let compose = |request: &str| if unread {
         first_outbox_task(&w.history, &key, prefix.clone(), request, item.id,
-                          || compact_notes(&bot, auto, needs_instructions, "team"))
+                          || compact_notes(&bot, policy.clone(), needs_instructions, "team"))
     } else {
         Ok(Some((outbox_with_notes(prefix.clone(), request), true)))
     };
@@ -2241,6 +2290,22 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         Ok(None) => return Outcome::Failed("it does not fit into one task.".into()),
         Err(_) => return Outcome::Later,
     };
+    if let Ok(db) = w.history.db()
+        && let Ok(playbook) = super::playbooks::for_outbox(&db, &bot.id, item.id)
+        && !playbook.is_empty()
+    {
+        let mut matched = request.clone();
+        let start = matched.split_once('\n').filter(|(line, _)| line.starts_with("FIRST run: "))
+            .map_or(0, |(line, _)| line.len() + 1);
+        matched.insert_str(start, &playbook);
+        if let Ok(Some((prompt, whole))) = compose(&matched)
+            && (whole || !full)
+            && prompt.contains(&matched)
+            && warm::task_fits(&w.history, &key, &prompt).unwrap_or(false)
+        {
+            (text, full, request) = (prompt, whole, matched);
+        }
+    }
     if crate::core::validate_task(&text).is_err() {
         return Outcome::Failed("it does not fit into one task.".into());
     }
@@ -2483,8 +2548,14 @@ fn recover_errored_session(
         .db
         .query_row("SELECT id FROM journal WHERE launch_key=?1", [key], |r| r.get(0))
         .optional()?;
-    let unanswered_task = super::quota_fallback::requeue_outbox_task(ctx, bot, key)?
-        .map(|(task, _)| task);
+    let retry = super::quota_fallback::requeue_outbox_task(ctx, bot, key)?;
+    if let Some((_, Some(outbox))) = retry {
+        ctx.db.execute(
+            "UPDATE bot_outbox SET playbook_retry_error=?2 WHERE id=?1 AND state='pending'",
+            params![outbox, crate::secret_mask::mask(reason)],
+        )?;
+    }
+    let unanswered_task = retry.map(|(task, _)| task);
     let note = format_error_recovery_note(bot, reason, false);
     rules::entry(
         ctx,

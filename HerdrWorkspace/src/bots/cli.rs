@@ -9,6 +9,12 @@ use std::time::Duration;
 
 pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server; the person can read them in both chats):
   swarmhub-herdr bot list                     who you can write to, and what is open
+  swarmhub-herdr bot policy show [BOT]
+  swarmhub-herdr bot policy set BOT [--internal-spend-cap USD] [--internal-spend-scope ITEM,...] [--ephemeral-tokens BOOL] [--deploy TARGET,...]
+  swarmhub-herdr bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|seed
+      Upsert JSON: slug, title, triggers (keywords, regex, error_codes), body_md, optional priority and stale_after_d.
+      Playbooks default to your bot. Use --bot '*' for fleet-wide playbooks.
+      Outside a bot launch, these commands use the workspace access token and port from the environment.
   swarmhub-herdr bot ask NAME TEXT            you need an answer; it comes later as a message to you
   swarmhub-herdr bot tell [--fyi | --wake | --urgent | --alert] [--event-id KEY] NAME TEXT
   swarmhub-herdr bot tell --all [--wake | --urgent | --alert] [--event-id KEY] TEXT   every other bot that takes messages and is awake
@@ -122,6 +128,9 @@ impl TellOptions {
 #[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
 pub(crate) enum Ask {
     List,
+    PolicyShow { bot: Option<String> },
+    PolicySet { bot: String, edit: crate::bot_agent_settings::PolicyEdit },
+    Playbook { scope: Option<String>, command: super::playbooks::Command },
     DeliveryRead { id: i64 },
     ProjectNote { command: crate::project_notes::Command },
     Gcal { command: Box<crate::gcal_integration::GcalCommand> },
@@ -446,6 +455,48 @@ fn parse(
         }
     };
     let ask = match (family, *verb) {
+        ("bot", "policy") => match rest {
+            ["show"] => Ask::PolicyShow { bot: None },
+            ["show", bot] => Ask::PolicyShow { bot: Some((*bot).into()) },
+            ["set", bot, flags @ ..] if !flags.is_empty() && flags.len() % 2 == 0 => {
+                let mut edit = crate::bot_agent_settings::PolicyEdit::default();
+                let items = |value: &str| if value.is_empty() { Vec::new() } else { value.split(',').map(str::to_owned).collect() };
+                for pair in flags.chunks_exact(2) {
+                    let [flag, value] = pair else { unreachable!() };
+                    match *flag {
+                        "--internal-spend-cap" if edit.internal_spend_cap.is_none() => edit.internal_spend_cap = Some((*value).into()),
+                        "--internal-spend-scope" if edit.internal_spend_scope.is_none() => edit.internal_spend_scope = Some(items(value)),
+                        "--ephemeral-tokens" if edit.ephemeral_tokens.is_none() => {
+                            edit.ephemeral_tokens = Some(value.parse::<bool>().map_err(|_| "Use true or false for --ephemeral-tokens.")?);
+                        }
+                        "--deploy" if edit.deploy.is_none() => edit.deploy = Some(items(value)),
+                        _ => return Err(format!("Unknown or repeated policy flag: {flag}.")),
+                    }
+                }
+                Ask::PolicySet { bot: (*bot).into(), edit }
+            }
+            _ => return Err("Use bot policy show [BOT] or bot policy set BOT FLAGS.".into()),
+        },
+        ("bot", "playbook") => {
+            use super::playbooks::Command as Playbook;
+            let (scope, words) = match rest {
+                ["--bot", scope, words @ ..] => (Some((*scope).into()), words),
+                words => (None, words),
+            };
+            let command = match words {
+                ["list"] => Playbook::List,
+                ["show", slug] => Playbook::Show((*slug).into()),
+                ["verify", slug] => Playbook::Verify((*slug).into()),
+                ["disable", slug] => Playbook::Disable((*slug).into()),
+                ["seed"] => Playbook::Seed,
+                ["upsert", input] => {
+                    let input = text(&[*input], "Provide playbook JSON.")?;
+                    Playbook::Upsert(serde_json::from_str(&input).map_err(|error| format!("Invalid playbook JSON: {error}"))?)
+                }
+                _ => return Err("Use bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|seed.".into()),
+            };
+            Ask::Playbook { scope, command }
+        }
         ("bot", "delivery-read") => {
             alone(1)?;
             Ask::DeliveryRead { id: id(rest.first())? }
@@ -735,6 +786,38 @@ pub(crate) fn worded(error: String) -> String {
 }
 
 /// `family` is `bot`, `checkin` or `promise`.
+fn person_guidance(ask: &Ask) -> Option<Result<String, String>> {
+    if std::env::var_os("SWARMHUB_LAUNCH_KEY").is_some()
+        || !matches!(ask, Ask::PolicyShow { .. } | Ask::PolicySet { .. } | Ask::Playbook { .. })
+    {
+        return None;
+    }
+    let token = std::env::var(crate::TOKEN_ENV).ok()?;
+    Some((|| {
+        let port = std::env::var("SWARMHUB_PORT").unwrap_or_else(|_| "8787".into())
+            .parse::<u16>().map_err(|_| "SWARMHUB_PORT must be a port number.")?;
+        let origin = format!("http://127.0.0.1:{port}");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .map_err(|_| "Could not start the workspace client.")?;
+        runtime.block_on(async {
+            let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10)).build().map_err(|_| "Could not start the workspace client.")?;
+            let response = client.post(format!("{origin}/api/bot-guidance"))
+                .header(reqwest::header::ORIGIN, &origin)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .bearer_auth(token)
+                .body(serde_json::to_string(ask).expect("guidance command serializes"))
+                .send().await
+                .map_err(|_| "Could not reach the workspace.")?;
+            if !response.status().is_success() {
+                return Err(format!("Workspace returned HTTP {}.", response.status()));
+            }
+            let bytes = response.bytes().await.map_err(|_| "Could not read the workspace response.")?;
+            serde_json::from_slice::<Result<String, String>>(&bytes).map_err(|_| "Could not read the workspace response.")?
+        })
+    })())
+}
+
 pub(crate) fn run(family: &str) -> ! {
     let args: Result<Vec<String>, _> = std::env::args_os()
         .skip(2)
@@ -759,6 +842,12 @@ pub(crate) fn run(family: &str) -> ! {
             std::process::exit(2)
         }
     };
+    if let Some(result) = person_guidance(&ask) {
+        match result {
+            Ok(text) => { println!("{text}"); std::process::exit(0); }
+            Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+        }
+    }
     let advisory = payload_advisory_for_ask(&ask);
     match road::ask(Action::Bot(ask), PATIENCE) {
         Ok(said) => {
@@ -789,6 +878,19 @@ mod tests {
             Ok(Command::Ask(ask)) => ask,
             other => panic!("{line}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn guidance_cli_round_trip() {
+        assert_eq!(ask("bot", "policy show"), Ask::PolicyShow { bot: None });
+        let policy = ask("bot", "policy set RunStage --internal-spend-cap 1.00 --ephemeral-tokens true --deploy ovh,mini-m4");
+        let playbook = ask("bot", "playbook --bot * verify runstage-render-clip");
+        assert!(matches!(playbook, Ask::Playbook { scope: Some(ref scope), .. } if scope == "*"));
+        for command in [policy, playbook] {
+            assert_eq!(serde_json::from_str::<Ask>(&serde_json::to_string(&command).unwrap()).unwrap(), command);
+        }
+        assert!(parsed("bot", "policy set RunStage --hard-brakes none").is_err());
+        assert!(parsed("bot", "policy set RunStage --ephemeral-tokens maybe").is_err());
     }
 
     #[test]

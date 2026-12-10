@@ -1,0 +1,419 @@
+//! Bot-scoped, bounded runbooks matched against the task at delivery time.
+use super::{Bot, Ctx};
+use regex::Regex;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::{Arc, Mutex}};
+
+const MAX_BODY: usize = 3 * 1024;
+const MAX_INJECTION: usize = 4 * 1024;
+const DAY: i64 = 86_400_000;
+const HEADINGS: [&str; 4] = [
+    "## Canonical State",
+    "## Preflight (run before delegating or reporting a block)",
+    "## Steps",
+    "## Known Error Recovery",
+];
+
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct Triggers {
+    keywords: Vec<String>,
+    regex: Vec<String>,
+    error_codes: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Draft {
+    slug: String,
+    title: String,
+    triggers: Triggers,
+    #[serde(default = "priority")]
+    priority: i64,
+    body_md: String,
+    #[serde(default = "stale_after")]
+    stale_after_d: i64,
+}
+
+fn priority() -> i64 { 50 }
+fn stale_after() -> i64 { 14 }
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Command {
+    List,
+    Show(String),
+    Upsert(Draft),
+    Verify(String),
+    Disable(String),
+    Seed,
+}
+
+#[derive(Serialize)]
+struct Playbook {
+    slug: String,
+    title: String,
+    triggers_json: String,
+    priority: i64,
+    body_md: String,
+    verified_at_ms: i64,
+    stale_after_d: i64,
+    enabled: bool,
+    version: i64,
+    bot_id: String,
+}
+
+impl Playbook {
+    fn stale(&self, now: i64) -> bool {
+        self.verified_at_ms == 0 || now.saturating_sub(self.verified_at_ms) > self.stale_after_d.saturating_mul(DAY)
+    }
+
+    fn date(&self) -> String {
+        if self.verified_at_ms == 0 {
+            return "unverified".into();
+        }
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(self.verified_at_ms)
+            .map_or_else(|| "unknown".into(), |date| date.format("%Y-%m-%d").to_string())
+    }
+
+    fn render(&self, now: i64) -> String {
+        let date = self.date();
+        let verified = if self.verified_at_ms == 0 { "unverified".into() } else { format!("verified {date}") };
+        let mut text = format!("[Matched Playbook: {} | {verified}]\n", self.slug);
+        if self.stale(now) {
+            let last = if self.verified_at_ms == 0 { "never" } else { &date };
+            text.push_str(&format!("[STALE PLAYBOOK — last verified {last}; verify paths/accounts before running]\n"));
+        }
+        text.push_str(&self.body_md);
+        text.push_str("\n\n");
+        text
+    }
+}
+
+fn rows(db: &Connection, bot: &str, include_fleet: bool, enabled_only: bool) -> rusqlite::Result<Vec<Playbook>> {
+    db.prepare_cached(
+        "SELECT slug,title,triggers_json,priority,body_md,verified_at_ms,stale_after_d,enabled,version,bot_id
+         FROM bot_playbooks WHERE (bot_id=?1 OR (?2 AND bot_id='*')) AND (NOT ?3 OR enabled)
+         ORDER BY slug, bot_id=?1 DESC",
+    )?.query_map(params![bot, include_fleet, enabled_only], |row| Ok(Playbook {
+        slug: row.get(0)?, title: row.get(1)?, triggers_json: row.get(2)?, priority: row.get(3)?,
+        body_md: row.get(4)?, verified_at_ms: row.get(5)?, stale_after_d: row.get(6)?,
+        enabled: row.get(7)?, version: row.get(8)?, bot_id: row.get(9)?,
+    }))?.collect()
+}
+
+fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty() && slug.len() <= 64 && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn patterns(triggers: &Triggers) -> Result<Vec<Regex>, regex::Error> {
+    triggers.regex.iter().map(|pattern| regex::RegexBuilder::new(pattern)
+        .size_limit(256 * 1024)
+        .build()).collect()
+}
+
+fn validate(draft: &Draft) -> Result<(), String> {
+    if !valid_slug(&draft.slug) || draft.title.trim().is_empty() || draft.title.len() > 160
+        || draft.title.chars().any(char::is_control) || !(1..=365).contains(&draft.stale_after_d)
+        || !(0..=100).contains(&draft.priority) {
+        return Err("Use a lowercase slug, a one-line title, priority 0–100 and freshness 1–365 days.".into());
+    }
+    if draft.body_md.len() > MAX_BODY || draft.body_md.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
+        return Err("Use Markdown up to 3 KiB.".into());
+    }
+    let sections = draft.body_md.split_inclusive('\n').filter(|line| line.starts_with("## ")).map(str::trim_end);
+    if !sections.eq(HEADINGS) {
+        return Err(format!("Use these headings in order:\n{}", HEADINGS.join("\n")));
+    }
+    let mut remaining = draft.body_md.trim_start();
+    for (i, header) in HEADINGS.iter().enumerate() {
+        let Some(body) = remaining.strip_prefix(header).and_then(|part| part.strip_prefix('\n')) else {
+            return Err("Start the body with the required sections.".into());
+        };
+        let end = HEADINGS.get(i + 1).and_then(|next| body.find(&format!("\n{next}"))).map_or(body.len(), |at| at + 1);
+        let section = body[..end].trim();
+        if section.is_empty() {
+            return Err(format!("Fill in {header}."));
+        }
+        if matches!(i, 1 | 2) && !section.starts_with("1. ") {
+            return Err(format!("Start the numbered list under {header} with 1."));
+        }
+        remaining = &body[end..];
+    }
+    let count = draft.triggers.keywords.len() + draft.triggers.regex.len() + draft.triggers.error_codes.len();
+    if !(1..=24).contains(&count) || draft.triggers.keywords.iter().chain(&draft.triggers.regex)
+        .chain(&draft.triggers.error_codes).any(|s| s.trim().is_empty() || s.len() > 160) {
+        return Err("Supply 1–24 nonempty triggers of up to 160 bytes each.".into());
+    }
+    let _ = compiled(&serde_json::to_string(&draft.triggers).expect("triggers serialize"))
+        .ok_or("Invalid playbook regular expression.")?;
+    Ok(())
+}
+
+struct Compiled {
+    triggers: Triggers,
+    patterns: Vec<Regex>,
+}
+
+fn compiled(json: &str) -> Option<Arc<Compiled>> {
+    static CACHE: Mutex<BTreeMap<String, Arc<Compiled>>> = Mutex::new(BTreeMap::new());
+    let mut cache = CACHE.lock().ok()?;
+    if let Some(value) = cache.get(json) {
+        return Some(value.clone());
+    }
+    let triggers = serde_json::from_str(json).ok()?;
+    let patterns = patterns(&triggers).ok()?;
+    let value = Arc::new(Compiled { triggers, patterns });
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(json.to_owned(), value.clone());
+    Some(value)
+}
+
+fn score(row: &Playbook, text: &str, lower: &str, error_tags: &[String]) -> usize {
+    let Some(value) = compiled(&row.triggers_json) else { return 0 };
+    let keywords = value.triggers.keywords.iter().filter(|s| lower.contains(&s.to_lowercase())).count();
+    let regex = value.patterns.iter().filter(|pattern| pattern.is_match(text)).count();
+    let errors = value.triggers.error_codes.iter().filter(|code| {
+        error_tags.iter().any(|tag| tag.eq_ignore_ascii_case(code))
+            || lower.contains(&code.to_ascii_lowercase())
+            || code.split_once("http:").and_then(|(_, rest)| rest.split_once(':'))
+                .is_some_and(|(status, domain)| lower.contains(domain) && lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == status))
+    }).count();
+    keywords + 2 * regex + 4 * errors
+}
+
+pub(crate) fn match_turn(db: &Connection, bot: &str, task: &str, error_tags: &[String]) -> rusqlite::Result<String> {
+    match_at(db, bot, task, error_tags, crate::history::now())
+}
+
+fn match_at(db: &Connection, bot: &str, task: &str, error_tags: &[String], now: i64) -> rusqlite::Result<String> {
+    let lower = task.to_lowercase();
+    let mut rows = rows(db, bot, true, true)?;
+    rows.dedup_by(|later, first| later.slug == first.slug);
+    let mut ranked: Vec<_> = rows.into_iter().filter_map(|row| {
+        let hits = score(&row, task, &lower, error_tags);
+        (hits > 0).then_some((hits, row))
+    }).collect();
+    ranked.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| y.priority.cmp(&x.priority)).then_with(|| x.slug.cmp(&y.slug)));
+    let mut prefix = String::new();
+    let mut selected = 0;
+    for (_, row) in ranked {
+        let block = row.render(now);
+        if prefix.len() + block.len() <= MAX_INJECTION {
+            prefix.push_str(&block);
+            selected += 1;
+            if selected == 2 { break; }
+        }
+    }
+    Ok(prefix)
+}
+
+pub(crate) fn stale_status(db: &Connection, bot: &str, now: i64) -> rusqlite::Result<String> {
+    let mut rows = rows(db, bot, true, true)?;
+    rows.dedup_by(|later, first| later.slug == first.slug);
+    Ok(rows.into_iter().filter(|row| row.stale(now)).map(|row| {
+        format!("Stale playbook: {} (last verified {})", row.slug, row.date())
+    }).collect::<Vec<_>>().join("\n"))
+}
+
+fn save(db: &Connection, bot: &str, draft: &Draft, seed: bool) -> rusqlite::Result<()> {
+    let conflict = if seed { "DO NOTHING" } else {
+        "DO UPDATE SET title=excluded.title,triggers_json=excluded.triggers_json,priority=excluded.priority,
+         body_md=excluded.body_md,verified_at_ms=0,stale_after_d=excluded.stale_after_d,enabled=1,version=version+1"
+    };
+    db.execute(&format!(
+        "INSERT INTO bot_playbooks(bot_id,slug,title,triggers_json,priority,body_md,verified_at_ms,stale_after_d)
+         VALUES (?1,?2,?3,?4,?5,?6,0,?7) ON CONFLICT(bot_id,slug) {conflict}"
+    ), params![bot, draft.slug, draft.title, serde_json::to_string(&draft.triggers).expect("triggers serialize"),
+               draft.priority, draft.body_md, draft.stale_after_d])?;
+    Ok(())
+}
+
+pub(super) fn command(ctx: &Ctx<'_>, actor: Option<&Bot>, scope: &str, command: Command) -> rusqlite::Result<Result<String, String>> {
+    let read = matches!(command, Command::List | Command::Show(_));
+    if !read && actor.is_some_and(|bot| if scope == "*" { !bot.main } else { scope != bot.id }) {
+        return Ok(Err("Only the main bot or person can write fleet playbooks. Other writes require the owning bot or person.".into()));
+    }
+    Ok(match command {
+        Command::List => {
+            let rows = rows(ctx.db, scope, true, false)?;
+            Ok(rows.iter().map(|row| format!("{} · {} · {} · v{} · {}", row.bot_id, row.slug, row.title, row.version,
+                if !row.enabled { "disabled" } else if row.stale(ctx.now) { "stale" } else { "verified" }))
+                .collect::<Vec<_>>().join("\n"))
+        }
+        Command::Show(slug) => {
+            let result = rows(ctx.db, scope, true, false)?.into_iter().find(|row| row.slug == slug);
+            result.map(|row| serde_json::to_string_pretty(&row).expect("playbook serializes"))
+                .ok_or_else(|| "No playbook with that slug.".into())
+        }
+        Command::Upsert(draft) => match validate(&draft) {
+            Ok(()) => {
+                save(ctx.db, scope, &draft, false)?;
+                Ok(format!("Saved {}. Verify it after a successful run.", draft.slug))
+            }
+            Err(error) => Err(error),
+        },
+        Command::Verify(ref slug) | Command::Disable(ref slug) => {
+            let sql = if matches!(command, Command::Verify(_)) {
+                "UPDATE bot_playbooks SET verified_at_ms=?3 WHERE bot_id=?1 AND slug=?2 AND enabled"
+            } else {
+                "UPDATE bot_playbooks SET enabled=0 WHERE bot_id=?1 AND slug=?2 AND ?3 IS NOT NULL"
+            };
+            if ctx.db.execute(sql, params![scope, slug, ctx.now])? == 0 {
+                Err("No eligible playbook with that slug in this scope.".into())
+            } else {
+                Ok(format!("Updated {slug}."))
+            }
+        }
+        Command::Seed => {
+            for draft in seeds() {
+                if let Err(error) = validate(&draft) { return Ok(Err(error)); }
+                save(ctx.db, scope, &draft, true)?;
+            }
+            Ok("Seeded three playbooks. Verify each after a successful run.".into())
+        }
+    })
+}
+
+/// Use just the original peer payload, not the wrapper's generic instructions, to select a playbook.
+pub(super) fn for_outbox(db: &Connection, bot: &str, outbox: i64) -> rusqlite::Result<String> {
+    let payload: Option<(String, Option<String>)> = db.query_row(
+        "SELECT m.text, o.playbook_retry_error FROM bot_outbox o JOIN bot_messages m ON m.id=o.message
+         WHERE o.id=?1 AND o.cause='message' AND m.kind IN ('ask','handoff')",
+        [outbox], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    match payload {
+        Some((text, error)) => {
+            let tags: Vec<_> = error.into_iter().collect();
+            let text = if let Some(error) = tags.first() { format!("{text}\n{error}") } else { text };
+            match_turn(db, bot, &text, &tags)
+        }
+        None => Ok(String::new()),
+    }
+}
+
+pub(crate) fn prepend(prompt: &mut String, prefix: &str, overhead: usize) {
+    if !prefix.is_empty() && prompt.len() + prefix.len() + overhead <= crate::core::MAX_TASK_BYTES {
+        prompt.insert_str(0, prefix);
+    }
+}
+
+fn seeds() -> [Draft; 3] {
+    [
+        Draft {
+            slug: "runstage-render-clip".into(),
+            title: "RunStage clip render".into(),
+            triggers: Triggers {
+                keywords: vec!["runstage".into(), "render a clip".into()],
+                error_codes: vec!["http:401:runstage.dev".into()],
+                ..Triggers::default()
+            },
+            priority: 80, stale_after_d: 14,
+            body_md: include_str!("playbook-seeds/runstage-render-clip.md").into(),
+        },
+        Draft {
+            slug: "operator-browser-box-auth".into(),
+            title: "Operator Browser Box authentication".into(),
+            triggers: Triggers { keywords: vec!["browser box auth".into(), "browser box sign-in".into()],
+                regex: vec!["(?i)browser box.{0,60}(login|sign.?in|auth)".into()], ..Triggers::default() },
+            priority: 60, stale_after_d: 14,
+            body_md: include_str!("playbook-seeds/operator-browser-box-auth.md").into(),
+        },
+        Draft {
+            slug: "comms-apex-credential-lookup".into(),
+            title: "Comms/Apex credential lookup".into(),
+            triggers: Triggers { regex: vec!["(?i)(apex.{0,60}(credential|password|login)|(?:credential|password|login).{0,60}apex)".into()],
+                ..Triggers::default() },
+            priority: 60, stale_after_d: 14,
+            body_md: include_str!("playbook-seeds/comms-apex-credential-lookup.md").into(),
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bots::{testing, write};
+
+    #[test]
+    fn guidance_seed_and_match() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "RunStage"]);
+        let main = testing::bot(&history, "Jarvis");
+        let bot = testing::bot(&history, "RunStage");
+        write(&history, |ctx| {
+            assert!(command(ctx, Some(&bot), "*", Command::Seed)?.is_err());
+            for _ in 0..2 {
+                command(ctx, Some(&main), "*", Command::Seed)?.unwrap();
+            }
+            assert_eq!(rows(ctx.db, "*", false, false)?.len(), 3);
+            let slug = "runstage-render-clip";
+            command(ctx, Some(&main), "*", Command::Verify(slug.into()))?.unwrap();
+            let start = std::time::Instant::now();
+            let matched = match_at(ctx.db, &bot.id, "RunStage director", &["http:401:runstage.dev".into()], ctx.now)?;
+            let elapsed = start.elapsed();
+            assert!(matched.starts_with("[Matched Playbook: runstage-render-clip | verified "), "{matched}");
+            assert!(elapsed.as_micros() < 1_000, "{elapsed:?}");
+            assert!(!matched.contains("STALE PLAYBOOK"));
+            let stale = match_at(ctx.db, &bot.id, "RunStage director", &[], ctx.now + 15 * DAY)?;
+            assert!(stale.contains("[STALE PLAYBOOK — last verified"));
+            assert!(stale_status(ctx.db, &bot.id, ctx.now + 15 * DAY)?.contains(slug));
+            assert!(match_at(ctx.db, &bot.id, "Sort this grocery list", &[], ctx.now)?.is_empty());
+            command(ctx, Some(&main), "*", Command::Disable(slug.into()))?.unwrap();
+            command(ctx, Some(&main), "*", Command::Seed)?.unwrap();
+            assert!(match_at(ctx.db, &bot.id, "RunStage director", &[], ctx.now)?.is_empty());
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn guidance_peer_retry_matches_the_original_payload_and_error() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "RunStage"]);
+        let sender = testing::bot(&history, "Jarvis");
+        let receiver = testing::bot(&history, "RunStage");
+        write(&history, |ctx| {
+            command(ctx, Some(&sender), "*", Command::Seed)?.unwrap();
+            super::super::rules::send(ctx, &sender, None, super::super::rules::Kind::Ask, "RunStage",
+                "Please check this failed request.", "command")?.unwrap();
+            let id: i64 = ctx.db.query_row("SELECT id FROM bot_outbox WHERE cause='message'", [], |row| row.get(0))?;
+            assert!(for_outbox(ctx.db, &receiver.id, id)?.is_empty());
+            ctx.db.execute("UPDATE bot_outbox SET playbook_retry_error='HTTP 401 from runstage.dev' WHERE id=?1", [id])?;
+            let text = for_outbox(ctx.db, &receiver.id, id)?;
+            assert!(text.starts_with("[Matched Playbook: runstage-render-clip | unverified]"));
+            assert!(text.contains("[STALE PLAYBOOK — last verified never"));
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn guidance_match_budget_and_upsert() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        write(&history, |ctx| {
+            for i in 0..4 {
+                let mut draft = seeds().into_iter().next().unwrap();
+                draft.slug = format!("render-{i}");
+                if i < 2 {
+                    draft.body_md.push_str(&"x".repeat(MAX_BODY - draft.body_md.len()));
+                } else {
+                    draft.body_md = format!("{}\n- Account\n{}\n1. Check account\n{}\n1. Run\n{}\n- Recheck account",
+                        HEADINGS[0], HEADINGS[1], HEADINGS[2], HEADINGS[3]);
+                }
+                let draft: Draft = serde_json::from_str(&serde_json::to_string(&draft).unwrap()).unwrap();
+                command(ctx, Some(&bot), &bot.id, Command::Upsert(draft))?.unwrap();
+            }
+            let matched = match_at(ctx.db, &bot.id, "render a clip", &[], ctx.now)?;
+            assert!(matched.len() <= MAX_INJECTION);
+            assert_eq!(matched.matches("[Matched Playbook:").count(), 2);
+            assert!(!matched.contains("render-1"));
+            assert!(matched.contains("render-2"));
+            assert!(!matched.contains("render-3"));
+            let mut bad = seeds().into_iter().next().unwrap();
+            bad.body_md.push_str(&"x".repeat(3072));
+            assert!(command(ctx, Some(&bot), &bot.id, Command::Upsert(bad))?.is_err());
+            Ok(())
+        }).unwrap();
+    }
+}

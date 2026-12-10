@@ -23,6 +23,7 @@ percent-encoding = "2"
 png = "0.18.1"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+regex = "1"
 ring = "0.17"
 roxmltree = "0.21"
 rusqlite = { version = "0.39", features = ["bundled", "fallible_uint"] }

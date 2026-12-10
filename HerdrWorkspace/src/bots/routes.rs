@@ -32,6 +32,7 @@ const PAGE: usize = 200;
 
 pub(crate) fn routes() -> Router<Workspace> {
     Router::new()
+        .route("/api/bot-guidance", axum::routing::post(super::desk::person_guidance))
         .route("/api/bots", get(list).post(sync))
         .route("/api/bots/settings", get(settings).post(set_settings))
         .route("/api/bots/history", get(history))

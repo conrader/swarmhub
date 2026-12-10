@@ -1679,6 +1679,7 @@ async fn launch_agent(
     if body.expected_reviewed_role && settings.reviewed_role.is_none() {
         return Err(ApiError::Conflict(bot_agent_settings::ROLE_UNAVAILABLE));
     }
+    let autonomy = settings.effective_autonomy();
     let reviewed = settings.reviewed_role;
     if let Some(role) = &reviewed {
         if !review_every_tool || auto_mode || !hello.supports_reviewed_role()
@@ -1712,7 +1713,7 @@ async fn launch_agent(
         return Err(Failure::Input("This bot requires approval before each tool call. Choose a template that supports per-tool approval.").into());
     }
     // No awaits between checking the saved revision and recording the launch.
-    let instructions = if let Some(own) = own_instructions {
+    let mut instructions = if let Some(own) = own_instructions {
         own
     } else if let Some((id, revision)) = body.profile_id.zip(body.instructions_revision) {
         w.history.saved_instructions(id, revision)?.ok_or(ApiError::Conflict(
@@ -1721,6 +1722,9 @@ async fn launch_agent(
     } else {
         first_instructions.to_owned()
     };
+    if owner.is_some() && autonomy == bot_agent_settings::Autonomy::Full {
+        instructions = instructions.replace(command_reviewer::OPERATIONAL_APPROVAL.trim(), "");
+    }
     let folder = core::bot_workspace(body.workspace_id.as_deref(), &body.name)
         .map_err(|_| Failure::Input("Could not prepare this bot’s private workspace folder."))?;
     let carry = match (&bot_note, &folder) {
@@ -1760,17 +1764,34 @@ async fn launch_agent(
         bots::launch_dynamic_note(&w, &body.name)?
     };
     // A warm agent reads the same words around its first message. Check now that a message still fits.
-    let message = warm::first_message_with_dynamic(
+    let turn = first_task.as_deref().unwrap_or(&task);
+    let playbook = if !body.warm
+        && let Some(bot) = owner.as_deref()
+    {
+        bots::playbooks::match_turn(&*w.history.db()?, bot, &body.task, &[]).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let matched = format!("{playbook}{turn}");
+    let build_message = |turn: &str| warm::first_message_with_dynamic(
         if body.warm {
             "A first message."
         } else {
-            first_task.as_deref().unwrap_or(&task)
+            turn
         },
         &instructions,
         &hints,
         dynamic_note.as_deref(),
         false,
-    )?;
+    );
+    let base = build_message(turn)?;
+    let message = if playbook.is_empty() {
+        base
+    } else {
+        build_message(&matched).ok().filter(|message| {
+            !base.contains(bots::notes::STANDING_LEAD) || message.contains(bots::notes::STANDING_LEAD)
+        }).unwrap_or(base)
+    };
     let (message, shown) = if body.warm {
         (message, person_profile::Shown::default())
     } else {
@@ -2379,7 +2400,13 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     let text = stage_message(&w, &agent, &hello.core.id, &body.text, &files).await?;
     core::validate_task(&text)?;
     let on_outbox_turn = steering_bot_outbox_turn(&w.history, key, &hello.core.id, &agent)?;
-    let prompt = steer_runtime_text(&text, on_outbox_turn);
+    let mut prompt = steer_runtime_text(&text, on_outbox_turn);
+    if let Ok(db) = w.history.db()
+        && let Ok(bots::Who::Bot(bot)) = bots::of_launch(&db, key)
+        && let Ok(playbook) = bots::playbooks::match_turn(&db, &bot.id, &body.text, &[])
+    {
+        bots::playbooks::prepend(&mut prompt, &playbook, 0);
+    }
     let masked = secret_mask::mask(&body.text);
     if let Some(role) = reviewed {
         let _turn = task_turn(&w, &address, created).await;

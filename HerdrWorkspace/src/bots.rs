@@ -37,6 +37,7 @@ pub(crate) mod memory;
 pub(crate) mod missions;
 pub(crate) mod mcp;
 pub(crate) mod notes;
+pub(crate) mod playbooks;
 pub(crate) mod plans;
 pub(crate) mod quota_fallback;
 pub(crate) mod retired;
@@ -842,12 +843,12 @@ pub(crate) fn launch_note_for(
     let Some(bot) = of_agent(&db, agent)? else {
         return Ok(None);
     };
-    let auto = crate::bot_agent_settings::for_bot(&db, &bot.id)?.effective_autonomy();
+    let policy = crate::bot_agent_settings::EffectivePolicy::load(&db, &bot.id)?;
     let note = notes::standing(
         &bot,
         &command(),
         w.fleet_authority().configured().is_ok(),
-        auto,
+        policy,
         connected_ais,
     );
     Ok(Some((bot.id.clone(), note)))
@@ -890,7 +891,9 @@ pub(crate) fn autonomy_changed(
         if one(ctx.db, bot)?.is_some() {
             rules::post(
                 ctx,
-                rules::Post { bot, text: &notes::autonomy_changed(level), cause: "notice", deferred: true, ..rules::Post::default() },
+                rules::Post { bot, text: &notes::autonomy_changed(crate::bot_agent_settings::EffectivePolicy {
+                    autonomy: level, ..crate::bot_agent_settings::EffectivePolicy::load(ctx.db, bot)?
+                }), cause: "notice", deferred: true, ..rules::Post::default() },
             )?;
         }
         Ok(())

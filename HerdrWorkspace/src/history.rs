@@ -1281,6 +1281,8 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-whatsapp-integration.sql"),
         include_str!("migrate-helper-review-choice.sql"),
         include_str!("migrate-ai-accounts.sql"),
+        include_str!("migrate-bot-permissions.sql"),
+        include_str!("migrate-playbooks.sql"),
     ]
 }
 
@@ -1459,6 +1461,24 @@ pub(crate) fn migrate(
             } else {
                 db.execute_batch(script)?;
             }
+        } else if matches!(target, 139 | 140) {
+            // A historical migration may be replayed and reset user_version while keeping newer columns.
+            let mut sql = String::new();
+            for line in script.lines() {
+                if let Some((table, definition)) = line.strip_prefix("ALTER TABLE ")
+                    .and_then(|line| line.split_once(" ADD COLUMN "))
+                {
+                    let column = definition.split_whitespace().next().ok_or("Missing guidance column name.")?;
+                    let exists = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+                        params![table, column], |row| row.get::<_, bool>(0),
+                    )?;
+                    if exists { continue; }
+                }
+                sql.push_str(line);
+                sql.push('\n');
+            }
+            db.execute_batch(&sql)?;
         } else {
             db.execute_batch(script)?;
         }

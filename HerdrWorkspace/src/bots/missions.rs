@@ -1294,8 +1294,9 @@ pub(crate) fn standing(db: &rusqlite::Connection, bot: &Bot) -> rusqlite::Result
 
 /// Human-readable summary of a bot's mission, for MCP `mission_status`.
 pub(crate) fn status_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> {
+    let stale = super::playbooks::stale_status(ctx.db, &bot.id, ctx.now)?;
     let Some(mission) = latest(ctx.db, &bot.id, ctx.now)? else {
-        return Ok("This bot has no mission.".into());
+        return Ok(if stale.is_empty() { "This bot has no mission.".into() } else { format!("This bot has no mission.\n{stale}") });
     };
     let mut lines = vec![format!(
         "Mission #{} · state: {}{} · cycle {} · every {} · next cycle {}",
@@ -1306,6 +1307,7 @@ pub(crate) fn status_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> 
         every(mission.interval_seconds),
         notes::clock(mission.next_ms, ctx.zone)
     )];
+    if !stale.is_empty() { lines.push(stale); }
     lines.push(format!("Objective: {}", mission.objective));
     if let Some(budget) = mission.daily_budget_usd {
         lines.push(format!("Daily budget: ${:.2} of ${budget:.2} spent today", mission.spent_today_usd));
