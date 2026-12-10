@@ -18,6 +18,13 @@ const RECENT_LIMIT: i64 = 32;
 pub(crate) const PROACTIVE_CONTEXT_CEILING_TOKENS: i64 = 150_000;
 /// Proactive ceiling on idle context rotation threshold.
 pub(crate) const PROACTIVE_IDLE_CONTEXT_CEILING_TOKENS: i64 = 130_000;
+const LARGE_WINDOW_MIN_TOKENS: i64 = 900_000;
+const LARGE_WINDOW_FALLBACK_TOKENS: i64 = 1_000_000;
+const LARGE_WINDOW_CONTEXT_TOKENS: i64 = 350_000;
+const LARGE_WINDOW_IDLE_CONTEXT_TOKENS: i64 = 200_000;
+const LARGE_WINDOW_IDLE_MS: i64 = 900_000;
+pub(crate) const POST_REPLY_GRACE_MS: i64 = 600_000;
+
 /// Age threshold (20 minutes) after which stale `session_active_task` rows for ended or idle
 /// launches are cleaned up automatically.
 pub(crate) const STALE_ACTIVE_TASK_MS: i64 = 20 * 60 * 1_000;
@@ -73,14 +80,23 @@ fn due(
     set: &Settings,
     now: i64,
 ) -> rusqlite::Result<Option<Bot>> {
-    if !ready(agent) {
+    if !ready(agent) || set.auto_rotate_context_tokens == 0 {
         return Ok(None);
     }
-    let Some(tokens) = db.query_row("SELECT json_extract(session_usage,'$.context_tokens') FROM journal j
-        WHERE launch_key=?1 AND core_id=?2 AND address=?3 AND created_ms=?4 AND json_valid(session_usage)
-          AND NOT EXISTS(SELECT 1 FROM bot_context_rotations WHERE launch=j.id)",
-        params![key, core, agent.address, agent.created_ms], |r| r.get::<_,Option<i64>>(0)).optional()?.flatten()
-    else { return Ok(None); };
+    let Some((Some(tokens), window, model)) = db
+        .query_row(
+            "SELECT json_extract(session_usage,'$.context_tokens'),
+                    json_extract(session_usage,'$.window_tokens'),
+                    json_extract(session_usage,'$.model') FROM journal j
+             WHERE launch_key=?1 AND core_id=?2 AND address=?3 AND created_ms=?4 AND json_valid(session_usage)
+               AND NOT EXISTS(SELECT 1 FROM bot_context_rotations WHERE launch=j.id)",
+            params![key, core, agent.address, agent.created_ms],
+            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
     let Who::Bot(bot) = super::of_launch(db, key)? else {
         return Ok(None);
     };
@@ -88,20 +104,59 @@ fn due(
         return Ok(None);
     }
     let per_bot = crate::bot_agent_settings::for_bot(db, &bot.id)?;
-    let idle_cutoff =
-        now.saturating_sub((set.auto_rotate_idle_seconds as i64).saturating_mul(1000));
-    let context_limit = per_bot
-        .context_rotation_tokens
-        .map_or_else(|| effective_context_limit(set), |n| n.min(PROACTIVE_CONTEXT_CEILING_TOKENS));
-    let idle_context_limit =
-        effective_idle_context_limit(set).min(context_limit.saturating_mul(9) / 10);
-    if tokens < context_limit
-        && !(tokens >= idle_context_limit
-            && agent
-                .status_ms
-                .is_some_and(|ms| ms > 0 && ms <= idle_cutoff))
-    {
+    if per_bot.context_rotation_tokens == Some(0) {
         return Ok(None);
+    }
+    let window = window.filter(|&tokens| tokens > 0);
+    let large_window = window.map_or_else(
+        || {
+            let template = agent.template.as_deref().unwrap_or(&bot.template);
+            let template = template.to_ascii_lowercase();
+            let runtime = template.strip_prefix("swarmhub-").unwrap_or(&template);
+            matches!(runtime, "antigravity" | "gemini")
+                || model.as_deref().is_some_and(|model| {
+                    let model = model.to_ascii_lowercase();
+                    model.contains("gemini-4") || model.contains("gemini 4")
+                        || model.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == "1m")
+                })
+        },
+        |window| window >= LARGE_WINDOW_MIN_TOKENS,
+    );
+    let emergency_window = window.or(large_window.then_some(LARGE_WINDOW_FALLBACK_TOKENS));
+    let emergency = emergency_window.is_some_and(|window| {
+        let percent = if large_window { 80 } else { 90 };
+        tokens >= ((i128::from(window) * percent + 99) / 100) as i64
+    });
+
+    if !emergency {
+        let idle_ms = agent.status_ms.filter(|&ms| ms > 0).map(|ms| now.saturating_sub(ms));
+        if idle_ms.is_some_and(|ms| ms < POST_REPLY_GRACE_MS) {
+            return Ok(None);
+        }
+        let (default_context_limit, idle_limit, idle_after_ms) = if large_window {
+            (
+                (set.auto_rotate_context_tokens as i64).max(LARGE_WINDOW_CONTEXT_TOKENS),
+                (set.auto_rotate_idle_context_tokens as i64).max(LARGE_WINDOW_IDLE_CONTEXT_TOKENS),
+                LARGE_WINDOW_IDLE_MS,
+            )
+        } else {
+            (
+                effective_context_limit(set),
+                effective_idle_context_limit(set),
+                (set.auto_rotate_idle_seconds as i64).saturating_mul(1000),
+            )
+        };
+        let context_limit = per_bot.context_rotation_tokens.map_or(default_context_limit, |limit| {
+            if large_window { limit } else { limit.min(PROACTIVE_CONTEXT_CEILING_TOKENS) }
+        });
+        let idle_limit = idle_limit.min(context_limit.saturating_mul(9) / 10);
+        let idle_due = set.auto_rotate_idle_context_tokens != 0
+            && set.auto_rotate_idle_seconds != 0
+            && tokens >= idle_limit
+            && idle_ms.is_some_and(|ms| ms >= idle_after_ms);
+        if tokens < context_limit && !idle_due {
+            return Ok(None);
+        }
     }
     // Pending outbox rows wait for the rotated fresh session; only active typing blocks rollover.
     let busy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM helpers h JOIN journal j ON j.id=h.launch
@@ -669,13 +724,13 @@ mod tests {
             "name": "infra-infra",
             "state": "live",
             "status": {"state": "idle", "app": "antigravity", "msg": ""},
-            "status_ms": now_ms,
+            "status_ms": now_ms - POST_REPLY_GRACE_MS,
             "labels": {"swarmhub.launch": k_idle}
         }))
         .unwrap();
         assert!(due(&db, "core", &idle_terminal, &k_idle, &high, now_ms).unwrap().is_some());
 
-        // 130k triggers when idle past auto_rotate_idle_seconds, but not when freshly idle.
+        // 130k triggers only once the configured idle interval has elapsed.
         db.execute(
             "UPDATE journal SET session_usage=?1 WHERE launch_key=?2",
             params![r#"{"context_tokens":130000,"total_tokens":400000}"#, k_idle],
@@ -717,6 +772,76 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cleanup_stale_active_tasks(&db, &live_working, now_ms).unwrap(), 0);
+    }
+
+    #[test]
+    fn large_window_rotation_with_legacy_settings() {
+        let legacy = Settings {
+            auto_rotate_context_tokens: 100_000,
+            auto_rotate_idle_context_tokens: 90_000,
+            auto_rotate_idle_seconds: 7_200,
+            ..Settings::default()
+        };
+        let (_dir, history) = super::super::testing::journal(&["Infra"]);
+        let key = super::super::testing::session(&history, "Infra", "t1");
+        let db = history.db().unwrap();
+        legacy.save(&db).unwrap();
+        let settings = Settings::load(&db).unwrap();
+        db.execute("UPDATE bots SET template='swarmhub-antigravity'", []).unwrap();
+        let now = 100_000_000;
+        let mut agent: Terminal = serde_json::from_value(serde_json::json!({
+            "address": "t1", "created_ms": 42, "name": "infra",
+            "state": "live", "status": {"state": "done", "app": "antigravity", "msg": ""}
+        })).unwrap();
+
+        for (tokens, idle_seconds, expected) in [
+            (143_000, 9, false),
+            (143_000, 1_200, false),
+            (199_999, 1_200, false),
+            (220_000, 899, false),
+            (220_000, 1_200, true),
+            (360_000, 120, false),
+            (360_000, 601, true),
+            (799_999, 9, false),
+            (800_000, 9, true),
+        ] {
+            agent.status_ms = Some(now - idle_seconds * 1000);
+            let usage = serde_json::json!({"context_tokens": tokens, "window_tokens": null});
+            db.execute("UPDATE journal SET session_usage=?1 WHERE launch_key=?2", params![usage.to_string(), key]).unwrap();
+            assert_eq!(due(&db, "core", &agent, &key, &settings, now).unwrap().is_some(), expected,
+                "tokens={tokens}, idle_seconds={idle_seconds}");
+        }
+
+        let disabled = Settings { auto_rotate_context_tokens: 0, ..settings };
+        assert!(due(&db, "core", &agent, &key, &disabled, now).unwrap().is_none());
+    }
+
+    #[test]
+    fn reported_small_window_keeps_standard_limits_and_has_its_own_emergency_cap() {
+        let (_dir, history) = super::super::testing::journal(&["Infra"]);
+        let key = super::super::testing::session(&history, "Infra", "t1");
+        let db = history.db().unwrap();
+        let settings = Settings::default();
+        let now = 100_000_000;
+        let mut agent: Terminal = serde_json::from_value(serde_json::json!({
+            "address": "t1", "created_ms": 42, "name": "infra", "template": "swarmhub-codex",
+            "state": "live", "status": {"state": "done", "app": "codex", "msg": ""}
+        })).unwrap();
+
+        for (tokens, idle_seconds, expected) in [
+            (99_999, 601, false),
+            (100_000, 599, false),
+            (100_000, 601, true),
+            (90_000, 7_200, true),
+            (427_499, 9, false),
+            (427_500, 9, true),
+        ] {
+            agent.status_ms = Some(now - idle_seconds * 1000);
+            let usage = serde_json::json!({"context_tokens": tokens, "window_tokens": 475_000});
+            db.execute("UPDATE journal SET session_usage=?1 WHERE launch_key=?2", params![usage.to_string(), key]).unwrap();
+            assert_eq!(due(&db, "core", &agent, &key, &settings, now).unwrap().is_some(), expected,
+                "tokens={tokens}, idle_seconds={idle_seconds}");
+        }
     }
 
     #[test]
@@ -768,8 +893,9 @@ mod tests {
         set_tokens(49_999);
         assert!(due(&db, "core", &make_terminal(now_ms), &k_jarvis, &set, now_ms).unwrap().is_none());
 
-        // At 50,000 freshly idle: triggers immediately via per-bot override even though workspace default is 100k.
+        // At 50,000, the per-bot override applies once the reply grace has elapsed.
         set_tokens(50_000);
-        assert!(due(&db, "core", &make_terminal(now_ms), &k_jarvis, &set, now_ms).unwrap().is_some());
+        assert!(due(&db, "core", &make_terminal(now_ms), &k_jarvis, &set, now_ms).unwrap().is_none());
+        assert!(due(&db, "core", &make_terminal(now_ms - POST_REPLY_GRACE_MS), &k_jarvis, &set, now_ms).unwrap().is_some());
     }
 }

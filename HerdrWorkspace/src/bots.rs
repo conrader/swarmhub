@@ -166,9 +166,9 @@ impl Default for Settings {
 
 /// The lowest and highest value each number may be set to.
 pub(crate) const BOUNDS: [(&str, u64, u64); 16] = [
-    ("auto_rotate_context_tokens", 1, 100_000_000),
-    ("auto_rotate_idle_context_tokens", 1, 100_000_000),
-    ("auto_rotate_idle_seconds", 1, 31_536_000),
+    ("auto_rotate_context_tokens", 0, 100_000_000),
+    ("auto_rotate_idle_context_tokens", 0, 100_000_000),
+    ("auto_rotate_idle_seconds", 0, 31_536_000),
     ("stuck_waiting_goal_seconds", 1, 31_536_000),
     ("ask_seconds", 30, 86_400),
     ("handoff_accept_seconds", 30, 86_400),

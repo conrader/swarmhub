@@ -84,7 +84,7 @@ async fn awake_below_context_limit_keeps_session() {
 
 #[tokio::test]
 async fn idle_at_context_limit_rotates_once_with_handoff() {
-    let f = Fixture::new(100_000, "idle", history::now());
+    let f = Fixture::new(100_000, "idle", history::now() - rotation::POST_REPLY_GRACE_MS);
     f.rotate().await;
     f.rotate().await;
     f.assert_rotations(1);
@@ -92,7 +92,7 @@ async fn idle_at_context_limit_rotates_once_with_handoff() {
 
 #[tokio::test]
 async fn failed_rotation_records_only_failure_notice() {
-    let f = Fixture::new(100_000, "idle", history::now());
+    let f = Fixture::new(100_000, "idle", history::now() - rotation::POST_REPLY_GRACE_MS);
     f.core.reject_next_kill("kill_failed");
     let agent: Terminal = serde_json::from_value(f.agent.clone()).unwrap();
     assert!(rotation::rotate_if_due(&f.w, "core", &agent).await.is_err());
@@ -133,8 +133,8 @@ async fn idle_ttl_rotates_at_lower_context_limit() {
 }
 
 #[tokio::test]
-async fn busy_pending_outbox_rotates_at_100k_turn_boundary_before_delivering() {
-    let f = Fixture::new(100_000, "done", history::now());
+async fn busy_pending_outbox_rotates_at_100k_after_grace_before_delivering() {
+    let f = Fixture::new(100_000, "done", history::now() - rotation::POST_REPLY_GRACE_MS);
     let now = history::now();
     let outbox_id: i64 = f
         .w
@@ -176,7 +176,7 @@ async fn busy_pending_outbox_rotates_at_100k_turn_boundary_before_delivering() {
 
 #[tokio::test]
 async fn typing_outbox_defers_rotation_until_pending() {
-    let f = Fixture::new(110_000, "done", history::now());
+    let f = Fixture::new(110_000, "done", history::now() - rotation::POST_REPLY_GRACE_MS);
     let now = history::now();
     let outbox_id: i64 = f
         .w
@@ -207,7 +207,7 @@ async fn typing_outbox_defers_rotation_until_pending() {
 
 #[tokio::test]
 async fn rotation_handoff_strips_swarmhub_boilerplate_and_caps_size() {
-    let f = Fixture::new(100_000, "done", history::now());
+    let f = Fixture::new(100_000, "done", history::now() - rotation::POST_REPLY_GRACE_MS);
     let key = f.agent["labels"]["swarmhub.launch"].as_str().unwrap();
     let standing: String = (0..60)
         .map(|i| format!("- Standing SwarmHub rule {i} duplicated into every launch.\n"))
