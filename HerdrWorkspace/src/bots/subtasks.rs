@@ -1329,7 +1329,7 @@ mod tests {
     #[test]
     fn parallel_dag_dispatches_independent_subtasks_and_respects_dependencies() {
         let (_scratch, history) = testing::journal(&[]);
-        let lead = register_with_template(&history, "Lead", "swarmhub-claude", "sonnet");
+        let lead = register_with_template(&history, "Lead", "swarmhub-claude", "haiku");
         let infra = register_with_template(&history, "Infra", "swarmhub-codex", "gpt-5");
         let qa = register_with_template(&history, "QA", "swarmhub-antigravity", "");
         let set = Settings::default();
@@ -1424,7 +1424,7 @@ mod tests {
     #[test]
     fn careful_autonomy_requires_plan_approval_before_dispatching_specialists() {
         let (_scratch, history) = testing::journal(&[]);
-        let lead = register_with_template(&history, "Lead", "swarmhub-claude", "sonnet");
+        let lead = register_with_template(&history, "Lead", "swarmhub-claude", "haiku");
         let _infra = register_with_template(&history, "Infra", "swarmhub-codex", "gpt-5");
         let set = Settings::default();
         // Set Lead bot autonomy to Careful ("Asks first").
@@ -1470,7 +1470,7 @@ mod tests {
     fn mutating_subtask_enforces_evidence_contract_distinct_provider_review_and_bounded_revisions() {
         let (_scratch, history) = testing::journal(&[]);
         let lead = register_with_template(&history, "Lead", "swarmhub-antigravity", "");
-        let coder = register_with_template(&history, "Coder", "swarmhub-claude", "sonnet");
+        let coder = register_with_template(&history, "Coder", "swarmhub-claude", "haiku");
         let reviewer = register_with_template(&history, "Reviewer", "swarmhub-codex", "gpt-5");
         let set = Settings::default();
 
@@ -1606,7 +1606,7 @@ mod tests {
     fn review_timeout_escalates_and_never_auto_approves() {
         let (_scratch, history) = testing::journal(&[]);
         let lead = register_with_template(&history, "Lead", "swarmhub-antigravity", "");
-        let coder = register_with_template(&history, "Coder", "swarmhub-claude", "sonnet");
+        let coder = register_with_template(&history, "Coder", "swarmhub-claude", "haiku");
         let _reviewer = register_with_template(&history, "Reviewer", "swarmhub-codex", "gpt-5");
         let set = Settings::default();
         testing::at(&history, T0, &set, |ctx| {

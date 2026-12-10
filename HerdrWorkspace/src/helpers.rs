@@ -1149,7 +1149,7 @@ fn antigravity_default_model(
 }
 
 /// Applies Hydrogen default routing for Antigravity `easy`/`medium` policy tiers when no explicit per-bot
-/// override is in effect, while preserving explicit overrides and rejecting banned Carbon models via `fit()`.
+/// override is in effect, while preserving explicit overrides and rejecting banned models via `fit()`.
 fn apply_antigravity_difficulty_default(
     tier: &Tier,
     difficulty: Difficulty,
@@ -1270,11 +1270,9 @@ fn on_demand_candidates(
         candidates.push(choice.clone());
     }
     let pick_for_template = |template: &core::Template, wanted_model: Option<&str>| -> Option<Tier> {
-        let is_agy = matches!(
-            catalog.model_target(template),
-            Some(crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity))
-        );
-        let model = if is_agy {
+        use crate::runtimes::{ModelAgent, ModelTarget};
+        let target = catalog.model_target(template);
+        let model = if matches!(target, Some(ModelTarget::Builtin(ModelAgent::Antigravity))) {
             antigravity_default_model(difficulty, &template.name, templates, catalog, discovered).to_owned()
         } else {
             wanted_model
@@ -1286,7 +1284,13 @@ fn on_demand_candidates(
                         .models(template)
                         .and_then(|(_, models)| models.first().map(|m| m.id.clone()))
                 })
-                .unwrap_or_else(|| "default".to_owned())
+                .unwrap_or_else(|| {
+                    if matches!(target, Some(ModelTarget::Builtin(ModelAgent::Claude))) {
+                        crate::runtimes::CLAUDE_DEFAULT_MODEL.to_owned()
+                    } else {
+                        "default".to_owned()
+                    }
+                })
         };
         let candidate = Tier {
             template: template.name.clone(),
@@ -1332,12 +1336,7 @@ fn normalize_provider(raw: &str) -> Option<String> {
     })
 }
 
-/// Default Anthropic model for Antigravity cross-AI `--review` passes (lean Sonnet tier).
-const ANTIGRAVITY_REVIEW_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5-medium";
-
-/// Infers the underlying AI vendor for an Antigravity CLI model ID or display name so cross-AI
-/// review checks compare real model vendors (e.g. Gemini Neon = google vs Claude Sonnet 5.5 = anthropic).
-/// Returns `None` (fail-closed) for unrecognized explicit model IDs.
+/// Infers the underlying AI vendor for an Antigravity CLI model ID or display name.
 fn antigravity_model_provider(model: &str) -> Option<String> {
     let lower = model.trim().to_ascii_lowercase();
     if lower.is_empty() || lower == "@provider-default" {
@@ -1474,8 +1473,7 @@ fn is_antigravity_claude(
         && antigravity_model_provider(&tier.model).as_deref() == Some("anthropic")
 }
 
-/// Resolves a candidate `--review` tier to a safe non-Opus tier (downgrading Antigravity Opus to
-/// `claude-sonnet-5-5-medium` and Claude Code Opus to `sonnet`, refusing any other Opus model).
+/// Resolves a candidate `--review` tier, substituting Haiku for Claude Code Opus.
 fn safe_review_candidate(
     tier: &Tier,
     templates: &[core::Template],
@@ -1501,13 +1499,9 @@ fn safe_review_candidate(
             .find(|t| t.name == tier.template)
             .and_then(|t| catalog.model_target(t));
         match target {
-            Some(crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity)) => Tier {
-                template: tier.template.clone(),
-                model: ANTIGRAVITY_REVIEW_ANTHROPIC_MODEL.into(),
-            },
             Some(crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Claude)) => Tier {
                 template: tier.template.clone(),
-                model: "sonnet".into(),
+                model: crate::runtimes::CLAUDE_DEFAULT_MODEL.into(),
             },
             _ => return None,
         }
@@ -2769,10 +2763,10 @@ mod tests {
         let mut set = crate::bots::Settings::load(&db).unwrap();
         set.fallback_models = vec![
             crate::bots::FallbackModel { template: "swarmhub-codex".into(), model: "gpt-6.2-sol".into() },
-            crate::bots::FallbackModel { template: "swarmhub-claude".into(), model: "sonnet".into() },
+            crate::bots::FallbackModel { template: "swarmhub-claude".into(), model: "haiku".into() },
         ];
         set.save(&db).unwrap();
-        assert_eq!(tier(&db), Tier { template: "swarmhub-claude".into(), model: "sonnet".into() });
+        assert_eq!(tier(&db), Tier { template: "swarmhub-claude".into(), model: "haiku".into() });
         // A policy's tier out of quota gives way to its next tier.
         let policy = Policy::on_demand_default(Tier { template: "swarmhub-claude".into(), model: "opus".into() });
         assert_eq!(*with_quota(&db, &codex_tier, &policy, &templates, &catalog), Tier { template: "swarmhub-claude".into(), model: "opus".into() });
@@ -2899,7 +2893,7 @@ mod tests {
         let agy_opus = Tier { template: "swarmhub-antigravity".into(), model: "claude-opus-5-5-high".into() };
         let codex_sol = Tier { template: "swarmhub-codex".into(), model: "gpt-6.2-sol".into() };
 
-        // Neon (google) author picks Antigravity Sonnet 5.5 (anthropic) ahead of Codex/Sol.
+        // A Google author uses Codex when the Anthropic tier is banned.
         assert_eq!(
             review_tier(
                 Some("google"),
@@ -2909,10 +2903,10 @@ mod tests {
                 &[],
                 false
             ),
-            Some(agy_sonnet.clone())
+            Some(codex_sol.clone())
         );
 
-        // When only Antigravity Opus 5.5 is in the allowed list, --review routes it to Sonnet 5.5 Medium.
+        // Antigravity Opus is also skipped during review selection.
         assert_eq!(
             review_tier(
                 Some("google"),
@@ -2922,7 +2916,7 @@ mod tests {
                 &[],
                 false
             ),
-            Some(agy_sonnet.clone())
+            Some(codex_sol.clone())
         );
 
         // Antigravity Claude (anthropic) author skips Sonnet/Opus and picks a non-anthropic reviewer.
@@ -3803,7 +3797,6 @@ mod tests {
         let templates = [agy, codex, claude, opencode];
 
         let agy_neon = Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-high".into() };
-        let agy_sonnet = Tier { template: "swarmhub-antigravity".into(), model: "claude-sonnet-5-5-medium".into() };
         let agy_opus = Tier { template: "swarmhub-antigravity".into(), model: "claude-opus-5-5-high".into() };
         let claude_opus = Tier { template: "swarmhub-claude".into(), model: "opus".into() };
         let opencode_opus = Tier { template: "swarmhub-opencode".into(), model: "anthropic/claude-opus-5-5".into() };
@@ -3813,10 +3806,10 @@ mod tests {
             "gemini-4-neon-medium".to_owned(),
         ];
 
-        // Claude Code Opus downgrades to sonnet; OpenCode Opus is refused; Antigravity Opus downgrades to sonnet.
+        // Claude Code Opus downgrades to Haiku. OpenCode and Antigravity Opus are skipped.
         assert_eq!(
             review_tier_with_guard(Some("google"), &[claude_opus], &templates, &catalog, &[], false, false, None),
-            Some(Tier { template: "swarmhub-claude".into(), model: "sonnet".into() })
+            Some(Tier { template: "swarmhub-claude".into(), model: "haiku".into() })
         );
         assert_eq!(
             review_tier_with_guard(Some("google"), &[opencode_opus], &templates, &catalog, &[], false, false, None),
@@ -3824,7 +3817,7 @@ mod tests {
         );
         assert_eq!(
             review_tier_with_guard(Some("google"), &[agy_opus.clone()], &templates, &catalog, &[], false, false, None),
-            Some(agy_sonnet.clone())
+            None
         );
 
         // When AG Claude weekly >= 80% (ag_claude_tight = true):
@@ -3832,7 +3825,7 @@ mod tests {
         assert_eq!(
             review_tier_with_guard(
                 Some("google"),
-                &[agy_neon.clone(), agy_sonnet.clone(), codex_gpt5.clone()],
+                &[agy_neon.clone(), agy_opus.clone(), codex_gpt5.clone()],
                 &templates,
                 &catalog,
                 &[],
@@ -3847,7 +3840,7 @@ mod tests {
         assert_eq!(
             review_tier_with_guard(
                 Some("openai"),
-                &[agy_sonnet.clone(), codex_gpt5.clone()],
+                &[agy_opus.clone(), codex_gpt5.clone()],
                 &templates,
                 &catalog,
                 &[],
@@ -3860,7 +3853,7 @@ mod tests {
         assert_eq!(
             review_tier_with_guard(
                 Some("openai"),
-                &[agy_sonnet.clone()],
+                &[agy_opus.clone()],
                 &templates,
                 &catalog,
                 &[],
@@ -3874,7 +3867,7 @@ mod tests {
         assert_eq!(
             review_tier_with_guard(
                 Some("google"),
-                &[agy_neon.clone(), agy_sonnet.clone(), codex_gpt5.clone()],
+                &[agy_neon.clone(), agy_opus.clone(), codex_gpt5.clone()],
                 &templates,
                 &catalog,
                 &[("Codex".into(), 999)],
@@ -3887,7 +3880,7 @@ mod tests {
         assert_eq!(
             review_tier_with_guard(
                 Some("google"),
-                &[agy_neon.clone(), agy_sonnet.clone()],
+                &[agy_neon.clone(), agy_opus.clone()],
                 &templates,
                 &catalog,
                 &[],
@@ -3907,7 +3900,7 @@ mod tests {
         assert_eq!(
             review_tier_with_guard(
                 Some("google"),
-                &[agy_neon, agy_sonnet, codex_gpt5.clone()],
+                &[agy_neon, agy_opus, codex_gpt5.clone()],
                 &templates,
                 &catalog,
                 &out_ag_claude,
@@ -3999,10 +3992,6 @@ mod tests {
             template: "swarmhub-antigravity".into(),
             model: "claude-opus-5-5-high".into(),
         };
-        let agy_sonnet = Tier {
-            template: "swarmhub-antigravity".into(),
-            model: "claude-sonnet-5-5-medium".into(),
-        };
         let opencode_opus = Tier {
             template: "swarmhub-opencode".into(),
             model: "anthropic/claude-opus-5-5".into(),
@@ -4029,7 +4018,7 @@ mod tests {
             Some(pinned_neon.clone())
         );
 
-        // (b) Opus or banned review tier in policy.review is downgraded or rejected/fallen back safely.
+        // (b) An unavailable pinned review tier gives way to an eligible cross-provider tier.
         assert_eq!(
             review_tier_with_policy(
                 Some(&agy_opus),
@@ -4042,7 +4031,7 @@ mod tests {
                 false,
                 None,
             ),
-            Some(agy_sonnet)
+            Some(codex_gpt5.clone())
         );
         assert_eq!(
             review_tier_with_policy(
@@ -4154,8 +4143,8 @@ mod tests {
             "stop_unanswered_hard_after_seconds": 3600,
             "difficulties": {
                 "easy": {"template": "codex", "model": "gpt-5.4"},
-                "medium": {"template": "claude", "model": "claude-sonnet-4-6"},
-                "hard": {"template": "claude", "model": "claude-sonnet-4-6"},
+                "medium": {"template": "claude", "model": "haiku"},
+                "hard": {"template": "claude", "model": "haiku"},
             },
         }))
         .unwrap();
@@ -4201,7 +4190,7 @@ mod tests {
             let launch: i64 = db
                 .query_row(
                     "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,launch_template,launch_runtime)
-                     VALUES('coder-key','core','t2',2,'coder-t1','task','sent','implement feature',2,'claude','{\"model\":\"claude-sonnet-4-6\"}')
+                     VALUES('coder-key','core','t2',2,'coder-t1','task','sent','implement feature',2,'claude','{\"model\":\"haiku\"}')
                      RETURNING id",
                     [],
                     |r| r.get(0),
@@ -4209,7 +4198,7 @@ mod tests {
                 .unwrap();
             db.execute(
                 "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review,chain_review_base)
-                 VALUES(?1,?2,'coder','medium','claude','claude-sonnet-4-6',0,'main')",
+                 VALUES(?1,?2,'coder','medium','claude','haiku',0,'main')",
                 rusqlite::params![launch, parent_key],
             )
             .unwrap();

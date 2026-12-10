@@ -33,13 +33,21 @@ pub(crate) fn retired_name(name: &str) -> bool {
 }
 
 /// Reason a banned model ID is refused.
-pub(crate) const BANNED_MODEL_REASON: &str = "gemini-4-carbon-* models are banned and cannot be selected.";
+pub(crate) const BANNED_MODEL_REASON: &str =
+    "Claude Sonnet and gemini-4-carbon-* models are banned and cannot be selected.";
 
-/// Whether a model ID is explicitly banned fleet-wide (banned model family: `gemini-4-carbon-*`).
+/// An explicit default keeps workspace launches independent of Claude Code's default alias.
+pub(crate) const CLAUDE_DEFAULT_MODEL: &str = "haiku";
+
+/// Whether a model ID is explicitly banned fleet-wide.
 pub(crate) fn is_banned_model(id: &str) -> bool {
     let lower = id.trim().to_ascii_lowercase();
     let bare = lower.rsplit('/').next().unwrap_or(&lower);
+    let mut parts = bare.split(|c: char| !c.is_ascii_alphanumeric());
+    let first = parts.next();
     bare.starts_with("gemini-4-carbon")
+        || matches!(first, Some("sonnet" | "opusplan"))
+        || bare.contains("claude") && parts.any(|part| part == "sonnet")
 }
 const BETA_NOTE: &str = "Gemini is in beta: a reply arrives all at once, it asks for permission in its terminal and not in the chat, and a model change applies the next time it starts.";
 
@@ -106,7 +114,7 @@ impl ModelAgent {
 
     pub fn add_model_arg(self, args: &mut Vec<OsString>) -> Result<(), &'static str> {
         let Some(value) = env::var_os(MODEL_ENV).filter(|value| !value.is_empty()) else {
-            return Ok(());
+            return self.add_default_model_arg(args);
         };
         let id = value
             .to_str()
@@ -121,7 +129,43 @@ impl ModelAgent {
         if !supported {
             return Err("The selected model requires a template without fixed agent arguments.");
         }
+        let id = if matches!(self, Self::Claude) && id.split('[').next().is_some_and(|alias| alias.eq_ignore_ascii_case("default")) {
+            CLAUDE_DEFAULT_MODEL
+        } else {
+            id
+        };
         args.extend(["--model".into(), id.into()]);
+        Ok(())
+    }
+
+    fn add_default_model_arg(self, args: &mut Vec<OsString>) -> Result<(), &'static str> {
+        let mut has_model = false;
+        let mut remaining = args.iter().map(|arg| arg.to_str().unwrap_or_default());
+        while let Some(arg) = remaining.next() {
+            if arg == "--" {
+                break;
+            }
+            let (flag, inline) = arg.split_once('=').map_or((arg, None), |(flag, id)| (flag, Some(id)));
+            if matches!(flag, "--model" | "--fallback-model")
+                || flag == "-m" && matches!(self, Self::OpenCode | Self::Gemini | Self::Antigravity)
+            {
+                let id = inline.or_else(|| remaining.next()).unwrap_or_default();
+                for model in id.split(',').map(str::trim) {
+                    if is_banned_model(model) {
+                        return Err(BANNED_MODEL_REASON);
+                    }
+                    if matches!(self, Self::Claude)
+                        && model.split('[').next().is_some_and(|alias| alias.eq_ignore_ascii_case("default"))
+                    {
+                        return Err("Use an explicit Claude model instead of the default alias.");
+                    }
+                }
+                has_model |= flag == "--model";
+            }
+        }
+        if matches!(self, Self::Claude) && !has_model {
+            args.splice(..0, ["--model".into(), CLAUDE_DEFAULT_MODEL.into()]);
+        }
         Ok(())
     }
 
@@ -553,9 +597,9 @@ impl Entry {
     }
 }
 
-/// Provider family for a resolved model ID. Bare aliases carry no evidence.
+/// Provider family for an observed model ID, including historical launches. Bare aliases carry no evidence.
 pub(crate) fn observed_provider_family(agent: ModelAgent, id: &str) -> Option<&'static str> {
-    if !agent.accepts(id) {
+    if !valid_model_id(id) {
         return None;
     }
     match agent {
@@ -867,15 +911,41 @@ mod tests {
     }
 
     #[test]
-    fn banned_carbon_models_are_rejected_across_validation() {
+    fn fixed_claude_args_reject_sonnet_and_pin_unspecified_models() {
+        let claude = super::ModelAgent::Claude;
+        for args in [
+            vec!["--model", "sonnet"],
+            vec!["--model=claude-3-7-sonnet-20250219"],
+            vec!["--model", "opus", "--fallback-model", "haiku,sonnet"],
+        ] {
+            let mut args = args.into_iter().map(Into::into).collect();
+            assert_eq!(claude.add_default_model_arg(&mut args), Err(super::BANNED_MODEL_REASON));
+        }
+        let mut args = vec!["--permission-mode".into(), "default".into()];
+        claude.add_default_model_arg(&mut args).unwrap();
+        assert_eq!(args, ["--model", "haiku", "--permission-mode", "default"]);
+        let mut args = vec!["--model=opus".into()];
+        claude.add_default_model_arg(&mut args).unwrap();
+        assert_eq!(args, ["--model=opus"]);
+    }
+
+    #[test]
+    fn banned_models_are_rejected_across_validation() {
         use super::{ModelAgent, ModelTarget, is_banned_model};
         for banned in [
             "gemini-4-carbon-low",
             "gemini-4-carbon-medium",
             "GEMINI-4-CARBON-HIGH",
             "google/gemini-4-carbon-low",
+            "SoNnEt",
+            "sonnet[1m]",
+            "opusplan[1m]",
+            "claude-sonnet-5-5-medium",
+            "anthropic/claude-sonnet-4-6",
+            "anthropic.claude-3-7-sonnet-20250219-v1:0",
         ] {
             assert!(is_banned_model(banned), "{banned}");
+            assert!(!ModelAgent::Claude.accepts(banned), "{banned}");
             assert!(!ModelAgent::Antigravity.accepts(banned), "{banned}");
             assert!(!ModelAgent::OpenCode.accepts(banned), "{banned}");
             assert!(!ModelTarget::Environment.accepts(banned), "{banned}");

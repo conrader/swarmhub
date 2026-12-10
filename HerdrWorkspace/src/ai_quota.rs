@@ -41,8 +41,7 @@ pub(crate) struct Quota {
     pub primary: Option<Window>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary: Option<Window>,
-    /// Claude: the account buys extra usage past its windows (`hasExtraUsageEnabled`), so a full window
-    /// does not stop its agents.
+    /// Whether the account can continue past a full window using Codex credits or Claude extra usage.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extra_usage: bool,
     pub updated_ms: i64,
@@ -81,6 +80,19 @@ fn merge_codex(current: Option<&Quota>, account_id: Option<&str>, snapshot: &Val
     }
     if let Some(plan) = snapshot["planType"].as_str().filter(|plan| *plan != "unknown") {
         quota.plan = Some(plan.to_owned());
+        heard = true;
+    }
+    let credits = &snapshot["credits"];
+    let spend_control_reached = credits["spendControlReached"].as_bool() == Some(true)
+        || snapshot["spendControlReached"].as_bool() == Some(true);
+    if let Some(credits) = credits.as_object() {
+        quota.extra_usage = !spend_control_reached
+            && ["unlimited", "hasCredits"].iter().any(|key| {
+                credits.get(*key).and_then(Value::as_bool) == Some(true)
+            });
+        heard = true;
+    } else if spend_control_reached {
+        quota.extra_usage = false;
         heard = true;
     }
     if !heard {
@@ -499,8 +511,9 @@ pub(crate) fn antigravity_claude_tight(db: &Connection, now_ms: i64) -> rusqlite
 /// marks it out.
 const CLAUDE_STALE_MS: i64 = 7 * 24 * 3_600_000;
 
-/// The providers out by their saved readings, and until when (ms). Any full Codex reading counts, as it always
-/// has. Claude counts only when every Claude account read on this server is full and none buys extra usage: one
+/// The providers out by their saved readings, and until when (ms). A full Codex reading counts if that
+/// account cannot spend credits. Claude counts only when every Claude account read on this server is full
+/// and none buys extra usage: one
 /// account used up leaves the others' bots and helpers on Claude, and its window then resets first.
 /// Other names ("Antigravity Gemini") are listed as they are and match no program.
 pub(crate) fn exhausted(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(String, i64)>> {
@@ -512,14 +525,14 @@ pub(crate) fn exhausted(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(S
     let mut out = Vec::new();
     let mut claude: Option<Option<i64>> = None;
     for quota in &readings {
-        let until = full_until(quota, now_ms);
+        let until = if quota.extra_usage { None } else { full_until(quota, now_ms) };
         if quota.provider == "Claude" {
             if now_ms - quota.updated_ms > CLAUDE_STALE_MS {
                 continue;
             }
             let both = claude.unwrap_or(Some(i64::MAX));
             claude = Some(match (both, until) {
-                (Some(earliest), Some(until)) if !quota.extra_usage => Some(earliest.min(until)),
+                (Some(earliest), Some(until)) => Some(earliest.min(until)),
                 _ => None,
             });
         } else if let Some(until) = until {
@@ -595,6 +608,31 @@ mod tests {
         let db = history.db().unwrap();
         assert_eq!(exhausted(&db, 1_000_000).unwrap(), [("Codex".to_owned(), 2_000_000)]);
         assert!(exhausted(&db, 2_000_000).unwrap().is_empty(), "the window has reset");
+    }
+
+    #[test]
+    fn codex_credits_keep_a_full_account_available_until_used_or_spend_controlled() {
+        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let launch = crate::bots::testing::session(&history, "Agent", "t1");
+        let save = |limits: Value| {
+            save_codex(history.file(), &launch, &json!({"accountId":"A","rateLimits":limits})).unwrap();
+        };
+        let db = history.db().unwrap();
+        let out = || exhausted(&db, 1_000_000).unwrap();
+        save(json!({
+            "primary":{"usedPercent":100,"resetsAt":2_000},
+            "credits":{"hasCredits":true,"unlimited":false,"balance":"12.50"}
+        }));
+        assert!(out().is_empty());
+        assert_eq!(readings(&db, "core").unwrap()[0].primary.as_ref().unwrap().used_percent, 100);
+        save(json!({"primary":{"usedPercent":100},"credits":null}));
+        assert!(out().is_empty(), "a sparse update keeps the credit state");
+        save(json!({"credits":{"hasCredits":false,"unlimited":false,"balance":"0"}}));
+        assert_eq!(out(), [("Codex".to_owned(), 2_000_000)]);
+        save(json!({"credits":{"hasCredits":false,"unlimited":true}}));
+        assert!(out().is_empty());
+        save(json!({"credits":{"hasCredits":true,"unlimited":true,"spendControlReached":true}}));
+        assert_eq!(out(), [("Codex".to_owned(), 2_000_000)]);
     }
 
     #[test]

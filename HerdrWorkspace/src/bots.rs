@@ -667,7 +667,9 @@ pub(crate) fn register(
     if crate::runtimes::retired_name(&template) && before.as_ref().is_none_or(|b| b.template != template) {
         return Ok(Err(Refused::Invalid(crate::runtimes::GEMINI_RETIRED.into())));
     }
-    if crate::runtimes::is_banned_model(&model) && before.as_ref().is_none_or(|b| b.model != model) {
+    if crate::runtimes::is_banned_model(&model)
+        && before.as_ref().is_none_or(|b| b.model != model || b.template != template)
+    {
         return Ok(Err(Refused::Invalid(crate::runtimes::BANNED_MODEL_REASON.into())));
     }
     // A registration can restore a removed ID or come from an older app that
@@ -1491,13 +1493,14 @@ mod tests {
     }
 
     #[test]
-    fn settings_load_filters_legacy_banned_carbon_models_while_writes_reject_them() {
+    fn settings_load_filters_legacy_banned_models_while_writes_reject_them() {
         let (_scratch, history) = testing::journal(&[]);
         let db = history.db().unwrap();
         let legacy = Settings {
             timezone: "Europe/Warsaw".into(),
             default_models: [
                 ("antigravity".into(), "gemini-4-carbon-medium".into()),
+                ("claude".into(), "sonnet".into()),
                 ("codex".into(), "gpt-6.2-sol".into()),
             ]
             .into(),
@@ -1505,6 +1508,10 @@ mod tests {
                 FallbackModel {
                     template: "swarmhub-antigravity".into(),
                     model: "gemini-4-carbon-low".into(),
+                },
+                FallbackModel {
+                    template: "swarmhub-opencode".into(),
+                    model: "anthropic/claude-sonnet-4-6".into(),
                 },
                 FallbackModel {
                     template: "swarmhub-codex".into(),
@@ -1519,6 +1526,7 @@ mod tests {
         let loaded = Settings::load(&db).unwrap();
         assert_eq!(loaded.timezone, "Europe/Warsaw");
         assert!(!loaded.default_models.contains_key("antigravity"));
+        assert!(!loaded.default_models.contains_key("claude"));
         assert_eq!(loaded.default_models.get("codex").map(String::as_str), Some("gpt-6.2-sol"));
         assert_eq!(loaded.fallback_models.len(), 1);
         assert_eq!(loaded.fallback_models[0].template, "swarmhub-codex");

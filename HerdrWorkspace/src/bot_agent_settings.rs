@@ -1098,7 +1098,7 @@ mod tests {
 
         let after = parse_json(client.get(&url).send().await.unwrap()).await;
         assert_eq!(after["context_rotation_tokens"], serde_json::Value::Null);
-        let tier = json!({"template": "claude", "model": "sonnet"});
+        let tier = json!({"template": "claude", "model": "haiku"});
         assert_eq!(initial["supports_review_choice"], true);
         assert!(initial["review_choice"].is_null());
         let res = post_json(&client, &url, json!({"review_choice": tier, "existing_agents": ["builder"]})).await;
@@ -1107,7 +1107,7 @@ mod tests {
         assert_eq!(saved["review_choice"], tier);
         assert_eq!(saved["supports_review_choice"], true);
         assert_eq!(for_bot(&history.db().unwrap(), &bot_id).unwrap().review_choice,
-            Some(Tier { template: "claude".into(), model: "sonnet".into() }));
+            Some(Tier { template: "claude".into(), model: "haiku".into() }));
 
         let policy_url = "http://localhost/api/helper-policy";
         let initial_policy = parse_json(client.get(policy_url).send().await.unwrap()).await;
@@ -1121,7 +1121,7 @@ mod tests {
         for (invalid, message) in [
             (json!({"template": "claude", "model": "anthropic/claude-opus-5-5"}), "Claude Opus"),
             (json!({"template": "claude", "model": "google/gemini-4-carbon-test"}), "banned"),
-            (json!({"template": "missing", "model": "sonnet"}), "template"),
+            (json!({"template": "missing", "model": "haiku"}), "template"),
         ] {
             let res = post_json(&client, &url, json!({"review_choice": invalid})).await;
             assert_eq!(res.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
