@@ -1284,6 +1284,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-permissions.sql"),
         include_str!("migrate-playbooks.sql"),
         include_str!("migrate-circuit-breaker.sql"),
+        include_str!("migrate-circuit-breaker-incremental.sql"),
     ]
 }
 
@@ -2101,14 +2102,14 @@ mod tests {
     }
 
     #[test]
-    fn migrations_add_circuit_breaker_at_141() {
+    fn migrations_add_circuit_breaker_and_incremental_state() {
         let db = Connection::open_in_memory().unwrap();
         for script in migrations().iter().take(140) {
             db.execute_batch(script).unwrap();
         }
         migrate(&db, None).unwrap();
         migrate(&db, None).unwrap();
-        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 141);
+        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 142);
         db.execute("INSERT INTO bot_work_breaker(work_id,updated_ms) VALUES(1,100)", []).unwrap();
         let state: (i64, String, String, i64, i64, String) = db.query_row(
             "SELECT hop_count,distinct_bots_json,pair_trips_json,block_replies,artifact_count,breaker_state
@@ -2118,6 +2119,52 @@ mod tests {
         assert_eq!(state, (0, "[]".into(), "{}".into(), 0, 0, "closed".into()));
         let rows: i64 = db.query_row("SELECT count(*) FROM bot_circuit_breaker_shadow_log", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn migrations_backfill_breaker_hops_and_preserve_existing_state() {
+        let db = Connection::open_in_memory().unwrap();
+        for script in migrations().iter().take(141) {
+            db.execute_batch(script).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO bot_work(id,started_by,owner,origin,chain,started_ms)
+             VALUES(1,'a','a','none','[]',0), (2,'a','a','none','[]',0);
+             INSERT INTO bot_messages(work,kind,sender,receiver,text,state,sent_ms) VALUES
+               (1,'ask','a','b','check','open',1), (1,'handoff','b','a','check','open',2),
+               (1,'ask','a','b','check','open',3), (1,'ask','b','a','check','open',4),
+               (1,'ask','a','b','check','open',5), (1,'tell','c','a','FYI','open',6),
+               (2,'ask','a','c','check','open',7);
+             INSERT INTO bot_work_breaker(work_id,block_replies,artifact_count,breaker_state,shadow_tripped_reason,updated_ms)
+             VALUES(1,2,1,'shadow_tripped','repeated_block',8);"
+        ).unwrap();
+        migrate(&db, None).unwrap();
+
+        let state = db.query_row(
+            "SELECT hop_count,distinct_bots_json,pair_trips_json,recent_hops_json,
+                    block_replies,artifact_count,shadow_tripped_reason,updated_ms
+             FROM bot_work_breaker WHERE work_id=1",
+            [],
+            |r| Ok((
+                r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?, r.get::<_, i64>(7)?,
+            )),
+        ).unwrap();
+        assert_eq!(state, (5, r#"["a","b"]"#.into(), r#"{"[\"a\",\"b\"]":2}"#.into(),
+            "[5,4,3,2]".into(), 2, 1, "repeated_block".into(), 8));
+        let directions = db.query_row(
+            "SELECT forward,reverse FROM bot_work_breaker_pairs WHERE work_id=1",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        ).unwrap();
+        assert_eq!(directions, (3, 2));
+        let unobserved: i64 = db.query_row(
+            "SELECT hop_count FROM bot_work_breaker WHERE work_id=2",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(unobserved, 1);
     }
 
     #[test]

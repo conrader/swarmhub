@@ -105,14 +105,12 @@ pub(crate) fn asking(level: Autonomy) -> &'static str {
          - Ask the person and wait for their yes only before: deleting data that cannot be made again or restored (documents, databases, backups, repos, mail), sending something out of this server to other people (email, posts, messages), spending money, or deploying to production. Ask once, with what you recommend, and keep working. Their yes — or an explicit yes relayed by the main bot — authorizes that exact action.\n\
          - When the person tells you not to ask about a kind of action, that is their yes for it from then on: do not ask about it again.\n\
          - Work nobody asked you for (something you noticed, something a note from SwarmHub tells you): look into it when looking only reads, then report what you found and what you recommend. Start changing it only with the person's yes.\n",
-        Autonomy::Full => "- The person chose that you do not ask for permission. Do what they ask of you, to the end. Deleting, sending, spending and deploying that the task calls for are yours to decide and to do. After fixing a blocker, resume the task, verify the result and report back.\n\
-         - Say in your report what you did that cannot be undone. Stop and ask only when you would have to guess what the person wants. Never do what the person told you not to do. This replaces general consent notes, except hard brakes and tool approval gates.\n\
-         - Work nobody asked you for (something you noticed, something a note from SwarmHub tells you): look into it, fix what is clearly broken and within your job, and report what you did.\n",
+        Autonomy::Full => "- Execute routine authorized work within Effective Permissions without asking. Wait for the person's decision before acting on any configured hard brake. Tool approval gates still apply. After fixing a blocker, resume the authorized task, verify the result and report back.\n",
     }
 }
 
 /// The standing operational approvals (`Resources/OperationalApprovals.txt`), for the levels that still ask:
-/// what routine operations need no question. A bot that does not ask at all needs no list of exceptions.
+/// what routine operations need no question. Full uses the compiled permissions directly.
 pub(crate) fn approvals(level: Autonomy) -> String {
     match level {
         Autonomy::Full => String::new(),
@@ -124,11 +122,7 @@ pub(crate) fn approvals(level: Autonomy) -> String {
 pub(crate) fn autonomy_changed(policy: impl Into<EffectivePolicy>) -> String {
     let policy = policy.into();
     let level = policy.autonomy;
-    let guidance = if level == Autonomy::Full {
-        "For authorized work, do not ask for permission. The compiled hard brakes and tool approval gates apply.\n".to_owned()
-    } else {
-        format!("{}{}", asking(level), approvals(level))
-    };
+    let guidance = format!("{}{}", asking(level), approvals(level));
     format!(
         "{SERVER_LEAD} The person changed how much you ask before you act. These replace the earlier notes about asking, from now on:\n{}{}(The person did not write this now.)",
         effective_permissions(&policy),
@@ -173,7 +167,7 @@ pub(crate) fn standing(
     let level = policy.autonomy;
     let full = level == Autonomy::Full;
     let consent = if full {
-        String::from("- Do authorized work to the end. After fixing a blocker, resume the authorized task, verify the result and report back. Report irreversible actions afterward. Tool approval gates still apply.\n")
+        asking(level).to_owned()
     } else {
         format!("{}{RULINGS}", approvals(level))
     };
@@ -608,6 +602,33 @@ mod tests {
     use crate::bots::testing;
 
     #[test]
+    fn full_mode_snapshot_requires_a_decision_before_irreversible_unique_data_loss() {
+        use crate::bot_agent_settings::HardBrake;
+
+        let (_scratch, history) = crate::bots::testing::journal(&["Infra"]);
+        let bot = crate::bots::testing::bot(&history, "Infra");
+        let policy = EffectivePolicy {
+            hard_brakes: vec![HardBrake::IrreversibleUniqueDataLoss],
+            ..Autonomy::Full.into()
+        };
+        let expected = [
+            "- Mode: Full",
+            "- Hard brakes requiring the person's decision: [irreversible_unique_data_loss].",
+            "- Execute routine authorized work within Effective Permissions without asking. Wait for the person's decision before acting on any configured hard brake. Tool approval gates still apply. After fixing a blocker, resume the authorized task, verify the result and report back.",
+        ];
+        for note in [
+            standing(&bot, "swarmhub-herdr", true, policy.clone(), &[]),
+            autonomy_changed(policy),
+        ] {
+            let lines: Vec<_> = note.lines().filter(|line| {
+                line.contains("Mode:") || line.contains("Hard brakes") ||
+                    line.contains("authorized work") || line.contains("irreversible")
+            }).collect();
+            assert_eq!(lines, expected);
+        }
+    }
+
+    #[test]
     fn checkin_guidance_mentions_jobs_that_notify() {
         let (_scratch, history) = testing::journal(&["Jarvis"]);
         let bot = testing::bot(&history, "Jarvis");
@@ -721,14 +742,6 @@ mod tests {
         for asks in [&note, &careful] {
             assert!(asks.contains("tells you not to ask about a kind of action"));
         }
-        // The person can turn asking off altogether, and back on. Then no note tells the bot to ask.
-        let full = standing(&all[1], "swarmhub-herdr", true, Autonomy::Full, &[]);
-        for said in ["Mode: Full", "Report irreversible actions afterward", "irreversible_unique_data_loss"] {
-            assert!(full.contains(said), "{said}");
-        }
-        assert!(!full.contains("wait for their yes") && !full.contains("you only offer") && !full.contains("Standing operational approvals"));
-        let told = autonomy_changed(Autonomy::Full);
-        assert!(told.starts_with("[From SwarmHub] The person changed how much you ask") && told.contains("do not ask for permission"));
         assert!(crate::core::validate_task(&note).is_ok());
         let main = standing(&all[0], "swarmhub-herdr", false, Autonomy::Balanced, &["Claude".into()]);
         assert!(main.contains("You are the main bot") && main.contains("never ask whether you may look") && main.contains("coordinate one owner"));
@@ -1029,7 +1042,6 @@ mod tests {
         let all = [testing::bot(&history, "Jarvis"), testing::bot(&history, "Infra")];
         let note = standing(&all[1], "swarmhub-herdr", true, Autonomy::Balanced, &[]);
         assert!(note.contains("Escalate at the limit."));
-        assert!(asking(Autonomy::Full).contains("a note from SwarmHub tells you"));
     }
 
     #[test]

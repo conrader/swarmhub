@@ -91,16 +91,23 @@ impl Playbook {
     }
 }
 
-fn rows(db: &Connection, bot: &str, include_fleet: bool, enabled_only: bool) -> rusqlite::Result<Vec<Playbook>> {
+fn rows(db: &Connection, bot: &str, include_fleet: bool) -> rusqlite::Result<Vec<Playbook>> {
     db.prepare_cached(
         "SELECT slug,title,triggers_json,priority,body_md,verified_at_ms,stale_after_d,enabled,version,bot_id
-         FROM bot_playbooks WHERE (bot_id=?1 OR (?2 AND bot_id='*')) AND (NOT ?3 OR enabled)
+         FROM bot_playbooks WHERE (bot_id=?1 OR (?2 AND bot_id='*'))
          ORDER BY slug, bot_id=?1 DESC",
-    )?.query_map(params![bot, include_fleet, enabled_only], |row| Ok(Playbook {
+    )?.query_map(params![bot, include_fleet], |row| Ok(Playbook {
         slug: row.get(0)?, title: row.get(1)?, triggers_json: row.get(2)?, priority: row.get(3)?,
         body_md: row.get(4)?, verified_at_ms: row.get(5)?, stale_after_d: row.get(6)?,
         enabled: row.get(7)?, version: row.get(8)?, bot_id: row.get(9)?,
     }))?.collect()
+}
+
+fn enabled_for_bot(db: &Connection, bot: &str) -> rusqlite::Result<Vec<Playbook>> {
+    let mut rows = rows(db, bot, true)?;
+    rows.dedup_by(|later, first| later.slug == first.slug);
+    rows.retain(|row| row.enabled);
+    Ok(rows)
 }
 
 fn valid_slug(slug: &str) -> bool {
@@ -191,9 +198,7 @@ pub(crate) fn match_turn(db: &Connection, bot: &str, task: &str, error_tags: &[S
 
 fn match_at(db: &Connection, bot: &str, task: &str, error_tags: &[String], now: i64) -> rusqlite::Result<String> {
     let lower = task.to_lowercase();
-    let mut rows = rows(db, bot, true, true)?;
-    rows.dedup_by(|later, first| later.slug == first.slug);
-    let mut ranked: Vec<_> = rows.into_iter().filter_map(|row| {
+    let mut ranked: Vec<_> = enabled_for_bot(db, bot)?.into_iter().filter_map(|row| {
         let hits = score(&row, task, &lower, error_tags);
         (hits > 0).then_some((hits, row))
     }).collect();
@@ -212,9 +217,7 @@ fn match_at(db: &Connection, bot: &str, task: &str, error_tags: &[String], now: 
 }
 
 pub(crate) fn stale_status(db: &Connection, bot: &str, now: i64) -> rusqlite::Result<String> {
-    let mut rows = rows(db, bot, true, true)?;
-    rows.dedup_by(|later, first| later.slug == first.slug);
-    Ok(rows.into_iter().filter(|row| row.stale(now)).map(|row| {
+    Ok(enabled_for_bot(db, bot)?.into_iter().filter(|row| row.stale(now)).map(|row| {
         format!("Stale playbook: {} (last verified {})", row.slug, row.date())
     }).collect::<Vec<_>>().join("\n"))
 }
@@ -239,13 +242,13 @@ pub(super) fn command(ctx: &Ctx<'_>, actor: Option<&Bot>, scope: &str, command: 
     }
     Ok(match command {
         Command::List => {
-            let rows = rows(ctx.db, scope, true, false)?;
+            let rows = rows(ctx.db, scope, true)?;
             Ok(rows.iter().map(|row| format!("{} · {} · {} · v{} · {}", row.bot_id, row.slug, row.title, row.version,
                 if !row.enabled { "disabled" } else if row.stale(ctx.now) { "stale" } else { "verified" }))
                 .collect::<Vec<_>>().join("\n"))
         }
         Command::Show(slug) => {
-            let result = rows(ctx.db, scope, true, false)?.into_iter().find(|row| row.slug == slug);
+            let result = rows(ctx.db, scope, true)?.into_iter().find(|row| row.slug == slug);
             result.map(|row| serde_json::to_string_pretty(&row).expect("playbook serializes"))
                 .ok_or_else(|| "No playbook with that slug.".into())
         }
@@ -339,6 +342,24 @@ mod tests {
     use crate::bots::{testing, write};
 
     #[test]
+    fn disabled_bot_playbook_shadows_enabled_fleet_playbook() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "RunStage"]);
+        let bot = testing::bot(&history, "RunStage");
+        write(&history, |ctx| {
+            let draft = seeds().into_iter().find(|draft| draft.slug == "runstage-render-clip").unwrap();
+            let task = "RunStage director";
+            save(ctx.db, "*", &draft, false)?;
+            assert!(!match_at(ctx.db, &bot.id, task, &[], ctx.now)?.is_empty());
+            save(ctx.db, &bot.id, &draft, false)?;
+            command(ctx, Some(&bot), &bot.id, Command::Disable(draft.slug.clone()))?.unwrap();
+            assert!(match_at(ctx.db, &bot.id, task, &[], ctx.now)?.is_empty());
+            assert!(stale_status(ctx.db, &bot.id, ctx.now)?.is_empty());
+            assert!(!match_at(ctx.db, "jarvis-id", task, &[], ctx.now)?.is_empty());
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
     fn guidance_seed_and_match() {
         let (_scratch, history) = testing::journal(&["Jarvis", "RunStage"]);
         let main = testing::bot(&history, "Jarvis");
@@ -348,7 +369,7 @@ mod tests {
             for _ in 0..2 {
                 command(ctx, Some(&main), "*", Command::Seed)?.unwrap();
             }
-            assert_eq!(rows(ctx.db, "*", false, false)?.len(), 3);
+            assert_eq!(rows(ctx.db, "*", false)?.len(), 3);
             let slug = "runstage-render-clip";
             command(ctx, Some(&main), "*", Command::Verify(slug.into()))?.unwrap();
             let start = std::time::Instant::now();

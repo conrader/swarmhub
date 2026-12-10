@@ -839,7 +839,7 @@ fn deliver(
         },
     )?;
     if matches!(kind, Kind::Ask | Kind::Handoff) {
-        super::circuit_breaker::sent(ctx.db, work.id, ctx.now);
+        super::circuit_breaker::sent(ctx.db, work.id, ctx.now, &sender.id, &receiver.id);
     }
     let text = match kind {
         Kind::Ask => format!(
@@ -1306,14 +1306,15 @@ impl WorkOutcome {
         let has = |phrases: &[&str]| phrases.iter().any(|phrase| lower.contains(phrase));
         let receipt = lower.lines().any(|line| line.trim_start().strip_prefix("verified:")
             .is_some_and(|evidence| !evidence.trim().is_empty()));
+        let verified = !declined && receipt && !has(&["blocked:", "not verified", "verification failed"]);
         let status = lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| matches!(part, "401" | "403"));
-        if status || has(&["authentication_required", "no access", "cannot retrieve", "please log in", "access denied"]) {
+        if (status && !verified) || has(&["authentication_required", "no access", "cannot retrieve", "please log in", "access denied"]) {
             Some(Self::BlockedAccess)
         } else if has(&["blocked_policy", "policy prevents", "waiting for approval", "approval required", "spend cap exceeded"]) {
             Some(Self::BlockedPolicy)
         } else if notes::blocks_work(text) || has(&["escalated_human", "escalated to the person", "needs your decision"]) {
             Some(Self::EscalatedHuman)
-        } else if !declined && receipt && !has(&["blocked:", "not verified", "verification failed"]) {
+        } else if verified {
             Some(if rescued { Self::RescuedCompleted } else { Self::CompletedVerified })
         } else {
             None
@@ -2992,7 +2993,19 @@ mod tests {
         assert_eq!(WorkOutcome::classify("Verified: ffprobe reports H.264 and 10 seconds", false, false), Some(CompletedVerified));
         assert_eq!(WorkOutcome::classify("Verified: API returned 200", false, true), Some(RescuedCompleted));
         assert_eq!(WorkOutcome::classify("I ran the task.", false, false), None);
-        assert_eq!(WorkOutcome::classify("Verified: returned HTTP 401", false, false), Some(BlockedAccess));
+        assert_eq!(WorkOutcome::classify("Verified: returned HTTP 401", false, false), Some(CompletedVerified));
+    }
+
+    #[test]
+    fn verification_receipt_takes_precedence_over_bare_http_status() {
+        use WorkOutcome::*;
+        assert_eq!(
+            WorkOutcome::classify("Verified: unauthorized request returned 403 as expected", false, false),
+            Some(CompletedVerified),
+        );
+        for blocked in ["Request returned 401", "Request returned 403", "Verified: verification failed with 403"] {
+            assert_eq!(WorkOutcome::classify(blocked, false, false), Some(BlockedAccess));
+        }
     }
 
     #[test]

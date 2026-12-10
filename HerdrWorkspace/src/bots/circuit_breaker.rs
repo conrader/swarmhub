@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
+const HOP_WINDOW_MS: i64 = 45 * MINUTE_MS;
+const HOP_RATE_LIMIT: usize = 4;
 const REJECTION: &str = "This action was rejected due to unacceptable risk";
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,30 +53,60 @@ fn isolated(db: &Connection, record: impl FnOnce() -> rusqlite::Result<()>) {
     }
 }
 
-pub(super) fn sent(db: &Connection, work: i64, now: i64) {
-    isolated(db, || observe(db, work, now, false, None));
+pub(super) fn sent(db: &Connection, work: i64, now: i64, from: &str, to: &str) {
+    isolated(db, || observe(db, work, now, Some((from, to)), false, None));
 }
 
 pub(super) fn replied(db: &Connection, work: i64, now: i64, id: i64, text: &str, declined: bool) {
     isolated(db, || {
         let source = rejected(text).then(|| format!("bot_message:{id}"));
-        observe(db, work, now, declined || blocked(text), source.as_deref())
+        observe(db, work, now, None, declined || blocked(text), source.as_deref())
     });
 }
 
 pub(super) fn turn(db: &Connection, bot: &str, task: Option<i64>, now: i64, id: i64, text: &str) {
-    let (blocked, rejected) = (blocked(text), rejected(text));
-    if !blocked && !rejected {
+    record_journal_reply(db, task, now, id, text, || Ok(Some(bot.to_owned())));
+}
+
+pub(crate) fn threaded_reply(
+    db: &Connection,
+    launch: &str,
+    task: i64,
+    now: i64,
+    id: i64,
+    text: &str,
+) {
+    record_journal_reply(db, Some(task), now, id, text, || {
+        match super::of_launch(db, launch)? {
+            super::Who::Bot(bot) => Ok(Some(bot.id)),
+            _ => Ok(None),
+        }
+    });
+}
+
+fn record_journal_reply(
+    db: &Connection,
+    task: Option<i64>,
+    now: i64,
+    id: i64,
+    text: &str,
+    bot: impl FnOnce() -> rusqlite::Result<Option<String>>,
+) {
+    let (block, rejection) = (blocked(text), rejected(text));
+    if !block && !rejection {
         return;
     }
     isolated(db, || {
+        let Some(bot) = bot()? else {
+            return Ok(());
+        };
         let work = task
-            .map(|task| task_work(db, task, Some(bot)))
+            .map(|task| task_work(db, task, Some(&bot)))
             .transpose()?
             .flatten();
-        let source = rejected.then(|| format!("journal_reply:{id}"));
+        let source = rejection.then(|| format!("journal_reply:{id}"));
         if let Some(work) = work {
-            observe(db, work, now, blocked, source.as_deref())
+            observe(db, work, now, None, block, source.as_deref())
         } else if let Some(source) = source {
             // A standalone bot turn may have no inter-bot lineage.
             audit(
@@ -88,36 +120,6 @@ pub(super) fn turn(db: &Connection, bot: &str, task: Option<i64>, now: i64, id: 
         } else {
             Ok(())
         }
-    });
-}
-
-pub(crate) fn threaded_reply(
-    db: &Connection,
-    launch: &str,
-    task: i64,
-    now: i64,
-    id: i64,
-    text: &str,
-) {
-    if !rejected(text) {
-        return;
-    }
-    isolated(db, || {
-        if let super::Who::Bot(bot) = super::of_launch(db, launch)? {
-            let source = format!("journal_reply:{id}");
-            if let Some(work) = task_work(db, task, Some(&bot.id))? {
-                return observe(db, work, now, blocked(text), Some(&source));
-            }
-            audit(
-                db,
-                0,
-                "codex_auto_review_reject",
-                &Stats::default(),
-                Some(&source),
-                now,
-            )?;
-        }
-        Ok(())
     });
 }
 
@@ -192,7 +194,6 @@ fn refresh_artifacts(db: &Connection, work: i64, now: i64) -> rusqlite::Result<i
 struct Stats {
     hops: i64,
     bots: BTreeSet<String>,
-    pairs: BTreeMap<(String, String), [u64; 2]>,
     blocks: i64,
     artifacts: i64,
 }
@@ -205,53 +206,68 @@ fn observe(
     db: &Connection,
     work: i64,
     now: i64,
+    hop: Option<(&str, &str)>,
     block: bool,
     rejection: Option<&str>,
 ) -> rusqlite::Result<()> {
     let artifacts = refresh_artifacts(db, work, now)?;
-    let (blocks, previous): (i64, Option<String>) = db.query_row(
-        "SELECT block_replies,shadow_tripped_reason FROM bot_work_breaker WHERE work_id=?1",
+    let (mut stats, trips_json, mut recent_hops, previous) = db.query_row(
+        "SELECT hop_count,distinct_bots_json,block_replies,pair_trips_json,recent_hops_json,
+                shadow_tripped_reason
+         FROM bot_work_breaker WHERE work_id=?1",
         [work],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |row| {
+            Ok((
+                Stats {
+                    hops: row.get(0)?,
+                    bots: decode(row.get(1)?)?,
+                    blocks: row.get(2)?,
+                    artifacts,
+                },
+                row.get::<_, String>(3)?,
+                decode::<Vec<i64>>(row.get(4)?)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        },
     )?;
-    let mut stats = Stats {
-        blocks: blocks + i64::from(block && artifacts == 0),
-        artifacts,
-        ..Stats::default()
-    };
-    let mut recent = 0;
-    let mut stmt = db.prepare_cached(
-        "SELECT sender,receiver,sent_ms FROM bot_messages WHERE work=?1 AND kind IN ('ask','handoff')",
-    )?;
-    let hops = stmt.query_map([work], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-        ))
-    })?;
-    for hop in hops {
-        let (from, to, at) = hop?;
+    stats.blocks += i64::from(block && artifacts == 0);
+    let mut trips: BTreeMap<String, u64> = decode(trips_json)?;
+    let mut changed_trips = None;
+    if let Some((from, to)) = hop {
         stats.hops += 1;
-        recent += i64::from((now.saturating_sub(45 * MINUTE_MS)..=now).contains(&at));
-        stats.bots.extend([from.clone(), to.clone()]);
-        let (pair, direction) = if from < to {
-            ((from, to), 0)
+        stats.bots.extend([from.to_owned(), to.to_owned()]);
+        let (first, second, forward, reverse) = if from < to {
+            (from, to, 1, 0)
         } else {
-            ((to, from), 1)
+            (to, from, 0, 1)
         };
-        stats.pairs.entry(pair).or_default()[direction] += 1;
+        let round_trips: u64 = db.query_row(
+            "INSERT INTO bot_work_breaker_pairs(work_id,first_bot,second_bot,forward,reverse)
+             VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(work_id,first_bot,second_bot) DO UPDATE SET
+                 forward=forward+excluded.forward, reverse=reverse+excluded.reverse
+             RETURNING min(forward,reverse)",
+            params![work, first, second, forward, reverse],
+            |row| row.get(0),
+        )?;
+        let key = encode(&(first, second));
+        if trips.insert(key, round_trips) != Some(round_trips) {
+            changed_trips = Some(encode(&trips));
+        }
+
+        // Only the four newest timestamps are needed to tell whether this threshold was met.
+        recent_hops.push(now);
+        recent_hops.sort_unstable_by(|a, b| b.cmp(a));
+        recent_hops.truncate(HOP_RATE_LIMIT);
     }
-    let trips: BTreeMap<_, _> = stats
-        .pairs
-        .iter()
-        .map(|(pair, &[out, back])| (encode(pair), out.min(back)))
-        .collect();
+    let recent = recent_hops.iter()
+        .filter(|&&at| (now.saturating_sub(HOP_WINDOW_MS)..=now).contains(&at))
+        .count();
     let reason = if artifacts > 0 || previous.is_some() {
         None
     } else if stats.bots.len() >= 3 {
         Some("distinct_bots_limit")
-    } else if recent >= 4 {
+    } else if recent >= HOP_RATE_LIMIT {
         Some("hop_rate_limit")
     } else if trips.values().any(|count| *count >= 2) {
         Some("pair_ping_pong")
@@ -261,12 +277,13 @@ fn observe(
         None
     };
     db.execute(
-        "UPDATE bot_work_breaker SET hop_count=?2,distinct_bots_json=?3,pair_trips_json=?4,block_replies=?5,
+        "UPDATE bot_work_breaker SET hop_count=?2,distinct_bots_json=?3,pair_trips_json=coalesce(?4,pair_trips_json),block_replies=?5,
+           recent_hops_json=?8,
            breaker_state=CASE WHEN ?6 IS NULL THEN breaker_state ELSE 'shadow_tripped' END,
            shadow_tripped_reason=coalesce(?6,shadow_tripped_reason),
            shadow_tripped_at_ms=CASE WHEN ?6 IS NULL THEN shadow_tripped_at_ms ELSE ?7 END
          WHERE work_id=?1",
-        params![work, stats.hops, encode(&stats.bots), encode(&trips), stats.blocks, reason, now],
+        params![work, stats.hops, encode(&stats.bots), changed_trips, stats.blocks, reason, now, encode(&recent_hops)],
     )?;
     if let Some(reason) = reason {
         audit(db, work, reason, &stats, None, now)?;
@@ -311,7 +328,7 @@ pub(crate) fn hourly_shadow_count(db: &Connection, now_ms: i64) -> rusqlite::Res
     )
 }
 
-fn decode(text: String) -> rusqlite::Result<Value> {
+fn decode<T: serde::de::DeserializeOwned>(text: String) -> rusqlite::Result<T> {
     serde_json::from_str(&text)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
@@ -326,7 +343,7 @@ pub(super) fn inspect(db: &Connection, command: Command, now: i64) -> rusqlite::
                  WHERE w.state='open' AND b.artifact_count=0 ORDER BY b.updated_ms DESC,b.work_id DESC",
             )?.query_map([], |r| Ok(json!({
                 "work_id": r.get::<_, i64>(0)?, "hop_count": r.get::<_, i64>(1)?,
-                "distinct_bots": decode(r.get(2)?)?, "pair_trips": decode(r.get(3)?)?,
+                "distinct_bots": decode::<Value>(r.get(2)?)?, "pair_trips": decode::<Value>(r.get(3)?)?,
                 "block_replies": r.get::<_, i64>(4)?, "artifact_count": r.get::<_, i64>(5)?,
                 "breaker_state": r.get::<_, String>(6)?, "shadow_tripped_reason": r.get::<_, Option<String>>(7)?,
                 "shadow_tripped_at_ms": r.get::<_, Option<i64>>(8)?, "updated_ms": r.get::<_, i64>(9)?,
@@ -345,7 +362,7 @@ pub(super) fn inspect(db: &Connection, command: Command, now: i64) -> rusqlite::
                 Ok(json!({
                     "id": r.get::<_, i64>(0)?, "work_id": (work != 0).then_some(work),
                     "reason": r.get::<_, String>(2)?, "hop_count": r.get::<_, i64>(3)?,
-                    "distinct_bots": decode(r.get(4)?)?, "block_replies": r.get::<_, i64>(5)?,
+                    "distinct_bots": decode::<Value>(r.get(4)?)?, "block_replies": r.get::<_, i64>(5)?,
                     "artifact_count": r.get::<_, i64>(6)?, "detail": r.get::<_, Option<String>>(7)?,
                     "created_ms": r.get::<_, i64>(8)?,
                 }))
@@ -378,7 +395,7 @@ mod tests {
             params![work, from, to, now],
         )
         .unwrap();
-        sent(db, work, now);
+        sent(db, work, now, from, to);
     }
 
     fn status(db: &Connection, now: i64) -> Value {
@@ -387,6 +404,55 @@ mod tests {
 
     fn log(db: &Connection, now: i64, limit: u32) -> Value {
         serde_json::from_str(&inspect(db, Command::ShadowLog { limit }, now).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn threaded_access_and_approval_blocks_trip_the_passive_breaker() {
+        let (_scratch, history) = testing::journal(&["Infra"]);
+        let launch = testing::session(&history, "Infra", "infra-terminal");
+        let db = history.db().unwrap();
+        let work = start(&db);
+        db.execute(
+            "UPDATE bot_work SET started_by='infra-id', anchor=100 WHERE id=?1",
+            [work],
+        ).unwrap();
+
+        threaded_reply(&db, &launch, 100, 10, 101, "HTTP 403: no access");
+        assert_eq!(status(&db, 10)["open_zero_artifact_work"][0]["block_replies"], 1);
+        assert_eq!(log(&db, 10, 10), json!([]));
+        threaded_reply(&db, &launch, 100, 11, 102, "Waiting for approval");
+        assert_eq!(status(&db, 11)["open_zero_artifact_work"][0]["block_replies"], 2);
+        let entries = log(&db, 11, 10);
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["reason"], "repeated_block");
+        assert_eq!(entries[0]["block_replies"], 2);
+    }
+
+    #[test]
+    fn observations_use_the_ledger_without_reading_message_history() {
+        let (_scratch, history) = testing::journal(&[]);
+        let db = history.db().unwrap();
+        let work = start(&db);
+        hop(&db, work, "a", "b", 1);
+        db.execute("ALTER TABLE bot_messages RENAME TO inaccessible_history", []).unwrap();
+        for (index, (from, to)) in [("b", "a"), ("a", "b"), ("b", "a"), ("a", "c")].into_iter().enumerate() {
+            sent(&db, work, (index as i64 + 1) * HOUR_MS, from, to);
+        }
+        replied(&db, work, 4 * HOUR_MS + 1, 55, "No access", false);
+
+        let status = status(&db, 4 * HOUR_MS + 1);
+        let state = &status["open_zero_artifact_work"][0];
+        assert_eq!(state["hop_count"], 5);
+        assert_eq!(state["distinct_bots"], json!(["a", "b", "c"]));
+        assert_eq!(state["pair_trips"], json!({r#"["a","b"]"#: 2, r#"["a","c"]"#: 0}));
+        assert_eq!(state["block_replies"], 1);
+        let recent: String = db.query_row(
+            "SELECT recent_hops_json FROM bot_work_breaker WHERE work_id=?1",
+            [work],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(decode::<Vec<i64>>(recent).unwrap(), [4 * HOUR_MS, 3 * HOUR_MS, 2 * HOUR_MS, HOUR_MS]);
+        assert_eq!(log(&db, 4 * HOUR_MS + 1, 10)[0]["reason"], "pair_ping_pong");
     }
 
     #[test]
