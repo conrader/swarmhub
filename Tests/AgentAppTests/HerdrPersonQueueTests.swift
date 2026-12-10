@@ -48,6 +48,44 @@ import Testing
         #expect(MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "POST" }.count == 1)
     }
 
+    @Test(arguments: [false, true])
+    func queuedReceiptRemainsReadableDuringWorkspaceOutage(replySaved: Bool) async throws {
+        let workspaceReads = AwaitableLog<String>()
+        let historyReads = AwaitableLog<String>()
+        let (host, session) = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                workspaceReads.append("workspace")
+                return (503, ["error": "Workspace health unavailable"])
+            case "/api/history/c/t7/9":
+                historyReads.append("history")
+                let answered = (replySaved && historyReads.all.count >= 2) || workspaceReads.all.count >= 4
+                let task: [String: Any] = ["id": 25, "kind": "task", "state": answered ? "sent" : "pending"]
+                let reply: [String: Any] = ["id": 27, "kind": "reply", "reply_to_id": 25, "text": "Follow-up answered"]
+                return (200, ["items": answered ? [task, reply] : [task]])
+            default: return (404, [:])
+            }
+        }
+        var client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "t", session: session)
+        client.pollInterval = .milliseconds(5)
+        client.agentCheckInterval = .milliseconds(100)
+        client.reconnectLimit = .milliseconds(180)
+        let turn = HerdrClient.Turn(core: "c", address: "t7", createdMs: 9, after: 24,
+                                  launched: false, personQueued: true, taskID: 25)
+        let statuses = AwaitableLog<HerdrTurnStatus>()
+        if replySaved {
+            let reply = try await client.reply(to: turn, status: statuses.append)
+            #expect(reply == "Follow-up answered")
+            #expect(statuses.all == [.reconnecting, .personSent])
+        } else {
+            await #expect(throws: HerdrClient.Failure.http(503, "Workspace health unavailable")) {
+                try await client.reply(to: turn, status: statuses.append)
+            }
+            #expect(historyReads.all.count > workspaceReads.all.count)
+            #expect(statuses.all == [.reconnecting])
+        }
+    }
+
     @Test @MainActor func explicitQueueReachesWorkspaceWhileCurrentTurnStaysSteerable() async throws {
         let (store, bot) = steerStore(ScriptedTurnBackend())
         let name = bot.herdrAgentName

@@ -403,6 +403,42 @@ private let turn = HerdrClient.Turn(core: "c", address: "t1", createdMs: 5, afte
     #expect(statuses.all == (code == 401 ? [] : [.reconnecting]))
 }
 
+@Test func pollingRecoversAnEarlierTurnWithAnIndependentQueuedReplyInHistory() async throws {
+    let workspaceReads = AwaitableLog<String>()
+    let statuses = AwaitableLog<HerdrTurnStatus>()
+    let historyReads = AwaitableLog<String>()
+    let (host, session) = MockHTTPProtocol.serve { request in
+        switch request.url?.path {
+        case "/api/workspace":
+            workspaceReads.append("workspace")
+            if workspaceReads.all.count == 1 { return (503, ["error": "Restarting"]) }
+            return (200, ["core": "c", "agents": [["address": "t1", "created_ms": 5, "name": "bot",
+                                                   "state": "live", "status": ["state": "working"]]],
+                          "templates": []] as [String: Any])
+        case "/api/history/c/t1/5":
+            var items: [[String: Any]] = [
+                ["id": 11, "kind": "task", "text": "Earlier question", "state": "sent"],
+                ["id": 12, "kind": "task", "text": "Queued question", "state": "sent"],
+                ["id": 13, "kind": "reply", "reply_to_id": 12, "text": "Queued answer"]
+            ]
+            historyReads.append("history")
+            if statuses.all.contains(.working(program: nil)) || historyReads.all.count >= 10 {
+                items.append(["id": 14, "kind": "reply", "reply_to_id": 11, "text": "Earlier answer"])
+            }
+            return (200, ["items": items])
+        default: return (404, [:])
+        }
+    }
+    var client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "t", session: session)
+    client.following = .polling
+    client.pollInterval = .milliseconds(5)
+    let earlier = HerdrClient.Turn(core: "c", address: "t1", createdMs: 5, after: 10, launched: false,
+                                   allowsConcurrentPersonMessages: true, taskID: 11)
+    let answer = try await client.reply(to: earlier, quietLimit: .milliseconds(100), status: statuses.append)
+    #expect(answer == "Earlier answer")
+    #expect(statuses.all == [.reconnecting, .working(program: nil)])
+}
+
 @Test func offlineTimeDoesNotFinishAnUnansweredSteer() {
     var follower = HerdrTurnFollower(after: 10)
     let start = ContinuousClock.now

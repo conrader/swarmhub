@@ -65,3 +65,25 @@ private actor FlakyBackend: AgentBackend {
     try await waitUntil { !store.anyTurnRunning }
     #expect(row.content == "Before. after." && row.turnState == .finished)
 }
+
+@MainActor @Test(arguments: [HerdrTurnStatus.personQueued, .personSent, .working(program: nil)])
+func aHerdrStatusClearsTheWorkspaceReconnectBanner(status: HerdrTurnStatus) async throws {
+    let backend = ScriptedTurnBackend()
+    let (store, bot) = steerStore(backend)
+    try await startSteerableTurn(store, backend, running: false)
+    let row = bot.messages[1]
+    await backend.emit(.status(HerdrTurnStatus.reconnecting.code))
+    try await waitUntil { row.metadata[TurnKey.reconnecting] == "1" }
+    let notice = "Reconnecting to the workspace. Provider connection status is unknown."
+    #expect(store.herdrComposerNotice(for: bot)?.contains(notice) == true)
+
+    await backend.emit(.status(status.code))
+    try await waitUntil { row.metadata[TurnKey.reconnecting] == nil }
+    #expect(row.metadata[TurnKey.agent] == status.code)
+    #expect(store.herdrComposerNotice(for: bot)?.contains(notice) != true)
+    #expect(row.content == "Before. " && row.isStreaming)
+
+    await backend.emit(.completed)
+    await backend.end()
+    try await waitUntil { !store.anyTurnRunning }
+}

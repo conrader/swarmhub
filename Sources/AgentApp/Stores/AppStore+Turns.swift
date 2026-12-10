@@ -89,6 +89,7 @@ extension AppStore {
         }
         turns.textBuffers[bufferID] = buffer
         defer { buffer.flush(); turns.textBuffers.removeValue(forKey: bufferID) }
+        let reconnectStatus = HerdrTurnStatus.reconnecting.code
         for try await event in stream {
             if row.metadata[GoalKey.attempt] != nil && (Task.isCancelled || row.turnState == .stopped) { break }
             try Task.checkCancellation()
@@ -104,8 +105,15 @@ extension AppStore {
             }
             var continued = false
             let pending = turns.steers[assistant.id]?.bubbles.contains { $0.metadata[SteerKey.steer] == "delivered" } == true
-            // Anything the server sends again ends a reconnect.
-            if case .status = event {} else if row.metadata[TurnKey.reconnecting] != nil { row.metadata[TurnKey.reconnecting] = nil; chatChanged() }
+            if row.metadata[TurnKey.reconnecting] != nil {
+                switch event {
+                case .status(let value) where value == TurnErrorCopy.reconnecting || value == reconnectStatus || HerdrTurnStatus(code: value) == nil:
+                    break
+                default:
+                    row.metadata[TurnKey.reconnecting] = nil
+                    chatChanged()
+                }
+            }
             // Batch ordinary output. Reconcile receipts and cumulative snapshots only
             // after all text preceding the boundary has reached its transcript row.
             if !pending {
@@ -200,7 +208,9 @@ extension AppStore {
                     objectWillChange.send()
                 }
                 autosaveIfDue()
-            case .status(let value) where value == TurnErrorCopy.reconnecting: row.metadata[TurnKey.reconnecting] = "1"; chatChanged()
+            case .status(let value) where value == TurnErrorCopy.reconnecting:
+                row.metadata[TurnKey.reconnecting] = "1"
+                chatChanged()
             case .status(let value) where HerdrTurnStatus(code: value)?.isCodexHealth == true:
                 if group == nil, let status = HerdrTurnStatus(code: value),
                    updateHerdrRuntimeWarning(status, for: assistant) {
@@ -208,7 +218,12 @@ extension AppStore {
                     autosaveIfDue()
                 }
             case .status(let value) where HerdrTurnStatus(code: value) != nil:
-                agentStatus = value; row.metadata[TurnKey.agent] = value
+                if value == reconnectStatus {
+                    row.metadata[TurnKey.reconnecting] = "1"
+                } else {
+                    agentStatus = value
+                    row.metadata[TurnKey.agent] = value
+                }
                 if group == nil, let status = HerdrTurnStatus(code: value) {
                     switch status {
                     case .personQueued: updateHerdrDelivery(.queued, for: assistant, in: bot)

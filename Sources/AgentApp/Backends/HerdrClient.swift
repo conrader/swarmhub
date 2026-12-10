@@ -1201,11 +1201,13 @@ struct HerdrClient: Sendable {
             try Task.checkCancellation()
             do {
                 let outcome = try await receipt.read(from: self)
+                let deliveryStatus: HerdrTurnStatus
                 switch outcome {
                 case .waiting:
-                    if reconnectDeadline != nil { status(.personQueued) }
+                    deliveryStatus = .personQueued
                 case .sent:
-                    if sentAt == nil || reconnectDeadline != nil { status(.personSent) }
+                    deliveryStatus = .personSent
+                    if sentAt == nil { status(.personSent) }
                     sentAt = sentAt ?? clock.now
                 case .answered(let reply, _):
                     status(.personSent)
@@ -1213,9 +1215,14 @@ struct HerdrClient: Sendable {
                 case .notSent(let reason): throw Failure.notDelivered(reason)
                 case .unresolved: throw Failure.personQueueUnconfirmed
                 }
-                if clock.now >= nextRuntimeRead {
+                if clock.now >= min(nextRuntimeRead, reconnectDeadline ?? nextRuntimeRead) {
                     nextRuntimeRead = clock.now + agentCheckInterval
                     let current = try await workspace(useCache: false)
+                    // The receipt can stay readable while workspace health checks are failing.
+                    if reconnectDeadline != nil {
+                        reconnectDeadline = nil
+                        status(deliveryStatus)
+                    }
                     let agent = current.agents.first { $0.address == turn.address && $0.createdMs == turn.createdMs && $0.isLive }
                     if let core = current.core, core != turn.core || agent == nil {
                         // The original journal may have changed while the workspace was reporting the session loss.
@@ -1258,7 +1265,6 @@ struct HerdrClient: Sendable {
                     if let sentAt, clock.now - sentAt >= quietLimit,
                        agent == nil || ["idle", "done", "error"].contains(agent?.status?.state ?? "") { throw Failure.silent }
                 }
-                reconnectDeadline = nil
                 try await Task.sleep(for: polledReplyInterval)
             } catch where Self.canResumeRead(after: error) {
                 try Task.checkCancellation()
@@ -1266,7 +1272,7 @@ struct HerdrClient: Sendable {
                 guard clock.now < deadline else { throw error }
                 if reconnectDeadline == nil { status(.reconnecting) }
                 reconnectDeadline = deadline
-                try await Task.sleep(for: polledReplyInterval)
+                try await clock.sleep(until: min(clock.now + polledReplyInterval, deadline))
             }
         }
     }
@@ -1318,9 +1324,9 @@ struct HerdrClient: Sendable {
                     heard = heard || !steps.isEmpty
                     emit(steps)
                     if case .failed(let failure) = verdict { throw failure }
+                    retryUntil = nil
+                    retryDelay = pollInterval
                 }
-                retryUntil = nil
-                retryDelay = pollInterval
                 pause = nextPolledReplyDelay(after: pause, heard: heard)
                 try await Task.sleep(for: pause)
             } catch where Self.canResumeRead(after: error) {
