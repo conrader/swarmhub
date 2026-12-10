@@ -65,6 +65,8 @@ fn journal_with_launch(root: &Path, helper: bool) {
         CREATE TABLE task_reply_receipts(task INTEGER PRIMARY KEY, reply INTEGER);",
     )
     .unwrap();
+    db.execute_batch(include_str!("../src/migrate-reply-to.sql"))
+        .unwrap();
     db.execute(
         "INSERT INTO journal(id,launch_key,agent) VALUES(1,?1,'easy-1-t1')",
         [KEY],
@@ -86,7 +88,7 @@ fn run_antigravity(root: &Path, cwd: &Path) -> Command {
         .env("SWARMHUB_ANTIGRAVITY_BIN", fixture)
         .env("SWARMHUB_JOURNAL", root.join("journal"))
         .env("SWARMHUB_LAUNCH_KEY", KEY)
-        .env("SWARMHUB_LAUNCH_MODEL", "antigravity:claude-sonnet-5-5-medium")
+        .env("SWARMHUB_LAUNCH_MODEL", "antigravity:gemini-4-neon-high")
         .env("SWARMHUB_PROJECT_AUTO", "1")
         .current_dir(cwd)
         .arg("run-antigravity");
@@ -183,7 +185,7 @@ fn helper_launches_work_in_default_here_and_worktree_dirs_without_polluting_cwd(
             launched
                 .args
                 .windows(2)
-                .any(|pair| pair == ["--model", "claude-sonnet-5-5-medium"]),
+                .any(|pair| pair == ["--model", "gemini-4-neon-high"]),
             "expected model flag in {:?}",
             launched.args
         );
