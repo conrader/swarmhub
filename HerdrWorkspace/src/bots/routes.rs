@@ -268,6 +268,11 @@ async fn set_fleet_note(State(w): State<Workspace>, bytes: Bytes) -> Response {
 
 /// Saves a bot and ends what the change ends.
 fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<Bot, Refused>> {
+    if let Some(template) = wanted.template.as_deref()
+        && !crate::ai_accounts::template_registered(ctx.db, template.trim())?
+    {
+        return Ok(Err(Refused::Invalid("This AI account no longer exists.".into())));
+    }
     let new = super::one(ctx.db, &wanted.id.to_ascii_lowercase())?.is_none();
     let browser = super::browser::holder_id(ctx)?;
     Ok(match super::register(ctx.db, wanted, ctx.now)? {
@@ -349,6 +354,7 @@ async fn verify_registration(w: &Workspace, wanted: &mut Registration) -> Result
 }
 
 async fn sync(State(w): State<Workspace>, bytes: Bytes) -> Response {
+    let _account_guard = crate::ai_accounts::MUTATION.lock().await;
     answered(async {
         let mut wanted: Sync = body(&bytes, SYNC_SHAPE)?;
         if wanted.bots.len() > 200 {
@@ -406,6 +412,7 @@ fn sync_bots(history: &crate::history::History, wanted: &Sync) -> Result<(Value,
 }
 
 async fn update(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
+    let _account_guard = crate::ai_accounts::MUTATION.lock().await;
     answered(async {
         let mut wanted: Registration = update_registration(id, &bytes)?;
         verify_registration(&w, &mut wanted).await?;
@@ -1050,6 +1057,7 @@ async fn settings(State(w): State<Workspace>) -> Response {
 }
 
 async fn set_settings(State(w): State<Workspace>, bytes: Bytes) -> Response {
+    let _account_guard = crate::ai_accounts::MUTATION.lock().await;
     answered((|| {
         let set = save_settings(&w.history, &bytes)?;
         desk::kick();
@@ -1098,6 +1106,13 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
         };
         if let Some(problem) = quiet.problem() {
             return Ok(Err(problem));
+        }
+        if set.fallback_models != ctx.set.fallback_models {
+            for fallback in &set.fallback_models {
+                if !crate::ai_accounts::template_registered(ctx.db, &fallback.template)? {
+                    return Ok(Err(format!("The fallback AI account {} no longer exists.", fallback.template)));
+                }
+            }
         }
         set.save(ctx.db)?;
         if quiet != before {

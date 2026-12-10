@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 
 mod activity;
+mod ai_accounts;
 mod ai_quota;
 mod ai_sign_in;
 mod agent;
@@ -224,6 +225,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut service_cli = false;
     let mut async_command: Option<std::ffi::OsString> = None;
     if let Some(command) = std::env::args_os().nth(1) {
+        if command == "run-codex" {
+            ai_accounts::apply_template_home()?;
+        }
         if command == "sign-in" {
             return ai_sign_in::cli();
         }
@@ -448,6 +452,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(email_drafts::routes())
         .merge(session_metrics::routes())
         .merge(runtimes::model_discovery::routes())
+        .merge(ai_accounts::routes())
         .merge(runtime_account::routes().merge(ai_sign_in::routes()))
         .merge(opencode_agent::models::routes())
         .merge(slack_events::routes())

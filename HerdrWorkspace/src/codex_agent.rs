@@ -11,7 +11,7 @@ mod models;
 mod prefetch;
 mod quota_probe;
 mod recovery;
-pub(crate) use quota_probe::start as start_quota_probe;
+pub(crate) use quota_probe::{has_codex_auth, start as start_quota_probe};
 pub(crate) use recovery::recover_sessions;
 pub(crate) mod stream;
 pub(crate) mod trust;

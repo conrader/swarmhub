@@ -18,6 +18,7 @@ struct HerdrClient: Sendable {
             let harness: String?; let provider: String?; let model: String?; var modelId: String? = nil
             /// The short name people call the agent program by ("Claude"), when the server sends one (`display_name`).
             var displayName: String? = nil
+            var managedAccountId: String? = nil
         }
         /// A model the template offers by name (the bridge's `runtime-catalog.json`).
         struct Model: Decodable, Sendable, Equatable { let id: String; let label: String? }
@@ -37,14 +38,17 @@ struct HerdrClient: Sendable {
         /// The agent program by the name people use for it ("Claude"): the server's `display_name`, else the program's
         /// own name without a word that only says what kind of program it is (`HerdrProgramName`). nil when the
         /// template names no program.
-        var programName: String? { HerdrProgramName.friendly(display: runtime?.displayName, program: runtime?.harness) }
+        var programName: String? {
+            if runtime?.managedAccountId != nil { return runtime?.displayName }
+            return HerdrProgramName.friendly(display: runtime?.displayName, program: runtime?.harness)
+        }
         /// What a choice of this template reads as: the program's friendly name, never the template's own name unless
         /// it names no program. Two choices that would read the same are told apart by `HerdrProgramName.labels`.
         var label: String { programName ?? name }
 
         /// Some runtimes advertise the provider as their display name (Gemini through Antigravity).
         var programDetail: String? {
-            guard let program = HerdrProgramName.friendly(display: nil, program: runtime?.harness),
+            guard runtime?.managedAccountId == nil, let program = HerdrProgramName.friendly(display: nil, program: runtime?.harness),
                   program.caseInsensitiveCompare(label) != .orderedSame else { return nil }
             return program
         }
@@ -1441,7 +1445,7 @@ struct HerdrClient: Sendable {
         let preparedRequest = try await prepared(request)
         try Task.checkCancellation()
         let isMutation = preparedRequest.httpMethod != nil && preparedRequest.httpMethod != "GET" && preparedRequest.httpMethod != "HEAD"
-        if preparedRequest.httpMethod == "POST" || preparedRequest.httpMethod == "PATCH", let beforeMutation { try await beforeMutation() }
+        if ["POST", "PATCH", "DELETE"].contains(preparedRequest.httpMethod ?? ""), let beforeMutation { try await beforeMutation() }
         if isMutation { await readCache?.invalidate() }
         do {
             let (data, response) = try await targetSession.data(for: preparedRequest)

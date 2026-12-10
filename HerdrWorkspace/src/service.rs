@@ -77,9 +77,9 @@ type Failed = Box<dyn std::error::Error>;
 
 /// Why a command ends without doing what was asked.
 #[derive(Debug)]
-struct Stop {
+pub(crate) struct Stop {
     kind: &'static str,
-    message: String,
+    pub(crate) message: String,
 }
 
 impl Stop {
@@ -233,6 +233,10 @@ fn find(name: &str, folders: &[PathBuf]) -> Option<PathBuf> {
     search(name)
 }
 
+pub(crate) fn managed_template_text(program: &str, exe: &Path) -> Option<String> {
+    PROGRAMS.iter().find(|item| item.id == program).map(|item| template_text(item, exe))
+}
+
 /// The template file's text. The command is this program's own path and a wrapper, with nothing a shell would
 /// have to interpret, so the workspace recognises the agent program and can pass it a model.
 fn template_text(program: &Program, exe: &Path) -> String {
@@ -253,11 +257,11 @@ fn template_text(program: &Program, exe: &Path) -> String {
 
 // MARK: Where things are
 
-struct Places {
+pub(crate) struct Places {
     home: PathBuf,
-    exe: PathBuf,
+    pub(crate) exe: PathBuf,
     token: PathBuf,
-    templates: PathBuf,
+    pub(crate) templates: PathBuf,
     data: PathBuf,
     agents: PathBuf,
 }
@@ -267,7 +271,7 @@ fn setting(name: &str) -> Option<OsString> {
 }
 
 impl Places {
-    fn from_env() -> Result<Self, Stop> {
+    pub(crate) fn from_env() -> Result<Self, Stop> {
         let home = setting("HOME")
             .map(PathBuf::from)
             .filter(|home| home.is_absolute())
@@ -508,7 +512,8 @@ fn launch_folders(home: &Path) -> Vec<PathBuf> {
 }
 
 pub(crate) fn stock_ai_environment(template: &str) -> Option<(String, &'static str, String)> {
-    let program = PROGRAMS.iter().find(|program| program.template == template && !retired(program))?;
+    let stock = crate::ai_accounts::stock_template(template).unwrap_or(template);
+    let program = PROGRAMS.iter().find(|program| program.template == stock && !retired(program))?;
     let home = setting("HOME").map(PathBuf::from)?;
     let name = override_name(program);
     let path = joined(&launch_folders(&home));
@@ -825,7 +830,7 @@ fn matches_core_signature(path: &Path, requirement: &str) -> bool {
 
 // MARK: The access key, the templates, the model list
 
-fn random_hex(bytes: usize) -> Result<String, Stop> {
+pub(crate) fn random_hex(bytes: usize) -> Result<String, Stop> {
     let mut random = vec![0_u8; bytes];
     SystemRandom::new()
         .fill(&mut random)
@@ -837,7 +842,7 @@ fn valid_token(token: &str) -> bool {
     token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn private_folder(folder: &Path) -> std::io::Result<()> {
+pub(crate) fn private_folder(folder: &Path) -> std::io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -845,7 +850,7 @@ fn private_folder(folder: &Path) -> std::io::Result<()> {
 }
 
 /// Writes a file in one step, for the account alone, replacing what was there.
-fn write_private(path: &Path, text: &str, mode: u32) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str, mode: u32) -> std::io::Result<()> {
     let draft = path.with_extension("new");
     let _ = fs::remove_file(&draft);
     let mut file = fs::OpenOptions::new()
@@ -860,7 +865,7 @@ fn write_private(path: &Path, text: &str, mode: u32) -> std::io::Result<()> {
 
 /// The starter model list, and in a list written earlier the entries of the programs that came later
 /// (`added`, by template name) when it has none for them. What the person wrote is kept.
-fn install_catalog(file: &Path, added: &[&str]) -> std::io::Result<bool> {
+pub(crate) fn install_catalog(file: &Path, added: &[&str]) -> std::io::Result<bool> {
     if !file.exists() {
         write_private(file, STARTER_CATALOG, 0o600)?;
         return Ok(true);
@@ -1830,19 +1835,32 @@ fn ai_answer(result: Result<Value, Stop>) -> axum::response::Response {
     }
 }
 
+async fn ai_inventory_route(axum::extract::State(w): axum::extract::State<crate::Workspace>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let result = tokio::task::spawn_blocking(move || {
+        let mut inventory = ai_inventory()?;
+        crate::ai_accounts::add_inventory(w.history.file(), &mut inventory)
+            .map_err(|error| Stop::failed(error.to_string()))?;
+        Ok(inventory)
+    }).await.unwrap_or_else(|_| Err(Stop::failed("The server could not look.")));
+    ai_answer(result).into_response()
+}
+
 /// `GET /api/ais`: what `service status` says about the AI programs here. `POST /api/ais/{id}` registers one
 /// that is installed (`service add-ai`). `POST /api/ais/{id}/install` installs a verified artifact when supported and registers the program. Signing in is `ai_sign_in.rs`: the server runs the program's own login, and the app shows it.
 pub(crate) fn routes() -> axum::Router<crate::Workspace> {
     use axum::routing::{get, post};
     axum::Router::new()
-        .route("/api/ais", get(|| async { ai_answer(tokio::task::spawn_blocking(ai_inventory).await.unwrap_or_else(|_| Err(Stop::failed("The server could not look."))))}))
+        .route("/api/ais", get(ai_inventory_route))
         .route("/api/ais/{id}", post(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+            let _guard = crate::ai_accounts::MUTATION.lock().await;
             ai_answer(tokio::task::spawn_blocking(move || {
                 let places = Places::from_env()?;
                 add_ai_with_receipt(&places, &id)
             }).await.unwrap_or_else(|_| Err(Stop::failed("The server could not add it."))))
         }))
         .route("/api/ais/{id}/install", post(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+            let _guard = crate::ai_accounts::MUTATION.lock().await;
             ai_answer(tokio::task::spawn_blocking(move || {
                 let places = Places::from_env()?;
                 install_ai(&places, &id)

@@ -2,7 +2,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, io, path::{Path, PathBuf}, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -405,6 +405,7 @@ impl Core {
         template: &str,
         helper: &str,
         env: &BTreeMap<&str, &str>,
+        journal: &Path,
     ) -> Result<ModelProbeOutput, Failure> {
         let command = match agent {
             crate::runtimes::ModelAgent::Codex => "codex-models",
@@ -416,7 +417,7 @@ impl Core {
                 ));
             }
         };
-        self.runtime_probe(template, helper, command, env).await
+        self.runtime_probe(template, helper, command, env, journal).await
     }
 
     pub(crate) async fn runtime_probe(
@@ -425,11 +426,17 @@ impl Core {
         helper: &str,
         command: &str,
         env: &BTreeMap<&str, &str>,
+        journal: &Path,
     ) -> Result<ModelProbeOutput, Failure> {
         let mut env: BTreeMap<&str, String> = env
             .iter()
             .map(|(name, value)| (*name, (*value).to_owned()))
             .collect();
+        if let Some(dir) = crate::ai_accounts::credential_dir(journal, template) {
+            for (name, value) in crate::ai_accounts::environment(&template, &dir) {
+                env.insert(name, value);
+            }
+        }
         // Literal template assignments take precedence, as they do in a terminal launch.
         if let Some((path, override_name, executable)) = crate::service::stock_ai_environment(template) {
             env.entry("PATH").or_insert_with(|| path.clone());
@@ -627,8 +634,25 @@ impl Core {
         Ok(list.terminals)
     }
 
+    pub(crate) async fn account_references(&self, template: &str) -> Result<Vec<String>, Failure> {
+        #[derive(Deserialize)]
+        struct List { terminals: Vec<Terminal> }
+        let mut list: List = self.rpc("terminal.list", json!({}), 5, false).await?;
+        let mut references = Vec::new();
+        for terminal in &mut list.terminals {
+            if terminal.require_live().is_err() { continue; }
+            terminal.hydrate_template();
+            if terminal.labels.get(SIGN_IN_TEMPLATE_LABEL).is_some_and(|name| name == template) {
+                references.push("Active sign-in".to_owned());
+            } else if terminal.template.as_deref() == Some(template) {
+                references.push(format!("Live terminal {}", terminal.name.as_deref().unwrap_or(&terminal.address)));
+            }
+        }
+        Ok(references)
+    }
+
     /// Starts `line` in a terminal that signs `program` in for `template`, or returns the one that is still doing so.
-    pub(crate) async fn start_sign_in(&self, program: &str, template: &str, line: &str) -> Result<Terminal, Failure> {
+    pub(crate) async fn start_sign_in(&self, program: &str, template: &str, line: &str, journal: &Path) -> Result<Terminal, Failure> {
         #[derive(Deserialize)]
         struct List {
             terminals: Vec<Terminal>,
@@ -656,6 +680,11 @@ impl Core {
             params["env"][override_name] = executable.into();
         } else if let Some(path) = agent_path() {
             params["env"]["PATH"] = path.into();
+        }
+        if let Some(dir) = crate::ai_accounts::credential_dir(journal, template) {
+            for (key, value) in crate::ai_accounts::environment(&template, &dir) {
+                params["env"][key] = value.into();
+            }
         }
         if let Some(cwd) = agent_cwd().map_err(|_| Failure::Input(AGENT_CWD_ERROR))? {
             params["cwd"] = cwd.into();
@@ -729,6 +758,7 @@ impl Core {
             "name":name,"argv":argv,"line":line,"wait":false,"no_parent":true,
             "labels":labels,"size":{"cols":100,"rows":30},
             "env":{"SWARMHUB_JOURNAL":env.journal,"SWARMHUB_LAUNCH_KEY":env.key,
+                   "SWARMHUB_AI_ACCOUNT_TEMPLATE":"",
                    "SWARMHUB_APPROVAL_SOCKET":env.approval_socket,
                    (crate::agent::TOOL_REVIEW_ENV):if env.review_every_tool { "1" } else { "" },
                    (crate::bot_agent_settings::AUTO_ENV):if env.auto_mode { "1" } else { "" },
@@ -759,6 +789,20 @@ impl Core {
         } else if let Some(path) = agent_path() {
             params["env"]["PATH"] = path.into();
         }
+        let managed_dir = crate::ai_accounts::credential_dir(Path::new(env.journal), &template);
+        let _account_guard = if let Some(dir) = managed_dir {
+            let guard = crate::ai_accounts::MUTATION.lock().await;
+            if !dir.is_dir() {
+                return Err(Failure::Input("This AI account no longer exists."));
+            }
+            for (key, value) in crate::ai_accounts::environment(&template, &dir) {
+                params["env"][key] = value.into();
+            }
+            params["env"]["SWARMHUB_AI_ACCOUNT_TEMPLATE"] = template.clone().into();
+            Some(guard)
+        } else {
+            None
+        };
         if let Some(helper) = &env.helper {
             // Core ends a child when its parent's program ends. Core's own notes stay off: they would be typed
             // into the parent as if a person had written them.

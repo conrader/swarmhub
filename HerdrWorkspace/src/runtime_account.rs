@@ -256,7 +256,7 @@ async fn lookup(w: Workspace, name: Option<String>) -> Result<Json<Reply>, ApiEr
         .get_or_init(|| async {
             let Some(out) = w
                 .core
-                .runtime_probe(&template.name, probe.helper, command, &probe.env)
+                .runtime_probe(&template.name, probe.helper, command, &probe.env, w.history.file())
                 .await
                 .ok()
             else {

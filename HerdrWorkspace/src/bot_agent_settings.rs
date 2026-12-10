@@ -452,6 +452,11 @@ async fn save(
         _ => None,
     };
     let changes_auto = matches!(&body, Edit::Auto(_));
+    let _account_guard = if matches!(&body, Edit::Model(_)) {
+        Some(crate::ai_accounts::MUTATION.lock().await)
+    } else {
+        None
+    };
     let mut choice: Option<Tier> = None;
     if let Edit::Model(edit) = &body {
         choice = serde_json::from_value(edit.choice.clone()).map_err(|_| {

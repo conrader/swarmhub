@@ -187,7 +187,7 @@ async fn discover(
 
 async fn run_probe(w: &Workspace, catalog: &Catalog, template: &Template, agent: ModelAgent) -> ProbeResult {
     let probe = Probe::for_template(catalog, template).ok_or("Model discovery isn't enabled for this runtime.")?;
-    let output = w.core.runtime_models(probe.agent, &template.name, probe.helper, &probe.env).await.map_err(|_| failed(agent))?;
+    let output = w.core.runtime_models(probe.agent, &template.name, probe.helper, &probe.env, w.history.file()).await.map_err(|_| failed(agent))?;
     if output.timed_out {
         return Err("The agent took too long to list models. Try again or enter a model ID.");
     }

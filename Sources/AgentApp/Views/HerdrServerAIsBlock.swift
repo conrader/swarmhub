@@ -2,6 +2,23 @@ import SwiftUI
 
 extension HerdrClient {
     struct ServerAIs: Decodable, Sendable, Equatable {
+        struct ManagedAccount: Decodable, Sendable, Equatable, Identifiable {
+            let id: String
+            let program: String
+            let label: String
+            let templateName: String
+            let signInStatus: String
+        }
+
+        struct AccountLabel: Encodable {
+            let label: String
+        }
+
+        struct AccountList: Decodable, Sendable {
+            let supportsMultipleAccounts: Bool
+            let accounts: [ManagedAccount]
+        }
+
         struct Program: Decodable, Sendable, Equatable, Identifiable {
             let id: String
             let name: String
@@ -12,6 +29,8 @@ extension HerdrClient {
             var preparationNeeded: Bool? = nil
             let how: String
             var firstTime: String? = nil
+            var supportsMultipleAccounts: Bool? = nil
+            var accounts: [ManagedAccount]? = nil
 
             var authoritativePreparationNeeded: Bool? {
                 // Older servers reported false when the executable could not be found.
@@ -71,6 +90,32 @@ extension HerdrClient {
         try await post(aiPath(id) + "/install", [:], timeout: 850)
     }
 
+    func managedAIAccounts(_ program: String) async throws -> ServerAIs.AccountList {
+        try await get(aiPath(program) + "/accounts")
+    }
+
+    func addAIAccount(_ program: String, label: String) async throws -> ServerAIs.ManagedAccount {
+        let body = try JSONEncoder().encode(ServerAIs.AccountLabel(label: label))
+        return try await send(request(aiPath(program) + "/accounts", method: "POST", body: body))
+    }
+
+    func renameAIAccount(_ account: ServerAIs.ManagedAccount, label: String) async throws -> ServerAIs.ManagedAccount {
+        let path = try accountPath(account)
+        let body = try JSONEncoder().encode(ServerAIs.AccountLabel(label: label))
+        return try await send(request(path, method: "PATCH", body: body))
+    }
+
+    func removeAIAccount(_ account: ServerAIs.ManagedAccount) async throws {
+        struct Receipt: Decodable { let removed: Bool }
+        let _: Receipt = try await send(request(accountPath(account), method: "DELETE", body: nil))
+    }
+
+    private func accountPath(_ account: ServerAIs.ManagedAccount) throws -> String {
+        guard account.id.range(of: #"\A[a-f0-9]{12}\z"#, options: .regularExpression) != nil
+        else { throw Failure.invalidURL }
+        return try aiPath(account.program) + "/accounts/" + account.id
+    }
+
     private func aiPath(_ id: String) throws -> String {
         guard id.range(of: #"\A[a-z0-9][a-z0-9_-]{0,31}\z"#, options: .regularExpression) != nil
         else { throw Failure.invalidURL }
@@ -112,6 +157,16 @@ struct HerdrServerAIsBlock: View {
         return CheckFeedback(found: false, message: "\(program.name) was not found on \(serverName)’s workspace PATH yet.")
     }
 
+    private typealias ManagedAccount = HerdrClient.ServerAIs.ManagedAccount
+    private struct AccountEdit {
+        let program: String
+        let account: ManagedAccount?
+    }
+    @State private var accountEdit: AccountEdit?
+    @State private var accountLabel = ""
+    @State private var accountToRemove: ManagedAccount?
+    @State private var changingAccount = false
+
     @State private var inventory: HerdrClient.ServerAIs?
     @State private var templates: [String: HerdrClient.Template] = [:]
     @State private var accounts: [String: HerdrClient.RuntimeAccount] = [:]
@@ -142,7 +197,7 @@ struct HerdrServerAIsBlock: View {
     private var signingInTemplate: String? { signInRequest?.template }
 
     private var changing: Bool { store.serversChangingAIs.contains(server.id) }
-    private var busy: Bool { scanning || changing }
+    private var busy: Bool { scanning || changing || changingAccount }
     private var canAdd: Bool { inventory?.canAddAi == true && !missingAddRoute }
     private var needsUpdate: Bool {
         olderServer || missingAddRoute || missingInstallRoute || (inventory.map {
@@ -220,8 +275,37 @@ struct HerdrServerAIsBlock: View {
                                 }
                                 accountFooter(for: program)
                             }
+                            if program.supportsMultipleAccounts == true {
+                                managedAccounts(for: program)
+                            }
                         }.appleCard(padding: 12)
                     }
+                }
+            }
+        }
+        .alert(accountEdit?.account == nil ? "Add AI account" : "Rename AI account", isPresented: Binding(
+            get: { accountEdit != nil }, set: { if !$0 { accountEdit = nil } }
+        ), presenting: accountEdit) { edit in
+            TextField("Account label", text: $accountLabel)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                let label = accountLabel
+                changeAccount { client in
+                    if let account = edit.account {
+                        _ = try await client.renameAIAccount(account, label: label)
+                        return nil
+                    }
+                    return try await client.addAIAccount(edit.program, label: label).templateName
+                }
+            }.disabled(accountLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .confirmationDialog("Remove this AI account and its sign-in?", isPresented: Binding(
+            get: { accountToRemove != nil }, set: { if !$0 { accountToRemove = nil } }
+        ), presenting: accountToRemove) { account in
+            Button("Remove", role: .destructive) {
+                changeAccount { client in
+                    try await client.removeAIAccount(account)
+                    return nil
                 }
             }
         }
@@ -284,6 +368,59 @@ struct HerdrServerAIsBlock: View {
             Button("Install \(program.name)") { change(program, install: true) }.disabled(busy)
         } else {
             Text("Not installed").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private func managedAccounts(for program: HerdrClient.ServerAIs.Program) -> some View {
+        ForEach(program.accounts ?? []) { account in
+            let status = accounts[account.templateName]
+            HStack {
+                VStack(alignment: .leading) {
+                    Text(account.label)
+                    if status?.state == .signedIn {
+                        Label(status?.billing.map { "Signed in · \($0)" } ?? "Signed in", systemImage: "checkmark.circle.fill")
+                            .font(.callout).foregroundStyle(AppColor.good)
+                    } else {
+                        Text(status?.state == .signedOut || account.signInStatus == "signed_out" ? "Signed out" : "Sign-in status unavailable")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button("Sign In") { startSignIn(template: account.templateName) }
+                    .disabled(signingInTemplate != nil)
+                Button("Rename…") {
+                    accountLabel = account.label
+                    accountEdit = AccountEdit(program: program.id, account: account)
+                }
+                Button("Remove…") { accountToRemove = account }
+            }.disabled(busy || !inventoryCurrent)
+        }
+        Button("Add account…") {
+            accountLabel = ""
+            accountEdit = AccountEdit(program: program.id, account: nil)
+        }.disabled(busy || !inventoryCurrent || !program.installed)
+    }
+
+    private func changeAccount(_ operation: @escaping @MainActor (HerdrClient) async throws -> String?) {
+        guard !busy else { return }
+        changingAccount = true
+        problem = nil
+        let ticket = visit
+        Task {
+            defer { changingAccount = false }
+            do {
+                var client = try store.herdrClient(for: server)
+                client.beforeMutation = {
+                    guard isCurrent(ticket) else { throw CancellationError() }
+                }
+                let template = try await operation(client)
+                guard isCurrent(ticket) else { return }
+                if let template { startSignIn(template: template) }
+                changingAccount = false
+                scan()
+            } catch {
+                if isCurrent(ticket) { problem = error.localizedDescription }
+            }
         }
     }
 
@@ -465,10 +602,11 @@ struct HerdrServerAIsBlock: View {
                 }
                 templates = workspace.templates.reduce(into: [:]) { $0[$1.name] = $1 }
                 checkedTemplates = true
+                let managedNames = (inventory?.programs ?? []).flatMap { ($0.accounts ?? []).map(\.templateName) }
                 let templatesToCheck = Set((inventory?.programs ?? []).compactMap { prog -> String? in
                     guard isAvailable(prog) else { return nil }
                     return prog.templateName
-                })
+                } + managedNames)
                 if !templatesToCheck.isEmpty {
                     let accountClient = client
                     let fetched = await withTaskGroup(of: (String, HerdrClient.RuntimeAccount?).self) { group in

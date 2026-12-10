@@ -52,6 +52,16 @@ import Testing
         #expect(HerdrProgramName.friendly(display: "Gemini (Antigravity) (beta)", program: nil) == "Gemini")
     }
 
+    @Test func managedCodexAccountLabelsKeepTheirAccountNames() {
+        let work = Self.template("swarmhub-codex-123456abcdef", harness: "Codex", display: "Codex (Work)", managedAccountId: "123456abcdef")
+        let personal = Self.template("swarmhub-codex-abcdef123456", harness: "Codex", display: "Codex (Personal)", managedAccountId: "abcdef123456")
+        #expect(HerdrProgramName.labels(for: [codex, work, personal]) == [
+            codex.name: "Codex",
+            work.name: "Codex (Work)",
+            personal.name: "Codex (Personal)",
+        ])
+    }
+
     @Test(arguments: [ColorScheme.light, .dark])
     func pickerKeepsItsBoundsAndDefaultBadgeWhenSelectionMoves(scheme: ColorScheme) async throws {
         let defaults = isolatedDefaults()
@@ -166,9 +176,9 @@ import Testing
         }
     }
 
-    private static func template(_ name: String, harness: String, display: String) -> HerdrClient.Template {
+    private static func template(_ name: String, harness: String, display: String, managedAccountId: String? = nil) -> HerdrClient.Template {
         .init(name: name, description: nil, error: nil,
-              runtime: .init(harness: harness, provider: nil, model: nil, displayName: display))
+              runtime: .init(harness: harness, provider: nil, model: nil, displayName: display, managedAccountId: managedAccountId))
     }
 
     private func snapshot(_ view: some View, size: NSSize, scheme: ColorScheme) async throws -> NSBitmapImageRep {

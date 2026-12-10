@@ -31,31 +31,34 @@ pub(crate) fn start(workspace: crate::Workspace) {
 }
 
 async fn run_once(workspace: &crate::Workspace) {
-    let Some(auth_file) = codex_auth_file().filter(|path| has_codex_auth(path)) else {
-        return;
-    };
     let Ok(hello) = workspace.core.identify().await else {
         return;
     };
     let journal = workspace.history.file().to_path_buf();
-    let Some(claim_file) = journal.parent().map(|dir| dir.join(CLAIM_FILE)) else {
-        return;
-    };
     let core = hello.core.id;
     let _ = tokio::task::spawn_blocking(move || {
-        let command = super::executable();
-        let _ = probe_and_save_for_core(
-            &journal,
-            &core,
-            command,
-            &auth_file,
-            &claim_file,
-            crate::history::now(),
-            PROBE_EVERY_MS,
-            PROBE_TIMEOUT,
-        );
-    })
-    .await;
+        if let Some(auth_file) = codex_auth_file() {
+            let _ = probe_and_save_for_core(
+                &journal, &core, super::executable(), &auth_file, &journal.with_file_name(CLAIM_FILE),
+                crate::history::now(), PROBE_EVERY_MS, PROBE_TIMEOUT,
+            );
+        }
+        for account in crate::ai_accounts::codex_accounts(&journal).unwrap_or_default() {
+            let auth = account.cred_dir.join("auth.json");
+            if !has_codex_auth(&auth) { continue; }
+            let claim = account.cred_dir.join(CLAIM_FILE);
+            let Some(_claim) = crate::ai_quota::claim_codex_probe(&claim, crate::history::now(), PROBE_EVERY_MS) else {
+                continue;
+            };
+            let mut command = super::executable();
+            command.envs(crate::ai_accounts::environment(&account.template_name, &account.cred_dir));
+            if let Ok(Some(snapshot)) = probe_with(command, &auth, PROBE_TIMEOUT)
+                && let Err(error) = crate::ai_quota::save_codex_for_template(&journal, &core, &snapshot, Some(&account.template_name))
+            {
+                eprintln!("Managed Codex quota probe failed to save snapshot: {error}");
+            }
+        }
+    }).await;
 }
 
 fn codex_auth_file() -> Option<PathBuf> {

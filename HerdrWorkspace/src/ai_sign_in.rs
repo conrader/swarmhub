@@ -106,6 +106,7 @@ async fn start_selected(State(w): State<Workspace>, Path(name): Path<String>) ->
 }
 
 async fn start(w: Workspace, name: String) -> Result<Json<Started>, ApiError> {
+    let _account_guard = crate::ai_accounts::MUTATION.lock().await;
     let catalog = Catalog::load(w.history.file());
     let templates = w.core.templates().await?;
     let Some(template) = crate::bots::desk::configured_template(&name, &templates, &catalog) else {
@@ -120,7 +121,7 @@ async fn start(w: Workspace, name: String) -> Result<Json<Started>, ApiError> {
     let Some(probe) = Probe::literal(template, agent) else {
         return Err(ApiError::Core(crate::core::Failure::Input("This AI's template runs through a shell. Sign it in on the server.")));
     };
-    let terminal = w.core.start_sign_in(program, &template.name, &line(probe.helper, &probe.env, program)).await?;
+    let terminal = w.core.start_sign_in(program, &template.name, &line(probe.helper, &probe.env, program), w.history.file()).await?;
     crate::runtime_account::forget();
     Ok(Json(Started {
         agent: json!({"address":terminal.address,"created_ms":terminal.created_ms}),

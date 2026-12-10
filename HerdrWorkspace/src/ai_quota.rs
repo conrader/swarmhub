@@ -31,6 +31,10 @@ pub(crate) struct Quota {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
     /// The shorter rolling window (Codex: five hours) and the longer one (Codex: a week), as the program names them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,17 +102,36 @@ pub(crate) fn codex_read(result: &Value) -> &Value {
 /// replaces the anonymous reading in this workspace in full. The old provider-only JSON file
 /// has no trustworthy owner and cannot seed any of these rows.
 pub(crate) fn save_codex(journal: &Path, launch: &str, result: &Value) -> Result<(), Box<dyn std::error::Error>> {
-    let account = result["accountId"].as_str().filter(|id| !id.trim().is_empty());
-    let now = crate::history::now();
-    upsert(journal, launch, account.unwrap_or(""), |current| merge_codex(current, account, codex_read(result), now))
+    let template = std::env::var("SWARMHUB_AI_ACCOUNT_TEMPLATE").ok();
+    let (key, merge) = codex_update(result, template.as_deref(), crate::history::now());
+    upsert(journal, launch, &key, merge)
 }
 
-/// Saves a probed Codex `account/rateLimits/read` snapshot directly under `core_id` without a bot launch.
+/// Saves an account probe directly under the Core ID.
 pub(crate) fn save_codex_for_core(journal: &Path, core: &str, result: &Value) -> Result<(), Box<dyn std::error::Error>> {
+    save_codex_for_template(journal, core, result, None)
+}
+
+pub(crate) fn save_codex_for_template(journal: &Path, core: &str, result: &Value, template: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    let (key, merge) = codex_update(result, template, crate::history::now());
+    upsert_for_core(&mut crate::history::connection(journal)?, core, &key, merge)
+}
+
+fn codex_update<'a>(result: &'a Value, template: Option<&'a str>, now: i64)
+    -> (String, impl Fn(Option<&Quota>) -> Option<Quota> + 'a)
+{
     let account = result["accountId"].as_str().filter(|id| !id.trim().is_empty());
-    let now = crate::history::now();
-    upsert_for_core(&mut crate::history::connection(journal)?, core, account.unwrap_or(""), |current| {
-        merge_codex(current, account, codex_read(result), now)
+    let managed = template.and_then(crate::ai_accounts::managed_id);
+    let key = if let Some(template) = template.filter(|_| managed.is_some()) {
+        format!("managed:{template}")
+    } else {
+        account.unwrap_or("").to_owned()
+    };
+    (key, move |current| {
+        let mut quota = merge_codex(current, account, codex_read(result), now)?;
+        quota.template = template.filter(|_| managed.is_some()).map(str::to_owned);
+        quota.managed_account_id = managed.map(str::to_owned);
+        Some(quota)
     })
 }
 
@@ -206,6 +229,8 @@ fn merge_claude(current: Option<&Quota>, who: &ClaudeAccount, limits: &Value, no
     let quota = Quota {
         provider: "Claude".into(),
         account_id: account.map(str::to_owned),
+        template: None,
+        managed_account_id: None,
         plan: who.plan.clone().or_else(|| earlier.and_then(|q| q.plan.clone())),
         primary: primary.or_else(|| still(earlier.and_then(|q| q.primary.as_ref()))),
         secondary: secondary.or_else(|| still(earlier.and_then(|q| q.secondary.as_ref()))),
@@ -388,7 +413,7 @@ fn readings_at(db: &Connection, core: &str, now_ms: i64) -> rusqlite::Result<Vec
             2, rusqlite::types::Type::Text, Box::new(e)))?;
         Ok((row_core, row_key, quota))
     })?;
-    let mut by_account: std::collections::HashMap<(String, Option<String>, Option<String>), (String, bool, Quota)> =
+    let mut by_account: std::collections::HashMap<(String, Option<String>, Option<String>, Option<String>), (String, bool, Quota)> =
         std::collections::HashMap::new();
     for row in rows {
         let (row_core, row_key, quota) = row?;
@@ -398,6 +423,7 @@ fn readings_at(db: &Connection, core: &str, now_ms: i64) -> rusqlite::Result<Vec
         }
         let dedupe_key = (
             quota.provider.clone(),
+            quota.template.clone(),
             quota.account_id.clone(),
             quota.account_id.is_none().then_some(row_core),
         );
@@ -497,7 +523,7 @@ pub(crate) fn exhausted(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(S
                 _ => None,
             });
         } else if let Some(until) = until {
-            out.push((quota.provider.clone(), until));
+            out.push((quota.template.clone().unwrap_or_else(|| quota.provider.clone()), until));
         }
     }
     if let Some(Some(until)) = claude {
@@ -510,6 +536,26 @@ pub(crate) fn exhausted(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(S
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn managed_codex_readings_keep_template_metadata_and_scope() {
+        let (_scratch, history) = crate::bots::testing::journal(&[]);
+        let work = "swarmhub-codex-aabbcc112233";
+        let other = "swarmhub-codex-112233aabbcc";
+        let now = crate::history::now();
+        let reading = |used| json!({"accountId":"same-provider-id","rateLimits":{"primary":{
+            "usedPercent":used,"resetsAt":now / 1000 + 300
+        }}});
+        save_codex_for_template(history.file(), "core", &reading(100), Some(work)).unwrap();
+        save_codex_for_template(history.file(), "core", &reading(2), Some(other)).unwrap();
+        save_codex_for_core(history.file(), "core", &reading(5)).unwrap();
+        let db = crate::history::connection(history.file()).unwrap();
+        let all = readings(&db, "core").unwrap();
+        assert_eq!(all.len(), 3);
+        let work_reading = all.iter().find(|quota| quota.template.as_deref() == Some(work)).unwrap();
+        assert_eq!(work_reading.managed_account_id.as_deref(), Some("aabbcc112233"));
+        assert_eq!(exhausted(&db, now).unwrap().into_iter().map(|(scope, _)| scope).collect::<Vec<_>>(), [work]);
+    }
 
     #[test]
     fn a_sparse_codex_update_keeps_what_it_leaves_out() {
@@ -755,6 +801,8 @@ mod tests {
         let old_older = Quota {
             provider: "Codex".into(),
             account_id: Some("acct-1".into()),
+            template: None,
+            managed_account_id: None,
             plan: Some("plus".into()),
             primary: Some(Window { used_percent: 20, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
             secondary: None,
@@ -764,6 +812,8 @@ mod tests {
         let old_newer = Quota {
             provider: "Codex".into(),
             account_id: Some("acct-1".into()),
+            template: None,
+            managed_account_id: None,
             plan: Some("pro".into()),
             primary: Some(Window { used_percent: 35, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
             secondary: Some(Window { used_percent: 50, window_mins: Some(WEEK), resets_at: Some(future_reset_s + 86_400) }),
@@ -784,6 +834,8 @@ mod tests {
         let current = Quota {
             provider: "Codex".into(),
             account_id: Some("acct-1".into()),
+            template: None,
+            managed_account_id: None,
             plan: Some("pro".into()),
             primary: Some(Window { used_percent: 42, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
             secondary: None,
@@ -807,6 +859,8 @@ mod tests {
         let expired_codex = Quota {
             provider: "Codex".into(),
             account_id: Some("expired".into()),
+            template: None,
+            managed_account_id: None,
             plan: Some("pro".into()),
             primary: Some(Window { used_percent: 80, window_mins: Some(FIVE_HOURS), resets_at: Some(now_s - 24 * 3_600 - 60) }),
             secondary: None,
@@ -817,6 +871,8 @@ mod tests {
         let recent_codex = Quota {
             provider: "Codex".into(),
             account_id: Some("recent".into()),
+            template: None,
+            managed_account_id: None,
             plan: Some("pro".into()),
             primary: Some(Window { used_percent: 15, window_mins: Some(FIVE_HOURS), resets_at: Some(now_s - 3_600) }),
             secondary: None,
@@ -827,6 +883,8 @@ mod tests {
         let stale_claude = Quota {
             provider: "Claude".into(),
             account_id: Some("claude-old".into()),
+            template: None,
+            managed_account_id: None,
             plan: Some("Max".into()),
             primary: Some(Window { used_percent: 10, window_mins: Some(FIVE_HOURS), resets_at: Some(now_s + 3_600) }),
             secondary: None,
@@ -837,6 +895,8 @@ mod tests {
         let stale_undated = Quota {
             provider: "Codex".into(),
             account_id: Some("undated-old".into()),
+            template: None,
+            managed_account_id: None,
             plan: Some("plus".into()),
             primary: Some(Window { used_percent: 5, window_mins: Some(FIVE_HOURS), resets_at: None }),
             secondary: None,
@@ -888,6 +948,8 @@ mod tests {
         let core1_unnamed = Quota {
             provider: "Codex".into(),
             account_id: None,
+            template: None,
+            managed_account_id: None,
             plan: Some("plus".into()),
             primary: Some(Window { used_percent: 10, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
             secondary: None,
@@ -897,6 +959,8 @@ mod tests {
         let core2_unnamed = Quota {
             provider: "Codex".into(),
             account_id: None,
+            template: None,
+            managed_account_id: None,
             plan: Some("pro".into()),
             primary: Some(Window { used_percent: 55, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
             secondary: None,

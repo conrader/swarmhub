@@ -150,6 +150,9 @@ pub(super) fn flag(
     if !crate::first_time::codex_hooks_agreed(data) && !crate::bot_agent_settings::project_auto() {
         return None;
     }
+    let managed_home = std::env::var("SWARMHUB_AI_ACCOUNT_TEMPLATE").ok()
+        .and_then(|template| crate::ai_accounts::credential_dir(journal, &template));
+    let data = managed_home.as_deref().unwrap_or(data);
     if let Some(flag) = cached_flag(data, &codex, hooks) {
         return Some(flag);
     }

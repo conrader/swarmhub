@@ -130,6 +130,7 @@ async fn save(State(w): State<Workspace>, body: Bytes) -> Response {
     let Some(mut policy) = Policy::parse(&body) else {
         return refused(StatusCode::UNPROCESSABLE_ENTITY, SHAPE);
     };
+    let _account_guard = crate::ai_accounts::MUTATION.lock().await;
     match unfit(&w, &policy).await {
         Ok(None) => {}
         Ok(Some(problem)) => return refused(StatusCode::UNPROCESSABLE_ENTITY, &problem),

@@ -42,7 +42,8 @@ pub(crate) struct QuotaEvent {
 
 /// What a template's program is, by the template's name (`swarmhub-codex` or `codex`).
 fn program(template: &str) -> Option<ModelAgent> {
-    ModelAgent::from_tag(template.strip_prefix("swarmhub-").unwrap_or(template))
+    crate::ai_accounts::model_agent(template)
+        .or_else(|| ModelAgent::from_tag(template.strip_prefix("swarmhub-").unwrap_or(template)))
 }
 
 /// Whose quota a template's agent spends.
@@ -54,6 +55,10 @@ pub(crate) fn provider(template: &str) -> Option<&'static str> {
         ModelAgent::Antigravity => "Antigravity",
         ModelAgent::OpenCode => "OpenCode",
     })
+}
+
+fn quota_scope(template: &str) -> Option<&str> {
+    if crate::ai_accounts::managed_id(template).is_some() { Some(template) } else { provider(template) }
 }
 
 /// Wordings of a used-up quota, lowercase, per program. A bare "limit" or "quota" is not one of them.
@@ -129,7 +134,7 @@ pub(crate) fn quota_event(template: &str, text: &str, now_ms: i64) -> Option<Quo
     }
     let reset = reset_at(text, now_ms).filter(|until| *until > now_ms);
     let until_ms = reset.unwrap_or(now_ms.saturating_add(DEFAULT_MS)).min(now_ms.saturating_add(MAX_MS));
-    Some(QuotaEvent { provider: provider(template)?.to_owned(), until_ms, stated: reset.is_some() })
+    Some(QuotaEvent { provider: quota_scope(template)?.to_owned(), until_ms, stated: reset.is_some() })
 }
 
 /// An agent in `error` status: the quota event its message names, or, when the message says nothing we know,
@@ -138,7 +143,7 @@ pub(crate) fn quota_event(template: &str, text: &str, now_ms: i64) -> Option<Quo
 /// quota error counts.
 pub(crate) fn status_event(db: &Connection, template: &str, msg: &str, now_ms: i64) -> Option<QuotaEvent> {
     quota_event(template, msg, now_ms).or_else(|| {
-        let name = provider(template).filter(|name| *name != "Claude")?;
+        let name = quota_scope(template).filter(|name| *name != "Claude")?;
         let (_, until) = crate::ai_quota::exhausted(db, now_ms).ok()?.into_iter().find(|(out, _)| out == name)?;
         Some(QuotaEvent { provider: name.to_owned(), until_ms: until.min(now_ms.saturating_add(MAX_MS)), stated: true })
     })
@@ -412,7 +417,7 @@ pub(crate) fn out_of_quota(db: &Connection, now: i64) -> rusqlite::Result<Vec<(S
 
 /// Whether the provider of this template is out of quota in `out`.
 pub(crate) fn is_out(out: &[(String, i64)], template: &str) -> bool {
-    provider(template).is_some_and(|name| out.iter().any(|(out, _)| out == name))
+    quota_scope(template).is_some_and(|name| out.iter().any(|(out, _)| out == name))
 }
 
 /// What `on_quota` did.
@@ -464,7 +469,7 @@ fn decide(
     let live = record.as_ref().filter(|record| record.back_ms.is_none());
     let fallback_ran_out = live
         .and_then(|record| record.to.as_ref())
-        .is_some_and(|to| provider(&to.template) == Some(event.provider.as_str()));
+        .is_some_and(|to| quota_scope(&to.template) == Some(event.provider.as_str()));
     let waiting = live.is_some_and(|record| record.to.is_none());
     if live.is_some() && !fallback_ran_out && !waiting {
         // The agent the bot left still reports its own provider's error.
@@ -524,7 +529,7 @@ fn decide(
         .map(|model| Target { template: model.template.clone(), model: model.model.clone() })
         // Gemini CLI is retired: a list saved before that never sends a bot there.
         .filter(|target| !crate::runtimes::retired_name(&target.template))
-        .find(|target| provider(&target.template) != Some(next.provider.as_str()) && !is_out(&out, &target.template));
+        .find(|target| quota_scope(&target.template) != Some(next.provider.as_str()) && !is_out(&out, &target.template));
     let failed = requeue_failed(ctx, bot, launch)?;
     if failed.is_some() {
         next.failed_task = failed;
@@ -538,7 +543,7 @@ fn decide(
             let mut providers: Vec<&str> = vec![next.provider.as_str()];
             let mut until = next.until_ms;
             for model in &ctx.set.fallback_models {
-                if let Some(name) = provider(&model.template)
+                if let Some(name) = quota_scope(&model.template)
                     && let Some((_, at)) = out.iter().find(|(out, _)| out == name)
                     && !providers.contains(&name)
                 {
@@ -843,6 +848,21 @@ mod tests {
 
     fn event(template: &str, text: &str) -> QuotaEvent {
         quota_event(template, text, NOW).unwrap_or_else(|| panic!("a quota event: {text}"))
+    }
+
+    #[test]
+    fn managed_codex_quota_stays_with_its_template() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let work = "swarmhub-codex-aabbcc112233";
+        let other = "swarmhub-codex-112233aabbcc";
+        assert_eq!(provider(work), Some("Codex"));
+        let event = quota_event(work, "usage limit reached", NOW).unwrap();
+        mark_out(&db, &event.provider, event.until_ms, NOW, event.stated).unwrap();
+        let out = out_of_quota(&db, NOW).unwrap();
+        assert!(is_out(&out, work));
+        assert!(!is_out(&out, other));
+        assert!(!is_out(&out, "swarmhub-codex"));
     }
 
     #[test]

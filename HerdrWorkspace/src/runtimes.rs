@@ -216,6 +216,8 @@ pub struct Runtime {
     /// workspace knows for the program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_account_id: Option<String>,
 }
 
 /// The short name of an agent program the workspace knows.
@@ -244,6 +246,7 @@ struct Entry {
     model: Option<String>,
     /// The agent program's short name for people, when the workspace's own is not wanted.
     display_name: Option<String>,
+    managed_account_id: Option<String>,
     #[serde(default)]
     models: Vec<ModelChoice>,
     model_transport: Option<ModelTransport>,
@@ -344,6 +347,7 @@ impl Catalog {
                     model: None,
                     model_id: None,
                     display_name: short_name(harness),
+                    managed_account_id: None,
                 }
             })
     }
@@ -524,6 +528,7 @@ impl Entry {
             provider: self.provider.clone(),
             model: self.model.clone(),
             model_id: None,
+            managed_account_id: self.managed_account_id.clone(),
             display_name: self
                 .display_name
                 .clone()
