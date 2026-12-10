@@ -645,6 +645,13 @@ private func closedLoopbackPort() -> Int? {
       // Supply two in-process RFB servers to the real viewer, without listening on a port.
       const packets = [];
       let socket;
+      let rfb;
+      window.RFB = class extends window.RFB {
+        constructor(...args) {
+          super(...args);
+          rfb = this;
+        }
+      };
       window.WebSocket = class {
         constructor() { socket = this; }
         binaryType = '';
@@ -681,6 +688,7 @@ private func closedLoopbackPort() -> Int? {
       const watch = open(false);
       mouse(watch, 'mousedown', 1, 50);
       const watchingCapture = document.captureElement !== null;
+      window.swarmBox.disconnect();
       const canvas = open(true);
       mouse(canvas, 'mousedown', 1, 50);
       // A stationary release can land on the canvas before hit testing the new overlay.
@@ -700,8 +708,25 @@ private func closedLoopbackPort() -> Int? {
       const drag = packets.splice(0);
 
       mouse(canvas, 'mousedown', 1, 50);
+      const beforeWatching = packets.splice(0);
+      rfb.viewOnly = true;
+      // Press right while watching, then release the previously forwarded left button.
+      mouse(canvas, 'mousedown', 3, 50);
+      mouse(proxy, 'mouseup', 2, 50);
+      const releasedWhileWatchingCapture = document.captureElement !== null;
+      const whileWatching = packets.splice(0);
+      rfb.viewOnly = false;
+      mouse(canvas, 'mousemove', 2, 55);
+      rfb._flushMouseMoveTimer(rfb._mousePos.x, rfb._mousePos.y);
+      const afterWatching = packets.splice(0);
+
+      mouse(canvas, 'mousedown', 1, 50);
       window.swarmBox.disconnect();
-      return { watchingCapture, stationaryCapture, disconnectedCapture: document.captureElement !== null, click, nextClick, drag };
+      return {
+        watchingCapture, stationaryCapture, releasedWhileWatchingCapture,
+        disconnectedCapture: document.captureElement !== null,
+        click, nextClick, drag, beforeWatching, whileWatching, afterWatching
+      };
     })()
     """) as? [String: Any])
     #expect(result["watchingCapture"] as? Bool == false)
@@ -710,6 +735,10 @@ private func closedLoopbackPort() -> Int? {
     #expect(result["click"] as? [[Int]] == [[1, 60, 40], [0, 60, 40]])
     #expect(result["nextClick"] as? [[Int]] == [[1, 60, 40], [0, 60, 40]])
     #expect(result["drag"] as? [[Int]] == [[1, 60, 40], [1, 80, 40], [1, 100, 40], [0, 100, 40]])
+    #expect(result["beforeWatching"] as? [[Int]] == [[1, 60, 40]])
+    #expect(result["whileWatching"] as? [[Int]] == [])
+    #expect(result["releasedWhileWatchingCapture"] as? Bool == false)
+    #expect(result["afterWatching"] as? [[Int]] == [[0, 70, 40]])
 }
 
 // MARK: Passkeys & 2FA client models

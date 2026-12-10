@@ -12177,6 +12177,10 @@ var RFB = class _RFB extends EventTargetMixin {
       return;
     }
     if (this._viewOnly && !this.dragViewport) {
+      if (ev.type === "mouseup") {
+        // Clear released buttons without adopting presses made while watching.
+        this._mouseButtonMask &= _RFB._convertButtonMask(ev.buttons);
+      }
       return;
     }
     let pos = clientToElement(
