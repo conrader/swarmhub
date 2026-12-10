@@ -35,6 +35,7 @@
   let checking = false;
   let stream = null;
   let sequence = 0;
+  let reconnectOnReturn = false;
   // The bot whose browser box the button opens, when the active agent is a bot with its box on.
   let boxBot = null;
   const teaching = window.desktopTeaching?.create(dialog,screen,detach);
@@ -83,9 +84,11 @@
 
   function disconnect() {
     ++sequence;
+    reconnectOnReturn = false;
     teaching?.bind();
-    stream?.disconnect();
+    const previousStream = stream;
     stream = null;
+    previousStream?.disconnect();
     screen.replaceChildren();
   }
 
@@ -120,8 +123,10 @@
       rfb.focusOnClick = takeover;
       rfb.qualityLevel = 5;
       rfb.compressionLevel = 1;
+      rfb.setUpdatesPaused(document.hidden);
       rfb.addEventListener("connect", () => {
-        if (!attached()) return;
+        if (!attached() || stream !== rfb) return;
+        rfb.refit();
         control.hidden = takeover;
         control.disabled = takeover;
         watch.hidden = !takeover;
@@ -132,8 +137,11 @@
           () => attached() && stream === rfb && !rfb.viewOnly, () => targetMatches(target));
       });
       rfb.addEventListener("disconnect", () => {
-        if (!attached()) return;
+        if (!attached() || stream !== rfb) return;
+        stream = null;
+        screen.replaceChildren();
         teaching?.bind();
+        reconnectOnReturn = document.hidden && !takeover;
         control.hidden = true;
         watch.hidden = watch.disabled = false;
         watch.textContent = "Reconnect as viewer";
@@ -167,6 +175,18 @@
   get("desktop-close").addEventListener("click", detach);
   dialog.addEventListener("close", () => {
     if (!dialog.open && current) detach();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!dialog.open || !targetMatches(current)) return;
+    if (stream) {
+      stream.setUpdatesPaused(document.hidden);
+    } else if (!document.hidden && reconnectOnReturn) {
+      watch.textContent = "Return to watching";
+      void connect();
+    }
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted && dialog.open && targetMatches(current)) stream?.refresh();
   });
   window.swarmDesktop = {render};
 })();

@@ -5,9 +5,8 @@
 <style>
 html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
 #screen { position: relative; width: 100%; height: 100%; }
-#screen > div { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
-#screen > div.next { visibility: hidden; }
-#screen canvas { display: block; will-change: transform; transform: translateZ(0); }
+#screen canvas { display: block; }
+#screen .previous-frame { position: absolute; inset: 0; width: 100% !important; height: 100% !important; object-fit: contain; pointer-events: none; }
 .click-ripple {
   position: fixed;
   top: 0;
@@ -36,7 +35,7 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
 <div id="screen"></div>
 <script>
 // The app's Browser Box viewer. noVNC is injected by the app as a plain script before this page runs.
-// The app passes only a single-use ticket path; the socket goes to this page's own origin, the app's connection.
+// The app passes a single-use ticket path. The socket goes to this page's own origin.
 (function () {
   "use strict";
   let rfb = null;
@@ -52,215 +51,139 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
   };
   let pasteTimer = null;
 
-  // Each connection draws into its own layer. Switching between watching and taking over opens the new
-  // connection behind the current picture and swaps only once it has drawn, so the screen never goes blank.
-  const SWAP_AFTER_MS = 300;
-  let layer = null;
   let isPaused = false;
+  let presentation = null;
 
-  // Off-main-thread JPEG/PNG decoding via createImageBitmap (avoids main-thread base64 encoding + DOM Image
-  // stalls in noVNC Display.imageRect) plus requestAnimationFrame coalescing on Display.flip so rapid dirty-rect
-  // bursts present once per display vsync.
-  function optimizeDisplay(display) {
-    const state = { disposed: false, flipRaf: null, hasFlipped: false };
-    if (!display) return state;
-
-    if (typeof display.imageRect === "function" && typeof createImageBitmap === "function") {
-      display.imageRect = function (x, y, width, height, mime, arr) {
-        if (width === 0 || height === 0 || state.disposed) return;
-        // Copy synchronously from Websock's shared receive buffer into an immutable Blob, then decode off-thread.
-        const blob = new Blob([arr], { type: mime });
-        const frame = { ready: false, frame: null, promise: null };
-        frame.promise = createImageBitmap(blob).then(
-          (bitmap) => {
-            if (state.disposed) {
-              try { bitmap.close(); } catch (_) {}
-              frame.frame = null;
-              frame.ready = true;
-              return;
-            }
-            frame.frame = bitmap;
-            frame.ready = true;
-            if (typeof display._scanRenderQ === "function") display._scanRenderQ();
-          },
-          () => {
-            frame.frame = null;
-            frame.ready = true;
-            if (!state.disposed && typeof display._scanRenderQ === "function") display._scanRenderQ();
-          }
-        );
-        display._renderQPush({ type: "frame", frame, x, y, width, height });
-      };
-
-      if (typeof display._scanRenderQ === "function") {
-        const origScan = display._scanRenderQ.bind(display);
-        display._scanRenderQ = function () {
-          while (display._renderQ && display._renderQ.length > 0) {
-            const head = display._renderQ[0];
-            if (head.type === "frame" && head.frame && head.frame.ready && !head.frame.frame) {
-              display._renderQ.shift();
-              continue;
-            }
-            break;
-          }
-          return origScan();
-        };
+  // Keep the first paint immediate and coalesce later dirty rectangles into one canvas blit.
+  function optimizeDisplay(display, onPaint) {
+    const originalFlip = display.flip.bind(display);
+    let disposed = false;
+    let flipRaf = null;
+    let hasFlipped = false;
+    const paint = () => {
+      const damage = display._damageBounds;
+      const drewPixels = damage && damage.right > damage.left && damage.bottom > damage.top;
+      originalFlip(true);
+      if (drewPixels) onPaint();
+    };
+    display.flip = function (fromQueue) {
+      if (disposed) return;
+      if (display.pending() && !fromQueue) {
+        display._renderQPush({ type: "flip" });
+      } else if (!hasFlipped) {
+        hasFlipped = true;
+        paint();
+      } else if (flipRaf === null) {
+        flipRaf = window.requestAnimationFrame(() => {
+          flipRaf = null;
+          if (!disposed) paint();
+        });
       }
-    }
-
-    if (typeof display.flip === "function" && typeof window.requestAnimationFrame === "function") {
-      const origFlip = display.flip.bind(display);
-      display.flip = function (fromQueue) {
-        if (display._renderQ && display._renderQ.length !== 0 && !fromQueue) {
-          display._renderQPush({ type: "flip" });
-          return;
-        }
-        if (state.disposed) return;
-        // Present the very first frame immediately; coalesce subsequent bursts onto the display vsync.
-        if (!state.hasFlipped) {
-          state.hasFlipped = true;
-          origFlip(true);
-          return;
-        }
-        if (state.flipRaf === null) {
-          state.flipRaf = window.requestAnimationFrame(() => {
-            state.flipRaf = null;
-            if (!state.disposed) origFlip(true);
-          });
-        }
-      };
-    }
-
-    return state;
+    };
+    return {
+      flush() {
+        if (flipRaf === null) return;
+        window.cancelAnimationFrame(flipRaf);
+        flipRaf = null;
+        paint();
+      },
+      dispose() {
+        disposed = true;
+        if (flipRaf !== null) window.cancelAnimationFrame(flipRaf);
+      }
+    };
   }
 
-  function drop(old) {
-    if (!old) return;
-    if (old.perf) {
-      old.perf.disposed = true;
-      if (old.perf.flipRaf !== null) {
-        try { window.cancelAnimationFrame(old.perf.flipRaf); } catch (_) {}
-        old.perf.flipRaf = null;
-      }
-    }
-    try { old.rfb.disconnect(); } catch (e) {}
-    old.element.remove();
-  }
-
-  function disconnect() {
-    const current = layer;
-    layer = null;
+  function disconnect(closeSocket = true) {
+    const old = rfb;
     rfb = null;
-    drop(current);
+    if (pasteTimer !== null) {
+      clearTimeout(pasteTimer);
+      pasteTimer = null;
+    }
+    presentation?.dispose();
+    presentation = null;
+    if (closeSocket) old?.disconnect();
     screen.replaceChildren();
   }
 
-  function syncContinuousUpdates(target, paused) {
-    if (!target || target._rfbConnectionState !== "connected" || !target._supportsContinuousUpdates) return;
-    if (!window.RFB || !window.RFB.messages || typeof window.RFB.messages.enableContinuousUpdates !== "function") return;
-    const w = target._fbWidth || 0;
-    const h = target._fbHeight || 0;
-    if (w <= 0 || h <= 0) return;
-    try {
-      if (paused) {
-        if (target._enabledContinuousUpdates) {
-          target._enabledContinuousUpdates = false;
-          window.RFB.messages.enableContinuousUpdates(target._sock, false, 0, 0, w, h);
-        }
-      } else {
-        if (!target._enabledContinuousUpdates) {
-          target._enabledContinuousUpdates = true;
-          window.RFB.messages.enableContinuousUpdates(target._sock, true, 0, 0, w, h);
-          if (typeof window.RFB.messages.fbUpdateRequest === "function") {
-            window.RFB.messages.fbUpdateRequest(target._sock, true, 0, 0, w, h);
-          }
-        }
-      }
-    } catch (_) {}
-  }
-
-  function connect(path, control) {
-    if (typeof path !== "string" || !valid.test(path)) { disconnect(); post({event: "error", detail: "The screen link was invalid."}); return; }
-    if (typeof window.RFB !== "function") { disconnect(); post({event: "error", detail: "The screen viewer did not load."}); return; }
+  function connect(path, control, attempt) {
+    const report = (message) => post(attempt ? {...message, attempt} : message);
+    const previousFrame = rfb?._canvas;
+    disconnect();
+    if (typeof path !== "string" || !valid.test(path)) { report({event: "error", detail: "The screen link was invalid."}); return; }
+    if (typeof window.RFB !== "function") { report({event: "error", detail: "The screen viewer did not load."}); return; }
     const url = new URL(path, location.origin);
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const shown = layer;
-    // A layer still opening is given up; the one on screen stays until the new one has drawn.
-    for (const child of [...screen.children]) if (!shown || child !== shown.element) child.remove();
-    const element = document.createElement("div");
-    if (shown) element.className = "next";
-    screen.appendChild(element);
     let current;
     try {
-      current = rfb = new window.RFB(element, url.href, {shared: true});
+      current = rfb = new window.RFB(screen, url.href, {shared: true});
     } catch (e) {
-      element.remove();
-      post({event: "error", detail: "The screen could not be opened."});
+      screen.replaceChildren();
+      report({event: "error", detail: "The screen could not be opened."});
       return;
     }
-    const perf = optimizeDisplay(current._display);
-    const next = {rfb: current, element, perf};
+    // Keep the last painted canvas briefly during a mode switch. Its socket and input
+    // listeners were already removed by disconnect(), and the new connection owns the screen.
+    if (previousFrame?.width && previousFrame.height) {
+      previousFrame.classList.add("previous-frame");
+      screen.append(previousFrame);
+      setTimeout(() => previousFrame.remove(), 1000);
+    }
+    presentation = optimizeDisplay(current._display, () => {
+      if (current._rfbConnectionState === "connected") previousFrame?.remove();
+    });
     current.viewOnly = !control;
     current.scaleViewport = true;
     current.resizeSession = false;
     current.focusOnClick = !!control;
     current.qualityLevel = 6;
     current.compressionLevel = 1;
+    current.setUpdatesPaused(isPaused || document.hidden);
     current.addEventListener("connect", () => {
       if (rfb !== current) return;
-      const swap = () => {
-        if (rfb !== current) return;
-        element.className = "";
-        if (layer !== next) { drop(layer); layer = next; }
-        if (isPaused) syncContinuousUpdates(current, true);
-        post({event: "connect", control: !!control});
-        if (control) current.focus();
-      };
-      // The first full picture arrives right after the handshake; give it a moment to paint.
-      if (shown) setTimeout(swap, SWAP_AFTER_MS); else { layer = next; swap(); }
+      current.refit();
+      report({event: "connect", control: !!control});
+      if (control) current.focus();
     });
     current.addEventListener("disconnect", (e) => {
-      if (rfb !== current) {
-        if (perf) perf.disposed = true;
-        if (layer === next) layer = null;
-        element.remove();
-        return;
-      }
-      if (perf) {
-        perf.disposed = true;
-        if (perf.flipRaf !== null) {
-          try { window.cancelAnimationFrame(perf.flipRaf); } catch (_) {}
-          perf.flipRaf = null;
-        }
-      }
-      rfb = null;
-      if (layer === next) layer = null;
-      post({event: "disconnect", clean: !!(e.detail && e.detail.clean)});
+      if (rfb !== current) return;
+      disconnect(false);
+      report({event: "disconnect", clean: !!(e.detail && e.detail.clean)});
     });
     current.addEventListener("clipboard", (e) => {
       if (rfb !== current || !control) return;
       const text = e && e.detail && typeof e.detail.text === "string" ? e.detail.text : "";
       if (!text) return;
-      post({event: "clipboard", text: text.length > MAX_CLIPBOARD_LENGTH ? text.slice(0, MAX_CLIPBOARD_LENGTH) : text});
+      report({event: "clipboard", text: text.length > MAX_CLIPBOARD_LENGTH ? text.slice(0, MAX_CLIPBOARD_LENGTH) : text});
     });
   }
 
-  // No view shows the screen (the person reads another chat): stop painting it and pause TigerVNC
-  // ContinuousUpdates so hidden tabs do not burn CPU or bandwidth while keeping the live session open.
+  function updateVisibility() {
+    const paused = isPaused || document.hidden;
+    if (paused) releaseStuckCapture();
+    rfb?.setUpdatesPaused(paused);
+    if (!paused) refit();
+  }
+
   function pause(paused) {
     isPaused = !!paused;
     screen.style.visibility = isPaused ? "hidden" : "";
-    syncContinuousUpdates(rfb, isPaused);
+    updateVisibility();
   }
 
-  // Synchronously recalculate noVNC viewport scale & pointer mapping right after Swift reparents the
-  // live WKWebView between the inspector pane and the full-window overlay.
-  function refit() {
-    if (!rfb || typeof rfb._updateScale !== "function") return false;
-    if (typeof rfb._updateClip === "function") rfb._updateClip();
-    rfb._updateScale();
-    if (typeof rfb._saveExpectedClientSize === "function") rfb._saveExpectedClientSize();
-    return true;
+  function refit(reparented = false) {
+    presentation?.flush();
+    if (reparented) {
+      rfb?.refresh();
+      return;
+    }
+    return rfb?.refit() ?? false;
+  }
+
+  function refresh() {
+    presentation?.flush();
+    rfb?.refresh();
   }
 
   function pasteText(text) {
@@ -314,7 +237,7 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
   }
 
   window.addEventListener("blur", releaseStuckCapture);
-  document.addEventListener("visibilitychange", () => { if (document.hidden) releaseStuckCapture(); });
+  document.addEventListener("visibilitychange", updateVisibility);
   window.addEventListener("mousedown", (e) => {
     if (!e.target || e.target.id !== "noVNC_mouse_capture_elem") return;
     if (!releaseStuckCapture() || !rfb || rfb.viewOnly || !rfb._canvas) return;
@@ -336,7 +259,7 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
     setTimeout(() => ring.remove(), 460);
   }, { passive: true });
 
-  window.swarmBox = {connect, disconnect, pause, refit, pasteText, sendCtrlShortcut, pasteAndTrigger};
+  window.swarmBox = {connect, disconnect, pause, refit, refresh, pasteText, sendCtrlShortcut, pasteAndTrigger};
   // noVNC finishes loading asynchronously (window.swarmRFB, set by the app's injected copy).
   Promise.resolve(window.swarmRFB).then(
     () => typeof window.RFB === "function" ? post({event: "ready"}) : post({event: "error", detail: "The screen viewer did not load."}),

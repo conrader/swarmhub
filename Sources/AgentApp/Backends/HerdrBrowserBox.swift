@@ -103,6 +103,15 @@ enum BrowserBox {
         return "window.swarmRFB = (async function(){\"use strict\";\n" + body + "\nwindow.RFB = RFB;\nreturn RFB;\n})();\n"
     }
 
+    /// Shared by all viewer instances. Read and transform the bundle off the UI actor.
+    static let viewerAssets = Task.detached(priority: .userInitiated) { () -> (page: String, script: String)? in
+        guard let pageURL = resource("viewer.html"), let moduleURL = resource("novnc.js"),
+              let page = try? String(contentsOf: pageURL, encoding: .utf8),
+              let module = try? String(contentsOf: moduleURL, encoding: .utf8),
+              let script = classicScript(fromModule: module) else { return nil }
+        return (page, script)
+    }
+
     /// The bundled viewer files (`Resources/BrowserBox`), wherever this build keeps its resources.
     static func resource(_ name: String) -> URL? {
         resourceRoots().map { $0.appending(path: "BrowserBox/\(name)") }.first { FileManager.default.fileExists(atPath: $0.path) }

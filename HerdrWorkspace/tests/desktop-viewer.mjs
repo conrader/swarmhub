@@ -1,0 +1,121 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import vm from "node:vm";
+
+function canvas() {
+  const calls = [];
+  return {
+    width: 4, height: 4, style: {}, calls,
+    getContext: () => ({drawImage: (...args) => calls.push(args), fillRect() {}})
+  };
+}
+
+async function loadBundle() {
+  const source = await readFile(new URL("../web/vendor/novnc.js", import.meta.url), "utf8");
+  const mac = await readFile(new URL("../../Resources/BrowserBox/novnc.js", import.meta.url), "utf8");
+  assert.equal(mac, source);
+  const window = {addEventListener() {}};
+  const document = {
+    documentElement: {},
+    body: {appendChild(element) { element.parentNode = {removeChild() {}}; }},
+    createElement: () => ({...canvas(), appendChild() {}})
+  };
+  return vm.runInNewContext(`(async () => {
+    ${source.replace(/export\s*\{\s*RFB as default\s*\};\s*$/, "")}
+    return {Display, RFB};
+  })()`, {window, document, navigator: {}, Blob, URL, EventTarget, console, CustomEvent, WebSocket, MutationObserver: class {}});
+}
+
+test("a failed decode behind another image drains ordered framebuffer updates", async () => {
+  const {Display} = await loadBundle();
+  const target = canvas();
+  const display = new Display(target);
+  display.resize(4, 4);
+  target.calls.length = 0;
+  let finishFirst, rejectSecond;
+  const first = new Promise((resolve) => { finishFirst = resolve; });
+  const second = new Promise((_, reject) => { rejectSecond = reject; });
+  const last = {width: 1, height: 1, close() {}};
+  const decodes = [first, second, Promise.resolve(last)];
+  display._decodeImage = () => decodes.shift();
+  const bytes = new Uint8Array([0]);
+  display.imageRect(0, 0, 1, 1, "image/png", bytes);
+  display.imageRect(1, 0, 1, 1, "image/png", bytes);
+  display.imageRect(2, 0, 1, 1, "image/png", bytes);
+  display.flip();
+  assert.equal(display.pending(), true);
+  rejectSecond(new Error("bad image"));
+  let closed = false;
+  const image = {width: 1, height: 1, close() { closed = true; }};
+  finishFirst(image);
+  await display.flush();
+  assert.equal(closed, true);
+  assert.equal(display.pending(), false);
+  assert.deepEqual(display._backbuffer.calls.slice(-2).map(([source]) => source), [image, last]);
+  assert.equal(target.calls.length, 1);
+});
+
+test("replacing a display releases queued images after decoding", async () => {
+  const {Display} = await loadBundle();
+  const display = new Display(canvas());
+  let finish;
+  display._decodeImage = () => new Promise((resolve) => { finish = resolve; });
+  display.imageRect(0, 0, 1, 1, "image/png", new Uint8Array([0]));
+  const flushed = display.flush();
+  const closed = new Promise((resolve) => finish({width: 1, height: 1, close: resolve}));
+  display.dispose();
+  await Promise.all([flushed, closed]);
+  assert.equal(display.pending(), false);
+});
+
+test("resume requests a full frame and ignores a delayed continuous-update acknowledgement", async () => {
+  const {RFB} = await loadBundle();
+  const messages = [];
+  RFB.messages.enableContinuousUpdates = (_sock, ...args) => messages.push(["continuous", ...args]);
+  RFB.messages.fbUpdateRequest = (_sock, ...args) => messages.push(["frame", ...args]);
+  const viewer = Object.assign(Object.create(RFB.prototype), {
+    _rfbConnectionState: "connected", _updatesPaused: false,
+    _supportsContinuousUpdates: true, _enabledContinuousUpdates: true,
+    _fbWidth: 800, _fbHeight: 600, _FBU: {rects: 0}, _sock: {rQshift8: () => 150}
+  });
+  const refits = [];
+  viewer.refit = () => refits.push(true);
+  viewer.setUpdatesPaused(true);
+  viewer.setUpdatesPaused(false);
+  assert.equal(viewer._normalMsg(), true);
+  assert.equal(viewer._enabledContinuousUpdates, true);
+  assert.deepEqual(messages, [
+    ["continuous", false, 0, 0, 800, 600],
+    ["continuous", true, 0, 0, 800, 600],
+    ["frame", false, 0, 0, 800, 600]
+  ]);
+  assert.equal(refits.length, 1);
+
+  messages.length = 0;
+  viewer._supportsContinuousUpdates = viewer._enabledContinuousUpdates = false;
+  viewer.setUpdatesPaused(true);
+  viewer._sock.rQshift8 = () => 0;
+  viewer._framebufferUpdate = () => true;
+  viewer._normalMsg();
+  assert.deepEqual(messages, []);
+  viewer.setUpdatesPaused(false);
+  assert.deepEqual(messages, [["frame", false, 0, 0, 800, 600]]);
+});
+
+test("refitting skips zero dimensions and uses the next real viewport size", async () => {
+  const {RFB} = await loadBundle();
+  let size = [0, 0];
+  const calls = [];
+  const viewer = Object.assign(Object.create(RFB.prototype), {
+    _currentClientSize: () => size,
+    _updateClip: () => calls.push("clip"),
+    _updateScale: () => calls.push("scale"),
+    _saveExpectedClientSize: () => calls.push("save")
+  });
+  assert.equal(viewer.refit(), false);
+  assert.deepEqual(calls, []);
+  size = [1024, 600];
+  assert.equal(viewer.refit(), true);
+  assert.deepEqual(calls, ["clip", "scale", "save"]);
+});

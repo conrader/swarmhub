@@ -172,14 +172,6 @@ private func json(_ request: URLRequest) -> [String: Any] {
     #expect(!page.contains("<script src"))
 }
 
-@Test func viewerSwapsConnectionsBehindThePictureItShows() throws {
-    let page = try String(contentsOf: repoRoot.appending(path: "Resources/BrowserBox/viewer.html"), encoding: .utf8)
-    // Watching ↔ taking over opens the new connection in a hidden layer and swaps once it has drawn: no blank screen.
-    #expect(page.contains("if (shown) element.className = \"next\";"))
-    #expect(page.contains("#screen > div.next { visibility: hidden; }"))
-    #expect(page.contains("setTimeout(swap, SWAP_AFTER_MS)"))
-}
-
 @Test @MainActor func oneBrowserBoxWindowPerBot() throws {
     let server = HerdrServer(id: "one", name: "Studio", kind: .local, address: "")
     let bot = UUID()
@@ -208,8 +200,11 @@ private func json(_ request: URLRequest) -> [String: Any] {
 
     // Once the floating window owns the new host, it smoothly reparents the exact same web view at full bounds.
     let window2 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 625), styleMask: [.titled], backing: .buffered, defer: false)
-    unattachedHost.frame = NSRect(x: 0, y: 0, width: 1000, height: 625)
-    window2.contentView = unattachedHost
+    let root = NSView(frame: NSRect(x: 0, y: 0, width: 1000, height: 625))
+    window2.contentView = root
+    root.addSubview(unattachedHost)
+    #expect(webView.superview === firstHost)
+    unattachedHost.setFrameSize(root.bounds.size)
     #expect(webView.superview === unattachedHost)
     #expect(webView.frame == unattachedHost.bounds)
 }
@@ -603,6 +598,8 @@ private func closedLoopbackPort() -> Int? {
         target.appendChild(canvas);
         this._canvas = canvas;
         this.viewOnly = false;
+        this._display = { pending: () => false, flip() {} };
+        this.setUpdatesPaused = () => {};
         this.addEventListener = () => {};
         this.disconnect = () => {};
       };
@@ -1096,16 +1093,7 @@ private func closedLoopbackPort() -> Int? {
     #expect(scripts.contains { $0.contains("swarmBox.refit") })
 }
 
-@Test func viewerWiresRenderingOptimizationsAndContinuousUpdatesPause() throws {
-    let page = try String(contentsOf: repoRoot.appending(path: "Resources/BrowserBox/viewer.html"), encoding: .utf8)
-    #expect(page.contains("createImageBitmap"))
-    #expect(page.contains("requestAnimationFrame"))
-    #expect(page.contains("enableContinuousUpdates"))
-    #expect(page.contains("function refit()"))
-    #expect(page.contains("current.qualityLevel = 6"))
-}
-
-@MainActor @Test func viewerRuntimeCoalescesFlipsRefitsAndPausesContinuousUpdates() async throws {
+@MainActor @Test func viewerRuntimeCoalescesFlipsAndFlushesWhenRefitted() async throws {
     _ = NSApplication.shared
     let viewer = BrowserBoxViewer()
     let listener = try #require(closedLoopbackPort())
@@ -1123,39 +1111,29 @@ private func closedLoopbackPort() -> Int? {
 
     let result = try await viewer.webView.evaluateJavaScript("""
     (() => {
-      const cuCalls = [];
-      const fbuCalls = [];
-      let rafQueued = [];
+      const visibility = [];
+      let rafQueued = new Map();
+      let nextFrame = 0;
       let flipCount = 0;
       let scaleCount = 0;
       const origRAF = window.requestAnimationFrame;
-      window.requestAnimationFrame = (cb) => { rafQueued.push(cb); return rafQueued.length; };
+      const origCancelRAF = window.cancelAnimationFrame;
+      const origRFB = window.RFB;
+      Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+      window.requestAnimationFrame = (cb) => { rafQueued.set(++nextFrame, cb); return nextFrame; };
+      window.cancelAnimationFrame = (id) => rafQueued.delete(id);
       try {
         let createdDisplay = null;
         window.RFB = function(target) {
-          this._rfbConnectionState = 'connected';
-          this._supportsContinuousUpdates = true;
-          this._enabledContinuousUpdates = true;
-          this._fbWidth = 1280;
-          this._fbHeight = 800;
-          this._sock = {};
           this._display = {
-            _renderQ: [],
-            _renderQPush(a) { this._renderQ.push(a); },
-            _scanRenderQ() {},
-            imageRect() {},
+            pending: () => false,
             flip() { flipCount++; }
           };
           createdDisplay = this._display;
-          this._updateClip = () => {};
-          this._updateScale = () => { scaleCount++; };
-          this._saveExpectedClientSize = () => {};
+          this.refit = () => { scaleCount++; return true; };
+          this.setUpdatesPaused = (paused) => visibility.push(paused);
           this.addEventListener = () => {};
           this.disconnect = () => {};
-        };
-        window.RFB.messages = {
-          enableContinuousUpdates(_sock, enabled, x, y, w, h) { cuCalls.push({ enabled, w, h }); },
-          fbUpdateRequest(_sock, inc, x, y, w, h) { fbuCalls.push({ inc, w, h }); }
         };
         window.swarmBox.connect('/desktop/session/' + 'B'.repeat(43), false);
         const refitOk = window.swarmBox.refit();
@@ -1166,14 +1144,19 @@ private func closedLoopbackPort() -> Int? {
         createdDisplay.flip();
         createdDisplay.flip();
         const beforeRaf = flipCount;
-        const queuedCount = rafQueued.length;
-        while (rafQueued.length) rafQueued.shift()();
-        const afterRaf = flipCount;
+        const queuedCount = rafQueued.size;
+        window.swarmBox.refit();
+        const afterRefit = flipCount;
+        const queuedAfterRefit = rafQueued.size;
         window.swarmBox.pause(true);
         window.swarmBox.pause(false);
-        return { refitOk, scaleCount, afterFirst, beforeRaf, queuedCount, afterRaf, cuCalls, fbuCalls };
+        return { refitOk, scaleCount, afterFirst, beforeRaf, queuedCount, afterRefit, queuedAfterRefit, visibility };
       } finally {
+        window.swarmBox.disconnect();
         window.requestAnimationFrame = origRAF;
+        window.cancelAnimationFrame = origCancelRAF;
+        window.RFB = origRFB;
+        delete document.hidden;
       }
     })()
     """) as? [String: Any]
@@ -1183,147 +1166,9 @@ private func closedLoopbackPort() -> Int? {
     #expect(result?["afterFirst"] as? Int == 1)
     #expect(result?["beforeRaf"] as? Int == 1)
     #expect(result?["queuedCount"] as? Int == 1)
-    #expect(result?["afterRaf"] as? Int == 2)
-    let cuCalls = result?["cuCalls"] as? [[String: Any]] ?? []
-    #expect(cuCalls.count == 2)
-    #expect(cuCalls[0]["enabled"] as? Bool == false)
-    #expect(cuCalls[1]["enabled"] as? Bool == true)
-    let fbuCalls = result?["fbuCalls"] as? [[String: Any]] ?? []
-    #expect(fbuCalls.count == 1)
-    #expect(fbuCalls[0]["inc"] as? Bool == true)
-}
-
-@MainActor @Test func viewerImageRectScansRenderQAfterCreateImageBitmapResolvesAndRejects() async throws {
-    _ = NSApplication.shared
-    let viewer = BrowserBoxViewer()
-    let listener = try #require(closedLoopbackPort())
-    viewer.show(path: goodTicket, control: false, connection: URL(string: "http://127.0.0.1:\(listener)")!)
-    let deadline = Date().addingTimeInterval(10)
-    var ready = false
-    while Date() < deadline {
-        if (try? await viewer.webView.evaluateJavaScript("typeof window.swarmBox === 'object'") as? Bool) == true {
-            ready = true
-            break
-        }
-        try await Task.sleep(for: .milliseconds(50))
-    }
-    #expect(ready)
-
-    // Start async test inside the page: exercise real createImageBitmap fulfillment (1x1 PNG) and rejection (corrupt bytes).
-    _ = try await viewer.webView.evaluateJavaScript("""
-    (() => {
-      window.__bbScanTest = { done: false, error: null };
-      const origRAF = window.requestAnimationFrame;
-      window.requestAnimationFrame = (cb) => { cb(); return 1; };
-      let createdDisplay = null;
-      let scanCalls = 0;
-      let flipCalls = 0;
-      window.RFB = function() {
-        this._rfbConnectionState = 'connected';
-        this._fbWidth = 100;
-        this._fbHeight = 100;
-        this._sock = {};
-        this._display = {
-          _renderQ: [],
-          _renderQPush(item) { this._renderQ.push(item); },
-          _scanRenderQ() {
-            scanCalls++;
-            while (this._renderQ.length > 0) {
-              const head = this._renderQ[0];
-              if (head.type === 'frame') {
-                if (!head.frame.ready) break;
-                this._renderQ.shift();
-              } else if (head.type === 'flip') {
-                this._renderQ.shift();
-                this.flip(true);
-              } else {
-                this._renderQ.shift();
-              }
-            }
-          },
-          imageRect() {},
-          flip() { flipCalls++; }
-        };
-        createdDisplay = this._display;
-        this._updateClip = () => {};
-        this._updateScale = () => {};
-        this._saveExpectedClientSize = () => {};
-        this.addEventListener = () => {};
-        this.disconnect = () => {};
-      };
-      window.RFB.messages = { enableContinuousUpdates() {}, fbUpdateRequest() {} };
-      window.swarmBox.connect('/desktop/session/' + 'C'.repeat(43), false);
-
-      // 1x1 transparent PNG
-      const pngBytes = new Uint8Array([
-        0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00,0x00,0x0d,0x49,0x48,0x44,0x52,
-        0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1f,0x15,0xc4,
-        0x89,0x00,0x00,0x00,0x0a,0x49,0x44,0x41,0x54,0x78,0x9c,0x63,0x00,0x01,0x00,0x00,
-        0x05,0x00,0x01,0x0d,0x0a,0x2d,0xb4,0x00,0x00,0x00,0x00,0x49,0x45,0x4e,0x44,0xae,
-        0x42,0x60,0x82
-      ]);
-
-      (async () => {
-        try {
-          // 1. Valid PNG: decode resolves -> _scanRenderQ drains frame + queued flip.
-          createdDisplay.imageRect(0, 0, 1, 1, 'image/png', pngBytes);
-          const validFrame = createdDisplay._renderQ[0].frame;
-          createdDisplay.flip();
-          const scansBeforeResolve = scanCalls;
-          await validFrame.promise;
-          const scansAfterResolve = scanCalls;
-          const flipsAfterResolve = flipCalls;
-          const qLenAfterResolve = createdDisplay._renderQ.length;
-
-          // 2. Corrupt bytes: decode rejects -> _scanRenderQ drops failed frame + drains queued flip.
-          createdDisplay.imageRect(0, 0, 1, 1, 'image/png', new Uint8Array([1, 2, 3, 4]));
-          const badFrame = createdDisplay._renderQ[0].frame;
-          createdDisplay.flip();
-          await badFrame.promise;
-          const scansAfterReject = scanCalls;
-          const flipsAfterReject = flipCalls;
-          const qLenAfterReject = createdDisplay._renderQ.length;
-
-          window.__bbScanTest = {
-            done: true,
-            scansBeforeResolve,
-            scansAfterResolve,
-            flipsAfterResolve,
-            qLenAfterResolve,
-            scansAfterReject,
-            flipsAfterReject,
-            qLenAfterReject
-          };
-        } catch (err) {
-          window.__bbScanTest = { done: true, error: String(err) };
-        } finally {
-          window.requestAnimationFrame = origRAF;
-        }
-      })();
-      return true;
-    })()
-    """)
-
-    let testDeadline = Date().addingTimeInterval(5)
-    var testResult: [String: Any]?
-    while Date() < testDeadline {
-        if let res = try? await viewer.webView.evaluateJavaScript("window.__bbScanTest") as? [String: Any],
-           res["done"] as? Bool == true {
-            testResult = res
-            break
-        }
-        try await Task.sleep(for: .milliseconds(25))
-    }
-
-    let res = try #require(testResult)
-    #expect(res["error"] == nil)
-    #expect(res["scansBeforeResolve"] as? Int == 0)
-    #expect(res["scansAfterResolve"] as? Int == 1)
-    #expect(res["flipsAfterResolve"] as? Int == 1)
-    #expect(res["qLenAfterResolve"] as? Int == 0)
-    #expect(res["scansAfterReject"] as? Int == 2)
-    #expect(res["flipsAfterReject"] as? Int == 2)
-    #expect(res["qLenAfterReject"] as? Int == 0)
+    #expect(result?["afterRefit"] as? Int == 2)
+    #expect(result?["queuedAfterRefit"] as? Int == 0)
+    #expect((result?["visibility"] as? [Bool]) == [false, true, false])
 }
 
 @MainActor @Test func expandAndCollapseKeepBrowserBoxModelAttachedAndDoubleClickIntact() throws {

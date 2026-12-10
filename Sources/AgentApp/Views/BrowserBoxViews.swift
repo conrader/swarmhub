@@ -71,7 +71,7 @@ final class BrowserBoxWebView: WKWebView {
 
 /// The box's screen in a web view inside the app: a bundled page (`Resources/BrowserBox/viewer.html`) with the bundled
 /// noVNC, loaded at the origin of the app's connection to the server so that the screen's WebSocket carries a matching
-/// Host and Origin. The page only ever receives a single-use ticket path; it fetches nothing else from the server.
+/// Host and Origin. The page opens the socket with a single-use ticket path and fetches nothing else from the server.
 @MainActor final class BrowserBoxViewer: NSObject, ObservableObject, WKNavigationDelegate {
     enum Link: Equatable {
         case idle, opening(control: Bool), watching, controlling
@@ -93,7 +93,11 @@ final class BrowserBoxWebView: WKWebView {
     private var ready = false
     private var expectingLoad = false
     private var pending: (path: String, control: Bool)?
-    private let page: String?
+    private var installedScript = false
+    private var navigation: WKNavigation?
+    private var pageLoad: UUID?
+    private var streamID: String?
+    private(set) var openRequest: UUID?
     private var lastMacChangeCount: Int?
     private var lastSyncedClipboardText: String?
     nonisolated(unsafe) private var keyWindowObserver: NSObjectProtocol?
@@ -115,11 +119,6 @@ final class BrowserBoxWebView: WKWebView {
     override init() {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
-        let module = BrowserBox.resource("novnc.js").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
-        if let script = module.flatMap(BrowserBox.classicScript(fromModule:)) {
-            configuration.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        }
-        page = BrowserBox.resource("viewer.html").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
         webView = BrowserBoxWebView(frame: .zero, configuration: configuration)
         super.init()
         webView.viewer = self
@@ -134,22 +133,49 @@ final class BrowserBoxWebView: WKWebView {
 
     /// Opens the screen through `path` on the connection at `connection` (the page is reloaded when that changed).
     func show(path: String, control: Bool, connection: URL) {
-        guard let page else { link = .ended("The screen viewer is missing from this app."); return }
         link = .opening(control: control)
         pending = (path, control)
-        if base != connection || !ready {
-            base = connection; ready = false; expectingLoad = true
-            webView.loadHTMLString(page, baseURL: connection)
-        } else {
+        if base == connection {
             flush()
+            return
+        }
+        base = connection
+        ready = false
+        streamID = nil
+        let load = UUID()
+        pageLoad = load
+        Task { [weak self] in
+            let assets = await BrowserBox.viewerAssets.value
+            guard let self, self.pageLoad == load else { return }
+            guard let assets else {
+                self.resetPage()
+                if self.link != .idle { self.failed("The screen viewer is missing from this app.") }
+                return
+            }
+            if !self.installedScript {
+                self.webView.configuration.userContentController.addUserScript(
+                    WKUserScript(source: assets.script, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+                )
+                self.installedScript = true
+            }
+            self.expectingLoad = true
+            self.navigation = self.webView.loadHTMLString(assets.page, baseURL: connection)
         }
     }
 
-    func opening(control: Bool) { link = .opening(control: control) }
+    @discardableResult
+    func opening(control: Bool) -> UUID {
+        let request = UUID()
+        openRequest = request
+        pending = nil
+        link = .opening(control: control)
+        return request
+    }
 
     /// While no view shows the screen: the page stops painting it (the connection stays; noVNC asks the box for a
     /// new picture only after it handled the last, so a still page costs next to nothing).
     func setPaused(_ paused: Bool) {
+        guard self.paused != paused else { return }
         self.paused = paused
         applyPause()
     }
@@ -166,10 +192,10 @@ final class BrowserBoxWebView: WKWebView {
         runJS("window.swarmBox && window.swarmBox.pause && window.swarmBox.pause(\(paused))")
     }
 
-    /// Synchronously recalculates noVNC scale & pointer mapping right after reparenting or resizing.
-    func refitScreen() {
+    /// Recalculate scale and pointer mapping after the host moves the viewer.
+    func refitScreen(reparented: Bool) {
         guard ready else { return }
-        runJS("window.swarmBox && window.swarmBox.refit && window.swarmBox.refit()")
+        runJS("window.swarmBox && window.swarmBox.refit(\(reparented))")
     }
 
     /// Handles a left mouse-down on the Browser Box canvas. In watching mode (not Take Control),
@@ -189,16 +215,20 @@ final class BrowserBoxWebView: WKWebView {
     func failed(_ message: String) { link = .ended(message) }
 
     func disconnect() {
+        openRequest = nil
+        streamID = nil
         pending = nil
         if ready { runJS("window.swarmBox && window.swarmBox.disconnect()") }
         link = .idle
     }
 
     private func flush() {
+        let attempt = UUID().uuidString
         guard ready, let (path, control) = pending,
-              let arguments = try? JSONSerialization.data(withJSONObject: [path, control]),
+              let arguments = try? JSONSerialization.data(withJSONObject: [path, control, attempt]),
               let list = String(data: arguments, encoding: .utf8) else { return }
         pending = nil
+        streamID = attempt
         runJS("window.swarmBox.connect.apply(null, \(list))")
     }
 
@@ -213,7 +243,13 @@ final class BrowserBoxWebView: WKWebView {
             object: window,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.syncClipboardToRemote() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.ready, !self.paused {
+                    self.runJS("window.swarmBox.refresh()")
+                }
+                self.syncClipboardToRemote()
+            }
         }
     }
 
@@ -287,6 +323,7 @@ final class BrowserBoxWebView: WKWebView {
 
     func received(_ body: Any) {
         guard let message = body as? [String: Any], let event = message["event"] as? String else { return }
+        if let attempt = message["attempt"] as? String, attempt != streamID { return }
         switch event {
         case "ready": ready = true; applyPause(); flush()
         case "connect":
@@ -303,7 +340,9 @@ final class BrowserBoxWebView: WKWebView {
             lastSyncedClipboardText = capped
             lastMacChangeCount = writePasteboard(capped)
         case "disconnect": if link != .idle { link = .ended(nil) }
-        case "error": link = .ended(message["detail"] as? String)
+        case "error":
+            if !ready { resetPage() }
+            if link != .idle { link = .ended(message["detail"] as? String) }
         default: break
         }
     }
@@ -315,9 +354,33 @@ final class BrowserBoxWebView: WKWebView {
         return .allow
     }
 
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+        viewerNavigationFailed(navigation)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+        viewerNavigationFailed(navigation)
+    }
+
+    private func viewerNavigationFailed(_ navigation: WKNavigation?) {
+        guard let navigation, navigation === self.navigation else { return }
+        resetPage()
+        if link != .idle { failed("The screen viewer could not load.") }
+    }
+
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        ready = false; base = nil
-        link = .ended("The screen viewer stopped.")
+        resetPage()
+        if link != .idle { failed("The screen viewer stopped.") }
+    }
+
+    private func resetPage() {
+        ready = false
+        base = nil
+        navigation = nil
+        pageLoad = nil
+        streamID = nil
+        expectingLoad = false
+        pending = nil
     }
 
     /// The content controller keeps its handlers; this one holds the viewer weakly.
@@ -346,19 +409,16 @@ struct BrowserBoxScreen: NSViewRepresentable {
     }
 
     static func show(_ screen: NSView, in host: NSView) {
-        var changed = false
-        if screen.superview !== host {
+        let reparented = screen.superview !== host
+        if reparented {
             screen.removeFromSuperview()
             screen.autoresizingMask = [.width, .height]
             host.addSubview(screen)
-            changed = true
         }
-        if screen.frame != host.bounds {
-            screen.frame = host.bounds
-            changed = true
-        }
-        if changed, let webView = screen as? BrowserBoxWebView {
-            webView.viewer?.refitScreen()
+        let resized = screen.frame != host.bounds
+        if resized { screen.frame = host.bounds }
+        if reparented || resized, let webView = screen as? BrowserBoxWebView {
+            webView.viewer?.refitScreen(reparented: reparented)
         }
     }
 }
@@ -376,16 +436,19 @@ final class BrowserBoxScreenHost: NSView {
         mountIfReady()
     }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        let wasEmpty = bounds.isEmpty
+        super.setFrameSize(newSize)
+        if wasEmpty { mountIfReady() }
+    }
+
     override func layout() {
         super.layout()
         mountIfReady()
     }
 
     private func mountIfReady() {
-        guard let screen else { return }
-        // Wait until the host is attached to a window (or already owns the view) so we never
-        // bounce WKWebView into an unattached 0×0 host between the inspector and floating window.
-        if window == nil && screen.superview != nil && screen.superview !== self { return }
+        guard let screen, window != nil, !bounds.isEmpty else { return }
         BrowserBoxScreen.show(screen, in: self)
     }
 }
@@ -721,16 +784,20 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
         watchedOnce = true
         problem = nil
         if control { note = nil }
-        viewer.opening(control: control)
+        let request = viewer.opening(control: control)
         do {
             let client = try client()
             let path = try await client.browserBoxTicket(bot: bot, control: control)
+            guard viewer.openRequest == request else { return }
             guard reachable(client.baseURL) else {
                 viewer.failed("The screen is shown only when this server is on this Mac or reached over SSH.")
                 return
             }
-            viewer.show(path: path, control: control, connection: try await client.connectedBaseURL())
+            let connection = try await client.connectedBaseURL()
+            guard viewer.openRequest == request else { return }
+            viewer.show(path: path, control: control, connection: connection)
         } catch {
+            guard viewer.openRequest == request else { return }
             viewer.failed(error.localizedDescription)
         }
         await refreshQuietly()

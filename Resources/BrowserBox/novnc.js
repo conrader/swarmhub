@@ -619,18 +619,17 @@ var Display = class {
     this._fbHeight = height;
     const canvas = this._backbuffer;
     if (canvas.width !== width || canvas.height !== height) {
-      let saveImg = null;
-      if (canvas.width > 0 && canvas.height > 0) {
-        saveImg = this._drawCtx.getImageData(0, 0, canvas.width, canvas.height);
+      // Preserve the overlapping pixels with canvas-to-canvas copies, avoiding a synchronous pixel readback.
+      const saved = document.createElement("canvas");
+      saved.width = Math.min(canvas.width, width);
+      saved.height = Math.min(canvas.height, height);
+      if (saved.width && saved.height) {
+        saved.getContext("2d").drawImage(canvas, 0, 0);
       }
-      if (canvas.width !== width) {
-        canvas.width = width;
-      }
-      if (canvas.height !== height) {
-        canvas.height = height;
-      }
-      if (saveImg) {
-        this._drawCtx.putImageData(saveImg, 0, 0);
+      canvas.width = width;
+      canvas.height = height;
+      if (saved.width && saved.height) {
+        this._drawCtx.drawImage(saved, 0, 0);
       }
     }
     const vp = this._viewportLoc;
@@ -773,16 +772,53 @@ var Display = class {
     if (width === 0 || height === 0) {
       return;
     }
-    const img = new Image();
-    img.src = "data: " + mime + ";base64," + base64_default.encode(arr);
-    this._renderQPush({
-      "type": "img",
-      "img": img,
-      "x": x,
-      "y": y,
-      "width": width,
-      "height": height
-    });
+    // Websock reuses its receive buffer. Blob takes a snapshot before asynchronous decoding.
+    const blob = new Blob([arr], { type: mime });
+    const frame = { ready: false, frame: null, promise: null };
+    frame.promise = this._decodeImage(blob).then(
+      (image) => {
+        if (image.width === width && image.height === height) {
+          frame.frame = image;
+        } else {
+          image.close?.();
+          Warn("Decoded image has incorrect dimensions");
+        }
+        frame.ready = true;
+      },
+      () => {
+        Warn("Could not decode framebuffer image");
+        frame.ready = true;
+      }
+    );
+    this.videoFrame(x, y, width, height, frame);
+  }
+  async _decodeImage(blob) {
+    if (typeof createImageBitmap === "function") {
+      try {
+        return await createImageBitmap(blob);
+      } catch {
+        // Some WebKit releases only support particular formats via HTMLImageElement.
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    try {
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      return image;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  dispose() {
+    // Close pending decoded images after their promises settle, even if the socket closes mid-update.
+    for (const action of this._renderQ) {
+      if (action.type === "frame") {
+        action.frame.promise.then(() => action.frame.frame?.close?.(), () => {});
+      }
+    }
+    this._renderQ.length = 0;
+    this._scanRenderQ();
   }
   videoFrame(x, y, width, height, frame) {
     this._renderQPush({
@@ -797,7 +833,7 @@ var Display = class {
   blitImage(x, y, width, height, arr, offset, fromQueue) {
     if (this._renderQ.length !== 0 && !fromQueue) {
       const newArr = new Uint8Array(width * height * 4);
-      newArr.set(new Uint8Array(arr.buffer, 0, newArr.length));
+      newArr.set(new Uint8Array(arr.buffer, arr.byteOffset + offset, newArr.length));
       this._renderQPush({
         "type": "blit",
         "data": newArr,
@@ -867,10 +903,6 @@ var Display = class {
       this._scanRenderQ();
     }
   }
-  _resumeRenderQ() {
-    this.removeEventListener("load", this._noVNCDisplay._resumeRenderQ);
-    this._noVNCDisplay._scanRenderQ();
-  }
   _scanRenderQ() {
     let ready = true;
     while (ready && this._renderQ.length > 0) {
@@ -888,22 +920,10 @@ var Display = class {
         case "blit":
           this.blitImage(a2.x, a2.y, a2.width, a2.height, a2.data, 0, true);
           break;
-        case "img":
-          if (a2.img.complete) {
-            if (a2.img.width !== a2.width || a2.img.height !== a2.height) {
-              Error2("Decoded image has incorrect dimensions. Got " + a2.img.width + "x" + a2.img.height + ". Expected " + a2.width + "x" + a2.height + ".");
-              return;
-            }
-            this.drawImage(a2.img, a2.x, a2.y);
-          } else {
-            a2.img._noVNCDisplay = this;
-            a2.img.addEventListener("load", this._resumeRenderQ);
-            ready = false;
-          }
-          break;
         case "frame":
           if (a2.frame.ready) {
             let frame = a2.frame.frame;
+            if (!frame) break;
             if (frame.codedWidth < a2.width || frame.codedHeight < a2.height) {
               Warn("Decoded video frame does not cover its full rectangle area. Expecting at least " + a2.width + "x" + a2.height + " but got " + frame.codedWidth + "x" + frame.codedHeight);
             }
@@ -916,7 +936,7 @@ var Display = class {
             const dw = sw;
             const dh = sh;
             this.drawImage(frame, sx, sy, sw, sh, dx, dy, dw, dh);
-            frame.close();
+            frame.close?.();
           } else {
             let display = this;
             a2.frame.promise.then(() => {
@@ -11441,6 +11461,8 @@ var RFB = class _RFB extends EventTargetMixin {
     this._sock = null;
     this._display = null;
     this._flushing = false;
+    this._updatesPaused = false;
+    this._resizeFrame = null;
     this._keyboard = null;
     this._gestures = null;
     this._resizeObserver = null;
@@ -11806,6 +11828,9 @@ var RFB = class _RFB extends EventTargetMixin {
     this._canvas.removeEventListener("mousedown", this._eventHandlers.focusCanvas);
     this._canvas.removeEventListener("touchstart", this._eventHandlers.focusCanvas);
     this._resizeObserver.disconnect();
+    window.cancelAnimationFrame(this._resizeFrame);
+    this._resizeFrame = null;
+    this._display.dispose();
     this._keyboard.ungrab();
     this._gestures.detach();
     this._sock.close();
@@ -11887,17 +11912,36 @@ var RFB = class _RFB extends EventTargetMixin {
     const [currentWidth, currentHeight] = this._currentClientSize();
     return currentWidth == this._expectedClientWidth && currentHeight == this._expectedClientHeight;
   }
-  // Handle browser window resizes
+  // Fit once per paint during live resize. Foregrounding can also refit immediately.
   _handleResize() {
-    if (this._clientHasExpectedSize()) {
-      return;
-    }
-    window.requestAnimationFrame(() => {
-      this._updateClip();
-      this._updateScale();
-      this._saveExpectedClientSize();
+    if (this._clientHasExpectedSize() || this._resizeFrame !== null) return;
+    this._resizeFrame = window.requestAnimationFrame(() => {
+      this._resizeFrame = null;
+      if (this.refit()) this._requestRemoteResize();
     });
-    this._requestRemoteResize();
+  }
+  refit() {
+    const [width, height] = this._currentClientSize();
+    if (!width || !height) return false;
+    this._updateClip();
+    this._updateScale();
+    this._saveExpectedClientSize();
+    return true;
+  }
+  refresh() {
+    this.refit();
+    if (this._rfbConnectionState !== "connected" || this._updatesPaused) return;
+    _RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
+  }
+  setUpdatesPaused(paused) {
+    if (this._updatesPaused === paused) return;
+    this._updatesPaused = paused;
+    if (this._rfbConnectionState !== "connected") return;
+    if (this._supportsContinuousUpdates) {
+      this._enabledContinuousUpdates = !paused;
+      _RFB.messages.enableContinuousUpdates(this._sock, !paused, 0, 0, this._fbWidth, this._fbHeight);
+    }
+    if (!paused) this.refresh();
   }
   // Update state of clipping in Display object, and make sure the
   // configured viewport matches the current screen size
@@ -13390,7 +13434,7 @@ var RFB = class _RFB extends EventTargetMixin {
     switch (msgType) {
       case 0:
         ret = this._framebufferUpdate();
-        if (ret && !this._enabledContinuousUpdates) {
+        if (ret && !this._enabledContinuousUpdates && !this._updatesPaused) {
           _RFB.messages.fbUpdateRequest(
             this._sock,
             true,
@@ -13415,12 +13459,12 @@ var RFB = class _RFB extends EventTargetMixin {
       case 150:
         first = !this._supportsContinuousUpdates;
         this._supportsContinuousUpdates = true;
-        this._enabledContinuousUpdates = false;
-        if (first) {
+        // Later EndOfContinuousUpdates messages acknowledge a pause. A delayed
+        // acknowledgement must not undo an enable already sent on resume.
+        if (first && !this._updatesPaused) {
           this._enabledContinuousUpdates = true;
           this._updateContinuousUpdates();
           Info("Enabling continuous updates.");
-        } else {
         }
         return true;
       case 248:
@@ -13440,11 +13484,11 @@ var RFB = class _RFB extends EventTargetMixin {
       }
       this._sock.rQskipBytes(1);
       this._FBU.rects = this._sock.rQshift16();
-      if (this._display.pending()) {
+      if (this._FBU.rects > 0 && this._display.pending()) {
         this._flushing = true;
         this._display.flush().then(() => {
           this._flushing = false;
-          if (!this._sock.rQwait("message", 1)) {
+          if (this._rfbConnectionState === "connected" && !this._sock.rQwait("message", 1)) {
             this._handleMessage();
           }
         });
