@@ -37,7 +37,13 @@ actor PublishedMediaCache {
     private let byteLimit: Int
     private let fileLimit: Int
     private let videoRanges = NSCache<NSString, CachedVideoRange>()
-    private var videoRangesInFlight: [String: Task<HerdrClient.MediaSliceResponse, Error>] = [:]
+    private var videoRangesInFlight: [String: VideoRangeTransfer] = [:]
+
+    private struct VideoRangeTransfer {
+        let id: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<HerdrClient.MediaSliceResponse, Error>]
+    }
 
     private final class CachedVideoRange: NSObject {
         let response: HerdrClient.MediaSliceResponse
@@ -133,19 +139,54 @@ actor PublishedMediaCache {
     /// Remember partial playback reads across player mounts without treating them as a complete file.
     func videoSlice(cacheKey: String, id: Int, range: ClosedRange<Int64>,
                     client: HerdrClient) async throws -> HerdrClient.MediaSliceResponse {
+        try Task.checkCancellation()
         let key = "\(cacheKey)|\(range.lowerBound)-\(range.upperBound)"
         if let hit = videoRanges.object(forKey: key as NSString) { return hit.response }
-        if let pending = videoRangesInFlight[key] { return try await pending.value }
-        let task = Task {
-            let response = try await client.publishedFileSlice(id: id, range: range)
-            if response.isPartial {
-                videoRanges.setObject(CachedVideoRange(response), forKey: key as NSString, cost: response.data.count)
+
+        let waiterID = UUID()
+        let response = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if videoRangesInFlight[key] != nil {
+                    videoRangesInFlight[key]?.waiters[waiterID] = continuation
+                    return
+                }
+
+                let transferID = UUID()
+                let task = Task {
+                    let result: Result<HerdrClient.MediaSliceResponse, Error>
+                    do {
+                        result = .success(try await client.publishedFileSlice(id: id, range: range))
+                    } catch {
+                        result = .failure(error)
+                    }
+                    finishVideoRange(key: key, transferID: transferID, result: result)
+                }
+                videoRangesInFlight[key] = VideoRangeTransfer(id: transferID, task: task, waiters: [waiterID: continuation])
             }
-            return response
+        } onCancel: {
+            Task { await self.cancelVideoRangeWaiter(key: key, waiterID: waiterID) }
         }
-        videoRangesInFlight[key] = task
-        defer { videoRangesInFlight.removeValue(forKey: key) }
-        return try await task.value
+        try Task.checkCancellation()
+        return response
+    }
+
+    private func cancelVideoRangeWaiter(key: String, waiterID: UUID) {
+        guard let waiter = videoRangesInFlight[key]?.waiters.removeValue(forKey: waiterID) else { return }
+        if videoRangesInFlight[key]?.waiters.isEmpty == true {
+            videoRangesInFlight.removeValue(forKey: key)?.task.cancel()
+        }
+        waiter.resume(throwing: CancellationError())
+    }
+
+    private func finishVideoRange(key: String, transferID: UUID, result: Result<HerdrClient.MediaSliceResponse, Error>) {
+        guard videoRangesInFlight[key]?.id == transferID,
+              let transfer = videoRangesInFlight.removeValue(forKey: key) else { return }
+        if case .success(let response) = result, response.isPartial {
+            videoRanges.setObject(CachedVideoRange(response), forKey: key as NSString, cost: response.data.count)
+        }
+        for waiter in transfer.waiters.values {
+            waiter.resume(with: result)
+        }
     }
 
     /// Persists an already-downloaded immutable artifact (e.g. after Range video streaming completes) so

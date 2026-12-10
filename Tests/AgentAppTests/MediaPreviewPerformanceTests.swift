@@ -12,10 +12,13 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
         let body: Data
     }
 
-    typealias Handler = @Sendable (URLRequest) -> Reply
+    typealias Handler = @Sendable (URLRequest) -> Reply?
     private static let lock = NSLock()
     nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
     nonisolated(unsafe) private static var logs: [String: [URLRequest]] = [:]
+
+    static let stops = AwaitableLog<String>()
+    static let starts = AwaitableLog<String>()
 
     static func serve(_ handler: @escaping Handler) -> (host: String, session: URLSession) {
         let host = "range-\(UUID().uuidString.lowercased()).test"
@@ -44,7 +47,8 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
         Self.logs[host, default: []].append(request)
         Self.lock.unlock()
 
-        let reply = handler?(request) ?? Reply(status: 404, headers: [:], body: Data())
+        Self.starts.append(host)
+        guard let reply = handler?(request) else { return }
         let response = HTTPURLResponse(
             url: request.url!,
             statusCode: reply.status,
@@ -58,7 +62,9 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        if let host = request.url?.host { Self.stops.append(host) }
+    }
 }
 
 @Suite struct MediaPreviewPerformanceTests {
@@ -156,6 +162,23 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
         let client = HerdrClient(baseURL: URL(string: "http://\(http.host)")!, token: "tok", session: http.session)
         await #expect(throws: HerdrClient.Failure.self) {
             _ = try await client.publishedFileSlice(id: 7, range: 0...9)
+        }
+    }
+
+    @Test func publishedMediaCacheCancelsRangeDownloadWhenItsOnlyWaiterCancels() async throws {
+        let http = RangeMockURLProtocol.serve { _ in nil }
+        defer { http.session.invalidateAndCancel() }
+        let client = HerdrClient(baseURL: URL(string: "http://\(http.host)")!, token: "tok", session: http.session)
+        let cache = PublishedMediaCache()
+        let waiter = Task { try await cache.videoSlice(cacheKey: "clip", id: 7, range: 0...6, client: client) }
+        defer { waiter.cancel() }
+
+        try await RangeMockURLProtocol.starts.wait { $0.contains(http.host) }
+        waiter.cancel()
+        try await RangeMockURLProtocol.stops.wait { $0.contains(http.host) }
+        switch await waiter.result {
+        case .failure(let error): #expect(error is CancellationError)
+        case .success: Issue.record("The cancelled waiter returned a response")
         }
     }
 

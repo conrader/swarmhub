@@ -53,6 +53,7 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
 
   let isPaused = false;
   let presentation = null;
+  let paintedFrame = null;
 
   // Keep the first paint immediate and coalesce later dirty rectangles into one canvas blit.
   function optimizeDisplay(display, onPaint) {
@@ -104,12 +105,13 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
     presentation?.dispose();
     presentation = null;
     if (closeSocket) old?.disconnect();
+    paintedFrame = null;
     screen.replaceChildren();
   }
 
   function connect(path, control, attempt) {
     const report = (message) => post(attempt ? {...message, attempt} : message);
-    const previousFrame = rfb?._canvas;
+    const previousFrame = paintedFrame;
     disconnect();
     if (typeof path !== "string" || !valid.test(path)) { report({event: "error", detail: "The screen link was invalid."}); return; }
     if (typeof window.RFB !== "function") { report({event: "error", detail: "The screen viewer did not load."}); return; }
@@ -123,15 +125,16 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
       report({event: "error", detail: "The screen could not be opened."});
       return;
     }
-    // Keep the last painted canvas briefly during a mode switch. Its socket and input
-    // listeners were already removed by disconnect(), and the new connection owns the screen.
-    if (previousFrame?.width && previousFrame.height) {
+    // The old socket is closed, but its last frame can cover the new canvas during negotiation.
+    if (previousFrame) {
       previousFrame.classList.add("previous-frame");
       screen.append(previousFrame);
-      setTimeout(() => previousFrame.remove(), 1000);
+      paintedFrame = previousFrame;
     }
     presentation = optimizeDisplay(current._display, () => {
-      if (current._rfbConnectionState === "connected") previousFrame?.remove();
+      if (rfb !== current || current._rfbConnectionState !== "connected") return;
+      previousFrame?.remove();
+      paintedFrame = current._canvas;
     });
     current.viewOnly = !control;
     current.scaleViewport = true;

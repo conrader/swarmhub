@@ -119,3 +119,60 @@ test("refitting skips zero dimensions and uses the next real viewport size", asy
   assert.equal(viewer.refit(), true);
   assert.deepEqual(calls, ["clip", "scale", "save"]);
 });
+
+test("the native viewer holds its last frame through negotiation and drops it on paint or disconnect", async () => {
+  const page = await readFile(new URL("../../Resources/BrowserBox/viewer.html", import.meta.url), "utf8");
+  const frames = [];
+  const screen = {
+    children: [],
+    append(frame) { this.children.push(frame); },
+    replaceChildren() { this.children = []; },
+    addEventListener() {}
+  };
+  class RFB extends EventTarget {
+    constructor(target) {
+      super();
+      this._canvas = {classList: {add() {}}, remove() {
+        target.children = target.children.filter((child) => child !== this);
+      }};
+      target.append(this._canvas);
+      this._display = {pending: () => false, flip() {}};
+      this._rfbConnectionState = "connecting";
+      frames.push(this);
+    }
+    disconnect() { this.dispatchEvent(new Event("disconnect")); }
+    setUpdatesPaused() {}
+    refit() {}
+  }
+  const window = {RFB, addEventListener() {}};
+  const document = {getElementById: () => screen, addEventListener() {}};
+  vm.runInNewContext(page.match(/<script>([\s\S]*)<\/script>/)[1], {
+    window, document, URL, location: {origin: "http://localhost", protocol: "http:"},
+    setTimeout() { assert.fail("frame retention must not depend on a timer"); }
+  });
+  const switchMode = () => window.swarmBox.connect("/desktop/session/" + "A".repeat(43), false);
+  const paint = (frame) => {
+    frame._display._damageBounds = {left: 0, top: 0, right: 4, bottom: 4};
+    frame._display.flip();
+  };
+  switchMode();
+  frames[0]._rfbConnectionState = "connected";
+  paint(frames[0]);
+
+  switchMode();
+  frames[1]._rfbConnectionState = "connected";
+  frames[1].dispatchEvent(new Event("connect"));
+  assert.ok(screen.children.includes(frames[0]._canvas));
+
+  switchMode();
+  assert.ok(screen.children.includes(frames[0]._canvas));
+  assert.ok(!screen.children.includes(frames[1]._canvas));
+  frames[2]._rfbConnectionState = "connected";
+  paint(frames[2]);
+  assert.deepEqual(screen.children, [frames[2]._canvas]);
+
+  switchMode();
+  assert.ok(screen.children.includes(frames[2]._canvas));
+  frames[3].dispatchEvent(new Event("disconnect"));
+  assert.deepEqual(screen.children, []);
+});

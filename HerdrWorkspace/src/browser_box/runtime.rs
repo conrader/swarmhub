@@ -725,7 +725,7 @@ impl Runtime {
         args.extend(owner.labels("box"));
         args.push("--network".into());
         args.push(owner.network_name().into());
-        let cpus = self.docker_ncpu.unwrap_or(2).clamp(2, 4).to_string();
+        let cpus = self.docker_ncpu.filter(|&count| count > 0).unwrap_or(2).min(4).to_string();
         args.extend(os(&[
             "--network-alias",
             "box",
@@ -1106,7 +1106,7 @@ mod tests {
     fn box_cpu_limit_scales_with_the_docker_daemon() {
         let owner = owner();
         for (ncpu, cpus) in [
-            (None, "2"), (Some(0), "2"), (Some(1), "2"), (Some(2), "2"),
+            (None, "2"), (Some(0), "2"), (Some(1), "1"), (Some(2), "2"),
             (Some(3), "3"), (Some(4), "4"), (Some(16), "4"),
         ] {
             let runtime = Runtime { docker_ncpu: ncpu, ..rt(Kind::Docker) };

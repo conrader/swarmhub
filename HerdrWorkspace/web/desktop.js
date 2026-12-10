@@ -34,6 +34,7 @@
   let checked = 0;
   let checking = false;
   let stream = null;
+  let paintedFrame = null;
   let sequence = 0;
   let reconnectOnReturn = false;
   // The bot whose browser box the button opens, when the active agent is a bot with its box on.
@@ -89,6 +90,11 @@
     const previousStream = stream;
     stream = null;
     previousStream?.disconnect();
+    clearScreen();
+  }
+
+  function clearScreen() {
+    paintedFrame = null;
     screen.replaceChildren();
   }
 
@@ -99,8 +105,14 @@
   }
 
   async function connect(takeover = false) {
+    const previousFrame = paintedFrame;
     disconnect();
     if (!current || !dialog.open) return;
+    if (previousFrame) {
+      previousFrame.classList.add("desktop-previous-frame");
+      screen.append(previousFrame);
+      paintedFrame = previousFrame;
+    }
     const attempt = sequence;
     const target = current;
     control.disabled = watch.disabled = true;
@@ -117,6 +129,17 @@
       const url = new URL(path,location.origin);
       url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
       const rfb = stream = new RFB(screen,url.href,{shared:true});
+      const display = rfb._display;
+      const flip = display.flip.bind(display);
+      display.flip = (fromQueue) => {
+        const {left, top, right, bottom} = display._damageBounds;
+        const paints = (fromQueue || !display.pending()) && right > left && bottom > top;
+        flip(fromQueue);
+        if (paints && attached() && stream === rfb && rfb._rfbConnectionState === "connected") {
+          previousFrame?.remove();
+          paintedFrame = rfb._canvas;
+        }
+      };
       rfb.viewOnly = !takeover;
       rfb.scaleViewport = true;
       rfb.resizeSession = false;
@@ -133,13 +156,13 @@
         watch.disabled = false;
         status.textContent = takeover ? "You have control. Click the desktop to use its keyboard and pointer."
           : "Watching the desktop. Take over when you need to use the keyboard or pointer.";
-        if (takeover) teaching?.bind(screen.querySelector("canvas"),
+        if (takeover) teaching?.bind(rfb._canvas,
           () => attached() && stream === rfb && !rfb.viewOnly, () => targetMatches(target));
       });
       rfb.addEventListener("disconnect", () => {
         if (!attached() || stream !== rfb) return;
         stream = null;
-        screen.replaceChildren();
+        clearScreen();
         teaching?.bind();
         reconnectOnReturn = document.hidden && !takeover;
         control.hidden = true;
@@ -149,6 +172,7 @@
       });
     } catch (error) {
       if (!attached()) return;
+      disconnect();
       control.hidden = true;
       watch.hidden = watch.disabled = false;
       watch.textContent = "Reconnect as viewer";

@@ -1,11 +1,21 @@
 #desktop-dialog { width:min(1040px, calc(100% - 24px)); }
 #desktop-screen {
+  position:relative;
   background:#101116;
   height:clamp(220px, 65vh, 700px);
   min-width:0;
   border:1px solid var(--line);
   border-radius:8px;
   overflow:hidden;
+}
+#desktop-screen .desktop-previous-frame {
+  position:absolute;
+  inset:0;
+  width:100% !important;
+  height:100% !important;
+  object-fit:contain;
+  pointer-events:none;
+  z-index:1;
 }
 #desktop-teaching { margin:8px 0 12px; }
 #desktop-teach-review h3 { margin:10px 0 0; }
