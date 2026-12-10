@@ -85,14 +85,15 @@ fn merge_codex(current: Option<&Quota>, account_id: Option<&str>, snapshot: &Val
     let credits = &snapshot["credits"];
     let spend_control_reached = credits["spendControlReached"].as_bool() == Some(true)
         || snapshot["spendControlReached"].as_bool() == Some(true);
-    if let Some(credits) = credits.as_object() {
-        quota.extra_usage = !spend_control_reached
-            && ["unlimited", "hasCredits"].iter().any(|key| {
-                credits.get(*key).and_then(Value::as_bool) == Some(true)
-            });
-        heard = true;
-    } else if spend_control_reached {
+    if spend_control_reached {
         quota.extra_usage = false;
+        heard = true;
+    } else if credits.is_object() {
+        let unlimited = credits["unlimited"].as_bool();
+        let has_credits = credits["hasCredits"].as_bool();
+        if unlimited.is_some() || has_credits.is_some() {
+            quota.extra_usage = unlimited == Some(true) || has_credits == Some(true);
+        }
         heard = true;
     }
     if !heard {
@@ -633,6 +634,25 @@ mod tests {
         assert!(out().is_empty());
         save(json!({"credits":{"hasCredits":true,"unlimited":true,"spendControlReached":true}}));
         assert_eq!(out(), [("Codex".to_owned(), 2_000_000)]);
+    }
+
+    #[test]
+    fn codex_balance_only_update_preserves_credit_availability() {
+        let current = merge_codex(None, Some("A"), &json!({"credits":{"hasCredits":true}}), 1).unwrap();
+        let balance_only = json!({"credits":{"balance":"10.00"}});
+        let updated = merge_codex(Some(&current), Some("A"), &balance_only, 2).unwrap();
+        assert!(updated.extra_usage);
+        assert_eq!(updated.updated_ms, 2);
+
+        for stop in [
+            json!({"credits":{"hasCredits":false}}),
+            json!({"credits":{"balance":"10.00","spendControlReached":true}}),
+            json!({"credits":{"balance":"10.00"},"spendControlReached":true}),
+        ] {
+            let stopped = merge_codex(Some(&updated), Some("A"), &stop, 3).unwrap();
+            assert!(!stopped.extra_usage);
+            assert!(!merge_codex(Some(&stopped), Some("A"), &balance_only, 4).unwrap().extra_usage);
+        }
     }
 
     #[test]

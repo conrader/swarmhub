@@ -1605,15 +1605,19 @@ fn review_tier_with_policy(
 ) -> Result<Tier, String> {
     if let Some(pinned) = pinned
         && let Some(resolved) = safe_review_candidate(pinned, templates, catalog, &[], tool_review)
-        && !(ag_claude_tight && is_antigravity_claude(&resolved, templates, catalog))
     {
-        if crate::bots::quota_fallback::is_out(out, &resolved.template) {
+        let ag_claude = is_antigravity_claude(&resolved, templates, catalog);
+        if crate::bots::quota_fallback::is_out(out, &resolved.template)
+            || (ag_claude && is_antigravity_claude_out(out))
+        {
             return Err(format!(
                 "No review helper was started: the provider for the pinned reviewer {} / {} is out of quota.",
                 resolved.template, resolved.model
             ));
         }
-        return Ok(resolved);
+        if !(ag_claude_tight && ag_claude) {
+            return Ok(resolved);
+        }
     }
     review_tier_with_guard(
         author,
@@ -4175,6 +4179,43 @@ mod tests {
             "No review helper was started: the provider for the pinned reviewer swarmhub-codex / gpt-6.2-astra is out of quota."
         );
         assert_eq!(pick(None, &out), Ok(fallback));
+    }
+
+    #[test]
+    fn pinned_antigravity_claude_refuses_exhausted_model_pool() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let agy: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-antigravity",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-antigravity"
+        }))
+        .unwrap();
+        let templates = [agy, codex];
+        let claude = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "claude-haiku-4-5".into(),
+        };
+        let gemini = Tier {
+            template: claude.template.clone(),
+            model: "gemini-4-neon-medium".into(),
+        };
+        let allowed = [gemini.clone()];
+        let out = [("Antigravity Claude and GPT".into(), 999)];
+        let pick = |pinned, out: &[(String, i64)], tight| {
+            review_tier_with_policy(
+                Some(pinned), Some("openai"), &allowed, &templates, &catalog, out, false, tight, None,
+            )
+        };
+        assert_eq!(pick(&claude, &[], false), Ok(claude.clone()));
+        for tight in [false, true] {
+            assert_eq!(
+                pick(&claude, &out, tight).unwrap_err(),
+                "No review helper was started: the provider for the pinned reviewer swarmhub-antigravity / claude-haiku-4-5 is out of quota."
+            );
+        }
+        assert_eq!(pick(&gemini, &out, false), Ok(gemini.clone()));
     }
 
     #[tokio::test]
