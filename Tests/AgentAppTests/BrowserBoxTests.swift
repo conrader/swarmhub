@@ -629,6 +629,89 @@ private func closedLoopbackPort() -> Int? {
     #expect(result?["upCount"] as? Int == 1)
 }
 
+@MainActor @Test func takeoverSendsStationaryClickAndDragThroughNoVNC() async throws {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    viewer.webView.frame = NSRect(x: 0, y: 0, width: 400, height: 300)
+    // The empty ticket loads the app's page without opening a screen connection.
+    viewer.show(path: "", control: false, connection: URL(string: "http://127.0.0.1:9")!)
+    let deadline = Date().addingTimeInterval(10)
+    while Date() < deadline {
+        if (try? await viewer.webView.evaluateJavaScript("typeof window.RFB === 'function'") as? Bool) == true { break }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    let result = try #require(try await viewer.webView.evaluateJavaScript("""
+    (() => {
+      // Supply two in-process RFB servers to the real viewer, without listening on a port.
+      const packets = [];
+      let socket;
+      window.WebSocket = class {
+        constructor() { socket = this; }
+        binaryType = '';
+        protocol = '';
+        readyState = 'connecting';
+        onerror = null;
+        onmessage = null;
+        onopen = null;
+        send(bytes) {
+          if (bytes.length === 6 && bytes[0] === 5) {
+            packets.push([bytes[1], bytes[2] * 256 + bytes[3], bytes[4] * 256 + bytes[5]]);
+          }
+        }
+        close() { this.readyState = 'closed'; this.onclose({code: 1000}); }
+      };
+      const screen = document.getElementById('screen');
+      screen.style.cssText = 'width:200px;height:150px;left:20px;top:10px';
+      function open(control) {
+        window.swarmBox.connect('/desktop/session/' + 'A'.repeat(43), control);
+        socket.readyState = 'open';
+        socket.onopen();
+        const receive = (bytes) => socket.onmessage({data: new Uint8Array(bytes).buffer});
+        receive(new TextEncoder().encode('RFB 003.008\\n'));
+        receive([1, 1]); // None security
+        receive([0, 0, 0, 0]); // SecurityResult
+        receive([1, 144, 1, 44, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+        return screen.firstElementChild.querySelector('canvas');
+      }
+      function mouse(target, type, buttons, x, y = 30) {
+        target.dispatchEvent(new MouseEvent(type, {
+          bubbles: true, cancelable: true, buttons, clientX: x, clientY: y
+        }));
+      }
+      const watch = open(false);
+      mouse(watch, 'mousedown', 1, 50);
+      const watchingCapture = document.captureElement !== null;
+      const canvas = open(true);
+      mouse(canvas, 'mousedown', 1, 50);
+      // A stationary release can land on the canvas before hit testing the new overlay.
+      mouse(canvas, 'mouseup', 0, 50);
+      const stationaryCapture = document.captureElement !== null;
+      const click = packets.splice(0);
+      // The next press should hit the canvas without recovery moving the remote pointer.
+      mouse(document.elementFromPoint(50, 30), 'mousedown', 1, 50);
+      mouse(canvas, 'mouseup', 0, 50);
+      const nextClick = packets.splice(0);
+
+      mouse(canvas, 'mousedown', 1, 50);
+      const proxy = document.getElementById('noVNC_mouse_capture_elem');
+      mouse(proxy, 'mousemove', 1, 60);
+      mouse(proxy, 'mousemove', 1, 70);
+      mouse(proxy, 'mouseup', 0, 70);
+      const drag = packets.splice(0);
+
+      mouse(canvas, 'mousedown', 1, 50);
+      window.swarmBox.disconnect();
+      return { watchingCapture, stationaryCapture, disconnectedCapture: document.captureElement !== null, click, nextClick, drag };
+    })()
+    """) as? [String: Any])
+    #expect(result["watchingCapture"] as? Bool == false)
+    #expect(result["stationaryCapture"] as? Bool == false)
+    #expect(result["disconnectedCapture"] as? Bool == false)
+    #expect(result["click"] as? [[Int]] == [[1, 60, 40], [0, 60, 40]])
+    #expect(result["nextClick"] as? [[Int]] == [[1, 60, 40], [0, 60, 40]])
+    #expect(result["drag"] as? [[Int]] == [[1, 60, 40], [1, 80, 40], [1, 100, 40], [0, 100, 40]])
+}
+
 // MARK: Passkeys & 2FA client models
 
 @Test func passkeysAndTotpClientDecodeAndSendExpectedRoutes() async throws {

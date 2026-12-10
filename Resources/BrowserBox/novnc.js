@@ -385,6 +385,12 @@ var _elementForUnflushedEvents = null;
 document.captureElement = null;
 function _captureProxy(e2) {
   if (_captureRecursion) return;
+  // A stationary release can still target the canvas. Let it handle the
+  // original event, but end capture before its handler stops propagation.
+  if (e2.type === "mouseup" && e2.target === document.captureElement) {
+    releaseCapture();
+    return;
+  }
   const newEv = new e2.constructor(e2.type, e2);
   _captureRecursion = true;
   if (document.captureElement) {
@@ -433,7 +439,7 @@ function setCapture(target) {
     _capturedElemChanged();
     proxyElem.style.display = "";
     window.addEventListener("mousemove", _captureProxy);
-    window.addEventListener("mouseup", _captureProxy);
+    window.addEventListener("mouseup", _captureProxy, true);
   }
 }
 function releaseCapture() {
@@ -450,7 +456,7 @@ function releaseCapture() {
     const proxyElem = document.getElementById("noVNC_mouse_capture_elem");
     proxyElem.style.display = "none";
     window.removeEventListener("mousemove", _captureProxy);
-    window.removeEventListener("mouseup", _captureProxy);
+    window.removeEventListener("mouseup", _captureProxy, true);
   }
 }
 
@@ -11784,6 +11790,9 @@ var RFB = class _RFB extends EventTargetMixin {
   }
   _disconnect() {
     Debug(">> RFB.disconnect");
+    if (document.captureElement === this._canvas) {
+      releaseCapture();
+    }
     this._cursor.detach();
     this._canvas.removeEventListener("gesturestart", this._eventHandlers.handleGesture);
     this._canvas.removeEventListener("gesturemove", this._eventHandlers.handleGesture);
@@ -12164,7 +12173,10 @@ var RFB = class _RFB extends EventTargetMixin {
     }
     ev.stopPropagation();
     ev.preventDefault();
-    if (ev.type === "click" || ev.type === "contextmenu") {
+    if (ev.type === "click" || ev.type === "contextmenu" || this._rfbConnectionState !== "connected") {
+      return;
+    }
+    if (this._viewOnly && !this.dragViewport) {
       return;
     }
     let pos = clientToElement(
