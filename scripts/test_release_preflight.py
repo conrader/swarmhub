@@ -139,14 +139,23 @@ class ReleasePreflightTests(unittest.TestCase):
         self.assertTrue(failures[0].startswith("FAIL  privacy: git could not compare with v9.9.9-missing"), out)
 
     def test_the_swift_step_runs_under_the_macs_bash(self):
-        self.fake("swift", 'echo "swift $*" > "$HOME/swift-args"; exit 0\n')
+        self.fake("swift", 'echo "swift $*" >> "$HOME/swift-args"; exit 0\n')
         self.fake("uname", 'if [ "$1" = -s ]; then echo Darwin; else /usr/bin/uname "$@"; fi\n')
         code, failures, out = self.run_preflight(SWARMHUB_PREFLIGHT_SKIP="scripts,resources")
         self.assertEqual((code, failures), (0, []), out)
         self.assertIn("ok    swift: swift build\n", out)
-        self.assertEqual((Path(self.scratch.name) / "swift-args").read_text(), "swift build\n")
+        calls = Path(self.scratch.name) / "swift-args"
+        self.assertEqual(calls.read_text().splitlines(), [
+            "swift build",
+            "swift test --no-parallel --filter BotSwitchBenchmarkTests",
+        ])
+        calls.unlink()
         code, _, out = self.run_preflight(SWARMHUB_PREFLIGHT_SKIP="scripts,resources", SWARMHUB_PREFLIGHT_SWIFT="release")
         self.assertIn("ok    swift: swift build -c release", out)
+        self.assertEqual(calls.read_text().splitlines(), [
+            "swift build -c release",
+            "swift test -c release --no-parallel --filter BotSwitchBenchmarkTests",
+        ])
         self.fake("swift", "echo 'Sources/A.swift:3:1: error: cannot find X in scope'; exit 1\n")
         code, failures, out = self.run_preflight(SWARMHUB_PREFLIGHT_SKIP="scripts,resources")
         self.assertEqual(failures, ["FAIL  swift: swift build failed: Sources/A.swift:3:1: error: cannot find X in scope"], out)
