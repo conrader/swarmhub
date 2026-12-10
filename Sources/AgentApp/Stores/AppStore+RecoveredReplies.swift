@@ -9,6 +9,7 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
     let after: Int
     let taskDigest: Data
     var taskID: Int? = nil
+    var personQueued: Bool? = nil
 
     init(server: String, turn: HerdrClient.Turn, text: String) {
         self.server = server
@@ -18,17 +19,33 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
         after = turn.after
         taskDigest = Self.digest(text)
         taskID = turn.taskID
+        personQueued = turn.personQueued ? true : nil
     }
 
     private static func digest(_ text: String) -> Data { Data(SHA256.hash(data: Data(text.utf8))) }
 
     enum Outcome {
-        case waiting, unresolved
+        case waiting, sent, unresolved
+        case notSent(String?)
         case answered(HerdrClient.Item, [HerdrPublishedResult])
     }
 
     func resolve(_ items: [HerdrClient.Item]) -> Outcome {
         let rows = items.filter { $0.id > after }.sorted { $0.id < $1.id }
+        if personQueued == true, let taskID {
+            guard let task = rows.first(where: { $0.id == taskID && $0.kind == "task" }) else { return .waiting }
+            switch task.state {
+            case "pending": return .waiting
+            case "not_sent": return .notSent(task.detail)
+            case "sent":
+                if let reply = rows.first(where: {
+                    $0.id > taskID && $0.kind == "reply" && !$0.isMemoryProposal && !$0.text.isEmpty
+                        && ($0.replyToId == taskID || $0.replyToIds?.contains(taskID) == true || $0.answerTo?.id == taskID)
+                }) { return .answered(reply, []) }
+                return .sent
+            default: return .unresolved
+            }
+        }
         guard let task = rows.firstIndex(where: { $0.kind == "task" }) else { return .waiting }
         guard rows[task].reachedAgent, Self.digest(rows[task].text) == taskDigest else { return .unresolved }
         let following = rows.suffix(from: task + 1)
@@ -129,7 +146,13 @@ extension AppStore {
             return !Task.isCancelled && current()
         }
         guard current() else { return false }
-        if case .waiting = outcome {
+        switch outcome {
+        case .waiting, .sent:
+            if case .sent = outcome, herdrDelivery(for: row, in: conversation) != .sent {
+                updateHerdrDelivery(.sent, for: row, in: conversation)
+                bot.objectWillChange.send()
+                save()
+            }
             let workspace: HerdrClient.Workspace
             do {
                 workspace = try await client.workspace()
@@ -137,11 +160,13 @@ extension AppStore {
                 return !Task.isCancelled && current()
             }
             guard current() else { return false }
-            let sessionDead = workspace.core.map { core in
-                core != receipt.core || !workspace.agents.contains {
-                    $0.address == receipt.address && $0.createdMs == receipt.createdMs && $0.isLive
-                }
-            } ?? false
+            let agent = workspace.agents.first { $0.address == receipt.address && $0.createdMs == receipt.createdMs && $0.isLive }
+            if receipt.personQueued == true, workspace.core == receipt.core, let agent {
+                let status = HerdrTurnStatus.of(agentState: agent.status?.state ?? "", program: workspace.program(of: agent),
+                                                detail: agent.status?.msg, began: false, starting: false)
+                if updateHerdrRuntimeWarning(status, for: row) { bot.objectWillChange.send(); save() }
+            }
+            let sessionDead = workspace.core.map { $0 != receipt.core || agent == nil } ?? false
             if sessionDead {
                 // Re-read history once to avoid a race where the reply landed right as the session exited.
                 do {
@@ -152,15 +177,26 @@ extension AppStore {
                     return !Task.isCancelled && current()
                 }
                 guard current() else { return false }
-                if case .waiting = outcome {
-                    outcome = .unresolved
+                switch outcome {
+                case .waiting, .sent: outcome = .unresolved
+                default: break
                 }
             }
+        default: break
         }
         switch outcome {
-        case .waiting: return true
-        case .unresolved: break
+        case .waiting, .sent: return true
+        case .unresolved:
+            if receipt.personQueued == true, herdrDelivery(for: row, in: conversation) != .sent {
+                updateHerdrDelivery(.unconfirmed, for: row, in: conversation)
+            }
+        case .notSent(let reason):
+            updateHerdrDelivery(.failed, for: row, in: conversation)
+            row.turnState = .notSent
+            row.metadata[TurnKey.why] = "error"
+            if let reason { addWarning(reason, in: conversation, after: row) }
         case .answered(let reply, let results):
+            if receipt.personQueued == true { updateHerdrDelivery(.sent, for: row, in: conversation) }
             restoreSavedAnswer(reply, results: results, for: row, in: bot, group: group, serverID: server.id)
         }
         row.deliveryReceipt = nil

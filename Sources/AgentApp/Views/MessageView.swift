@@ -213,6 +213,10 @@ struct MessageRowView: View, @MainActor Equatable {
                 if let automatic = ChoiceReply.automaticCaption(message) {
                     Label(automatic, systemImage: "clock.arrow.circlepath").font(.caption2).foregroundStyle(.secondary)
                 }
+                if let delivery = HerdrMessageDelivery(message) {
+                    Text(delivery.line).font(.caption2).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("chat.message.deliveryStatus")
+                }
                 if message.isSteer || message.isCorrection, let caption = SteerCopy.caption(message) {
                     if message.failedSteerRecipient != nil {
                         Label(TurnKey.notSentLabel, systemImage: "exclamationmark.circle.fill").font(.caption2).foregroundStyle(AppColor.failure)

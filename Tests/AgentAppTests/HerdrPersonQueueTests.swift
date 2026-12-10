@@ -1,0 +1,175 @@
+import Foundation
+import Testing
+@testable import AgentApp
+
+@Suite struct HerdrPersonQueueTests {
+    @Test(arguments: [false, true])
+    func busyDeliveryUsesAdvertisedBridgeAndResumesByTaskID(withFiles: Bool) async throws {
+        let reads = AwaitableLog<String>()
+        let path = "/api/agents/t7/9/messages" + (withFiles ? "/with-files" : "")
+        let (host, session) = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                return (200, ["core": "c", "bridge": ["api": 5, "version": "0.2.86"], "attachments": true,
+                              "agents": [["name": "bot", "address": "t7", "created_ms": 9, "state": "live",
+                                          "status": ["state": "working"]]], "templates": []] as [String: Any])
+            case path:
+                let body = request.bodyData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                #expect(body.contains("\"queue_if_busy\":true"))
+                if withFiles { #expect(body.contains("note.txt")) }
+                return (202, ["queued": true, "priority": "person", "task_id": 25] as [String: Any])
+            case "/api/history/c/t7/9":
+                let priorReply: [String: Any] = ["id": 26, "kind": "reply", "reply_to_id": 23, "text": "Other work"]
+                let count = reads.all.count
+                reads.append("history")
+                switch count {
+                case 0: return (200, ["items": [["id": 24, "kind": "task", "text": "Background work"]]])
+                case 1: return (200, ["items": [priorReply, ["id": 25, "kind": "task", "state": "pending", "text": "Follow-up"]]])
+                case 2: return (503, ["error": "Connection dropped"])
+                case 3: return (200, ["items": [priorReply, ["id": 25, "kind": "task", "state": "sent", "text": "Follow-up"]]])
+                default:
+                    return (200, ["items": [priorReply, ["id": 25, "kind": "task", "state": "sent", "text": "Follow-up"],
+                                           ["id": 27, "kind": "reply", "reply_to_id": 25, "text": "Follow-up answered"]]])
+                }
+            default: return (404, [:])
+            }
+        }
+        var client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "t", session: session)
+        client.pollInterval = .milliseconds(5)
+        let files = withFiles ? [HerdrClient.TaskFile(name: "note.txt", mime: "text/plain", data: Data("A note".utf8))] : []
+        let turn = try await HerdrClient.$allowsPersonQueue.withValue(true) {
+            try await client.deliver("Follow-up", name: "bot", template: nil, files: files)
+        }
+        #expect(turn.personQueued && turn.taskID == 25 && turn.steerReference == nil)
+        let statuses = AwaitableLog<HerdrTurnStatus>()
+        let reply = try await client.replyWithActivity(to: turn, status: statuses.append, tool: { _, _ in }, partial: { _ in }, live: { _ in })
+        #expect(reply.text == "Follow-up answered" && reply.ids == [27])
+        #expect(statuses.all.contains(.reconnecting) && statuses.all.contains(.personSent))
+        #expect(MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "POST" }.count == 1)
+    }
+
+    @Test @MainActor func explicitQueueReachesWorkspaceWhileCurrentTurnStaysSteerable() async throws {
+        let (store, bot) = steerStore(ScriptedTurnBackend())
+        let name = bot.herdrAgentName
+        let question = ChatMessage(role: .user, content: "Current question")
+        let answer = ChatMessage(role: .assistant, content: "", isStreaming: true,
+                                 metadata: [TurnKey.forUser: question.id.uuidString], turnState: .incomplete)
+        let active = store.beginTurn(in: bot, bot: bot, assistant: answer)
+        active.steerAvailable = true
+        answer.deliveryReceipt = HerdrDeliveryReceipt(server: HerdrServer.defaultID,
+            turn: .init(core: "c", address: "t7", createdMs: 9, after: 12, launched: false, taskID: 13), text: question.content)
+        bot.messages = [question, answer]
+        let (host, session) = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                return (200, ["core": "c", "bridge": ["api": 5, "version": "0.2.86"],
+                              "agents": [["name": name, "address": "t7", "created_ms": 9, "state": "live",
+                                          "status": ["state": "working"]]], "templates": []] as [String: Any])
+            case "/api/agents/t7/9/messages":
+                return (202, ["queued": true, "priority": "person", "task_id": 25] as [String: Any])
+            case "/api/history/c/t7/9":
+                return (200, ["items": [["id": 25, "kind": "task", "state": "sent", "text": "Queue this"],
+                                        ["id": 26, "kind": "reply", "reply_to_id": 25, "text": "Follow-up answered"]]])
+            default: return (404, [:])
+            }
+        }
+        let address = "http://\(host)"
+        let client = HerdrClient(baseURL: URL(string: address)!, token: "t", session: session)
+        store.saveHerdrServer(.init(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: address), token: "t")
+        store.herdrClientSetup = { $0.session = session }
+        active.backend = HerdrBackend(client: client, botName: bot.name, botID: bot.id, agentName: name, template: nil)
+        #expect(store.send(text: "Queue this", queueFollowUp: true))
+        let user = try #require(bot.messages.first { $0.content == "Queue this" })
+        store.submitDirectFollowUps(in: bot)
+        try await waitUntil(timeout: .seconds(8)) { bot.messages.contains { $0.role == .assistant && $0.content == "Follow-up answered" } }
+        #expect(store.turn(in: bot) === active && active.steerAvailable)
+        #expect(user.metadata[SteerKey.steer] == nil && HerdrMessageDelivery(user) == .sent)
+        #expect(MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "POST" }.map { $0.url?.path } == ["/api/agents/t7/9/messages"])
+        #expect(store.turns.nextMessages.isEmpty)
+    }
+
+    @Test func existingTurnIgnoresTheNextTaskAndItsReply() {
+        var follower = HerdrTurnFollower(after: 10, submittedText: "First")
+        follower.submittedTaskID = 11
+        follower.take(rows: [
+            .init(id: 11, kind: "task", text: "First", state: "sent"),
+            .init(id: 12, kind: "task", text: "Follow-up", state: "sent"),
+            .init(id: 13, kind: "reply", text: "First answer", replyToId: 11),
+            .init(id: 14, kind: "reply", text: "Second answer", replyToId: 12)
+        ])
+        #expect(follower.judgeSaved(now: .now) == .reply("First answer"))
+        #expect(follower.replyIDs == [13])
+    }
+
+    @Test func missingAdmissionReceiptIsUnconfirmedAndIsNotPostedAgain() async throws {
+        let (host, session) = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                return (200, ["core": "c", "bridge": ["api": 5, "version": "0.2.86"],
+                              "agents": [["name": "bot", "address": "t7", "created_ms": 9, "state": "live",
+                                          "status": ["state": "working"]]], "templates": []] as [String: Any])
+            case "/api/history/c/t7/9": return (200, ["items": []])
+            case "/api/agents/t7/9/messages": return (503, ["error": "Response lost at gateway"])
+            default: return (404, [:])
+            }
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "t", session: session)
+        await HerdrClient.$allowsPersonQueue.withValue(true) {
+            await #expect(throws: HerdrClient.Failure.personQueueUnconfirmed) {
+                try await client.deliver("Follow-up", name: "bot", template: nil)
+            }
+        }
+        #expect(MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "POST" }.count == 1)
+    }
+
+    @Test func olderBridgeKeepsBusyMessagesLocal() async throws {
+        let (host, session) = MockHTTPProtocol.serve { _ in
+            (200, ["core": "c", "bridge": ["api": 5, "version": "0.2.69"],
+                   "agents": [["name": "bot", "address": "t7", "created_ms": 9, "state": "live",
+                               "status": ["state": "working"]]], "templates": []] as [String: Any])
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "t", session: session)
+        await HerdrClient.$queueWhenBusy.withValue(true) {
+            await HerdrClient.$allowsPersonQueue.withValue(true) {
+                await #expect(throws: HerdrClient.BusySession.self) {
+                    try await client.deliver("Follow-up", name: "bot", template: nil)
+                }
+            }
+        }
+        #expect(MockHTTPProtocol.recorded(host).allSatisfy { $0.httpMethod == "GET" })
+    }
+
+    @Test @MainActor func onlyCertifiedFailureOffersRetry() throws {
+        let (store, bot) = steerStore(ScriptedTurnBackend())
+        let user = ChatMessage(role: .user, content: "follow-up")
+        let answer = ChatMessage(role: .assistant, content: "", metadata: [TurnKey.forUser: user.id.uuidString], turnState: .notSent)
+        bot.messages = [user, answer]
+        for state: HerdrMessageDelivery in [.queued, .sent, .unconfirmed] {
+            store.updateHerdrDelivery(state, for: answer, in: bot)
+            #expect(!store.canRetry(answer, in: bot))
+            store.retry(answer, sendAnyway: true)
+            #expect(!store.anyTurnRunning)
+        }
+        store.updateHerdrDelivery(.failed, for: answer, in: bot)
+        #expect(store.canRetry(answer, in: bot))
+    }
+
+    @Test @MainActor func composerKeepsRuntimeWarningUntilConfirmedAnswer() {
+        let (store, bot) = steerStore(ScriptedTurnBackend())
+        let status = HerdrTurnStatus.of(agentState: "working", program: "Codex", detail: "Reconnecting… 2/5", began: true, starting: false)
+        #expect(HerdrTurnStatus(code: status.code) == status)
+        #expect(status.note == "Reconnecting… 2/5")
+        let user = ChatMessage(role: .user, content: "follow-up", metadata: [HerdrMessageDelivery.key: "queued"])
+        let failure = ChatMessage(role: .assistant, content: "", metadata: [
+            HerdrMessageDelivery.runtimeWarningKey: status.line + " " + (status.note ?? "")
+        ], turnState: .incomplete)
+        bot.messages = [user, failure]
+        #expect(store.herdrComposerNotice(for: bot)?.contains("2/5") == true)
+        #expect(store.herdrComposerNotice(for: bot)?.contains("Queued on the workspace") == true)
+        bot.messages.append(ChatMessage(role: .assistant, content: "", turnState: .incomplete))
+        #expect(store.herdrComposerNotice(for: bot)?.contains("2/5") == true)
+        bot.messages.append(ChatMessage(role: .assistant, content: "answer", turnState: .finished))
+        #expect(store.herdrComposerNotice(for: bot) == "Queued on the workspace")
+        #expect(HerdrMessageDelivery.runtimeWarning(program: "Codex", detail: "Unrecognized error").contains("unknown"))
+    }
+}

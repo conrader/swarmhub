@@ -163,7 +163,7 @@ extension AppStore {
             case .working, .blocked:
                 running.awaitingSteerCapability = capability == nil
                 available = capability == true
-            case .finishing, .failing:
+            case .finishing, .failing, .runtimeReconnecting:
                 running.awaitingSteerCapability = false
                 available = false
             default:

@@ -288,7 +288,7 @@ struct HerdrBackend: AgentBackend {
                         let sources: [HerdrHandoffSource]
                         if let prepare = backend.prepareDirect {
                             // The previous reply may already be saved while Core still owns the terminal.
-                            let workspace = try await backend.client.workspaceForDelivery(name: name, status: report)
+                            let workspace = try await backend.client.workspaceForDelivery(name: name, allowingPersonQueue: HerdrClient.allowsPersonQueue, status: report)
                             sources = try await prepare(workspace, report)
                         } else { sources = [backend.handoff].compactMap { $0 } }
                         context = try await backend.questionContext(text: text, files: files, sources: sources)
@@ -320,7 +320,11 @@ struct HerdrBackend: AgentBackend {
                     if name == backend.agentName { backend.onDirectDelivery?(turn) }
                     _ = backend.accepted.swap(AcceptedRun(sessionID: sessionID, turn: turn))
                     for (source, why) in context.omitted { source.failed?(HerdrHandoffFailure(launch: backend.launch(of: turn), why: why)) }
-                    continuation.yield(.status(HerdrTurnStatus.of(agentState: "", program: turn.program, began: false, starting: turn.starting).code))
+                    if turn.personQueued {
+                        continuation.yield(.status(HerdrTurnStatus.personQueued.code))
+                    } else {
+                        continuation.yield(.status(HerdrTurnStatus.of(agentState: "", program: turn.program, began: false, starting: turn.starting).code))
+                    }
                     // The preview is the reply so far, so each update and the saved reply replace the row's text.
                     // Read the launch model from this exact session. Following the answer proceeds concurrently.
                     let modelRead = Task {

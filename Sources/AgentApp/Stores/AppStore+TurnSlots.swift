@@ -82,6 +82,7 @@ extension AppStore {
     func isStreaming(in conversation: any Conversation) -> Bool { turn(in: conversation).map { !$0.stopping } ?? false }
     /// Whether the Stop action (composer Stop button and ⌘.) is currently available for `conversation`.
     func canStop(in conversation: any Conversation) -> Bool {
+        if isWorkspaceQueued(in: conversation) { return false }
         if isStreaming(in: conversation) { return true }
         if let turn = turn(in: conversation), turn.stopping { return false }
         guard let bot = conversation as? Bot,
@@ -174,6 +175,7 @@ extension AppStore {
     func stop(_ conversation: any Conversation) {
         // Lines still held (or waiting for their sentence) are not sent after Stop: they stay as unsent, with Retry.
         if let bot = conversation as? Bot { cancelHeldLines(for: bot) }
+        guard !isWorkspaceQueued(in: conversation) else { return }
         let matchingTurns = runningTurns.values.filter { $0.conversation === conversation }
         for turn in matchingTurns where !turn.stopping { stop(turn) }
         guard matchingTurns.isEmpty,

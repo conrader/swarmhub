@@ -84,6 +84,7 @@ extension AppStore {
     func herdrBotIsBusy(_ bot: Bot) -> Bool {
         herdrStreaming.contains(bot.id) || runningTurns.values.contains { $0.botID == bot.id }
             || herdrPresence(for: bot)?.isActive == true && herdrReadiness[bot.id]?.isStarting != true
+            || bot.messages.contains { $0.deliveryReceipt?.personQueued == true && herdrDelivery(for: $0, in: bot) == .queued }
             || herdrHasUnansweredHelpers(bot)
     }
 

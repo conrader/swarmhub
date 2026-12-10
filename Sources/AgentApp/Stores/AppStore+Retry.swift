@@ -20,6 +20,7 @@ extension AppStore {
         guard isRetryableState(row) else { return false }
         if row.turnState == .incomplete, !isIdle(conversation) { return false }
         guard let user = trigger(of: row, in: conversation),
+              HerdrMessageDelivery(user)?.blocksRetry != true,
               DraftCard.permitsLegacyDelivery(user, in: conversation),
               !isSteeredContinuation(row, trigger: user, in: conversation) else { return false }
         if row.turnState == .incomplete && user.isDraftSend { return false }

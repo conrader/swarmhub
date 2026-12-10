@@ -12,6 +12,7 @@ struct HerdrTurnFollower: Sendable {
     /// The newest saved row and tool call before the turn: its own are the ones after those.
     let after: Int, afterTool: UInt64
     let submittedText: String?
+    var submittedTaskID: Int?
     var quietLimit: Duration = .seconds(45)
     /// After a reply with a steered message still unanswered: how long the agent may stay idle before the turn is over.
     var settle: Duration = .seconds(15)
@@ -167,17 +168,36 @@ struct HerdrTurnFollower: Sendable {
         guard names.count == 1 else { return (names.joined(separator: ", "), .combined) }
         return (names[0], items.allSatisfy { $0.codexRerouted == true } ? .rerouted : .configured)
     }
-    private var replies: [HerdrClient.Item] { rows.values.filter { $0.kind == "reply" && !$0.isMemoryProposal }.sorted { $0.id < $1.id } }
+    private func ownsTask(_ row: HerdrClient.Item) -> Bool {
+        row.kind == "task" && (submittedTaskID == nil || row.id == submittedTaskID || row.detail == "steer")
+    }
+    private var independentTasks: [HerdrClient.Item] {
+        rows.values.filter { $0.kind == "task" && !ownsTask($0) }
+    }
+    private var replies: [HerdrClient.Item] {
+        let others = independentTasks
+        return rows.values.filter { row in
+            guard row.kind == "reply", !row.isMemoryProposal else { return false }
+            guard let submittedTaskID, !others.isEmpty else { return true }
+            let links = (row.replyToIds ?? []) + [row.replyToId, row.answerTo?.id].compactMap { $0 }
+            if links.contains(submittedTaskID) || links.contains(where: { rows[$0]?.detail == "steer" }) { return true }
+            if !links.isEmpty { return false }
+            // An unlinked legacy reply can precede a later task, or arrive while it is still queued.
+            return !others.contains { $0.id < row.id && $0.state != "pending" && !$0.wasNotSent }
+        }.sorted { $0.id < $1.id }
+    }
     private var memoryProposals: [HerdrClient.Item] { rows.values.filter(\.isMemoryProposal).sorted { $0.id < $1.id } }
     private var answered: String { replies.map(\.text).joined(separator: "\n\n") }
 
     /// The saved rows and the reply so far. A message steered into the turn is one more task: the agent may answer
     /// it within the same reply, or queue it and answer it right after, and then the turn's text is both replies.
     mutating func judgeSaved(now: ContinuousClock.Instant) -> Verdict {
-        let replies = replies, tasks = rows.values.filter(\.reachedAgent).count, answered = answered
+        let replies = replies, tasks = rows.values.filter { $0.reachedAgent && ownsTask($0) }.count, answered = answered
         // A message the bridge kept for an agent that was still starting, and then gave up: it was never typed.
         if replies.isEmpty, rows.values.contains(where: \.wasNotSent) {
-            let matching = rows.values.filter { row in row.kind == "task" && (submittedText == nil || row.text == submittedText) }
+            let matching = rows.values.filter { row in
+                ownsTask(row) && (submittedTaskID != nil ? row.id == submittedTaskID : submittedText == nil || row.text == submittedText)
+            }
             if matching.count == 1, let lost = matching.first, lost.wasNotSent {
                 return .failed(.notDelivered(lost.detail.flatMap { $0.isEmpty ? nil : $0 }))
             }
@@ -192,7 +212,8 @@ struct HerdrTurnFollower: Sendable {
             settleSince = since
             if now - since >= settle { return .reply(answered) }
         }
-        if let text = draft?.text, !text.isEmpty, text != lastDraft { steps.append(.partial(answered.isEmpty ? text : answered + "\n\n" + text)); lastDraft = text; began = true }
+        if !independentTasks.contains(where: { $0.state == "sent" }),
+           let text = draft?.text, !text.isEmpty, text != lastDraft { steps.append(.partial(answered.isEmpty ? text : answered + "\n\n" + text)); lastDraft = text; began = true }
         return .waiting
     }
 
@@ -203,7 +224,7 @@ struct HerdrTurnFollower: Sendable {
         guard let state = agentState else { return .waiting }
         // The bridge still keeps the turn's message for an agent that is starting: whatever the program reports
         // meanwhile is its own start-up (Codex's counts as a turn), not work on the message.
-        if rows.values.contains(where: { $0.kind == "task" && $0.state == "pending" }) {
+        if rows.values.contains(where: { $0.kind == "task" && $0.state == "pending" && (submittedTaskID == nil || $0.id == submittedTaskID) }) {
             let status = HerdrTurnStatus.starting(program: program)
             if status != lastStatus { steps.append(.status(status)); lastStatus = status }
             quietSince = nil

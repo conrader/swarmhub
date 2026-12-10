@@ -12,7 +12,7 @@ extension AppStore {
     /// Only interrupt work for which we have both the actual request and its live direct session.
     func moveCheckpoint(for bot: Bot, agents: [HerdrClient.Agent], workspace: HerdrClient.Workspace) -> MoveCheckpoint? {
         guard let turn = turn(in: bot), !turn.stopping, turn.goalAttempt == nil, bot.goal?.state.active != true,
-              let row = turn.assistant, let receipt = row.deliveryReceipt, let request = trigger(of: row, in: bot), !request.isDraftApproval,
+              let row = turn.assistant, let receipt = row.deliveryReceipt, receipt.personQueued != true, let request = trigger(of: row, in: bot), !request.isDraftApproval,
               !herdrWaits(bot).waits, !herdrHasUnansweredHelpers(bot),
               let directName = herdrExistingAgentNames(for: bot).first,
               let agent = agents.first(where: { $0.name == directName || HerdrClient.suffix(of: $0.name) == HerdrClient.suffix(of: directName) }),
@@ -54,7 +54,7 @@ extension AppStore {
             await refreshHerdrHelpers(on: source.id)
             save()
             return false
-        case .unresolved: throw HerdrMoveError.selectionChanged
+        case .unresolved, .sent, .notSent: throw HerdrMoveError.selectionChanged
         case .waiting: break
         }
         var text = "Continue the interrupted task from the last verified step. Check which actions already completed before continuing.\n\nOriginal request:\n" + checkpoint.request.content

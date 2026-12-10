@@ -137,7 +137,8 @@ extension AppStore {
               let claim = turns.nextMessages.last(where: { $0.conversation === bot }),
               claim.kind == .turn, !claim.restored, claim.bubble.role == .user,
               claim.bubble.metadata[TurnWaitCopy.key] == "waiting", tracksPredecessor(of: claim.bubble, in: bot),
-              !claim.bubble.isDraftSend, !turns.inFlightSteers.contains(claim.bubble.id), !turns.checkingPromptQueues.contains(claim.id),
+              !claim.bubble.isDraftSend, claim.bubble.metadata[TurnWaitCopy.explicitQueue] != "1",
+              !turns.inFlightSteers.contains(claim.bubble.id), !turns.checkingPromptQueues.contains(claim.id),
               bot.messages.contains(where: { $0 === claim.bubble }) else { return nil }
         let files = claim.bubble.attachments + rows.flatMap(\.attachments)
         let preview = ChatMessage(role: .user, content: mergedContent(claim.bubble, rows), metadata: claim.bubble.metadata, replyToID: claim.bubble.replyToID, attachments: files)

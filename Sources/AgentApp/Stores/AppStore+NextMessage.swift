@@ -26,7 +26,7 @@ extension AppStore {
     /// The button captures the claim ID so an old click cannot remove a newer send of the same row.
     func waitingDirectClaim(for bubble: ChatMessage) -> QueuedNextMessage? {
         guard storeRestoreOffer == nil, bubble.role == .user, !bubble.isSteer,
-              bubble.metadata[TurnWaitCopy.key] == "waiting", !turns.inFlightSteers.contains(bubble.id),
+              bubble.metadata[TurnWaitCopy.key] == "waiting", !turns.inFlightSteers.contains(bubble.id), !turns.submittingDirectFollowUps.contains(bubble.id),
               let next = turns.nextMessages.first(where: { $0.bubble === bubble }),
               next.kind == .turn, next.predecessor != .conversation, let bot = next.conversation as? Bot,
               bots.contains(where: { $0 === bot }), bot.messages.contains(where: { $0 === bubble }),
@@ -118,7 +118,7 @@ extension AppStore {
                 index += 1
                 continue
             }
-            guard !held.contains(key), !next.restored, turns.pendingInterrupts[key] == nil else {
+            guard !held.contains(key), !next.restored, !turns.submittingDirectFollowUps.contains(next.bubble.id), turns.pendingInterrupts[key] == nil else {
                 held.insert(key); index += 1; continue
             }
             // A stale waiting claim can coexist with a Retry or another claim for the same row.
@@ -241,7 +241,8 @@ extension AppStore {
                       (try? await client.approvals(for: name).isEmpty) == true,
                       herdrServer(for: bot) == server, turns.nextMessages.contains(where: { $0.id == next.id }) else { return }
             } else if let agent {
-                if agent.status?.state == "working", !next.bubble.isDraftSend, next.bubble.metadata[TurnWaitCopy.busyCore] != nil,
+                if agent.status?.state == "working", !next.bubble.isDraftSend, next.bubble.metadata[TurnWaitCopy.explicitQueue] != "1",
+                   next.bubble.metadata[TurnWaitCopy.busyCore] != nil,
                    next.bubble.metadata[TurnWaitCopy.steerRefused] == nil, workspace.currentTurnSteer == true, let core = workspace.core {
                     await steerIntoServerTurn(next, bot: bot, agent: agent, core: core, client: client, takesFiles: workspace.attachments == true)
                     return
@@ -357,6 +358,7 @@ extension AppStore {
         // Older sentNext receipts have a separate user row and still stay out of model history.
         row.discardQuickAcknowledgement()
         row.metadata[SteerKey.steer] = nil
+        if conversation is Bot { row.metadata[TurnWaitCopy.explicitQueue] = "1" }
         conversation.messages.removeAll { $0 === row }
         let index = conversation.messages.firstIndex { $0.metadata[TurnWaitCopy.key] == "waiting" }
         conversation.messages.insert(row, at: index ?? conversation.messages.endIndex)
@@ -429,8 +431,7 @@ extension AppStore {
 
     /// Whether Escape has an active turn or any queued/prepared unsent messages to cancel in `conversation`.
     func hasCancelableChain(in conversation: any Conversation) -> Bool {
-        isStreaming(in: conversation)
-            || canStop(in: conversation)
+        canStop(in: conversation)
             || hasWaitingTurn(in: conversation)
             || hasHeldBurst(in: conversation)
     }
@@ -440,6 +441,7 @@ extension AppStore {
     @discardableResult func cancelQueuedChain(in conversation: any Conversation) -> Int {
         let matching = turns.nextMessages.filter {
             $0.conversation === conversation && !turns.inFlightSteers.contains($0.bubble.id)
+                && !turns.submittingDirectFollowUps.contains($0.bubble.id)
         }
         guard !matching.isEmpty else { return 0 }
         let cancelIDs = Set(matching.map(\.id))
@@ -477,7 +479,7 @@ extension AppStore {
     /// for `conversation`, returning a brief confirmation string for the composer if anything was cancelled.
     @discardableResult func cancelMessageChain(in conversation: any Conversation) -> String? {
         guard hasCancelableChain(in: conversation) else { return nil }
-        let hadActiveTurn = isStreaming(in: conversation) || canStop(in: conversation)
+        let hadActiveTurn = canStop(in: conversation)
         let hadHeldBurst = hasHeldBurst(in: conversation)
         let clearedCount = cancelQueuedChain(in: conversation)
         if hadActiveTurn || hadHeldBurst {
@@ -517,6 +519,7 @@ extension AppStore {
 }
 
 enum TurnWaitCopy {
+    static let explicitQueue = "explicitQueue"
     static let initialDraftClaim = "initialDraftWaitID"
     static let recipients = "queuedRecipientIDs"
     static let key = "turnWait"

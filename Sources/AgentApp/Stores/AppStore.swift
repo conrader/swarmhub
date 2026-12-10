@@ -906,14 +906,15 @@ import AppKit
         }
     }
     /// Dispatch from the selected composer, retaining the draft on refusal.
-    @discardableResult func send(text: String, attachments: [ChatAttachment] = []) -> Bool {
+    @discardableResult func send(text: String, attachments: [ChatAttachment] = [], queueFollowUp: Bool = false) -> Bool {
         guard storeRestoreOffer == nil, let bot = selectedBot, !bot.isReadOnlyArchive, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return false }
         if bot.backend == .herdr, !validateHerdrDraft(text, attachments: attachments, bot: bot) { return false }
-        if burstEligible(bot, replyToID: replyTo?.id) {
+        if !queueFollowUp, burstEligible(bot, replyToID: replyTo?.id) {
             guard holdForBurst(text: text, attachments: attachments, bot: bot, replyToID: replyTo?.id) else { return false }
         } else {
             flushBurst(for: bot, settle: true)
-            guard send(text: text, attachments: attachments, bot: bot, conversation: bot, replyToID: replyTo?.id, waitWhenFull: true) else { return false }
+            guard send(text: text, attachments: attachments, bot: bot, conversation: bot, replyToID: replyTo?.id, waitWhenFull: true,
+                       metadata: queueFollowUp ? [TurnWaitCopy.explicitQueue: "1"] : [:]) else { return false }
             // No hold: each line is its own delivery, and the log says so (the "before" of the burst saving).
             if burstQuiet == .zero, bot.backend == .herdr, bot.sampleProfile == nil, let row = bot.messages.last(where: { $0.role == .user }) {
                 didFlushBurst(row, rows: 1, bot: bot, outcome: dispatchedOutcome(of: row))
@@ -961,7 +962,7 @@ import AppKit
             guard let revised, validateHerdrDraft(revised.request(for: UUID(), guidance: stepGuidance), attachments: attachments, bot: bot) else { return false }
         } else { revised = nil }
         let activeTurn = turn(in: conversation)
-        if let turn = activeTurn, !user.isDraftSend {
+        if let turn = activeTurn, !user.isDraftSend, user.metadata[TurnWaitCopy.explicitQueue] != "1" {
             return steer(user, bot: bot, turn: turn)
         }
         // A card's answer to a bot that waits at its terminal goes once the terminal is ready, like a message the
@@ -1019,6 +1020,9 @@ import AppKit
         if let reason = (queuedAtPrompt ? TurnWaitCopy.atPrompt : nil) ?? full ?? draftWait ?? (hasWaitingTurn(in: conversation) ? TurnWaitCopy.behind : nil) {
             accepted = waitForTurn(user, in: conversation, reason: reason, predecessor: predecessorForSend(user, in: conversation),
                                    initialDraftSend: user.isDraftSend)
+            if accepted, activeTurn != nil, user.metadata[TurnWaitCopy.explicitQueue] == "1" {
+                submitDirectFollowUps(in: bot)
+            }
         } else {
             accepted = startChatTurn(bot: bot, conversation: conversation, user: user, images: images, backend: activeBackend)
         }

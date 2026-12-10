@@ -630,10 +630,13 @@ private struct ChatComposerHost: View {
     var body: some View {
         AttachmentComposer(intake: intake) { attachments in
             ComposerView(text: $draft, attachments: attachments, jump: jump, isStreaming: store.isStreaming(in: bot), canStop: store.canStop(in: bot), isStopping: store.isStopping(bot), canSteer: store.canSteer(in: bot), awaitingSteer: store.turn(in: bot)?.awaitingSteerCapability == true, hint: store.steerHint ?? store.herdrFirstReplyHint(for: bot),
-                         send: send, stop: {
+                         send: { send(queueFollowUp: !store.isStreaming(in: bot) && store.herdrPresence(for: bot)?.isActive == true) }, stop: {
                              UIClickDiagnostics.shared.recordUIAction(action: "stop_turn", source: "composer_stop", botID: bot.id, botName: bot.name)
                              store.stop(bot)
                          },
+                         queueFollowUp: bot.backend == .herdr ? { send(queueFollowUp: true) } : nil,
+                         workspaceQueued: store.isWorkspaceQueued(in: bot),
+                         deliveryNotice: store.herdrComposerNotice(for: bot),
                          hasQueuedChain: store.hasWaitingTurn(in: bot) || store.hasHeldBurst(in: bot),
                          hasBlockingOverlay: hasBlockingOverlay,
                          hasActiveSelection: hasActiveSelection,
@@ -749,7 +752,7 @@ private struct ChatComposerHost: View {
         UIClickDiagnostics.shared.recordUIAction(action: "attach_files", source: "chat_composer", botID: bot.id, botName: bot.name, details: ["count": String(urls.count)])
         intake.attach(urls, store: store)
     }
-    private func send() {
+    private func send(queueFollowUp: Bool = false) {
         guard store.openConversation === bot else {
             UIClickDiagnostics.shared.recordActionDropped(
                 action: "composer_send",
@@ -789,12 +792,12 @@ private struct ChatComposerHost: View {
         }
         // The bubble shows at once. Whether the server takes files is checked by the turn itself, which reads the
         // workspace anyway (`HerdrClient.deliver`), and a refusal shows on the message's row.
-        submit(value, items: items)
+        submit(value, items: items, queueFollowUp: queueFollowUp)
     }
 
-    private func submit(_ value: String, items: [ChatAttachment]) {
+    private func submit(_ value: String, items: [ChatAttachment], queueFollowUp: Bool) {
         viewport.latest() // Sending always returns to the newest, wherever the person was reading.
-        if store.send(text: value, attachments: items) {
+        if store.send(text: value, attachments: items, queueFollowUp: queueFollowUp) {
             UIClickDiagnostics.shared.recordUIAction(
                 action: "composer_send",
                 source: "chat_composer",

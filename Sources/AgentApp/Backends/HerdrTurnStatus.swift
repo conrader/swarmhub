@@ -10,6 +10,8 @@ enum HerdrTurnStatus: Equatable, Sendable {
     /// The message is on its way to the server.
     case sending
     case reconnecting
+    case personQueued, personSent
+    case runtimeReconnecting(program: String?, detail: String?)
     case waitingForIdle
     /// The agent program is starting: this turn launched it, or it was started ahead of time and is not ready yet.
     case starting(program: String?)
@@ -41,12 +43,19 @@ enum HerdrTurnStatus: Equatable, Sendable {
 
     /// "herdr.starting|Codex": what the chat's stream and the reply row carry.
     var code: String {
-        if case .failing(let program, let detail) = self, let clean = Self.cleanDetail(detail) {
-            return "\(Self.lead)failing|\(program ?? "")|\(clean)"
+        switch self {
+        case .failing(let program, let detail) where Self.cleanDetail(detail) != nil:
+            return "\(Self.lead)failing|\(program ?? "")|\(Self.cleanDetail(detail) ?? "")"
+        case .runtimeReconnecting(let program, let detail):
+            return "\(Self.lead)runtimeReconnecting|\(program ?? "")|\(Self.cleanDetail(detail) ?? "")"
+        default: break
         }
         let (name, program): (String, String?) = switch self {
         case .waitingForIdle: ("waitingForIdle", nil)
         case .reconnecting: ("reconnecting", nil)
+        case .personQueued: ("personQueued", nil)
+        case .personSent: ("personSent", nil)
+        case .runtimeReconnecting(let program, _): ("runtimeReconnecting", program)
         case .sending: ("sending", nil)
         case .starting(let program): ("starting", program)
         case .delivered(let program): ("delivered", program)
@@ -69,17 +78,20 @@ enum HerdrTurnStatus: Equatable, Sendable {
         switch parts.first.map(String.init) {
         case "waitingForIdle": self = .waitingForIdle
         case "reconnecting": self = .reconnecting
+        case "personQueued": self = .personQueued
+        case "personSent": self = .personSent
         case "sending": self = .sending
         case "starting": self = .starting(program: program)
         case "delivered": self = .delivered(program: program)
         case "working": self = .working(program: program)
         case "blocked": self = .blocked(program: program)
         case "finishing": self = .finishing
-        case "failing":
+        case "failing", "runtimeReconnecting":
             let detailParts = body.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
             let failingProgram = detailParts.count > 1 && !detailParts[1].isEmpty ? String(detailParts[1]) : nil
             let detail = detailParts.count > 2 ? Self.cleanDetail(String(detailParts[2])) : nil
-            self = .failing(program: failingProgram, detail: detail)
+            self = parts.first == "failing" ? .failing(program: failingProgram, detail: detail)
+                : .runtimeReconnecting(program: failingProgram, detail: detail)
         case "summarising": self = .summarising
         case "reading": self = .readingHistory
         default: return nil
@@ -91,6 +103,9 @@ enum HerdrTurnStatus: Equatable, Sendable {
         switch self {
         case .waitingForIdle: "Waiting for the current workspace task to finish…"
         case .reconnecting: "Reconnecting to the workspace…"
+        case .personQueued: "Queued on the workspace"
+        case .personSent: "Sent to the agent"
+        case .runtimeReconnecting(let program, _): "\(program ?? "The agent") reported that it is reconnecting."
         case .sending: "Sending…"
         case .starting(let program): "Starting \(program ?? "the agent")…"
         case .delivered(let program): "Delivered to \(program ?? "the agent")…"
@@ -107,7 +122,7 @@ enum HerdrTurnStatus: Equatable, Sendable {
     var note: String? {
         switch self {
         case .starting: Self.firstReplyNote
-        case .failing(_, let detail): Self.cleanDetail(detail)
+        case .failing(_, let detail), .runtimeReconnecting(_, let detail): Self.cleanDetail(detail)
         default: nil
         }
     }
@@ -118,7 +133,7 @@ enum HerdrTurnStatus: Equatable, Sendable {
     /// reading, unless the agent program is still starting, waits at a prompt in its terminal, or reported an error.
     static func duringHandoff(_ status: HerdrTurnStatus) -> HerdrTurnStatus {
         switch status {
-        case .starting, .blocked, .failing, .waitingForIdle, .reconnecting: return status
+        case .starting, .blocked, .failing, .waitingForIdle, .reconnecting, .personQueued, .personSent, .runtimeReconnecting: return status
         case .sending, .delivered, .working, .finishing, .summarising, .readingHistory: return .readingHistory
         }
     }
@@ -129,11 +144,21 @@ enum HerdrTurnStatus: Equatable, Sendable {
 
     var isFailing: Bool { if case .failing = self { true } else { false } }
 
+    static func reportedReconnect(state: String?, program: String?, detail: String?) -> Self? {
+        let signal = cleanDetail(detail)
+        // The runtime may expose only the literal progress line, including its own attempt count.
+        guard state == "reconnecting" || signal?.lowercased().hasPrefix("reconnecting…") == true
+            || signal?.lowercased().hasPrefix("reconnecting...") == true
+            || signal?.lowercased().hasPrefix("reconnecting (") == true else { return nil }
+        return .runtimeReconnecting(program: program, detail: signal)
+    }
+
     /// The status for what the agent last reported (`HerdrClient.Agent.Status.state`). `began`: the agent has shown
     /// work in this turn (it said "working", ran a tool, or wrote text). `starting`: this turn started the agent, or
     /// found it still starting. An agent that is "done" or "idle" before it began has not taken the message yet.
     static func of(agentState state: String, program: String?, detail: String? = nil, began: Bool, starting: Bool) -> HerdrTurnStatus {
-        switch state {
+        if let reconnecting = reportedReconnect(state: state, program: program, detail: detail) { return reconnecting }
+        return switch state {
         case "working": .working(program: program)
         case "blocked": .blocked(program: program)
         case "error": .failing(program: program, detail: Self.cleanDetail(detail))

@@ -9,6 +9,9 @@ struct ComposerView: View {
     /// P28 D2: a one-time caption under the composer after the first steer.
     var hint: String? = nil
     let send: () -> Void; let stop: () -> Void
+    var queueFollowUp: (() -> Void)? = nil
+    var workspaceQueued = false
+    var deliveryNotice: String? = nil
     var hasQueuedChain = false
     var hasBlockingOverlay = false
     var hasActiveSelection: () -> Bool = { false }
@@ -54,8 +57,10 @@ struct ComposerView: View {
     @State private var focusRequestToken = 0
     private func requestEditorFocus() { focusRequestToken &+= 1 }
     private var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
-    private var showsStop: Bool { isStreaming || canStop || isStopping }
+    private var separatesFollowUps: Bool { isStreaming && queueFollowUp != nil }
+    private var showsStop: Bool { (isStreaming && !workspaceQueued) || canStop || isStopping }
     var placeholder: String {
+        if separatesFollowUps { return "Queue the next message…" }
         if isStreaming && canSteer { return SteerCopy.placeholder }
         if isStreaming && awaitingSteer { return "Add a follow-up…" }
         if isStreaming && !isGroupChat { return "Queue the next message…" }
@@ -186,8 +191,21 @@ struct ComposerView: View {
                     .composerSlot("composer_attach")
                 if !manageActions.isEmpty { ManageBotsMenu(actions: manageActions, perform: manage) { Image(systemName: "plus") }.composerSlot("composer_manage") }
                 input.chromeProbe("composer_input")
-                if showsStop && hasContent {
-                    Button(action: submit) { Image(systemName: "arrow.turn.down.right").font(.system(size: 11, weight: .semibold)) }
+                if separatesFollowUps && hasContent {
+                    if canSteer {
+                        Button("Steer now") { submit(steerNow: true) }
+                            .help("Send into the current answer (⌘↩)")
+                            .controlSize(.small).fixedSize().frame(height: ComposerMetrics.control)
+                            .disabled(!reading.isEmpty).chromeProbe("composer_steer")
+                    }
+                    if showsStop {
+                        Button("Queue") { submit() }
+                            .help("Queue as the next message (↩)")
+                            .controlSize(.small).fixedSize().frame(height: ComposerMetrics.control)
+                            .disabled(!reading.isEmpty).chromeProbe("composer_queue")
+                    }
+                } else if showsStop && hasContent {
+                    Button(action: { submit() }) { Image(systemName: "arrow.turn.down.right").font(.system(size: 11, weight: .semibold)) }
                         .buttonStyle(ComposerRoundButtonStyle(prominent: false)).accessibilityLabel(followUpHelp).help(followUpHelp)
                         .disabled(!reading.isEmpty).composerSlot("composer_steer")
                 }
@@ -197,8 +215,10 @@ struct ComposerView: View {
                         .disabled(isStopping)
                         .composerSlot("composer_send")
                 } else {
-                    Button(action: submit) { Image(systemName: "arrow.up").font(.system(size: 12, weight: .semibold)) }
-                        .buttonStyle(ComposerRoundButtonStyle(prominent: true)).accessibilityLabel("Send message").help("Send message").disabled(!hasContent || !reading.isEmpty)
+                    Button(action: { submit() }) { Image(systemName: separatesFollowUps ? "text.badge.plus" : "arrow.up").font(.system(size: 12, weight: .semibold)) }
+                        .buttonStyle(ComposerRoundButtonStyle(prominent: true))
+                        .accessibilityLabel(separatesFollowUps ? "Queue message" : "Send message")
+                        .help(separatesFollowUps ? "Queue as the next message" : "Send message").disabled(!hasContent || !reading.isEmpty)
                         .composerSlot("composer_send")
                 }
             }
@@ -246,6 +266,12 @@ struct ComposerView: View {
                 Text(cancelNotice).font(.caption).foregroundStyle(AppColor.secondaryText)
                     .padding(.leading, ComposerMetrics.control + ComposerMetrics.spacing)
             }
+            if let deliveryNotice {
+                Label(deliveryNotice, systemImage: "info.circle")
+                    .font(.caption).foregroundStyle(AppColor.secondaryText)
+                    .padding(.leading, ComposerMetrics.control + ComposerMetrics.spacing)
+                    .accessibilityIdentifier("composer.deliveryStatus")
+            }
             if let hint, hint != SteerCopy.hint || canSteer { Text(hint).font(.caption).foregroundStyle(AppColor.secondaryText).padding(.leading, ComposerMetrics.control + ComposerMetrics.spacing) }
         }.padding(8)
             .glassSurface(in: RoundedRectangle(cornerRadius: 10, style: .continuous), tint: AppColor.raised.opacity(AppGlass.surfaceTint))
@@ -274,6 +300,11 @@ struct ComposerView: View {
                 attach(urls); scoped.forEach { $0.stopAccessingSecurityScopedResource() }
             }
             .onAppear(perform: installEditorMonitor).onDisappear { removeEditorMonitor() }
+            .onChange(of: deliveryNotice) { _, notice in
+                guard isHostActive, focused, let notice, let editor = hostWindow?.firstResponder as? NSTextView else { return }
+                NSAccessibility.post(element: editor, notification: .announcementRequested,
+                                     userInfo: [.announcement: notice, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+            }
             .onChange(of: mentionMembers) { installEditorMonitor() }
             .onChange(of: todoMentionItems) { installEditorMonitor() }
             .onChange(of: text) { _, draft in
@@ -377,12 +408,13 @@ struct ComposerView: View {
         requestEditorFocus()
     }
 
-    private func submit() {
+    private func submit(steerNow: Bool = false) {
         if let choice = slashMenu.selection(for: text) { insert(choice); return }
         commandNotice = nil
         cancelNotice = nil
         switch ComposerSubmission(draft: text, hasAttachments: !attachments.isEmpty) {
-        case .message: send()
+        case .message:
+            if separatesFollowUps, !(steerNow && canSteer), let queueFollowUp { queueFollowUp() } else { send() }
         case .edit(let draft, let hint):
             slashMenu.reset()
             text = draft
@@ -492,7 +524,7 @@ struct ComposerView: View {
                 return nil
             }
             if modifiers == .command && (event.keyCode == 36 || event.keyCode == 76) {
-                if !event.isARepeat && reading.isEmpty { submit() }
+                if !event.isARepeat && reading.isEmpty { submit(steerNow: true) }
                 return nil
             }
             guard modifiers == .command, event.charactersIgnoringModifiers == "v",

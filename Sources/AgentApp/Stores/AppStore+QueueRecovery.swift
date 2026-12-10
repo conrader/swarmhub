@@ -104,6 +104,11 @@ extension AppStore {
                         continue
                     }
                     let ownsReply = conversation.messages.contains { $0.role == .assistant && $0.metadata[TurnKey.forUser] == anchor.id.uuidString }
+                    if ownsReply, HerdrMessageDelivery(anchor)?.blocksRetry == true {
+                        if changed || turns.saveFailing { guard saveNow() == nil else { continue } }
+                        try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString)
+                        continue
+                    }
                     // A saved reply owns its Retry or receipt. A submitted queue record alone proves neither outcome.
                     if !ownsReply, !["delivered", "server", "failed", "uncertain"].contains(anchor.metadata[SteerKey.steer] ?? "") {
                         anchor.metadata[SteerKey.steer] = "uncertain"
@@ -296,6 +301,10 @@ extension AppStore {
                 return .ready
             }
             if let bot = next.conversation as? Bot, canRecoverSavedReply(last, in: bot) { return .waiting }
+            if last.turnState == .notSent, HerdrMessageDelivery(user) == .failed,
+               user.metadata[TurnWaitCopy.explicitQueue] == "1", next.bubble.metadata[TurnWaitCopy.explicitQueue] == "1" {
+                return .waiting
+            }
             if last.turnState == .notSent, canRetry(last, in: next.conversation) {
                 // A Retry in flight owns `last` as its turn's assistant (above). Without one, a reply that certainly
                 // never reached the bot cannot hold the chat; one the server may have (`ambiguous`) still does.

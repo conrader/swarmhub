@@ -31,6 +31,7 @@ import Foundation
     /// P32: failed steers sent as the next message once the running turn ends (`AppStore+NextMessage.swift`).
     var nextMessages: [QueuedNextMessage] = []
     var checkingPromptQueues: Set<UUID> = []
+    var submittingDirectFollowUps: Set<UUID> = []
     /// Lines the person sent to a bot in a quick burst, held until they pause (`AppStore+BurstHold.swift`).
     var bursts: [UUID: HeldBurst] = [:]
     /// Flushed bursts waiting for their acknowledgement sentence, by bot.
@@ -202,6 +203,13 @@ extension AppStore {
             case .status(let value) where value == TurnErrorCopy.reconnecting: row.metadata[TurnKey.reconnecting] = "1"; chatChanged()
             case .status(let value) where HerdrTurnStatus(code: value) != nil:
                 agentStatus = value; row.metadata[TurnKey.agent] = value
+                if group == nil, let status = HerdrTurnStatus(code: value) {
+                    switch status {
+                    case .personQueued: updateHerdrDelivery(.queued, for: assistant, in: bot)
+                    case .personSent: updateHerdrDelivery(.sent, for: assistant, in: bot)
+                    default: if updateHerdrRuntimeWarning(status, for: assistant) { autosaveIfDue() }
+                    }
+                }
                 // An agent that waits in its terminal is raised to the person, with what it asks. Whether it waits is
                 // store state other views read (`herdrWaits`): only a change of it redraws them all.
                 let waited = herdrWaits(bot, in: group).waits
@@ -240,9 +248,11 @@ extension AppStore {
                    let user = (group as (any Conversation)? ?? bot).messages.first(where: { $0.id.uuidString == userID }) {
                     user.metadata[Self.herdrTaskIDKey] = Self.herdrTaskIDValue(serverID: receipt.server, taskID: taskID)
                 }
+                if group == nil { updateHerdrDelivery(receipt.personQueued == true ? .queued : .acknowledged, for: assistant, in: bot) }
                 if assistant.metadata[GoalKey.attempt] == nil {
                     assistant.deliveryReceipt = receipt
                     await saveNowAsync()   // the receipt is what recovers this reply after a crash
+                    if group == nil { submitDirectFollowUps(in: bot) }
                 }
             case .journal(let server, let ids): finalJournal = ids.map { "\(server):\($0)" }.joined(separator: " ")
             case .sessionModel(let name, let source):
@@ -345,6 +355,8 @@ extension AppStore {
                      systemPrompt: String, backend activeBackend: any AgentBackend, token: UUID, files: [HerdrClient.TaskFile] = []) async {
         guard let slot = turn(token: token) else { return }
         let sendServerID = herdrServer(for: bot).id
+        let allowsPersonQueue = conversation === bot && slot.goalAttempt == nil
+            && trigger(of: assistant, in: conversation).map { !$0.isDraftSend && $0.metadata[ChoiceReply.cardKey] == nil } == true
         var end: TurnEnd
         var sendFailures = 0
         while true {
@@ -368,8 +380,10 @@ extension AppStore {
             }
             slot.backend = activeBackend
             end = await HerdrClient.$queueWhenBusy.withValue(conversation === bot && slot.goalAttempt == nil) {
-                await streamChatTurn(bot: bot, conversation: conversation, assistant: assistant, history: history, images: images,
-                                     systemPrompt: systemPrompt, backend: activeBackend, token: token, files: files)
+                await HerdrClient.$allowsPersonQueue.withValue(allowsPersonQueue) {
+                    await streamChatTurn(bot: bot, conversation: conversation, assistant: assistant, history: history, images: images,
+                                         systemPrompt: systemPrompt, backend: activeBackend, token: token, files: files)
+                }
             }
             if Task.isCancelled { end = .stoppedByUser }
             guard let delay = sendRetryDelay(after: end, failures: sendFailures), isCurrent(token) else { break }
@@ -428,6 +442,28 @@ extension AppStore {
         }
         let waitingForPerson = slot.goalAttempt != nil && herdrWaits(bot).waits
         let outcome = finishTurn(end, assistant: assistant, bot: bot, in: conversation)
+        if conversation === bot, activeBackend is HerdrBackend {
+            var queueUnconfirmed = false
+            if case .error(let error) = end {
+                let cause = (error as? StreamBreak)?.underlying ?? error
+                queueUnconfirmed = (cause as? HerdrClient.Failure) == .personQueueUnconfirmed
+                if HerdrClient.canResumeRead(after: cause) || (error as? StreamBreak)?.isEndOfStream == true {
+                    assistant.metadata[HerdrMessageDelivery.workspaceWarningKey] = "1"
+                } else if (cause as? HerdrClient.Failure) == .silent,
+                          assistant.metadata[HerdrMessageDelivery.runtimeWarningKey] == nil {
+                    assistant.metadata[HerdrMessageDelivery.runtimeWarningKey] = "No reply received. Provider connection status is unknown."
+                }
+            }
+            if queueUnconfirmed {
+                if herdrDelivery(for: assistant, in: bot) != .sent {
+                    updateHerdrDelivery(.unconfirmed, for: assistant, in: bot)
+                }
+            } else if outcome.state == .notSent {
+                updateHerdrDelivery(outcome.ambiguous ? .unknown : .failed, for: assistant, in: bot)
+            } else if outcome.state == .finished, herdrDelivery(for: assistant, in: bot) == .acknowledged {
+                updateHerdrDelivery(.delivered, for: assistant, in: bot)
+            }
+        }
         if outcome.state == .finished, let herdr = activeBackend as? HerdrBackend,
            let correlation = herdr.takeReplyCorrelation(sessionID: turnSessionID(in: conversation, bot: bot)) {
             if Self.applyHerdrReplyCorrelation(

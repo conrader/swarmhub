@@ -53,7 +53,7 @@ struct TurnOutcome: Equatable {
         }
         let streamBreak = error as? StreamBreak
         if let failure = (streamBreak?.underlying ?? error) as? HerdrClient.Failure {
-            if failure == .unconfirmedDelivery || failure == .startNotObserved {
+            if failure == .unconfirmedDelivery || failure == .personQueueUnconfirmed || failure == .startNotObserved {
                 return .init(state: .notSent, why: "error", ambiguous: true, reason: reason)
             }
             if case .agentError(let detail) = failure {

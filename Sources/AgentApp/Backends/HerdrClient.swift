@@ -156,6 +156,13 @@ struct HerdrClient: Sendable {
             guard parts.count >= 3 else { return false }
             return (parts[0], parts[1], parts[2]) >= (0, 2, 64)
         }
+        // The person queue shipped with workspace 0.2.70, before a capability flag.
+        var supportsPersonQueue: Bool {
+            guard let version = bridge?.version else { return false }
+            guard let release = version.split(separator: "-", maxSplits: 1).first else { return false }
+            let parts = release.split(separator: ".").compactMap { Int($0) }
+            return parts.count == 3 && (parts[0], parts[1], parts[2]) >= (0, 2, 70)
+        }
         var helperResults: Bool? = nil
         var helperParentsQuery: Bool? = nil
         var helperSessionParents: [AgentRef]? = nil
@@ -264,14 +271,16 @@ struct HerdrClient: Sendable {
         var program: String? = nil
         /// The bridge keeps the message for an agent that is still starting, and types it when the agent is ready.
         var queued = false
+        var personQueued = false
+        var allowsConcurrentPersonMessages = false
         /// The server's journal task id for the user message that started this turn, when reported.
         var taskID: Int? = nil
         /// The agent program is still starting when the turn begins: it was launched for it, or is not ready yet.
-        var starting: Bool { launched || queued }
+        var starting: Bool { launched || (queued && !personQueued) }
     }
 
     enum Failure: LocalizedError, Equatable {
-        case invalidURL, unauthorized, refusedHost, http(Int, String), noTemplate, ended, silent, waitingAtPrompt, unconfirmedDelivery, startNotObserved, notDelivered(String?), agentError(String)
+        case invalidURL, unauthorized, refusedHost, http(Int, String), noTemplate, ended, silent, waitingAtPrompt, personQueueUnconfirmed, unconfirmedDelivery, startNotObserved, notDelivered(String?), agentError(String)
         case signInRequired(AgentRef, String?)
         var errorDescription: String? {
             switch self {
@@ -286,6 +295,7 @@ struct HerdrClient: Sendable {
             // The server's own sentence says why and what to look at; without one, the same in the app's words.
             case .notDelivered(let why): why.map { "\($0) Choose Retry in chat once the bot is ready." } ?? "The bot did not get ready. Answer any terminal prompt in this chat, then choose Retry."
             case .agentError(let detail): detail
+            case .personQueueUnconfirmed: "The workspace could not confirm whether it queued this message. Check the conversation."
             case .unconfirmedDelivery: "The workspace could not confirm delivery. Check the conversation before sending the message again."
             case .startNotObserved: "The bot may not have received your message. Check its terminal or chat before retrying."
             case .waitingAtPrompt: "The bot is waiting at a terminal prompt."
@@ -329,6 +339,7 @@ struct HerdrClient: Sendable {
     var reconnectLimit: Duration = .seconds(120)
     /// Direct chat can park its unsent message in the durable queue, including during model preparation.
     @TaskLocal static var queueWhenBusy = false
+    @TaskLocal static var allowsPersonQueue = false
     struct BusySession: LocalizedError {
         let core: String
         let ref: AgentRef
@@ -644,16 +655,22 @@ struct HerdrClient: Sendable {
     /// Types `text` into the agent. True when the bridge kept it instead, for an agent that was started ahead of
     /// time and is not ready yet: it is saved there, typed as soon as the agent is ready, and never typed twice.
     @discardableResult func message(_ text: String, to agent: Agent, expectedCore: String? = nil, turnReference: String? = nil) async throws -> Bool {
-        try await sendMessage(text, to: agent, expectedCore: expectedCore, turnReference: turnReference).queued
+        try await sendMessage(text, to: agent, expectedCore: expectedCore, turnReference: turnReference).queued == true
     }
 
-    func sendMessage(_ text: String, to agent: Agent, expectedCore: String? = nil, turnReference: String? = nil) async throws -> (queued: Bool, taskID: Int?) {
-        struct Delivery: Decodable { let status: String?; let queued: Bool?; let taskId: Int? }
-        var body = ["text": text]
+    struct MessageDelivery: Decodable {
+        let queued: Bool?
+        let taskId: Int?
+        let priority: String?
+    }
+
+    func sendMessage(_ text: String, to agent: Agent, expectedCore: String? = nil, turnReference: String? = nil,
+                     queueIfBusy: Bool = false) async throws -> MessageDelivery {
+        var body: [String: Any] = ["text": text]
         body["expected_core"] = expectedCore
         body["turn_reference"] = turnReference
-        let delivery: Delivery = try await post("/api/agents/\(agent.address)/\(agent.createdMs)/messages", body, sendingTask: true)
-        return (delivery.queued == true, delivery.taskId)
+        if queueIfBusy { body["queue_if_busy"] = true }
+        return try await post("/api/agents/\(agent.address)/\(agent.createdMs)/messages", body, sendingTask: true)
     }
 
     func interrupt(_ agent: Agent) async throws -> StopOutcome {
@@ -677,11 +694,11 @@ struct HerdrClient: Sendable {
 
     /// The Stop hook can save the last reply before Core releases the terminal. A bot ask or routine
     /// can also own it. Only poll the original session, before reading the history cursor or posting.
-    func workspaceForDelivery(name: String, status: @Sendable (HerdrTurnStatus) -> Void) async throws -> Workspace {
+    func workspaceForDelivery(name: String, allowingPersonQueue: Bool = false, status: @Sendable (HerdrTurnStatus) -> Void) async throws -> Workspace {
         let initial = try await workspace(useCache: false)
         guard let agent = liveAgent(named: name, in: initial) else { return initial }
         if agent.status?.state == "blocked" { throw agent.promptFailure(program: initial.program(of: agent)) }
-        guard agent.status?.state == "working" else { return initial }
+        guard agent.status?.state == "working", !(allowingPersonQueue && initial.supportsPersonQueue) else { return initial }
         return try await waitForIdle(agent, name: name, core: initial.core, status: status).workspace
     }
 
@@ -797,17 +814,19 @@ struct HerdrClient: Sendable {
     }
 
     func message(_ text: String, files: [TaskFile], to agent: Agent, core: String, turnReference: String? = nil) async throws -> Bool {
-        try await sendMessage(text, files: files, to: agent, core: core, turnReference: turnReference).queued
+        try await sendMessage(text, files: files, to: agent, core: core, turnReference: turnReference).queued == true
     }
 
-    func sendMessage(_ text: String, files: [TaskFile], to agent: Agent, core: String, turnReference: String? = nil) async throws -> (queued: Bool, taskID: Int?) {
-        guard !files.isEmpty else { return try await sendMessage(text, to: agent, expectedCore: core, turnReference: turnReference) }
-        struct Delivery: Decodable { let queued: Bool?; let taskId: Int? }
+    func sendMessage(_ text: String, files: [TaskFile], to agent: Agent, core: String, turnReference: String? = nil,
+                     queueIfBusy: Bool = false) async throws -> MessageDelivery {
+        guard !files.isEmpty else {
+            return try await sendMessage(text, to: agent, expectedCore: core, turnReference: turnReference, queueIfBusy: queueIfBusy)
+        }
         let path = "/api/agents/\(agent.address)/\(agent.createdMs)/messages/with-files"
-        var body = ["text": text, "expected_core": core]
+        var body: [String: Any] = ["text": text, "expected_core": core]
         body["turn_reference"] = turnReference
-        let delivery: Delivery = try await postFileTask(path, body, files: files, sendingTask: true)
-        return (delivery.queued == true, delivery.taskId)
+        if queueIfBusy { body["queue_if_busy"] = true }
+        return try await postFileTask(path, body, files: files, sendingTask: true)
     }
 
     func steer(_ turn: Turn, text: String, files: [TaskFile]) async throws {
@@ -907,7 +926,7 @@ struct HerdrClient: Sendable {
         try Self.validateMessage(text)
         try TaskFile.validate(files)
         var text = Self.plain(text, bytes: Int.max)
-        let current = try await workspaceForDelivery(name: name, status: status)
+        let current = try await workspaceForDelivery(name: name, allowingPersonQueue: Self.allowsPersonQueue, status: status)
         var files = files
         if current.groupWorkflowFile != true, let index = files.firstIndex(where: \.isWorkflow) {
             files[index].isWorkflow = false
@@ -991,8 +1010,21 @@ struct HerdrClient: Sendable {
             if !files.isEmpty { try Self.validateMessage(body, limit: 12 * 1024) }
             try Task.checkCancellation()
             willSubmit()
-            let sent = try await sendMessage(body, files: files, to: agent, core: core, turnReference: wireReference)
-            return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: after, launched: false, steerReference: steerReference, submittedText: body, priorSpendRefusals: agent.spendRefusals ?? 0, afterTool: afterTool, program: current.program(of: agent), queued: sent.queued, taskID: sent.taskID)
+            let priority = Self.allowsPersonQueue && current.supportsPersonQueue
+            let sent: MessageDelivery
+            do {
+                sent = try await sendMessage(body, files: files, to: agent, core: core, turnReference: wireReference, queueIfBusy: priority)
+            } catch where priority && TurnOutcome.classify(error: error).ambiguous {
+                // A lost POST response has no task ID to reconcile, and v0.8.179 cannot deduplicate a second POST.
+                throw Failure.personQueueUnconfirmed
+            }
+            let personQueued = sent.queued == true && sent.priority == "person"
+            if personQueued, sent.taskId == nil { throw Failure.personQueueUnconfirmed }
+            return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: after, launched: false,
+                        steerReference: personQueued ? nil : steerReference, submittedText: body,
+                        priorSpendRefusals: agent.spendRefusals ?? 0, afterTool: afterTool, program: current.program(of: agent),
+                        queued: sent.queued == true, personQueued: personQueued,
+                        allowsConcurrentPersonMessages: priority, taskID: sent.taskId)
         }
         status(.starting(program: Self.program(template: template, in: current)))
         try Self.validateMessage(text, limit: Self.firstMessageBudget(instructions: instructions, hasFiles: !files.isEmpty))
@@ -1003,7 +1035,9 @@ struct HerdrClient: Sendable {
         if agent.openCodeFirstTask == "uncertain" { throw Failure.unconfirmedDelivery }
         if agent.openCodeFirstTask == "not_sent" { throw Failure.notDelivered("OpenCode did not accept the first task.") }
         if agent.firstMessage?.sent == false { throw agent.promptFailure(program: current.program(of: agent)) }
-        return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: 0, launched: true, steerReference: steerReference, submittedText: first, program: current.program(of: agent), taskID: agent.taskId)
+        return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: 0, launched: true, steerReference: steerReference,
+                    submittedText: first, program: current.program(of: agent),
+                    allowsConcurrentPersonMessages: Self.allowsPersonQueue && current.supportsPersonQueue, taskID: agent.taskId)
     }
 
     /// Starts this bot's agent from `template` (nil: the first the server can start), on `model` when the template
@@ -1082,9 +1116,15 @@ struct HerdrClient: Sendable {
                            tool: @Sendable (ToolCall, Bool) -> Void, partial: @Sendable (String) -> Void,
                            live: @Sendable (LiveNote) -> Void, published: @Sendable (HerdrPublishedResult) -> Void = { _ in },
                            steps onSteps: @Sendable ([HerdrTodoStep]) -> Void = { _ in }) async throws -> (text: String, tools: Int, ids: [Int], model: (String, RunSummary.ModelSource)?, replyToId: Int?, replyToExcerpt: String?) {
+        if turn.personQueued {
+            let reply = try await followPersonMessage(turn, quietLimit: quietLimit, status: status)
+            return (reply.text, 0, [reply.id], reply.codexModel.map { ($0, reply.codexRerouted == true ? .rerouted : .configured) },
+                    turn.taskID, reply.replyToExcerpt)
+        }
         var follower = HerdrTurnFollower(after: turn.after, afterTool: turn.afterTool, quietLimit: quietLimit,
                                         program: turn.program, starting: turn.starting, submittedText: turn.submittedText)
         follower.priorSpendRefusals = turn.priorSpendRefusals
+        if turn.allowsConcurrentPersonMessages { follower.submittedTaskID = turn.taskID }
         func emit(_ steps: [HerdrTurnFollower.Step]) {
             for step in steps {
                 switch step {
@@ -1109,6 +1149,60 @@ struct HerdrClient: Sendable {
         let replyToId = matched?.replyToId ?? matched?.answerTo?.id ?? matched?.replyTo?.id ?? turn.taskID
         let replyToExcerpt = matched?.replyToExcerpt
         return (reply, follower.toolCount, follower.replyIDs, follower.replyModel, replyToId, replyToExcerpt)
+    }
+
+    /// A busy agent's previous reply and preview can arrive after this task was queued.
+    /// Follow the journal receipt by task ID and resume reads after a dropped connection.
+    private func followPersonMessage(_ turn: Turn, quietLimit: Duration, status: @Sendable (HerdrTurnStatus) -> Void) async throws -> Item {
+        let receipt = HerdrDeliveryReceipt(server: "", turn: turn, text: turn.submittedText ?? "")
+        let clock = ContinuousClock()
+        var reconnectDeadline: ContinuousClock.Instant?
+        var sentAt: ContinuousClock.Instant?
+        var nextRuntimeRead = clock.now
+        var lastRuntimeWarning: HerdrTurnStatus?
+        while true {
+            try Task.checkCancellation()
+            do {
+                let outcome = try await receipt.read(from: self)
+                switch outcome {
+                case .waiting:
+                    if reconnectDeadline != nil { status(.personQueued) }
+                case .sent:
+                    if sentAt == nil || reconnectDeadline != nil { status(.personSent) }
+                    sentAt = sentAt ?? clock.now
+                case .answered(let reply, _):
+                    status(.personSent)
+                    return reply
+                case .notSent(let reason): throw Failure.notDelivered(reason)
+                case .unresolved: throw Failure.personQueueUnconfirmed
+                }
+                if clock.now >= nextRuntimeRead {
+                    nextRuntimeRead = clock.now + agentCheckInterval
+                    let current = try await workspace(useCache: false)
+                    let agent = current.agents.first { $0.address == turn.address && $0.createdMs == turn.createdMs && $0.isLive }
+                    if let agent {
+                        let runtime = HerdrTurnStatus.of(agentState: agent.status?.state ?? "", program: turn.program,
+                                                         detail: agent.status?.msg, began: false, starting: false)
+                        switch runtime {
+                        case .failing, .runtimeReconnecting:
+                            if lastRuntimeWarning != runtime { status(runtime); lastRuntimeWarning = runtime }
+                        default: break
+                        }
+                    }
+                    if let sentAt, clock.now - sentAt >= quietLimit,
+                       agent == nil || ["idle", "done", "error"].contains(agent?.status?.state ?? "") { throw Failure.silent }
+                }
+                reconnectDeadline = nil
+                try await Task.sleep(for: polledReplyInterval)
+            } catch where Self.canResumeRead(after: error) {
+                try Task.checkCancellation()
+                let deadline = reconnectDeadline ?? clock.now + reconnectLimit
+                guard clock.now < deadline else { throw error }
+                if reconnectDeadline == nil { status(.reconnecting) }
+                reconnectDeadline = deadline
+                try await Task.sleep(for: polledReplyInterval)
+            }
+        }
     }
 
     /// What a turn tells its bot beside the reply: the agent's helpers as the stream reports them, and whether the
@@ -1176,7 +1270,7 @@ struct HerdrClient: Sendable {
         }
     }
 
-    private static func canResumeRead(after error: Error) -> Bool {
+    static func canResumeRead(after error: Error) -> Bool {
         if case Failure.http(let code, _) = error { return TransientNetwork.gatewayStatuses.contains(code) }
         if let ssh = error as? HerdrTunnel.Failure {
             switch ssh {
