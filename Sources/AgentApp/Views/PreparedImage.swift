@@ -65,13 +65,18 @@ struct PreparedImage: View {
     var body: some View {
         let request = Request(source: source, pixels: fullResolution ? 0 : Int(ceil(max(bounds.width, bounds.height) * scale)))
         Group {
-            if let bitmap {
+            if loadedRequest == request, let bitmap {
                 Image(decorative: bitmap, scale: scale).resizable().scaledToFit()
                     .frame(maxWidth: min(bounds.width, CGFloat(bitmap.width)), maxHeight: bounds.height)
-            } else if failed {
-                Label("Image preview unavailable", systemImage: "photo").font(.caption)
+            } else if loadedRequest == request, failed {
+                if bounds.height < 80 {
+                    Image(systemName: "photo").foregroundStyle(.secondary).accessibilityLabel("Image preview unavailable")
+                } else {
+                    ChatMediaStatus(kind: .image, error: "Image preview unavailable")
+                }
             } else {
-                ProgressView().controlSize(.small)
+                if bounds.height < 80 { ProgressView().controlSize(.small) }
+                else { ChatMediaStatus(kind: .image) }
             }
         }
         .task(id: request) {

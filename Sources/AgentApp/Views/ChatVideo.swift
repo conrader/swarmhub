@@ -56,6 +56,7 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
     private let client: HerdrClient
     private let cache: PublishedMediaCache
     private let fallbackUTI: String
+    private let cacheKey: String
 
     // All mutable state below is accessed strictly on `queue`.
     private var totalLength: Int64?
@@ -80,6 +81,7 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
         self.client = client
         self.cache = cache
         self.fallbackUTI = Self.uti(forFilename: filename)
+        self.cacheKey = PublishedMediaCache.cacheKey(for: item, storeURL: storeURL, server: server, token: client.token)
         super.init()
     }
 
@@ -175,7 +177,7 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
             }
         }
         do {
-            // Fast path: check whether a parallel request already populated fullData or disk cache.
+            // A parallel request may have completed the file since this request started.
             if let existing = await cachedFullDataOnQueue() {
                 queue.async { [weak self] in
                     guard let self, !loadingRequest.isCancelled else { return }
@@ -185,12 +187,19 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
             }
 
             if needsInfoOnly {
-                let slice = try await client.publishedFileSlice(id: item.id, range: 0...1)
+                let slice: HerdrClient.MediaSliceResponse? = if knownTotal == nil {
+                    try await cache.videoSlice(cacheKey: cacheKey, id: item.id, range: 0...1, client: client)
+                } else { nil }
                 try Task.checkCancellation()
                 queue.async { [weak self] in
                     guard let self, !loadingRequest.isCancelled else { return }
-                    self.recordSlice(slice)
-                    self.populateInfo(loadingRequest, totalLength: slice.totalLength, mimeType: slice.contentType)
+                    if let slice {
+                        if slice.isPartial { self.recordSlice(slice) }
+                        else { self.recordFullData(slice.data, mimeType: slice.contentType) }
+                    }
+                    if let length = self.totalLength {
+                        self.populateInfo(loadingRequest, totalLength: length, mimeType: nil)
+                    }
                     loadingRequest.finishLoading()
                 }
                 return
@@ -206,13 +215,13 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
                 let end: Int64
                 if let total {
                     guard cursor < total else { break }
-                    end = min(cursor + span - 1, total - 1)
+                    end = cursor + min(span, total - cursor) - 1
                 } else {
                     end = cursor + span - 1
                 }
                 guard end >= cursor else { break }
 
-                let slice = try await client.publishedFileSlice(id: item.id, range: cursor...end)
+                let slice = try await cache.videoSlice(cacheKey: cacheKey, id: item.id, range: cursor...end, client: client)
                 try Task.checkCancellation()
 
                 if !slice.isPartial {
@@ -300,22 +309,22 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
         guard !persistedToDisk, slice.totalLength > 0, slice.totalLength <= Self.maxAssembleBytes, !slice.data.isEmpty else {
             return
         }
-        chunks[slice.rangeStart] = slice.data
-        // Check if received chunks cover the entire file contiguously; if so, persist to disk cache.
-        var assembled = Data()
-        assembled.reserveCapacity(Int(slice.totalLength))
-        var cursor: Int64 = 0
+        if (chunks[slice.rangeStart]?.count ?? 0) < slice.data.count {
+            chunks[slice.rangeStart] = slice.data
+        }
+        // Check coverage before allocating or copying. Most paused clips remain partial.
         let sorted = chunks.sorted { $0.key < $1.key }
+        var cursor: Int64 = 0
         for (start, data) in sorted {
             if start > cursor { return }
-            let end = start + Int64(data.count)
-            if end <= cursor { continue }
-            let skip = Int(cursor - start)
-            assembled.append(data.suffix(from: data.startIndex + skip))
-            cursor = end
-            if cursor >= slice.totalLength { break }
+            cursor = max(cursor, start + Int64(data.count))
         }
         guard cursor == slice.totalLength else { return }
+        var assembled = Data(capacity: Int(slice.totalLength))
+        for (start, data) in sorted {
+            let skip = assembled.count - Int(start)
+            if skip < data.count { assembled.append(data.dropFirst(skip)) }
+        }
         fullData = assembled
         chunks.removeAll()
         persistOnce(assembled)
@@ -352,8 +361,12 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
 }
 
 /// AVKit supplies playback, scrubbing, volume and full-screen controls; opening a conversation never starts audio.
-struct ChatVideo: NSViewRepresentable {
+struct ChatVideo: View {
     let source: ChatVideoSource
+    @State private var status = PlaybackStatus.loading
+    @State private var attempt = 0
+
+    fileprivate enum PlaybackStatus: Equatable { case loading, ready, failed }
 
     init(url: URL) {
         self.source = .url(url)
@@ -363,10 +376,49 @@ struct ChatVideo: NSViewRepresentable {
         self.source = source
     }
 
-    final class Coordinator {
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10)
+        ZStack {
+            ChatVideoPlayer(source: source, status: $status)
+                .id(attempt)
+                .accessibilityHidden(status != .ready)
+                .allowsHitTesting(status == .ready)
+            if status != .ready {
+                AppColor.raised
+                if status == .failed {
+                    ChatMediaStatus(kind: .video, error: "Video preview unavailable") {
+                        status = .loading
+                        attempt += 1
+                    }
+                } else {
+                    ChatMediaStatus(kind: .video)
+                }
+            }
+        }
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(AppColor.separator, lineWidth: 1).allowsHitTesting(false) }
+        .onChange(of: source.identityKey) { _, _ in status = .loading }
+    }
+}
+
+private struct ChatVideoPlayer: NSViewRepresentable {
+    let source: ChatVideoSource
+    @Binding var status: ChatVideo.PlaybackStatus
+
+    @MainActor final class Coordinator {
         var sourceKey: String = ""
         var loader: HerdrVideoResourceLoader?
-        var player: AVPlayer?
+        var displayObservation: NSKeyValueObservation?
+        var itemObservation: NSKeyValueObservation?
+        var generation = UUID()
+
+        func invalidate() {
+            generation = UUID()
+            displayObservation = nil
+            itemObservation = nil
+            loader?.cancelAll()
+            loader = nil
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -385,23 +437,20 @@ struct ChatVideo: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ view: AVPlayerView, coordinator: Coordinator) {
-        coordinator.loader?.cancelAll()
-        coordinator.loader = nil
+        coordinator.invalidate()
         view.player?.pause()
         view.player = nil
-        coordinator.player = nil
         coordinator.sourceKey = ""
     }
 
     private func configure(_ view: AVPlayerView, coordinator: Coordinator) {
-        coordinator.loader?.cancelAll()
-        coordinator.loader = nil
+        coordinator.invalidate()
         view.player?.pause()
         coordinator.sourceKey = source.identityKey
-        let player: AVPlayer
+        let playerItem: AVPlayerItem
         switch source {
         case .url(let url):
-            player = AVPlayer(url: url)
+            playerItem = AVPlayerItem(url: url)
         case .published(_, let filename, let item, let storeURL, let server, let client):
             let loader = HerdrVideoResourceLoader(
                 item: item,
@@ -410,14 +459,39 @@ struct ChatVideo: NSViewRepresentable {
                 server: server,
                 client: client
             )
-            let playerItem = AVPlayerItem(asset: loader.makeAsset())
+            playerItem = AVPlayerItem(asset: loader.makeAsset())
             // Buffer just enough for instant poster frame + smooth playback start instead of eagerly
             // pulling all 6 MB across the SSH tunnel for every paused clip in the transcript.
             playerItem.preferredForwardBufferDuration = 2.0
             coordinator.loader = loader
-            player = AVPlayer(playerItem: playerItem)
         }
-        coordinator.player = player
-        view.player = player
+        let generation = coordinator.generation
+        let status = $status
+        coordinator.displayObservation = view.observe(\.isReadyForDisplay, options: [.initial, .new]) { @Sendable [weak coordinator] view, _ in
+            Task { @MainActor in
+                guard coordinator?.generation == generation, view.isReadyForDisplay,
+                      status.wrappedValue != .failed else { return }
+                status.wrappedValue = .ready
+            }
+        }
+        coordinator.itemObservation = playerItem.observe(\.status, options: [.initial, .new]) { @Sendable [weak coordinator] item, _ in
+            Task { @MainActor in
+                guard coordinator?.generation == generation else { return }
+                switch item.status {
+                case .failed:
+                    status.wrappedValue = .failed
+                case .readyToPlay:
+                    if let tracks = try? await item.asset.loadTracks(withMediaType: .video),
+                       tracks.isEmpty, coordinator?.generation == generation,
+                       status.wrappedValue != .failed {
+                        // A movie container can hold audio only and will never display a video frame.
+                        status.wrappedValue = .ready
+                    }
+                default:
+                    break
+                }
+            }
+        }
+        view.player = AVPlayer(playerItem: playerItem)
     }
 }

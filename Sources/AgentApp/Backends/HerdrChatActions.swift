@@ -218,8 +218,11 @@ extension HerdrClient {
         let contentType = response?.value(forHTTPHeaderField: "Content-Type")
         let acceptsRanges = response?.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased().contains("bytes") == true
         if status == 206 {
-            guard let parsed = Self.parseContentRange(response?.value(forHTTPHeaderField: "Content-Range")) else {
-                throw Failure.http(206, "The server returned 206 Partial Content without a valid Content-Range header.")
+            guard let parsed = Self.parseContentRange(response?.value(forHTTPHeaderField: "Content-Range")),
+                  parsed.start >= 0, parsed.end < parsed.total,
+                  parsed.end - parsed.start + 1 == Int64(data.count),
+                  range.map({ parsed.start == $0.lowerBound && parsed.end <= $0.upperBound }) ?? true else {
+                throw Failure.http(206, "The server returned an invalid partial media response.")
             }
             return MediaSliceResponse(
                 data: data,

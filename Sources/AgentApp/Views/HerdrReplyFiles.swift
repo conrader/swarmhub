@@ -264,26 +264,22 @@ private struct PublishedResultRowBody: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             if let kind {
-                switch kind {
-                case .image:
-                    if let imageURL {
-                        Button { showing = true } label: {
-                            PreparedImage(source: .file(imageURL), bounds: CGSize(width: 420, height: 300))
-                        }.buttonStyle(.plain).accessibilityLabel(item.title)
-                    } else if let error {
-                        Text(error).font(.caption)
-                        Button("Retry preview") { retry += 1 }
-                    } else {
-                        ProgressView("Loading preview…").controlSize(.small)
-                    }
-                case .video:
-                    if let videoSource {
-                        ChatVideo(source: videoSource).frame(maxWidth: 420).frame(height: 208).accessibilityLabel(item.title)
-                    } else if let error {
-                        Text(error).font(.caption)
-                        Button("Retry preview") { retry += 1 }
-                    } else {
-                        ProgressView("Loading preview…").controlSize(.small)
+                if kind == .video, loadedKey == currentKey, let videoSource {
+                    ChatVideo(source: videoSource)
+                        .frame(maxWidth: 420)
+                        .frame(height: 236)
+                        .accessibilityLabel(item.title)
+                } else {
+                    ChatMediaSurface(bounds: CGSize(width: 420, height: kind == .image ? 280 : 236)) {
+                        if loadedKey == currentKey, let imageURL {
+                            Button { showing = true } label: {
+                                PreparedImage(source: .file(imageURL), bounds: CGSize(width: 420, height: 280))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Preview " + item.title)
+                        } else {
+                            ChatMediaStatus(kind: kind, error: error, retry: { retry += 1 })
+                        }
                     }
                 }
             }
@@ -291,7 +287,9 @@ private struct PublishedResultRowBody: View {
                 PublishedBriefCard(title: item.title, excerpt: excerpt, revision: item.revision, routineAt: item.routineAt) { showing = true }
             } else {
                 Button { showing = true } label: {
-                    Label("Open \(item.title)", systemImage: item.kind == .page ? "doc.richtext" : kind == .video ? "film" : kind == .image ? "photo" : "paperclip")
+                    Label("Open " + item.title, systemImage: item.kind == .page ? "doc.richtext" : kind == .video ? "film" : kind == .image ? "photo" : "paperclip")
+                        .lineLimit(1)
+                        .help(item.title)
                 }
             }
         }
@@ -306,23 +304,9 @@ private struct PublishedResultRowBody: View {
                     imageURL = url
                     loadedKey = currentKey
                 case .video:
-                    let resolved = try store.publishedVideoSource(item, serverID: serverID)
-                    if let cached = await PublishedMediaCache.shared.cachedFileURL(
-                        for: item, storeURL: store.fileURL, server: resolved.server, token: resolved.client.token
-                    ) {
-                        try Task.checkCancellation()
-                        videoSource = .url(cached)
-                    } else {
-                        try Task.checkCancellation()
-                        videoSource = .published(
-                            cacheKey: resolved.cacheKey,
-                            filename: item.title,
-                            item: item,
-                            storeURL: store.fileURL,
-                            server: resolved.server,
-                            client: resolved.client
-                        )
-                    }
+                    let source = try await store.publishedVideoSource(item, serverID: serverID)
+                    try Task.checkCancellation()
+                    videoSource = source
                     loadedKey = currentKey
                 }
             } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
@@ -331,12 +315,8 @@ private struct PublishedResultRowBody: View {
             if item.kind == .page, let id = item.pageID {
                 WorkspacePageReader(link: .init(serverID: serverID, pageID: id, revision: item.revision, title: item.title))
             } else {
-                // Pass a cached local file only if it is the full-res video already on disk; otherwise let
-                // HerdrResultSheet load the lossless full-res original (from cache or network) for preview/save.
-                let fullPreview: PublishedLocalFile? = if case .url(let cached) = videoSource {
-                    PublishedLocalFile(cachedURL: cached)
-                } else { nil }
-                HerdrResultSheet(messageID: messageID, serverID: serverID, item: item, preview: fullPreview)
+                HerdrResultSheet(messageID: messageID, serverID: serverID, item: item, preview: nil,
+                                 imagePreview: loadedKey == currentKey ? imageURL : nil)
             }
         }
     }
@@ -354,17 +334,29 @@ struct HerdrResultSheet: View {
     let source: Source
     let preview: PublishedLocalFile?
     @State private var downloaded: PublishedLocalFile?
+    @State private var videoSource: ChatVideoSource?
+    let imagePreview: URL?
+    @State private var originalAction: OriginalAction?
+
+    private enum OriginalAction { case open, save }
+
+    private var publishedKind: ChatMediaKind? {
+        guard case .published(_, _, let item) = source else { return nil }
+        return ChatMediaKind(filename: item.title)
+    }
     private var file: URL? { (preview ?? downloaded)?.url }
     @State private var error: String?
 
-    init(messageID: UUID, serverID: String, item: HerdrPublishedResult, preview: PublishedLocalFile?) {
+    init(messageID: UUID, serverID: String, item: HerdrPublishedResult, preview: PublishedLocalFile?, imagePreview: URL? = nil) {
         source = .published(messageID: messageID, serverID: serverID, item: item)
         self.preview = preview
+        self.imagePreview = imagePreview
     }
 
     init(linked: LinkedBotFile, preview: PublishedLocalFile?) {
         source = .linked(linked)
         self.preview = preview
+        imagePreview = nil
     }
 
     private var title: String {
@@ -379,23 +371,68 @@ struct HerdrResultSheet: View {
             HStack {
                 Text(title).font(.headline)
                 Spacer()
-                if let file, PublishedFileOpening.canOpenExternally(filename: title) {
-                    Button("Open in Default App") { openExternally(file) }
+                if file != nil || publishedKind == .video, PublishedFileOpening.canOpenExternally(filename: title) {
+                    Button("Open in Default App") { withOriginal(.open) }
+                        .disabled(originalAction != nil)
                         .help("Opens a copy of \(title) in the app macOS uses for this kind of file")
                 }
-                if let file { Button("Save a copy…") { save(file) } }
+                if file != nil || publishedKind == .video {
+                    Button("Save a copy…") { withOriginal(.save) }.disabled(originalAction != nil)
+                }
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             if let error { Text(error).foregroundStyle(AppColor.caution).textSelection(.enabled) }
-            if let file { HerdrFilePreview(url: file) }
-            else if error == nil { ProgressView("Opening…") }
+            if let videoSource {
+                ChatVideo(source: videoSource).frame(minHeight: 300, idealHeight: 440)
+            } else if let file {
+                HerdrFilePreview(url: file)
+            } else if let imagePreview {
+                PreparedImage(source: .file(imagePreview), bounds: CGSize(width: 720, height: 440))
+                if error == nil { ProgressView("Loading full-resolution image…").controlSize(.small) }
+            } else if error == nil {
+                ProgressView("Opening…")
+            }
+            if originalAction != nil { ProgressView("Downloading original…").controlSize(.small) }
             Spacer(minLength: 0)
         }.padding().frame(minWidth: 480, idealWidth: 640, minHeight: 360, idealHeight: 480)
-        .task { await load() }
-
+        .task { await loadPreview() }
+        .task(id: originalAction) {
+            guard let action = originalAction else { return }
+            error = nil
+            await loadOriginal()
+            if !Task.isCancelled, let file { perform(action, on: file) }
+            originalAction = nil
+        }
     }
 
-    private func load() async {
+    private func loadPreview() async {
+        guard file == nil, publishedKind == .video, case .published(_, let serverID, let item) = source else {
+            await loadOriginal()
+            return
+        }
+        do {
+            let resolved = try await store.publishedVideoSource(item, serverID: serverID)
+            try Task.checkCancellation()
+            videoSource = resolved
+            if case .url(let cached) = resolved { downloaded = PublishedLocalFile(cachedURL: cached) }
+        } catch {
+            if !Task.isCancelled { self.error = error.localizedDescription }
+        }
+    }
+
+    private func withOriginal(_ action: OriginalAction) {
+        if let file { perform(action, on: file) }
+        else { originalAction = action }
+    }
+
+    private func perform(_ action: OriginalAction, on file: URL) {
+        switch action {
+        case .open: openExternally(file)
+        case .save: save(file)
+        }
+    }
+
+    private func loadOriginal() async {
         guard file == nil else { return }
         do {
             switch source {

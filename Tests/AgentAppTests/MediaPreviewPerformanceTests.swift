@@ -128,6 +128,37 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
+    @Test func partialVideoReadsAreReusedOnlyForTheSameArtifactAndCredential() async throws {
+        let http = RangeMockURLProtocol.serve { _ in
+            .init(status: 206, headers: ["Content-Range": "bytes 0-1/1048576"], body: Data([1, 2]))
+        }
+        let store = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: store.deletingLastPathComponent()) }
+        let cache = PublishedMediaCache(directory: store.deletingLastPathComponent().appending(path: "cache"))
+        let server = HerdrServer(id: "video", name: "Video", kind: .address, address: "http://\(http.host)")
+        let endpoint = try #require(URL(string: server.address))
+        let item = try #require(HerdrPublishedResult(.init(id: 7, kind: "artifact", text: "", detail: "clip.mp4")))
+
+        for token in ["same", "same", "other"] {
+            let client = HerdrClient(baseURL: endpoint, token: token, session: http.session)
+            let key = PublishedMediaCache.cacheKey(for: item, storeURL: store, server: server, token: token)
+            let result = try await cache.videoSlice(cacheKey: key, id: item.id, range: 0...1, client: client)
+            #expect(result.data == Data([1, 2]))
+            #expect(await cache.cachedFileURL(for: item, storeURL: store, server: server, token: token) == nil)
+        }
+        #expect(RangeMockURLProtocol.recorded(http.host).count == 2)
+    }
+
+    @Test func publishedFileSliceRejectsMismatchedRangeBodies() async throws {
+        let http = RangeMockURLProtocol.serve { _ in
+            .init(status: 206, headers: ["Content-Range": "bytes 0-9/100"], body: Data([1, 2]))
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(http.host)")!, token: "tok", session: http.session)
+        await #expect(throws: HerdrClient.Failure.self) {
+            _ = try await client.publishedFileSlice(id: 7, range: 0...9)
+        }
+    }
+
     @Test func publishedMediaCacheCoalescesConcurrentFetchesUsesExtensionAndServesThumbnails() async throws {
         let store = temporaryStore()
         let dir = store.deletingLastPathComponent().appending(path: "media-cache")

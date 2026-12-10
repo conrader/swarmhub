@@ -48,7 +48,7 @@ struct MarkdownContent: View {
                     DraftCardView(message: message, target: actionTarget, index: index, draft: draft, shownContent: shownContent).id(draft)
                 case .image(let alt, let url):
                     if let video = URL(string: url), ["http", "https"].contains(video.scheme?.lowercased() ?? ""), ChatMediaKind(filename: video.lastPathComponent) == .video {
-                        ChatVideo(url: video).frame(maxWidth: 420).frame(height: 208).accessibilityLabel(alt)
+                        ChatVideo(url: video).frame(maxWidth: 420).frame(height: 236).accessibilityLabel(alt)
                     } else { InlineImage(alt: alt, url: url) }
                 }
             }
@@ -260,7 +260,7 @@ struct ProseBlock: View {
                 if let url = URL(string: link), ["https", "http"].contains(url.scheme?.lowercased() ?? "") {
                     switch ChatMediaKind(filename: url.lastPathComponent) {
                     case .image: InlineImage(alt: url.lastPathComponent, url: link)
-                    case .video: ChatVideo(url: url).frame(maxWidth: 420).frame(height: 208).accessibilityLabel(url.lastPathComponent)
+                    case .video: ChatVideo(url: url).frame(maxWidth: 420).frame(height: 236).accessibilityLabel(url.lastPathComponent)
                     case nil: EmptyView()
                     }
                 }
@@ -1049,20 +1049,14 @@ private struct RemoteCachedImage: View {
     @State private var failed = false
 
     var body: some View {
-        Group {
-            if let cachedURL {
+        ChatMediaSurface(bounds: bounds) {
+            if let cachedURL, loadedURLString == urlString {
                 PreparedImage(source: .file(cachedURL), bounds: bounds, fullResolution: fullResolution)
+            } else if bounds.height < 80 {
+                if failed { Image(systemName: "photo").foregroundStyle(.secondary) }
+                else { ProgressView().controlSize(.small) }
             } else {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(AppColor.raised)
-                    .frame(width: min(220, bounds.width), height: min(140, bounds.height))
-                    .overlay {
-                        if failed {
-                            Image(systemName: "photo").foregroundStyle(.secondary)
-                        } else {
-                            ProgressView().controlSize(.small)
-                        }
-                    }
+                ChatMediaStatus(kind: .image, error: failed ? "Image preview unavailable" : nil)
             }
         }
         .task(id: urlString) {

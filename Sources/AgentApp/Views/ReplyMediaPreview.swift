@@ -25,26 +25,42 @@ private struct ReplyMediaPreviewBody: View {
     let open: () -> Void
     @State private var file: URL?
     @State private var error: String?
+    @State private var retry = 0
 
-    private struct LoadKey: Equatable { let url: URL; let message: UUID; let local: Bool }
+    private struct LoadKey: Equatable { let url: URL; let message: UUID; let local: Bool; let retry: Int }
+
+    private var kind: ChatMediaKind { ChatMediaKind(filename: link.url.lastPathComponent) ?? .image }
+    private var bounds: CGSize {
+        if kind == .video { return CGSize(width: expanded ? 900 : 420, height: expanded ? 440 : 236) }
+        return CGSize(width: expanded ? 1000 : inGallery ? 190 : 420,
+                      height: expanded ? 760 : inGallery ? 165 : 280)
+    }
 
     var body: some View {
         Group {
-            if let file {
-                if ChatMediaKind(filename: link.url.lastPathComponent) == .video {
-                    ChatVideo(url: file).frame(maxWidth: expanded ? 900 : 420).frame(height: expanded ? 440 : 208)
-                        .accessibilityLabel(link.title)
-                } else {
-                    let bounds = CGSize(width: expanded ? 1000 : inGallery ? 190 : 420, height: expanded ? 760 : inGallery ? 165 : 300)
-                    let picture = PreparedImage(source: .file(file), bounds: bounds, fullResolution: expanded)
-                    if expanded { picture }
-                    else { Button(action: open) { picture }.buttonStyle(.plain).accessibilityLabel("Preview " + link.title) }
+            if let file, kind == .video {
+                ChatVideo(url: file).frame(maxWidth: bounds.width).frame(height: bounds.height)
+                    .accessibilityLabel(link.title)
+            } else if let file, expanded {
+                PreparedImage(source: .file(file), bounds: bounds, fullResolution: true)
+            } else if !isLocal, let error {
+                Label(link.title + " · " + error, systemImage: "paperclip")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                ChatMediaSurface(bounds: bounds) {
+                    if let file {
+                        Button(action: open) {
+                            PreparedImage(source: .file(file), bounds: bounds)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Preview " + link.title)
+                    } else {
+                        ChatMediaStatus(kind: kind, error: error, retry: { retry += 1 })
+                    }
                 }
-            } else if let error {
-                Label(link.url.lastPathComponent + " · " + error, systemImage: "paperclip").font(.caption).foregroundStyle(.secondary)
-            } else { ProgressView("Loading preview…").controlSize(.small) }
+            }
         }
-        .task(id: LoadKey(url: link.url, message: messageID, local: isLocal)) {
+        .task(id: LoadKey(url: link.url, message: messageID, local: isLocal, retry: retry)) {
             file = nil
             error = nil
             guard isLocal else { error = "Ask the bot to publish this file from its workspace."; return }

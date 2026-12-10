@@ -36,6 +36,13 @@ actor PublishedMediaCache {
     private let directory: URL
     private let byteLimit: Int
     private let fileLimit: Int
+    private let videoRanges = NSCache<NSString, CachedVideoRange>()
+    private var videoRangesInFlight: [String: Task<HerdrClient.MediaSliceResponse, Error>] = [:]
+
+    private final class CachedVideoRange: NSObject {
+        let response: HerdrClient.MediaSliceResponse
+        init(_ response: HerdrClient.MediaSliceResponse) { self.response = response }
+    }
     private var memoryIndex: [String: URL] = [:]
     private var inFlight: [String: Task<URL, Error>] = [:]
     private var trackedBytes = 0
@@ -48,6 +55,8 @@ actor PublishedMediaCache {
             .appending(path: "ChatMedia", directoryHint: .isDirectory)
         self.byteLimit = byteLimit
         self.fileLimit = fileLimit
+        videoRanges.totalCostLimit = 16 * 1024 * 1024
+        videoRanges.countLimit = 512
     }
 
     static func sanitizedExtension(for filename: String) -> String {
@@ -121,6 +130,24 @@ actor PublishedMediaCache {
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
     }
 
+    /// Remember partial playback reads across player mounts without treating them as a complete file.
+    func videoSlice(cacheKey: String, id: Int, range: ClosedRange<Int64>,
+                    client: HerdrClient) async throws -> HerdrClient.MediaSliceResponse {
+        let key = "\(cacheKey)|\(range.lowerBound)-\(range.upperBound)"
+        if let hit = videoRanges.object(forKey: key as NSString) { return hit.response }
+        if let pending = videoRangesInFlight[key] { return try await pending.value }
+        let task = Task {
+            let response = try await client.publishedFileSlice(id: id, range: range)
+            if response.isPartial {
+                videoRanges.setObject(CachedVideoRange(response), forKey: key as NSString, cost: response.data.count)
+            }
+            return response
+        }
+        videoRangesInFlight[key] = task
+        defer { videoRangesInFlight.removeValue(forKey: key) }
+        return try await task.value
+    }
+
     /// Persists an already-downloaded immutable artifact (e.g. after Range video streaming completes) so
     /// subsequent opens load directly from disk.
     @discardableResult
@@ -180,13 +207,15 @@ actor PublishedMediaCache {
     func imagePreviewURL(for item: HerdrPublishedResult, maxPixels: Int, in message: UUID, storeURL: URL,
                          server: HerdrServer, client: HerdrClient) async throws -> URL {
         let fullHash = Self.cacheKey(for: item, storeURL: storeURL, server: server, token: client.token, variant: "full")
-        if let cachedFull = existingURL(hash: fullHash, filename: item.title) {
-            return cachedFull
-        }
-        let variant = "thumb-\(maxPixels)"
+        let ext = Self.sanitizedExtension(for: item.title)
+        let version = (ext == "jpg" || ext == "jpeg") ? "thumb-v2" : "thumb"
+        let variant = "\(version)-\(maxPixels)"
         let thumbHash = Self.cacheKey(for: item, storeURL: storeURL, server: server, token: client.token, variant: variant)
         if let cachedThumb = existingURL(hash: thumbHash, filename: item.title) {
             return cachedThumb
+        }
+        if let cachedFull = existingURL(hash: fullHash, filename: item.title) {
+            return cachedFull
         }
         if let pending = inFlight[thumbHash] {
             return try await pending.value
@@ -198,9 +227,7 @@ actor PublishedMediaCache {
                 return try self.commitDownloaded(thumbData, hash: thumbHash, filename: item.title)
             }
             try Task.checkCancellation()
-            let fullData = try await client.publishedFile(id: item.id)
-            try Task.checkCancellation()
-            return try self.commitDownloaded(fullData, hash: fullHash, filename: item.title)
+            return try await self.fileURL(for: item, in: message, storeURL: storeURL, server: server, client: client)
         }
         inFlight[thumbHash] = task
         defer { inFlight.removeValue(forKey: thumbHash) }
@@ -306,11 +333,16 @@ extension AppStore {
         return try await PublishedMediaCache.shared.imagePreviewURL(for: item, maxPixels: maxPixels, in: messageID, storeURL: fileURL, server: server, client: client)
     }
 
-    func publishedVideoSource(_ item: HerdrPublishedResult, serverID: String) throws -> (cacheKey: String, server: HerdrServer, client: HerdrClient) {
+    func publishedVideoSource(_ item: HerdrPublishedResult, serverID: String) async throws -> ChatVideoSource {
         guard let server = herdrServer(id: serverID) else { throw BackendError.unavailable("The server that published this result is no longer configured.") }
         let client = try herdrClient(for: server)
+        if let file = await PublishedMediaCache.shared.cachedFileURL(
+            for: item, storeURL: fileURL, server: server, token: client.token
+        ) {
+            return .url(file)
+        }
         let key = PublishedMediaCache.cacheKey(for: item, storeURL: fileURL, server: server, token: client.token)
-        return (key, server, client)
+        return .published(cacheKey: key, filename: item.title, item: item, storeURL: fileURL, server: server, client: client)
     }
 }
 

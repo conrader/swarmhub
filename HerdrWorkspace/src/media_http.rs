@@ -3,7 +3,7 @@
 //! Supports RFC 9110 byte ranges (`Accept-Ranges: bytes`, `206 Partial Content`, `416 Range Not Satisfiable`),
 //! conditional `ETag` / `If-None-Match` (`304 Not Modified`), explicit `Cache-Control`, `HEAD` probes without
 //! reading full blobs, chunked streaming without buffering entire multi-megabyte files in RAM, and cached
-//! downscaled PNG thumbnails for fast inline chat previews.
+//! downscaled PNG and JPEG thumbnails for fast inline chat previews.
 
 use crate::{
     ApiError, file_preview,
@@ -598,7 +598,7 @@ pub(crate) struct DownloadQuery {
     pub(crate) inline: Option<u8>,
 }
 
-/// Serves `/api/library/files/{id}/image` with optional cached PNG downsampling (`?w=` / `?thumb=1`),
+/// Serves `/api/library/files/{id}/image` with optional cached PNG and JPEG downsampling (`?w=` / `?thumb=1`),
 /// ETag/304, Cache-Control immutable, Range/206, and read-only SQLite snapshots.
 pub(crate) async fn serve_artifact_image(
     history: History,
@@ -613,13 +613,17 @@ pub(crate) async fn serve_artifact_image(
         .ok_or(ApiError::NotFound)?;
 
     let variant = max_dim.unwrap_or(0);
-    let etag = format!("\"img-{id}-{total}-{variant}\"");
+    let etag = if max_dim.is_some() {
+        format!("\"img-thumb-v2-{id}-{total}-{variant}\"")
+    } else {
+        format!("\"img-{id}-{total}-{variant}\"")
+    };
+    let thumb_path = max_dim.map(|dim| thumb_cache_path(history.file(), id, total, dim, &name));
     if etag_matches(headers, &etag) {
         return Ok(not_modified(&etag, IMMUTABLE_CACHE));
     }
 
-    if let Some(dim) = max_dim {
-        let thumb_path = thumb_cache_path(history.file(), id, total, dim);
+    if let Some(thumb_path) = &thumb_path {
         if let Ok(cached) = tokio::task::spawn_blocking({
             let p = thumb_path.clone();
             move || std::fs::read(&p)
@@ -648,30 +652,37 @@ pub(crate) async fn serve_artifact_image(
         .ok_or(ApiError::NotFound)?;
     let raster = file_preview::raster(&data).ok_or(ApiError::NotFound)?;
 
-    let data = if let Some(dim) = max_dim
-        && raster.mime == "image/png"
+    let data = if let (Some(dim), Some(thumb_path)) = (max_dim, thumb_path)
+        && matches!(raster.mime, "image/png" | "image/jpeg")
         && (raster.width > dim as usize || raster.height > dim as usize)
     {
-        let thumb_path = thumb_cache_path(history.file(), id, total, dim);
-        match tokio::task::spawn_blocking(move || match downsample_png(&data, dim) {
-            Some(out) => {
-                let _ = write_thumb_cache(&thumb_path, &out);
-                Ok(out)
+        let mime = raster.mime;
+        match tokio::task::spawn_blocking(move || {
+            let thumbnail = if mime == "image/jpeg" {
+                downsample_jpeg(&data, dim)
+            } else {
+                downsample_png(&data, dim)
+            };
+            match thumbnail {
+                Some(out) => {
+                    let _ = write_thumb_cache(&thumb_path, &out);
+                    Ok(out)
+                }
+                None => Err(data),
             }
-            None => Err(data),
         })
         .await
         .map_err(|_| StoreError)?
         {
-            Ok(resized_png) => {
+            Ok(thumbnail) => {
                 return Ok(serve_bytes(
                     &name,
-                    resized_png,
+                    thumbnail,
                     headers,
                     method,
                     &etag,
                     IMMUTABLE_CACHE,
-                    Some("image/png"),
+                    Some(mime),
                     None,
                 ));
             }
@@ -693,10 +704,14 @@ pub(crate) async fn serve_artifact_image(
     ))
 }
 
-fn thumb_cache_path(db_file: &Path, id: i64, total: u64, dim: u32) -> PathBuf {
+fn thumb_cache_path(db_file: &Path, id: i64, total: u64, dim: u32, name: &str) -> PathBuf {
+    let ext = match Path::new(name).extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") => "jpg",
+        _ => "png",
+    };
     db_file
         .with_file_name("media-thumbs")
-        .join(format!("{id}-{total}-{dim}.png"))
+        .join(format!("{id}-{total}-{dim}.{ext}"))
 }
 
 static THUMB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -724,7 +739,7 @@ fn write_thumb_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             .filter_map(Result::ok)
             .filter_map(|e| {
                 let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) != Some("png") {
+                if !matches!(p.extension().and_then(|s| s.to_str()), Some("png" | "jpg")) {
                     return None;
                 }
                 let mtime = e
@@ -744,6 +759,28 @@ fn write_thumb_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn downsample_jpeg(data: &[u8], max_dim: u32) -> Option<Vec<u8>> {
+    use image::{
+        DynamicImage, ImageDecoder, Limits,
+        codecs::jpeg::{JpegDecoder, JpegEncoder},
+    };
+
+    let mut decoder = JpegDecoder::new(std::io::Cursor::new(data)).ok()?;
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    decoder.set_limits(limits).ok()?;
+    let orientation = decoder.orientation().ok()?;
+    let mut thumbnail = DynamicImage::from_decoder(decoder)
+        .ok()?
+        .thumbnail(max_dim, max_dim);
+    thumbnail.apply_orientation(orientation);
+    let mut encoded = Vec::new();
+    JpegEncoder::new_with_quality(&mut encoded, 82)
+        .encode_image(&thumbnail)
+        .ok()?;
+    (encoded.len() < data.len()).then_some(encoded)
 }
 
 /// Fast pure-Rust PNG downscaler (box filter, using the already-bundled `png` crate).
@@ -983,32 +1020,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn png_thumbnail_endpoint_downscales_caches_and_supports_304() {
-        let temp = tempfile::tempdir().unwrap();
-        let history = History::open_at(&temp.path().join("workspace")).unwrap();
-
-        // Create a 1600x800 PNG (exceeds 400px target).
+    async fn image_thumbnail_endpoint_downscales_caches_and_supports_304() {
+        let pixels = vec![120u8; 1600 * 800 * 3];
         let mut png_bytes = Vec::new();
         {
             let mut enc = png::Encoder::new(&mut png_bytes, 1600, 800);
             enc.set_color(png::ColorType::Rgb);
             enc.set_depth(png::BitDepth::Eight);
             let mut w = enc.write_header().unwrap();
-            let pixels = vec![120u8; 1600 * 800 * 3];
             w.write_image_data(&pixels).unwrap();
         }
+        let mut jpeg_bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg_bytes)
+            .encode(&pixels, 1600, 800, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        check_thumbnail("hero.png", "image/png", &png_bytes).await;
+        check_thumbnail("hero.jpg", "image/jpeg", &jpeg_bytes).await;
+    }
+
+    async fn check_thumbnail(name: &str, mime: &str, original: &[u8]) {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
         let id: i64 = {
             let db = history.db().unwrap();
             db.execute(
                 "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
-                 VALUES ('core', 'a', 1, 'RunStage', 'artifact', 'saved', '', 'hero.png', 1000)",
-                [],
+                 VALUES ('core', 'a', 1, 'RunStage', 'artifact', 'saved', '', ?1, 1000)",
+                [name],
             )
             .unwrap();
             let id = db.last_insert_rowid();
             db.execute(
                 "INSERT INTO artifacts (id, data) VALUES (?1, ?2)",
-                rusqlite::params![id, &png_bytes],
+                rusqlite::params![id, original],
             )
             .unwrap();
             id
@@ -1018,7 +1062,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), mime);
         assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), IMMUTABLE_CACHE);
         let etag = resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_owned();
         let thumb_bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
@@ -1026,8 +1070,14 @@ mod tests {
         assert_eq!((size.width, size.height), (400, 200));
 
         // Cached file exists on disk.
-        let cached_path = thumb_cache_path(history.file(), id, png_bytes.len() as u64, 400);
+        let cached_path = thumb_cache_path(history.file(), id, original.len() as u64, 400, name);
         assert!(cached_path.is_file());
+
+        let original_response = serve_artifact_image(history.clone(), id, &HeaderMap::new(), &Method::GET, None)
+            .await
+            .unwrap();
+        let original_response = to_bytes(original_response.into_body(), original.len()).await.unwrap();
+        assert_eq!(original_response.as_ref(), original);
 
         // Conditional request returns 304.
         let mut cond = HeaderMap::new();
