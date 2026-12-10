@@ -1609,7 +1609,7 @@ fn review_tier_with_policy(
     {
         if crate::bots::quota_fallback::is_out(out, &resolved.template) {
             return Err(format!(
-                "No review helper was started: the provider for the pinned reviewer {} / {} is out of quota. Say so in your report; whether to merge unreviewed is the person's decision, whatever your autonomy rules say.",
+                "No review helper was started: the provider for the pinned reviewer {} / {} is out of quota.",
                 resolved.template, resolved.model
             ));
         }
@@ -3804,6 +3804,10 @@ mod tests {
 
         let agy_neon = Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-high".into() };
         let agy_opus = Tier { template: "swarmhub-antigravity".into(), model: "claude-opus-5-5-high".into() };
+        let agy_haiku = Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "claude-haiku-4-5".into(),
+        };
         let claude_opus = Tier { template: "swarmhub-claude".into(), model: "opus".into() };
         let opencode_opus = Tier { template: "swarmhub-opencode".into(), model: "anthropic/claude-opus-5-5".into() };
         let codex_gpt5 = Tier { template: "swarmhub-codex".into(), model: "gpt-5.4".into() };
@@ -3822,16 +3826,30 @@ mod tests {
             None
         );
         assert_eq!(
-            review_tier_with_guard(Some("google"), &[agy_opus.clone()], &templates, &catalog, &[], false, false, None),
+            review_tier_with_guard(Some("google"), &[agy_opus], &templates, &catalog, &[], false, false, None),
             None
         );
 
         // When AG Claude weekly >= 80% (ag_claude_tight = true):
-        // 1. Prefer Codex when available.
+        // 1. Skip the eligible Haiku tier and select Codex.
+        let allowed = [agy_neon.clone(), agy_haiku.clone(), codex_gpt5.clone()];
         assert_eq!(
             review_tier_with_guard(
                 Some("google"),
-                &[agy_neon.clone(), agy_opus.clone(), codex_gpt5.clone()],
+                &allowed,
+                &templates,
+                &catalog,
+                &[],
+                false,
+                false,
+                Some(&hydrogen),
+            ),
+            Some(agy_haiku.clone())
+        );
+        assert_eq!(
+            review_tier_with_guard(
+                Some("google"),
+                &allowed,
                 &templates,
                 &catalog,
                 &[],
@@ -3846,7 +3864,7 @@ mod tests {
         assert_eq!(
             review_tier_with_guard(
                 Some("openai"),
-                &[agy_opus.clone(), codex_gpt5.clone()],
+                &[agy_haiku.clone(), codex_gpt5.clone()],
                 &templates,
                 &catalog,
                 &[],
@@ -3859,7 +3877,7 @@ mod tests {
         assert_eq!(
             review_tier_with_guard(
                 Some("openai"),
-                &[agy_opus.clone()],
+                &[agy_haiku.clone()],
                 &templates,
                 &catalog,
                 &[],
@@ -3873,7 +3891,7 @@ mod tests {
         assert_eq!(
             review_tier_with_guard(
                 Some("google"),
-                &[agy_neon.clone(), agy_opus.clone(), codex_gpt5.clone()],
+                &allowed,
                 &templates,
                 &catalog,
                 &[("Codex".into(), 999)],
@@ -3886,7 +3904,7 @@ mod tests {
         assert_eq!(
             review_tier_with_guard(
                 Some("google"),
-                &[agy_neon.clone(), agy_opus.clone()],
+                &[agy_neon.clone(), agy_haiku.clone()],
                 &templates,
                 &catalog,
                 &[],
@@ -3906,7 +3924,7 @@ mod tests {
         assert_eq!(
             review_tier_with_guard(
                 Some("google"),
-                &[agy_neon, agy_opus, codex_gpt5.clone()],
+                &[agy_neon, agy_haiku, codex_gpt5.clone()],
                 &templates,
                 &catalog,
                 &out_ag_claude,
@@ -4152,7 +4170,10 @@ mod tests {
         assert_eq!(pick(policy.review.as_ref(), &[]).unwrap().model, "gpt-6.2-astra");
         let out = [("Codex".into(), 1)];
         let reason = pick(policy.review.as_ref(), &out).unwrap_err();
-        assert!(reason.contains("pinned reviewer swarmhub-codex / gpt-6.2-astra is out of quota"), "{reason}");
+        assert_eq!(
+            reason,
+            "No review helper was started: the provider for the pinned reviewer swarmhub-codex / gpt-6.2-astra is out of quota."
+        );
         assert_eq!(pick(None, &out), Ok(fallback));
     }
 
