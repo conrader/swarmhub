@@ -24,6 +24,8 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot browser give NAME        main bot only (on the person's demand): NAME gets this server's one browser
   swarmhub-herdr bot browser take             main bot only (on the person's demand): the browser comes back to you
   swarmhub-herdr bot reply ID TEXT            answer an ask, or report the result of a hand-off you accepted
+  swarmhub-herdr bot breaker status          inspect open work and hourly shadow alert volume
+  swarmhub-herdr bot breaker shadow-log [--limit N]   inspect the last 48 hours of shadow audit events
   swarmhub-herdr bot final-status ID TEXT     record one final status for the work of a capped exchange
   swarmhub-herdr bot accept ID                take over the work of a hand-off
   swarmhub-herdr bot decline ID REASON        refuse an ask or a hand-off
@@ -127,6 +129,7 @@ impl TellOptions {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
 pub(crate) enum Ask {
+    Breaker { command: super::circuit_breaker::Command },
     List,
     PolicyShow { bot: Option<String> },
     PolicySet { bot: String, edit: crate::bot_agent_settings::PolicyEdit },
@@ -455,6 +458,19 @@ fn parse(
         }
     };
     let ask = match (family, *verb) {
+        ("bot", "breaker") => {
+            use super::circuit_breaker::Command as Breaker;
+            let command = match rest {
+                ["status"] => Breaker::Status,
+                ["shadow-log"] => Breaker::ShadowLog { limit: 50 },
+                ["shadow-log", "--limit", n] => Breaker::ShadowLog {
+                    limit: n.parse::<u32>().ok().filter(|n| *n > 0)
+                        .ok_or("Use a positive integer for --limit.")?,
+                },
+                _ => return Err("Use bot breaker status or bot breaker shadow-log [--limit N].".into()),
+            };
+            Ask::Breaker { command }
+        }
         ("bot", "policy") => match rest {
             ["show"] => Ask::PolicyShow { bot: None },
             ["show", bot] => Ask::PolicyShow { bot: Some((*bot).into()) },
@@ -787,12 +803,20 @@ pub(crate) fn worded(error: String) -> String {
 
 /// `family` is `bot`, `checkin` or `promise`.
 fn person_guidance(ask: &Ask) -> Option<Result<String, String>> {
+    let breaker = matches!(ask, Ask::Breaker { .. });
+    if std::env::var_os("SWARMHUB_LAUNCH_KEY").is_some() && breaker {
+        return Some(Err("Breaker inspection requires the operator's workspace credentials.".into()));
+    }
     if std::env::var_os("SWARMHUB_LAUNCH_KEY").is_some()
-        || !matches!(ask, Ask::PolicyShow { .. } | Ask::PolicySet { .. } | Ask::Playbook { .. })
+        || !matches!(ask, Ask::PolicyShow { .. } | Ask::PolicySet { .. } | Ask::Playbook { .. } | Ask::Breaker { .. })
     {
         return None;
     }
-    let token = std::env::var(crate::TOKEN_ENV).ok()?;
+    let token = match std::env::var(crate::TOKEN_ENV) {
+        Ok(token) => token,
+        Err(_) if breaker => return Some(Err(format!("Set {} to the operator's workspace token.", crate::TOKEN_ENV))),
+        Err(_) => return None,
+    };
     Some((|| {
         let port = std::env::var("SWARMHUB_PORT").unwrap_or_else(|_| "8787".into())
             .parse::<u16>().map_err(|_| "SWARMHUB_PORT must be a port number.")?;
@@ -878,6 +902,16 @@ mod tests {
             Ok(Command::Ask(ask)) => ask,
             other => panic!("{line}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn circuit_breaker_cli_parses_inspection_and_positive_limits() {
+        use super::super::circuit_breaker::Command as Breaker;
+        assert_eq!(ask("bot", "breaker status"), Ask::Breaker { command: Breaker::Status });
+        assert_eq!(ask("bot", "breaker shadow-log"), Ask::Breaker { command: Breaker::ShadowLog { limit: 50 } });
+        assert_eq!(ask("bot", "breaker shadow-log --limit 7"), Ask::Breaker { command: Breaker::ShadowLog { limit: 7 } });
+        assert!(parsed("bot", "breaker shadow-log --limit 0").is_err());
+        assert!(parsed("bot", "breaker status --limit 2").is_err());
     }
 
     #[test]

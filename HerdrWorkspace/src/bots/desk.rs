@@ -179,6 +179,11 @@ pub(super) async fn person_guidance(
     axum::extract::State(w): axum::extract::State<Workspace>,
     axum::Json(ask): axum::Json<Ask>,
 ) -> Result<axum::Json<Result<String, String>>, crate::ApiError> {
+    if let Ask::Breaker { command } = ask {
+        let report = w.history.read_snapshot(|db| super::circuit_breaker::inspect(db, command, now()))
+            .map_err(|_| crate::history::StoreError)?;
+        return Ok(axum::Json(Ok(report)));
+    }
     Ok(axum::Json(super::write(&w.history, |ctx| guidance(ctx, None, ask))?))
 }
 
@@ -193,6 +198,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
     let cmd = ctx.cmd;
     Ok(match ask {
         ask @ (Ask::PolicyShow { .. } | Ask::PolicySet { .. } | Ask::Playbook { .. }) => guidance(ctx, Some(&bot), ask)?,
+        Ask::Breaker { .. } => Err("Breaker inspection requires the operator's workspace credentials.".into()),
         Ask::List => Ok(rules::list_text(ctx, &bot)?),
         Ask::ProjectNote { command } => crate::project_notes::bot_command(ctx.db, key, &bot, command, ctx.now)?,
         Ask::DeliveryRead { id } => ctx.db.query_row(

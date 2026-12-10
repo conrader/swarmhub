@@ -43,6 +43,7 @@ pub(crate) mod quota_fallback;
 pub(crate) mod retired;
 mod routes;
 pub(crate) mod rules;
+pub(crate) mod circuit_breaker;
 pub(crate) mod subtasks;
 pub(crate) mod todos;
 pub(crate) mod turn_guard;

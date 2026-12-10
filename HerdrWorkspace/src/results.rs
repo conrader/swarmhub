@@ -183,6 +183,7 @@ fn save(db: &mut Connection, record: i64, name: &str, data: &[u8]) -> Result<boo
     let Some(txn) = background_write(db)? else {
         return Ok(false);
     };
+    let at = now();
     let id: Option<i64> = txn.query_row(
         "INSERT INTO journal (reply_for,core_id,address,created_ms,agent,kind,state,text,detail,at_ms,event_key)
          SELECT launch_key, core_id,address,created_ms,agent,'artifact','saved','',?2,?3,?4
@@ -192,7 +193,7 @@ fn save(db: &mut Connection, record: i64, name: &str, data: &[u8]) -> Result<boo
               FROM journal saved JOIN artifacts ON artifacts.id=saved.id
              WHERE saved.reply_for=journal.launch_key AND saved.event_key LIKE 'collected:%')
          ON CONFLICT(reply_for,event_key) WHERE event_key IS NOT NULL DO NOTHING RETURNING id",
-        params![record, name, now(), key, FILES_PER_LAUNCH, data.len(), BYTES_PER_LAUNCH],
+        params![record, name, at, key, FILES_PER_LAUNCH, data.len(), BYTES_PER_LAUNCH],
         |row| row.get(0),
     ).optional()?;
     if let Some(id) = id {
@@ -200,6 +201,7 @@ fn save(db: &mut Connection, record: i64, name: &str, data: &[u8]) -> Result<boo
             "INSERT INTO artifacts (id,data) VALUES (?1,?2)",
             params![id, data],
         )?;
+        crate::bots::circuit_breaker::saved_artifact(&txn, id, at);
     }
     txn.commit()?;
     Ok(true)

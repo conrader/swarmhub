@@ -1283,6 +1283,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-ai-accounts.sql"),
         include_str!("migrate-bot-permissions.sql"),
         include_str!("migrate-playbooks.sql"),
+        include_str!("migrate-circuit-breaker.sql"),
     ]
 }
 
@@ -1514,7 +1515,8 @@ pub fn publish_thread_answer(
     text: &str,
 ) -> Result<bool, StoreError> {
     let db = connection(path)?;
-    let changed = db.execute(
+    let at = now();
+    let saved: Option<(i64, i64)> = db.query_row(
         "INSERT INTO journal
             (reply_for,core_id,address,created_ms,agent,kind,state,text,detail,at_ms,in_reply_to,reply_excerpt,answers_task)
          SELECT launch.launch_key,task.core_id,task.address,task.created_ms,task.agent,
@@ -1523,10 +1525,15 @@ pub fn publish_thread_answer(
             AND launch.core_id=task.core_id AND launch.address=task.address AND launch.created_ms=task.created_ms
          WHERE task.thread_reply_token=?2 AND task.kind='task' AND task.in_reply_to IS NOT NULL
             AND task.state IN ('pending','sent','start_not_observed','unconfirmed')
-         ON CONFLICT(answers_task) WHERE answers_task IS NOT NULL DO NOTHING",
-        params![launch, token, text, now()],
-    )?;
-    Ok(changed == 1)
+         ON CONFLICT(answers_task) WHERE answers_task IS NOT NULL DO NOTHING
+         RETURNING id,answers_task",
+        params![launch, token, text, at],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if let Some((id, task)) = saved {
+        crate::bots::circuit_breaker::threaded_reply(&db, launch, task, at, id, text);
+    }
+    Ok(saved.is_some())
 }
 
 /// Called by a local agent hook, which can publish while the browser service is down.
@@ -1834,17 +1841,19 @@ pub fn publish_artifact(
 ) -> Result<Option<i64>, StoreError> {
     let mut db = connection(path)?;
     let transaction = db.transaction()?;
+    let at = now();
     let id = transaction.query_row(
         "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
          SELECT launch_key, core_id, address, created_ms, agent, 'artifact', 'saved', '', ?2, ?3
          FROM journal WHERE launch_key = ?1 RETURNING id",
-        params![launch_key, name, now()], |row| row.get(0),
+        params![launch_key, name, at], |row| row.get(0),
     ).optional()?;
     if let Some(id) = id {
         transaction.execute(
             "INSERT INTO artifacts (id, data) VALUES (?1, ?2)",
             params![id, data],
         )?;
+        crate::bots::circuit_breaker::saved_artifact(&transaction, id, at);
     }
     transaction.commit()?;
     Ok(id)
@@ -2092,6 +2101,26 @@ mod tests {
     }
 
     #[test]
+    fn migrations_add_circuit_breaker_at_141() {
+        let db = Connection::open_in_memory().unwrap();
+        for script in migrations().iter().take(140) {
+            db.execute_batch(script).unwrap();
+        }
+        migrate(&db, None).unwrap();
+        migrate(&db, None).unwrap();
+        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 141);
+        db.execute("INSERT INTO bot_work_breaker(work_id,updated_ms) VALUES(1,100)", []).unwrap();
+        let state: (i64, String, String, i64, i64, String) = db.query_row(
+            "SELECT hop_count,distinct_bots_json,pair_trips_json,block_replies,artifact_count,breaker_state
+             FROM bot_work_breaker WHERE work_id=1", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        ).unwrap();
+        assert_eq!(state, (0, "[]".into(), "{}".into(), 0, 0, "closed".into()));
+        let rows: i64 = db.query_row("SELECT count(*) FROM bot_circuit_breaker_shadow_log", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
     fn thread_receipts_require_a_task_match_within_the_launch() {
         let scratch = tempfile::tempdir().unwrap();
         let db = History::open_at(&scratch.path().join("db")).unwrap();
@@ -2136,6 +2165,35 @@ mod tests {
         assert_eq!(state(next), "start_not_observed");
         assert!(publish_thread_answer(db.file(), &key, &token.unwrap(), "Thread answer").unwrap());
         assert_eq!(state(next), "sent");
+    }
+
+    #[test]
+    fn circuit_breaker_audits_threaded_bot_rejection_after_saving_reply() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Operator"]);
+        let key = crate::bots::testing::session(&history, "Operator", "operator");
+        assert!(publish_reply(history.file(), &key, "Agent", "First", Some("first")).unwrap());
+        let reply = history.db().unwrap().query_row(
+            "SELECT id FROM journal WHERE reply_for=?1 AND event_key='first'",
+            [&key], |r| r.get(0),
+        ).unwrap();
+        let quote = History::direct_reply_quote(&history.db().unwrap(), "core", "operator", 42, reply)
+            .unwrap().unwrap();
+        let terminal: Terminal = serde_json::from_value(serde_json::json!({
+            "state":"live","address":"operator","created_ms":42
+        })).unwrap();
+        let (task, token) = history.start_task("core", &terminal, "Follow up", Some(&quote), true, &[]).unwrap();
+        history.finish(task, State::Sent, None, None).unwrap();
+        let token = token.unwrap();
+        let rejection = "This action was rejected due to unacceptable risk.";
+        assert!(publish_thread_answer(history.file(), &key, &token, rejection).unwrap());
+        assert!(!publish_thread_answer(history.file(), &key, &token, rejection).unwrap());
+        let saved: (String, i64) = history.db().unwrap().query_row(
+            "SELECT j.text,count(*) FROM journal j JOIN bot_circuit_breaker_shadow_log l
+               ON l.detail='journal_reply:'||j.id
+             WHERE j.answers_task=?1 AND l.reason='codex_auto_review_reject'",
+            [task], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(saved, (rejection.into(), 1));
     }
 
     #[test]

@@ -838,6 +838,9 @@ fn deliver(
             ..Post::default()
         },
     )?;
+    if matches!(kind, Kind::Ask | Kind::Handoff) {
+        super::circuit_breaker::sent(ctx.db, work.id, ctx.now);
+    }
     let text = match kind {
         Kind::Ask => format!(
             "Sent ask #{id} to \"{name}\". Its answer comes to you later as a message, also when you are not working: do not wait or poll for it. Finish your reply now and say that you asked."
@@ -1227,6 +1230,7 @@ pub(crate) fn close(
                 notes::answer(&bot.name, id, &text)
             };
             outcome(typed, reply)?;
+            super::circuit_breaker::replied(ctx.db, about.work, ctx.now, reply, &text, false);
             Ok(Ok(if handoff {
                 format!("Reported the result of hand-off #{id} to {asker}.")
             } else {
@@ -1248,6 +1252,7 @@ pub(crate) fn close(
                 params![about.work, about.sender, bot.id],
             )?;
             outcome(notes::declined(&bot.name, id, &kind, &reason), decline)?;
+            super::circuit_breaker::replied(ctx.db, about.work, ctx.now, decline, &reason, true);
             Ok(Ok(format!(
                 "Declined {kind} #{id}: {asker} is told your reason."
             )))
@@ -2341,6 +2346,8 @@ pub(crate) fn on_reply(
         }
     }
 
+    super::circuit_breaker::turn(db, &bot.id, tasks.last().copied(), ctx.now, reply, text);
+
     // A turn that was started by another bot's ask or hand-off and ended with it still open, without a word to
     // any bot: the bot is reminded, once, that its words in its own chat do not reach the bot that asked. They are
     // never taken for the answer: "I will look into it" is not one.
@@ -2901,6 +2908,79 @@ mod tests {
         testing::at(history, now, set, |ctx| {
             close(ctx, &bot, id, closing, "command")
         })
+    }
+
+    #[test]
+    fn circuit_breaker_replays_three_bot_bounce_without_altering_delivery() {
+        for with_artifact in [false, true] {
+            let (_scratch, history) = testing::journal(&["RunStage", "Operator", "Comms"]);
+            let set = Settings::default();
+            let origin = sent(&history, T0, &set, "RunStage", Kind::Ask, "Operator", "Check status").unwrap();
+            let operator = testing::bot(&history, "Operator");
+            let operator_key = testing::session(&history, "Operator", "operator-terminal");
+            let task = type_into(&history, "Operator", &operator_key, "operator-terminal", T0 + 1, &set);
+            let echo = testing::at(&history, T0 + 2, &set, |ctx| {
+                send(ctx, &operator, Some(task), Kind::Ask, "RunStage", "Can you check?", "command")
+            }).unwrap().id;
+            if with_artifact {
+                assert!(crate::history::publish_artifact(history.file(), &operator_key, "report.txt", b"evidence")
+                    .unwrap().is_some());
+                assert_eq!(count(&history, "SELECT artifact_count FROM bot_work_breaker"), 1);
+            }
+            assert_eq!(count(&history, "SELECT count(*) FROM bot_circuit_breaker_shadow_log"), 0);
+            let bot_settings = || history.db().unwrap().query_row(
+                "SELECT json_group_object(id,json_array(template,model,
+                    (SELECT value FROM bot_state WHERE key='quota_fallback:'||bots.id))) FROM bots",
+                [], |r| r.get::<_, String>(0),
+            ).unwrap();
+            let before = bot_settings();
+            let handoff = sent(&history, T0 + 3, &set, "RunStage", Kind::Handoff, "Comms", "Follow up").unwrap();
+            assert_eq!(bot_settings(), before);
+            let db = history.db().unwrap();
+            let work = message(&db, origin).unwrap().unwrap().work;
+            for id in [echo, handoff] {
+                assert_eq!(message(&db, id).unwrap().unwrap().work, work);
+            }
+            let state: (i64, String, i64) = db.query_row(
+                "SELECT hop_count,distinct_bots_json,artifact_count FROM bot_work_breaker WHERE work_id=?1",
+                [work], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!(state, (3, r#"["comms-id","operator-id","runstage-id"]"#.into(), i64::from(with_artifact)));
+            let alert: Option<(String, i64)> = db.query_row(
+                "SELECT reason,hop_count FROM bot_circuit_breaker_shadow_log WHERE work_id=?1",
+                [work], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional().unwrap();
+            assert_eq!(alert, (!with_artifact).then(|| ("distinct_bots_limit".into(), 3)));
+            drop(db);
+            assert!(deliver(&history, T0 + 4, &set).iter().any(|(bot, cause, _)| bot == "comms-id" && cause == "message"));
+            assert!(closed(&history, T0 + 5, &set, "Comms", handoff, Closing::Reply("Done.")).is_ok());
+            assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE cause='outcome'"), 1);
+        }
+    }
+
+    #[test]
+    fn circuit_breaker_audits_a_rejection_once_and_preserves_reply() {
+        let (_scratch, history) = testing::journal(&["RunStage", "Operator"]);
+        let set = Settings::default();
+        let id = sent(&history, T0, &set, "RunStage", Kind::Ask, "Operator", "Check status").unwrap();
+        let text = "This action was rejected due to unacceptable risk.";
+        assert!(closed(&history, T0 + 1, &set, "Operator", id, Closing::Reply(text)).is_ok());
+        assert!(closed(&history, T0 + 2, &set, "Operator", id, Closing::Reply(text)).is_err());
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_circuit_breaker_shadow_log WHERE reason='codex_auto_review_reject'"), 1);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_work_breaker WHERE breaker_state='closed'"), 1);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 2);
+        assert_eq!(state(&history, id), "answered");
+    }
+
+    #[test]
+    fn circuit_breaker_storage_failure_does_not_change_live_delivery() {
+        let (_scratch, history) = testing::journal(&["RunStage", "Operator"]);
+        let set = Settings::default();
+        history.db().unwrap().execute("DROP TABLE bot_work_breaker", []).unwrap();
+        let id = sent(&history, T0, &set, "RunStage", Kind::Handoff, "Operator", "Check status").unwrap();
+        assert_eq!(deliver(&history, T0 + 1, &set).len(), 1);
+        assert!(closed(&history, T0 + 2, &set, "Operator", id, Closing::Reply("Done.")).is_ok());
+        assert_eq!(state(&history, id), "answered");
     }
 
     #[test]
