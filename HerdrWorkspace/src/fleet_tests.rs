@@ -813,6 +813,16 @@ mod job_delivery {
             self.state.lock().unwrap().reject_next_send = Some(kind);
         }
 
+        pub(super) fn hold_next_send(&self) -> Arc<Notify> {
+            let hold = Arc::new(Notify::new());
+            self.state.lock().unwrap().hold_reply = Some(hold.clone());
+            hold
+        }
+
+        pub(super) async fn wait_for_send(&self) {
+            self.wrote.notified().await;
+        }
+
         pub(super) fn reject_next_kill(&self, kind: &'static str) {
             self.state.lock().unwrap().reject_next_kill = Some(kind);
         }
@@ -884,7 +894,8 @@ mod job_delivery {
                 }
                 COMPLETION_SEND | "terminal.send" => {
                     if let Some(kind) = self.reject_next_send.take() {
-                        return (Err(kind), None);
+                        wrote.notify_one();
+                        return (Err(kind), self.hold_reply.take());
                     }
                     if method == COMPLETION_SEND && let Some(status) = self.before_guarded_write.take() {
                         self.agents[0]["status"] = status;

@@ -106,6 +106,8 @@ pub struct Item {
     answer_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     is_user_message: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_message_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -479,7 +481,7 @@ impl History {
             "SELECT j.id, j.client_message_warm_queued,
                     EXISTS(SELECT 1 FROM person_pending p WHERE p.task=j.id)
              FROM journal j WHERE j.core_id=?1 AND j.address=?2 AND j.created_ms=?3
-               AND j.client_message_id=?4 AND j.kind='task'",
+               AND j.client_message_id=?4 AND j.kind='task' AND j.state!='not_sent'",
             params![core, address, created, message_id],
             |row| {
                 let person: bool = row.get(2)?;
@@ -671,6 +673,7 @@ impl History {
         Ok(self.db()?.query_row(
             "UPDATE journal SET state = CASE WHEN ?2='start_not_observed' AND EXISTS
                 (SELECT 1 FROM task_reply_receipts WHERE task=?1) THEN 'sent' ELSE ?2 END, detail = ?3,
+               client_message_id = CASE WHEN ?2='not_sent' THEN NULL ELSE client_message_id END,
                address = coalesce(?4, address), created_ms = coalesce(?5, created_ms)
              WHERE id = ?1 AND state = 'pending' RETURNING state",
             params![id, state.as_str(), detail, terminal.map(|t| &t.address), terminal.map(|t| t.created_ms)],
@@ -688,7 +691,8 @@ impl History {
         {
             self.db()?.execute(
                 "UPDATE journal SET address = ?3, created_ms = ?4,
-                   state = CASE WHEN ?5 THEN 'not_sent' ELSE state END, detail = coalesce(?6, detail)
+                   state = CASE WHEN ?5 THEN 'not_sent' ELSE state END,
+                   client_message_id = CASE WHEN ?5 THEN NULL ELSE client_message_id END, detail = coalesce(?6, detail)
                  WHERE core_id = ?1 AND launch_key = ?2 AND address IS NULL AND state = 'unconfirmed'",
                 params![core_id, key, agent.address, agent.created_ms,
                     agent.first_message.as_ref().is_some_and(|first| !first.sent),
@@ -728,7 +732,7 @@ impl History {
                       SELECT count(*) FROM journal followup WHERE followup.in_reply_to=journal.id AND followup.kind='task'
                     ) END,
                     answers_task, (SELECT substr(text,1,180) FROM journal task WHERE task.id=journal.answers_task),
-                    telemetry.model, telemetry.rerouted
+                    telemetry.model, telemetry.rerouted, journal.client_message_id
              FROM journal LEFT JOIN workspace_pages ON workspace_pages.id=journal.page_id
              LEFT JOIN codex_turn_models telemetry ON telemetry.launch=journal.reply_for AND telemetry.event=journal.event_key
              WHERE core_id=?1 AND address=?2 AND created_ms=?3 AND journal.id<?4 AND {}
@@ -756,7 +760,7 @@ impl History {
         before: Option<i64>,
     ) -> rusqlite::Result<Option<DirectThread>> {
         let Some(original) = db.query_row(
-            "SELECT id,kind,state,text,detail,at_ms,NULL,NULL,NULL,NULL,NULL,reaction,NULL,NULL,NULL,NULL,NULL, telemetry.model,telemetry.rerouted
+            "SELECT id,kind,state,text,detail,at_ms,NULL,NULL,NULL,NULL,NULL,reaction,NULL,NULL,NULL,NULL,NULL, telemetry.model,telemetry.rerouted, NULL
              FROM journal LEFT JOIN codex_turn_models telemetry ON telemetry.launch=journal.reply_for AND telemetry.event=journal.event_key
              WHERE id=?1 AND core_id=?2 AND address=?3 AND created_ms=?4 AND kind='reply' AND in_reply_to IS NULL",
             params![root, core, address, created], item,
@@ -766,7 +770,7 @@ impl History {
         let mut statement = db.prepare(
             "SELECT id,kind,state,text,detail,at_ms,NULL,NULL,NULL,NULL,NULL,reaction,in_reply_to,reply_excerpt,NULL,
                     answers_task,(SELECT substr(text,1,180) FROM journal task WHERE task.id=journal.answers_task),
-                    telemetry.model,telemetry.rerouted
+                    telemetry.model,telemetry.rerouted, NULL
              FROM journal LEFT JOIN codex_turn_models telemetry ON telemetry.launch=journal.reply_for AND telemetry.event=journal.event_key
              WHERE in_reply_to=?1 AND id<?2 AND core_id=?3 AND address=?4 AND created_ms=?5
              ORDER BY id DESC LIMIT 31",
@@ -901,7 +905,7 @@ impl History {
 
     pub fn snapshot(&self, id: i64) -> Result<Option<Item>, StoreError> {
         Ok(self.db()?.query_row(
-            "SELECT id, kind, state, text, detail, at_ms, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM journal WHERE kind = 'snapshot' AND id = ?1",
+            "SELECT id, kind, state, text, detail, at_ms, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM journal WHERE kind = 'snapshot' AND id = ?1",
             [id], item,
         ).optional()?)
     }
@@ -1222,7 +1226,8 @@ impl History {
                 "UPDATE journal SET state=CASE WHEN ?2='start_not_observed' AND (
                     EXISTS (SELECT 1 FROM task_reply_receipts WHERE task=?4)
                     OR EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=?1)
-                 ) THEN 'sent' ELSE ?2 END, detail=?3
+                 ) THEN 'sent' ELSE ?2 END, detail=?3,
+                 client_message_id = CASE WHEN ?2='not_sent' THEN NULL ELSE client_message_id END
                  WHERE id=?1 AND state='pending'",
                 params![item.task, state.as_str(), detail, lead],
             )?;
@@ -1286,6 +1291,7 @@ impl History {
             "WITH expired AS (SELECT task, state FROM person_pending WHERE {EXPIRED})
              UPDATE journal
              SET state = CASE expired.state WHEN 'pending' THEN 'not_sent' ELSE 'unconfirmed' END,
+                 client_message_id = CASE expired.state WHEN 'pending' THEN NULL ELSE client_message_id END,
                  detail = CASE expired.state
                      WHEN 'pending' THEN 'Timed out waiting in queue before reaching the bot.'
                      ELSE 'Timed out before delivery to the bot could be confirmed.' END
@@ -1529,6 +1535,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-person-queue-claim-time.sql"),
         include_str!("migrate-bot-todo-waterfalls.sql"),
         include_str!("migrate-client-message-id.sql"),
+        include_str!("migrate-retry-not-sent.sql"),
     ]
 }
 
@@ -2190,6 +2197,7 @@ fn item(row: &Row<'_>) -> rusqlite::Result<Item> {
         reply_to_ids: Vec::new(),
         answer_id: None,
         is_user_message: None,
+        client_message_id: row.get(19)?,
     })
 }
 

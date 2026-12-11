@@ -538,10 +538,12 @@ impl ViewCache {
              ORDER BY r.id DESC LIMIT 1",
         )?.query_row(params![parent, core, bot], |row| row.get(0)).optional()?;
         let mut cache = self.answers.lock().map_err(|_| StoreError)?;
-        if cache.0 != revision || cache.1.len() >= 128 {
-            *cache = (revision, HashMap::new());
+        if revision >= cache.0 {
+            if cache.0 != revision || cache.1.len() >= 128 {
+                *cache = (revision, HashMap::new());
+            }
+            cache.1.insert(scope, answer);
         }
-        cache.1.insert(scope, answer);
         Ok(answer)
     }
 }
@@ -648,7 +650,10 @@ pub(crate) fn archived_parents(history: &History, core_id: &str, agents: &[Termi
             revision: row.get(6)?,
         })
     })?.collect::<Result<Vec<_>,_>>()?;
-    *cache.lock().map_err(|_| StoreError)? = Some((revision, core_id.to_owned(), live, rows.clone()));
+    let mut cached = cache.lock().map_err(|_| StoreError)?;
+    if cached.as_ref().is_none_or(|(saved, ..)| revision >= *saved) {
+        *cached = Some((revision, core_id.to_owned(), live, rows.clone()));
+    }
     Ok(rows)
 }
 
@@ -1052,6 +1057,28 @@ mod tests {
             "labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn helper_views_reject_older_revision_overwrites() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let older = history.signature().unwrap();
+        let newer = older + 1;
+        let view = history.helper_views();
+        let db = history.reader().unwrap();
+        assert_eq!(view.last_answer(&db, newer, "core", "parent", None).unwrap(), None);
+        assert_eq!(view.last_answer(&db, older, "core", "other", None).unwrap(), None);
+        let answers = view.answers.lock().unwrap();
+        assert_eq!(answers.0, newer);
+        assert_eq!(answers.1.len(), 1);
+        assert!(answers.1.contains_key(&("core".into(), "parent".into(), None)));
+
+        *view.archived.lock().unwrap() = Some((newer, "new-core".into(), "[]".into(), Vec::new()));
+        assert!(archived_parents(&history, "old-core", &[]).unwrap().is_empty());
+        let archived = view.archived.lock().unwrap();
+        let (revision, core, ..) = archived.as_ref().unwrap();
+        assert_eq!((*revision, core.as_str()), (newer, "new-core"));
     }
 
     #[test]

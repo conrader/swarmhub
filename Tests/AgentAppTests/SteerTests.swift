@@ -470,3 +470,22 @@ import Testing
     let recordsAfterRestore = try reopened.journal().records(NextMessageRecord.self, kind: AppStore.nextMessageKind)
     #expect(recordsAfterRestore.first { $0.id == record.id }?.state == .removed)
 }
+
+@MainActor @Test func reconcileSteerDeliveryCoalescedWithAnEarlierMessage() {
+    let (store, bot) = steerStore(ScriptedTurnBackend())
+    let earlier = ChatMessage(role: .user, content: "Run the checks")
+    let later = ChatMessage(role: .user, content: "Include lints")
+    let failed = ChatMessage(role: .assistant, content: "", metadata: [
+        TurnKey.forUser: later.id.uuidString, TurnKey.ambiguous: "1"
+    ], turnState: .notSent)
+    let reply = ChatMessage(role: .assistant, content: "Tests and lints passed.", metadata: [
+        "sharedWorkspaceQuestionIDs": [earlier.id, later.id].map(\.uuidString).joined(separator: ",")
+    ], turnState: .finished)
+    bot.messages = [earlier, later, failed, reply]
+
+    #expect(store.reconcileUncertainSteers(in: bot))
+    #expect(failed.turnState == .finished && failed.metadata[TurnKey.why] == "later")
+    #expect(failed.metadata[TurnKey.ambiguous] == nil)
+    #expect(!store.reconcileUncertainSteers(in: bot))
+    #expect(failed.turnState == .finished)
+}

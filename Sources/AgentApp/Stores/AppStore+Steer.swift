@@ -465,7 +465,7 @@ extension AppStore {
                        || row.turnState == .finished && row.metadata[TurnKey.why] == "later"),
                       let userIDString = row.metadata[TurnKey.forUser],
                       let userID = UUID(uuidString: userIDString) {
-                let proof = confirmedDelivery(for: userID, failedRow: row, after: index, in: rows, isGroup: conversation is GroupChat)
+                let proof = confirmedDelivery(for: userID, failedRow: row, in: rows, isGroup: conversation is GroupChat)
                 if proof == nil {
                     // Older clients inferred delivery from an unrelated later assistant row.
                     if row.turnState == .finished {
@@ -526,21 +526,14 @@ extension AppStore {
 
     private enum ConfirmedDelivery: Equatable { case direct, coalesced }
 
-    private func confirmedDelivery(for userID: UUID, failedRow: ChatMessage, after index: Int,
+    private func confirmedDelivery(for userID: UUID, failedRow: ChatMessage,
                                    in rows: [ChatMessage], isGroup: Bool) -> ConfirmedDelivery? {
         let userIDString = userID.uuidString
         var direct = false
         for reply in rows where reply !== failedRow && reply.role == .assistant
             && reply.turnState != .notSent && !reply.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if isGroup, let authorID = failedRow.authorID, reply.authorID != authorID { continue }
-            let shared = reply.sharedWorkspaceQuestionIDs
-            if shared.contains(userID), rows.dropFirst(index + 1).contains(where: {
-                $0.role == .user && $0.id != userID && shared.contains($0.id)
-                    && $0.metadata[GoalKey.attempt] == nil && $0.metadata[HerdrBotRelay.Key.kind] == nil
-            }) {
-                // Both task IDs were recorded in the same workspace reply.
-                return .coalesced
-            }
+            if reply.sharedWorkspaceQuestionIDs.contains(userID) { return .coalesced }
             if reply.metadata[TurnKey.forUser] == userIDString || reply.replyToID == userID {
                 direct = true
             }

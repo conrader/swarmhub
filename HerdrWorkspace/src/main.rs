@@ -2103,7 +2103,6 @@ async fn send_with_files(
 enum TerminalAccess {
     Task,
     Interactive,
-    Message(String),
 }
 
 /// One gate per terminal incarnation. The task gate serializes sends and helper admission.
@@ -2123,6 +2122,45 @@ fn terminal_gate(w: &Workspace, address: &str, created: u64, access: TerminalAcc
         *slot = Arc::downgrade(&gate);
         gate
     })
+}
+
+type MessageKey = (PathBuf, String, u64, String);
+type MessageLock = tokio::sync::Mutex<()>;
+static MESSAGE_GATES: std::sync::Mutex<std::collections::BTreeMap<MessageKey, std::sync::Weak<MessageLock>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+struct MessageAdmission {
+    key: MessageKey,
+    gate: Option<std::sync::Arc<MessageLock>>,
+}
+
+impl MessageAdmission {
+    fn new(w: &Workspace, address: &str, created: u64, message: &str) -> Self {
+        let key = (w.history.file().to_owned(), address.to_owned(), created, message.to_owned());
+        let mut gates = MESSAGE_GATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = gates.entry(key.clone()).or_default();
+        let gate = slot.upgrade().unwrap_or_else(|| {
+            let gate = std::sync::Arc::new(MessageLock::new(()));
+            *slot = std::sync::Arc::downgrade(&gate);
+            gate
+        });
+        Self { key, gate: Some(gate) }
+    }
+
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.gate.as_ref().unwrap().lock().await
+    }
+}
+
+impl Drop for MessageAdmission {
+    fn drop(&mut self) {
+        let mut gates = MESSAGE_GATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Release our reference under the map lock so simultaneous departures cannot miss the last one.
+        drop(self.gate.take());
+        if gates.get(&self.key).is_some_and(|gate| gate.strong_count() == 0) {
+            gates.remove(&self.key);
+        }
+    }
 }
 
 async fn task_turn(w: &Workspace, address: &str, created: u64) -> tokio::sync::OwnedRwLockWriteGuard<()> {
@@ -2318,7 +2356,9 @@ fn record_steer_task(
 fn set_steer_task_state(history: &History, id: i64, state: &str) -> Result<(), StoreError> {
     let db = history.db()?;
     db.execute(
-        "UPDATE journal SET state = ?1 WHERE id = ?2",
+        "UPDATE journal SET state = ?1,
+         client_message_id = CASE WHEN ?1='not_sent' THEN NULL ELSE client_message_id END
+         WHERE id = ?2",
         rusqlite::params![state, id],
     )?;
     Ok(())
@@ -2589,9 +2629,9 @@ async fn send_message_inner(
     {
         return Err(CHANGED);
     }
-    let admission = if let Some(key) = body.client_message_id.as_deref() {
-        let gate = terminal_gate(&w, &id, created, TerminalAccess::Message(key.to_owned()))
-            .write_owned().await;
+    let admission = body.client_message_id.as_deref().map(|key| MessageAdmission::new(&w, &id, created, key));
+    let _admitted = if let (Some(admission), Some(key)) = (&admission, body.client_message_id.as_deref()) {
+        let gate = admission.lock().await;
         let db = w.history.reader().map_err(StoreError::from)?;
         if let Some(receipt) = History::message_receipt(&db, &hello.core.id, &id, created, key)
             .map_err(StoreError::from)?
@@ -2797,7 +2837,6 @@ async fn send_message_inner(
             Json(json!({"task_id":record,"status":null,"started":null,"queued":true})),
         ).into_response());
     }
-    drop(admission);
     message_receipt(record, action.await.unwrap_or(Err(Failure::Uncertain)))
 }
 

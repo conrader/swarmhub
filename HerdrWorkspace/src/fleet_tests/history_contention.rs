@@ -93,6 +93,42 @@ async fn client_message_id_deduplicates_concurrent_direct_posts() {
 }
 
 #[tokio::test]
+async fn client_message_id_retry_waits_for_refusal_and_sends_a_new_task() {
+    let (_root, w, core, api) = fixture();
+    let key = "retry-after-refusal";
+    let gate_key = (w.history.file().to_owned(), "t1".to_owned(), 1, key.to_owned());
+    let hold = core.hold_next_send();
+    core.reject_next_send("blocked");
+    let first = tokio::spawn(idempotent_send(&api, MESSAGE, key, false).send());
+    timeout(Duration::from_secs(2), core.wait_for_send()).await.unwrap();
+
+    let mut retry = tokio::spawn(idempotent_send(&api, MESSAGE, key, false).send());
+    assert!(timeout(Duration::from_millis(150), &mut retry).await.is_err());
+    assert_eq!(crate::MESSAGE_GATES.lock().unwrap()[&gate_key].strong_count(), 2);
+    hold.notify_one();
+
+    let failure = first.await.unwrap().unwrap();
+    assert_eq!(failure.status(), StatusCode::CONFLICT);
+    let failure = body(failure).await;
+    assert_eq!(failure["outcome"], "not_sent");
+    let retry = retry.await.unwrap().unwrap();
+    assert_eq!(retry.status(), StatusCode::OK);
+    let retry = body(retry).await;
+    assert_ne!(retry["task_id"], failure["task_id"]);
+    assert_eq!(core.writes().len(), 1);
+    let db = w.history.db().unwrap();
+    let rows = db.prepare("SELECT state, client_message_id FROM journal WHERE text=?1 ORDER BY id")
+        .unwrap().query_map([TEXT], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))
+        .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(rows, vec![("not_sent".into(), None), ("sent".into(), Some(key.into()))]);
+    // The failed row cannot block or impersonate the new receipt even if its key is retained.
+    db.execute("UPDATE journal SET client_message_id=?1 WHERE id=?2", rusqlite::params![key, failure["task_id"].as_i64().unwrap()]).unwrap();
+    let receipt = history::History::message_receipt(&db, "core", "t1", 1, key).unwrap().unwrap();
+    assert_eq!(Some(receipt.task_id), retry["task_id"].as_i64());
+    assert!(!crate::MESSAGE_GATES.lock().unwrap().keys().any(|entry| entry.0 == gate_key.0));
+}
+
+#[tokio::test]
 async fn client_message_id_preserves_the_person_pending_receipt() {
     let (_root, w, core, api) = fixture();
     core.agents(vec![session(&w.history, "jarvis-id", "t1", 1, "blocked")]);

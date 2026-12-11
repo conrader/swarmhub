@@ -247,11 +247,12 @@ struct HerdrClient: Sendable {
         var replyToExcerpt: String? = nil
         var replyToIds: [Int]? = nil
         var answerId: Int? = nil
+        var clientMessageId: String? = nil
         var atMs: Int64?
         var codexModel: String?, codexRerouted: Bool?
         var pageId: Int?, pageRevision: Int?
         var memoryProposal: String?
-        enum CodingKeys: CodingKey { case id, kind, text, state, detail, pageId, pageRevision, memoryProposal, answerTo, replyTo, replyToId, replyToExcerpt, replyToIds, answerId, atMs, codexModel, codexRerouted }
+        enum CodingKeys: CodingKey { case id, kind, text, state, detail, pageId, pageRevision, memoryProposal, answerTo, replyTo, replyToId, replyToExcerpt, replyToIds, answerId, atMs, codexModel, codexRerouted, clientMessageId }
         init(id: Int, kind: String, text: String, state: String? = nil, detail: String? = nil, memoryProposal: String? = nil,
              replyToId: Int? = nil, replyToExcerpt: String? = nil, replyToIds: [Int]? = nil, answerId: Int? = nil) {
             self.id = id; self.kind = kind; self.text = text; self.state = state; self.detail = detail; self.memoryProposal = memoryProposal
@@ -267,6 +268,7 @@ struct HerdrClient: Sendable {
             replyToExcerpt = try? c.decodeIfPresent(String.self, forKey: .replyToExcerpt)
             replyToIds = try? c.decodeIfPresent([Int].self, forKey: .replyToIds)
             answerId = try? c.decodeIfPresent(Int.self, forKey: .answerId)
+            clientMessageId = try? c.decodeIfPresent(String.self, forKey: .clientMessageId)
             atMs = try c.decodeIfPresent(Int64.self, forKey: .atMs)
             codexModel = try c.decodeIfPresent(String.self, forKey: .codexModel)
             codexRerouted = try c.decodeIfPresent(Bool.self, forKey: .codexRerouted)
@@ -314,6 +316,7 @@ struct HerdrClient: Sendable {
         var allowsConcurrentPersonMessages = false
         /// The server's journal task id for the user message that started this turn, when reported.
         var taskID: Int? = nil
+        var recoveredReply: Item? = nil
         /// The agent program is still starting when the turn begins: it was launched for it, or is not ready yet.
         var starting: Bool { launched || (queued && !personQueued) }
     }
@@ -759,6 +762,34 @@ struct HerdrClient: Sendable {
         var errorDescription: String? { "The workspace could not confirm delivery. Choose Retry to check or resend this message." }
     }
 
+    struct DeliveryTargetChanged: LocalizedError {
+        var errorDescription: String? { "The original session is no longer available for retry. Check the conversation before sending again." }
+    }
+
+    private func recoveredDelivery(to target: DeliveryTarget, messageID: String) async throws -> Turn? {
+        var before: Int?
+        var repliesByTask: [Int: Item] = [:]
+        while true {
+            try Task.checkCancellation()
+            let page = try await historyPage(core: target.core, address: target.agent.address,
+                                             createdMs: target.agent.createdMs, before: before)
+            for reply in page.items.reversed() where reply.kind == "reply" && !reply.isMemoryProposal && !reply.text.isEmpty {
+                for id in reply.replyToIds ?? [] { repliesByTask[id] = reply }
+                if let id = reply.answerTo?.id ?? reply.replyToId { repliesByTask[id] = reply }
+            }
+            if let task = page.items.last(where: { $0.kind == "task" && $0.clientMessageId == messageID }) {
+                let reply = repliesByTask[task.id]
+                guard task.state == "sent" || (task.state != "not_sent" && reply != nil) else { return nil }
+                return Turn(core: target.core, address: target.agent.address, createdMs: target.agent.createdMs,
+                            after: max(0, task.id - 1), launched: false, submittedText: task.text,
+                            allowsConcurrentPersonMessages: true, taskID: task.id, recoveredReply: reply)
+            }
+            guard let next = page.before, before.map({ next < $0 }) ?? true else { break }
+            before = next
+        }
+        return nil
+    }
+
     struct MessageDelivery: Decodable, Sendable {
         let queued: Bool?
         let taskId: Int?
@@ -953,7 +984,7 @@ struct HerdrClient: Sendable {
 
     /// The bridge deduplicates this exact submission and returns its original task ID.
     func sendPreparedMessage(_ text: String, files: [TaskFile], to agent: Agent, core: String, turnReference: String? = nil,
-                             queueIfBusy: Bool, clientMessageID: String?) async throws -> MessageDelivery {
+                             queueIfBusy: Bool, clientMessageID: String?, retryingDelivery: Bool = false) async throws -> MessageDelivery {
         let retryDelays: [Duration] = [.seconds(1), .milliseconds(2500)]
         let target = DeliveryTarget(core: core, agent: agent.ref)
         for attempt in 0...retryDelays.count {
@@ -965,11 +996,14 @@ struct HerdrClient: Sendable {
             } catch {
                 try Task.checkCancellation()
                 guard clientMessageID != nil else { throw error }
-                if TurnOutcome.classify(error: error).ambiguous, attempt < retryDelays.count {
+                let ambiguous = Self.isAmbiguousDelivery(error)
+                if ambiguous, attempt < retryDelays.count {
                     try await Task.sleep(for: retryDelays[attempt])
                     continue
                 }
-                if attempt > 0 || TurnOutcome.classify(error: error).ambiguous {
+                // On an initial send, a refusal of a later POST cannot settle an earlier lost receipt.
+                // An explicit retry already retains that uncertainty in the chat and can show the refusal.
+                if ambiguous || (attempt > 0 && !retryingDelivery) {
                     throw IdempotentDeliveryUnconfirmed(target: target)
                 }
                 throw error
@@ -1082,9 +1116,16 @@ struct HerdrClient: Sendable {
             }
         } catch {
             try Task.checkCancellation()
-            if let retryTarget { throw IdempotentDeliveryUnconfirmed(target: retryTarget) }
+            if let retryTarget, !(error is DeliveryTargetChanged), Self.isAmbiguousDelivery(error) {
+                throw IdempotentDeliveryUnconfirmed(target: retryTarget)
+            }
             throw error
         }
+    }
+
+    private static func isAmbiguousDelivery(_ error: Error) -> Bool {
+        if case Failure.http(let code, _) = error, (400..<500).contains(code) { return false }
+        return TurnOutcome.classify(error: error).ambiguous
     }
 
     private func submitDelivery(_ text: String, name: String, template: String?, model: String?, instructions: String?, reminder: String?,
@@ -1100,7 +1141,12 @@ struct HerdrClient: Sendable {
             current = try await workspace(useCache: false)
             guard clientMessageID != nil, current.supportsMessageIdempotency, current.core == retryTarget.core,
                   liveAgent(named: name, in: current)?.ref == retryTarget.agent else {
-                throw IdempotentDeliveryUnconfirmed(target: retryTarget)
+                if current.core == retryTarget.core, let clientMessageID,
+                   let recovered = try? await recoveredDelivery(to: retryTarget, messageID: clientMessageID) {
+                    return recovered
+                }
+                try Task.checkCancellation()
+                throw DeliveryTargetChanged()
             }
         } else {
             current = try await workspaceForDelivery(name: name, allowingPersonQueue: Self.allowsPersonQueue, status: status)
@@ -1196,9 +1242,14 @@ struct HerdrClient: Sendable {
             let sent: MessageDelivery
             do {
                 sent = try await sendPreparedMessage(body, files: files, to: agent, core: core, turnReference: wireReference,
-                                                     queueIfBusy: priority, clientMessageID: messageID)
+                                                     queueIfBusy: priority, clientMessageID: messageID,
+                                                     retryingDelivery: retryTarget != nil)
             } catch {
                 await cache.invalidate(historySession)
+                if retryTarget != nil, agent.status?.state == "blocked",
+                   case Failure.notDelivered = error {
+                    throw agent.promptFailure(program: current.program(of: agent))
+                }
                 // A lost POST response has no task ID to reconcile. The bridge cannot deduplicate a second POST.
                 if messageID == nil, priority && TurnOutcome.classify(error: error).ambiguous { throw Failure.personQueueUnconfirmed }
                 throw error
@@ -1308,6 +1359,10 @@ struct HerdrClient: Sendable {
                            tool: @Sendable (ToolCall, Bool) -> Void, partial: @Sendable (String) -> Void,
                            live: @Sendable (LiveNote) -> Void, published: @Sendable (HerdrPublishedResult) -> Void = { _ in },
                            steps onSteps: @Sendable ([HerdrTodoStep]) -> Void = { _ in }) async throws -> (text: String, tools: Int, ids: [Int], model: (String, RunSummary.ModelSource)?, replyToId: Int?, replyToExcerpt: String?) {
+        if let reply = turn.recoveredReply {
+            return (reply.text, 0, [reply.id], reply.codexModel.map { ($0, reply.codexRerouted == true ? .rerouted : .configured) },
+                    turn.taskID, reply.replyToExcerpt)
+        }
         if turn.personQueued {
             let reply = try await followPersonMessage(turn, quietLimit: quietLimit, status: status)
             return (reply.text, 0, [reply.id], reply.codexModel.map { ($0, reply.codexRerouted == true ? .rerouted : .configured) },

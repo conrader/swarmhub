@@ -52,6 +52,9 @@ struct TurnOutcome: Equatable {
             return .init(state: .notSent, why: "sign-in required", reason: reason)
         }
         let streamBreak = error as? StreamBreak
+        if (streamBreak?.underlying ?? error) is HerdrClient.DeliveryTargetChanged {
+            return .init(state: .notSent, why: "session changed", ambiguous: true, reason: reason)
+        }
         if (streamBreak?.underlying ?? error) is HerdrClient.IdempotentDeliveryUnconfirmed {
             return .init(state: .notSent, why: "timeout", ambiguous: true, reason: reason)
         }

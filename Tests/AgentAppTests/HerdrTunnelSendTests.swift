@@ -133,6 +133,93 @@ struct HerdrTunnelSendTests {
         }
     }
 
+    @Test(arguments: ["replacement-core", "c"]) @MainActor
+    func retryAfterDestinationChangeRequiresConfirmation(currentCore: String) async throws {
+        let target = HerdrClient.DeliveryTarget(core: "c", agent: .init(address: "t7", createdMs: 1))
+        let (host, session) = MockHTTPProtocol.serve { request in
+            if request.url?.path == "/api/workspace" {
+                return (200, ["core": currentCore, "agents": [["name": "bot", "address": "t7", "created_ms": 2, "state": "live"]],
+                              "templates": [], "message_idempotency": true])
+            }
+            return (200, ["items": []])
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "fixture", session: session)
+        let backend = ScriptedTurnBackend()
+        let (store, bot) = steerStore(backend)
+        let user = ChatMessage(role: .user, content: "hello", metadata: [TurnKey.deliveryRetryTarget: "1"])
+        let answer = ChatMessage(role: .assistant, content: "", metadata: [
+            TurnKey.forUser: user.id.uuidString, TurnKey.deliveryRetryTarget: try #require(target.metadata)
+        ], turnState: .notSent)
+        bot.messages = [user, answer]
+        store.updateHerdrDelivery(.unconfirmed, for: answer, in: bot)
+        do {
+            _ = try await client.deliver("hello", name: "bot", template: nil, clientMessageID: user.id.uuidString, retryTarget: target)
+            Issue.record("The original delivery could not be verified")
+        } catch {
+            #expect(error is HerdrClient.DeliveryTargetChanged)
+            _ = store.finishTurn(.error(error), assistant: answer, bot: bot, in: bot)
+        }
+        let requests = MockHTTPProtocol.recorded(host)
+        #expect(requests.allSatisfy { $0.httpMethod == "GET" })
+        #expect(requests.contains { $0.url?.path == "/api/history/c/t7/1" } == (currentCore == target.core))
+        #expect(answer.metadata[TurnKey.deliveryRetryTarget] == nil && user.metadata[TurnKey.deliveryRetryTarget] == nil)
+        #expect(store.needsDuplicateDeliveryConfirmation(answer))
+        store.retry(answer)
+        #expect(!store.anyTurnRunning && answer.metadata[TurnKey.retry] == "confirm")
+        store.retry(answer)
+        try await backend.calls.wait { $0.contains("send:hello") }
+        await backend.emit(.token("Recovered"), .completed)
+        await backend.end()
+        try await waitUntil { !store.anyTurnRunning }
+    }
+
+    @Test func retryRecoversTheOriginalSessionByClientMessageID() async throws {
+        let target = HerdrClient.DeliveryTarget(core: "c", agent: .init(address: "t7", createdMs: 1))
+        let (host, session) = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                return (200, ["core": "c", "agents": [["name": "bot", "address": "t7", "created_ms": 2, "state": "live"]],
+                              "templates": [], "message_idempotency": true])
+            case "/api/history/c/t7/1":
+                if request.url?.query != nil {
+                    return (200, ["items": [["id": 40, "kind": "task", "state": "unconfirmed", "text": "hello", "client_message_id": "message"]]])
+                }
+                return (200, ["before": 41, "items": [["id": 41, "kind": "reply", "text": "Done", "reply_to_ids": [40]]]])
+            default:
+                return (404, [:])
+            }
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "fixture", session: session)
+        let turn = try await client.deliver("hello", name: "bot", template: nil, clientMessageID: "message", retryTarget: target)
+        #expect(turn.createdMs == 1 && turn.taskID == 40 && turn.after == 39)
+        #expect(try await client.reply(to: turn) == "Done")
+        #expect(MockHTTPProtocol.recorded(host).allSatisfy { $0.httpMethod == "GET" })
+    }
+
+    @Test(arguments: [true, false]) func retryPreservesActionableRefusals(signIn: Bool) async throws {
+        let target = HerdrClient.DeliveryTarget(core: "c", agent: .init(address: "t7", createdMs: 1))
+        let (host, session) = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                return (200, ["core": "c", "agents": [["name": "bot", "address": "t7", "created_ms": 1, "state": "live",
+                              "status": ["state": signIn ? "blocked" : "idle", "kind": signIn ? "auth" : "ready"]]],
+                              "templates": [], "message_idempotency": true])
+            case "/api/history/c/t7/1":
+                return (200, ["items": []])
+            case "/api/history/c/t7/1/draft":
+                return (200, [:])
+            default:
+                return signIn ? (409, ["error": "Needs sign-in", "outcome": "not_sent"])
+                              : (422, ["error": "Invalid message"])
+            }
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "fixture", session: session)
+        let expected = signIn ? HerdrClient.Failure.signInRequired(target.agent, nil) : .http(422, "Invalid message")
+        await #expect(throws: expected) {
+            try await client.deliver("hello", name: "bot", template: nil, clientMessageID: "message", retryTarget: target)
+        }
+    }
+
     @Test @MainActor func deliveryNoticeClearsOnDismissResolutionAndNewTurn() async throws {
         let backend = ScriptedTurnBackend()
         let (store, bot) = steerStore(backend)

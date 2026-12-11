@@ -13,6 +13,16 @@ extension AppStore {
         return row
     }
 
+    func clearDeliveryRetryTarget(for row: ChatMessage, in conversation: any Conversation) {
+        row.metadata[TurnKey.deliveryRetryTarget] = nil
+        guard let user = trigger(of: row, in: conversation) else { return }
+        if !conversation.messages.contains(where: {
+            $0.metadata[TurnKey.forUser] == user.id.uuidString && $0.metadata[TurnKey.deliveryRetryTarget] != nil
+        }) {
+            user.metadata[TurnKey.deliveryRetryTarget] = nil
+        }
+    }
+
     /// Offered on a `notSent` or idle, settled `incomplete` reply row: in a bot chat any such row; in a group only a current member's newest row.
     func canRetry(_ row: ChatMessage) -> Bool {
         guard isRetryableState(row), let conversation = conversation(containing: row.id) else { return false }
@@ -41,6 +51,7 @@ extension AppStore {
             guard let id = row.authorID, group.memberIDs.contains(id), let bot = bots.first(where: { $0.id == id }),
                   !bot.isReadOnlyArchive, (try? backend(for: bot)) != nil else { return false }
             return row.metadata[TurnKey.deliveryRetryTarget] != nil
+                || (row.metadata[TurnKey.why] == "session changed" && needsDuplicateDeliveryConfirmation(row))
                 || group.messages.last { $0.role == .assistant && $0.authorID == id } === row
         }
         guard let bot = conversation as? Bot, !bot.isReadOnlyArchive else { return false }

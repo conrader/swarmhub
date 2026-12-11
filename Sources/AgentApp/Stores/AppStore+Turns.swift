@@ -346,11 +346,15 @@ extension AppStore {
         if outcome.state != .incomplete || outcome.why == "error" { assistant.deliveryReceipt = nil }
         assistant.turnState = outcome.state
         assistant.metadata[TurnKey.why] = outcome.state == .finished ? nil : outcome.why
-        assistant.metadata[TurnKey.ambiguous] = outcome.ambiguous ? "1" : nil
-        if case .error(let error) = end,
-           let uncertain = error as? HerdrClient.IdempotentDeliveryUnconfirmed {
-            assistant.metadata[TurnKey.deliveryRetryTarget] = uncertain.target.metadata
-            trigger(of: assistant, in: conversation)?.metadata[TurnKey.deliveryRetryTarget] = "1"
+        assistant.metadata[TurnKey.ambiguous] = outcome.ambiguous
+            || (outcome.state == .notSent && assistant.metadata[TurnKey.deliveryRetryTarget] != nil) ? "1" : nil
+        if case .error(let error) = end {
+            if let uncertain = error as? HerdrClient.IdempotentDeliveryUnconfirmed {
+                assistant.metadata[TurnKey.deliveryRetryTarget] = uncertain.target.metadata
+                trigger(of: assistant, in: conversation)?.metadata[TurnKey.deliveryRetryTarget] = "1"
+            } else if error is HerdrClient.DeliveryTargetChanged {
+                clearDeliveryRetryTarget(for: assistant, in: conversation)
+            }
         }
         switch end {
         case .error(HerdrClient.Failure.signInRequired(let agent, let program)):
@@ -462,6 +466,7 @@ extension AppStore {
         }
         if let waitReason, isCurrent(token),
            !slot.stopping, conversation === bot, slot.goalAttempt == nil,
+           assistant.metadata[TurnKey.deliveryRetryTarget] == nil,
            let userID = assistant.metadata[TurnKey.forUser], let user = bot.messages.first(where: { $0.id.uuidString == userID }),
            assistant.content.isEmpty, assistant.deliveryReceipt == nil,
            let assistantIndex = bot.messages.firstIndex(where: { $0 === assistant }) {
@@ -497,7 +502,7 @@ extension AppStore {
             if case .error(let error) = end {
                 let cause = (error as? StreamBreak)?.underlying ?? error
                 queueUnconfirmed = (cause as? HerdrClient.Failure) == .personQueueUnconfirmed
-                    || cause is HerdrClient.IdempotentDeliveryUnconfirmed
+                    || assistant.metadata[TurnKey.deliveryRetryTarget] != nil
                 if HerdrClient.canResumeRead(after: cause) || (error as? StreamBreak)?.isEndOfStream == true {
                     assistant.metadata[HerdrMessageDelivery.workspaceWarningKey] = "1"
                 } else if (cause as? HerdrClient.Failure) == .silent,
