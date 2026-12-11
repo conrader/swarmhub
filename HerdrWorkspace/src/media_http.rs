@@ -35,6 +35,7 @@ const DEFAULT_THUMB_MAX_DIM: u32 = 840;
 const MIN_THUMB_MAX_DIM: u32 = 64;
 const MAX_THUMB_MAX_DIM: u32 = 2048;
 const MAX_CACHED_THUMBS: usize = 256;
+const MAX_VIDEO_POSTER_SOURCE_BYTES: usize = 256 * 1024 * 1024;
 
 const IMMUTABLE_CACHE: &str = "private, max-age=31536000, immutable";
 const REVALIDATE_CACHE: &str = "private, max-age=60, must-revalidate";
@@ -365,13 +366,17 @@ pub(crate) async fn serve_artifact(
     tokio::task::spawn_blocking(move || {
         let result = (|| {
             let conn = open_media_db(&db_path).map_err(std::io::Error::other)?;
-            let mut blob = conn.blob_open("main", "artifacts", "data", id, true)
-                .map_err(std::io::Error::other)?;
-            blob.seek(SeekFrom::Start(start))?;
             let mut remaining = length;
             while remaining > 0 {
                 let mut chunk = vec![0; remaining.min(STREAM_CHUNK as u64) as usize];
-                blob.read_exact(&mut chunk)?;
+                {
+                    // Release the SQLite read transaction before waiting for the client.
+                    let mut blob = conn
+                        .blob_open("main", "artifacts", "data", id, true)
+                        .map_err(std::io::Error::other)?;
+                    blob.seek(SeekFrom::Start(start + (length - remaining)))?;
+                    blob.read_exact(&mut chunk)?;
+                }
                 remaining -= chunk.len() as u64;
                 if tx.blocking_send(Ok(Bytes::from(chunk))).is_err() {
                     break;
@@ -802,8 +807,8 @@ impl VideoMetadata {
     fn from_probe(bytes: &[u8]) -> Option<Self> {
         #[derive(serde::Deserialize)]
         struct Stream {
-            width: u32,
-            height: u32,
+            width: Option<u32>,
+            height: Option<u32>,
         }
         #[derive(serde::Deserialize)]
         struct Format {
@@ -825,8 +830,8 @@ impl VideoMetadata {
         let stream = probe.streams.first();
         Some(Self {
             duration_ms,
-            width: stream.map(|s| s.width).filter(|n| *n > 0),
-            height: stream.map(|s| s.height).filter(|n| *n > 0),
+            width: stream.and_then(|s| s.width).filter(|n| *n > 0),
+            height: stream.and_then(|s| s.height).filter(|n| *n > 0),
         })
     }
 }
@@ -876,12 +881,16 @@ fn extract_video_poster(
 ) -> Option<(Vec<u8>, VideoMetadata)> {
     // FFmpeg needs a seekable input for movies with a trailing index. Use a private file and
     // stream the SQLite BLOB into it. Only explicit container demuxers and local I/O are allowed.
-    let mut input = tempfile::NamedTempFile::new().ok()?;
-    {
+    let input = {
         let conn = open_media_db(db).ok()?;
         let mut blob = conn.blob_open("main", "artifacts", "data", id, true).ok()?;
+        if blob.len() > MAX_VIDEO_POSTER_SOURCE_BYTES {
+            return None;
+        }
+        let mut input = tempfile::NamedTempFile::new().ok()?;
         std::io::copy(&mut blob, input.as_file_mut()).ok()?;
-    }
+        input
+    };
 
     let mut command = media_tool("ffmpeg", format);
     command.args(["-threads", "1", "-max_pixels", "33554432"])
@@ -977,7 +986,7 @@ fn write_thumb_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
         return Ok(());
     }
-    // Prune oldest thumbnails if directory grows past MAX_CACHED_THUMBS.
+    // Count each thumbnail once, excluding metadata sidecars and temporary files.
     if let Ok(entries) = std::fs::read_dir(dir) {
         let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
             .filter_map(Result::ok)
@@ -998,10 +1007,13 @@ fn write_thumb_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             files.sort_by_key(|(_, t)| *t);
             let remove = files.len() - MAX_CACHED_THUMBS;
             for (old, _) in files.into_iter().take(remove) {
-                if old.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("video-v1-")) {
+                if std::fs::remove_file(&old).is_ok()
+                    && old.extension().is_some_and(|ext| ext == "jpg")
+                    && old.file_name().and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("video-v1-"))
+                {
                     let _ = std::fs::remove_file(old.with_extension("json"));
                 }
-                let _ = std::fs::remove_file(old);
             }
         }
     }
@@ -1268,6 +1280,16 @@ mod tests {
 
     const TEST_CLIP: &[u8] = include_bytes!("../../Tests/Fixtures/chat-media/clip.mp4");
 
+    #[test]
+    fn video_probe_preserves_duration_without_dimensions() {
+        let metadata =
+            VideoMetadata::from_probe(br#"{"streams":[{}],"format":{"duration":"1.250"}}"#)
+                .unwrap();
+        assert_eq!(metadata.duration_ms, Some(1250));
+        assert_eq!(metadata.width, None);
+        assert_eq!(metadata.height, None);
+    }
+
     fn video_artifact(history: &History, bytes: &[u8]) -> i64 {
         let db = history.db().unwrap();
         db.execute(
@@ -1328,7 +1350,7 @@ mod tests {
     async fn ffmpeg_extracts_a_bounded_video_poster_when_installed() {
         let mut version = tokio::process::Command::new("ffmpeg");
         version.arg("-version");
-        if run_media_tool(version, 8192, Duration::from_secs(5)).await.is_none() {
+        if run_media_tool(version, 65536, Duration::from_secs(5)).await.is_none() {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -1451,6 +1473,34 @@ mod tests {
         cond.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
         let resp304 = stream_disk_file(file2, "clip.mp4".into(), &meta2, &cond, &Method::GET, true).await;
         assert_eq!(resp304.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[test]
+    fn video_poster_sidecar_only_pruned_with_its_poster() {
+        let temp = tempfile::tempdir().unwrap();
+        let poster = temp.path().join("video-v1-1-2048-64.jpg");
+        let sidecar = poster.with_extension("json");
+        write_thumb_cache(&sidecar, b"{}").unwrap();
+        write_thumb_cache(&poster, b"poster").unwrap();
+
+        for (path, seconds) in [(&sidecar, 1), (&poster, 2)] {
+            let times = std::fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds));
+            File::open(path).unwrap().set_times(times).unwrap();
+        }
+
+        for index in 0..MAX_CACHED_THUMBS - 2 {
+            std::fs::write(temp.path().join(format!("{index}-2048-64.png")), b"thumb").unwrap();
+        }
+        write_thumb_cache(&temp.path().join("last-2048-64.png"), b"thumb").unwrap();
+        assert!(poster.is_file());
+        assert!(sidecar.is_file());
+
+        let newest = temp.path().join("newest-2048-64.png");
+        write_thumb_cache(&newest, b"thumb").unwrap();
+        assert!(newest.is_file());
+        assert!(!poster.exists());
+        assert!(!sidecar.exists());
     }
 
     #[test]
