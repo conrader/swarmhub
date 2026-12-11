@@ -1456,11 +1456,80 @@ pub(crate) fn review_model_problem(model: &str) -> Option<&'static str> {
     }
 }
 
-fn pinned_review<'a>(
+fn routed_review_pin<'a>(
     settings: &'a crate::bot_agent_settings::Settings,
     policy: Option<&'a Policy>,
+    neon: Option<&'a Tier>,
+    allowed: &mut Vec<Tier>,
 ) -> Option<&'a Tier> {
-    settings.review_choice.as_ref().or_else(|| policy.and_then(|p| p.review.as_ref()))
+    if let Some(neon) = neon {
+        allowed.insert(0, neon.clone());
+    }
+    settings
+        .review_choice
+        .as_ref()
+        .or(neon)
+        .or_else(|| policy.and_then(|p| p.review.as_ref()))
+}
+
+fn coding_provider(
+    tier: &Tier,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+) -> Option<String> {
+    effective_provider(&tier.template, Some(&tier.model), templates, catalog)
+}
+
+async fn neon_review_candidate(
+    w: &Workspace,
+    coding: Option<&Tier>,
+    author: Option<&str>,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    out: &[(String, i64)],
+    tool_review: bool,
+) -> Option<Tier> {
+    if author != Some("openai")
+        || !coding.is_some_and(|tier| {
+            let model = tier.model.to_ascii_lowercase();
+            model.contains("-sol") || model.contains("-astra")
+        })
+    {
+        return None;
+    }
+    let neon = Tier {
+        template: "swarmhub-antigravity".into(),
+        model: AG_NEON_HIGH.into(),
+    };
+    let (template, target) = fit(templates, catalog, &neon).ok()?;
+    if !matches!(
+        target,
+        crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity)
+    ) || safe_review_candidate(&neon, templates, catalog, out, tool_review).is_none()
+    {
+        return None;
+    }
+    let discovered =
+        crate::runtimes::model_discovery::discovered_model_ids(w, catalog, template).await;
+    if discovered
+        .as_ref()
+        .is_some_and(|ids| !ids.iter().any(|id| id == AG_NEON_HIGH))
+    {
+        return None;
+    }
+    Some(neon)
+}
+
+fn review_quota_out(
+    tier: &Tier,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    out: &[(String, i64)],
+) -> bool {
+    crate::bots::quota_fallback::is_out(out, &tier.template)
+        || (is_antigravity_template(&tier.template, templates, catalog)
+            && antigravity_model_provider(&tier.model).as_deref() == Some("google")
+            && out.iter().any(|(scope, _)| scope.eq_ignore_ascii_case("Antigravity Gemini")))
 }
 
 /// Whether `tier` spends Antigravity's Claude quota bucket.
@@ -1482,7 +1551,7 @@ fn safe_review_candidate(
     tool_review: bool,
 ) -> Option<Tier> {
     if crate::runtimes::is_banned_model(&tier.model)
-        || crate::bots::quota_fallback::is_out(out, &tier.template)
+        || review_quota_out(tier, templates, catalog, out)
     {
         return None;
     }
@@ -1578,7 +1647,7 @@ fn review_tier_with_guard(
             if effective_provider(&fallback.template, Some(&fallback.model), templates, catalog)
                 .as_deref()
                 .is_some_and(|p| p != author_provider)
-                && fit(templates, catalog, &fallback).is_ok()
+                && safe_review_candidate(&fallback, templates, catalog, out, tool_review).is_some()
             {
                 return Some(fallback);
             }
@@ -1607,7 +1676,7 @@ fn review_tier_with_policy(
         && let Some(resolved) = safe_review_candidate(pinned, templates, catalog, &[], tool_review)
     {
         let ag_claude = is_antigravity_claude(&resolved, templates, catalog);
-        if crate::bots::quota_fallback::is_out(out, &resolved.template)
+        if review_quota_out(&resolved, templates, catalog, out)
             || (ag_claude && is_antigravity_claude_out(out))
         {
             return Err(format!(
@@ -1720,6 +1789,46 @@ pub(crate) fn is_review(db: &rusqlite::Connection, helper_key: &str) -> bool {
             )
             .unwrap_or(false),
     }
+}
+
+/// Prefer the reviewed worktree's coding helper, then the latest coding helper in the repository.
+fn latest_coding_tier(
+    db: &rusqlite::Connection,
+    checkout: &std::path::Path,
+) -> Result<Option<Tier>, String> {
+    let helper_worktree = checkout.ancestors().find_map(|dir| {
+        let parent = dir.parent()?;
+        if parent.file_name()?.to_str()? != worktree::FOLDER {
+            return None;
+        }
+        Some((parent.parent()?, dir.file_name()?.to_str()?))
+    });
+    let (repo, dir) = match helper_worktree {
+        Some((repo, dir)) => (repo.to_path_buf(), Some(dir)),
+        None => match worktree::repo(checkout) {
+            Ok(repo) => (repo, None),
+            Err(_) => return Ok(None),
+        },
+    };
+    db.query_row(
+        "SELECT h.template, h.model
+         FROM helpers h JOIN helper_worktrees wt ON wt.launch=h.launch
+         JOIN journal j ON j.id=h.launch
+         WHERE h.is_review=0 AND wt.repo=?1
+           AND NOT EXISTS (
+               SELECT 1 FROM bot_state WHERE key='review_helper:' || j.launch_key
+           )
+         ORDER BY (wt.dir=?2) DESC, h.launch DESC LIMIT 1",
+        params![repo.to_string_lossy(), dir],
+        |row| {
+            Ok(Tier {
+                template: row.get(0)?,
+                model: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|_| STORAGE.into())
 }
 
 /// Resolves the author launch's actual AI provider from the real `journal` schema (`launch_template`, `launch_runtime`)
@@ -1863,17 +1972,26 @@ async fn start(
     let policy;
     let tier_owned;
     let tier: &Tier = if review.is_some() {
-        // Reviews never auto-select merely installed providers via on-demand fallback, and resolve
-        // allowed review tiers before the normal easy-tier gate.
-        let (out, ag_claude_tight, bot_settings, author) = {
+        // Resolve review routing before applying the normal helper difficulty gate.
+        let (out, ag_claude_tight, bot_settings, author, coding) = {
             let db = stored(w.history.db())?;
             let now_ms = crate::history::now();
             let out = crate::bots::quota_fallback::out_of_quota(&db, now_ms).unwrap_or_default();
             let ag_claude_tight = crate::ai_quota::antigravity_claude_tight(&db, now_ms).unwrap_or(false)
                 || is_antigravity_claude_out(&out);
             let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
-            let author = author_provider(&db, &key, &templates, &catalog)?;
-            (out, ag_claude_tight, bot_settings, author)
+            let latest = match cwd.as_deref().filter(|path| valid_folder(path)) {
+                Some(path) => latest_coding_tier(&db, std::path::Path::new(path))?,
+                None => None,
+            };
+            let coding = latest
+                .or_else(|| settings.choice.clone())
+                .or_else(|| loaded_policy.as_ref()?.tier(difficulty).ok().cloned());
+            let author = match &coding {
+                Some(tier) => coding_provider(tier, &templates, &catalog),
+                None => author_provider(&db, &key, &templates, &catalog)?,
+            };
+            (out, ag_claude_tight, bot_settings, author, coding)
         };
         let mut allowed: Vec<Tier> = Vec::new();
         if let Some(ref p) = loaded_policy {
@@ -1886,7 +2004,18 @@ async fn start(
             template: m.template.clone(),
             model: m.model.clone(),
         }));
-        let pinned_review = pinned_review(&settings, loaded_policy.as_ref());
+        let neon = neon_review_candidate(
+            w,
+            coding.as_ref(),
+            author.as_deref(),
+            &templates,
+            &catalog,
+            &out,
+            review_every_tool,
+        )
+        .await;
+        let pinned_review =
+            routed_review_pin(&settings, loaded_policy.as_ref(), neon.as_ref(), &mut allowed);
         let needs_ag_discovery = ag_claude_tight
             && !review_every_tool
             && (allowed.iter().any(|t| is_antigravity_claude(t, &templates, &catalog))
@@ -2384,21 +2513,29 @@ async fn spawn_one_chained_review(
     agents: &[Terminal],
     chain: &crate::bots::helper_followups::PendingChainReview,
 ) -> Result<i64, String> {
-    let (parent_key, source_key, plan) = {
+    let (parent_key, source_key, coding, plan) = {
         let db = stored(w.history.db())?;
-        let (parent_key, source_key): (String, String) = db
+        let (parent_key, source_key, coding) = db
             .query_row(
-                "SELECT h.parent_key, j.launch_key
-                 FROM helpers h JOIN journal j ON j.id=h.launch
-                 WHERE h.launch=?1",
+                "SELECT h.parent_key, j.launch_key, h.template, h.model
+                 FROM helpers h JOIN journal j ON j.id=h.launch WHERE h.launch=?1",
                 [chain.source_launch],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        Tier {
+                            template: row.get(2)?,
+                            model: row.get(3)?,
+                        },
+                    ))
+                },
             )
             .map_err(|_| "the coding helper record could not be loaded".to_owned())?;
         let plan = worktree::remembered(&db, chain.source_launch)
             .map_err(|_| STORAGE.to_owned())?
             .ok_or_else(|| "no worktree record found for the coding helper".to_owned())?;
-        (parent_key, source_key, plan)
+        (parent_key, source_key, coding, plan)
     };
     let worktree_dir = plan.path();
     let worktree_cwd = worktree_dir
@@ -2433,8 +2570,10 @@ async fn spawn_one_chained_review(
         let ag_claude_tight = crate::ai_quota::antigravity_claude_tight(&db, now_ms).unwrap_or(false)
             || is_antigravity_claude_out(&out);
         let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
-        // Compare against the CODING helper's provider so the reviewer is cross-AI relative to the author.
-        let author = author_provider(&db, &source_key, &templates, &catalog)?;
+        let author = match coding_provider(&coding, &templates, &catalog) {
+            Some(provider) => Some(provider),
+            None => author_provider(&db, &source_key, &templates, &catalog)?,
+        };
         (out, ag_claude_tight, bot_settings, author)
     };
     let mut allowed: Vec<Tier> = Vec::new();
@@ -2448,7 +2587,18 @@ async fn spawn_one_chained_review(
         template: m.template.clone(),
         model: m.model.clone(),
     }));
-    let pinned_review = pinned_review(&settings, loaded_policy.as_ref());
+    let neon = neon_review_candidate(
+        w,
+        Some(&coding),
+        author.as_deref(),
+        &templates,
+        &catalog,
+        &out,
+        review_every_tool,
+    )
+    .await;
+    let pinned_review =
+        routed_review_pin(&settings, loaded_policy.as_ref(), neon.as_ref(), &mut allowed);
     let reviewer = review_tier_with_policy(
         pinned_review,
         author.as_deref(),
@@ -4216,25 +4366,63 @@ mod tests {
             );
         }
         assert_eq!(pick(&gemini, &out, false), Ok(gemini.clone()));
+
+        let out = [("Antigravity Gemini".into(), 999)];
+        assert_eq!(pick(&claude, &out, false), Ok(claude));
+        assert_eq!(
+            pick(&gemini, &out, false).unwrap_err(),
+            "No review helper was started: the provider for the pinned reviewer swarmhub-antigravity / gemini-4-neon-medium is out of quota."
+        );
+        assert!(safe_review_candidate(&gemini, &templates, &catalog, &out, false).is_none());
     }
 
     #[tokio::test]
-    async fn explicit_and_chained_reviews_automatically_choose_another_provider() {
-        check_explicit_and_chained_review_selection(false, None, None, "codex", "gpt-5.4").await;
+    async fn explicit_and_chained_reviews_choose_neon_for_sol_helpers() {
+        check_explicit_and_chained_review_selection(
+            "codex", "gpt-6.2-sol", None, Some("gpt-5.4"), "swarmhub-antigravity", AG_NEON_HIGH,
+        )
+        .await;
     }
 
     #[tokio::test]
-    async fn explicit_and_chained_reviews_use_the_server_pin_without_a_bot_override() {
-        check_explicit_and_chained_review_selection(true, None, Some("gpt-6.2-astra"), "codex", "gpt-6.2-astra").await;
+    async fn explicit_and_chained_reviews_choose_neon_for_astra_helpers() {
+        check_explicit_and_chained_review_selection(
+            "codex", "gpt-6.2-ASTRA", None, None, "swarmhub-antigravity", AG_NEON_HIGH,
+        )
+        .await;
     }
 
     #[tokio::test]
-    async fn explicit_and_chained_reviews_prefer_the_bot_override_to_the_server_pin() {
-        check_explicit_and_chained_review_selection(false, Some("haiku"), Some("gpt-6.2-astra"), "claude", "haiku").await;
+    async fn explicit_and_chained_reviews_choose_another_provider_for_neon_helpers() {
+        check_explicit_and_chained_review_selection(
+            "swarmhub-antigravity", AG_NEON_HIGH, None, None, "codex", "gpt-5.4",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn explicit_and_chained_reviews_use_the_server_pin_for_other_models() {
+        check_explicit_and_chained_review_selection(
+            "claude", "haiku", None, Some("gpt-6.2-astra"), "codex", "gpt-6.2-astra",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn explicit_and_chained_reviews_prefer_the_bot_override_for_sol_helpers() {
+        check_explicit_and_chained_review_selection(
+            "codex", "gpt-6.2-sol", Some("haiku"), Some("gpt-6.2-astra"), "claude", "haiku",
+        )
+        .await;
     }
 
     async fn check_explicit_and_chained_review_selection(
-        codex_author: bool, bot_pin: Option<&str>, server_pin: Option<&str>, expected_template: &str, expected_model: &str,
+        author_template: &str,
+        author_model: &str,
+        bot_pin: Option<&str>,
+        server_pin: Option<&str>,
+        expected_template: &str,
+        expected_model: &str,
     ) {
         use std::sync::{Arc, Mutex};
         use tokio::{
@@ -4246,11 +4434,6 @@ mod tests {
         let bot = crate::bots::testing::bot(&history, "Jarvis");
         let parent_key = crate::bots::testing::session(&history, "Jarvis", "t1");
 
-        let (author_template, author_model) = if codex_author {
-            ("codex", "gpt-6.2-sol")
-        } else {
-            ("claude", "haiku")
-        };
         let author_runtime = serde_json::json!({"model": author_model}).to_string();
         let mut policy: Policy = serde_json::from_value(serde_json::json!({
             "max_running": 1,
@@ -4258,8 +4441,8 @@ mod tests {
             "stop_unanswered_after_seconds": 1800,
             "stop_unanswered_hard_after_seconds": 3600,
             "difficulties": {
-                "easy": {"template": "codex", "model": "gpt-5.4"},
-                "medium": {"template": author_template, "model": author_model},
+                "easy": {"template": "swarmhub-antigravity", "model": AG_NEON_MEDIUM},
+                "medium": {"template": "codex", "model": "gpt-5.4"},
                 "hard": {"template": author_template, "model": author_model},
             },
         }))
@@ -4269,9 +4452,8 @@ mod tests {
         {
             let db = history.db().unwrap();
             db.execute(
-                "UPDATE journal SET parent_bot_id=?1, launch_template=?3,
-                 launch_runtime=?4 WHERE launch_key=?2",
-                params![bot.id, parent_key, author_template, author_runtime],
+                "UPDATE journal SET parent_bot_id=?1, launch_template='codex' WHERE launch_key=?2",
+                params![bot.id, parent_key],
             ).unwrap();
             if let Some(model) = bot_pin {
                 db.execute(
@@ -4337,13 +4519,62 @@ mod tests {
             launch
         };
 
+        // A newer helper elsewhere in the repo must win at the repo root, while a
+        // review launch on the exact worktree must be skipped in both lookups.
+        {
+            let db = history.db().unwrap();
+            for (key, dir, is_review) in [
+                ("newer-coder", "another-worktree", false),
+                ("newer-review", wt_dir, true),
+            ] {
+                let launch: i64 = db
+                    .query_row(
+                        "INSERT INTO journal(launch_key,core_id,created_ms,agent,kind,state,text,at_ms)
+                         VALUES(?1,'core',3,?1,'task','sent','fixture',3) RETURNING id",
+                        [key],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                db.execute(
+                    "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review)
+                     VALUES(?1,?2,?3,'medium','codex','gpt-5.4',?4)",
+                    params![launch, parent_key, key, is_review],
+                )
+                .unwrap();
+                worktree::remember(
+                    &db,
+                    launch,
+                    &worktree::Plan {
+                        repo: repo.clone(),
+                        dir: dir.into(),
+                        branch: branch.into(),
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                latest_coding_tier(&db, &repo).unwrap(),
+                Some(Tier {
+                    template: "codex".into(),
+                    model: "gpt-5.4".into(),
+                }),
+            );
+            assert_eq!(
+                latest_coding_tier(&db, &wt_path.join("src")).unwrap(),
+                Some(Tier {
+                    template: author_template.into(),
+                    model: author_model.into(),
+                }),
+            );
+        }
+
         let launches: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
         let socket = scratch.path().join("chain-review-core.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let launches_srv = launches.clone();
         let parent = serde_json::json!({
             "address": "t1", "created_ms": 42, "name": bot.agent_name, "state": "live",
-            "template": author_template,
+            "template": "codex",
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": parent_key}
         });
         let rpc_parent = parent.clone();
@@ -4368,7 +4599,8 @@ mod tests {
                             "templates.list" => serde_json::json!({
                                 "templates": [
                                     {"name": "claude", "command": "/usr/bin/swarmhub-herdr run-claude", "description": "Claude"},
-                                    {"name": "codex", "command": "/usr/bin/swarmhub-herdr run-codex", "description": "Codex"}
+                                    {"name": "codex", "command": "/usr/bin/swarmhub-herdr run-codex", "description": "Codex"},
+                                    {"name": "swarmhub-antigravity", "command": "/usr/bin/swarmhub-herdr run-antigravity", "description": "Antigravity"}
                                 ]
                             }),
                             "terminal.run" => {
@@ -4428,8 +4660,41 @@ mod tests {
             ).unwrap();
             assert_eq!(selection, (expected_template.into(), expected_model.into()));
         }
-        // Keep the explicit review's terminal out of the live set for the chain handoff.
         explicit.cancel(&w);
+
+        if author_model.eq_ignore_ascii_case("gpt-6.2-astra") {
+            let empty_repo = scratch.path().join("empty-repo");
+            std::fs::create_dir_all(empty_repo.join(".git")).unwrap();
+            let (_, review) = start(
+                &w,
+                parent_key.clone(),
+                (
+                    "hard",
+                    Some("fallback".into()),
+                    "main".into(),
+                    Some(empty_repo.to_str().unwrap().into()),
+                    None,
+                    None,
+                    None,
+                ),
+                Some(("fixture diff".into(), "fixture fingerprint".into())),
+                true,
+            )
+            .await
+            .unwrap();
+            let review = review.unwrap();
+            let model: String = history
+                .db()
+                .unwrap()
+                .query_row(
+                    "SELECT model FROM helpers WHERE launch=?1",
+                    [review.record],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(model, AG_NEON_HIGH);
+            review.cancel(&w);
+        }
 
         // Even with max_running = 1 and the finished coding helper still live, 1-for-1 handoff succeeds.
         let agents: Vec<Terminal> = vec![
