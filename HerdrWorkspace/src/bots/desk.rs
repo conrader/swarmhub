@@ -68,28 +68,68 @@ pub(crate) fn kick() {
     WAKE.notify_one();
 }
 
-/// Immediately dispatches a newly enqueued person message in a background task
-/// using the same per-bot/session `BUSY` guard and `deliver_person` path as the desk loop.
-pub(crate) fn dispatch_person_now(w: Workspace, item: crate::history::PersonPending) {
-    let key_slot = item.bot.clone().unwrap_or_else(|| {
-        format!("session:{}:{}:{}", item.core_id, item.address, item.created_ms)
-    });
-    let busy_key = (w.history.file().to_owned(), key_slot);
-    let free = BUSY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(busy_key.clone());
-    if !free {
-        kick();
-        return;
+struct BusyGuard((PathBuf, String));
+
+impl BusyGuard {
+    fn acquire(busy_key: (PathBuf, String)) -> Option<Self> {
+        let free = BUSY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(busy_key.clone());
+        free.then_some(Self(busy_key))
     }
-    tokio::spawn(async move {
-        let wake = deliver_person(&w, &item).await;
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
         BUSY.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&busy_key);
-        if wake {
-            kick();
+            .remove(&self.0);
+    }
+}
+
+struct KickOnDrop;
+
+impl Drop for KickOnDrop {
+    fn drop(&mut self) {
+        kick();
+    }
+}
+
+/// Immediately dispatches the oldest waiting person message for this bot/session in a background
+/// task using the same per-bot/session `BUSY` guard and `deliver_person` path as the desk loop.
+pub(crate) fn dispatch_person_now(
+    w: Workspace,
+    bot: Option<String>,
+    core_id: String,
+    address: String,
+    created_ms: i64,
+) {
+    let key_slot = bot.clone().unwrap_or_else(|| {
+        format!("session:{core_id}:{address}:{created_ms}")
+    });
+    let busy_key = (w.history.file().to_owned(), key_slot);
+    let Some(guard) = BusyGuard::acquire(busy_key) else {
+        kick();
+        return;
+    };
+    tokio::spawn(async move {
+        let _kick = KickOnDrop;
+        let _guard = guard;
+        let item = w.history.db().ok().and_then(|db| {
+            let _ = crate::history::History::expire_stale_person_pending(&db);
+            crate::history::History::oldest_person_pending(
+                &db,
+                bot.as_deref(),
+                &core_id,
+                &address,
+                created_ms,
+            )
+            .ok()
+            .flatten()
+        });
+        if let Some(item) = item {
+            let _ = deliver_person(&w, &item).await;
         }
     });
 }
@@ -1391,19 +1431,12 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                 format!("session:{}:{}:{}", item.core_id, item.address, item.created_ms)
             });
             let busy_key = (w.history.file().to_owned(), key_slot);
-            let free = BUSY
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(busy_key.clone());
-            if !free {
-                return None;
-            }
+            let guard = BusyGuard::acquire(busy_key)?;
             let w = w.clone();
             Some(tokio::spawn(async move {
+                let _guard = guard;
                 let wake = deliver_person(&w, &item).await;
-                BUSY.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&busy_key);
+                drop(_guard);
                 if wake {
                     kick();
                 }
@@ -1413,15 +1446,10 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     handles.extend(
         waiting.into_iter().filter_map(|item| {
             let busy_key = (w.history.file().to_owned(), item.bot.clone());
-            let free = BUSY
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(busy_key.clone());
-            if !free {
-                return None;
-            }
+            let guard = BusyGuard::acquire(busy_key)?;
             let w = w.clone();
             Some(tokio::spawn(async move {
+                let _guard = guard;
                 let wake = if item.completion {
                     deliver_completion(&w, &item).await;
                     false
@@ -1439,9 +1467,7 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                         }
                     }
                 };
-                BUSY.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&busy_key);
+                drop(_guard);
                 if wake {
                     kick();
                 }

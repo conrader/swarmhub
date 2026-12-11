@@ -2761,7 +2761,7 @@ async fn send_message_inner(
             let active = (agent_busy && bot_id.is_some())
                 .then(|| bots::desk::busy_front_desk_turn(&w, &hello.core.id, &agent))
                 .flatten();
-            let pending_id = match w.history.enqueue_person_pending_with_triage(
+            if let Err(err) = w.history.enqueue_person_pending_with_triage(
                 bot_id.as_deref(),
                 &hello.core.id,
                 &agent,
@@ -2769,17 +2769,14 @@ async fn send_message_inner(
                 &prompt,
                 active.is_some(),
             ) {
-                Ok(id) => id,
-                Err(err) => {
-                    let _ = w.history.finish(
-                        record,
-                        DeliveryState::NotSent,
-                        Some("The workspace could not queue the message."),
-                        None,
-                    );
-                    return Err(ApiError::Storage(err).recorded(record));
-                }
-            };
+                let _ = w.history.finish(
+                    record,
+                    DeliveryState::NotSent,
+                    Some("The workspace could not queue the message."),
+                    None,
+                );
+                return Err(ApiError::Storage(err).recorded(record));
+            }
             // The desk can claim the durable row while Fast Front Desk runs.
             if agent_busy && let Some(bot_id) = bot_id.clone() {
                 let core_id = hello.core.id.clone();
@@ -2813,27 +2810,21 @@ async fn send_message_inner(
             if body.async_accept && !agent_busy && !has_pending {
                 bots::desk::dispatch_person_now(
                     w.clone(),
-                    history::PersonPending {
-                        id: pending_id,
-                        bot: bot_id,
-                        core_id: hello.core.id.clone(),
-                        address: id.clone(),
-                        created_ms: created,
-                        task: record,
-                        prompt,
-                    },
+                    bot_id,
+                    hello.core.id.clone(),
+                    id.clone(),
+                    created as i64,
                 );
             }
             bots::desk::kick();
             if body.async_accept {
                 let payload = json!({
-                    "delivered": true,
-                    "task_id": record,
                     "queued": true,
                     "priority": "person",
+                    "task_id": record,
                     "accepted_async": true,
                 });
-                return Ok((StatusCode::OK, Json(payload)).into_response());
+                return Ok((StatusCode::ACCEPTED, Json(payload)).into_response());
             }
             let payload = json!({"task_id": record, "queued": true, "priority": "person"});
             return Ok((StatusCode::ACCEPTED, Json(payload)).into_response());
@@ -4144,7 +4135,7 @@ Started background server.\n\
                             "terminal.read" => json!({"text": "> ", "complete": true}),
                             "templates.list" => json!({"templates": [{"name": "fixture", "description": "test"}]}),
                             "terminal.send" => {
-                                started.notify_waiters();
+                                started.notify_one();
                                 release.notified().await;
                                 sent.lock().unwrap().push(req["params"]["text"].as_str().unwrap_or("").to_owned());
                                 json!({"status": "working", "started": true, "turn": 1})
@@ -4170,11 +4161,11 @@ Started background server.\n\
             std::time::Duration::from_millis(500),
             send_message(w.clone(), "t1".into(), 1, body, vec![]),
         ).await.expect("async_accept must not block on slow Core delivery").unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
         let payload: serde_json::Value = serde_json::from_slice(
             &axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap(),
         ).unwrap();
-        assert_eq!(payload["delivered"], json!(true));
+        assert!(payload.get("delivered").is_none());
         assert_eq!(payload["queued"], json!(true));
         assert_eq!(payload["priority"], json!("person"));
         assert_eq!(payload["accepted_async"], json!(true));
@@ -4196,7 +4187,7 @@ Started background server.\n\
         // Background delivery should reach terminal.send and finish once released.
         tokio::time::timeout(std::time::Duration::from_secs(2), send_started.notified())
             .await.expect("background task should start terminal.send");
-        release_send.notify_waiters();
+        release_send.notify_one();
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
@@ -4237,7 +4228,7 @@ Started background server.\n\
         let w = test_workspace(socket, history.clone());
         let body = serde_json::from_value(json!({"text": "Follow-up", "async_accept": true})).unwrap();
         let response = send_message_inner(w, "t1".into(), 42, body, vec![]).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         let payload: serde_json::Value = serde_json::from_slice(
             &axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap(),
         ).unwrap();
@@ -4306,7 +4297,7 @@ Started background server.\n\
             "client_message_id": "msg-fail-1"
         })).unwrap();
         let resp = send_message(w.clone(), "t1".into(), 1, body, vec![]).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
         let payload: serde_json::Value = serde_json::from_slice(
             &axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap(),
         ).unwrap();
@@ -4328,6 +4319,89 @@ Started background server.\n\
             .query_row("SELECT state FROM person_pending WHERE task=?1", [task_id], |r| r.get(0))
             .unwrap();
         assert_eq!(pending_state, "failed");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn async_accept_concurrent_sends_deliver_in_fifo_order_without_duplicates() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (root, history) = bots::testing::journal(&["Main"]);
+        let key = bots::testing::session(&history, "Main", "t1");
+        let bot = bots::testing::bot(&history, "Main");
+        let agent_json = json!({
+            "address": "t1", "created_ms": 1, "name": bot.agent_name,
+            "state": "live", "template": "fixture",
+            "status": {"state": "idle"}, "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let socket = root.path().join("core.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let sent_texts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sent_clone = sent_texts.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let agent = agent_json.clone();
+                let sent = sent_clone.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "hello" => json!({
+                                "generation": 1, "version": "test", "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill", "terminal.keys"
+                                ]
+                            }),
+                            "terminal.get" => agent.clone(),
+                            "terminal.read" => json!({"text": "> ", "complete": true}),
+                            "templates.list" => json!({"templates": [{"name": "fixture", "description": "test"}]}),
+                            "terminal.send" => {
+                                sent.lock().unwrap().push(req["params"]["text"].as_str().unwrap_or("").to_owned());
+                                json!({"status": "working", "started": true, "turn": 1})
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                        let _ = writer.write_all(resp.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+
+        let w = test_workspace(socket, history.clone());
+        bots::desk::start_serving(w.clone());
+
+        // Send two non-coalescing slash commands via async_accept to verify strict FIFO
+        // ordering and zero duplicate deliveries across dispatch_person_now and the desk loop.
+        let b1: Message = serde_json::from_value(json!({"text": "/first", "async_accept": true})).unwrap();
+        let b2: Message = serde_json::from_value(json!({"text": "/second", "async_accept": true})).unwrap();
+        let r1 = send_message(w.clone(), "t1".into(), 1, b1, vec![]).await.unwrap();
+        let r2 = send_message(w.clone(), "t1".into(), 1, b2, vec![]).await.unwrap();
+        assert_eq!(r1.status(), StatusCode::ACCEPTED);
+        assert_eq!(r2.status(), StatusCode::ACCEPTED);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if sent_texts.lock().unwrap().len() >= 2 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "both messages should deliver");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Brief settle to ensure no duplicate 3rd delivery occurs.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let texts = sent_texts.lock().unwrap().clone();
+        assert_eq!(texts.len(), 2, "expected exact 2 deliveries, got {texts:?}");
+        assert!(texts[0].contains("/first"), "expected /first first, got {texts:?}");
+        assert!(texts[1].contains("/second"), "expected /second second, got {texts:?}");
+
         server.abort();
     }
 }

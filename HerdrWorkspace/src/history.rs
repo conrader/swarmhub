@@ -1169,6 +1169,67 @@ impl History {
         .collect()
     }
 
+    /// The oldest waiting person-priority message for this bot (or non-bot session),
+    /// returning `None` if an older row is still `pending` or `delivering`.
+    pub(crate) fn oldest_person_pending(
+        db: &Connection,
+        bot: Option<&str>,
+        core_id: &str,
+        address: &str,
+        created_ms: i64,
+    ) -> rusqlite::Result<Option<PersonPending>> {
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok(PersonPending {
+                id: row.get(0)?,
+                bot: row.get(1)?,
+                core_id: row.get(2)?,
+                address: row.get(3)?,
+                created_ms: row.get(4)?,
+                task: row.get(5)?,
+                prompt: row.get(6)?,
+            })
+        };
+        match bot {
+            Some(bot) => db.query_row(
+                "SELECT p.id, p.bot, p.core_id, p.address, p.created_ms, p.task, p.prompt
+                 FROM person_pending p
+                 WHERE p.bot = ?1 AND p.state = 'pending'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM person_pending older
+                       WHERE older.bot = p.bot
+                         AND older.state IN ('pending', 'delivering')
+                         AND older.id < p.id
+                   )
+                 ORDER BY p.id ASC
+                 LIMIT 1",
+                [bot],
+                map_row,
+            ).optional(),
+            None => db.query_row(
+                "SELECT p.id, p.bot, p.core_id, p.address, p.created_ms, p.task, p.prompt
+                 FROM person_pending p
+                 WHERE p.bot IS NULL
+                   AND p.core_id = ?1
+                   AND p.address = ?2
+                   AND p.created_ms = ?3
+                   AND p.state = 'pending'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM person_pending older
+                       WHERE older.bot IS NULL
+                         AND older.core_id = p.core_id
+                         AND older.address = p.address
+                         AND older.created_ms = p.created_ms
+                         AND older.state IN ('pending', 'delivering')
+                         AND older.id < p.id
+                   )
+                 ORDER BY p.id ASC
+                 LIMIT 1",
+                params![core_id, address, created_ms],
+                map_row,
+            ).optional(),
+        }
+    }
+
     /// Claims the consecutive messages that can share one delivery. The journal keeps
     /// the individual task IDs, while the first task identifies the runtime turn.
     pub(crate) fn claim_person_burst(

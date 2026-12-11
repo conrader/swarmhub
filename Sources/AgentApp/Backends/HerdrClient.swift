@@ -1296,7 +1296,7 @@ struct HerdrClient: Sendable {
             status(.sending)
             willSubmit()
             let priority = Self.allowsPersonQueue && current.supportsPersonQueue
-            let asyncAccept = current.supportsAsyncMessageIngest
+            let asyncAccept = Self.allowsPersonQueue && current.supportsAsyncMessageIngest
             let sent: MessageDelivery
             do {
                 sent = try await sendPreparedMessage(body, files: files, to: agent, core: core, turnReference: wireReference,
