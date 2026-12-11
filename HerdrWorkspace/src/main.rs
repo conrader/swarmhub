@@ -2781,14 +2781,16 @@ async fn send_message_inner(
                 let w_preempt = w.clone();
                 let force_handoff = !files.is_empty() || quote.is_some();
                 tokio::spawn(async move {
-                    if let Some((active, started)) = active
-                        && fast_desk::handle_busy_message(
-                            &w_preempt, &bot_id, &core_id, &agent, record, active, started, &body.text, force_handoff,
-                        ).await
-                    {
-                        return;
-                    }
-                    if !w_preempt.history.release_fast_desk_preemption(record).unwrap_or(false) {
+                    let handled = async {
+                        if let Some((active, started)) = active {
+                            fast_desk::handle_busy_message(
+                                &w_preempt, &bot_id, &core_id, &agent, record, active, started, &body.text, force_handoff,
+                            ).await
+                        } else {
+                            false
+                        }
+                    };
+                    if !fast_desk::preempt_after_fast_desk(&w_preempt.history, record, handled).await {
                         return;
                     }
                     // Antigravity's delayed interrupt needs a launch label to revalidate the turn.

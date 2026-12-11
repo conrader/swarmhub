@@ -849,6 +849,7 @@ pub(crate) async fn interrupt_fast_desk_turn(
     core_id: &str,
     original: &Terminal,
     active_task: i64,
+    pending: crate::fast_desk::PendingAction<'_>,
 ) -> bool {
     let Ok(current) = w.core.agent(&original.address, original.created_ms).await else {
         return false;
@@ -860,6 +861,7 @@ pub(crate) async fn interrupt_fast_desk_turn(
         || !w.history.reader().is_ok_and(|db| {
             active_turn_kind(&db, core_id, &current.address, current.created_ms, current.launch_key())
                 .is_ok_and(|(task, _, _)| task == active_task)
+                && pending.waiting(&db).unwrap_or(false)
         })
     {
         return false;

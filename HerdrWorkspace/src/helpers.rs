@@ -855,7 +855,7 @@ async fn perform(
         }
         action => action,
     };
-    manage(w, request.launch, action)
+    manage(w, request.launch, action, None)
         .await
         .map(|reply| (reply, None))
 }
@@ -886,7 +886,12 @@ async fn registered_for(w: &Workspace, key: &str, own_delivery: bool) -> Result<
 }
 
 /// Everything an agent can do with the helpers it has.
-async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, String> {
+async fn manage(
+    w: &Workspace,
+    key: String,
+    action: Action,
+    pending: Option<crate::fast_desk::PendingAction<'_>>,
+) -> Result<Reply, String> {
     let core_id = registered(w, &key).await?;
     let agents = w.core.agents().await.map_err(explain)?;
     let bot_agent = if matches!(action, Action::List | Action::Read { .. }) {
@@ -1040,6 +1045,7 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
                 });
             }
             let terminal = terminal_of(agents, &helper)?;
+            check_fast_desk_waiting(w, pending)?;
             w.core.end(&terminal).await.map_err(explain)?;
             if !helper.answered
                 && let Ok(db) = w.history.db()
@@ -1939,6 +1945,20 @@ fn author_provider(
     Ok(template_name.and_then(|t| effective_provider(t, model_id, templates, catalog)))
 }
 
+type ParentTurn = (String, u64, tokio::sync::OwnedRwLockWriteGuard<()>);
+
+fn check_fast_desk_waiting(
+    w: &Workspace,
+    pending: Option<crate::fast_desk::PendingAction<'_>>,
+) -> Result<(), String> {
+    if let Some(pending) = pending
+        && !pending.waiting(&*stored(w.history.db())?).map_err(|_| STORAGE)?
+    {
+        return Err("The main bot already took the request.".into());
+    }
+    Ok(())
+}
+
 async fn start(
     w: &Workspace,
     key: String,
@@ -1953,7 +1973,7 @@ async fn start(
     ),
     review: Option<(String, String)>,
     defer: bool,
-    parent_gate: Option<&tokio::sync::OwnedRwLockWriteGuard<()>>,
+    fast_desk: Option<(ParentTurn, crate::fast_desk::PendingAction<'_>)>,
 ) -> Result<(Reply, Option<Deferred>), String> {
     let core_id = registered(w, &key).await?;
     let nested = stored(w.history.db())?
@@ -2285,23 +2305,29 @@ async fn start(
     let message = build_helper_message(&task, None);
     core::validate_task(&message).map_err(explain)?;
 
-    // No awaits between Core's list of running terminals and the record of this launch: two requests cannot
-    // both take the last free place.
+    let (parent_gate, pending) = match fast_desk {
+        Some((gate, pending)) => (Some(gate), Some(pending)),
+        None => (None, None),
+    };
     let agents = w.core.agents().await.map_err(explain)?;
     let parent = agents
         .iter()
         .find(|agent| agent.launch_key() == Some(key.as_str()) && agent.require_live().is_ok())
         .ok_or("Only a running SwarmHub agent can start helpers.")?;
-    // Serialize admission with recovery of this exact parent. Recovery may have ended it while we waited.
-    let parent_turn = if parent_gate.is_none() {
-        Some(crate::task_turn(w, &parent.address, parent.created_ms).await)
-    } else {
-        None
+    let parent_turn = match parent_gate {
+        Some((address, created_ms, gate))
+            if address == parent.address && created_ms == parent.created_ms => gate,
+        other => {
+            drop(other);
+            crate::task_turn(w, &parent.address, parent.created_ms).await
+        }
     };
+    // Recovery may have ended this parent while we waited for its gate.
     let agents = w.core.agents().await.map_err(explain)?;
     let parent = agents.iter().find(|candidate| candidate.address == parent.address
         && candidate.created_ms == parent.created_ms && candidate.launch_key() == Some(key.as_str())
         && candidate.require_live().is_ok()).ok_or("The parent session ended before the helper could start.")?;
+    check_fast_desk_waiting(w, pending)?;
     let live: HashSet<&str> = agents
         .iter()
         .filter(|agent| agent.require_live().is_ok())
@@ -2395,6 +2421,7 @@ async fn start(
         "It is stopped {} seconds after it answers unless you send it a follow-up first, or after {} seconds without an answer; an answer stays readable.",
         policy.stop_after_seconds, policy.unanswered_after(difficulty)
     );
+    let receipt = pending.map(|pending| (pending.receipt(), name.clone()));
     let w = w.clone();
     let launch = async move {
         if let Some(file) = &review_file
@@ -2453,7 +2480,19 @@ async fn start(
                         .unwrap_or("Herdr could not tell that it was ready")
                         .to_owned()
                 });
+                // This task can outlive Fast Front Desk's response deadline.
+                let noted = receipt.map(|(receipt, name)| {
+                    let result = if undelivered.is_some() {
+                        format!("Created helper {name}, but its task was not delivered. Check that helper before sending its task again.")
+                    } else {
+                        format!("Started helper {name}.")
+                    };
+                    receipt(&w.history, &result)
+                });
                 stored(w.history.finish(record, state, detail, Some(&terminal)))?;
+                if let Some(noted) = noted {
+                    stored(noted)?;
+                }
                 Ok::<_, String>((terminal.address, undelivered))
             }
             Err(error) => {
@@ -2529,23 +2568,29 @@ pub(crate) async fn start_from_fast_desk(
     worktree: bool,
     task: String,
     after: Option<String>,
-    cwd: String,
-    gate: &tokio::sync::OwnedRwLockWriteGuard<()>,
+    cwd: Option<String>,
+    gate: ParentTurn,
+    pending: crate::fast_desk::PendingAction<'_>,
 ) -> Result<String, String> {
     let (reply, _) = start(
         w,
         key.to_owned(),
-        (difficulty.as_deref().unwrap_or("medium"), name, task, Some(cwd),
+        (difficulty.as_deref().unwrap_or("medium"), name, task, cwd,
             worktree.then(worktree::Wanted::default), after, None),
         None,
         false,
-        Some(gate),
+        Some((gate, pending)),
     ).await?;
     reply.quick_action_name.ok_or_else(|| "The helper did not receive its task.".into())
 }
 
-pub(crate) async fn stop_from_fast_desk(w: &Workspace, key: &str, name: String) -> Result<String, String> {
-    manage(w, key.to_owned(), Action::Stop { name }).await?
+pub(crate) async fn stop_from_fast_desk(
+    w: &Workspace,
+    key: &str,
+    name: String,
+    pending: crate::fast_desk::PendingAction<'_>,
+) -> Result<String, String> {
+    manage(w, key.to_owned(), Action::Stop { name }, Some(pending)).await?
         .quick_action_name.ok_or_else(|| "The helper is no longer active.".into())
 }
 
