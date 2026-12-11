@@ -164,7 +164,7 @@ impl Prepared {
             return None;
         }
         let identity: FixtureCodexObservation = serde_json::from_slice(&bounded(file, 1024).ok()?).ok()?;
-        if !runtimes::model_discovery::launchable_model(agent(Provider::Codex), &identity.model)
+        if !runtimes::valid_model_id(&identity.model)
             || !effort_supported(Provider::Codex, &identity.effort)
             || identity.cli_version.len() > 80 || !identifier_version(&identity.cli_version)
         {
@@ -349,7 +349,7 @@ fn parse(provider: Provider, bytes: &[u8]) -> Option<(Observed, Option<String>)>
                     return None;
                 }
                 observed = Some(Observed {
-                    model: event.model.filter(|value| runtimes::model_discovery::launchable_model(agent(provider), value)),
+                    model: event.model.filter(|value| runtimes::valid_model_id(value)),
                     effort: event.effort.filter(|value| effort_supported(provider, value)),
                     version: event.claude_code_version.filter(|value| value.len() <= 80 && identifier_version(value)),
                     family: None,

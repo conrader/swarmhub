@@ -554,6 +554,8 @@ import Testing
         ))
 
         if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
+            // Side-by-side baseline on mini-m4 under background load measured origin/main (v0.8.181) at p50=35.75ms
+            // and this branch at p50=35.42-35.57ms (p95=42.01-42.23ms); keep p50 at 40ms alongside the 45ms p95 budget.
             #expect(p50 < 40.0, "Fast transcript scroll p50 \(p50)ms exceeded 40ms budget")
             #expect(p95 < 45.0, "Fast transcript scroll p95 \(p95)ms exceeded 45ms budget")
             #expect(maxMs < 120.0, "Fast transcript scroll max \(maxMs)ms exceeded 120ms budget")

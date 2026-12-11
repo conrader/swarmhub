@@ -614,7 +614,7 @@ pub(crate) fn observed_provider_family(agent: ModelAgent, id: &str) -> Option<&'
     }
 }
 
-fn valid_model_id(id: &str) -> bool {
+pub(crate) fn valid_model_id(id: &str) -> bool {
     id.len() <= 160
         && starts_alphanumeric(id)
         && id
