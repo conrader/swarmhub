@@ -412,6 +412,42 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         | "gdrive_create_folder" => cli::Ask::Gdrive {
             command: crate::gdrive_integration::Command::parse_mcp(name, args)?,
         },
+        "playbook_list" | "playbook_show" | "playbook_upsert" | "playbook_verify" | "playbook_disable" => {
+            use super::playbooks::Command;
+            let fields = args.as_object().ok_or("Provide a playbook arguments object.")?;
+            if name == "playbook_list" && !fields.is_empty() {
+                return Err("playbook_list takes no arguments.".into());
+            }
+            if matches!(name, "playbook_show" | "playbook_verify" | "playbook_disable")
+                && fields.keys().any(|key| key != "slug")
+            {
+                return Err("Only a slug is accepted.".into());
+            }
+            let mut scope = None;
+            let command = match name {
+                "playbook_list" => Command::List,
+                "playbook_show" => Command::Show(required_str(args, "slug")?.to_owned()),
+                "playbook_verify" => Command::Verify(required_str(args, "slug")?.to_owned()),
+                "playbook_disable" => Command::Disable(required_str(args, "slug")?.to_owned()),
+                _ => {
+                    let mut fields = fields.clone();
+                    let fleet = fields.remove("fleet").map(serde_json::from_value).transpose()
+                        .map_err(|_| "Argument `fleet` must be a boolean.")?.unwrap_or(false);
+                    if fields.contains_key("triggers") {
+                        return Err("Supply keywords, regex and error_codes as top-level arguments.".into());
+                    }
+                    let triggers = ["keywords", "regex", "error_codes"].into_iter()
+                        .filter_map(|key| fields.remove(key).map(|value| (key.to_owned(), value)))
+                        .collect::<serde_json::Map<_, _>>();
+                    fields.insert("triggers".into(), Value::Object(triggers));
+                    let draft = serde_json::from_value(Value::Object(fields))
+                        .map_err(|_| "Provide slug, title and body_md as strings, trigger arrays as strings, and priority and stale_after_d as integers.")?;
+                    scope = fleet.then(|| "*".to_owned());
+                    Command::Upsert(draft)
+                }
+            };
+            cli::Ask::Playbook { scope, command }
+        }
         "bot_list" => cli::Ask::List,
         "bot_delivery_read" => cli::Ask::DeliveryRead { id: required_id(args, "id")? },
         "bot_ask" => cli::Ask::Send {
@@ -793,6 +829,55 @@ fn tool_definitions() -> Value {
     let todo_reference =
         json!({"oneOf": [{"type": "string", "minLength": 1}, {"type": "integer", "minimum": 1}]});
     let mut tools = json!([
+        {
+            "name": "playbook_list",
+            "description": "List your bot's playbooks and fleet playbooks.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        },
+        {
+            "name": "playbook_show",
+            "description": "Show a runbook by slug, using your bot's copy first.",
+            "inputSchema": {
+                "type": "object", "properties": {"slug": {"type": "string"}},
+                "required": ["slug"], "additionalProperties": false
+            }
+        },
+        {
+            "name": "playbook_upsert",
+            "description": "Save a secret-free Markdown playbook for your bot. Only the main bot may set fleet. Use these H2 sections in order: Canonical State, Preflight (run before delegating or reporting a block), Steps, Known Error Recovery. Begin Preflight and Steps with numbered lists.",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "slug": {"type": "string"},
+                    "title": {"type": "string"},
+                    "keywords": {"type": "array", "items": {"type": "string"}},
+                    "regex": {"type": "array", "items": {"type": "string"}},
+                    "error_codes": {"type": "array", "items": {"type": "string"}},
+                    "priority": {"type": "integer"},
+                    "stale_after_d": {"type": "integer"},
+                    "body_md": {"type": "string"},
+                    "fleet": {"type": "boolean"}
+                },
+                "required": ["slug", "title", "body_md"]
+            }
+        },
+        {
+            "name": "playbook_verify",
+            "description": "Mark your bot's playbook as verified after a successful run.",
+            "inputSchema": {
+                "type": "object", "properties": {"slug": {"type": "string"}},
+                "required": ["slug"], "additionalProperties": false
+            }
+        },
+        {
+            "name": "playbook_disable",
+            "description": "Disable your bot's playbook by slug.",
+            "inputSchema": {
+                "type": "object", "properties": {"slug": {"type": "string"}},
+                "required": ["slug"], "additionalProperties": false
+            }
+        },
+
         {
             "name": "todo_add",
             "description": "Track a persistent task. Set active when work has started.",
@@ -1663,9 +1748,14 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 77);
+        assert_eq!(tools.len(), 82);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
+            "playbook_list",
+            "playbook_show",
+            "playbook_upsert",
+            "playbook_verify",
+            "playbook_disable",
             "todo_add_plan",
             "todo_review",
             "gcal_calendars",
@@ -1740,6 +1830,53 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
+    }
+
+    #[test]
+    fn playbook_tools_dispatch_engine_commands_and_surface_refusals() {
+        use super::super::{playbooks, testing, write};
+
+        let (_scratch, history) = testing::journal(&["Jarvis", "RunStage"]);
+        let bot = testing::bot(&history, "RunStage");
+        let main = testing::bot(&history, "Jarvis");
+        let call = |actor: &super::super::Bot, name: &str, arguments: Value| {
+            handle_message(
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
+                true,
+                &|action| {
+                    let Action::Bot(cli::Ask::Playbook { scope, command }) = action else {
+                        panic!("expected playbook action")
+                    };
+                    write(&history, |ctx| {
+                        playbooks::command(ctx, Some(actor), scope.as_deref().unwrap_or(&actor.id), command)
+                    }).unwrap()
+                },
+            ).unwrap()["result"].clone()
+        };
+        let draft = json!({
+            "slug":"sign-in","title":"Sign in","keywords":["login"],
+            "body_md":"## Canonical State\nWork profile\n## Preflight (run before delegating or reporting a block)\n1. Check account\n## Steps\n1. Sign in\n## Known Error Recovery\nRecheck profile"
+        });
+        let slug = json!({"slug":"sign-in"});
+        let mut fleet = draft.clone();
+        fleet["fleet"] = json!(true);
+        assert_eq!(call(&bot, "playbook_upsert", fleet.clone())["isError"], true);
+        assert_eq!(call(&main, "playbook_upsert", fleet)["isError"], false);
+        assert!(call(&bot, "playbook_list", json!({}))["content"][0]["text"].as_str().unwrap().contains("* · sign-in"));
+        assert_eq!(call(&bot, "playbook_disable", slug.clone())["isError"], true);
+        assert_eq!(call(&bot, "playbook_disable", json!({"slug":"sign-in","bot_id":"jarvis-id"}))["isError"], true);
+        assert_eq!(call(&bot, "playbook_upsert", draft.clone())["isError"], false);
+        assert_eq!(call(&bot, "playbook_verify", slug.clone())["isError"], false);
+        let shown = call(&bot, "playbook_show", slug.clone());
+        let shown: Value = serde_json::from_str(shown["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(shown["bot_id"], bot.id);
+        assert!(shown["verified_at_ms"].as_i64().unwrap() > 0);
+        assert_eq!(call(&bot, "playbook_disable", slug)["isError"], false);
+        let mut invalid = draft;
+        invalid["regex"] = json!(["["]);
+        assert!(call(&bot, "playbook_upsert", invalid.clone())["content"][0]["text"].as_str().unwrap().contains("regular expression"));
+        invalid["regex"] = json!("wrong type");
+        assert_eq!(call(&bot, "playbook_upsert", invalid)["isError"], true);
     }
 
     #[test]

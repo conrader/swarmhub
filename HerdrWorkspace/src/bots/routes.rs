@@ -1,7 +1,7 @@
 //! Bots for the app: the directory it registers its bots in, each bot's history, check-ins and promises, the
 //! settings, and one stream of events for all bots. The README has the contract ("Bots on the server").
 
-use super::{Bot, Refused, Registration, Settings, desk, goals, missions, plans, rules};
+use super::{Bot, Refused, Registration, Settings, desk, goals, missions, plans, playbooks, rules};
 use crate::Workspace;
 use axum::{
     Json, Router,
@@ -44,6 +44,9 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/{id}/remove", post(remove))
         .route("/api/bots/{id}/stop", post(stop))
         .route("/api/bots/{id}/read", post(read))
+        .route("/api/bots/{id}/playbooks", get(list_playbooks).post(upsert_playbook))
+        .route("/api/bots/{id}/playbooks/{slug}/verify", post(verify_playbook))
+        .route("/api/bots/{id}/playbooks/{slug}", patch(toggle_playbook))
         .route("/api/bots/{id}/memory", get(memory))
         .route("/api/bots/{id}/exchanges", get(exchanges))
         .route("/api/bots/{id}/exchanges/{message}/cancel", post(cancel_exchange))
@@ -206,6 +209,98 @@ async fn list(State(w): State<Workspace>) -> Response {
     crate::history_http::read(&w.history, directory).await
         .map(|body| Json(body).into_response())
         .unwrap_or_else(IntoResponse::into_response)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaybookScope {
+    fleet: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaybookToggle {
+    enabled: bool,
+    #[serde(default)]
+    fleet: bool,
+}
+
+fn playbook_scope(bot: &Bot, fleet: bool) -> &str {
+    if fleet { "*" } else { &bot.id }
+}
+
+async fn list_playbooks(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
+    answered((|| {
+        let db = w.history.db().map_err(storage)?;
+        let bot = super::one(&db, &id.to_ascii_lowercase()).map_err(storage)?.ok_or_else(unknown)?;
+        let list = playbooks::list_views(&db, &bot.id, crate::history::now()).map_err(storage)?;
+        Ok(Json(json!({"playbooks": list})).into_response())
+    })())
+}
+
+async fn upsert_playbook(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
+    answered((|| {
+        let mut fields: serde_json::Map<String, Value> = body(&bytes, "Provide a playbook draft.")?;
+        let fleet = fields.remove("fleet").map(serde_json::from_value).transpose()
+            .map_err(|_| invalid("Provide a fleet boolean."))?.unwrap_or_default();
+        let draft: playbooks::Draft = serde_json::from_value(Value::Object(fields))
+            .map_err(|_| invalid("Provide a playbook draft."))?;
+        let result = for_bot(&w, &id, |ctx, bot| {
+            let scope = playbook_scope(bot, fleet);
+            match playbooks::upsert(ctx.db, scope, &draft, true)? {
+                Ok(()) => Ok(Ok(playbooks::view(ctx, scope, &draft.slug)?)),
+                Err(error) => Ok(Err(error)),
+            }
+        })?;
+        playbook_response(result.map_err(|error| invalid(&error))?)
+    })())
+}
+
+async fn verify_playbook(
+    State(w): State<Workspace>,
+    Path((id, slug)): Path<(String, String)>,
+    Query(query): Query<PlaybookScope>,
+    bytes: Bytes,
+) -> Response {
+    answered((|| {
+        let payload = if bytes.is_empty() {
+            PlaybookScope::default()
+        } else {
+            body(&bytes, "Provide an optional fleet boolean.")?
+        };
+        let fleet = payload.fleet.or(query.fleet).unwrap_or_default();
+        playbook_response(for_bot(&w, &id, |ctx, bot| {
+            let scope = playbook_scope(bot, fleet);
+            if playbooks::verify(ctx.db, scope, &slug, ctx.now)? {
+                playbooks::view(ctx, scope, &slug)
+            } else {
+                Ok(None)
+            }
+        })?)
+    })())
+}
+
+async fn toggle_playbook(
+    State(w): State<Workspace>, Path((id, slug)): Path<(String, String)>, bytes: Bytes,
+) -> Response {
+    answered((|| {
+        let change: PlaybookToggle = body(&bytes, "Provide an enabled boolean and optional fleet boolean.")?;
+        playbook_response(for_bot(&w, &id, |ctx, bot| {
+            let scope = playbook_scope(bot, change.fleet);
+            if playbooks::set_enabled(ctx.db, scope, &slug, change.enabled)? {
+                playbooks::view(ctx, scope, &slug)
+            } else {
+                Ok(None)
+            }
+        })?)
+    })())
+}
+
+fn playbook_response(view: Option<playbooks::PlaybookView>) -> Result<Response, Refusal> {
+    let view = view.ok_or_else(|| refusal(
+        StatusCode::NOT_FOUND, "playbook_unknown", "No playbook with that slug in this scope.",
+    ))?;
+    Ok(Json(json!({"playbook": view})).into_response())
 }
 
 async fn memory(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
@@ -1829,6 +1924,112 @@ mod tests {
         };
         assert!(testing::at(&history, 5_000, &set, |ctx| save(ctx, &again)).is_ok());
         assert_eq!(crate::bots::all(&history.db().unwrap()).unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn playbook_http_round_trip_and_scope_validation() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_journal, history) = testing::journal(&["Jarvis", "RunStage"]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "a".repeat(64);
+        let app = crate::workspace_router(crate::Workspace {
+            core: crate::Core(scratch.path().join("core.sock")),
+            history,
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            browser_boxes: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            port,
+            token: token.clone(),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let request = |method, path: &str, payload: Option<Value>| {
+            let req = client.request(method, format!("{base}{path}"))
+                .bearer_auth(&token).header("Origin", &base);
+            match payload {
+                Some(payload) => req.header("Content-Type", "application/json").body(payload.to_string()),
+                None => req,
+            }
+        };
+        async fn response(req: reqwest::RequestBuilder, expected: StatusCode) -> Value {
+            let reply = req.send().await.unwrap();
+            let status = reply.status();
+            let value: Value = serde_json::from_slice(&reply.bytes().await.unwrap()).unwrap();
+            assert_eq!(status.as_u16(), expected.as_u16(), "{value}");
+            value
+        }
+
+        use reqwest::Method;
+        let jarvis = "/api/bots/jarvis-id/playbooks";
+        let peer = "/api/bots/runstage-id/playbooks";
+        let draft = json!({
+            "slug":"sign-in","title":"Sign in","priority":20,"stale_after_d":5,
+            "body_md":"Open the Work profile and look up the Vault key.",
+            "triggers":{"keywords":["login"],"regex":[],"error_codes":[]}
+        });
+        let saved = response(request(Method::POST, jarvis, Some(draft.clone())), StatusCode::OK).await;
+        assert_eq!(saved["playbook"], json!({
+            "slug":"sign-in","title":"Sign in","priority":20,"stale_after_d":5,
+            "body_md":draft["body_md"], "triggers":draft["triggers"],
+            "bot_id":"jarvis-id","is_fleet":false,"verified_at_ms":0,"stale":true,"enabled":true,"version":1
+        }));
+
+        let mut fleet = draft.clone();
+        fleet["fleet"] = json!(true);
+        fleet["priority"] = json!(10);
+        let shared = response(request(Method::POST, peer, Some(fleet)), StatusCode::OK).await;
+        assert_eq!(shared["playbook"]["bot_id"], "*");
+        assert_eq!(shared["playbook"]["is_fleet"], true);
+        let listed = response(request(Method::GET, jarvis, None), StatusCode::OK).await;
+        assert_eq!(listed["playbooks"], json!([shared["playbook"], saved["playbook"]]));
+        let listed = response(request(Method::GET, peer, None), StatusCode::OK).await;
+        assert_eq!(listed["playbooks"], json!([shared["playbook"]]));
+
+        for (path, payload) in [
+            (format!("{jarvis}/sign-in/verify"), None),
+            (format!("{peer}/sign-in/verify?fleet=true"), None),
+            (format!("{peer}/sign-in/verify"), Some(json!({"fleet":true}))),
+        ] {
+            let verified = response(request(Method::POST, &path, payload), StatusCode::OK).await;
+            assert!(verified["playbook"]["verified_at_ms"].as_i64().unwrap() > 0);
+            assert_eq!(verified["playbook"]["stale"], false);
+        }
+
+        let item = format!("{jarvis}/sign-in");
+        let disabled = response(request(Method::PATCH, &item, Some(json!({"enabled":false}))), StatusCode::OK).await;
+        assert_eq!(disabled["playbook"]["enabled"], false);
+        let verified = response(request(Method::POST, &format!("{item}/verify"), None), StatusCode::OK).await;
+        assert_eq!(verified["playbook"]["enabled"], false);
+        assert_eq!(verified["playbook"]["stale"], false);
+        let edited = response(request(Method::POST, jarvis, Some(draft.clone())), StatusCode::OK).await;
+        assert_eq!(edited["playbook"]["enabled"], false);
+        assert_eq!(edited["playbook"]["version"], 2);
+        assert_eq!(edited["playbook"]["stale"], true);
+        let enabled = response(request(Method::PATCH, &item, Some(json!({"enabled":true}))), StatusCode::OK).await;
+        assert_eq!(enabled["playbook"]["enabled"], true);
+
+        response(request(Method::PATCH, &format!("{peer}/sign-in"), Some(json!({"enabled":false}))), StatusCode::NOT_FOUND).await;
+        response(request(Method::GET, "/api/bots/unknown/playbooks", None), StatusCode::NOT_FOUND).await;
+        let mut bad = draft;
+        bad["triggers"]["regex"] = json!(["["]);
+        response(request(Method::POST, jarvis, Some(bad.clone())), StatusCode::UNPROCESSABLE_ENTITY).await;
+        bad["triggers"]["regex"] = json!([]);
+        bad["body_md"] = json!(concat!("gh", "p_", "R2d2C3poX9yZ8wV7uT6sR5qP4oN3mL2kJ1hG"));
+        let error = response(request(Method::POST, jarvis, Some(bad.clone())), StatusCode::UNPROCESSABLE_ENTITY).await;
+        assert!(error["error"].as_str().unwrap().contains("Remove secrets"));
+        assert!(!error.to_string().contains(bad["body_md"].as_str().unwrap()));
+        server.abort();
     }
 
     #[tokio::test]

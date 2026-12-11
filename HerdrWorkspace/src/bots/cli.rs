@@ -11,7 +11,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot list                     who you can write to, and what is open
   swarmhub-herdr bot policy show [BOT]
   swarmhub-herdr bot policy set BOT [--internal-spend-cap USD] [--internal-spend-scope ITEM,...] [--ephemeral-tokens BOOL] [--deploy TARGET,...]
-  swarmhub-herdr bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|seed
+  swarmhub-herdr bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|enable SLUG|seed
       Upsert JSON: slug, title, triggers (keywords, regex, error_codes), body_md, optional priority and stale_after_d.
       Playbooks default to your bot. Use --bot '*' for fleet-wide playbooks.
       Outside a bot launch, these commands use the workspace access token and port from the environment.
@@ -526,12 +526,13 @@ fn parse(
                 ["show", slug] => Playbook::Show((*slug).into()),
                 ["verify", slug] => Playbook::Verify((*slug).into()),
                 ["disable", slug] => Playbook::Disable((*slug).into()),
+                ["enable", slug] => Playbook::Enable((*slug).into()),
                 ["seed"] => Playbook::Seed,
                 ["upsert", input] => {
                     let input = text(&[*input], "Provide playbook JSON.")?;
                     Playbook::Upsert(serde_json::from_str(&input).map_err(|error| format!("Invalid playbook JSON: {error}"))?)
                 }
-                _ => return Err("Use bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|seed.".into()),
+                _ => return Err("Use bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|enable SLUG|seed.".into()),
             };
             Ask::Playbook { scope, command }
         }

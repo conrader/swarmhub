@@ -206,6 +206,7 @@ pub(crate) fn standing(
         "- Record promises via MCP `promise_record` or `{cmd} promise add --by 30m \"WHAT\"`; close: `{cmd} promise done ID`.\n\
          - Your persistent task tracker covers multi-step, blocked, waiting-on-person, and deferred user tasks. Add with `todo_add` or `{cmd} bot todo add [--eta \"10m\"] \"TITLE\"`. Resume with `todo_list` and `todo_start`. For waterfall plans use `todo_add_plan` with `parent` and `depends_on`. Request approval with `todo_review`. To unblock dependents, use `todo_done` only after verifying the requested outcome end to end. Use `todo_fail` with a reason or `todo_dismiss` to cancel."
     ));
+    note.push_str("\n- Save multi-step workflows and login-routing checklists with `playbook_upsert` (usernames and Chrome/Vault key names only, never plaintext passwords). Run `playbook_verify` after success.");
     if fleet_configured {
         note.push_str(&format!("\n- Queue fixture jobs with `{cmd} bot job submit KEY -`. Record reviews and reserve fixes with `bot job review -`. Escalate at the limit.\n- Recover completions with `bot completion inbox [JOB:ATTEMPT]`. Acknowledge with `bot completion ack JOB:ATTEMPT` and reuse its key.\n- File a park with `{cmd} bot park file ID -`."));
     }
@@ -837,6 +838,9 @@ mod tests {
             "swarmhub-herdr checkin in 30m",
             "swarmhub-herdr promise add --by 30m",
             "swarmhub-herdr bot todo add [--eta \"10m\"] \"TITLE\"",
+            "login-routing checklists with `playbook_upsert`",
+            "Chrome/Vault key names only, never plaintext passwords",
+            "`playbook_verify` after success",
             "persistent task tracker",
             "multi-step, blocked, waiting-on-person, and deferred user tasks",
             "use `todo_done` only after verifying the requested outcome end to end",
@@ -853,8 +857,8 @@ mod tests {
         );
         assert!(!note.contains("Other bots here now"));
         assert!(!note.contains("You are the main bot"));
-        // Allow for the compiled permissions while keeping standing guidance compact.
-        assert!(note.len() < 5_800, "{} bytes", note.len());
+        // Allow for compiled permissions and the playbook instructions while bounding the standing note.
+        assert!(note.len() < 6_000, "{} bytes", note.len());
         // Bots are never told to add default:/deadline: 45m or expect SwarmHub to auto-answer cards.
         assert!(note.contains("Every `choices` card names `recommended: OPTION`"));
         assert!(note.contains("SwarmHub never clicks or auto-answers a card for the person — wait for their reply."));

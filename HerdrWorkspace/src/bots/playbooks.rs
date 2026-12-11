@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::{Arc, Mutex}};
 
 const MAX_BODY: usize = 3 * 1024;
-const MAX_INJECTION: usize = 4 * 1024;
+const MAX_INJECTION: usize = 6 * 1024;
 const DAY: i64 = 86_400_000;
 const HEADINGS: [&str; 4] = [
     "## Canonical State",
@@ -26,7 +26,7 @@ struct Triggers {
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Draft {
-    slug: String,
+    pub(super) slug: String,
     title: String,
     triggers: Triggers,
     #[serde(default = "priority")]
@@ -47,6 +47,7 @@ pub(crate) enum Command {
     Upsert(Draft),
     Verify(String),
     Disable(String),
+    Enable(String),
     Seed,
 }
 
@@ -62,6 +63,56 @@ struct Playbook {
     enabled: bool,
     version: i64,
     bot_id: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct PlaybookView {
+    slug: String,
+    title: String,
+    triggers: Triggers,
+    priority: i64,
+    body_md: String,
+    verified_at_ms: i64,
+    stale_after_d: i64,
+    stale: bool,
+    enabled: bool,
+    version: i64,
+    bot_id: String,
+    is_fleet: bool,
+}
+
+impl PlaybookView {
+    fn from_row(row: Playbook, now: i64) -> rusqlite::Result<Self> {
+        let triggers = serde_json::from_str(&row.triggers_json).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(error))
+        })?;
+        let stale = row.stale(now);
+        Ok(Self {
+            slug: row.slug,
+            title: row.title,
+            triggers,
+            priority: row.priority,
+            body_md: row.body_md,
+            verified_at_ms: row.verified_at_ms,
+            stale_after_d: row.stale_after_d,
+            stale,
+            enabled: row.enabled,
+            version: row.version,
+            is_fleet: row.bot_id == "*",
+            bot_id: row.bot_id,
+        })
+    }
+}
+
+pub(super) fn list_views(db: &Connection, bot: &str, now: i64) -> rusqlite::Result<Vec<PlaybookView>> {
+    let mut list = rows(db, bot, true)?;
+    list.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.slug.cmp(&b.slug)));
+    list.into_iter().map(|row| PlaybookView::from_row(row, now)).collect()
+}
+
+pub(super) fn view(ctx: &Ctx<'_>, bot: &str, slug: &str) -> rusqlite::Result<Option<PlaybookView>> {
+    rows(ctx.db, bot, false)?.into_iter().find(|row| row.slug == slug)
+        .map(|row| PlaybookView::from_row(row, ctx.now)).transpose()
 }
 
 impl Playbook {
@@ -120,22 +171,43 @@ fn patterns(triggers: &Triggers) -> Result<Vec<Regex>, regex::Error> {
         .build()).collect()
 }
 
-fn validate(draft: &Draft) -> Result<(), String> {
+fn validate(draft: &Draft, person: bool) -> Result<(), String> {
     if !valid_slug(&draft.slug) || draft.title.trim().is_empty() || draft.title.len() > 160
         || draft.title.chars().any(char::is_control) || !(1..=365).contains(&draft.stale_after_d)
         || !(0..=100).contains(&draft.priority) {
         return Err("Use a lowercase slug, a one-line title, priority 0–100 and freshness 1–365 days.".into());
     }
-    if draft.body_md.len() > MAX_BODY || draft.body_md.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
-        return Err("Use Markdown up to 3 KiB.".into());
+    if draft.body_md.trim().is_empty() || draft.body_md.len() > MAX_BODY
+        || draft.body_md.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(format!("Use nonempty Markdown up to {} KiB.", MAX_BODY / 1024));
     }
-    let sections = draft.body_md.split_inclusive('\n').filter(|line| line.starts_with("## ")).map(str::trim_end);
+    let triggers = draft.triggers.keywords.iter()
+        .chain(&draft.triggers.regex).chain(&draft.triggers.error_codes);
+    if triggers.clone().count() > 24 || triggers.clone().any(|s| s.trim().is_empty() || s.len() > 160) {
+        return Err("Supply up to 24 nonempty triggers of up to 160 bytes each.".into());
+    }
+    if triggers.map(String::as_str).chain([draft.title.as_str(), draft.body_md.as_str(), draft.slug.as_str()])
+        .any(|value| crate::secret_mask::mask(value) != value)
+    {
+        return Err("Remove secrets from the playbook. Use credential reference names.".into());
+    }
+    let _ = compiled(&serde_json::to_string(&draft.triggers).expect("triggers serialize"))
+        .ok_or("Invalid playbook regular expression.")?;
+    if !person {
+        validate_headings(&draft.body_md)?;
+    }
+    Ok(())
+}
+
+fn validate_headings(markdown: &str) -> Result<(), String> {
+    let sections = markdown.split_inclusive('\n').filter(|line| line.starts_with("## ")).map(str::trim_end);
     if !sections.eq(HEADINGS) {
         return Err(format!("Use these headings in order:\n{}", HEADINGS.join("\n")));
     }
-    let mut remaining = draft.body_md.trim_start();
+    let mut remaining = markdown.trim_start();
     for (i, header) in HEADINGS.iter().enumerate() {
-        let Some(body) = remaining.strip_prefix(header).and_then(|part| part.strip_prefix('\n')) else {
+        let Some(body) = remaining.strip_prefix(header).and_then(|part| part.strip_prefix("\r\n").or_else(|| part.strip_prefix('\n'))) else {
             return Err("Start the body with the required sections.".into());
         };
         let end = HEADINGS.get(i + 1).and_then(|next| body.find(&format!("\n{next}"))).map_or(body.len(), |at| at + 1);
@@ -148,13 +220,6 @@ fn validate(draft: &Draft) -> Result<(), String> {
         }
         remaining = &body[end..];
     }
-    let count = draft.triggers.keywords.len() + draft.triggers.regex.len() + draft.triggers.error_codes.len();
-    if !(1..=24).contains(&count) || draft.triggers.keywords.iter().chain(&draft.triggers.regex)
-        .chain(&draft.triggers.error_codes).any(|s| s.trim().is_empty() || s.len() > 160) {
-        return Err("Supply 1–24 nonempty triggers of up to 160 bytes each.".into());
-    }
-    let _ = compiled(&serde_json::to_string(&draft.triggers).expect("triggers serialize"))
-        .ok_or("Invalid playbook regular expression.")?;
     Ok(())
 }
 
@@ -222,17 +287,46 @@ pub(crate) fn stale_status(db: &Connection, bot: &str, now: i64) -> rusqlite::Re
     }).collect::<Vec<_>>().join("\n"))
 }
 
-fn save(db: &Connection, bot: &str, draft: &Draft, seed: bool) -> rusqlite::Result<()> {
-    let conflict = if seed { "DO NOTHING" } else {
+fn save(db: &Connection, bot: &str, draft: &Draft, seed: bool, reenable: bool) -> rusqlite::Result<()> {
+    let conflict = if seed {
+        "DO NOTHING"
+    } else {
         "DO UPDATE SET title=excluded.title,triggers_json=excluded.triggers_json,priority=excluded.priority,
-         body_md=excluded.body_md,verified_at_ms=0,stale_after_d=excluded.stale_after_d,enabled=1,version=version+1"
+         body_md=excluded.body_md,verified_at_ms=0,stale_after_d=excluded.stale_after_d,
+         enabled=(enabled OR ?8),version=version+1"
     };
-    db.execute(&format!(
+    let sql = format!(
         "INSERT INTO bot_playbooks(bot_id,slug,title,triggers_json,priority,body_md,verified_at_ms,stale_after_d)
          VALUES (?1,?2,?3,?4,?5,?6,0,?7) ON CONFLICT(bot_id,slug) {conflict}"
-    ), params![bot, draft.slug, draft.title, serde_json::to_string(&draft.triggers).expect("triggers serialize"),
-               draft.priority, draft.body_md, draft.stale_after_d])?;
+    );
+    let triggers = serde_json::to_string(&draft.triggers).expect("triggers serialize");
+    let values = params![bot, draft.slug, draft.title, triggers, draft.priority, draft.body_md, draft.stale_after_d, reenable];
+    db.execute(&sql, &values[..if seed { 7 } else { 8 }])?;
     Ok(())
+}
+
+pub(super) fn upsert(
+    db: &Connection, bot_id: &str, draft: &Draft, person: bool,
+) -> rusqlite::Result<Result<(), String>> {
+    if let Err(error) = validate(draft, person) {
+        return Ok(Err(error));
+    }
+    save(db, bot_id, draft, false, !person)?;
+    Ok(Ok(()))
+}
+
+pub(super) fn verify(db: &Connection, bot_id: &str, slug: &str, now: i64) -> rusqlite::Result<bool> {
+    Ok(db.execute(
+        "UPDATE bot_playbooks SET verified_at_ms=?3 WHERE bot_id=?1 AND slug=?2",
+        params![bot_id, slug, now],
+    )? != 0)
+}
+
+pub(super) fn set_enabled(db: &Connection, bot_id: &str, slug: &str, enabled: bool) -> rusqlite::Result<bool> {
+    Ok(db.execute(
+        "UPDATE bot_playbooks SET enabled=?3 WHERE bot_id=?1 AND slug=?2",
+        params![bot_id, slug, enabled],
+    )? != 0)
 }
 
 pub(super) fn command(ctx: &Ctx<'_>, actor: Option<&Bot>, scope: &str, command: Command) -> rusqlite::Result<Result<String, String>> {
@@ -252,29 +346,23 @@ pub(super) fn command(ctx: &Ctx<'_>, actor: Option<&Bot>, scope: &str, command: 
             result.map(|row| serde_json::to_string_pretty(&row).expect("playbook serializes"))
                 .ok_or_else(|| "No playbook with that slug.".into())
         }
-        Command::Upsert(draft) => match validate(&draft) {
-            Ok(()) => {
-                save(ctx.db, scope, &draft, false)?;
-                Ok(format!("Saved {}. Verify it after a successful run.", draft.slug))
-            }
-            Err(error) => Err(error),
-        },
-        Command::Verify(ref slug) | Command::Disable(ref slug) => {
-            let sql = if matches!(command, Command::Verify(_)) {
-                "UPDATE bot_playbooks SET verified_at_ms=?3 WHERE bot_id=?1 AND slug=?2 AND enabled"
-            } else {
-                "UPDATE bot_playbooks SET enabled=0 WHERE bot_id=?1 AND slug=?2 AND ?3 IS NOT NULL"
+        Command::Upsert(draft) => upsert(ctx.db, scope, &draft, actor.is_none())?
+            .map(|()| format!("Saved {}. Verify it after a successful run.", draft.slug)),
+        Command::Verify(ref slug) | Command::Disable(ref slug) | Command::Enable(ref slug) => {
+            let updated = match command {
+                Command::Verify(_) => verify(ctx.db, scope, slug, ctx.now)?,
+                _ => set_enabled(ctx.db, scope, slug, matches!(command, Command::Enable(_)))?,
             };
-            if ctx.db.execute(sql, params![scope, slug, ctx.now])? == 0 {
-                Err("No eligible playbook with that slug in this scope.".into())
-            } else {
+            if updated {
                 Ok(format!("Updated {slug}."))
+            } else {
+                Err("No playbook with that slug in this scope.".into())
             }
         }
         Command::Seed => {
             for draft in seeds() {
-                if let Err(error) = validate(&draft) { return Ok(Err(error)); }
-                save(ctx.db, scope, &draft, true)?;
+                if let Err(error) = validate(&draft, false) { return Ok(Err(error)); }
+                save(ctx.db, scope, &draft, true, false)?;
             }
             Ok("Seeded three playbooks. Verify each after a successful run.".into())
         }
@@ -348,13 +436,37 @@ mod tests {
         write(&history, |ctx| {
             let draft = seeds().into_iter().find(|draft| draft.slug == "runstage-render-clip").unwrap();
             let task = "RunStage director";
-            save(ctx.db, "*", &draft, false)?;
+            save(ctx.db, "*", &draft, false, true)?;
             assert!(!match_at(ctx.db, &bot.id, task, &[], ctx.now)?.is_empty());
-            save(ctx.db, &bot.id, &draft, false)?;
+            save(ctx.db, &bot.id, &draft, false, true)?;
             command(ctx, Some(&bot), &bot.id, Command::Disable(draft.slug.clone()))?.unwrap();
             assert!(match_at(ctx.db, &bot.id, task, &[], ctx.now)?.is_empty());
             assert!(stale_status(ctx.db, &bot.id, ctx.now)?.is_empty());
             assert!(!match_at(ctx.db, "jarvis-id", task, &[], ctx.now)?.is_empty());
+            command(ctx, Some(&bot), &bot.id, Command::Enable(draft.slug.clone()))?.unwrap();
+            assert!(!match_at(ctx.db, &bot.id, task, &[], ctx.now)?.is_empty());
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn person_can_save_freeform_markdown_and_bots_are_scope_checked() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "RunStage"]);
+        let bot = testing::bot(&history, "RunStage");
+        write(&history, |ctx| {
+            let mut draft = seeds().into_iter().next().unwrap();
+            draft.body_md = format!("Use Chrome profile Work and Vault key RunStage Login.\r\n{}", "x".repeat(2 * 1024));
+            assert!(validate(&draft, true).is_ok());
+            assert!(validate(&draft, false).is_err());
+            upsert(ctx.db, &bot.id, &draft, true)?.unwrap();
+            let matched = match_at(ctx.db, &bot.id, "render a clip", &[], ctx.now)?;
+            assert!(matched.contains(&draft.body_md));
+            assert!(matched.len() <= MAX_INJECTION);
+            for scope in ["*", "jarvis-id"] {
+                assert!(command(ctx, Some(&bot), scope, Command::Disable(draft.slug.clone()))?.is_err());
+            }
+            draft.body_md = "   ".into();
+            assert!(validate(&draft, true).is_err());
             Ok(())
         }).unwrap();
     }
