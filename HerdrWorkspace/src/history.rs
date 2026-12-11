@@ -1206,7 +1206,7 @@ impl History {
 
     fn expire_stale_person_pending_at(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
         const EXPIRED: &str = "(state = 'pending' AND created_at_ms <= ?1)
-            OR (state = 'delivering' AND claimed_at_ms <= ?2)";
+            OR (state = 'delivering' AND COALESCE(claimed_at_ms, created_at_ms) <= ?2)";
         let waiting_cutoff = now_ms.saturating_sub(Self::PERSON_PENDING_TTL_MS);
         let delivery_cutoff = now_ms.saturating_sub(Self::PERSON_DELIVERING_TTL_MS);
         if !db.prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM person_pending WHERE {EXPIRED})"))?
@@ -2672,6 +2672,29 @@ mod tests {
             .query_row("SELECT state FROM journal WHERE id = ?1", [task], |r| r.get(0))
             .unwrap();
         assert_eq!(state, "unconfirmed");
+    }
+
+    #[test]
+    fn person_pending_legacy_delivery_expires_from_creation_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let agent: Terminal =
+            serde_json::from_value(serde_json::json!({"state":"live","address":"t1","created_ms":10}))
+                .unwrap();
+        let (task, _) = history.start_task("core", &agent, "Queued msg", None, false, &[]).unwrap();
+        let id = history
+            .enqueue_person_pending(Some("comms-id"), "core", &agent, task, "Queued msg")
+            .unwrap();
+        let db = history.db().unwrap();
+        let created_at_ms = now();
+        db.execute(
+            "UPDATE person_pending SET state = 'delivering', created_at_ms = ?2 WHERE id = ?1",
+            params![id, created_at_ms],
+        )
+        .unwrap();
+        let deadline = created_at_ms + History::PERSON_DELIVERING_TTL_MS;
+        assert_eq!(History::expire_stale_person_pending_at(&db, deadline - 1).unwrap(), 0);
+        assert_eq!(History::expire_stale_person_pending_at(&db, deadline).unwrap(), 1);
     }
 
     #[test]
