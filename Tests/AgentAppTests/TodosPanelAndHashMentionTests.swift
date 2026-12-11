@@ -512,13 +512,17 @@ import Testing
             liveChecklists: [],
             todos: [
                 FleetBotTodo(
+                    id: 211, botID: botAID, botName: "Jarvis", title: "Zombie helper",
+                    status: "failed", source: "helper", helperName: "zombie",
+                    createdMs: nowMs - 1000, updatedMs: nowMs
+                ),
+                FleetBotTodo(
                     id: 4,
                     botID: botAID,
                     botName: "Jarvis",
                     title: "Shipped earlier today",
                     status: "done",
-                    source: "helper",
-                    helperName: "done-helper",
+                    source: "bot",
                     createdMs: nowMs - 7_200_000,
                     updatedMs: nowMs - 3_600_000,
                     completedMs: nowMs - 3_600_000
@@ -540,8 +544,7 @@ import Testing
                     botName: "Jarvis",
                     title: "Smooth chat scroll",
                     status: "in_progress",
-                    source: "helper",
-                    helperName: "smooth-scroll",
+                    source: "bot",
                     createdMs: nowMs - 120_000,
                     updatedMs: nowMs - 120_000
                 ),
@@ -551,8 +554,7 @@ import Testing
                     botName: "Jarvis",
                     title: "Independent review branch",
                     status: "in_review",
-                    source: "helper",
-                    helperName: "review-branch",
+                    source: "bot",
                     detail: "Awaiting review",
                     createdMs: nowMs - 240_000,
                     updatedMs: nowMs - 90_000
@@ -563,8 +565,7 @@ import Testing
                     botName: "Jarvis",
                     title: "Nightly test runner",
                     status: "failed",
-                    source: "helper",
-                    helperName: "nightly-tests",
+                    source: "bot",
                     detail: "Timed out after 30m without answering",
                     createdMs: nowMs - 1_900_000,
                     updatedMs: nowMs - 60_000
@@ -572,21 +573,21 @@ import Testing
             ]
         )
 
+        #expect(store.fleetTodosByServer[fixture.server.id]?.openBadgeCount == 5)
         store.inspectorTodosScope = .currentBot
         try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 300), fixture: fixture, size: .init(width: 300, height: 640)) { host in
             let text = try await mountedText(host)
             // 4 open items (failed + in_review + in_progress + queued); done is collapsed, handoff excluded.
+            #expect(!text.contains("Zombie helper"))
+            #expect(!text.contains("#helper-zombie"))
             #expect(text.contains("1 failed"))
             #expect(text.contains("4 open"))
             #expect(text.contains("Add todo"))
             #expect(text.contains("Failed / Needs Attention"))
             #expect(text.contains("Timed out after 30m without answering"))
-            #expect(text.contains("#helper-nightly-tests"))
             #expect(text.contains("In Review"))
             #expect(text.contains("Awaiting review"))
-            #expect(text.contains("#helper-review-branch"))
             #expect(text.contains("In Progress"))
-            #expect(text.contains("#helper-smooth-scroll"))
             #expect(text.contains("Queued"))
             #expect(text.contains("ETA ~10m"))
             #expect(text.contains("Completed today (1)"))
@@ -666,6 +667,66 @@ import Testing
         #expect(todoMatches.map(\.token) == ["#todo-51"])
         #expect(TodoMention.complete("Check #smooth", with: items[2]) == "Check #helper-smooth-chat-scroll (Active helper task) ")
         #expect(TodoMention.complete("Prioritize #todo-51", with: items[3]) == "Prioritize #todo-51 (Queued deploy) ")
+    }
+
+    @Test func todoMutationRefreshCannotBeOverwrittenByAnOlderPoll() async throws {
+        final class PollCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+
+            func next() -> Int {
+                lock.withLock {
+                    count += 1
+                    return count
+                }
+            }
+        }
+
+        let counter = PollCounter()
+        let fixture = ServerFixture { request in
+            guard request.url?.path == "/api/fleet/todos" else { return (404, [:]) }
+            if counter.next() == 1 {
+                return (200, MockHTTPProtocol.Delayed(after: .seconds(1), status: 200, body: ["generated_ms": 10]))
+            }
+            return (200, ["generated_ms": 20])
+        }
+        let olderPoll = Task { await fixture.store.refreshFleetTodos(for: fixture.server) }
+        try await waitUntil(timeout: .seconds(5)) { fixture.paths.contains("/api/fleet/todos") }
+        let refreshed = await fixture.store.refreshFleetTodos(for: fixture.server, afterMutation: true)
+        let oldApplied = await olderPoll.value
+
+        #expect(refreshed)
+        #expect(!oldApplied)
+        #expect(fixture.store.fleetTodosByServer[fixture.server.id]?.generatedMs == 20)
+        #expect(fixture.store.fleetTodosInFlight.isEmpty)
+    }
+
+    @Test func renameTodoSendsTitleWithoutChangingTaskStatus() async throws {
+        let botID = UUID().uuidString.lowercased()
+        let todo = FleetBotTodo(id: 7, botID: botID, botName: "Jarvis", title: "OAuth", status: "failed",
+                               source: "bot", detail: "Waiting for access", createdMs: 1, updatedMs: 1)
+        let fixture = ServerFixture { request in
+            let row: [String: Any] = [
+                "id": 7, "bot_id": botID, "bot_name": "Jarvis", "title": "Google OAuth setup",
+                "status": "failed", "source": "bot", "detail": "Waiting for access",
+                "created_ms": 1, "updated_ms": 2,
+            ]
+            if request.httpMethod == "PATCH", request.url?.path == "/api/bots/\(botID)/todos/7",
+               let body = request.bodyData,
+               let patch = try? JSONSerialization.jsonObject(with: body) as? [String: String],
+               patch == ["title": "Google OAuth setup"] {
+                return (200, ["todo": row])
+            }
+            if request.url?.path == "/api/fleet/todos" {
+                return (200, ["todos": [row]])
+            }
+            return (400, [:])
+        }
+        try await fixture.store.renameTodo(todo, title: "Google OAuth setup", on: fixture.server)
+        let updated = try #require(fixture.store.fleetTodosByServer[fixture.server.id]?.trackedTodos.first)
+        #expect(updated.title == "Google OAuth setup")
+        #expect(updated.isFailed)
+        #expect(updated.detail == "Waiting for access")
     }
 
     @Test func storeCreateAndUpdateTodoCallBotTodoEndpointsAndRefreshSnapshot() async throws {

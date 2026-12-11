@@ -283,8 +283,35 @@ pub(crate) fn transition(
     Ok(Ok(one(db, bot_id, id)?))
 }
 
-/// Lists all open (`failed`, `in_review`, `in_progress`, `queued`) todos for `bot_id`, ordered by priority.
+pub(super) fn rename(
+    db: &Connection,
+    bot_id: &str,
+    id: i64,
+    title: &str,
+    now_ms: i64,
+) -> rusqlite::Result<Result<Option<BotTodo>, String>> {
+    let title = match validate_title(title) {
+        Ok(title) => title,
+        Err(why) => return Ok(Err(why)),
+    };
+    let changed = db.execute(
+        "UPDATE bot_todos SET title = ?3, updated_ms = ?4
+         WHERE id = ?1 AND bot = ?2 AND source IN ('user', 'bot')",
+        params![id, bot_id, title, now_ms],
+    )?;
+    Ok(Ok(if changed == 0 { None } else { one(db, bot_id, id)? }))
+}
+
+/// Includes internal helper records when testing lifecycle transitions.
+#[cfg(test)]
 pub(crate) fn open_for_bot(db: &Connection, bot_id: &str) -> rusqlite::Result<Vec<BotTodo>> {
+    open(db, bot_id, true, 200)
+}
+
+/// Public queues exclude helper bookkeeping before applying their row limit, including legacy rows.
+pub(super) fn open(
+    db: &Connection, bot_id: &str, include_helpers: bool, limit: i64,
+) -> rusqlite::Result<Vec<BotTodo>> {
     db.prepare_cached(
         "SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
                 t.helper_launch, t.helper_name, t.eta, t.detail,
@@ -292,6 +319,7 @@ pub(crate) fn open_for_bot(db: &Connection, bot_id: &str) -> rusqlite::Result<Ve
          FROM bot_todos t
          JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
          WHERE t.bot = ?1
+           AND (?2 OR t.source IN ('user', 'bot'))
            AND t.status IN ('failed', 'in_review', 'in_progress', 'queued')
          ORDER BY
            CASE t.status
@@ -303,9 +331,9 @@ pub(crate) fn open_for_bot(db: &Connection, bot_id: &str) -> rusqlite::Result<Ve
            END ASC,
            CASE WHEN t.status = 'queued' THEN t.created_ms ELSE -t.updated_ms END ASC,
            t.id ASC
-         LIMIT 200",
+         LIMIT ?3",
     )?
-    .query_map([bot_id], read_todo)?
+    .query_map(params![bot_id, include_helpers, limit], read_todo)?
     .collect()
 }
 
@@ -321,7 +349,8 @@ pub(crate) fn collect_fleet(db: &Connection, now_ms: i64) -> rusqlite::Result<Ve
                     t.created_ms, t.updated_ms, t.completed_ms
              FROM bot_todos t
              JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
-             WHERE t.status IN ('failed', 'in_review', 'in_progress', 'queued')
+             WHERE t.source IN ('user', 'bot')
+               AND t.status IN ('failed', 'in_review', 'in_progress', 'queued')
          ),
          recent_done AS (
              SELECT t.id, t.bot, b.name AS bot_name, t.title, t.status, t.source,
@@ -333,7 +362,8 @@ pub(crate) fn collect_fleet(db: &Connection, now_ms: i64) -> rusqlite::Result<Ve
                     ) AS rn
              FROM bot_todos t
              JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
-             WHERE t.status = 'done'
+             WHERE t.source IN ('user', 'bot')
+               AND t.status = 'done'
                AND coalesce(t.completed_ms, t.updated_ms) >= ?1
          )
          SELECT id, bot, bot_name, title, status, source,
@@ -365,19 +395,16 @@ pub(crate) fn collect_fleet(db: &Connection, now_ms: i64) -> rusqlite::Result<Ve
     .collect()
 }
 
-/// Formats open (`failed`, `in_progress`, `queued`) todos for `swarmhub-herdr bot todo list`.
+/// Formats open user and bot tasks for the CLI and MCP.
 pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> {
-    let items = open_for_bot(db, &bot.id)?;
+    let items = open(db, &bot.id, false, 201)?;
     if items.is_empty() {
         return Ok("No open todos.".into());
     }
     let mut lines = Vec::with_capacity(items.len());
-    for item in items {
+    for item in items.iter().take(200) {
         let mut parts = vec![format!("#todo-{} [{}]", item.id, item.status)];
-        if let Some(helper) = &item.helper_name {
-            parts.push(format!("(#helper-{helper})"));
-        }
-        parts.push(item.title);
+        parts.push(item.title.clone());
         if let Some(eta) = &item.eta {
             parts.push(format!("[ETA {eta}]"));
         }
@@ -385,6 +412,9 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
             parts.push(format!("— {detail}"));
         }
         lines.push(parts.join(" "));
+    }
+    if items.len() > 200 {
+        lines.push("Only the first 200 open todos are shown.".into());
     }
     Ok(lines.join("\n"))
 }
@@ -939,15 +969,15 @@ mod tests {
             // A subsequent clean reply check won't silently overwrite failed state.
             assert!(!on_helper_replied(&db, "helper-fail", "Late reply", 6000).unwrap());
 
-            let fleet = collect_fleet(&db, 7000).unwrap();
-            assert_eq!(fleet.len(), 2);
-            // Failed ranks ahead of done!
-            assert_eq!(fleet[0].status, "failed");
-            assert_eq!(fleet[0].helper_name.as_deref(), Some("fix-fail"));
-            assert_eq!(fleet[0].detail.as_deref(), Some("Timed out after 30m without answering"));
-            assert_eq!(fleet[1].status, "done");
-            assert_eq!(fleet[1].helper_name.as_deref(), Some("fix-ok"));
-            assert!(fleet[1].completed_ms.is_some());
+            assert!(collect_fleet(&db, 7000).unwrap().is_empty());
+            let failed = open_for_bot(&db, "alpha").unwrap().pop().unwrap();
+            assert_eq!(failed.status, "failed");
+            assert_eq!(failed.detail.as_deref(), Some("Timed out after 30m without answering"));
+            let completed: Option<i64> = db.query_row(
+                "SELECT completed_ms FROM bot_todos WHERE helper_launch = 11 AND status = 'done'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert!(completed.is_some());
         }
     }
 

@@ -472,6 +472,22 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             note: optional_str(args, "note"),
         },
         "promise_list" => cli::Ask::Promises,
+        "todo_add" => cli::Ask::TodoAdd {
+            title: required_str(args, "title")?.to_owned(),
+            eta: optional_str(args, "eta"),
+            active: match args.get("active") {
+                None => false,
+                Some(value) => value.as_bool().ok_or("Argument `active` must be a boolean.")?,
+            },
+        },
+        "todo_list" => cli::Ask::TodoList,
+        "todo_start" => cli::Ask::TodoStart { id: required_id(args, "id")? },
+        "todo_done" => cli::Ask::TodoDone { id: required_id(args, "id")? },
+        "todo_fail" => cli::Ask::TodoFail {
+            id: required_id(args, "id")?,
+            reason: required_str(args, "reason")?.to_owned(),
+        },
+        "todo_dismiss" => cli::Ask::TodoDismiss { id: required_id(args, "id")? },
         "goal_status" => cli::Ask::GoalStatus,
         "mission_status" => cli::Ask::MissionStatus,
         "mission_board" => cli::Ask::MissionBoard,
@@ -749,6 +765,66 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
 
 fn tool_definitions() -> Value {
     let mut tools = json!([
+        {
+            "name": "todo_add",
+            "description": "Track a persistent task. Set active when work has started.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"title": {"type": "string"}, "eta": {"type": "string"}, "active": {"type": "boolean"}},
+                "required": ["title"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "todo_list",
+            "description": "List your open persistent tasks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "todo_start",
+            "description": "Mark a task in progress.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "integer", "minimum": 1}},
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "todo_done",
+            "description": "Mark a task done after verifying the result end to end.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "integer", "minimum": 1}},
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "todo_fail",
+            "description": "Record a failed task with a reason.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "integer", "minimum": 1}, "reason": {"type": "string"}},
+                "required": ["id", "reason"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "todo_dismiss",
+            "description": "Dismiss a task that no longer needs attention.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "integer", "minimum": 1}},
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
         {
             "name": "bot_list",
             "description": "List peers on this server with their live (sleeping) state, open asks and hand-offs.",
@@ -1474,7 +1550,8 @@ mod tests {
             assert!(request("initialize")["result"]["serverInfo"].is_object());
             assert_eq!(request("ping")["result"], json!({}));
             let tools = request("tools/list");
-            assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), if key == Some("launch-key") { 69 } else { 0 });
+            let expected = if has_launch_key(key) { tool_definitions().as_array().unwrap().len() } else { 0 };
+            assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), expected);
             if key != Some("launch-key") {
                 assert_eq!(request("tools/call")["result"]["isError"], true);
             }
@@ -1516,7 +1593,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 69);
+        assert_eq!(tools.len(), 75);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "gcal_calendars",
@@ -1609,6 +1686,45 @@ mod tests {
             assert!(parse_tool_call(name,&forged).is_err());
         }
         assert!(parse_tool_call("note_approve",&json!({"project":1,"proposal":1})).is_err());
+    }
+
+    #[test]
+    fn mcp_todos_dispatch_the_same_asks_as_the_cli() {
+        use cli::Ask::*;
+        let cases = [
+            ("todo_add", json!({"title":" Ship ", "eta":"10m", "active":true}),
+             TodoAdd { title: "Ship".into(), eta: Some("10m".into()), active: true }),
+            ("todo_add", json!({"title":"Queue"}),
+             TodoAdd { title: "Queue".into(), eta: None, active: false }),
+            ("todo_list", json!({}), TodoList),
+            ("todo_start", json!({"id":8}), TodoStart { id: 8 }),
+            ("todo_done", json!({"id":8}), TodoDone { id: 8 }),
+            ("todo_fail", json!({"id":8,"reason":"Blocked"}), TodoFail { id: 8, reason: "Blocked".into() }),
+            ("todo_dismiss", json!({"id":8}), TodoDismiss { id: 8 }),
+        ];
+        for (name, arguments, ask) in cases {
+            assert!(tool_definitions().as_array().unwrap().iter().any(|tool| {
+                tool["name"] == name && tool["inputSchema"]["additionalProperties"] == false
+            }));
+            let reply = handle_message(
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
+                true,
+                &|action| {
+                    let Action::Bot(actual) = action else { panic!("expected bot action") };
+                    assert_eq!(actual, ask);
+                    Ok("dispatched".into())
+                },
+            ).unwrap();
+            assert_eq!(reply["result"]["content"][0]["text"], "dispatched");
+        }
+        for (name, args) in [
+            ("todo_add", json!({"title":" "})),
+            ("todo_add", json!({"title":"Task", "active":"true"})),
+            ("todo_done", json!({"id":0})),
+            ("todo_fail", json!({"id":8})),
+        ] {
+            assert!(parse_tool_call(name, &args).is_err());
+        }
     }
 
     #[test]

@@ -201,18 +201,20 @@ pub(crate) fn stage_handoff(
         return Ok(None);
     };
     const STAGED_MAX_BYTES: usize = 6 * 1024;
-    let full = match super::memory::compact_for_launch(db, bot).map_err(StoreError::from)? {
-        Some(mem) if mem.len() + 2 + text.len() <= STAGED_MAX_BYTES => format!("{mem}\n\n{text}"),
-        Some(mem) => {
-            let budget = STAGED_MAX_BYTES.saturating_sub(mem.len() + 2);
-            if budget >= 512 {
-                format!("{mem}\n\n{}", clip_bytes(&text, budget))
-            } else {
-                text
-            }
+    let memory = super::memory::compact_for_launch(db, bot).map_err(StoreError::from)?;
+    let mut full = String::new();
+    for section in [memory, Some(text)].into_iter().flatten() {
+        if section.is_empty() {
+            continue;
         }
-        None => text,
-    };
+        let separator = if full.is_empty() { "" } else { "\n\n" };
+        let budget = STAGED_MAX_BYTES.saturating_sub(full.len() + separator.len());
+        if budget < 3 {
+            break;
+        }
+        full.push_str(separator);
+        full.push_str(&clip_bytes(&section, budget));
+    }
     let file = crate::groups::Upload {
         name: "conversation-so-far.md".into(),
         data: full.into_bytes().into(),
@@ -343,6 +345,7 @@ pub(super) fn sanitize_task(raw: &str, bot_instructions: &str) -> String {
         if trimmed == crate::command_reviewer::OPERATIONAL_APPROVAL.trim()
             || trimmed.starts_with(RELEASE_NOTE_LEAD)
             || trimmed.starts_with("[Bot Memory:")
+            || trimmed.starts_with(super::notes::TODO_LEAD)
             || trimmed.starts_with("SwarmHub team commands: use swarmhub-herdr bot list to find peers,")
             || trimmed.starts_with("Page drafts for review: For release notes or Pages awaiting review,")
         {
@@ -359,7 +362,7 @@ pub(super) fn sanitize_task(raw: &str, bot_instructions: &str) -> String {
     kept.join("\n\n")
 }
 
-fn clip_bytes(text: &str, max_bytes: usize) -> String {
+pub(super) fn clip_bytes(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }

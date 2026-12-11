@@ -542,6 +542,14 @@ struct HerdrClient: Sendable {
         if let eta = eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty {
             body["eta"] = eta
         }
+        return try await patchTodo(botID: botID, todoID: todoID, body: body)
+    }
+
+    func renameTodo(botID: String, todoID: Int, title: String) async throws -> FleetBotTodo {
+        try await patchTodo(botID: botID, todoID: todoID, body: ["title": title])
+    }
+
+    private func patchTodo(botID: String, todoID: Int, body: [String: Any]) async throws -> FleetBotTodo {
         let encoded = try JSONSerialization.data(withJSONObject: body)
         let (data, statusCode) = try await raw(request("/api/bots/\(botID)/todos/\(todoID)", method: "PATCH", body: encoded))
         guard (200..<300).contains(statusCode) else { throw Self.failure(status: statusCode, body: data) }

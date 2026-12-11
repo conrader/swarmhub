@@ -22,8 +22,13 @@ struct FleetTodosView: View {
     @State private var filter: FleetTodoFilter = .all
     @State private var loading = false
     @State private var loadedOnce = false
-    @State private var unsupportedServers: Set<String> = []
-    @State private var serverErrors: [String: String] = [:]
+    private var unsupportedServers: Set<String> {
+        store.fleetTodosUnsupported.intersection(servers.map(\.id))
+    }
+
+    private var serverErrors: [String: String] {
+        store.fleetTodosErrors.filter { entry in servers.contains { $0.id == entry.key } }
+    }
     @State private var closingPromises: Set<String> = []
     @State private var actionError: String?
 
@@ -579,27 +584,10 @@ struct FleetTodosView: View {
         loading = true
         defer { loading = false; loadedOnce = true }
 
-        var nextUnsupported: Set<String> = []
-        var nextErrors: [String: String] = [:]
-
         for server in servers {
             guard !Task.isCancelled else { return }
-            do {
-                let client = try store.herdrClient(for: server)
-                let response = try await client.fleetTodos()
-                guard !Task.isCancelled else { return }
-                store.fleetTodosByServer[server.id] = response
-            } catch HerdrClient.Failure.http(404, _) {
-                nextUnsupported.insert(server.id)
-                store.fleetTodosByServer.removeValue(forKey: server.id)
-            } catch is CancellationError {
-                return
-            } catch {
-                nextErrors[server.id] = error.localizedDescription
-            }
+            _ = await store.refreshFleetTodos(for: server)
         }
-        unsupportedServers = nextUnsupported
-        serverErrors = nextErrors
     }
 
     private func markPromiseDone(_ promise: FleetPromiseTodo, on server: HerdrServer) async {
@@ -609,9 +597,7 @@ struct FleetTodosView: View {
         actionError = nil
         defer { closingPromises.remove(key) }
         do {
-            let client = try store.herdrClient(for: server)
-            try await client.closePromise(botID: promise.botID, promiseID: promise.id, state: "done")
-            await refresh()
+            try await store.closePromise(promise, on: server)
         } catch {
             actionError = error.localizedDescription
         }

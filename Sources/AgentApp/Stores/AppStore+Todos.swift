@@ -24,19 +24,25 @@ struct PendingComposerInsertion: Equatable, Sendable {
 extension AppStore {
     /// Refreshes `/api/fleet/todos` for `server` and stores the snapshot in `fleetTodosByServer`.
     @discardableResult
-    func refreshFleetTodos(for server: HerdrServer) async -> Bool {
-        guard !fleetTodosInFlight.contains(server.id) else { return false }
-        fleetTodosInFlight.insert(server.id)
-        defer { fleetTodosInFlight.remove(server.id) }
+    func refreshFleetTodos(for server: HerdrServer, afterMutation: Bool = false) async -> Bool {
+        guard afterMutation || fleetTodosInFlight[server.id] == nil else { return false }
+        let requestID = UUID()
+        fleetTodosInFlight[server.id] = requestID
+        defer {
+            if fleetTodosInFlight[server.id] == requestID {
+                fleetTodosInFlight.removeValue(forKey: server.id)
+            }
+        }
         do {
             let client = try herdrClient(for: server)
             let response = try await client.fleetTodos()
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled, fleetTodosInFlight[server.id] == requestID else { return false }
             fleetTodosByServer[server.id] = response
             fleetTodosUnsupported.remove(server.id)
             fleetTodosErrors.removeValue(forKey: server.id)
             return true
         } catch HerdrClient.Failure.http(404, _) {
+            guard !Task.isCancelled, fleetTodosInFlight[server.id] == requestID else { return false }
             fleetTodosUnsupported.insert(server.id)
             fleetTodosByServer.removeValue(forKey: server.id)
             fleetTodosErrors.removeValue(forKey: server.id)
@@ -44,6 +50,7 @@ extension AppStore {
         } catch is CancellationError {
             return false
         } catch {
+            guard !Task.isCancelled, fleetTodosInFlight[server.id] == requestID else { return false }
             fleetTodosErrors[server.id] = error.localizedDescription
             UIClickDiagnostics.shared.recordUIError(
                 domain: "fleet_todos",
@@ -59,7 +66,7 @@ extension AppStore {
     func closePromise(_ promise: FleetPromiseTodo, on server: HerdrServer) async throws {
         let client = try herdrClient(for: server)
         try await client.closePromise(botID: promise.botID, promiseID: promise.id, state: "done")
-        _ = await refreshFleetTodos(for: server)
+        _ = await refreshFleetTodos(for: server, afterMutation: true)
     }
 
     /// Creates a queued (or in_progress) todo for `botID` on `server` with zero LLM tokens and refreshes the snapshot.
@@ -73,7 +80,7 @@ extension AppStore {
     ) async throws -> FleetBotTodo {
         let client = try herdrClient(for: server)
         let created = try await client.createTodo(botID: botID, title: title, status: status, eta: eta)
-        _ = await refreshFleetTodos(for: server)
+        _ = await refreshFleetTodos(for: server, afterMutation: true)
         return created
     }
 
@@ -94,8 +101,14 @@ extension AppStore {
             detail: detail,
             eta: eta
         )
-        _ = await refreshFleetTodos(for: server)
+        _ = await refreshFleetTodos(for: server, afterMutation: true)
         return updated
+    }
+
+    func renameTodo(_ todo: FleetBotTodo, title: String, on server: HerdrServer) async throws {
+        let client = try herdrClient(for: server)
+        _ = try await client.renameTodo(botID: todo.botID, todoID: todo.id, title: title)
+        _ = await refreshFleetTodos(for: server, afterMutation: true)
     }
 
     /// Inserts a todo `#` mention into `conversationID`'s composer and requests keyboard focus.

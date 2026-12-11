@@ -969,7 +969,8 @@ struct NewTodo {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchTodo {
-    status: String,
+    status: Option<String>,
+    title: Option<String>,
     #[serde(default)]
     detail: Option<String>,
     #[serde(default)]
@@ -978,7 +979,7 @@ struct PatchTodo {
 
 async fn bot_todos(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
     answered((|| {
-        let found = for_bot(&w, &id, |ctx, bot| super::todos::open_for_bot(ctx.db, &bot.id))?;
+        let found = for_bot(&w, &id, |ctx, bot| super::todos::open(ctx.db, &bot.id, false, 200))?;
         Ok(Json(json!({"todos": found})).into_response())
     })())
 }
@@ -1014,19 +1015,19 @@ async fn update_todo(
     answered((|| {
         let patch: PatchTodo = body(
             &bytes,
-            "Send status (queued, in_progress, in_review, done, failed, or dismissed), and optionally detail and eta.",
+            "Send a title to rename the todo, or a status with optional detail and eta.",
         )?;
-        let updated = for_bot(&w, &id, |ctx, bot| {
-            super::todos::transition(
-                ctx.db,
-                &bot.id,
-                todo,
-                &patch.status,
-                patch.detail.as_deref(),
-                patch.eta.as_deref(),
-                ctx.now,
-            )
-        })?
+        let updated = match (patch.status.as_deref(), patch.title.as_deref()) {
+            (Some(status), None) => for_bot(&w, &id, |ctx, bot| {
+                super::todos::transition(
+                    ctx.db, &bot.id, todo, status, patch.detail.as_deref(), patch.eta.as_deref(), ctx.now,
+                )
+            })?,
+            (None, Some(title)) if patch.detail.is_none() && patch.eta.is_none() => {
+                for_bot(&w, &id, |ctx, bot| super::todos::rename(ctx.db, &bot.id, todo, title, ctx.now))?
+            }
+            _ => return Err(invalid("Send a title to rename the todo, or a status with optional detail and eta.")),
+        }
         .map_err(|why| invalid(&why))?
         .ok_or_else(|| {
             refusal(
@@ -1872,6 +1873,19 @@ mod tests {
         assert_eq!(fleet_json["todos"][0]["id"], todo_id);
         assert_eq!(fleet_json["todos"][0]["status"], "failed");
 
+        let renamed = client
+            .patch(format!("{base}/api/bots/{bot_id}/todos/{todo_id}"))
+            .bearer_auth(&token)
+            .header("Origin", &origin)
+            .header("Content-Type", "application/json")
+            .body(json!({"title":"Finish OAuth setup"}).to_string())
+            .send().await.unwrap();
+        assert_eq!(renamed.status(), StatusCode::OK);
+        let renamed = json_of(renamed).await;
+        assert_eq!(renamed["todo"]["title"], "Finish OAuth setup");
+        assert_eq!(renamed["todo"]["status"], "failed");
+        assert_eq!(renamed["todo"]["detail"], fleet_json["todos"][0]["detail"]);
+
         // PATCH to done sets completed_ms, and PATCH unknown id returns 404.
         let done_resp = client
             .patch(format!("{base}/api/bots/{bot_id}/todos/{todo_id}"))
@@ -1925,6 +1939,14 @@ mod tests {
             token: String::new(),
         };
 
+        w.history.db().unwrap().execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<205)
+             INSERT INTO bot_todos (bot, title, source, status, created_ms, updated_ms)
+             SELECT 'jarvis-id', 'Stale helper: ' || i, 'helper',
+                CASE WHEN i % 2 = 0 THEN 'failed' ELSE 'in_review' END, 1, 1 FROM n",
+            [],
+        ).unwrap();
+
         let added = crate::bots::answer(
             &w,
             Ok("core".into()),
@@ -1944,6 +1966,9 @@ mod tests {
             .await
             .unwrap();
         assert!(listed.contains(&added) && listed.contains("[queued]") && listed.contains("[ETA ~5m]"), "{listed}");
+
+        assert_eq!(listed.lines().count(), 1);
+        assert!(listed.contains("Verify release checksum"));
 
         let started = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoStart { id })
             .await

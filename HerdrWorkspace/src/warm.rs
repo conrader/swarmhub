@@ -583,6 +583,7 @@ async fn send_prompt(
     record: Option<i64>,
     wait: Wait,
 ) -> Result<Delivery, Failure> {
+    let prompt = crate::bots::with_live_todos(&w.history, agent.display_name(), prompt);
     if let Some(role) = crate::bot_agent_settings::delivery(w, agent, None, None)? {
         let crate::person_profile::Prompt { text, shown } =
             crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
@@ -691,6 +692,7 @@ pub(crate) async fn send_completion(
     } else {
         prompt
     };
+    let prompt = crate::bots::with_live_todos(&w.history, agent.display_name(), prompt);
     let crate::person_profile::Prompt { text: prompt, shown } =
         crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
     let probe = crate::antigravity_agent::Dispatch::begin(&w.history, agent, Some(record), &prompt);

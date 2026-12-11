@@ -2359,6 +2359,10 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             text = candidate;
         }
     }
+    let with_todos = super::with_live_todos(&w.history, &bot.agent_name, text.clone());
+    if with_todos != text && warm::task_fits(&w.history, &key, &with_todos).unwrap_or(false) {
+        text = with_todos;
+    }
     let Ok((record, _)) = w
         .history
         .start_task(&hello.core.id, &agent, &text, None, false, &[])

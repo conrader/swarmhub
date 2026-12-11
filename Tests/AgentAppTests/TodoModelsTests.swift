@@ -328,7 +328,7 @@ import Testing
     #expect(response.todos[3].eta == "~10m")
     #expect(response.todos[4].isDone)
     #expect(!response.todos[4].isOpen)
-    // openBadgeCount includes failed + in_review + in_progress + queued (4), excluding done!
-    #expect(response.openBadgeCount == 4)
+    #expect(response.trackedTodos.map(\.id) == [13, 14])
+    #expect(response.openBadgeCount == 1)
     #expect(!response.isEmpty)
 }

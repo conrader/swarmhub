@@ -883,6 +883,28 @@ pub(crate) fn launch_dynamic_note(
     Ok((!note.is_empty()).then_some(note))
 }
 
+/// Adds the current Todo queue to a later turn when the message has space.
+pub(crate) fn with_live_todos(history: &crate::history::History, agent: &str, task: String) -> String {
+    if task.contains(notes::TODO_LEAD) {
+        return task;
+    }
+    let todo_context = || -> Result<String, StoreError> {
+        let db = history.db()?;
+        let Some(bot) = of_agent(&db, agent)? else {
+            return Ok(String::new());
+        };
+        Ok(notes::todo_context(&db, &bot.id)?)
+    };
+    let Ok(todos) = todo_context() else {
+        return task;
+    };
+    if todos.is_empty() {
+        return task;
+    }
+    let combined = notes::append_dynamic(&task, &todos);
+    if crate::core::validate_task(&combined).is_ok() { combined } else { task }
+}
+
 /// The person changed how much a bot asks. Its running agent read the earlier notes, so it is told with its
 /// next task: the change does not start a turn of its own.
 pub(crate) fn autonomy_changed(

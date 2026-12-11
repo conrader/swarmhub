@@ -83,6 +83,23 @@ async fn awake_below_context_limit_keeps_session() {
 }
 
 #[tokio::test]
+async fn rotation_handoff_shows_the_current_todo_queue() {
+    let f = Fixture::new(100_000, "idle", history::now() - rotation::POST_REPLY_GRACE_MS);
+    f.rotate().await;
+    let db = f.w.history.db().unwrap();
+    // Work can change between the rotation and the next launch.
+    let task = crate::bots::todos::create(&db, "infra-id", "Finish OAuth setup", "queued", "user", None, history::now())
+        .unwrap().unwrap();
+    crate::bots::todos::create(&db, "infra-id", "Old helper", "in_progress", "helper", None, history::now())
+        .unwrap().unwrap();
+    let (dir, _) = rotation::stage_handoff(&db, "infra-id", f.tmp.path()).unwrap().unwrap();
+    let text = std::fs::read_to_string(dir.path().join("1-conversation-so-far.md")).unwrap();
+    assert!(text.contains(&format!("#todo-{} [queued] Finish OAuth setup", task.id)));
+    assert!(text.contains("Fixture first task"));
+    assert!(!text.contains("Old helper"));
+}
+
+#[tokio::test]
 async fn idle_at_context_limit_rotates_once_with_handoff() {
     let f = Fixture::new(100_000, "idle", history::now() - rotation::POST_REPLY_GRACE_MS);
     f.rotate().await;

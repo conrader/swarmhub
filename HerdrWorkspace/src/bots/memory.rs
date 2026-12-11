@@ -2,6 +2,7 @@
 //!
 //! Fast, read-only SQLite aggregation (zero Core RPCs, zero tool calls) combining:
 //! - Active mission & recent mission notes (`bot_missions`, `bot_mission_log`)
+//! - Open user and bot tasks (`bot_todos`)
 //! - Live & recently finished helpers (`helpers`, `journal`)
 //! - Open hand-offs / asks & pending choice/draft cards (`bot_messages`, `bot_cards`)
 //! - Recent key facts & `bot_history` / exchange highlights (`bot_history`, `fleet_notes`, `journal`)
@@ -64,6 +65,8 @@ pub(crate) struct PendingCard {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct Sections {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub open_todos: String,
     pub mission: Option<MissionSummary>,
     pub helpers: Vec<HelperSummary>,
     pub handoffs: Vec<OpenHandoff>,
@@ -74,7 +77,8 @@ pub(crate) struct Sections {
 
 impl Sections {
     pub(crate) fn is_empty(&self) -> bool {
-        self.mission.is_none()
+        self.open_todos.is_empty()
+            && self.mission.is_none()
             && self.helpers.is_empty()
             && self.handoffs.is_empty()
             && self.cards.is_empty()
@@ -134,6 +138,7 @@ pub(crate) fn build_with_cap(
     let history = load_history_highlights(db, &bot.id, &bot.agent_name)?;
 
     let sections = Sections {
+        open_todos: super::notes::todo_context(db, &bot.id)?,
         mission,
         helpers,
         handoffs,
@@ -449,6 +454,10 @@ fn render(bot_name: &str, sections: &Sections, cap: usize) -> (String, bool) {
 
     let mut rendered_sections: Vec<String> = Vec::new();
     let mut truncated = false;
+
+    if !sections.open_todos.is_empty() {
+        rendered_sections.push(format!("{}\n\n", sections.open_todos));
+    }
 
     if let Some(m) = &sections.mission {
         let mut buf = format!("## Mission ({}, cycle {})\n", m.state, m.cycle);

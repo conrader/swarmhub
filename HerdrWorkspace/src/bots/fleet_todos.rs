@@ -419,7 +419,7 @@ mod tests {
         let active = crate::bots::todos::create(&db, "alpha", "Active task", "in_progress", "bot", None, now_ms - 4_000)
             .unwrap()
             .unwrap();
-        let fail = crate::bots::todos::create(&db, "alpha", "Failed task", "in_progress", "helper", None, now_ms - 3_000)
+        let fail = crate::bots::todos::create(&db, "alpha", "Failed task", "in_progress", "bot", None, now_ms - 3_000)
             .unwrap()
             .unwrap();
         crate::bots::todos::transition(&db, "alpha", fail.id, "failed", Some("Timed out after 30m"), None, now_ms - 2_000)

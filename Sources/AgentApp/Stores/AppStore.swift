@@ -63,7 +63,7 @@ import AppKit
         get { herdrPolling.todos.byServer }
         set { herdrPolling.setFleetTodos(newValue) }
     }
-    var fleetTodosInFlight: Set<String> = []
+    var fleetTodosInFlight: [String: UUID] = [:]
     @Published var fleetTodosUnsupported: Set<String> = []
     @Published var fleetTodosErrors: [String: String] = [:]
 

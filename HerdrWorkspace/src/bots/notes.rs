@@ -204,7 +204,7 @@ pub(crate) fn standing(
     }
     note.push_str(&format!(
         "- Record promises via MCP `promise_record` or `{cmd} promise add --by 30m \"WHAT\"`; close: `{cmd} promise done ID`.\n\
-         - Park deferrable/quota-delayed work: `{cmd} bot todo add [--eta \"10m\"] \"TITLE\"` (`list|start|done|fail|dismiss`); offer \"Add to Todo list for later\" when it can wait."
+         - Use Todo as your persistent task tracker. Record multi-step, blocked, waiting-on-person, and deferred user tasks with `todo_add` or `{cmd} bot todo add [--eta \"10m\"] \"TITLE\"`. Check `todo_list` to resume existing work without duplicating it. Mark the task `todo_start` when you begin, keep unfinished tasks tracked across turns and rotations, and use `todo_done` only after verifying the requested outcome end to end. Use `todo_fail` to record a failure with its reason and `todo_dismiss` when a task no longer needs attention."
     ));
     if fleet_configured {
         note.push_str(&format!("\n- Queue fixture jobs with `{cmd} bot job submit KEY -`. Record reviews and reserve fixes with `bot job review -`. Escalate at the limit.\n- Recover completions with `bot completion inbox [JOB:ATTEMPT]`. Acknowledge with `bot completion ack JOB:ATTEMPT` and reuse its key.\n- File a park with `{cmd} bot park file ID -`."));
@@ -289,6 +289,31 @@ pub(crate) fn dynamic_context(
     } else {
         format!("{DYNAMIC_LEAD}\n{}", lines.join("\n"))
     }
+}
+
+pub(crate) const TODO_LEAD: &str = "Open persistent Todos";
+
+pub(crate) fn todo_context(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<String> {
+    const SHOWN: usize = 6;
+    let items = super::todos::open(db, bot, false, SHOWN as i64 + 1)?;
+    if items.is_empty() {
+        return Ok(String::new());
+    }
+    let mut text = format!("{TODO_LEAD} (use `todo_list` for the queue):");
+    for todo in items.iter().take(SHOWN) {
+        let short = |value: &str, budget: usize| {
+            let single = value.split_whitespace().collect::<Vec<_>>().join(" ");
+            super::rotation::clip_bytes(&single, budget)
+        };
+        text.push_str(&format!("\n- #todo-{} [{}] {}", todo.id, todo.status, short(&todo.title, 100)));
+        if let Some(detail) = &todo.detail {
+            text.push_str(&format!(" — {}", short(detail, 60)));
+        }
+    }
+    if items.len() > SHOWN {
+        text.push_str("\n- More open tasks are available via `todo_list`.");
+    }
+    Ok(crate::secret_mask::mask(&text))
 }
 
 /// Appends volatile Turn-1 context at the tail of a task while preserving any trailing
@@ -603,6 +628,35 @@ mod tests {
     use crate::bots::testing;
 
     #[test]
+    fn todo_notes_show_only_current_bots_open_tracked_work_and_bound_the_context() {
+        let (_dir, history) = super::super::testing::journal(&["Infra", "Other"]);
+        let db = history.db().unwrap();
+        let create = |bot, text, state, source| {
+            super::super::todos::create(&db, bot, text, state, source, None, 1000)
+                .unwrap().unwrap()
+        };
+        let active = create("infra-id", "Finish OAuth setup", "in_progress", "bot");
+        create("other-id", "Other bot task", "queued", "user");
+        let done = create("infra-id", "Already completed", "queued", "user");
+        super::super::todos::transition(&db, "infra-id", done.id, "done", None, None, 1001)
+            .unwrap().unwrap().unwrap();
+        create("infra-id", "Old helper task", "in_progress", "helper");
+        let long_title = "🚀".repeat(90);
+        for _ in 0..8 {
+            create("infra-id", &long_title, "queued", "user");
+        }
+        let text = todo_context(&db, "infra-id").unwrap();
+        assert!(text.contains(&format!("#todo-{} [in_progress] Finish OAuth setup", active.id)));
+        assert!(text.contains("More open tasks"));
+        assert!(!text.contains("Other bot task"));
+        assert!(!text.contains("Already completed"));
+        assert!(!text.contains("Old helper task"));
+        assert!(text.len() < 1200);
+        let memory = super::super::memory::compact_for_launch(&db, "infra-id").unwrap().unwrap();
+        assert!(memory.contains(&text));
+    }
+
+    #[test]
     fn full_mode_snapshot_requires_a_decision_before_irreversible_unique_data_loss() {
         use crate::bot_agent_settings::HardBrake;
 
@@ -703,7 +757,9 @@ mod tests {
             "swarmhub-herdr checkin in 30m",
             "swarmhub-herdr promise add --by 30m",
             "swarmhub-herdr bot todo add [--eta \"10m\"] \"TITLE\"",
-            "Add to Todo list for later",
+            "persistent task tracker",
+            "multi-step, blocked, waiting-on-person, and deferred user tasks",
+            "use `todo_done` only after verifying the requested outcome end to end",
             "swarmhub-herdr bot job submit KEY -",
             "bot completion inbox",
             "swarmhub-herdr bot park file ID -",

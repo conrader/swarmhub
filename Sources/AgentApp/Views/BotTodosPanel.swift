@@ -79,6 +79,8 @@ private struct InspectorTodosContent: View {
     @State private var draftTitle = ""
     @State private var draftETA = ""
     @State private var addingTodo = false
+    @State private var todoToRename: ScopedItem<FleetBotTodo>?
+    @State private var renameTitle = ""
 
     private var scope: InspectorTodosScope { store.inspectorTodosScope }
 
@@ -121,8 +123,13 @@ private struct InspectorTodosContent: View {
 
     private var scopedBotTodos: [ScopedItem<FleetBotTodo>] {
         let raw = activeServers.flatMap { server in
-            (store.fleetTodosByServer[server.id]?.todos ?? [])
-                .filter { scope == .allFleet || matchesTarget(botID: $0.botID, botName: $0.botName) }
+            (store.fleetTodosByServer[server.id]?.trackedTodos ?? [])
+                .filter { todo in
+                    scope == .allFleet || targetBots.contains {
+                        $0.backend == .herdr && store.herdrServer(for: $0).id == server.id
+                            && store.todoMatchesBot($0, botID: todo.botID, botName: todo.botName)
+                    }
+                }
                 .map { ScopedItem(server: server, item: $0) }
         }
         return raw.sorted { lhs, rhs in
@@ -355,7 +362,7 @@ private struct InspectorTodosContent: View {
             }
 
             if !buckets.hasOpenQueue {
-                emptyState
+                if errorNotice == nil, unsupportedNotice == nil { emptyState }
             } else {
                 // 1. Failed / Needs Attention (sticky until resolved or dismissed)
                 if !buckets.failed.isEmpty {
@@ -424,11 +431,25 @@ private struct InspectorTodosContent: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("inspector.todos")
+        .alert("Rename todo", isPresented: Binding(
+            get: { todoToRename != nil },
+            set: { if !$0 { todoToRename = nil } }
+        ), presenting: todoToRename) { scoped in
+            TextField("Title", text: $renameTitle)
+            Button("Save") {
+                let title = renameTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                Task { await renameTodo(scoped, title: title) }
+            }
+            .disabled(renameTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            EmptyView()
+        }
         .task(id: refreshTaskID) {
             guard store.launchWorkEnabled else { return }
             while !Task.isCancelled {
                 await refresh()
-                try? await Task.sleep(for: .seconds(15))
+                try? await Task.sleep(for: .seconds(5))
             }
         }
     }
@@ -687,6 +708,16 @@ private struct InspectorTodosContent: View {
                             .controlSize(.mini)
                             .frame(width: 18, height: 18)
                     } else {
+                        if !todo.isInProgress {
+                            inlineActionButton(
+                                symbol: "play",
+                                tint: .accentColor,
+                                help: "Start task",
+                                accessibilityLabel: "Start \(todo.title)"
+                            ) {
+                                Task { await transitionTodo(todo, to: "in_progress", on: server) }
+                            }
+                        }
                         inlineActionButton(
                             symbol: "checkmark",
                             tint: AppColor.good,
@@ -738,6 +769,13 @@ private struct InspectorTodosContent: View {
                         .foregroundStyle(AppColor.failure.opacity(0.8))
                 }
             }
+        }
+        .contextMenu {
+            Button("Rename todo") {
+                renameTitle = todo.title
+                todoToRename = ScopedItem(server: server, item: todo)
+            }
+            .disabled(isBusy)
         }
         .inspectorCard(padding: 9)
         .overlay {
@@ -1157,6 +1195,17 @@ private struct InspectorTodosContent: View {
         defer { updatingTodos.remove(key) }
         do {
             try await store.updateTodo(todo, status: status, on: server)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func renameTodo(_ scoped: ScopedItem<FleetBotTodo>, title: String) async {
+        guard !title.isEmpty, updatingTodos.insert(scoped.id).inserted else { return }
+        actionError = nil
+        defer { updatingTodos.remove(scoped.id) }
+        do {
+            try await store.renameTodo(scoped.item, title: title, on: scoped.server)
         } catch {
             actionError = error.localizedDescription
         }
