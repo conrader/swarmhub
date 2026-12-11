@@ -171,6 +171,10 @@ struct PooledInfoPanel: View {
             }
             if bot.backend == .herdr {
                 Divider()
+                if !bot.isReadOnlyArchive {
+                    BotPlaybooksPanel(store: store, bot: bot)
+                    Divider()
+                }
                 BotUsageOverview(bot: bot)
                 HerdrBotProjectsSection(bot: bot, quietWhenEmpty: true)
                 HerdrOverviewSection(bot: bot)

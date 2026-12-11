@@ -536,6 +536,58 @@ struct HerdrClient: Sendable {
         return try JSONDecoder().decode(FleetTodosResponse.self, from: data.isEmpty ? Data("{}".utf8) : data)
     }
 
+    private struct PlaybooksEnvelope: Decodable { let playbooks: [BotPlaybook] }
+    private struct PlaybookEnvelope: Decodable { let playbook: BotPlaybook }
+    private struct VerifyPlaybookBody: Encodable { let fleet: Bool }
+    private struct EnablePlaybookBody: Encodable { let enabled: Bool; let fleet: Bool }
+
+    func listPlaybooks(botID: String) async throws -> [BotPlaybook] {
+        let envelope: PlaybooksEnvelope = try await playbookResponse(playbookPath(botID: botID))
+        return envelope.playbooks
+    }
+
+    func upsertPlaybook(botID: String, draft: BotPlaybookDraft) async throws -> BotPlaybook {
+        let envelope: PlaybookEnvelope = try await playbookResponse(
+            playbookPath(botID: botID), method: "POST", body: JSONEncoder().encode(draft)
+        )
+        return envelope.playbook
+    }
+
+    func verifyPlaybook(botID: String, slug: String, isFleet: Bool = false) async throws -> BotPlaybook {
+        let body = VerifyPlaybookBody(fleet: isFleet)
+        let envelope: PlaybookEnvelope = try await playbookResponse(
+            playbookPath(botID: botID, slug: slug) + "/verify", method: "POST", body: JSONEncoder().encode(body)
+        )
+        return envelope.playbook
+    }
+
+    func setPlaybookEnabled(botID: String, slug: String, enabled: Bool, isFleet: Bool = false) async throws -> BotPlaybook {
+        let body = EnablePlaybookBody(enabled: enabled, fleet: isFleet)
+        let envelope: PlaybookEnvelope = try await playbookResponse(
+            playbookPath(botID: botID, slug: slug), method: "PATCH", body: JSONEncoder().encode(body)
+        )
+        return envelope.playbook
+    }
+
+    private func playbookPath(botID: String, slug: String? = nil) throws -> String {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_~")
+        guard !botID.isEmpty, let bot = botID.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            throw Failure.invalidURL
+        }
+        let base = "/api/bots/\(bot)/playbooks"
+        guard let slug else { return base }
+        guard !slug.isEmpty, let key = slug.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            throw Failure.invalidURL
+        }
+        return base + "/" + key
+    }
+
+    private func playbookResponse<T: Decodable>(_ path: String, method: String = "GET", body: Data? = nil) async throws -> T {
+        let (data, status) = try await raw(request(path, method: method, body: body))
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
     /// Closes an open promise for a bot (`POST /api/bots/{bot_id}/promises/{id}/close`).
     func closePromise(botID: String, promiseID: Int, state: String = "done") async throws {
         let _: TeamOK = try await post("/api/bots/\(botID)/promises/\(promiseID)/close", ["state": state])
