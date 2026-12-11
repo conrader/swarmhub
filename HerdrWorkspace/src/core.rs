@@ -1325,6 +1325,61 @@ impl Core {
         .await
     }
 
+    /// Deliver only Escape. The generic interrupt may select a different stop key.
+    pub(crate) async fn escape_antigravity(&self, agent: &Terminal) -> Result<(), Failure> {
+        if !crate::antigravity_agent::working(agent) {
+            return Err(Failure::Input("Expected a working Antigravity terminal."));
+        }
+        self.rpc::<serde::de::IgnoredAny>(
+            "terminal.keys",
+            json!({"terminal":agent.address,"keys":["esc"]}),
+            5,
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// agy can return the interrupted turn's queued steer to its idle composer.
+    pub(crate) async fn clear_interrupted_antigravity_steer(&self, agent: &Terminal, steer: &str) {
+        let _ = self
+            .rpc::<serde::de::IgnoredAny>(
+                "terminal.wait",
+                json!({"terminal":agent.address,"timeout":2}),
+                3,
+                false,
+            )
+            .await;
+        let Some(current) = self.live_same_launch(agent).await else {
+            return;
+        };
+        if !current.is_ready_after_antigravity_interrupt(agent) {
+            return;
+        }
+        let Ok(screen) = self.read_screen(&current).await else {
+            return;
+        };
+        if !screen.is_complete()
+            || !crate::antigravity_agent::composer_contains_only(&screen.text, steer)
+        {
+            return;
+        }
+        // The task gate covers both key writes. Recheck after reading the screen.
+        let Some(latest) = self.live_same_launch(&current).await else {
+            return;
+        };
+        if latest.is_ready_after_antigravity_interrupt(agent) {
+            let _ = self
+                .rpc::<serde::de::IgnoredAny>(
+                    "terminal.keys",
+                    json!({"terminal":latest.address,"keys":["ctrl+u"]}),
+                    5,
+                    true,
+                )
+                .await;
+        }
+    }
+
     pub async fn interrupt(&self, agent: &Terminal) -> Result<String, Failure> {
         #[derive(Deserialize)]
         struct Outcome {
@@ -1561,6 +1616,13 @@ impl Terminal {
         self.reported || self.status.is_some()
     }
 
+    fn is_ready_after_antigravity_interrupt(&self, before: &Self) -> bool {
+        self.turn() == before.turn().saturating_add(1)
+            && self.status.as_ref().is_some_and(|s| {
+                s.app == "antigravity" && matches!(s.state.as_str(), "idle" | "done")
+            })
+    }
+
     pub(crate) fn turn(&self) -> u64 {
         self.turn
     }
@@ -1775,6 +1837,59 @@ mod tests {
             methods.push("terminal.keys");
         }
         json!({"generation":1,"version":"fixture","core":{"id":"core"},"methods":methods})
+    }
+
+    #[tokio::test]
+    async fn antigravity_escape_keeps_cleanup_bound_to_the_same_launch_and_next_turn() {
+        let agy = |state, turn| {
+            let mut agent = terminal(state, turn);
+            agent["status"]["app"] = json!("antigravity");
+            agent["labels"][LAUNCH_LABEL] = json!("same-launch");
+            agent
+        };
+        let steer = "[From SwarmHub] Human waiting. Wrap up this turn now.";
+        for (next_turn, other_draft, expected_keys) in [
+            (8, "", vec!["esc", "ctrl+u"]),
+            (8, " my own draft", vec!["esc"]),
+            (9, "", vec!["esc"]),
+        ] {
+            let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+            let idle = agy("idle", next_turn);
+            let server = tokio::spawn(async move {
+                let mut keys = Vec::new();
+                while let Some(stream) = connections.recv().await {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let call: Value = serde_json::from_str(&line).unwrap();
+                    let result = match call["method"].as_str().unwrap() {
+                        "terminal.keys" => {
+                            keys.push(call["params"]["keys"][0].as_str().unwrap().to_owned());
+                            Value::Null
+                        }
+                        "terminal.wait" => Value::Null,
+                        "terminal.get" => idle.clone(),
+                        "terminal.read" => json!({
+                            "text": format!("────────\n> {steer}{other_draft}\n────────"),
+                            "complete": true,
+                        }),
+                        other => panic!("unexpected Core method: {other}"),
+                    };
+                    let reply = json!({"jsonrpc":"2.0","id":1,"result":result});
+                    stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+                keys
+            });
+            let core = Core(PathBuf::new());
+            CONNECTIONS.scope(connect, async {
+                let agent = serde_json::from_value(agy("working", 7)).unwrap();
+                core.escape_antigravity(&agent).await.unwrap();
+                core.clear_interrupted_antigravity_steer(&agent, steer).await;
+                let other = serde_json::from_value(terminal("working", 7)).unwrap();
+                assert!(core.escape_antigravity(&other).await.is_err());
+            }).await;
+            assert_eq!(server.await.unwrap(), expected_keys);
+        }
     }
 
     #[tokio::test]

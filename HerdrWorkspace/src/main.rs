@@ -2686,12 +2686,18 @@ async fn send_message(
                 let w_preempt = w.clone();
                 let core_id = hello.core.id.clone();
                 tokio::spawn(async move {
-                    let _ = bots::turn_guard::preempt_background_turn_if_working(
-                        &w_preempt,
-                        &core_id,
-                        &agent,
-                    )
-                    .await;
+                    if let Some(bot_id) = bot_id.filter(|_| antigravity_agent::working(&agent)) {
+                        bots::turn_guard::preempt_antigravity_background_turn(
+                            &w_preempt, &core_id, &bot_id, &agent,
+                        ).await;
+                    } else {
+                        let _ = bots::turn_guard::preempt_background_turn_if_working(
+                            &w_preempt,
+                            &core_id,
+                            &agent,
+                        )
+                        .await;
+                    }
                 });
             }
             bots::desk::kick();

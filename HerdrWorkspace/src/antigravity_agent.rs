@@ -136,6 +136,36 @@ pub fn launch() -> Result<(), Error> {
     Err(cmd.exec().into())
 }
 
+pub(crate) fn working(agent: &crate::core::Terminal) -> bool {
+    agent.require_live().is_ok()
+        && agent.status.as_ref().is_some_and(|s| {
+            s.app == "antigravity" && matches!(s.state.as_str(), "working" | "running")
+        })
+}
+
+/// Match the complete bordered composer so clearing a stranded steer preserves any other draft.
+pub(crate) fn composer_contains_only(screen: &str, message: &str) -> bool {
+    use crate::core::{is_composer_footer, is_horizontal_rule};
+    let mut bottom = screen.lines().rev().map(str::trim).skip_while(|line| {
+        line.is_empty() || (!is_horizontal_rule(line) && is_composer_footer(line))
+    });
+    if !bottom.next().is_some_and(is_horizontal_rule) {
+        return false;
+    }
+    let mut draft = Vec::new();
+    for line in bottom {
+        if is_horizontal_rule(line) {
+            let text = draft.iter().rev().copied().collect::<Vec<&str>>().join("");
+            return text.strip_prefix('>').is_some_and(|text| {
+                text.split_whitespace().collect::<String>()
+                    == message.split_whitespace().collect::<String>()
+            });
+        }
+        draft.push(line);
+    }
+    false
+}
+
 pub(crate) fn artifact_footer(agent: &crate::core::Terminal) -> bool {
     agent.require_live().is_ok() && agent.status.as_ref().is_some_and(|s|
         s.state == "blocked" && s.app == "antigravity" && s.kind.as_deref() == Some("permission")
@@ -3747,6 +3777,19 @@ I started the dev server in the background.\n\
 ● [18:29:09] npm run dev ... running\n\
   esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
         assert!(!idle_with_background_tasks(active_checklist));
+    }
+
+    #[test]
+    fn stranded_steer_cleanup_requires_the_entire_composer() {
+        let steer = "[From SwarmHub] Human waiting. Wrap up this turn now.";
+        let screen = |input| format!("{steer}\n────────\n> {input}\n────────\n? for shortcuts");
+        assert!(super::composer_contains_only(&screen(steer), steer));
+        assert!(super::composer_contains_only(
+            &screen("[From SwarmHub] Human wai\n  ting. Wrap up this turn now."),
+            steer,
+        ));
+        assert!(!super::composer_contains_only(&screen(""), steer));
+        assert!(!super::composer_contains_only(&screen(&format!("{steer} More work")), steer));
     }
 
     #[test]

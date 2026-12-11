@@ -727,7 +727,21 @@ pub(crate) async fn tick_and_steer(
             observe_bot_turns(&db, core_id, agents, person_waiting_bots, home.as_deref()).ok()
         })
         .unwrap_or_default();
-    let steers = guard.tick(&observations, &w.drafts, crate::history::now());
+    let mut agy_preemptions = HashSet::new();
+    for obs in &observations {
+        if obs.person_waiting
+            && obs.turn_kind.is_background_outbox()
+            && let Some(agent) = agents.iter().find(|agent| {
+                agent.launch_key() == Some(obs.launch_key.as_str())
+                    && crate::antigravity_agent::working(agent)
+            })
+        {
+            agy_preemptions.insert(obs.launch_key.as_str());
+            preempt_antigravity_background_turn(w, core_id, &obs.bot_id, agent).await;
+        }
+    }
+    let mut steers = guard.tick(&observations, &w.drafts, crate::history::now());
+    steers.retain(|steer| !agy_preemptions.contains(steer.launch_key.as_str()));
     for steer in &steers {
         if let Some(terminal) = agents
             .iter()
@@ -749,6 +763,119 @@ pub(crate) async fn tick_and_steer(
         }
     }
     steers
+}
+
+const AGY_PREEMPT_GRACE: std::time::Duration = std::time::Duration::from_secs(12);
+const AGY_PREEMPT_STEER: &str = "[From SwarmHub] Human waiting. Wrap up this turn now.";
+
+/// Revalidate both the journal turn and the waiting human lane under the terminal task gate.
+fn interruptible_agy_turn(
+    db: &Connection,
+    core_id: &str,
+    bot_id: &str,
+    agent: &Terminal,
+) -> rusqlite::Result<Option<(i64, ActiveTurnKind)>> {
+    if !crate::antigravity_agent::working(agent) || agent.launch_key().is_none() {
+        return Ok(None);
+    }
+    if !History::has_person_pending_for_bot(db, bot_id)? {
+        return Ok(None);
+    }
+    let (id, _, kind) =
+        active_turn_kind(db, core_id, &agent.address, agent.created_ms, agent.launch_key())?;
+    if id <= 0 || !kind.is_background_outbox() {
+        return Ok(None);
+    }
+    let person_steered = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key=?1)",
+        [format!("person_steered:{id}")],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok((!person_steered).then_some((id, kind)))
+}
+
+fn claim_agy_preemption(db: &Connection, turn_id: i64) -> rusqlite::Result<bool> {
+    db.execute(
+        "INSERT OR IGNORE INTO bot_state(key, value) VALUES (?1, '1')",
+        [format!("agy_preempt:{turn_id}")],
+    )
+    .map(|changed| changed == 1)
+}
+
+pub(crate) async fn preempt_antigravity_background_turn(
+    w: &Workspace,
+    core_id: &str,
+    bot_id: &str,
+    agent: &Terminal,
+) {
+    let gate = crate::task_turn(w, &agent.address, agent.created_ms).await;
+    let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else {
+        return;
+    };
+    if current.launch_key() != agent.launch_key() || current.turn() != agent.turn() {
+        return;
+    }
+    let (turn_id, message) = {
+        let Ok(db) = w.history.db() else {
+            return;
+        };
+        let Ok(Some((turn_id, _))) = interruptible_agy_turn(&db, core_id, bot_id, &current) else {
+            return;
+        };
+        if !claim_agy_preemption(&db, turn_id).unwrap_or(false) {
+            return;
+        }
+        let message = (!is_turn_already_preempted(&db, turn_id)).then_some(AGY_PREEMPT_STEER);
+        (turn_id, message)
+    };
+    let deadline = tokio::time::Instant::now() + AGY_PREEMPT_GRACE;
+    if let Some(message) = message
+        && w.core.send_if_working(&current, message).await.is_ok()
+        && let Ok(db) = w.history.db()
+    {
+        mark_turn_preempted(&db, turn_id);
+    }
+    drop(gate);
+
+    let (w, core_id, bot_id) = (w.clone(), core_id.to_owned(), bot_id.to_owned());
+    tokio::spawn(async move {
+        tokio::time::sleep_until(deadline).await;
+        finish_agy_preemption(&w, &core_id, &bot_id, &current, turn_id, message).await;
+    });
+}
+
+async fn finish_agy_preemption(
+    w: &Workspace,
+    core_id: &str,
+    bot_id: &str,
+    original: &Terminal,
+    turn_id: i64,
+    message: Option<&str>,
+) {
+    let _gate = crate::task_turn(w, &original.address, original.created_ms).await;
+    if !w.core.identify().await.is_ok_and(|hello| {
+        hello.core.id == core_id && hello.supports("terminal.keys")
+    }) {
+        return;
+    }
+    let Ok(current) = w.core.agent(&original.address, original.created_ms).await else {
+        return;
+    };
+    if current.launch_key() != original.launch_key() || current.turn() != original.turn() {
+        return;
+    }
+    let still_waiting = w.history.db().is_ok_and(|db| {
+        matches!(interruptible_agy_turn(&db, core_id, bot_id, &current), Ok(Some((id, _))) if id == turn_id)
+    });
+    if still_waiting {
+        let escaped = w.core.escape_antigravity(&current).await;
+        if matches!(escaped, Ok(()) | Err(crate::core::Failure::Uncertain))
+            && let Some(message) = message
+        {
+            w.core.clear_interrupted_antigravity_steer(&current, message).await;
+        }
+        super::desk::kick();
+    }
 }
 
 /// Immediately injects a high-priority preemption steer via `core.send_if_working` when a human
@@ -1393,6 +1520,65 @@ mod tests {
         human_turn.turn_kind = ActiveTurnKind::Human;
         human_turn.person_waiting = true;
         assert!(guard.tick(&[human_turn], &drafts, now).is_empty());
+    }
+
+    #[test]
+    fn agy_interrupt_claim_requires_pending_human_and_background_turn() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let bot = crate::bots::testing::bot(&history, "Jarvis");
+        let db = history.db().unwrap();
+        let working = json!({
+            "address": "t1", "state": "live", "created_ms": 100,
+            "status": {"state": "working", "app": "antigravity"},
+            "labels": {"swarmhub.launch": MAIN_KEY}
+        });
+        let agent: Terminal = serde_json::from_value(working.clone()).unwrap();
+
+        // The pending row has a smaller ID so this fixture also runs before the queued-turn
+        // classification fix is integrated.
+        db.execute_batch(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+             VALUES (1,'core','t1',100,'{}','task','pending','Queued human',1000,'user'),
+                    (2,'core','t1',100,'{}','task','sent','Background',2000,NULL);",
+        ).unwrap();
+        db.execute(
+            "INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
+             VALUES (?1,'outcome','Background','typed',2,2000,9999999)",
+            [&bot.id],
+        ).unwrap();
+        assert_eq!(
+            interruptible_agy_turn(&db, "core", &bot.id, &agent).unwrap(),
+            None,
+        );
+        drop(db);
+        let pending = history
+            .enqueue_person_pending(Some(&bot.id), "core", &agent, 1, "Queued human")
+            .unwrap();
+        let db = history.db().unwrap();
+        let active = |agent: &Terminal| interruptible_agy_turn(&db, "core", &bot.id, agent).unwrap();
+
+        for (cause, kind) in [("outcome", ActiveTurnKind::HelperWakeup),
+                              ("checkin", ActiveTurnKind::Checkin),
+                              ("note", ActiveTurnKind::OtherBackground)] {
+            db.execute("UPDATE bot_outbox SET cause=?1 WHERE task=2", [cause]).unwrap();
+            assert_eq!(active(&agent), Some((2, kind)));
+        }
+        assert!(claim_agy_preemption(&db, 2).unwrap());
+        assert!(!claim_agy_preemption(&db, 2).unwrap());
+        assert!(claim_agy_preemption(&db, 3).unwrap());
+        for (app, state) in [("codex", "working"), ("antigravity", "idle"), ("antigravity", "blocked")] {
+            let mut other = working.clone();
+            other["status"] = json!({"app": app, "state": state});
+            assert_eq!(active(&serde_json::from_value(other).unwrap()), None);
+        }
+        db.execute("INSERT INTO bot_state(key,value) VALUES ('person_steered:2','1')", []).unwrap();
+        assert_eq!(active(&agent), None);
+        db.execute("DELETE FROM bot_state WHERE key='person_steered:2'", []).unwrap();
+        db.execute("UPDATE journal SET task_origin='user' WHERE id=2", []).unwrap();
+        assert_eq!(active(&agent), None);
+        db.execute("UPDATE journal SET task_origin=NULL WHERE id=2", []).unwrap();
+        db.execute("UPDATE person_pending SET state='delivered' WHERE id=?1", [pending]).unwrap();
+        assert_eq!(active(&agent), None);
     }
 
     #[tokio::test]
