@@ -1169,8 +1169,9 @@ impl History {
     /// Atomically claims a pending person message for delivery (`pending` -> `delivering`).
     pub(crate) fn claim_person_pending(db: &Connection, id: i64) -> rusqlite::Result<bool> {
         let changed = db.execute(
-            "UPDATE person_pending SET state = 'delivering' WHERE id = ?1 AND state = 'pending'",
-            [id],
+            "UPDATE person_pending SET state = 'delivering', claimed_at_ms = ?2
+             WHERE id = ?1 AND state = 'pending'",
+            params![id, now()],
         )?;
         Ok(changed == 1)
     }
@@ -1178,7 +1179,8 @@ impl History {
     /// Returns a claimed person message back to `pending` when the agent is still busy or unreachable.
     pub(crate) fn release_person_pending(db: &Connection, id: i64) -> rusqlite::Result<()> {
         db.execute(
-            "UPDATE person_pending SET state = 'pending' WHERE id = ?1 AND state = 'delivering'",
+            "UPDATE person_pending SET state = 'pending', claimed_at_ms = NULL
+             WHERE id = ?1 AND state = 'delivering'",
             [id],
         )?;
         Ok(())
@@ -1194,45 +1196,43 @@ impl History {
         Ok(())
     }
 
-    /// TTL (10 minutes) for queued `person_pending` rows so a permanently hung agent never starves
-    /// the bot's outbox forever.
-    pub(crate) const PERSON_PENDING_TTL_MS: i64 = 600_000;
+    // A queued message can outlive a long-running background turn without losing its priority.
+    const PERSON_PENDING_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
+    const PERSON_DELIVERING_TTL_MS: i64 = 10 * 60 * 1_000;
 
-    /// Expires `person_pending` rows older than `PERSON_PENDING_TTL_MS`, marking them `failed` and
-    /// settling their still-pending journal rows as `unconfirmed`.
     pub(crate) fn expire_stale_person_pending(db: &Connection) -> rusqlite::Result<usize> {
         Self::expire_stale_person_pending_at(db, now())
     }
 
-    pub(crate) fn expire_stale_person_pending_at(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
-        let cutoff = now_ms.saturating_sub(Self::PERSON_PENDING_TTL_MS);
-        let mut stmt = db.prepare_cached(
-            "SELECT id, task FROM person_pending
-             WHERE state IN ('pending', 'delivering') AND created_at_ms <= ?1",
-        )?;
-        let expired: Vec<(i64, i64)> = stmt
-            .query_map([cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        drop(stmt);
-        if expired.is_empty() {
+    fn expire_stale_person_pending_at(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+        const EXPIRED: &str = "(state = 'pending' AND created_at_ms <= ?1)
+            OR (state = 'delivering' AND claimed_at_ms <= ?2)";
+        let waiting_cutoff = now_ms.saturating_sub(Self::PERSON_PENDING_TTL_MS);
+        let delivery_cutoff = now_ms.saturating_sub(Self::PERSON_DELIVERING_TTL_MS);
+        if !db.prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM person_pending WHERE {EXPIRED})"))?
+            .query_row(params![waiting_cutoff, delivery_cutoff], |row| row.get::<_, bool>(0))?
+        {
             return Ok(0);
         }
-        let mut count = 0;
-        for (id, task) in expired {
-            let changed = db.execute(
-                "UPDATE person_pending SET state = 'failed', finished_ms = ?2, prompt = ''
-                 WHERE id = ?1 AND state IN ('pending', 'delivering')",
-                params![id, now_ms],
-            )?;
-            if changed == 1 {
-                count += 1;
-                let _ = db.execute(
-                    "UPDATE journal SET state = 'unconfirmed', detail = COALESCE(detail, ?2)
-                     WHERE id = ?1 AND state = 'pending'",
-                    params![task, "The queued message timed out waiting for the agent to finish its turn."],
-                );
-            }
-        }
+
+        // Recheck under the write lock so a concurrent claim or release uses the current state.
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        tx.prepare_cached(&format!(
+            "WITH expired AS (SELECT task, state FROM person_pending WHERE {EXPIRED})
+             UPDATE journal
+             SET state = CASE expired.state WHEN 'pending' THEN 'not_sent' ELSE 'unconfirmed' END,
+                 detail = CASE expired.state
+                     WHEN 'pending' THEN 'Timed out waiting in queue before reaching the bot.'
+                     ELSE 'Timed out before delivery to the bot could be confirmed.' END
+             FROM expired WHERE journal.id = expired.task AND journal.state = 'pending'"
+        ))?
+        .execute(params![waiting_cutoff, delivery_cutoff])?;
+        let count = tx.prepare_cached(&format!(
+            "UPDATE person_pending SET state = 'failed', finished_ms = ?3, prompt = ''
+             WHERE {EXPIRED}"
+        ))?
+        .execute(params![waiting_cutoff, delivery_cutoff, now_ms])?;
+        tx.commit()?;
         Ok(count)
     }
 }
@@ -1425,6 +1425,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-circuit-breaker.sql"),
         include_str!("migrate-circuit-breaker-incremental.sql"),
         include_str!("migrate-note-revision-supersession.sql"),
+        include_str!("migrate-person-queue-claim-time.sql"),
     ]
 }
 
@@ -2653,18 +2654,51 @@ mod tests {
             .enqueue_person_pending(Some("comms-id"), "core", &agent, task, "Queued msg")
             .unwrap();
         let db = history.db().unwrap();
+        assert!(History::claim_person_pending(&db, id).unwrap());
+        let claimed_at_ms: i64 = db
+            .query_row("SELECT claimed_at_ms FROM person_pending WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+        db.execute(
+            "UPDATE person_pending SET created_at_ms = ?2 WHERE id = ?1",
+            params![id, claimed_at_ms - History::PERSON_PENDING_TTL_MS + 1],
+        )
+        .unwrap();
+        let deadline = claimed_at_ms + History::PERSON_DELIVERING_TTL_MS;
+        assert_eq!(History::expire_stale_person_pending_at(&db, deadline - 1).unwrap(), 0);
+        assert!(History::has_person_pending_for_bot(&db, "comms-id").unwrap());
+        assert_eq!(History::expire_stale_person_pending_at(&db, deadline).unwrap(), 1);
+        assert!(!History::has_person_pending_for_bot(&db, "comms-id").unwrap());
+        let state: String = db
+            .query_row("SELECT state FROM journal WHERE id = ?1", [task], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "unconfirmed");
+    }
+
+    #[test]
+    fn person_pending_survives_long_turn_and_expires_as_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("workspace");
+        let history = History::open_at(&data).unwrap();
+        let agent: Terminal =
+            serde_json::from_value(serde_json::json!({"state":"live","address":"t1","created_ms":10}))
+                .unwrap();
+        let (task, _) = history.start_task("core", &agent, "Queued msg", None, false, &[]).unwrap();
+        let id = history
+            .enqueue_person_pending(Some("comms-id"), "core", &agent, task, "Queued msg")
+            .unwrap();
+        let db = history.db().unwrap();
         let created_at_ms: i64 = db
             .query_row("SELECT created_at_ms FROM person_pending WHERE id = ?1", [id], |r| r.get(0))
             .unwrap();
 
-        // Still fresh before 10 minutes.
+        // Keep the message queued and ahead of bot traffic through a long background turn.
         assert_eq!(
-            History::expire_stale_person_pending_at(&db, created_at_ms + History::PERSON_PENDING_TTL_MS - 1).unwrap(),
+            History::expire_stale_person_pending_at(&db, created_at_ms + 30 * 60 * 1_000).unwrap(),
             0
         );
         assert!(History::has_person_pending_for_bot(&db, "comms-id").unwrap());
 
-        // At 10 minutes, row expires: person_pending -> failed, journal -> unconfirmed, bot unblocked.
+        // At the waiting deadline, the untouched message is safe to retry.
         assert_eq!(
             History::expire_stale_person_pending_at(&db, created_at_ms + History::PERSON_PENDING_TTL_MS).unwrap(),
             1
@@ -2673,11 +2707,14 @@ mod tests {
         let p_state: String = db
             .query_row("SELECT state FROM person_pending WHERE id = ?1", [id], |r| r.get(0))
             .unwrap();
-        let j_state: String = db
-            .query_row("SELECT state FROM journal WHERE id = ?1", [task], |r| r.get(0))
+        let journal: (String, String) = db
+            .query_row("SELECT state, detail FROM journal WHERE id = ?1", [task], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
         assert_eq!(p_state, "failed");
-        assert_eq!(j_state, "unconfirmed");
+        assert_eq!(journal.0, "not_sent");
+        assert_eq!(journal.1, "Timed out waiting in queue before reaching the bot.");
     }
 
     #[test]
