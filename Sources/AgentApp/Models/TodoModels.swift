@@ -37,7 +37,7 @@ struct FleetTodosResponse: Codable, Sendable, Equatable {
     let goals: [FleetGoalTodo]
     let checkins: [FleetCheckinTodo]
     let liveChecklists: [FleetLiveChecklist]
-    let todos: [FleetBotTodo]
+    private(set) var todos: [FleetBotTodo]
 
     enum CodingKeys: String, CodingKey {
         case generatedMs = "generated_ms"
@@ -76,6 +76,14 @@ struct FleetTodosResponse: Codable, Sendable, Equatable {
         checkins = try c.decodeIfPresent([FleetCheckinTodo].self, forKey: .checkins) ?? []
         liveChecklists = try c.decodeIfPresent([FleetLiveChecklist].self, forKey: .liveChecklists) ?? []
         todos = try c.decodeIfPresent([FleetBotTodo].self, forKey: .todos) ?? []
+    }
+
+    mutating func applyTodoUpdate(_ todo: FleetBotTodo, unblocked: [FleetBotTodo]) {
+        let changes = Dictionary((unblocked + [todo]).map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        todos = todos.compactMap { current in
+            guard let updated = changes[current.id], updated.updatedMs >= current.updatedMs else { return current }
+            return updated.isDismissed ? nil : updated
+        }
     }
 
     /// Older workspace servers also return internal helper lifecycle records.
@@ -140,6 +148,10 @@ struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
     let createdMs: Int64
     let updatedMs: Int64
     let completedMs: Int64?
+    let parentID: Int?
+    let sortOrder: Int
+    let dependsOn: [Int]
+    let blockedBy: [Int]
 
     var parsedStatus: Status {
         Status(rawValue: status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .queued
@@ -156,6 +168,10 @@ struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
     var isDone: Bool { parsedStatus == .done }
     var isDismissed: Bool { parsedStatus == .dismissed }
     var isOpen: Bool { isFailed || isInReview || isInProgress || isQueued }
+
+    var isBlocked: Bool { isOpen && !blockedBy.isEmpty }
+    var isReady: Bool { isQueued && blockedBy.isEmpty }
+    var isApprovalGate: Bool { isInReview && parsedSource != .helper }
 
     var priorityRank: Int {
         switch parsedStatus {
@@ -189,6 +205,10 @@ struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         case createdMs = "created_ms"
         case updatedMs = "updated_ms"
         case completedMs = "completed_ms"
+        case parentID = "parent_id"
+        case sortOrder = "sort_order"
+        case dependsOn = "depends_on"
+        case blockedBy = "blocked_by"
     }
 
     init(
@@ -204,7 +224,11 @@ struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         detail: String? = nil,
         createdMs: Int64 = 0,
         updatedMs: Int64 = 0,
-        completedMs: Int64? = nil
+        completedMs: Int64? = nil,
+        parentID: Int? = nil,
+        sortOrder: Int = 0,
+        dependsOn: [Int] = [],
+        blockedBy: [Int] = []
     ) {
         self.id = id
         self.botID = botID
@@ -219,6 +243,10 @@ struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         self.createdMs = createdMs
         self.updatedMs = updatedMs
         self.completedMs = completedMs
+        self.parentID = parentID
+        self.sortOrder = sortOrder
+        self.dependsOn = dependsOn
+        self.blockedBy = blockedBy
     }
 
     init(from decoder: Decoder) throws {
@@ -236,6 +264,93 @@ struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         createdMs = try c.decodeIfPresent(Int64.self, forKey: .createdMs) ?? 0
         updatedMs = try c.decodeIfPresent(Int64.self, forKey: .updatedMs) ?? 0
         completedMs = try c.decodeIfPresent(Int64.self, forKey: .completedMs)
+        parentID = try c.decodeIfPresent(Int.self, forKey: .parentID)
+        sortOrder = try c.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
+        dependsOn = try c.decodeIfPresent([Int].self, forKey: .dependsOn) ?? []
+        blockedBy = try c.decodeIfPresent([Int].self, forKey: .blockedBy) ?? []
+    }
+}
+
+/// A bot's visible todo forest. Missing parents and cycles are recovered as roots so steps stay visible.
+struct BotTodoTree {
+    struct Node: Identifiable {
+        let todo: FleetBotTodo
+        let children: [Node]
+        var id: Int { todo.id }
+
+        var descendants: [FleetBotTodo] { children.flatMap { [$0.todo] + $0.descendants } }
+        var leaves: [FleetBotTodo] { children.isEmpty ? [todo] : children.flatMap(\.leaves) }
+
+        var doneLeafCount: Int { leaves.filter(\.isDone).count }
+        var totalLeafCount: Int { leaves.count }
+        var readyCount: Int { descendants.filter(\.isReady).count }
+        var blockedCount: Int { descendants.filter(\.isBlocked).count }
+        var awaitingApprovalCount: Int { descendants.filter(\.isApprovalGate).count }
+        var failedCount: Int { descendants.filter(\.isFailed).count }
+
+        var hasActiveSteps: Bool {
+            descendants.contains { $0.isFailed || $0.isInReview || $0.isInProgress || $0.isReady }
+        }
+        var hasOpenTodos: Bool { todo.isOpen || descendants.contains(where: \.isOpen) }
+    }
+
+    let groups: [Node]
+    let standalone: [FleetBotTodo]
+    let byID: [Int: FleetBotTodo]
+    private let parentByID: [Int: Int]
+
+    init(_ todos: [FleetBotTodo]) {
+        let lookup = Dictionary(todos.filter { $0.isOpen || $0.isDone }.map { ($0.id, $0) },
+                                uniquingKeysWith: { first, _ in first })
+        byID = lookup
+        let ordered = lookup.values.sorted {
+            ($0.sortOrder, $0.createdMs, $0.id) < ($1.sortOrder, $1.createdMs, $1.id)
+        }
+        let children = Dictionary(grouping: ordered, by: \.parentID)
+        var visited: Set<Int> = []
+        var parents: [Int: Int] = [:]
+        func build(_ todo: FleetBotTodo) -> Node? {
+            guard visited.insert(todo.id).inserted else { return nil }
+            let nodes = (children[todo.id] ?? []).compactMap(build)
+            for node in nodes { parents[node.id] = todo.id }
+            return Node(todo: todo, children: nodes)
+        }
+
+        // Traverse real roots first, then recover any components consisting of a cycle.
+        let roots = ordered.filter { todo in
+            todo.parentID.flatMap { lookup[$0] } == nil
+        }
+        var forest = roots.compactMap(build)
+        for todo in ordered where !visited.contains(todo.id) {
+            var ancestor = todo
+            var path: Set<Int> = []
+            while path.insert(ancestor.id).inserted, let parentID = ancestor.parentID, let parent = lookup[parentID] {
+                ancestor = parent
+            }
+            if let root = build(ancestor) {
+                forest.append(root)
+            }
+        }
+        let sortedRoots = forest.sorted {
+            ($0.todo.sortOrder, $0.todo.createdMs, $0.id) < ($1.todo.sortOrder, $1.todo.createdMs, $1.id)
+        }
+        groups = sortedRoots.filter { !$0.children.isEmpty }
+        standalone = sortedRoots.filter { $0.children.isEmpty }.map(\.todo)
+        parentByID = parents
+    }
+
+    func breadcrumb(for todo: FleetBotTodo) -> String? {
+        var titles: [String] = []
+        var parent = parentByID[todo.id]
+        while let id = parent, let ancestor = byID[id] {
+            titles.append(ancestor.title)
+            parent = parentByID[id]
+        }
+        return titles.isEmpty ? nil : titles.reversed().joined(separator: " · ")
+    }
+
+    func blockerTitles(for todo: FleetBotTodo) -> [String] {
+        todo.blockedBy.map { byID[$0]?.title ?? "#todo-\($0)" }
     }
 }
 

@@ -841,3 +841,28 @@ import Testing
         #expect(calls.contains("PATCH /api/bots/\(botAID)/todos/7"))
     }
 }
+
+extension TodosPanelAndHashMentionTests {
+    @Test func todoApprovalResponseImmediatelyUpdatesBlockedRows() throws {
+        let json = #"""
+        {
+          "todo": {"id":1,"bot_id":"bot","bot_name":"RunStage","title":"Accept voice","status":"done","updated_ms":2},
+          "unblocked": [{"id":2,"bot_id":"bot","bot_name":"RunStage","title":"Animate","depends_on":[1],"updated_ms":2}]
+        }
+        """#
+        let update = try JSONDecoder().decode(HerdrClient.BotTodoEnvelope.self, from: Data(json.utf8))
+        var snapshot = FleetTodosResponse(todos: [
+            FleetBotTodo(id: 1, botID: "bot", botName: "RunStage", title: "Accept voice", status: "in_review", source: "bot"),
+            FleetBotTodo(id: 2, botID: "bot", botName: "RunStage", title: "Animate", status: "queued", source: "bot",
+                         dependsOn: [1], blockedBy: [1])
+        ])
+        snapshot.applyTodoUpdate(update.todo, unblocked: update.unblocked ?? [])
+        #expect(snapshot.todos.first(where: { $0.id == 1 })?.isDone == true)
+        #expect(snapshot.todos.first(where: { $0.id == 2 })?.isReady == true)
+
+        let olderJSON = #"{"todo":{"id":1,"bot_id":"bot","bot_name":"RunStage","title":"Accept voice","status":"done"}}"#
+        let older = try JSONDecoder().decode(HerdrClient.BotTodoEnvelope.self, from: Data(olderJSON.utf8))
+        #expect(older.todo.isDone)
+        #expect(older.unblocked == nil)
+    }
+}

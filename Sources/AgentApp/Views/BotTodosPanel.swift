@@ -76,6 +76,9 @@ private struct InspectorTodosContent: View {
     @State private var actionError: String?
     @State private var showCompletedToday = false
     @State private var showingQuickAdd = false
+    @State private var quickAddParent: ScopedItem<FleetBotTodo>?
+    @State private var expandedGroups: Set<String> = []
+    @State private var collapsedGroups: Set<String> = []
     @State private var draftTitle = ""
     @State private var draftETA = ""
     @State private var addingTodo = false
@@ -151,7 +154,15 @@ private struct InspectorTodosContent: View {
         }
     }
 
+    private struct TodoGroup: Identifiable {
+        let server: HerdrServer
+        let node: BotTodoTree.Node
+        let tree: BotTodoTree
+        var id: String { "\(server.id):\(node.id)" }
+    }
+
     private struct TodoBuckets {
+        var groups: [TodoGroup] = []
         var failed: [ScopedItem<FleetBotTodo>] = []
         var inReview: [ScopedItem<FleetBotTodo>] = []
         var inProgress: [ScopedItem<FleetBotTodo>] = []
@@ -170,11 +181,17 @@ private struct InspectorTodosContent: View {
             let openSteps = checklists.reduce(0) { sum, list in
                 sum + list.steps.filter { !$0.isDone && !$0.isSkipped }.count
             }
-            return failed.count + inReview.count + inProgress.count + queued.count + openSteps + promises.count + goals.count
+            let groupedOpen = groups.reduce(0) { count, group in
+                count + ([group.node.todo] + group.node.descendants).filter(\.isOpen).count
+            }
+            return failed.count + inReview.count + inProgress.count + queued.count + openSteps + promises.count + goals.count + groupedOpen
+        }
+        var failedCount: Int {
+            failed.count + groups.reduce(0) { $0 + $1.node.failedCount + ($1.node.todo.isFailed ? 1 : 0) }
         }
         var hasOpenQueue: Bool {
             !failed.isEmpty || !inReview.isEmpty || !inProgress.isEmpty || !queued.isEmpty
-                || !checklists.isEmpty || !promises.isEmpty || !goals.isEmpty || !visibleCheckins.isEmpty
+                || !checklists.isEmpty || !promises.isEmpty || !goals.isEmpty || !visibleCheckins.isEmpty || !groups.isEmpty
         }
         var isEmpty: Bool { !hasOpenQueue && done.isEmpty }
     }
@@ -274,7 +291,16 @@ private struct InspectorTodosContent: View {
             goals: goals,
             visibleCheckins: visibleCheckins
         )
-        for item in scopedBotTodos {
+        let items = scopedBotTodos
+        let byBot = Dictionary(grouping: items) { "\($0.server.id):\($0.item.botID)" }
+        var standaloneIDs: Set<String> = []
+        for key in byBot.keys.sorted() {
+            guard let items = byBot[key], let server = items.first?.server else { continue }
+            let tree = BotTodoTree(items.map(\.item))
+            buckets.groups += tree.groups.map { TodoGroup(server: server, node: $0, tree: tree) }
+            standaloneIDs.formUnion(tree.standalone.map { "\(server.id):\($0.id)" })
+        }
+        for item in items where standaloneIDs.contains(item.id) {
             if item.item.isFailed { buckets.failed.append(item) }
             else if item.item.isInReview { buckets.inReview.append(item) }
             else if item.item.isInProgress { buckets.inProgress.append(item) }
@@ -347,8 +373,8 @@ private struct InspectorTodosContent: View {
             header(buckets: buckets)
             scopePicker
 
-            if showingQuickAdd, let addTarget = quickAddTarget {
-                quickAddCard(bot: addTarget.bot, server: addTarget.server)
+            if showingQuickAdd, quickAddParent == nil, let addTarget = quickAddTarget {
+                quickAddCard(botID: addTarget.bot.id.uuidString.lowercased(), name: addTarget.bot.name, server: addTarget.server)
             }
 
             if let actionError {
@@ -364,6 +390,8 @@ private struct InspectorTodosContent: View {
             if !buckets.hasOpenQueue {
                 if errorNotice == nil, unsupportedNotice == nil { emptyState }
             } else {
+                groupAttention(buckets.groups)
+
                 // 1. Failed / Needs Attention (sticky until resolved or dismissed)
                 if !buckets.failed.isEmpty {
                     sectionHeader(
@@ -389,6 +417,8 @@ private struct InspectorTodosContent: View {
                         botTodoCard(scoped.item, on: scoped.server)
                     }
                 }
+
+                groupedPlans(buckets.groups)
 
                 // 3. In Progress (auto-tracked helpers + active todos + live turn steps + active goals)
                 if buckets.inProgressSectionCount > 0 {
@@ -459,8 +489,8 @@ private struct InspectorTodosContent: View {
             Text("Todos")
                 .font(.subheadline.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
-            if !buckets.failed.isEmpty {
-                Text("\(buckets.failed.count) failed")
+            if buckets.failedCount > 0 {
+                Text("\(buckets.failedCount) failed")
                     .font(.caption2.monospacedDigit().weight(.semibold))
                     .foregroundStyle(AppColor.failure)
                     .padding(.horizontal, 6)
@@ -478,7 +508,14 @@ private struct InspectorTodosContent: View {
             Spacer(minLength: 4)
             if quickAddTarget != nil {
                 Button {
-                    showingQuickAdd.toggle()
+                    if quickAddParent != nil {
+                        quickAddParent = nil
+                        draftTitle = ""
+                        draftETA = ""
+                        showingQuickAdd = true
+                    } else {
+                        showingQuickAdd.toggle()
+                    }
                     if !showingQuickAdd {
                         draftTitle = ""
                         draftETA = ""
@@ -499,6 +536,7 @@ private struct InspectorTodosContent: View {
                 .buttonStyle(.plain)
                 .help("Add a queued todo (0 LLM tokens)")
                 .accessibilityLabel("Add todo")
+                .disabled(addingTodo)
                 .accessibilityIdentifier("inspector.todos.add")
             }
             if loading {
@@ -522,16 +560,20 @@ private struct InspectorTodosContent: View {
         }
     }
 
-    private func quickAddCard(bot: Bot, server: HerdrServer) -> some View {
+    private func quickAddCard(botID: String, name: String, server: HerdrServer, parent: FleetBotTodo? = nil) -> some View {
         let trimmedTitle = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 6) {
-            TextField("Queue a task for \(bot.name)…", text: $draftTitle)
+            if let parent {
+                Text("Add a step to \(parent.title)")
+                    .font(.caption.weight(.medium))
+            }
+            TextField("Queue a task for \(name)…", text: $draftTitle)
                 .textFieldStyle(.roundedBorder)
                 .font(.caption)
                 .disabled(addingTodo)
                 .onSubmit {
                     guard !trimmedTitle.isEmpty, !addingTodo else { return }
-                    Task { await submitQuickAdd(for: bot, on: server) }
+                    Task { await submitQuickAdd(for: botID, parentID: parent?.id, on: server) }
                 }
                 .accessibilityIdentifier("inspector.todos.add.title")
             HStack(spacing: 6) {
@@ -542,12 +584,13 @@ private struct InspectorTodosContent: View {
                     .disabled(addingTodo)
                     .onSubmit {
                         guard !trimmedTitle.isEmpty, !addingTodo else { return }
-                        Task { await submitQuickAdd(for: bot, on: server) }
+                        Task { await submitQuickAdd(for: botID, parentID: parent?.id, on: server) }
                     }
                     .accessibilityIdentifier("inspector.todos.add.eta")
                 Spacer(minLength: 4)
                 Button("Cancel") {
                     showingQuickAdd = false
+                    quickAddParent = nil
                     draftTitle = ""
                     draftETA = ""
                 }
@@ -556,7 +599,7 @@ private struct InspectorTodosContent: View {
                 .foregroundStyle(.secondary)
                 .disabled(addingTodo)
                 Button {
-                    Task { await submitQuickAdd(for: bot, on: server) }
+                    Task { await submitQuickAdd(for: botID, parentID: parent?.id, on: server) }
                 } label: {
                     if addingTodo {
                         ProgressView().controlSize(.mini)
@@ -656,8 +699,123 @@ private struct InspectorTodosContent: View {
         .accessibilityAddTraits(.isHeader)
     }
 
-    private func botTodoCard(_ todo: FleetBotTodo, on server: HerdrServer) -> some View {
+    private struct AttentionTodo: Identifiable {
+        let scoped: ScopedItem<FleetBotTodo>
+        let tree: BotTodoTree
+        var id: String { scoped.id }
+    }
+
+    @ViewBuilder private func groupAttention(_ groups: [TodoGroup]) -> some View {
+        let attention = groups.flatMap { group in
+            ([group.node.todo] + group.node.descendants)
+                .filter { $0.isFailed || $0.isApprovalGate }
+                .map { AttentionTodo(scoped: ScopedItem(server: group.server, item: $0), tree: group.tree) }
+        }
+        if !attention.isEmpty {
+            sectionHeader("Failed / Needs Approval", count: attention.count,
+                          symbol: "exclamationmark.circle", tint: AppColor.caution)
+                .accessibilityIdentifier("inspector.todos.groupAttention")
+            ForEach(attention.sorted { $0.scoped.item.priorityRank < $1.scoped.item.priorityRank }) { entry in
+                botTodoCard(entry.scoped.item, on: entry.scoped.server, tree: entry.tree, inAttention: true)
+            }
+        }
+    }
+
+    @ViewBuilder private func groupedPlans(_ groups: [TodoGroup]) -> some View {
+        if !groups.isEmpty {
+            let firstOpen = Set(groups.filter { $0.node.hasOpenTodos }.prefix(3).map(\.id))
+            sectionHeader("Plans / Groups", count: groups.count, symbol: "list.bullet.indent")
+                .accessibilityIdentifier("inspector.todos.groups")
+            ForEach(groups) { group in
+                groupCard(group, defaultExpanded: group.node.hasActiveSteps || firstOpen.contains(group.id))
+                    .inspectorCard(padding: 9)
+            }
+        }
+    }
+
+    private func groupCard(_ group: TodoGroup, defaultExpanded: Bool) -> AnyView {
+        let node = group.node
+        let key = group.id
+        let expanded = Binding(
+            get: { expandedGroups.contains(key) || (defaultExpanded && !collapsedGroups.contains(key)) },
+            set: { value in
+                if value {
+                    collapsedGroups.remove(key)
+                    expandedGroups.insert(key)
+                } else {
+                    expandedGroups.remove(key)
+                    collapsedGroups.insert(key)
+                }
+            }
+        )
+        return AnyView(VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .top, spacing: 5) {
+                DisclosureGroup(isExpanded: expanded) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if node.todo.isInProgress || node.todo.isBlocked || node.todo.isApprovalGate {
+                            botTodoCard(node.todo, on: group.server, tree: group.tree)
+                        }
+                        ForEach(node.children) { child in
+                            if child.children.isEmpty {
+                                botTodoCard(child.todo, on: group.server, tree: group.tree)
+                            } else {
+                                groupCard(TodoGroup(server: group.server, node: child, tree: group.tree),
+                                          defaultExpanded: child.hasActiveSteps)
+                            }
+                        }
+                    }
+                    .padding(.leading, 7)
+                    .padding(.top, 5)
+                    .overlay(alignment: .leading) {
+                        Rectangle().fill(Color.secondary.opacity(0.2)).frame(width: 1)
+                            .accessibilityHidden(true)
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 5) {
+                            Text(verbatim: node.todo.title)
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            badge("\(node.doneLeafCount)/\(node.totalLeafCount)", color: Color.accentColor)
+                                .accessibilityHidden(true)
+                        }
+                        if showsBotTag {
+                            Text(verbatim: node.todo.botName)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        ProgressView(value: Double(node.doneLeafCount), total: Double(node.totalLeafCount))
+                            .progressViewStyle(.linear)
+                            .controlSize(.mini)
+                            .accessibilityHidden(true)
+                    }
+                    .accessibilityLabel(showsBotTag ? "\(node.todo.botName), \(node.todo.title)" : node.todo.title)
+                    .accessibilityValue("\(node.doneLeafCount) of \(node.totalLeafCount) steps done")
+                }
+                .accessibilityIdentifier("inspector.todos.group.\(key).disclosure")
+
+                inlineActionButton(symbol: "plus", tint: .secondary, help: "Add step",
+                                   accessibilityLabel: "Add a step to \(node.todo.title)") {
+                    quickAddParent = ScopedItem(server: group.server, item: node.todo)
+                    showingQuickAdd = true
+                    draftTitle = ""
+                    draftETA = ""
+                }
+                .disabled(addingTodo)
+                .accessibilityIdentifier("inspector.todos.group.\(key).add")
+            }
+            if showingQuickAdd, quickAddParent?.id == key {
+                quickAddCard(botID: node.todo.botID, name: node.todo.botName, server: group.server, parent: node.todo)
+            }
+        })
+    }
+
+    private func botTodoCard(
+        _ todo: FleetBotTodo, on server: HerdrServer, tree: BotTodoTree? = nil, inAttention: Bool = false
+    ) -> some View {
         let key = "\(server.id):\(todo.id)"
+        let rowID = "inspector.todos.\(inAttention ? "attention" : tree == nil ? "flat" : "step").\(key)"
+        let blockers = tree?.blockerTitles(for: todo) ?? todo.blockedBy.map { "#todo-\($0)" }
         let isBusy = updatingTodos.contains(key)
         let bot = findBot(id: todo.botID, name: todo.botName, on: server)
         let mention = AppStore.makeTodoMention(
@@ -684,9 +842,12 @@ private struct InspectorTodosContent: View {
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: todo.title)
+                    let title = inAttention ? [tree?.breadcrumb(for: todo), todo.title].compactMap { $0 }.joined(separator: " · ") : todo.title
+                    Text(verbatim: title)
                         .font(todo.isFailed || todo.isInReview || todo.isInProgress ? .caption.weight(.medium) : .caption)
-                        .foregroundStyle(todo.isFailed ? AppColor.failure : .primary)
+                        .foregroundStyle(todo.isFailed ? AppColor.failure : (todo.isDone ? .secondary : .primary))
+                        .strikethrough(todo.isDone)
+                        .accessibilityLabel("\(title), \(AppStore.todoStatusLabel(todo))")
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -707,36 +868,57 @@ private struct InspectorTodosContent: View {
                         ProgressView()
                             .controlSize(.mini)
                             .frame(width: 18, height: 18)
-                    } else {
-                        if !todo.isInProgress {
-                            inlineActionButton(
-                                symbol: "play",
-                                tint: .accentColor,
-                                help: "Start task",
-                                accessibilityLabel: "Start \(todo.title)"
-                            ) {
-                                Task { await transitionTodo(todo, to: "in_progress", on: server) }
+                    } else if todo.isOpen {
+                        if todo.isApprovalGate, tree != nil {
+                            if !inAttention {
+                                todoAction(todo, on: server, rowID: rowID, title: "Approve",
+                                           symbol: "checkmark", status: "done", tint: AppColor.good)
+                                todoAction(todo, on: server, rowID: rowID, title: "Rework",
+                                           symbol: "arrow.uturn.backward", status: "in_progress", tint: AppColor.caution)
                             }
-                        }
-                        inlineActionButton(
-                            symbol: "checkmark",
-                            tint: AppColor.good,
-                            help: "Mark done",
-                            accessibilityLabel: "Mark \(todo.title) done"
-                        ) {
-                            Task { await transitionTodo(todo, to: "done", on: server) }
-                        }
-                        inlineActionButton(
-                            symbol: "xmark",
-                            tint: .secondary,
-                            help: "Dismiss",
-                            accessibilityLabel: "Dismiss \(todo.title)"
-                        ) {
-                            Task { await transitionTodo(todo, to: "dismissed", on: server) }
+                        } else {
+                            if !todo.isInProgress && !todo.isBlocked {
+                                todoAction(todo, on: server, rowID: rowID, title: "Start",
+                                           symbol: "play", status: "in_progress", tint: .accentColor)
+                            }
+                            if tree == nil || !todo.isQueued {
+                                todoAction(todo, on: server, rowID: rowID, title: "Done",
+                                           symbol: "checkmark", status: "done", tint: AppColor.good)
+                            }
+                            if tree != nil && todo.isInProgress {
+                                todoAction(todo, on: server, rowID: rowID, title: "Fail",
+                                           symbol: "exclamationmark", status: "failed", tint: AppColor.failure)
+                            } else if tree == nil || todo.isFailed {
+                                todoAction(todo, on: server, rowID: rowID, title: "Dismiss",
+                                           symbol: "xmark", status: "dismissed", tint: .secondary)
+                            }
                         }
                     }
                     mentionButton(mention)
+                        .accessibilityIdentifier("\(rowID).mention")
                 }
+            }
+
+            if inAttention, todo.isApprovalGate {
+                HStack(spacing: 6) {
+                    approvalButton(todo, on: server, rowID: rowID, title: "Approve",
+                                   symbol: "checkmark", status: "done")
+                    approvalButton(todo, on: server, rowID: rowID, title: "Rework",
+                                   symbol: "arrow.uturn.backward", status: "in_progress")
+                }
+                .disabled(isBusy)
+            }
+
+            if todo.isBlocked {
+                let after = "After: " + blockers.joined(separator: ", ")
+                badge(after, color: .secondary)
+                    .lineLimit(1)
+                    .help(after)
+                    .accessibilityLabel("Blocked. \(after)")
+                    .accessibilityIdentifier("\(rowID).blocked")
+            } else if tree != nil && todo.isReady {
+                badge("Ready", color: Color.accentColor)
+                    .accessibilityIdentifier("\(rowID).ready")
             }
 
             HStack(spacing: 5) {
@@ -770,14 +952,23 @@ private struct InspectorTodosContent: View {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(rowID)
         .contextMenu {
+            if todo.isBlocked && !todo.isInProgress {
+                Button("Start anyway") {
+                    Task { await transitionTodo(todo, to: "in_progress", on: server, force: true) }
+                }
+                .disabled(isBusy)
+                .accessibilityIdentifier("\(rowID).forceStart")
+            }
             Button("Rename todo") {
                 renameTitle = todo.title
                 todoToRename = ScopedItem(server: server, item: todo)
             }
             .disabled(isBusy)
         }
-        .inspectorCard(padding: 9)
+        .inspectorCard(padding: tree == nil || inAttention ? 9 : 6)
         .overlay {
             if todo.isFailed {
                 RoundedRectangle(cornerRadius: 8)
@@ -789,6 +980,28 @@ private struct InspectorTodosContent: View {
                     .allowsHitTesting(false)
             }
         }
+    }
+
+    private func todoAction(
+        _ todo: FleetBotTodo, on server: HerdrServer, rowID: String, title: String,
+        symbol: String, status: String, tint: Color
+    ) -> some View {
+        inlineActionButton(symbol: symbol, tint: tint, help: title, accessibilityLabel: "\(title) \(todo.title)") {
+            Task { await transitionTodo(todo, to: status, on: server) }
+        }
+        .accessibilityIdentifier("\(rowID).\(title.lowercased())")
+    }
+
+    private func approvalButton(
+        _ todo: FleetBotTodo, on server: HerdrServer, rowID: String,
+        title: String, symbol: String, status: String
+    ) -> some View {
+        Button(title, systemImage: symbol) {
+            Task { await transitionTodo(todo, to: status, on: server) }
+        }
+        .controlSize(.mini)
+        .accessibilityLabel("\(title) \(todo.title)")
+        .accessibilityIdentifier("\(rowID).\(title.lowercased())")
     }
 
     private func doneTodoRow(_ todo: FleetBotTodo, on server: HerdrServer) -> some View {
@@ -864,7 +1077,7 @@ private struct InspectorTodosContent: View {
                     .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
             }
         case .queued:
-            Image(systemName: "circle")
+            Image(systemName: todo.isBlocked ? "lock.fill" : "circle")
                 .foregroundStyle(.secondary)
         case .done:
             Image(systemName: "checkmark.circle.fill")
@@ -1187,14 +1400,14 @@ private struct InspectorTodosContent: View {
         }
     }
 
-    private func transitionTodo(_ todo: FleetBotTodo, to status: String, on server: HerdrServer) async {
+    private func transitionTodo(_ todo: FleetBotTodo, to status: String, on server: HerdrServer, force: Bool? = nil) async {
         let key = "\(server.id):\(todo.id)"
         guard !updatingTodos.contains(key) else { return }
         updatingTodos.insert(key)
         actionError = nil
         defer { updatingTodos.remove(key) }
         do {
-            try await store.updateTodo(todo, status: status, on: server)
+            try await store.updateTodo(todo, status: status, force: force, on: server)
         } catch {
             actionError = error.localizedDescription
         }
@@ -1211,7 +1424,7 @@ private struct InspectorTodosContent: View {
         }
     }
 
-    private func submitQuickAdd(for bot: Bot, on server: HerdrServer) async {
+    private func submitQuickAdd(for botID: String, parentID: Int?, on server: HerdrServer) async {
         let title = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, !addingTodo else { return }
         let eta = draftETA.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1220,15 +1433,17 @@ private struct InspectorTodosContent: View {
         defer { addingTodo = false }
         do {
             try await store.createTodo(
-                for: bot.id.uuidString.lowercased(),
+                for: botID,
                 title: title,
                 status: "queued",
                 eta: eta.isEmpty ? nil : eta,
+                parentID: parentID,
                 on: server
             )
             draftTitle = ""
             draftETA = ""
             showingQuickAdd = false
+            quickAddParent = nil
         } catch {
             actionError = error.localizedDescription
         }

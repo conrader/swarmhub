@@ -29,6 +29,7 @@ struct FleetTodosView: View {
     private var serverErrors: [String: String] {
         store.fleetTodosErrors.filter { entry in servers.contains { $0.id == entry.key } }
     }
+    @State private var approvingTodos: Set<String> = []
     @State private var closingPromises: Set<String> = []
     @State private var actionError: String?
 
@@ -39,6 +40,20 @@ struct FleetTodosView: View {
     }
 
     private var servers: [HerdrServer] { store.herdrServers }
+
+    private var botTodos: [ScopedItem<FleetBotTodo>] {
+        servers.flatMap { server in
+            let todos = store.fleetTodosByServer[server.id]?.trackedTodos ?? []
+            return AppStore.sortedBotTodos(todos.filter(\.isOpen)).map { ScopedItem(server: server, item: $0) }
+        }
+    }
+
+    private var todoLookupByServer: [String: [Int: FleetBotTodo]] {
+        Dictionary(uniqueKeysWithValues: servers.map { server in
+            let todos = store.fleetTodosByServer[server.id]?.trackedTodos ?? []
+            return (server.id, Dictionary(todos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }))
+        })
+    }
 
     private var liveChecklists: [ScopedItem<FleetLiveChecklist>] {
         servers.flatMap { server in
@@ -89,7 +104,7 @@ struct FleetTodosView: View {
     private var allVisibleEmpty: Bool {
         switch filter {
         case .all:
-            liveChecklists.isEmpty && promises.isEmpty && handoffs.isEmpty && goals.isEmpty && checkins.isEmpty
+            botTodos.isEmpty && liveChecklists.isEmpty && promises.isEmpty && handoffs.isEmpty && goals.isEmpty && checkins.isEmpty
         case .liveSteps: liveChecklists.isEmpty
         case .promises: promises.isEmpty
         case .handoffs: handoffs.isEmpty
@@ -100,7 +115,7 @@ struct FleetTodosView: View {
 
     private func count(for tab: FleetTodoFilter) -> Int {
         switch tab {
-        case .all: liveChecklists.count + promises.count + handoffs.count + goals.count + checkins.count
+        case .all: botTodos.count + liveChecklists.count + promises.count + handoffs.count + goals.count + checkins.count
         case .liveSteps: liveChecklists.count
         case .promises: promises.count
         case .handoffs: handoffs.count
@@ -264,11 +279,19 @@ struct FleetTodosView: View {
                             symbol: "checkmark.circle",
                             title: filter == .all ? "All caught up" : "No \(filter.rawValue.lowercased())",
                             detail: filter == .all
-                                ? "No open promises, active hand-offs, goals, check-ins or live checklists right now."
+                                ? "No open todos, promises, active hand-offs, goals, check-ins or live checklists right now."
                                 : "There are no items in \(filter.rawValue) right now."
                         )
                         .padding(.top, 44)
                     } else {
+                        if filter == .all, !botTodos.isEmpty {
+                            let lookup = todoLookupByServer
+                            sectionHeader("Bot Todos", count: botTodos.count, symbol: "checklist")
+                            ForEach(botTodos) { scoped in
+                                let parent = scoped.item.parentID.flatMap { lookup[scoped.server.id]?[$0] }
+                                botTodoRow(scoped, parent: parent)
+                            }
+                        }
                         if (filter == .all || filter == .liveSteps), !liveChecklists.isEmpty {
                             sectionHeader("Live Steps", count: liveChecklists.count, symbol: "checklist")
                             ForEach(liveChecklists) { scoped in
@@ -373,6 +396,66 @@ struct FleetTodosView: View {
         .padding(12)
         .background(AppColor.card, in: RoundedRectangle(cornerRadius: 10))
         .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(AppColor.separator) }
+    }
+
+    private func botTodoRow(_ scoped: ScopedItem<FleetBotTodo>, parent: FleetBotTodo?) -> some View {
+        let todo = scoped.item
+        let title = parent.map { "\($0.title) · \(todo.title)" } ?? todo.title
+        let rowID = "todos.botTodo.\(scoped.id)"
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: todo.isBlocked ? "lock.fill" : AppStore.todoSymbol(todo))
+                .foregroundStyle(todo.isApprovalGate ? AppColor.caution : .secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: title)
+                    .font(.subheadline.weight(.medium))
+                    .accessibilityLabel("\(title), \(AppStore.todoStatusLabel(todo))")
+                Text(verbatim: todo.botName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if todo.isBlocked {
+                    let references = todo.blockedBy.map { "#todo-\($0)" }.joined(separator: ", ")
+                    Text("Blocked · After \(references)")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                        .lineLimit(1)
+                        .help("Blocked. After \(references)")
+                        .accessibilityIdentifier("\(rowID).blocked")
+                }
+                if todo.isApprovalGate, let detail = todo.detail, !detail.isEmpty {
+                    Text(verbatim: detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 4)
+            if todo.isApprovalGate {
+                Button("Approve", systemImage: "checkmark") {
+                    Task { await approveTodo(scoped) }
+                }
+                .controlSize(.small)
+                .disabled(approvingTodos.contains(scoped.id))
+                .accessibilityLabel("Approve \(title)")
+                .accessibilityIdentifier("\(rowID).approve")
+            }
+        }
+        .padding(10)
+        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(rowID)
+    }
+
+    private func approveTodo(_ scoped: ScopedItem<FleetBotTodo>) async {
+        guard approvingTodos.insert(scoped.id).inserted else { return }
+        actionError = nil
+        defer { approvingTodos.remove(scoped.id) }
+        do {
+            try await store.updateTodo(scoped.item, status: "done", on: scoped.server)
+        } catch {
+            actionError = error.localizedDescription
+        }
     }
 
     private func promiseCard(_ promise: FleetPromiseTodo, on server: HerdrServer) -> some View {

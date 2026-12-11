@@ -517,13 +517,20 @@ struct HerdrClient: Sendable {
         let _: TeamOK = try await post("/api/bots/\(botID)/promises/\(promiseID)/close", ["state": state])
     }
 
-    private struct BotTodoEnvelope: Decodable {
+    struct BotTodoEnvelope: Decodable {
         let todo: FleetBotTodo
+        let unblocked: [FleetBotTodo]?
     }
 
     /// Creates a user-added todo for a bot (`POST /api/bots/{bot_id}/todos`).
-    func createTodo(botID: String, title: String, status: String = "queued", eta: String? = nil) async throws -> FleetBotTodo {
+    func createTodo(
+        botID: String, title: String, status: String = "queued", eta: String? = nil,
+        parentID: Int? = nil, dependsOn: [Int]? = nil, detail: String? = nil
+    ) async throws -> FleetBotTodo {
         var body: [String: Any] = ["title": title, "status": status]
+        if let parentID { body["parent_id"] = parentID }
+        if let dependsOn { body["depends_on"] = dependsOn }
+        if let detail { body["detail"] = detail }
         if let eta = eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty {
             body["eta"] = eta
         }
@@ -534,8 +541,19 @@ struct HerdrClient: Sendable {
     }
 
     /// Transitions a bot todo (`PATCH /api/bots/{bot_id}/todos/{id}`).
-    func updateTodo(botID: String, todoID: Int, status: String, detail: String? = nil, eta: String? = nil) async throws -> FleetBotTodo {
+    func updateTodo(
+        botID: String, todoID: Int, status: String, detail: String? = nil, eta: String? = nil, force: Bool? = nil
+    ) async throws -> FleetBotTodo {
+        try await updateTodoWithDependencies(
+            botID: botID, todoID: todoID, status: status, detail: detail, eta: eta, force: force
+        ).todo
+    }
+
+    func updateTodoWithDependencies(
+        botID: String, todoID: Int, status: String, detail: String? = nil, eta: String? = nil, force: Bool? = nil
+    ) async throws -> BotTodoEnvelope {
         var body: [String: Any] = ["status": status]
+        if let force { body["force"] = force }
         if let detail = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
             body["detail"] = detail
         }
@@ -546,14 +564,14 @@ struct HerdrClient: Sendable {
     }
 
     func renameTodo(botID: String, todoID: Int, title: String) async throws -> FleetBotTodo {
-        try await patchTodo(botID: botID, todoID: todoID, body: ["title": title])
+        try await patchTodo(botID: botID, todoID: todoID, body: ["title": title]).todo
     }
 
-    private func patchTodo(botID: String, todoID: Int, body: [String: Any]) async throws -> FleetBotTodo {
+    private func patchTodo(botID: String, todoID: Int, body: [String: Any]) async throws -> BotTodoEnvelope {
         let encoded = try JSONSerialization.data(withJSONObject: body)
         let (data, statusCode) = try await raw(request("/api/bots/\(botID)/todos/\(todoID)", method: "PATCH", body: encoded))
         guard (200..<300).contains(statusCode) else { throw Self.failure(status: statusCode, body: data) }
-        return try JSONDecoder().decode(BotTodoEnvelope.self, from: data).todo
+        return try JSONDecoder().decode(BotTodoEnvelope.self, from: data)
     }
 
     /// `projects`: the ids of the projects on other servers the new agent may use (`HerdrProjects.swift`). The bridge

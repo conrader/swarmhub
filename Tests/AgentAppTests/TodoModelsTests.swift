@@ -332,3 +332,98 @@ import Testing
     #expect(response.openBadgeCount == 1)
     #expect(!response.isEmpty)
 }
+
+@Test func waterfallTodoDecodesDependencyFieldsAndOlderDefaults() throws {
+    let decoder = JSONDecoder()
+    let older = try decoder.decode(FleetBotTodo.self, from: Data(
+        #"{"id":7,"bot_id":"bot","bot_name":"RunStage","title":"Accept voice"}"#.utf8
+    ))
+    #expect(older.parentID == nil)
+    #expect(older.sortOrder == 0)
+    #expect(older.dependsOn.isEmpty)
+    #expect(older.blockedBy.isEmpty)
+    #expect(older.isReady)
+
+    let json = #"""
+    {"id":7,"bot_id":"bot","bot_name":"RunStage","title":"Accept voice",
+     "parent_id":1,"sort_order":42,"depends_on":[4,5],"blocked_by":[5]}
+    """#
+    let todo = try decoder.decode(FleetBotTodo.self, from: Data(json.utf8))
+    #expect(todo.parentID == 1)
+    #expect(todo.sortOrder == 42)
+    #expect(todo.dependsOn == [4, 5])
+    #expect(todo.blockedBy == [5])
+    #expect(todo.isBlocked)
+    #expect(!todo.isReady)
+    #expect(try decoder.decode(FleetBotTodo.self, from: JSONEncoder().encode(todo)) == todo)
+}
+
+@Test func waterfallTodoStatusHelpers() {
+    #expect(waterfallTodo(1, status: "in_review").isApprovalGate)
+    #expect(!waterfallTodo(1, status: "in_review", source: "helper").isApprovalGate)
+    #expect(!waterfallTodo(1, status: "in_progress").isApprovalGate)
+    #expect(!waterfallTodo(1, status: "in_progress").isReady)
+    #expect(waterfallTodo(1, status: "failed", blockers: [2]).isBlocked)
+    #expect(!waterfallTodo(1, status: "done", blockers: [2]).isBlocked)
+    #expect(!waterfallTodo(1, status: "dismissed", blockers: [2]).isBlocked)
+}
+
+@Test func waterfallTodoTreeOrdersScenesAndCountsNestedSteps() throws {
+    let blocked = waterfallTodo(13, parent: 10, order: 2, blockers: [11, 999])
+    let review = waterfallTodo(15, parent: 14, status: "in_review")
+    let tree = BotTodoTree([
+        waterfallTodo(20, order: 3),
+        waterfallTodo(21, parent: 20),
+        waterfallTodo(10, order: 1),
+        blocked,
+        waterfallTodo(12, parent: 10, created: 4),
+        waterfallTodo(11, parent: 10, created: 4, status: "done"),
+        waterfallTodo(18, parent: 10, created: 3, status: "done"),
+        waterfallTodo(14, parent: 10, order: 2, status: "in_progress"),
+        review,
+        waterfallTodo(16, parent: 14, status: "failed"),
+        waterfallTodo(30)
+    ])
+
+    #expect(tree.groups.map(\.id) == [10, 20])
+    #expect(tree.standalone.map(\.id) == [30])
+    let scene = try #require(tree.groups.first)
+    #expect(scene.children.map(\.id) == [18, 11, 12, 13, 14])
+    #expect(scene.children.last?.children.map(\.id) == [15, 16])
+    #expect(scene.doneLeafCount == 2)
+    #expect(scene.totalLeafCount == 6)
+    #expect(scene.readyCount == 1)
+    #expect(scene.blockedCount == 1)
+    #expect(scene.awaitingApprovalCount == 1)
+    #expect(scene.failedCount == 1)
+    #expect(tree.byID[13] == blocked)
+    #expect(tree.blockerTitles(for: blocked) == ["Step 11", "#todo-999"])
+    #expect(tree.breadcrumb(for: review) == "Step 10 · Step 14")
+}
+
+@Test func waterfallTodoTreeRecoversOrphanAndCyclicParents() throws {
+    let tree = BotTodoTree([
+        waterfallTodo(1, parent: 2),
+        waterfallTodo(2, parent: 1),
+        waterfallTodo(3, parent: 2),
+        waterfallTodo(4, parent: 999),
+        waterfallTodo(5, parent: 5)
+    ])
+
+    let root = try #require(tree.groups.first)
+    #expect(root.id == 1)
+    #expect(root.descendants.map(\.id) == [2, 3])
+    #expect(tree.standalone.map(\.id) == [4, 5])
+    let nested = try #require(tree.byID[3])
+    #expect(tree.breadcrumb(for: nested) == "Step 1 · Step 2")
+}
+
+private func waterfallTodo(
+    _ id: Int, parent: Int? = nil, order: Int = 0, created: Int64 = 0,
+    status: String = "queued", source: String = "bot", blockers: [Int] = []
+) -> FleetBotTodo {
+    FleetBotTodo(
+        id: id, botID: "bot", botName: "RunStage", title: "Step \(id)", status: status, source: source,
+        createdMs: created, parentID: parent, sortOrder: order, dependsOn: blockers, blockedBy: blockers
+    )
+}

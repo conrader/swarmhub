@@ -76,10 +76,16 @@ extension AppStore {
         title: String,
         status: String = "queued",
         eta: String? = nil,
+        parentID: Int? = nil,
+        dependsOn: [Int]? = nil,
+        detail: String? = nil,
         on server: HerdrServer
     ) async throws -> FleetBotTodo {
         let client = try herdrClient(for: server)
-        let created = try await client.createTodo(botID: botID, title: title, status: status, eta: eta)
+        let created = try await client.createTodo(
+            botID: botID, title: title, status: status, eta: eta,
+            parentID: parentID, dependsOn: dependsOn, detail: detail
+        )
         _ = await refreshFleetTodos(for: server, afterMutation: true)
         return created
     }
@@ -91,18 +97,24 @@ extension AppStore {
         status: String,
         detail: String? = nil,
         eta: String? = nil,
+        force: Bool? = nil,
         on server: HerdrServer
     ) async throws -> FleetBotTodo {
         let client = try herdrClient(for: server)
-        let updated = try await client.updateTodo(
+        let updated = try await client.updateTodoWithDependencies(
             botID: todo.botID,
             todoID: todo.id,
             status: status,
             detail: detail,
-            eta: eta
+            eta: eta,
+            force: force
         )
+        if var snapshot = fleetTodosByServer[server.id] {
+            snapshot.applyTodoUpdate(updated.todo, unblocked: updated.unblocked ?? [])
+            fleetTodosByServer[server.id] = snapshot
+        }
         _ = await refreshFleetTodos(for: server, afterMutation: true)
-        return updated
+        return updated.todo
     }
 
     func renameTodo(_ todo: FleetBotTodo, title: String, on server: HerdrServer) async throws {
