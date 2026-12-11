@@ -741,6 +741,9 @@ async fn browser_box_keys_totp_and_passkey_routes() {
                 match msg["method"].as_str() {
                     Some("Target.setAutoAttach") => {
                         let _ = ws.send(WsMessage::Text(json!({"id": id, "result": {}}).to_string().into())).await;
+                        if msg.get("sessionId").is_some() {
+                            continue;
+                        }
                         let _ = ws.send(WsMessage::Text(json!({
                             "method": "Target.attachedToTarget",
                             "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://stripe.com"}}

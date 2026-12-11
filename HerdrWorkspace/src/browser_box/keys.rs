@@ -1574,10 +1574,39 @@ impl WebAuthnCoordinator {
                     return out;
                 };
                 let target_info = &params["targetInfo"];
-                let is_page = target_info["type"].as_str() == Some("page");
+                let target_type = target_info["type"].as_str().unwrap_or("");
                 let url = target_info["url"].as_str().unwrap_or("");
-                if !is_page || url.starts_with("devtools://") {
+                if !matches!(target_type, "page" | "iframe") || url.starts_with("devtools://") {
                     return out;
+                }
+                // Same-process frames inherit this registration. Cross-process frames get
+                // their own session, including when nested below another iframe. Running
+                // immediately also covers navigation that committed before CDP attached.
+                let (_, attach_frames) = self.send_cmd(
+                    Some(sid),
+                    "Target.setAutoAttach",
+                    json!({
+                        "autoAttach": true,
+                        "waitForDebuggerOnStart": false,
+                        "flatten": true,
+                        "filter": [{"type": "iframe"}, {"exclude": true}],
+                    }),
+                );
+                // Keep Runtime enabled so Chromium initializes the execution contexts for
+                // the isolated script on the first navigation and inside child frames.
+                let (_, enable_runtime) =
+                    self.send_cmd(Some(sid), "Runtime.enable", json!({}));
+                let (_, install_cookie_dismissal) = self.send_cmd(
+                    Some(sid),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({
+                        "source": include_str!("cookie-dismiss.js"),
+                        "worldName": "swarmhub-cookie-dismiss",
+                        "runImmediately": true,
+                    }),
+                );
+                if target_type == "iframe" {
+                    return vec![attach_frames, enable_runtime, install_cookie_dismissal];
                 }
                 let target_id = target_info["targetId"]
                     .as_str()
@@ -1608,7 +1637,12 @@ impl WebAuthnCoordinator {
                         session_id: sid.to_string(),
                     },
                 );
-                out.push(add_msg);
+                out.extend([
+                    add_msg,
+                    attach_frames,
+                    enable_runtime,
+                    install_cookie_dismissal,
+                ]);
             }
             "Target.detachedFromTarget" => {
                 if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {

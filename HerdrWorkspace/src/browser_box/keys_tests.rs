@@ -263,7 +263,7 @@ fn cdp_coordinator_lifecycle_replay_cross_tab_sync_and_removal() {
         "method": "Target.attachedToTarget",
         "params": {"sessionId": "S1", "targetInfo": {"targetId": "T1", "type": "page", "url": "https://stripe.com/login"}}
     }));
-    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs.len(), 5);
     assert_eq!(msgs[0]["method"], "WebAuthn.enable");
     assert_eq!(msgs[0]["params"]["enableUI"], false);
     assert_eq!(msgs[0]["sessionId"], "S1");
@@ -407,6 +407,9 @@ async fn live_websocket_cdp_attaches_and_persists_new_passkeys() {
             match msg["method"].as_str() {
                 Some("Target.setAutoAttach") => {
                     let _ = ws.send(WsMessage::Text(json!({"id": id, "result": {}}).to_string().into())).await;
+                    if msg.get("sessionId").is_some() {
+                        continue;
+                    }
                     let _ = ws.send(WsMessage::Text(json!({
                         "method": "Target.attachedToTarget",
                         "params": {
@@ -1010,4 +1013,49 @@ fn cdp_coordinator_probe_page_selection_predicates_and_target_closed() {
         rx_after.try_recv().unwrap().unwrap(),
         PageProbeOutcome::TargetClosed
     );
+}
+
+#[test]
+fn cookie_dismissal_registers_in_pages_and_nested_iframe_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coordinator = WebAuthnCoordinator::new(dir.path().into(), "ana".into());
+    for (target_type, id, parent) in [
+        ("page", "page", Value::Null),
+        ("iframe", "frame", json!("page")),
+        ("iframe", "nested", json!("frame")),
+    ] {
+        let messages = coordinator.on_cdp_message(&json!({
+            "method": "Target.attachedToTarget",
+            "sessionId": parent,
+            "params": {
+                "sessionId": id,
+                "targetInfo": {"targetId": id, "type": target_type, "url": "about:blank"}
+            }
+        }));
+        let install_index = messages
+            .iter()
+            .position(|msg| msg["method"] == "Page.addScriptToEvaluateOnNewDocument")
+            .unwrap();
+        assert_eq!(messages[install_index - 1]["method"], "Runtime.enable");
+        let install = &messages[install_index];
+        assert_eq!(install["sessionId"], id);
+        assert_eq!(install["params"]["runImmediately"], true);
+        assert_eq!(install["params"]["worldName"], "swarmhub-cookie-dismiss");
+        assert!(
+            install["params"]["source"]
+                .as_str()
+                .unwrap()
+                .contains("MutationObserver")
+        );
+        let attach = messages
+            .iter()
+            .find(|msg| msg["method"] == "Target.setAutoAttach")
+            .unwrap();
+        assert_eq!(attach["sessionId"], id);
+        assert_eq!(attach["params"]["filter"][0]["type"], "iframe");
+        assert_eq!(
+            messages.iter().any(|msg| msg["method"] == "WebAuthn.enable"),
+            target_type == "page"
+        );
+    }
 }

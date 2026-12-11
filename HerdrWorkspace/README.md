@@ -137,6 +137,21 @@ when applying the approval. Docker retains its usual registry authentication
 through the saved config directory. Credential helpers must be available to the
 service account.
 
+Browser Box automatically dismisses recognized cookie prompts while a bot is
+browsing or a person is watching or controlling the browser. The service uses
+its existing browser-level DevTools connection to install an isolated script in
+each tab. Same-process frames inherit the script, and the service attaches to
+out-of-process frames separately. Registration also runs in documents that were
+already open. This works under page content security policies and ships with the
+service binary, so it requires no Browser Box image rebuild.
+
+The script looks for visible consent controls in supported cookie-management
+platforms or focused overlays with explicit cookie context. It prefers accepting
+cookies over closing the prompt. OAuth, payment, and banking contexts are excluded.
+To exercise the script in Chromium, set `SWARMHUB_E2E_CHROMIUM` to the browser
+executable and run `node --test browser-box/test/cookie-dismiss.test.mjs` from
+`HerdrWorkspace`.
+
 **Recovering a TCP, SSH, or Docker TLS binding.** Use the exact last
 `swarmhub-herdr` executable known to work with that workspace and daemon.
 Preserve its path and SHA-256 digest before upgrading. An executable with the
