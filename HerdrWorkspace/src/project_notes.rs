@@ -41,7 +41,7 @@ const MISSING: &str = "Project or note unavailable.";
 const STALE: &str = "The note has changed. Read the current revision before proposing an edit.";
 
 pub(crate) const CLI_USAGE: &str =
-    "Notes: notes export --project <name|id> --dir <path> [--db <sqlite-path>] | notes compact --project <name|id> [--older-than-days <N>] [--vacuum] [--db <sqlite-path>]";
+    "Notes: notes search '<json>' | notes read '<json>' | notes propose '<json>' | notes export --project <name|id> --dir <path> [--db <sqlite-path>] | notes compact --project <name|id> [--older-than-days <N>] [--vacuum] [--db <sqlite-path>]";
 
 /// Source-system identities are distinct from the project/note/revision used for authorization.
 /// Links and digests are citations, never fetch instructions.
@@ -645,6 +645,7 @@ fn bot_command_inner(
                          FROM note_proposals WHERE project=?1 AND id=?2",
                         params![project, id, AUTO_APPROVE_BY, now],
                     )?;
+                    archive_superseded_revisions(db, project, target_note, next_rev, now)?;
                     links::sync_revision_links(
                         db,
                         project,
@@ -731,6 +732,22 @@ pub(super) fn set_auto_approve_policy(
     })))
 }
 
+// Run after insertion so FTS has already switched to the new head.
+fn archive_superseded_revisions(
+    db: &Connection,
+    project: i64,
+    note: i64,
+    revision: i64,
+    now: i64,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE note_revisions SET archived_ms=?4
+         WHERE project=?1 AND note=?2 AND revision<?3 AND archived_ms IS NULL",
+        params![project, note, revision, now],
+    )?;
+    Ok(())
+}
+
 fn head(db: &Connection, project: i64, note: i64) -> rusqlite::Result<Option<i64>> {
     let latest: Option<(i64, Option<i64>)> = db
         .query_row(
@@ -754,6 +771,7 @@ fn get(
     revision: Option<i64>,
     include_archived: bool,
 ) -> rusqlite::Result<Option<Value>> {
+    // Historical citations stay readable while the note's head is active.
     if !include_archived {
         let latest_archived: Option<Option<i64>> = db
             .query_row(
@@ -777,9 +795,6 @@ fn get(
             params![project, note, revision],
             |r| {
                 let archived_ms: Option<i64> = r.get(10)?;
-                if !include_archived && archived_ms.is_some() {
-                    return Ok(None);
-                }
                 let mut value = json!({
                     "project": project,
                     "note": note,
@@ -797,11 +812,10 @@ fn get(
                 if include_archived {
                     value["archived_ms"] = json!(archived_ms);
                 }
-                Ok(Some(value))
+                Ok(value)
             },
         )
-        .optional()?
-        .flatten();
+        .optional()?;
     Ok(row)
 }
 
@@ -1164,7 +1178,8 @@ pub(super) fn archive_note(
     } else {
         db.execute(
             "UPDATE note_revisions SET archived_ms=NULL
-             WHERE project=?1 AND note=?2 AND archived_ms IS NOT NULL",
+             WHERE project=?1 AND note=?2 AND archived_ms IS NOT NULL
+               AND revision=(SELECT max(revision) FROM note_revisions WHERE project=?1 AND note=?2)",
             params![project, note],
         )?;
         links::sync_unarchived_note(db, project, note)?;
@@ -1478,6 +1493,7 @@ fn review_as(
             params![project, id, now],
         )?;
         let published_note = target.unwrap_or(id);
+        archive_superseded_revisions(db, project, published_note, base.unwrap_or(0) + 1, now)?;
         links::sync_revision_links(
             db,
             project,
@@ -1987,13 +2003,38 @@ fn resolve_cli_db_and_project(
     Ok((db, project_id))
 }
 
-/// CLI handler for `swarmhub-herdr notes export|compact ...`.
+fn parse_note_cli_request(
+    subcommand: &str,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<Command, String> {
+    let tool = match subcommand {
+        "search" => "note_search",
+        "read" => "note_get",
+        "propose" => "note_propose",
+        _ => return Err(format!("Unknown notes subcommand. {CLI_USAGE}")),
+    };
+    let input = args.next()
+        .and_then(|arg| arg.into_string().ok())
+        .filter(|_| args.next().is_none())
+        .ok_or_else(|| format!("Provide one JSON argument object. {CLI_USAGE}"))?;
+    let fields = serde_json::from_str(&input).map_err(|_| "Invalid note arguments JSON.")?;
+    Command::parse(tool, &fields)
+}
+
+/// Handles project note commands for operators and authenticated agent sessions.
 pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(2);
     let Some(sub) = args.next() else {
         return Err(format!("Usage: swarmhub-herdr {CLI_USAGE}").into());
     };
     match sub.to_str() {
+        Some(subcommand @ ("search" | "read" | "propose")) => {
+            use crate::{bots::cli::Ask, helpers::{Action, cli as road}};
+            let command = parse_note_cli_request(subcommand, args)?;
+            let said = road::ask(Action::Bot(Ask::ProjectNote { command }), road::PATIENCE)?;
+            println!("{}", said.text);
+            Ok(())
+        }
         Some("export") => {
             let mut project_spec: Option<String> = None;
             let mut dir: Option<PathBuf> = None;

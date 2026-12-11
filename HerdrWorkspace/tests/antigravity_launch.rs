@@ -95,6 +95,28 @@ fn run_antigravity(root: &Path, cwd: &Path) -> Command {
     command
 }
 
+fn global_mcp_config(root: &Path) -> Value {
+    serde_json::from_slice(&fs::read(root.join(".gemini/config/mcp_config.json")).unwrap()).unwrap()
+}
+
+fn enable_browser_for_bot(root: &Path) {
+    let db = rusqlite::Connection::open(root.join("journal")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE bots(
+            id TEXT PRIMARY KEY, name TEXT, agent_name TEXT, main INTEGER,
+            template TEXT DEFAULT '', model TEXT DEFAULT '', instructions TEXT DEFAULT '',
+            projects TEXT DEFAULT '[]', may_message INTEGER DEFAULT 1,
+            takes_messages INTEGER DEFAULT 1, takes_initiative INTEGER DEFAULT 1,
+            notifications INTEGER DEFAULT 1, noted_launch TEXT, read_through INTEGER DEFAULT 0,
+            created_ms INTEGER DEFAULT 0, updated_ms INTEGER DEFAULT 0,
+            sleeping INTEGER DEFAULT 0, removed_ms INTEGER
+        );
+        CREATE TABLE bot_fallback_off(bot TEXT);
+        CREATE TABLE bot_revisions(bot TEXT, revision INTEGER);
+        INSERT INTO bots(id,name,agent_name,main) VALUES('bot-id','Browser bot','easy-1-t1',1);",
+    ).unwrap();
+}
+
 struct LaunchOutput {
     workspace: String,
     helper: String,
@@ -157,6 +179,7 @@ fn non_helper_launch_still_requires_bot_workspace_marker() {
         "unexpected stderr: {stderr}"
     );
     assert!(!root.path().join(".gemini/config/hooks.json").exists());
+    assert!(!root.path().join(".gemini/config/mcp_config.json").exists());
 }
 
 #[test]
@@ -176,6 +199,7 @@ fn helper_launches_work_in_default_here_and_worktree_dirs_without_polluting_cwd(
     for label in ["default-agents-root", "here-project", "worktree-repo"] {
         let dir = root.path().join(label);
         fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
 
         let launched = parse_launch(run_antigravity(root.path(), &dir).output().unwrap());
         assert_eq!(launched.workspace, dir.to_str().unwrap());
@@ -210,6 +234,9 @@ fn helper_launches_work_in_default_here_and_worktree_dirs_without_polluting_cwd(
         serde_json::from_str(&fs::read_to_string(global_dir.join("hooks.json")).unwrap()).unwrap();
     assert!(hooks.get("user-hook").is_some());
     assert!(hooks.get("swarmhub-helper-reply").is_some());
+    let config = global_mcp_config(root.path());
+    assert_eq!(config["mcpServers"]["swarmhub"]["args"], json!(["mcp"]));
+    assert!(config["mcpServers"].get("swarmhub_browser").is_none());
 }
 
 #[test]
@@ -293,6 +320,45 @@ fn normal_bot_launch_strips_helper_env_and_uses_workspace_hook() {
     assert_eq!(launched.hook_exe, "");
     assert!(bot_ws.join(".agents/hooks.json").is_file());
     assert!(!root.path().join(".gemini/config/hooks.json").exists());
+    let config = global_mcp_config(root.path());
+    assert_eq!(config["mcpServers"]["swarmhub"]["args"], json!(["mcp"]));
+    assert!(config["mcpServers"].get("swarmhub_browser").is_none());
+}
+
+#[test]
+fn browser_bot_registers_both_global_mcp_servers() {
+    let root = tempfile::tempdir().unwrap();
+    journal_with_launch(root.path(), false);
+    enable_browser_for_bot(root.path());
+    fs::write(root.path().join(".swarmhub-workspace"), b"").unwrap();
+    parse_launch(run_antigravity(root.path(), root.path()).output().unwrap());
+    let config = global_mcp_config(root.path());
+    let exe = fs::canonicalize(env!("CARGO_BIN_EXE_swarmhub-herdr")).unwrap();
+    assert_eq!(config["mcpServers"], json!({
+        "swarmhub": {"command": exe, "args": ["mcp"]},
+        "swarmhub_browser": {"command": exe, "args": ["mcp-browser"]}
+    }));
+}
+
+#[test]
+fn disabled_mcp_launches_leave_global_configuration_alone() {
+    for helper in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        journal_with_launch(root.path(), helper);
+        if !helper {
+            enable_browser_for_bot(root.path());
+            fs::write(root.path().join(".swarmhub-workspace"), b"").unwrap();
+        }
+        let config_dir = root.path().join(".gemini/config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let config = config_dir.join("mcp_config.json");
+        let existing = r#"{"mcpServers":{"personal":{"command":"personal-mcp"}}}"#;
+        fs::write(&config, existing).unwrap();
+        parse_launch(run_antigravity(root.path(), root.path())
+            .env("SWARMHUB_DISABLE_MCP", "1")
+            .output().unwrap());
+        assert_eq!(fs::read_to_string(config).unwrap(), existing);
+    }
 }
 
 #[test]

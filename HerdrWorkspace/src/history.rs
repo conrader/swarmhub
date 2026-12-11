@@ -1285,6 +1285,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-playbooks.sql"),
         include_str!("migrate-circuit-breaker.sql"),
         include_str!("migrate-circuit-breaker-incremental.sql"),
+        include_str!("migrate-note-revision-supersession.sql"),
     ]
 }
 
@@ -2134,7 +2135,7 @@ mod tests {
         }
         migrate(&db, None).unwrap();
         migrate(&db, None).unwrap();
-        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 142);
+        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0)).unwrap(), latest_version());
         db.execute("INSERT INTO bot_work_breaker(work_id,updated_ms) VALUES(1,100)", []).unwrap();
         let state: (i64, String, String, i64, i64, String) = db.query_row(
             "SELECT hop_count,distinct_bots_json,pair_trips_json,block_replies,artifact_count,breaker_state

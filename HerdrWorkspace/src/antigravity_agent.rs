@@ -95,21 +95,18 @@ pub fn launch() -> Result<(), Error> {
         .filter(|s| !s.chars().any(char::is_control))
         .ok_or("Invalid workspace program path.")?;
     if is_helper {
-        let home = home.as_deref().ok_or("Missing home directory.")?;
-        install_helper_hook(home)?;
-        let browser = env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
-            && crate::browser_box::browser_for(&journal, &key);
-        if browser {
-            install_global_browser_mcp(home, path)?;
-        }
+        install_helper_hook(home.as_deref().ok_or("Missing home directory.")?)?;
     } else {
         if !crate::gemini_agent::bridge_made(&folder) {
             return Err("Antigravity needs a SwarmHub bot workspace.".into());
         }
         install_hook(&folder, path)?;
-        let browser = env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
-            && crate::browser_box::browser_for(&journal, &key);
-        install_browser(&folder, home.as_deref(), path, browser)?;
+        remove_legacy_browser_plugin(&folder)?;
+    }
+    if let Some(home) = home.as_deref()
+        && env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
+    {
+        install_global_mcp(home, path, crate::browser_box::browser_for(&journal, &key))?;
     }
     let mut args: Vec<_> = env::args_os().skip(2).collect();
     let plain = args.is_empty();
@@ -674,13 +671,6 @@ fn install_helper_hook(home: &Path) -> Result<(), Error> {
     )
 }
 
-/// Registers the Browser Box MCP server in Antigravity's static user-wide `~/.gemini/config/mcp_config.json`.
-///
-/// Antigravity loads `~/.gemini/config/mcp_config.json` unconditionally, whereas workspace plugins under
-/// `.agents/plugins/` are gated by `agy`'s plugin reloader (`rpcs_plugin_auth`) and are skipped when `agy`
-/// has no signed-in Antigravity user (`Not reloading plugin MCP servers: cannot get the signed-in user`).
-/// `swarmhub-herdr mcp-browser` itself enforces per-bot ownership via `SWARMHUB_SESSION_KEY` and `browser.sock`,
-/// so non-browser bots and personal `agy` sessions never receive browser tools.
 const BROWSER_PLUGIN: &str = "swarmhub";
 
 fn browser_manifest() -> Value {
@@ -717,7 +707,9 @@ static GLOBAL_MCP_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const MCP_CONFIG_MAX_BYTES: usize = 1024 * 1024;
 
-fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
+/// Antigravity reads the global MCP config even when its workspace plugin loader
+/// requires sign-in. Each SwarmHub MCP server enforces its own session access.
+fn install_global_mcp(home: &Path, exe: &str, browser: bool) -> Result<(), Error> {
     if !home.is_absolute() {
         return Err("Missing home directory.".into());
     }
@@ -748,7 +740,7 @@ fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
             let meta = file.metadata()?;
             if !meta.is_file() || meta.len() > MCP_CONFIG_MAX_BYTES as u64 {
                 eprintln!(
-                    "Antigravity: {} is not a regular file within {} bytes; skipping browser MCP registration.",
+                    "Antigravity: {} is not a regular file within {} bytes; skipping MCP registration.",
                     path.display(),
                     MCP_CONFIG_MAX_BYTES,
                 );
@@ -760,7 +752,7 @@ fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
                 .read_to_end(&mut bytes)?;
             if bytes.len() > MCP_CONFIG_MAX_BYTES {
                 eprintln!(
-                    "Antigravity: {} exceeds {} bytes; skipping browser MCP registration.",
+                    "Antigravity: {} exceeds {} bytes; skipping MCP registration.",
                     path.display(),
                     MCP_CONFIG_MAX_BYTES,
                 );
@@ -773,7 +765,7 @@ fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
                     Ok(val) => val,
                     Err(err) => {
                         eprintln!(
-                            "Antigravity: {} contains malformed JSON ({err}); skipping browser MCP registration.",
+                            "Antigravity: {} contains malformed JSON ({err}); skipping MCP registration.",
                             path.display(),
                         );
                         return Ok(());
@@ -785,7 +777,7 @@ fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, json!({})),
         Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
             eprintln!(
-                "Antigravity: {} is a symlink; skipping browser MCP registration.",
+                "Antigravity: {} is a symlink; skipping MCP registration.",
                 path.display(),
             );
             return Ok(());
@@ -794,7 +786,7 @@ fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
     };
     let Some(root_obj) = root.as_object_mut() else {
         eprintln!(
-            "Antigravity: {} is not a JSON object; skipping browser MCP registration.",
+            "Antigravity: {} is not a JSON object; skipping MCP registration.",
             path.display(),
         );
         return Ok(());
@@ -805,27 +797,33 @@ fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
         .as_object_mut()
     else {
         eprintln!(
-            "Antigravity: mcpServers in {} is not a JSON object; skipping browser MCP registration.",
+            "Antigravity: mcpServers in {} is not a JSON object; skipping MCP registration.",
             path.display(),
         );
         return Ok(());
     };
-    let desired = json!({"command": exe, "args": ["mcp-browser"]});
-    if let Some(existing) = servers.get(crate::browser_box::SERVER) {
-        if existing == &desired {
-            return Ok(());
+    let mut changed = false;
+    for (name, subcommand) in [("swarmhub", "mcp"), (crate::browser_box::SERVER, "mcp-browser")] {
+        if name == crate::browser_box::SERVER && !browser {
+            continue;
         }
-        // Preserve any user-authored `swarmhub_browser` entry that is not ours.
-        if existing.get("args") != Some(&json!(["mcp-browser"])) {
-            eprintln!(
-                "Antigravity: {} in {} is not SwarmHub's browser MCP entry; left as it is.",
-                crate::browser_box::SERVER,
-                path.display(),
-            );
-            return Ok(());
+        let args = json!([subcommand]);
+        let desired = json!({"command": exe, "args": args});
+        if let Some(existing) = servers.get(name) {
+            if existing == &desired {
+                continue;
+            }
+            if existing.get("args") != Some(&args) {
+                eprintln!("Antigravity: custom MCP entry {name} in {} was preserved.", path.display());
+                continue;
+            }
         }
+        servers.insert(name.to_string(), desired);
+        changed = true;
     }
-    servers.insert(crate::browser_box::SERVER.to_string(), desired);
+    if !changed {
+        return Ok(());
+    }
     let mut tmp = tempfile::NamedTempFile::new_in(&config_dir)?;
     serde_json::to_writer_pretty(&mut tmp, &root)?;
     tmp.flush()?;
@@ -836,21 +834,14 @@ fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Registers `swarmhub_browser` in `~/.gemini/config/mcp_config.json` when this bot has the browser, and removes
-/// SwarmHub's legacy workspace plugin `.agents/plugins/swarmhub` so it never collides with the global entry.
-/// A `swarmhub` plugin the person wrote themselves is never touched.
-fn install_browser(folder: &Path, home: Option<&Path>, exe: &str, browser: bool) -> Result<(), Error> {
+/// Removes the legacy workspace browser plugin so it cannot collide with the global entry.
+fn remove_legacy_browser_plugin(folder: &Path) -> Result<(), Error> {
     let dir = folder.join(".agents/plugins").join(BROWSER_PLUGIN);
     if dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
         if browser_plugin_is_ours(&dir) {
             fs::remove_dir_all(&dir)?;
         } else {
             eprintln!("Antigravity: {} is not SwarmHub's browser plugin; left as it is.", dir.display());
-        }
-    }
-    if browser {
-        if let Some(home) = home.filter(|p| p.is_absolute()) {
-            install_global_browser_mcp(home, exe)?;
         }
     }
     Ok(())
@@ -2989,7 +2980,8 @@ mod tests {
         )
         .unwrap();
 
-        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
+        super::remove_legacy_browser_plugin(&folder).unwrap();
+        super::install_global_mcp(&home, "/opt/bin/swarmhub-herdr", true).unwrap();
         assert!(!legacy_dir.exists());
         let config: Value = serde_json::from_slice(&fs::read(&global_cfg).unwrap()).unwrap();
         assert_eq!(
@@ -2997,13 +2989,14 @@ mod tests {
             json!({
                 "mcpServers": {
                     "other": {"command": "other-mcp"},
+                    "swarmhub": {"command": "/opt/bin/swarmhub-herdr", "args": ["mcp"]},
                     "swarmhub_browser": {"command": "/opt/bin/swarmhub-herdr", "args": ["mcp-browser"]}
                 }
             })
         );
         // Idempotent on repeat calls, and another bot without browser does not remove the shared entry.
-        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
-        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", false).unwrap();
+        super::install_global_mcp(&home, "/opt/bin/swarmhub-herdr", true).unwrap();
+        super::install_global_mcp(&home, "/opt/bin/swarmhub-herdr", false).unwrap();
         let after: Value = serde_json::from_slice(&fs::read(&global_cfg).unwrap()).unwrap();
         assert_eq!(after, config);
     }
@@ -3023,11 +3016,28 @@ mod tests {
         let custom_mcp = r#"{"mcpServers":{"swarmhub_browser":{"command":"/custom/browser","args":["--custom"]}}}"#;
         fs::write(&global_cfg, custom_mcp).unwrap();
 
-        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", false).unwrap();
-        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
+        super::remove_legacy_browser_plugin(&folder).unwrap();
+        super::install_global_mcp(&home, "/opt/bin/swarmhub-herdr", false).unwrap();
+        super::install_global_mcp(&home, "/opt/bin/swarmhub-herdr", true).unwrap();
         assert_eq!(fs::read_to_string(dir.join("plugin.json")).unwrap(), own);
         assert!(dir.join("skills.md").exists());
-        assert_eq!(fs::read_to_string(&global_cfg).unwrap(), custom_mcp);
+        let saved: Value = serde_json::from_slice(&fs::read(&global_cfg).unwrap()).unwrap();
+        assert_eq!(saved["mcpServers"]["swarmhub_browser"], json!({"command":"/custom/browser","args":["--custom"]}));
+        assert_eq!(saved["mcpServers"]["swarmhub"], json!({"command":"/opt/bin/swarmhub-herdr","args":["mcp"]}));
+    }
+
+    #[test]
+    fn coordination_mcp_registration_preserves_a_custom_server_with_the_same_name() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join(".gemini/config")).unwrap();
+        let config_path = home.path().join(".gemini/config/mcp_config.json");
+        let custom = json!({"command": "/custom/swarmhub", "args": ["--custom"]});
+        fs::write(&config_path, json!({"mcpServers": {"swarmhub": custom}}).to_string()).unwrap();
+
+        super::install_global_mcp(home.path(), "/opt/bin/swarmhub-herdr", true).unwrap();
+        let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["swarmhub"], custom);
+        assert_eq!(config["mcpServers"]["swarmhub_browser"]["args"], json!(["mcp-browser"]));
     }
 
     #[test]
@@ -3042,13 +3052,13 @@ mod tests {
         // Malformed JSON skips gracefully without failing launch or overwriting the file.
         let malformed = "{ not valid json";
         fs::write(&global_cfg, malformed).unwrap();
-        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
+        super::install_global_mcp(&home, "/opt/bin/swarmhub-herdr", true).unwrap();
         assert_eq!(fs::read_to_string(&global_cfg).unwrap(), malformed);
 
         // Existing permissions are preserved when updating a valid config.
         fs::write(&global_cfg, r#"{"mcpServers":{}}"#).unwrap();
         fs::set_permissions(&global_cfg, fs::Permissions::from_mode(0o640)).unwrap();
-        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
+        super::install_global_mcp(&home, "/opt/bin/swarmhub-herdr", true).unwrap();
         let mode = fs::metadata(&global_cfg).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
 
@@ -3057,7 +3067,7 @@ mod tests {
         fs::write(&outside, "{}").unwrap();
         fs::remove_file(&global_cfg).unwrap();
         std::os::unix::fs::symlink(&outside, &global_cfg).unwrap();
-        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
+        super::install_global_mcp(&home, "/opt/bin/swarmhub-herdr", true).unwrap();
         assert_eq!(fs::read_to_string(&outside).unwrap(), "{}");
     }
 
@@ -3077,27 +3087,8 @@ mod tests {
         let mut handles = Vec::new();
         for i in 0..8 {
             let home = home.clone();
-            let folder = scratch.path().join(format!("bot-{i}"));
-            fs::create_dir_all(&folder).unwrap();
             handles.push(std::thread::spawn(move || {
-                if i % 2 == 0 {
-                    super::install_browser(
-                        &folder,
-                        Some(&home),
-                        "/opt/bin/swarmhub-herdr",
-                        true,
-                    )
-                    .unwrap();
-                } else {
-                    // Non-browser bot launch must never clobber swarmhub_browser or docs.
-                    super::install_browser(
-                        &folder,
-                        Some(&home),
-                        "/opt/bin/swarmhub-herdr",
-                        false,
-                    )
-                    .unwrap();
-                }
+                super::install_global_mcp(&home, "/opt/bin/swarmhub-herdr", i % 2 == 0).unwrap();
             }));
         }
         for handle in handles {

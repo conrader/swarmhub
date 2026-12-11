@@ -112,6 +112,27 @@ fn seed_chunk_vectors(
 }
 
 #[test]
+fn notes_cli_parses_mcp_arguments_and_documents_the_fallbacks() {
+    for (subcommand, tool, args) in [
+        ("search", "note_search", json!({"project":1,"query":"turbine","limit":5})),
+        ("read", "note_get", json!({"project":1,"note":2,"revision":3})),
+        ("propose", "note_propose", json!({
+            "project":1,"note":2,"base":3,"key":"edit","title":"Title","body":"Body","source":"Wiki"
+        })),
+    ] {
+        let input = std::ffi::OsString::from(args.to_string());
+        assert_eq!(
+            parse_note_cli_request(subcommand, std::iter::once(input.clone())).unwrap(),
+            Command::parse(tool, &args).unwrap(),
+        );
+        assert!(parse_note_cli_request(subcommand, [input, "extra".into()].into_iter()).is_err());
+        let missing = parse_note_cli_request(subcommand, std::iter::empty()).unwrap_err();
+        assert!(missing.contains(&format!("notes {subcommand} '<json>'")));
+        assert!(parse_note_cli_request(subcommand, ["[]".into()].into_iter()).is_err());
+    }
+}
+
+#[test]
 fn drafts_retries_stale_heads_and_revocation() {
     let p = Notes::new();
     let a = p.draft("new", "valve", None);
@@ -510,6 +531,65 @@ fn migration_from_legacy_content_duplicating_fts_preserves_and_reindexes_notes()
 }
 
 #[test]
+fn approved_edit_archives_history_and_publishes_only_the_new_head() {
+    let p = Notes::new();
+    let note = p.draft("revision-one", "Old turbine handbook", None);
+    p.approve_at(1, note, 1000).unwrap();
+    let edit = p.draft("revision-two", "New rotor handbook", Some((note, 1)));
+    p.approve_at(1, edit, 2000).unwrap();
+
+    assert_eq!(p.call("note_get", json!({"project":1,"note":note})).unwrap()["revision"], 2);
+    assert_eq!(p.call("note_get", json!({"project":1,"note":note,"revision":1})).unwrap()["title"], "Old turbine handbook");
+    let list = p.call("note_list", json!({"project":1})).unwrap();
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["items"][0]["revision"], 2);
+    let delta = p.call("note_delta", json!({"project":1,"since_ms":2000})).unwrap();
+    assert_eq!(delta["items"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["items"][0]["status"], "updated");
+
+    let db = p.history.db().unwrap();
+    assert_eq!(get(&db, 1, note, Some(1), true).unwrap().unwrap()["archived_ms"], 2000);
+    assert_eq!(get(&db, 1, note, Some(2), true).unwrap().unwrap()["archived_ms"], Value::Null);
+    seed_chunk_vectors(&db, 1, edit, "bge-m3", |_| vec![1.0, 0.0]);
+    let counts: (i64, i64) = db.query_row(
+        "SELECT (SELECT count(*) FROM note_revisions WHERE project=1 AND archived_ms IS NULL),
+                (SELECT count(DISTINCT proposal) FROM note_chunk_vectors)",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(counts, (1, 1));
+    let export_dir = p._dir.path().join("export");
+    assert_eq!(export_project_to_dir(&db, 1, &export_dir).unwrap(), 1);
+    let file = std::fs::read_dir(export_dir).unwrap().next().unwrap().unwrap();
+    let contents = std::fs::read_to_string(file.path()).unwrap();
+    assert!(contents.contains("revision: 2\n"));
+    assert!(!contents.contains("Old turbine handbook"));
+    assert!(retrieval::search(&db, 1, "turbine", retrieval::SearchOptions::default()).unwrap().hits.is_empty());
+}
+
+#[test]
+fn supersession_migration_backfills_only_unarchived_history() {
+    let p = Notes::new();
+    let note = p.draft("legacy-one", "Legacy handbook", None);
+    p.approve_at(1, note, 1000).unwrap();
+    let edit = p.draft("legacy-two", "Current handbook", Some((note, 1)));
+    p.approve_at(1, edit, 2000).unwrap();
+    let archived_note = p.draft("archived", "Archived handbook", None);
+    p.approve_at(1, archived_note, 1000).unwrap();
+    let db = p.history.db().unwrap();
+    archive_note(&db, 1, archived_note, true, 3000).unwrap();
+    db.execute("UPDATE note_revisions SET archived_ms=NULL WHERE proposal=?1", [note]).unwrap();
+    db.pragma_update(None, "user_version", 142).unwrap();
+
+    crate::history::migrate(&db, None).unwrap();
+    crate::history::migrate(&db, None).unwrap();
+
+    assert_eq!(get(&db, 1, note, Some(1), true).unwrap().unwrap()["archived_ms"], 2000);
+    assert_eq!(get(&db, 1, note, Some(2), true).unwrap().unwrap()["archived_ms"], Value::Null);
+    assert_eq!(get(&db, 1, archived_note, None, true).unwrap().unwrap()["archived_ms"], 3000);
+    assert_eq!(get(&db, 1, note, None, false).unwrap().unwrap()["revision"], 2);
+}
+
+#[test]
 fn soft_archive_hides_notes_clears_vectors_and_links_and_supports_unarchive() {
     let p = Notes::new();
     let target = p.draft("target", "SwarmHub", None);
@@ -578,6 +658,8 @@ fn soft_archive_hides_notes_clears_vectors_and_links_and_supports_unarchive() {
         // Unarchive restores FTS and note_links.
         let restored = archive_note(&db, 1, id, false, 6000).unwrap().unwrap();
         assert_eq!(restored["archived"], false);
+        assert!(get(&db, 1, id, Some(1), true).unwrap().unwrap()["archived_ms"].is_number());
+        assert_eq!(get(&db, 1, id, None, false).unwrap().unwrap()["revision"], 2);
         let links_restored: i64 = db
             .query_row(
                 "SELECT count(*) FROM note_links WHERE project=1 AND from_note=?1 AND to_note=?2",
@@ -1699,6 +1781,8 @@ fn auto_approve_trusted_bots_policy_and_markdown_export() {
     let export_dir = p._dir.path().join("export");
     {
         let db = p.history.db().unwrap();
+        assert_eq!(get(&db, 1, note_id, Some(1), true).unwrap().unwrap()["archived_ms"], 1);
+        assert_eq!(get(&db, 1, note_id, Some(2), true).unwrap().unwrap()["archived_ms"], Value::Null);
         let count = export_project_to_dir(&db, 1, &export_dir).unwrap();
         assert_eq!(count, 1, "only the approved active note should be exported");
     }

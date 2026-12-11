@@ -18,6 +18,9 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let launch_key = std::env::var("SWARMHUB_LAUNCH_KEY").ok();
+    let tools_enabled = has_launch_key(launch_key.as_deref())
+        && std::env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1");
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = io::BufReader::new(stdin.lock());
@@ -40,7 +43,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let response = match serde_json::from_str::<Value>(line) {
-            Ok(message) => handle_message(&message, &dispatch),
+            Ok(message) => handle_message(&message, tools_enabled, &dispatch),
             Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error: expected a JSON-RPC 2.0 object.")),
         };
         if let Some(reply) = response {
@@ -148,9 +151,14 @@ fn negotiate_protocol(requested: Option<&str>) -> &'static str {
     }
 }
 
+fn has_launch_key(key: Option<&str>) -> bool {
+    key.is_some_and(|key| !key.is_empty())
+}
+
 /// Handles one parsed JSON-RPC 2.0 message. Returns `None` for notifications (no `id`).
 pub(super) fn handle_message(
     message: &Value,
+    tools_enabled: bool,
     exec: &dyn Fn(Action) -> Result<String, String>,
 ) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -183,6 +191,10 @@ pub(super) fn handle_message(
             )
         }
         "ping" => rpc_result(id, json!({})),
+        "tools/list" if !tools_enabled => rpc_result(id, json!({ "tools": [] })),
+        "tools/call" if !tools_enabled => {
+            rpc_result(id, tool_err("SwarmHub MCP tools require an enabled SwarmHub launch.".into()))
+        }
         "tools/list" => rpc_result(id, json!({ "tools": tool_definitions() })),
         "tools/call" => {
             let name = params
@@ -1451,6 +1463,25 @@ mod tests {
     }
 
     #[test]
+    fn standalone_mcp_keeps_protocol_alive_without_exposing_tools() {
+        let noop = |_: Action| unreachable!("standalone MCP must not dispatch tools");
+        for key in [None, Some(""), Some("launch-key")] {
+            let request = |method| handle_message(
+                &json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"name":"bot_list"}}),
+                has_launch_key(key),
+                &noop,
+            ).unwrap();
+            assert!(request("initialize")["result"]["serverInfo"].is_object());
+            assert_eq!(request("ping")["result"], json!({}));
+            let tools = request("tools/list");
+            assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), if key == Some("launch-key") { 69 } else { 0 });
+            if key != Some("launch-key") {
+                assert_eq!(request("tools/call")["result"]["isError"], true);
+            }
+        }
+    }
+
+    #[test]
     fn mcp_handshake_and_tool_listing_follow_json_rpc_2() {
         let noop = |_: Action| -> Result<String, String> { unreachable!() };
         let init = handle_message(
@@ -1460,6 +1491,7 @@ mod tests {
                 "method": "initialize",
                 "params": { "protocolVersion": "2025-03-26" }
             }),
+            true,
             &noop,
         )
         .unwrap();
@@ -1471,6 +1503,7 @@ mod tests {
         assert!(
             handle_message(
                 &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                true,
                 &noop
             )
             .is_none()
@@ -1478,6 +1511,7 @@ mod tests {
 
         let listed = handle_message(
             &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            true,
             &noop,
         )
         .unwrap();
@@ -1587,7 +1621,7 @@ mod tests {
         for sleeping in [true, false] {
             testing::set_sleeping(&history.db().unwrap(), &peer, sleeping, 1).unwrap();
             let reply = handle_message(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
-                "params":{"name":"bot_list"}}), &|action| {
+                "params":{"name":"bot_list"}}), true, &|action| {
                 assert_eq!(action, Action::Bot(cli::Ask::List));
                 Ok(testing::at(&history, 1, &Settings::default(), |ctx| rules::list_text(ctx, &main)))
             }).unwrap();
@@ -1618,6 +1652,7 @@ mod tests {
                     "method": "tools/call",
                     "params": { "name": name, "arguments": arguments }
                 }),
+                true,
                 &exec,
             )
             .unwrap()
@@ -1744,6 +1779,7 @@ mod tests {
                     "arguments": { "to": "Infra", "text": large, "wake": true }
                 }
             }),
+            true,
             &|action| {
                 assert!(matches!(
                     action,
@@ -1770,6 +1806,7 @@ mod tests {
                         "arguments": { "to": "Infra", "text": "hi", "alert": true, bad_field: "yes" }
                     }
                 }),
+                true,
                 &|_| unreachable!(),
             )
             .unwrap();
