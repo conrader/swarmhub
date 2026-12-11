@@ -38,9 +38,8 @@ extension ChatMessage {
 }
 
 /// A file attached to a user message. Images are stored downscaled in `attachments/` next to store.json;
-/// small text files are kept inline because they are sent as a fenced block anyway. P19: a PDF, RTF, DOC
-/// or DOCX is a `.text` attachment with its document MIME type, the text read on the Mac, its page count
-/// and a one-line summary (no new `Kind`, so older builds still decode it).
+/// Text files are stored inline. Extracted documents also carry their document MIME type, summary,
+/// and, when applicable, a count of pages, sheets, or slides.
 struct ChatAttachment: Identifiable, Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable { case image, text, video }
     let id: UUID; let kind: Kind; let name: String; let mimeType: String; let byteCount: Int
@@ -61,13 +60,20 @@ extension ChatAttachment {
         sourceArtifactID = try c.decodeIfPresent(UUID.self, forKey: .sourceArtifactID)
     }
 
-    /// Documents read on the Mac (PDF, RTF, DOC, DOCX), told apart from plain text files by MIME type.
-    var isDocument: Bool { kind == .text && DocumentKind(mimeType: mimeType) != nil }
-    /// "12 pages" for a PDF, else the format ("DOCX").
+    var isDocument: Bool {
+        guard kind == .text, let document = DocumentKind(mimeType: mimeType) else { return false }
+        return document != .csv || summary != nil
+    }
+
     var documentLabel: String? {
-        guard let document = DocumentKind(mimeType: mimeType) else { return nil }
-        if let pageCount { return pageCount == 1 ? "1 page" : "\(pageCount) pages" }
-        return document.label
+        guard isDocument, let document = DocumentKind(mimeType: mimeType) else { return nil }
+        guard let pageCount else { return document.label }
+        let unit = switch document {
+        case .xlsx: "sheet"
+        case .pptx: "slide"
+        default: "page"
+        }
+        return "\(pageCount) \(unit)" + (pageCount == 1 ? "" : "s")
     }
 }
 

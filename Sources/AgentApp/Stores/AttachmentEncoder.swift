@@ -9,7 +9,7 @@ enum AttachmentError: LocalizedError, Equatable {
     case locked(String), noText(String), copyRestricted(String)
     var errorDescription: String? {
         switch self {
-        case .unsupported(let name): "Can’t attach “\(name)”: only images, movies, PDF, RTF, DOC, DOCX and text files (text up to 200 KB) can be sent."
+        case .unsupported(let name): "Can’t attach “\(name)”: Supported formats are images, audio, movies, PDF, RTF, DOC, DOCX, XLSX, XLSM, PPTX, CSV, TSV, and other text files up to 200 KB."
         case .tooLarge(let name, let limit): "Can’t attach “\(name)”: it is larger than \(limit)."
         case .unreadable(let name): "Can’t read “\(name)”."
         case .locked(let name): "“\(name)” is password-protected. Remove the password and attach it again."
@@ -21,7 +21,7 @@ enum AttachmentError: LocalizedError, Equatable {
 
 /// Turns picked, dropped or pasted files into message attachments. Images become `data:image/...`
 /// parts (long edge ≤ 2048 px, data URL ≤ 5 MB); text files ≤ 200 KB are sent inline as a fenced block.
-/// P19: PDF, RTF, DOC and DOCX are read on the Mac by `prepareAll` (see `AttachmentDocumentReader`).
+/// Documents are read on the Mac by `prepareAll` (see `AttachmentDocumentReader`).
 struct AttachmentEncoder {
     static let maxImageEdge = 2048
     static let maxImageDataURLBytes = 5 * 1024 * 1024

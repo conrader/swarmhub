@@ -246,7 +246,7 @@ struct ComposerView: View {
             }
         }
         .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 14).frame(maxWidth: 768)
-        .fileImporter(isPresented: $importing, allowedContentTypes: imagePicker ? [.image] : [.item], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: imagePicker ? [.image] : DocumentKind.officeContentTypes + [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
             let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
             attach(urls); scoped.forEach { $0.stopAccessingSecurityScopedResource() }

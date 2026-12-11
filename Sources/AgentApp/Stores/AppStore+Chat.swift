@@ -11,7 +11,7 @@ extension AppStore {
         }
     }
 
-    /// Like `prepareAttachments`, but documents (PDF, RTF, DOC, DOCX) are read off the main actor and one
+    /// Like `prepareAttachments`, but documents are read off the main actor and one
     /// file may yield several attachments. Files go in order; a refusal is reported and skips only that file.
     /// Cancelling the calling task stops between pages and leaves no page-image files behind.
     func prepareAttachmentsAsync(_ urls: [URL]) async -> [ChatAttachment] {
