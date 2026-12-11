@@ -20,8 +20,8 @@ pub(crate) const PROACTIVE_CONTEXT_CEILING_TOKENS: i64 = 150_000;
 pub(crate) const PROACTIVE_IDLE_CONTEXT_CEILING_TOKENS: i64 = 130_000;
 const LARGE_WINDOW_MIN_TOKENS: i64 = 900_000;
 const LARGE_WINDOW_FALLBACK_TOKENS: i64 = 1_000_000;
-const LARGE_WINDOW_CONTEXT_TOKENS: i64 = 350_000;
-const LARGE_WINDOW_IDLE_CONTEXT_TOKENS: i64 = 200_000;
+pub(super) const LARGE_WINDOW_CONTEXT_TOKENS: i64 = 500_000;
+const LARGE_WINDOW_IDLE_CONTEXT_TOKENS: i64 = 300_000;
 const LARGE_WINDOW_IDLE_SECONDS: u64 = 900;
 const LEGACY_IDLE_SECONDS: u64 = 7_200;
 pub(crate) const POST_REPLY_GRACE_MS: i64 = 600_000;
@@ -73,6 +73,23 @@ pub(super) fn ready(agent: &Terminal) -> bool {
             .is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
 }
 
+pub(super) fn is_large_window(window: Option<i64>, template: &str, model: Option<&str>) -> bool {
+    window.filter(|&tokens| tokens > 0).map_or_else(
+        || {
+            let template = template.to_ascii_lowercase();
+            let runtime = template.strip_prefix("swarmhub-").unwrap_or(&template);
+            matches!(runtime, "antigravity" | "gemini")
+                || model.is_some_and(|model| {
+                    let model = model.to_ascii_lowercase();
+                    model.contains("gemini-4")
+                        || model.contains("gemini 4")
+                        || model.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == "1m")
+                })
+        },
+        |window| window >= LARGE_WINDOW_MIN_TOKENS,
+    )
+}
+
 fn due(
     db: &Connection,
     core: &str,
@@ -112,19 +129,10 @@ fn due(
         return Ok(None);
     }
     let window = window.filter(|&tokens| tokens > 0);
-    let large_window = window.map_or_else(
-        || {
-            let template = agent.template.as_deref().unwrap_or(&bot.template);
-            let template = template.to_ascii_lowercase();
-            let runtime = template.strip_prefix("swarmhub-").unwrap_or(&template);
-            matches!(runtime, "antigravity" | "gemini")
-                || model.as_deref().is_some_and(|model| {
-                    let model = model.to_ascii_lowercase();
-                    model.contains("gemini-4") || model.contains("gemini 4")
-                        || model.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == "1m")
-                })
-        },
-        |window| window >= LARGE_WINDOW_MIN_TOKENS,
+    let large_window = is_large_window(
+        window,
+        agent.template.as_deref().unwrap_or(&bot.template),
+        model.as_deref(),
     );
     let emergency_window = window.or(large_window.then_some(LARGE_WINDOW_FALLBACK_TOKENS));
     let emergency = emergency_window.is_some_and(|window| {
@@ -804,13 +812,16 @@ mod tests {
         })).unwrap();
 
         for (tokens, idle_seconds, expected) in [
-            (143_000, 9, false),
-            (143_000, 1_200, false),
-            (199_999, 1_200, false),
-            (220_000, 899, false),
-            (220_000, 1_200, true),
-            (360_000, 120, false),
-            (360_000, 601, true),
+            (260_000, 1_200, false),
+            (390_000, 601, false),
+            (299_999, 1_200, false),
+            (310_000, 600, false),
+            (300_000, 899, false),
+            (300_000, 900, true),
+            (310_000, 1_200, true),
+            (499_999, 601, false),
+            (500_000, 599, false),
+            (500_000, 600, true),
             (799_999, 9, false),
             (800_000, 9, true),
         ] {
@@ -863,7 +874,7 @@ mod tests {
         let settings = Settings::load(&db).unwrap();
         db.execute(
             "UPDATE journal SET session_usage=?1 WHERE launch_key=?2",
-            params![r#"{"context_tokens":220000,"window_tokens":1000000}"#, key],
+            params![r#"{"context_tokens":310000,"window_tokens":1000000}"#, key],
         ).unwrap();
         let now = 100_000_000;
         let mut agent: Terminal = serde_json::from_value(serde_json::json!({

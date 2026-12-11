@@ -13,6 +13,7 @@
 
 #![allow(dead_code)]
 
+use super::rotation::{LARGE_WINDOW_CONTEXT_TOKENS, is_large_window};
 use crate::{Workspace, core::Terminal, history::History, live_reply::Drafts};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -27,6 +28,7 @@ pub(crate) const BACKGROUND_PERSON_WAITING_MS: i64 = 15_000;
 pub(crate) const MAIN_SOFT_TOOL_CALLS: u32 = 25;
 /// Soft main-chat context threshold (tokens) before nudging the bot to wrap up & offload.
 pub(crate) const MAIN_SOFT_CONTEXT_TOKENS: i64 = 180_000;
+const LARGE_WINDOW_SOFT_CONTEXT_TOKENS: i64 = 400_000;
 /// Soft consecutive pure-poll tool-call limit in a main-chat turn.
 pub(crate) const MAIN_SOFT_CONSECUTIVE_POLLS: u32 = 6;
 
@@ -214,6 +216,9 @@ pub(crate) struct Observation {
     pub turn_tool_calls: u32,
     /// Latest context size in tokens (max of current turn transcript and `session_usage`).
     pub context_tokens: i64,
+    pub large_window: bool,
+    /// Native children still in a state that blocks rotation.
+    pub active_native_children: bool,
     /// Trailing consecutive pure-poll tool calls in the current turn.
     pub consecutive_polls: u32,
 }
@@ -257,12 +262,14 @@ struct ActiveTurn {
 #[derive(Default, Debug)]
 pub(crate) struct TurnGuard {
     turns: HashMap<String, ActiveTurn>,
+    context_ceiling_launches: HashMap<String, String>,
 }
 
 fn ceiling_reasons(
     turn_tool_calls: u32,
     context_tokens: i64,
     consecutive_polls: u32,
+    context_ceiling: i64,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
     if turn_tool_calls >= MAIN_CEILING_TOOL_CALLS {
@@ -270,11 +277,11 @@ fn ceiling_reasons(
             "{turn_tool_calls}/{MAIN_CEILING_TOOL_CALLS} tool calls in this turn"
         ));
     }
-    if context_tokens >= MAIN_CEILING_CONTEXT_TOKENS {
+    if context_tokens >= context_ceiling {
         reasons.push(format!(
             "{}k/{}k context tokens",
             context_tokens / 1_000,
-            MAIN_CEILING_CONTEXT_TOKENS / 1_000
+            context_ceiling / 1_000
         ));
     }
     if consecutive_polls >= MAIN_CEILING_CONSECUTIVE_POLLS {
@@ -289,6 +296,8 @@ fn soft_reasons(
     turn_tool_calls: u32,
     context_tokens: i64,
     consecutive_polls: u32,
+    context_soft: i64,
+    context_ceiling: i64,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
     if turn_tool_calls >= MAIN_SOFT_TOOL_CALLS {
@@ -296,11 +305,11 @@ fn soft_reasons(
             "{turn_tool_calls} tool calls in this turn (ceiling {MAIN_CEILING_TOOL_CALLS})"
         ));
     }
-    if context_tokens >= MAIN_SOFT_CONTEXT_TOKENS {
+    if context_tokens >= context_soft {
         reasons.push(format!(
             "{}k context tokens (ceiling {}k)",
             context_tokens / 1_000,
-            MAIN_CEILING_CONTEXT_TOKENS / 1_000
+            context_ceiling / 1_000
         ));
     }
     if consecutive_polls >= MAIN_SOFT_CONSECUTIVE_POLLS {
@@ -375,11 +384,35 @@ impl TurnGuard {
             let turn_tool_calls = obs.turn_tool_calls.max(draft_turn_calls);
             let journal_id = (obs.turn_id > 0).then_some(obs.turn_id).or(obs.launch_id);
 
+            let (context_soft, context_ceiling) = if obs.large_window {
+                (LARGE_WINDOW_SOFT_CONTEXT_TOKENS, LARGE_WINDOW_CONTEXT_TOKENS)
+            } else {
+                (MAIN_SOFT_CONTEXT_TOKENS, MAIN_CEILING_CONTEXT_TOKENS)
+            };
+            let context_only_ceiling = obs.context_tokens >= context_ceiling
+                && turn_tool_calls < MAIN_CEILING_TOOL_CALLS
+                && obs.consecutive_polls < MAIN_CEILING_CONSECUTIVE_POLLS;
+            let suppress_context = obs.large_window
+                && context_only_ceiling
+                && (obs.active_helpers > 0
+                    || obs.active_native_children
+                    || self.context_ceiling_launches.get(&obs.bot_id) == Some(&obs.launch_key));
+            // A suppressed context ceiling must not fall through to a soft context nudge.
+            let context_tokens = if suppress_context { 0 } else { obs.context_tokens };
+
             if !entry.marathon_ceiling_hit {
-                let reasons =
-                    ceiling_reasons(turn_tool_calls, obs.context_tokens, obs.consecutive_polls);
+                let reasons = ceiling_reasons(
+                    turn_tool_calls,
+                    context_tokens,
+                    obs.consecutive_polls,
+                    context_ceiling,
+                );
                 if !reasons.is_empty() {
                     let summary = reasons.join(", ");
+                    if obs.large_window && context_tokens >= context_ceiling {
+                        self.context_ceiling_launches
+                            .insert(obs.bot_id.clone(), obs.launch_key.clone());
+                    }
                     entry.marathon_ceiling_hit = true;
                     entry.marathon_soft_warned = true;
                     steers.push(Steer {
@@ -397,8 +430,13 @@ impl TurnGuard {
             }
 
             if !entry.marathon_soft_warned {
-                let reasons =
-                    soft_reasons(turn_tool_calls, obs.context_tokens, obs.consecutive_polls);
+                let reasons = soft_reasons(
+                    turn_tool_calls,
+                    context_tokens,
+                    obs.consecutive_polls,
+                    context_soft,
+                    context_ceiling,
+                );
                 if !reasons.is_empty() {
                     let summary = reasons.join(", ");
                     entry.marathon_soft_warned = true;
@@ -518,7 +556,14 @@ fn observe_bots(
                 EXISTS(SELECT 1 FROM helpers h WHERE h.launch=j.id),
                 coalesce(json_extract(CASE WHEN json_valid(j.launch_runtime) THEN j.launch_runtime END, '$.harness')='Antigravity CLI', 0),
                 coalesce(s.conversation, j.usage_thread),
-                json_extract(CASE WHEN json_valid(j.session_usage) THEN j.session_usage END, '$.context_tokens')
+                json_extract(CASE WHEN json_valid(j.session_usage) THEN j.session_usage END, '$.context_tokens'),
+                CASE WHEN json_type(CASE WHEN json_valid(j.session_usage) THEN j.session_usage END, '$.window_tokens') = 'integer'
+                       AND typeof(json_extract(CASE WHEN json_valid(j.session_usage) THEN j.session_usage END, '$.window_tokens')) = 'integer'
+                     THEN json_extract(j.session_usage, '$.window_tokens') END,
+                CASE WHEN json_type(CASE WHEN json_valid(j.session_usage) THEN j.session_usage END, '$.model') = 'text'
+                     THEN json_extract(j.session_usage, '$.model') END,
+                EXISTS(SELECT 1 FROM native_children n WHERE n.launch=j.id
+                       AND json_extract(n.summary,'$.state') IN ('working','running','blocked','starting'))
          FROM journal j
          LEFT JOIN antigravity_sessions s ON s.launch=j.id
          WHERE j.launch_key=?1 AND j.core_id=?2",
@@ -543,22 +588,40 @@ fn observe_bots(
         let Some(launch_key) = terminal.launch_key() else {
             continue;
         };
-        let launch_row: Option<(i64, bool, bool, Option<String>, Option<i64>)> = launch_stmt
+        let launch_row = launch_stmt
             .query_row(params![launch_key, core_id], |row| {
                 Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, bool>(7)?,
                 ))
             })
             .optional()?;
-        let (launch_id, db_antigravity, conversation_id, session_usage_ctx) = match launch_row {
-            Some((_, true, _, _, _)) => continue,
-            Some((id, false, agy, conv, ctx)) => (Some(id), agy, conv, ctx),
-            None => (None, false, None, None),
+        let (
+            launch_id,
+            db_antigravity,
+            conversation_id,
+            session_usage_ctx,
+            window,
+            model,
+            active_native_children,
+        ) = match launch_row {
+            Some((_, true, ..)) => continue,
+            Some((id, false, agy, conv, ctx, window, model, children)) => {
+                (Some(id), agy, conv, ctx, window, model, children)
+            }
+            None => (None, false, None, None, None, None, false),
         };
+        let large_window = is_large_window(
+            window,
+            terminal.template.as_deref().unwrap_or(&bot.template),
+            model.as_deref(),
+        );
         let working = terminal
             .status
             .as_ref()
@@ -633,6 +696,8 @@ fn observe_bots(
             active_helpers,
             turn_tool_calls,
             context_tokens,
+            large_window,
+            active_native_children,
             consecutive_polls,
         });
     }
@@ -976,6 +1041,8 @@ mod tests {
             active_helpers: 0,
             turn_tool_calls: 0,
             context_tokens: 0,
+            large_window: false,
+            active_native_children: false,
             consecutive_polls: 0,
         }
     }
@@ -1153,6 +1220,91 @@ mod tests {
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].reason, NudgeReason::MarathonSoftWarn);
         assert_eq!(next[0].turn_id, 11);
+    }
+
+    #[test]
+    fn context_thresholds_follow_window_size() {
+        let drafts = Drafts::default();
+        for (large_window, tokens, expected) in [
+            (true, 260_000, None),
+            (true, 390_000, None),
+            (true, 399_999, None),
+            (true, 400_000, Some((NudgeReason::MarathonSoftWarn, "400k context tokens (ceiling 500k)"))),
+            (true, 410_000, Some((NudgeReason::MarathonSoftWarn, "410k context tokens (ceiling 500k)"))),
+            (true, 500_000, Some((NudgeReason::MarathonCeiling, "500k/500k context tokens"))),
+            (false, 185_000, Some((NudgeReason::MarathonSoftWarn, "185k context tokens (ceiling 220k)"))),
+            (false, 225_000, Some((NudgeReason::MarathonCeiling, "225k/220k context tokens"))),
+        ] {
+            let mut obs = base_obs(1_000);
+            obs.large_window = large_window;
+            obs.context_tokens = tokens;
+            let steers = TurnGuard::new().tick(&[obs], &drafts, 2_000);
+            assert_eq!(steers.len(), usize::from(expected.is_some()), "tokens={tokens}");
+            if let Some((reason, summary)) = expected {
+                assert_eq!(steers[0].reason, reason);
+                assert_eq!(steers[0].reasons_summary.as_deref(), Some(summary));
+            }
+        }
+    }
+
+    #[test]
+    fn large_window_context_ceiling_waits_for_helpers_and_fires_once_per_launch() {
+        let mut guard = TurnGuard::new();
+        let drafts = Drafts::default();
+        let mut obs = base_obs(1_000);
+        obs.large_window = true;
+        obs.context_tokens = 510_000;
+        obs.active_helpers = 1;
+        assert!(guard.tick(&[obs.clone()], &drafts, 2_000).is_empty());
+
+        obs.active_helpers = 0;
+        obs.active_native_children = true;
+        assert!(guard.tick(&[obs.clone()], &drafts, 3_000).is_empty());
+
+        obs.active_native_children = false;
+        let first = guard.tick(&[obs.clone()], &drafts, 4_000);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].reason, NudgeReason::MarathonCeiling);
+        assert_eq!(first[0].reasons_summary.as_deref(), Some("510k/500k context tokens"));
+        assert!(guard.tick(&[obs.clone()], &drafts, 5_000).is_empty());
+
+        obs.working = false;
+        assert!(guard.tick(&[obs.clone()], &drafts, 6_000).is_empty());
+        obs.working = true;
+        obs.turn_id += 1;
+        assert!(guard.tick(&[obs.clone()], &drafts, 7_000).is_empty());
+        assert!(guard.tick(&[], &drafts, 8_000).is_empty());
+        obs.turn_id += 1;
+        assert!(guard.tick(&[obs.clone()], &drafts, 9_000).is_empty());
+
+        obs.launch_key = "fresh-launch".into();
+        let next = guard.tick(&[obs], &drafts, 10_000);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].reason, NudgeReason::MarathonCeiling);
+    }
+
+    #[test]
+    fn large_window_tool_and_poll_limits_still_steer() {
+        let drafts = Drafts::default();
+        for (tool_calls, polls, expected) in [
+            (24, 5, None),
+            (25, 0, Some(NudgeReason::MarathonSoftWarn)),
+            (0, 6, Some(NudgeReason::MarathonSoftWarn)),
+            (50, 0, Some(NudgeReason::MarathonCeiling)),
+            (0, 12, Some(NudgeReason::MarathonCeiling)),
+        ] {
+            for context_tokens in [390_000, 510_000] {
+                let mut obs = base_obs(1_000);
+                obs.large_window = true;
+                obs.context_tokens = context_tokens;
+                obs.active_helpers = 1;
+                obs.turn_tool_calls = tool_calls;
+                obs.consecutive_polls = polls;
+                let steers = TurnGuard::new().tick(&[obs], &drafts, 2_000);
+                assert_eq!(steers.len(), usize::from(expected.is_some()));
+                assert_eq!(steers.first().map(|steer| steer.reason), expected);
+            }
+        }
     }
 
     #[test]
@@ -1350,7 +1502,7 @@ mod tests {
         let db = history.db().unwrap();
         db.execute_batch(&format!(
             "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,launch_runtime,usage_thread,session_usage) VALUES
-                 (10,'{MAIN_KEY}','core','t1',100,'{}','task','sent','Ship refactor',1000,'{{\"harness\":\"Antigravity CLI\"}}','{conv}','{{\"context_tokens\":120000,\"total_tokens\":120000}}');",
+                 (10,'{MAIN_KEY}','core','t1',100,'{}','task','sent','Ship refactor',1000,'{{\"harness\":\"Antigravity CLI\"}}','{conv}','{{\"context_tokens\":120000,\"total_tokens\":120000,\"window_tokens\":1000000}}');",
             infra.agent_name
         ))
         .unwrap();
@@ -1372,6 +1524,7 @@ mod tests {
         assert!(!obs[0].is_main_bot);
         assert_eq!(obs[0].turn_tool_calls, 26);
         assert_eq!(obs[0].context_tokens, 182_000);
+        assert!(obs[0].large_window);
     }
 
     #[test]
