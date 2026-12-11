@@ -9,11 +9,16 @@ struct BotPlaybooksPanel: View {
     var body: some View {
         if expanded {
             let server = store.herdrServer(for: bot)
-            BotPlaybooksContent(store: store, botID: bot.id.uuidString.lowercased(), server: server, expanded: $expanded)
-                .id(server)
+            let botID = bot.id.uuidString.lowercased()
+            BotPlaybooksContent(store: store, botID: botID, server: server, expanded: $expanded)
+                .id("\(server.id):\(botID)")
         } else {
             PlaybooksHeading(expanded: $expanded)
         }
+    }
+    nonisolated static func isUnavailableResponse(_ error: Error) -> Bool {
+        guard case HerdrClient.Failure.http(404, let message) = error else { return false }
+        return message == "The Herdr workspace answered HTTP 404."
     }
 }
 
@@ -61,6 +66,8 @@ private struct BotPlaybooksContent: View {
     }
 
     private struct LoadKey: Equatable {
+        let serverID: HerdrServer.ID
+        let botID: String
         let visible: Bool
         let refresh: Int
     }
@@ -72,7 +79,7 @@ private struct BotPlaybooksContent: View {
     private var canEdit: Bool { visible && !loading && !saving && !unavailable && playbooks != nil }
 
     var body: some View {
-        let load = LoadKey(visible: visible, refresh: refresh)
+        let load = LoadKey(serverID: server.id, botID: botID, visible: visible, refresh: refresh)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 PlaybooksHeading(expanded: $expanded)
@@ -161,13 +168,15 @@ private struct BotPlaybooksContent: View {
             try Task.checkCancellation()
             playbooks = result
             unavailable = false
-        } catch HerdrClient.Failure.http(404, _) {
-            guard !Task.isCancelled else { return }
-            playbooks = nil
-            unavailable = true
         } catch {
             guard !Task.isCancelled else { return }
-            self.error = error.localizedDescription
+            if BotPlaybooksPanel.isUnavailableResponse(error) {
+                playbooks = nil
+                unavailable = true
+            } else {
+                unavailable = false
+                self.error = error.localizedDescription
+            }
         }
     }
 

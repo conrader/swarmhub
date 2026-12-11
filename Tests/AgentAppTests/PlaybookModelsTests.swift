@@ -126,4 +126,19 @@ struct PlaybookModelsTests {
             try await client.listPlaybooks(botID: "bot-1")
         }
     }
+
+    @Test func distinguishesMissingRoute404FromStructuredServer404() {
+        let empty404 = HerdrClient.failure(status: 404, body: Data())
+        let plainText404 = HerdrClient.failure(status: 404, body: Data("Not Found".utf8))
+        let botUnknown404 = HerdrClient.failure(
+            status: 404,
+            body: Data(#"{"code":"bot_unknown","error":"No bot with this id is registered on this server."}"#.utf8)
+        )
+        let serverError500 = HerdrClient.failure(status: 500, body: Data())
+
+        #expect(BotPlaybooksPanel.isUnavailableResponse(empty404))
+        #expect(BotPlaybooksPanel.isUnavailableResponse(plainText404))
+        #expect(!BotPlaybooksPanel.isUnavailableResponse(botUnknown404))
+        #expect(!BotPlaybooksPanel.isUnavailableResponse(serverError500))
+    }
 }

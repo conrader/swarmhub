@@ -418,17 +418,31 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             if name == "playbook_list" && !fields.is_empty() {
                 return Err("playbook_list takes no arguments.".into());
             }
-            if matches!(name, "playbook_show" | "playbook_verify" | "playbook_disable")
-                && fields.keys().any(|key| key != "slug")
-            {
+            if name == "playbook_show" && fields.keys().any(|key| key != "slug") {
                 return Err("Only a slug is accepted.".into());
             }
+            if matches!(name, "playbook_verify" | "playbook_disable")
+                && fields.keys().any(|key| key != "slug" && key != "fleet")
+            {
+                return Err("Only slug and fleet are accepted.".into());
+            }
+            let fleet_flag = |fields: &serde_json::Map<String, Value>| -> Result<bool, String> {
+                fields.get("fleet").cloned().map(serde_json::from_value).transpose()
+                    .map_err(|_| "Argument `fleet` must be a boolean.".into())
+                    .map(|value| value.unwrap_or(false))
+            };
             let mut scope = None;
             let command = match name {
                 "playbook_list" => Command::List,
                 "playbook_show" => Command::Show(required_str(args, "slug")?.to_owned()),
-                "playbook_verify" => Command::Verify(required_str(args, "slug")?.to_owned()),
-                "playbook_disable" => Command::Disable(required_str(args, "slug")?.to_owned()),
+                "playbook_verify" => {
+                    scope = fleet_flag(fields)?.then(|| "*".to_owned());
+                    Command::Verify(required_str(args, "slug")?.to_owned())
+                }
+                "playbook_disable" => {
+                    scope = fleet_flag(fields)?.then(|| "*".to_owned());
+                    Command::Disable(required_str(args, "slug")?.to_owned())
+                }
                 _ => {
                     let mut fields = fields.clone();
                     let fleet = fields.remove("fleet").map(serde_json::from_value).transpose()
@@ -865,7 +879,7 @@ fn tool_definitions() -> Value {
             "name": "playbook_verify",
             "description": "Mark your bot's playbook as verified after a successful run.",
             "inputSchema": {
-                "type": "object", "properties": {"slug": {"type": "string"}},
+                "type": "object", "properties": {"slug": {"type": "string"}, "fleet": {"type": "boolean"}},
                 "required": ["slug"], "additionalProperties": false
             }
         },
@@ -873,7 +887,7 @@ fn tool_definitions() -> Value {
             "name": "playbook_disable",
             "description": "Disable your bot's playbook by slug.",
             "inputSchema": {
-                "type": "object", "properties": {"slug": {"type": "string"}},
+                "type": "object", "properties": {"slug": {"type": "string"}, "fleet": {"type": "boolean"}},
                 "required": ["slug"], "additionalProperties": false
             }
         },
@@ -1864,6 +1878,11 @@ mod tests {
         assert_eq!(call(&main, "playbook_upsert", fleet)["isError"], false);
         assert!(call(&bot, "playbook_list", json!({}))["content"][0]["text"].as_str().unwrap().contains("* · sign-in"));
         assert_eq!(call(&bot, "playbook_disable", slug.clone())["isError"], true);
+        assert_eq!(call(&bot, "playbook_disable", json!({"slug":"sign-in","fleet":true}))["isError"], true);
+        assert_eq!(call(&bot, "playbook_verify", json!({"slug":"sign-in","fleet":true}))["isError"], true);
+        assert_eq!(call(&main, "playbook_verify", json!({"slug":"sign-in","fleet":"yes"}))["isError"], true);
+        assert_eq!(call(&main, "playbook_verify", json!({"slug":"sign-in","fleet":true}))["isError"], false);
+        assert_eq!(call(&main, "playbook_disable", json!({"slug":"sign-in","fleet":true}))["isError"], false);
         assert_eq!(call(&bot, "playbook_disable", json!({"slug":"sign-in","bot_id":"jarvis-id"}))["isError"], true);
         assert_eq!(call(&bot, "playbook_upsert", draft.clone())["isError"], false);
         assert_eq!(call(&bot, "playbook_verify", slug.clone())["isError"], false);
