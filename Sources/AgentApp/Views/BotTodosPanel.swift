@@ -314,15 +314,21 @@ private struct InspectorTodosContent: View {
             visibleCheckins: visibleCheckins
         )
         let items = scopedBotTodos
-        let byBot = Dictionary(grouping: items) { "\($0.server.id):\($0.item.botID)" }
-        var standaloneIDs: Set<String> = []
-        for key in byBot.keys.sorted() {
-            guard let items = byBot[key], let server = items.first?.server else { continue }
-            let tree = BotTodoTree(items.map(\.item))
-            buckets.groups += tree.groups.map { TodoGroup(server: server, node: $0, tree: tree) }
-            standaloneIDs.formUnion(tree.standalone.map { "\(server.id):\($0.id)" })
+        let standaloneIDs: Set<String>?
+        if items.contains(where: { $0.item.parentID != nil }) {
+            let byBot = Dictionary(grouping: items) { "\($0.server.id):\($0.item.botID)" }
+            var ids: Set<String> = []
+            for key in byBot.keys.sorted() {
+                guard let items = byBot[key], let server = items.first?.server else { continue }
+                let tree = BotTodoTree(items.map(\.item))
+                buckets.groups += tree.groups.map { TodoGroup(server: server, node: $0, tree: tree) }
+                ids.formUnion(tree.standalone.map { "\(server.id):\($0.id)" })
+            }
+            standaloneIDs = ids
+        } else {
+            standaloneIDs = nil
         }
-        for item in items where standaloneIDs.contains(item.id) {
+        for item in items where standaloneIDs?.contains(item.id) ?? true {
             if item.item.isFailed { buckets.failed.append(item) }
             else if item.item.isInReview { buckets.inReview.append(item) }
             else if item.item.isInProgress { buckets.inProgress.append(item) }
@@ -412,7 +418,9 @@ private struct InspectorTodosContent: View {
             if !buckets.hasOpenQueue {
                 if errorNotice == nil, unsupportedNotice == nil { emptyState }
             } else {
-                groupAttention(buckets.groups)
+                if !buckets.groups.isEmpty {
+                    groupAttention(buckets.groups)
+                }
 
                 // 1. Failed / Needs Attention (sticky until resolved or dismissed)
                 if !buckets.failed.isEmpty {
@@ -440,7 +448,9 @@ private struct InspectorTodosContent: View {
                     }
                 }
 
-                groupedPlans(buckets.groups)
+                if !buckets.groups.isEmpty {
+                    groupedPlans(buckets.groups)
+                }
 
                 // 3. In Progress (auto-tracked helpers + active todos + live turn steps + active goals)
                 if buckets.inProgressSectionCount > 0 {
@@ -744,14 +754,12 @@ private struct InspectorTodosContent: View {
     }
 
     @ViewBuilder private func groupedPlans(_ groups: [TodoGroup]) -> some View {
-        if !groups.isEmpty {
-            let firstOpen = Set(groups.filter { $0.node.hasOpenTodos }.prefix(3).map(\.id))
-            sectionHeader("Plans / Groups", count: groups.count, symbol: "list.bullet.indent")
-                .accessibilityIdentifier("inspector.todos.groups")
-            ForEach(groups) { group in
-                groupCard(group, defaultExpanded: group.node.hasActiveSteps || firstOpen.contains(group.id))
-                    .inspectorCard(padding: 9)
-            }
+        let firstOpen = Set(groups.filter { $0.node.hasOpenTodos }.prefix(3).map(\.id))
+        sectionHeader("Plans / Groups", count: groups.count, symbol: "list.bullet.indent")
+            .accessibilityIdentifier("inspector.todos.groups")
+        ForEach(groups) { group in
+            groupCard(group, defaultExpanded: group.node.hasActiveSteps || firstOpen.contains(group.id))
+                .inspectorCard(padding: 9)
         }
     }
 
@@ -842,19 +850,18 @@ private struct InspectorTodosContent: View {
         })
     }
 
-    private func botTodoCard(
+    @ViewBuilder private func botTodoCard(
         _ todo: FleetBotTodo, on server: HerdrServer, tree: BotTodoTree? = nil, inAttention: Bool = false
     ) -> some View {
         let key = "\(server.id):\(todo.id)"
         let rowID = "inspector.todos.\(inAttention ? "attention" : tree == nil ? "flat" : "step").\(key)"
-        let blockers = tree?.blockerTitles(for: todo) ?? todo.blockedBy.map { "#todo-\($0)" }
         let isBusy = updatingTodos.contains(key)
         let actions = tree == nil ? [] : GroupedTodoAction.available(for: todo, isGroupParent: false)
-        let bot = findBot(id: todo.botID, name: todo.botName, on: server)
+        let showBotTag = showsBotTag
         let mention = AppStore.makeTodoMention(
             todo,
             serverID: server.id,
-            includeBotName: showsBotTag,
+            includeBotName: showBotTag,
             isCurrentBot: matchesTarget(botID: todo.botID, botName: todo.botName)
         )
         let accentColor: Color = switch todo.parsedStatus {
@@ -866,7 +873,7 @@ private struct InspectorTodosContent: View {
         case .dismissed: .secondary
         }
 
-        return VStack(alignment: .leading, spacing: 5) {
+        let card = VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 6) {
                 todoIcon(todo)
                     .font(.caption)
@@ -946,6 +953,7 @@ private struct InspectorTodosContent: View {
             }
 
             if todo.isBlocked {
+                let blockers = tree?.blockerTitles(for: todo) ?? todo.blockedBy.map { "#todo-\($0)" }
                 let after = "After: " + blockers.joined(separator: ", ")
                 badge(after, color: .secondary)
                     .lineLimit(1)
@@ -958,8 +966,8 @@ private struct InspectorTodosContent: View {
             }
 
             HStack(spacing: 5) {
-                if showsBotTag {
-                    botLink(name: todo.botName, bot: bot)
+                if showBotTag {
+                    botLink(name: todo.botName, bot: findBot(id: todo.botID, name: todo.botName, on: server))
                 }
                 if let helper = todo.helperName?.trimmingCharacters(in: .whitespacesAndNewlines), !helper.isEmpty {
                     badge(
@@ -988,8 +996,6 @@ private struct InspectorTodosContent: View {
                 }
             }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(rowID)
         .contextMenu {
             if !actions.isEmpty {
                 groupedTodoButtons(actions, todo: todo, on: server, rowID: rowID, isBusy: isBusy)
@@ -1019,6 +1025,13 @@ private struct InspectorTodosContent: View {
                     .strokeBorder(AppColor.caution.opacity(0.35), lineWidth: 1)
                     .allowsHitTesting(false)
             }
+        }
+
+        if tree != nil {
+            card.accessibilityElement(children: .contain)
+                .accessibilityIdentifier(rowID)
+        } else {
+            card
         }
     }
 
