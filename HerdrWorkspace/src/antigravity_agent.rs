@@ -414,7 +414,7 @@ pub(crate) async fn recover_footer(w: &crate::Workspace, agent: &crate::core::Te
         || w.approvals.waits_on(key).ok()? { return None; }
     let screen = w.core.output(agent).await.ok()?;
     if !idle_artifacts(&screen.text) { return None; }
-    let tty: Option<String> = w.history.db().ok()?.query_row(
+    let tty: Option<String> = w.history.reader().ok()?.query_row(
         "SELECT tty FROM antigravity_terminals t JOIN journal j ON j.id=t.launch WHERE j.launch_key=?",
         [key], |r| r.get(0)).optional().ok()?;
     let path = tty.map(PathBuf::from);

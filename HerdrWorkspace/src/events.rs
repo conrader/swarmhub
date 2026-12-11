@@ -149,7 +149,7 @@ struct Stream {
     /// The session's launch, which the reply so far, the tool calls and the helpers are kept under.
     key: Option<String>,
     /// The journal's signature when the rows were last read.
-    journal: Option<(i64, u64)>,
+    journal: Option<i64>,
     /// The newest saved rows and a hash of each as it was sent, to tell a new or changed row from a known one.
     rows: BTreeMap<i64, u64>,
     draft: Option<Draft>,
@@ -273,7 +273,7 @@ impl Stream {
                 changed = journal.changed() => {
                     if changed.is_err() { return Err(Over); }
                     if let Some(key) = self.key.as_ref() {
-                        let revision = self.w.history.db().ok().and_then(|db| db.query_row(
+                        let revision = self.w.history.reader().ok().and_then(|db| db.query_row(
                             "SELECT coalesce(sum(c.revision),0) FROM native_children c JOIN journal p ON p.id=c.launch WHERE p.launch_key=?1",
                             [key], |r| r.get::<_,i64>(0)).ok());
                         if let Some(revision) = revision {

@@ -17,8 +17,10 @@ pub struct History(Arc<Store>);
 
 struct Store {
     db: Mutex<Connection>,
-    // Keep a warm read-only connection for regular chat polls. Concurrent reads can open their own.
-    cached_reader: Mutex<Option<Connection>>,
+    readers: Mutex<Vec<Connection>>,
+    // SQLite data_version values are comparable only on the same connection.
+    revision_reader: Mutex<Connection>,
+    helper_views: crate::helpers::ViewCache,
     read_slots: Arc<tokio::sync::Semaphore>,
     file: PathBuf,
     _lock: File,
@@ -273,6 +275,7 @@ impl History {
                 "SwarmHub could not enable WAL. Keep its data directory on local storage.".into(),
             );
         }
+        db.pragma_update(None, "synchronous", "NORMAL")?;
         migrate(&db, crate::bots::configured_server_timezone().as_deref())?;
         recover_interrupted_parks(&db)?;
         let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
@@ -315,8 +318,10 @@ impl History {
         )?;
         Ok(Self(Arc::new(Store {
             db: Mutex::new(db),
-            cached_reader: Mutex::new(None),
-            read_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            readers: Mutex::default(),
+            revision_reader: Mutex::new(open_reader(&file)?),
+            helper_views: Default::default(),
+            read_slots: Arc::new(tokio::sync::Semaphore::new(CACHED_READERS)),
             file,
             _lock: lock,
             changed: tokio::sync::watch::Sender::new(0),
@@ -324,12 +329,13 @@ impl History {
         })))
     }
 
-    /// Two numbers that stay the same only while nothing was written to the journal: SQLite's count of
-    /// other connections' commits (an agent's reply hook is one) and this connection's own changed rows.
-    pub(crate) fn signature(&self) -> Result<(i64, u64), StoreError> {
-        let db = self.db()?;
-        let others = db.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        Ok((others, db.total_changes()))
+    pub(crate) fn signature(&self) -> Result<i64, StoreError> {
+        let db = self.0.revision_reader.lock().map_err(|_| StoreError)?;
+        Ok(db.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    pub(crate) fn helper_views(&self) -> &crate::helpers::ViewCache {
+        &self.0.helper_views
     }
 
     /// Changes shortly after anything was written to the journal, once `watch_changes` runs.
@@ -374,6 +380,7 @@ impl History {
         &self.0.file
     }
 
+    /// Serializes writes on the workspace connection. Use a reader for SELECT-only work.
     pub(crate) fn db(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
         self.0.db.lock().map_err(|_| StoreError)
     }
@@ -382,24 +389,26 @@ impl History {
         self.0.read_slots.clone().try_acquire_owned().ok()
     }
 
+    /// Lease an independent read-only WAL connection. The pool lock only protects idle handles.
+    pub(crate) fn reader(&self) -> rusqlite::Result<Reader<'_>> {
+        let cached = self.0.readers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
+        Ok(Reader {
+            db: Some(match cached {
+                Some(db) => db,
+                None => open_reader(self.file())?,
+            }),
+            pool: &self.0.readers,
+        })
+    }
+
     pub(crate) fn read_snapshot<T>(
         &self,
         work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<T> {
-        let cache = || self.0.cached_reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cached = cache().take();
-        let mut db = match cached {
-            Some(db) => db,
-            None => {
-                let db = Connection::open_with_flags(self.file(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                db.busy_timeout(Duration::from_millis(100))?;
-                db
-            }
-        };
+        let mut db = self.reader()?;
         let tx = db.transaction()?;
         let result = work(&tx)?;
         tx.commit()?;
-        cache().get_or_insert(db);
         Ok(result)
     }
 
@@ -619,7 +628,13 @@ impl History {
     }
 
     pub fn recover_launch(&self, core_id: &str, agent: &Terminal) -> Result<(), StoreError> {
-        if let Some(key) = agent.launch_key() {
+        if let Some(key) = agent.launch_key()
+            && self.reader()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM journal WHERE core_id=?1 AND launch_key=?2
+                 AND address IS NULL AND state='unconfirmed')",
+                params![core_id, key], |row| row.get::<_, bool>(0),
+            )?
+        {
             self.db()?.execute(
                 "UPDATE journal SET address = ?3, created_ms = ?4,
                    state = CASE WHEN ?5 THEN 'not_sent' ELSE state END, detail = coalesce(?6, detail)
@@ -639,8 +654,7 @@ impl History {
         created: u64,
         before: Option<i64>,
     ) -> Result<Page, StoreError> {
-        let db = self.db()?;
-        Ok(Self::page_from(&db, core_id, address, created, before)?)
+        Ok(self.read_snapshot(|db| Self::page_from(db, core_id, address, created, before))?)
     }
 
     pub(crate) fn page_from(
@@ -1235,6 +1249,42 @@ impl History {
         tx.commit()?;
         Ok(count)
     }
+}
+
+const CACHED_READERS: usize = 8;
+
+pub(crate) struct Reader<'a> {
+    db: Option<Connection>,
+    pool: &'a Mutex<Vec<Connection>>,
+}
+
+impl std::ops::Deref for Reader<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.db.as_ref().unwrap()
+    }
+}
+
+impl std::ops::DerefMut for Reader<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.db.as_mut().unwrap()
+    }
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        let mut pool = self.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_autocommit() && pool.len() < CACHED_READERS {
+            pool.push(self.db.take().unwrap());
+        }
+    }
+}
+
+fn open_reader(file: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_millis(100))?;
+    Ok(db)
 }
 
 pub(crate) fn connection(path: &Path) -> rusqlite::Result<Connection> {
@@ -2458,6 +2508,42 @@ mod tests {
             [task], |r| Ok((r.get(0)?, r.get(1)?)),
         ).unwrap();
         assert_eq!(saved, (rejection.into(), 1));
+    }
+
+    #[test]
+    fn read_snapshots_run_while_the_writer_is_locked_and_see_commits() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let mut writer = history.db().unwrap();
+        writer.execute_batch("CREATE TABLE reader_fixture(value INTEGER); INSERT INTO reader_fixture VALUES(1)").unwrap();
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        tx.execute("UPDATE reader_fixture SET value=2", []).unwrap();
+
+        // Keep one reader leased as well as the writer, to require a second
+        // read-only connection and exercise WAL snapshot visibility.
+        let mut first = history.reader().unwrap();
+        let snapshot = first.transaction().unwrap();
+        let read = |db: &Connection| db.query_row("SELECT value FROM reader_fixture", [], |row| row.get::<_, i64>(0));
+        assert_eq!(read(&snapshot).unwrap(), 1);
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = history.clone();
+        let worker = std::thread::spawn(move || {
+            send.send(reader.read_snapshot(read)).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            drop(tx);
+            drop(writer);
+            worker.join().unwrap();
+            panic!("The snapshot waited for the writer mutex");
+        }
+        assert_eq!(result.unwrap().unwrap(), 1);
+        worker.join().unwrap();
+        tx.commit().unwrap();
+        assert_eq!(history.read_snapshot(read).unwrap(), 2);
+        assert_eq!(read(&snapshot).unwrap(), 1);
+        drop(snapshot);
+        assert!(first.execute("DELETE FROM reader_fixture", []).is_err());
     }
 
     #[test]

@@ -504,6 +504,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(whatsapp_integration::routes())
         .route("/api/workspace", get(workspace_state))
         .route("/api/remote-hosts", post(add_remote_host))
+        .route("/api/health", get(|| async { StatusCode::OK }))
         .route("/api/server-load", get(server_load))
         .route("/api/agents/{id}/{created}/geometry", get(terminal_geometry))
         .route("/api/agents", post(launch))
@@ -787,7 +788,7 @@ pub(crate) fn effective_remote_hosts_with_db(db: &rusqlite::Connection) -> Vec<S
 }
 
 fn effective_remote_hosts(history: &History) -> Vec<String> {
-    match history.db() {
+    match history.reader() {
         Ok(db) => effective_remote_hosts_with_db(&db),
         Err(_) => env_remote_hosts().to_vec(),
     }
@@ -1343,7 +1344,7 @@ impl<'a> AgentView<'a> {
                 .flatten(),
             opencode_api: terminal.uses_opencode_api(),
             codex_health: terminal.launch_key().map(|key| w.drafts.codex_health(key)).unwrap_or_default(),
-            bot: terminal.launch_key().and_then(|key| match bots::of_launch(&*history.db().ok()?, key) {
+            bot: terminal.launch_key().and_then(|key| match bots::of_launch(&*history.reader().ok()?, key) {
                 Ok(bots::Who::Bot(bot)) => Some(bot.id),
                 _ => None,
             }),
@@ -1382,6 +1383,17 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
             *agent = updated;
         }
     }
+    tokio::task::spawn_blocking(move || workspace_roster(&w, hello, agents, templates, query))
+        .await.map_err(|_| StoreError)?
+}
+
+fn workspace_roster(
+    w: &Workspace,
+    hello: core::Hello,
+    agents: Vec<core::Terminal>,
+    templates: Vec<core::Template>,
+    query: WorkspaceQuery,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let catalog = runtimes::Catalog::load(w.history.file());
     // Gemini CLI is retired: no picker lists it (`runtimes::GEMINI`).
     let templates = catalog.offered(templates);
@@ -1404,13 +1416,14 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
         })
         // A helper that has ended leaves the roster; its conversation stays in the history.
         .filter(|(terminal, helper)| helper.is_none() || terminal.state == "live")
-        .map(|(terminal, helper)| AgentView::new(&w, &hello, terminal, helper.cloned().flatten()))
+        .map(|(terminal, helper)| AgentView::new(w, &hello, terminal, helper.cloned().flatten()))
         .collect();
-    let (timezone, remote_hosts) = {
-        let db = w.history.db()?;
+    let (timezone, remote_hosts, ai_quota) = {
+        let db = w.history.reader().map_err(StoreError::from)?;
         (
             person_profile::effective_timezone(&db).map_err(StoreError::from)?,
             effective_remote_hosts_with_db(&db),
+            ai_quota::readings(&db, &hello.core.id).map_err(StoreError::from)?,
         )
     };
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
@@ -1421,7 +1434,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
                "reviewed_roles_v1":hello.supports_reviewed_role(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
-    roster["ai_quota"] = json!(ai_quota::readings(&*w.history.db()?, &hello.core.id).map_err(StoreError::from)?);
+    roster["ai_quota"] = json!(ai_quota);
     roster["helper_parents_query"] = json!(true);
     if let Some((session_parents, archived_helper_parents)) = session_parents {
         roster["helper_session_parents"] = json!(session_parents);
@@ -2609,7 +2622,7 @@ async fn send_message(
     if let (Some(instruction), Some(token)) = (instruction, token) {
         prompt.insert_str(INTRO.len(), &format!("{instruction}{token}"));
     }
-    let bot_id = w.history.db().ok().and_then(|db| {
+    let bot_id = w.history.reader().ok().and_then(|db| {
         let key = agent.launch_key()?;
         match bots::of_launch(&db, key).ok()? {
             bots::Who::Bot(bot) => Some(bot.id),
@@ -3371,6 +3384,29 @@ mod steer_turn_tests {
             port: 0,
             token: "test-token".into(),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workspace_health_responds_while_the_writer_is_locked() {
+        let (root, history) = crate::bots::testing::journal(&[]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut workspace = test_workspace(root.path().join("core.sock"), history.clone());
+        workspace.port = address.port();
+        workspace.token = "test-token".into();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, workspace_router(workspace)).await.unwrap();
+        });
+        let writer = history.db().unwrap();
+        let response = reqwest::Client::new()
+            .get(format!("http://{address}/api/health"))
+            .bearer_auth("test-token")
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await;
+        drop(writer);
+        assert_eq!(response.unwrap().status(), StatusCode::OK);
+        server.abort();
     }
 
     pub(super) fn spawn_mock_core(

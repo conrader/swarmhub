@@ -501,8 +501,10 @@ pub(crate) fn for_launch(db: &Connection, key: &str) -> rusqlite::Result<Setting
 pub(crate) fn delivery(
     w: &Workspace, agent: &crate::core::Terminal, core: Option<&str>, owner: Option<&str>,
 ) -> Result<Option<ReviewedRole>, Failure> {
-    let fail = |_| Failure::Input(ROLE_UNAVAILABLE);
-    let db = w.history.db().map_err(fail)?;
+    let db = w.history.reader().map_err(|error| {
+        let _ = StoreError::from(error);
+        Failure::Input(ROLE_UNAVAILABLE)
+    })?;
     delivery_policy(&db, agent, core, owner).map_err(|_| Failure::Input(ROLE_UNAVAILABLE))
 }
 

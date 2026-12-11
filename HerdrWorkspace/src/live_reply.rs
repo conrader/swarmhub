@@ -571,7 +571,7 @@ pub(crate) fn launch_key(
     address: &str,
     created: u64,
 ) -> Result<Option<String>, StoreError> {
-    Ok(history.db()?.query_row(
+    Ok(history.reader()?.query_row(
         "SELECT launch_key FROM journal WHERE core_id=?1 AND address=?2 AND created_ms=?3 AND launch_key IS NOT NULL LIMIT 1",
         params![core, address, created],
         |row| row.get(0),

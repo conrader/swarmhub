@@ -760,7 +760,7 @@ pub(crate) struct LaunchStatus {
 
 pub(crate) fn launch_status(history: &crate::history::History, key: Option<&str>) -> LaunchStatus {
     let Some(key) = key else { return LaunchStatus::default(); };
-    let Ok(db) = history.db() else { return LaunchStatus::default(); };
+    let Ok(db) = history.reader() else { return LaunchStatus::default(); };
     let Ok(settings) = crate::bot_agent_settings::for_launch(&db, key) else { return LaunchStatus::default(); };
     let role = super::launch_role_from_db(&db, key);
     // Helper records lack launch_auto. Their observed full-access policy identifies an Auto

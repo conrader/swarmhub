@@ -372,7 +372,7 @@ impl Start {
         }
         let waits: Option<(i64, bool)> = terminal.launch_key().and_then(|key| {
             history
-                .db()
+                .reader()
                 .ok()?
                 .query_row(
                     "SELECT w.started_ms, w.tried_ms IS NULL FROM warm_launches w JOIN journal j ON j.id=w.launch

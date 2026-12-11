@@ -362,53 +362,56 @@ fn views_scoped(
     reply_chars: usize,
     recent_launches: usize,
 ) -> Result<Vec<View>, StoreError> {
-    let db = history.db()?;
+    let revision = if recent_launches == 0 { Some(history.signature()?) } else { None };
+    let mut reader = history.reader()?;
+    let db = reader.transaction()?;
     let live_keys: Vec<_> = agents
         .iter()
         .filter(|agent| agent.state == "live")
         .filter_map(Terminal::launch_key)
         .collect();
     let live_keys = serde_json::to_string(&live_keys).map_err(|_| StoreError)?;
-    let mut rows = db.prepare(
-        "WITH owners AS (
+    let last_answer = match revision {
+        Some(revision) => history.helper_views().last_answer(&db, revision, core_id, parent_key, bot_agent)?,
+        None => None,
+    };
+    let mut rows = db.prepare_cached(
+        "WITH parent_keys(key) AS (
+             SELECT ?1 UNION SELECT launch_key FROM journal
+             WHERE ?6 IS NOT NULL AND agent=?6 AND core_id=?2 AND launch_key IS NOT NULL
+         ), direct_recent AS (
              SELECT h.launch FROM helpers h JOIN journal j ON j.id=h.launch
-             WHERE j.core_id=?2 AND (
-                 h.parent_key=?1
-                 OR (?6 IS NOT NULL AND EXISTS (
-                     SELECT 1 FROM journal p
-                     WHERE p.launch_key=h.parent_key AND p.agent=?6 AND p.core_id=?2
-                 ))
-             )
-         ), recent AS (
-             SELECT h.launch FROM helpers h JOIN journal j ON j.id=h.launch
-             WHERE h.launch IN (SELECT launch FROM owners) AND
+             WHERE ?6 IS NULL AND h.parent_key=?1 AND j.core_id=?2 AND
                  (?3!=0 OR (j.address IS NOT NULL AND j.created_ms IS NOT NULL
                      AND j.launch_key NOT IN (SELECT value FROM json_each(?4))))
              ORDER BY h.launch DESC LIMIT CASE WHEN ?3=0 THEN ?5 ELSE ?3 END
-         ), last_answer AS (
+         ), bot_recent AS (
              SELECT h.launch FROM helpers h JOIN journal j ON j.id=h.launch
-             JOIN journal r ON r.id=(SELECT max(id) FROM journal WHERE reply_for=j.launch_key AND kind='reply')
-             WHERE ?3=0 AND h.launch IN (SELECT launch FROM owners) AND r.id>coalesce((
-                 SELECT max(t.id) FROM journal t WHERE t.kind='task' AND t.core_id=j.core_id
-                 AND t.address=j.address AND t.created_ms=j.created_ms),j.id)
-             ORDER BY r.id DESC LIMIT 1
+             WHERE ?6 IS NOT NULL AND h.parent_key IN (SELECT key FROM parent_keys) AND j.core_id=?2 AND
+                 (?3!=0 OR (j.address IS NOT NULL AND j.created_ms IS NOT NULL
+                     AND j.launch_key NOT IN (SELECT value FROM json_each(?4))))
+             ORDER BY h.launch DESC LIMIT CASE WHEN ?3=0 THEN ?5 ELSE ?3 END
+         ), selected AS (
+             SELECT launch FROM direct_recent UNION SELECT launch FROM bot_recent UNION SELECT ?7
+             UNION SELECT id FROM journal WHERE launch_key IN (SELECT value FROM json_each(?4))
          )
          SELECT j.id,j.launch_key,j.address,j.created_ms,j.agent,j.text,j.at_ms,j.state,
                 h.name,h.difficulty,h.template,h.model,j.detail,h.is_review
-         FROM helpers h JOIN journal j ON j.id=h.launch
-         WHERE h.launch IN (SELECT launch FROM owners) AND h.launch IN (
-             SELECT launch FROM recent UNION SELECT launch FROM last_answer
-             UNION SELECT id FROM journal WHERE launch_key IN (SELECT value FROM json_each(?4))
-         ) ORDER BY h.launch DESC",
+         FROM selected JOIN helpers h ON h.launch=selected.launch JOIN journal j ON j.id=h.launch
+         WHERE j.core_id=?2 AND h.parent_key IN (SELECT key FROM parent_keys)
+         ORDER BY h.launch DESC",
     )?;
     let mut latest_task = db.prepare(
         "SELECT at_ms,state,
                 (SELECT text FROM journal sent WHERE sent.kind='task' AND sent.id>?1
                  AND sent.core_id=?2 AND sent.address=?3 AND sent.created_ms=?4
                  AND sent.state!='not_sent' ORDER BY sent.id DESC LIMIT 1)
-         FROM journal
-         WHERE kind='task' AND (id=?1 OR (core_id=?2 AND address=?3 AND created_ms=?4))
-         ORDER BY id DESC LIMIT 1",
+         FROM journal WHERE id=(
+             SELECT max(id) FROM (
+                 SELECT id FROM journal WHERE id=?1 AND kind='task'
+                 UNION ALL SELECT max(id) FROM journal WHERE kind='task' AND core_id=?2
+                     AND address=?3 AND created_ms=?4
+             ))",
     )?;
     let mut latest_reply = db.prepare(
         "SELECT id,substr(text,1,?5),at_ms,
@@ -424,6 +427,7 @@ fn views_scoped(
         live_keys,
         RECENT_LAUNCHES as i64,
         bot_agent,
+        last_answer,
     ])?;
     while let Some(row) = found.next()? {
         let launch: i64 = row.get(0)?;
@@ -500,13 +504,55 @@ fn views_scoped(
     Ok(helpers)
 }
 
+type AnswerScope = (String, String, Option<String>);
+
+#[derive(Default)]
+pub(crate) struct ViewCache {
+    answers: std::sync::Mutex<(i64, HashMap<AnswerScope, Option<i64>>)>,
+    archived: std::sync::Mutex<Option<(i64, String, String, Vec<ArchivedParent>)>>,
+}
+
+impl ViewCache {
+    fn last_answer(
+        &self, db: &Connection, revision: i64, core: &str, parent: &str, bot: Option<&str>,
+    ) -> Result<Option<i64>, StoreError> {
+        let scope = (core.to_owned(), parent.to_owned(), bot.map(str::to_owned));
+        {
+            let cache = self.answers.lock().map_err(|_| StoreError)?;
+            if cache.0 == revision && let Some(answer) = cache.1.get(&scope) {
+                return Ok(*answer);
+            }
+        }
+        // A late reply can belong to any older child. Memoize that lookup until
+        // SQLite reports a commit, including commits made by external hooks.
+        let answer = db.prepare_cached(
+            "WITH parent_keys(key) AS (
+                 SELECT ?1 UNION SELECT launch_key FROM journal
+                 WHERE ?3 IS NOT NULL AND agent=?3 AND core_id=?2 AND launch_key IS NOT NULL
+             )
+             SELECT h.launch FROM helpers h JOIN journal j ON j.id=h.launch
+             JOIN journal r ON r.id=(SELECT max(id) FROM journal WHERE reply_for=j.launch_key AND kind='reply')
+             WHERE h.parent_key IN (SELECT key FROM parent_keys) AND j.core_id=?2
+               AND r.id>coalesce((SELECT max(t.id) FROM journal t WHERE t.kind='task' AND t.core_id=j.core_id
+                 AND t.address=j.address AND t.created_ms=j.created_ms),j.id)
+             ORDER BY r.id DESC LIMIT 1",
+        )?.query_row(params![parent, core, bot], |row| row.get(0)).optional()?;
+        let mut cache = self.answers.lock().map_err(|_| StoreError)?;
+        if cache.0 != revision || cache.1.len() >= 128 {
+            *cache = (revision, HashMap::new());
+        }
+        cache.1.insert(scope, answer);
+        Ok(answer)
+    }
+}
+
 /// For the workspace roster: which of `agents` are helpers, by launch key, and the agent that started each.
 pub(crate) fn parents(
     history: &History,
     core_id: &str,
     agents: &[Terminal],
 ) -> Result<HashMap<String, Option<ParentRef>>, StoreError> {
-    let db = history.db()?;
+    let db = history.reader()?;
     let mut parent = db.prepare_cached(
         "SELECT p.address,p.created_ms FROM helpers h
          JOIN journal j ON j.id=h.launch LEFT JOIN journal p ON p.launch_key=h.parent_key
@@ -539,7 +585,7 @@ pub(crate) fn session_parents(history: &History, core_id: &str, agents: &[Termin
     let keys: Vec<_> = agents.iter().filter(|agent| agent.state == "live").filter_map(Terminal::launch_key).collect();
     if keys.is_empty() { return Ok(Vec::new()); }
     let keys = serde_json::to_string(&keys).map_err(|_| StoreError)?;
-    let db = history.db()?;
+    let db = history.reader()?;
     let mut query = db.prepare_cached(
         "SELECT p.address,p.created_ms FROM journal p
          WHERE p.core_id=?1 AND p.launch_key IN (SELECT value FROM json_each(?2))
@@ -553,7 +599,7 @@ pub(crate) fn session_parents(history: &History, core_id: &str, agents: &[Termin
 }
 
 /// An ended delegating session can outlive both its terminal and the Core that ran it.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct ArchivedParent {
     core: String,
     agent: String,
@@ -564,8 +610,17 @@ pub(crate) struct ArchivedParent {
 
 pub(crate) fn archived_parents(history: &History, core_id: &str, agents: &[Terminal]) -> Result<Vec<ArchivedParent>, StoreError> {
     let live: Vec<_> = agents.iter().filter(|agent| agent.state == "live").filter_map(Terminal::launch_key).collect();
+    let mut live = live;
+    live.sort_unstable();
     let live = serde_json::to_string(&live).map_err(|_| StoreError)?;
-    let db = history.db()?;
+    let revision = history.signature()?;
+    let cache = &history.helper_views().archived;
+    if let Some((saved, core, keys, rows)) = &*cache.lock().map_err(|_| StoreError)?
+        && *saved == revision && core == core_id && keys == &live
+    {
+        return Ok(rows.clone());
+    }
+    let db = history.reader()?;
     // The last journal row for each child invalidates the Mac's cached listing on a late reply.
     let mut query = db.prepare_cached(
         "WITH owners(launch,revision) AS (
@@ -584,7 +639,7 @@ pub(crate) fn archived_parents(history: &History, core_id: &str, agents: &[Termi
            AND (parent_link.launch IS NULL OR (up.address IS NOT NULL AND up.created_ms IS NOT NULL))
          GROUP BY p.id ORDER BY p.id DESC"
     )?;
-    Ok(query.query_map(params![core_id, live], |row| {
+    let rows = query.query_map(params![core_id, live], |row| {
         let ancestor = row.get::<_,Option<String>>(4)?.zip(row.get::<_,Option<u64>>(5)?);
         Ok(ArchivedParent {
             core: row.get(0)?, agent: row.get(1)?,
@@ -592,7 +647,9 @@ pub(crate) fn archived_parents(history: &History, core_id: &str, agents: &[Termi
             delegated_by: ancestor.map(|(address,created_ms)| ParentRef { address, created_ms }),
             revision: row.get(6)?,
         })
-    })?.collect::<Result<Vec<_>,_>>()?)
+    })?.collect::<Result<Vec<_>,_>>()?;
+    *cache.lock().map_err(|_| StoreError)? = Some((revision, core_id.to_owned(), live, rows.clone()));
+    Ok(rows)
 }
 
 /// Whether any helper was ever started, so a workspace without helpers asks Core nothing for them.
@@ -995,6 +1052,42 @@ mod tests {
             "labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn helper_views_keep_live_children_and_invalidate_a_late_archived_answer() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let (_, parent) = history.start_launch("core", "lead", "Lead", None, "{}", "").unwrap().unwrap();
+        let (old_id, old) = history.start_launch("core", "first", "First", None, "{}", "").unwrap().unwrap();
+        let (live_id, live) = history.start_launch("core", "live", "Live", None, "{}", "").unwrap().unwrap();
+        let agents = [terminal("live", &live, "live", None)];
+        history.finish(old_id, DeliveryState::Sent, None, Some(&terminal("old", &old, "finished", None))).unwrap();
+        history.finish(live_id, DeliveryState::Sent, None, Some(&agents[0])).unwrap();
+        let writer = history.db().unwrap();
+        writer.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
+             INSERT INTO journal (kind,core_id,agent,text,at_ms,state,launch_key,address,created_ms)
+             SELECT 'task','core','older','Task',0,'sent','older-'||i,'address-'||i,42 FROM n",
+        ).unwrap();
+        writer.execute(
+            "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+             SELECT id,?1,launch_key,'easy','fixture','small' FROM journal WHERE launch_key LIKE 'older-%' OR id IN (?2,?3)",
+            params![parent, old_id, live_id],
+        ).unwrap();
+
+        for _ in 0..2 {
+            let recent = views(&history, "core", &parent, &agents, 50, 0).unwrap();
+            assert_eq!(recent.len(), RECENT_LAUNCHES + 1);
+            assert!(recent.iter().any(|helper| helper.launch_key == live && helper.live()));
+            assert!(!recent.iter().any(|helper| helper.launch_key == old));
+        }
+
+        // A hook uses a separate SQLite connection while the writer mutex is still held.
+        assert!(crate::history::publish_reply(history.file(), &old, "Agent", "Late answer", None).unwrap());
+        let recent = views(&history, "core", &parent, &agents, 50, 0).unwrap();
+        assert_eq!(recent.len(), RECENT_LAUNCHES + 2);
+        assert!(recent.iter().any(|helper| helper.launch_key == old && helper.answered));
     }
 
     #[test]

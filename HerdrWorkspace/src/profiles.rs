@@ -454,15 +454,18 @@ impl History {
         else {
             return Ok(());
         };
-        let mut db = self.db()?;
-        let pending_link = db.query_row(
+        let pending_link = |db: &Connection| db.query_row(
             "SELECT id,profile_id,agent,coalesce(launch_instructions,'') FROM journal
              WHERE core_id=?1 AND launch_key=?2 AND address=?3 AND created_ms=?4 AND launch_template IS NULL",
             params![core, key, terminal.address, terminal.created_ms],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
-        ).optional()?;
-        if let Some((row_id, profile, name, instructions)) = pending_link {
+        ).optional();
+        if pending_link(&*self.reader()?)?.is_some() {
+            let mut db = self.db()?;
             let txn = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some((row_id, profile, name, instructions)) = pending_link(&txn)? else {
+                return Ok(());
+            };
             let id = match profile {
                 Some(id) => id,
                 None => txn.query_row(

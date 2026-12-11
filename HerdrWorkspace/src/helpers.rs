@@ -36,6 +36,7 @@ use tokio::{
 pub(crate) mod cli;
 pub(crate) mod policy;
 mod record;
+pub(crate) use record::ViewCache;
 mod native_threads;
 mod salvage;
 mod settings;
@@ -2846,7 +2847,7 @@ pub(crate) async fn listing(
     // An agent that never started a helper has none running: no need to ask Core for its terminals.
     let any: bool = w
         .history
-        .db()?
+        .reader().map_err(StoreError::from)?
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM helpers WHERE parent_key=?1)",
             [key],
@@ -2854,7 +2855,7 @@ pub(crate) async fn listing(
         )
         .map_err(StoreError::from)?;
     let load_threads = || -> Result<Vec<serde_json::Value>, StoreError> {
-        let db = w.history.db()?;
+        let db = w.history.reader().map_err(StoreError::from)?;
         let mut stmt = db.prepare_cached("SELECT json_remove(c.summary,'$.details') FROM native_children c JOIN journal p ON p.id=c.launch
             WHERE p.launch_key=?1 ORDER BY c.thread DESC").map_err(StoreError::from)?;
         let rows = stmt.query_map([key], |r| r.get::<_,String>(0)).map_err(StoreError::from)?;
@@ -2880,7 +2881,11 @@ pub(crate) async fn listing(
         }
     }
     let mut helpers = if any {
-        views(&w.history, &core_id, key, &agents, LIST_REPLY_CHARS, 0)?
+        let history = w.history.clone();
+        let core = core_id.clone();
+        let key = key.to_owned();
+        tokio::task::spawn_blocking(move || views(&history, &core, &key, &agents, LIST_REPLY_CHARS, 0))
+            .await.map_err(|_| StoreError)??
     } else {
         Vec::new()
     };

@@ -2,7 +2,7 @@
 //! settings, and one stream of events for all bots. The README has the contract ("Bots on the server").
 
 use super::{Bot, Refused, Registration, Settings, desk, goals, missions, plans, rules};
-use crate::{Workspace, history::StoreError};
+use crate::Workspace;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -1198,9 +1198,8 @@ struct Now {
     settings: Value,
 }
 
-fn read_now(w: &Workspace) -> Result<Now, StoreError> {
-    let db = w.history.db()?;
-    let mut directory = directory(&db)?;
+fn read_now(db: &rusqlite::Connection) -> rusqlite::Result<Now> {
+    let mut directory = directory(db)?;
     let settings = directory
         .as_object_mut()
         .and_then(|directory| directory.remove("settings"))
@@ -1208,8 +1207,8 @@ fn read_now(w: &Workspace) -> Result<Now, StoreError> {
     Ok(Now {
         settings: json!({"settings":settings}),
         bots: directory,
-        checkins: json!({"checkins":plans::checkins(&db, None, false)?}),
-        promises: json!({"promises":plans::promises(&db, None, false)?}),
+        checkins: json!({"checkins":plans::checkins(db, None, false)?}),
+        promises: json!({"promises":plans::promises(db, None, false)?}),
     })
 }
 
@@ -1240,7 +1239,7 @@ async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Res
         };
         let newest = |w: &Workspace| -> i64 {
             w.history
-                .db()
+                .reader()
                 .ok()
                 .and_then(|db| {
                     db.query_row("SELECT coalesce(max(id),0) FROM bot_history", [], |row| {
@@ -1252,7 +1251,7 @@ async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Res
         };
         let lines = |w: &Workspace, after: i64| -> Vec<rules::Entry> {
             w.history
-                .db()
+                .reader()
                 .ok()
                 .and_then(|db| {
                     rules::entries(
@@ -1267,7 +1266,7 @@ async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Res
                 })
                 .unwrap_or_default()
         };
-        let Ok(now) = read_now(&w) else {
+        let Ok(now) = crate::history_http::read(&w.history, read_now).await else {
             return;
         };
         let mut last = resume.after.unwrap_or_else(|| newest(&w));
@@ -1309,7 +1308,7 @@ async fn events(State(w): State<Workspace>, Query(resume): Query<Resume>) -> Res
                     }
                 }
             }
-            let Ok(now) = read_now(&w) else {
+            let Ok(now) = crate::history_http::read(&w.history, read_now).await else {
                 continue;
             };
             for (index, (name, value)) in [
