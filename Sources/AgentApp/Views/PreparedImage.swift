@@ -64,8 +64,12 @@ struct PreparedImage: View {
 
     private struct Request: Equatable { let source: ImageSource; let pixels: Int }
 
+    static func pixelLimit(bounds: CGSize, scale: CGFloat, fullResolution: Bool) -> Int {
+        fullResolution ? 0 : max(1, Int(ceil(max(bounds.width, bounds.height) * scale)))
+    }
+
     var body: some View {
-        let request = Request(source: source, pixels: fullResolution ? 0 : Int(ceil(max(bounds.width, bounds.height) * scale)))
+        let request = Request(source: source, pixels: Self.pixelLimit(bounds: bounds, scale: scale, fullResolution: fullResolution))
         Group {
             if loadedRequest == request, let bitmap {
                 let image = Image(decorative: bitmap, scale: scale).resizable()

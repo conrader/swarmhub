@@ -225,14 +225,16 @@ struct ProseBlock: View {
         VStack(alignment: .leading, spacing: 9) {
             MarkdownBlockContent(blocks: prose)
                 .previewReplyLinks { url in
-                    guard replyID != nil else { return false }
+                    guard let replyID else { return false }
                     // A path the reply published opens that publication, whatever its type, not a path on this Mac.
                     switch ReplyLinkAction.resolve(url, published: published, media: media.map(\.url), localMedia: localMedia, linkedFiles: linkedFiles) {
                     case .publication(let local):
-                        selectedMedia = media.first { $0.url == local } ?? ReplyMediaLink(url: local, title: local.lastPathComponent)
+                        let link = media.first { $0.url == local } ?? ReplyMediaLink(url: local, title: local.lastPathComponent)
+                        return openAttachment(link, replyID: replyID)
                     case .media(let file):
                         if localMedia {
-                            selectedMedia = media.first { $0.url == file }
+                            guard let link = media.first(where: { $0.url == file }) else { return false }
+                            return openAttachment(link, replyID: replyID)
                         } else if let linked = linkedFiles?.file(forLink: file) {
                             openLinked(linked)
                         } else {
@@ -243,7 +245,8 @@ struct ProseBlock: View {
                     case .serverOnly(let name):
                         serverOnlyFile = (name, nil)
                     case .none:
-                        return false
+                        guard localMedia, let file = ReplyMediaLink.localFileURL(url) else { return false }
+                        return openAttachment(ReplyMediaLink(url: file, title: file.lastPathComponent), replyID: replyID)
                     }
                     return true
                 }
@@ -309,12 +312,32 @@ struct ProseBlock: View {
                         StoreAware { relay in ChatVideoAttachmentCard(store: relay.store, attachment: file) }
                     }
                 case nil:
-                    if let published, let item = file.publication {
-                        HerdrResultSheet(messageID: file.messageID, serverID: published.serverID, item: item, preview: nil)
+                    if case .published(let server, _) = file.id, let item = file.publication {
+                        HerdrResultSheet(messageID: file.messageID, serverID: server, item: item, preview: nil)
+                    } else {
+                        UnavailableReplyAttachmentSheet()
                     }
                 }
+            } else {
+                UnavailableReplyAttachmentSheet()
             }
         }
+    }
+
+    private func openAttachment(_ link: ReplyMediaLink, replyID: UUID) -> Bool {
+        guard let file = attachment(for: link, replyID: replyID) else { return false }
+        if file.kind != nil || file.publication != nil {
+            selectedMedia = link
+        } else if case .local = file.id {
+            guard let store = storeRef?.store else { return false }
+            Task {
+                do { try await file.revealInFinder(in: store) }
+                catch { serverOnlyFile = (file.filename, error.localizedDescription) }
+            }
+        } else {
+            return false
+        }
+        return true
     }
 
     private func attachment(for link: ReplyMediaLink, replyID: UUID) -> ReplyAttachment? {

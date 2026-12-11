@@ -37,6 +37,50 @@ struct ReplyAttachmentTests {
         #expect(ChatAttachmentFileActions.safeName("report:\u{0000}final.pdf") == "report-final.pdf")
     }
 
+    @Test func quickLookCapsMultibyteNameAndCopiesSymlinkTarget() async throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: folder) }
+
+        let source = folder.appendingPathComponent("source")
+        let bytes = Data("preview attachment".utf8)
+        try bytes.write(to: source)
+        let link = folder.appendingPathComponent("link")
+        try fm.createSymbolicLink(at: link, withDestinationURL: source)
+
+        let filename = String(repeating: "界", count: 100) + ".pdf"
+        let preview = try await ChatAttachmentFileActions.shared.quickLookCopy(link, filename: filename)
+        let saved = try await ChatAttachmentFileActions.shared.save(source, filename: filename, directory: folder)
+        #expect(preview.url.lastPathComponent.utf8.count <= 255)
+        #expect(preview.url.pathExtension == "pdf")
+        #expect(preview.url.lastPathComponent == saved.lastPathComponent)
+        #expect(try preview.url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true)
+        #expect(try Data(contentsOf: preview.url) == bytes)
+    }
+
+    @Test func quickLookRejectsDirectoryAndSymlinkToDirectory() async throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: folder) }
+
+        let link = folder.appendingPathComponent("link")
+        try fm.createSymbolicLink(at: link, withDestinationURL: folder)
+        for source in [folder, link] {
+            await #expect(throws: CocoaError.self) {
+                try await ChatAttachmentFileActions.shared.quickLookCopy(source, filename: "preview.pdf")
+            }
+        }
+    }
+
+    @Test @MainActor func preparedImageReservesZeroPixelsForFullResolution() {
+        #expect(PreparedImage.pixelLimit(bounds: .zero, scale: 2, fullResolution: false) == 1)
+        #expect(PreparedImage.pixelLimit(bounds: CGSize(width: 0.1, height: 0.2), scale: 2, fullResolution: false) == 1)
+        #expect(PreparedImage.pixelLimit(bounds: CGSize(width: 80.25, height: 60), scale: 2, fullResolution: false) == 161)
+        #expect(PreparedImage.pixelLimit(bounds: CGSize(width: 80, height: 60), scale: 2, fullResolution: true) == 0)
+    }
+
     @Test func savesWithoutReplacingFilesOrFollowingDestinationSymlinks() async throws {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

@@ -43,6 +43,13 @@ struct ReplyAttachment: Identifiable {
     }
 
     @MainActor
+    func revealInFinder(in store: AppStore) async throws {
+        let file = try await original(in: store)
+        try Task.checkCancellation()
+        ExternalLink.revealInFinder(file)
+    }
+
+    @MainActor
     func imagePreview(in store: AppStore, maxPixels: Int) async throws -> URL {
         if case .published(let server, _) = id, let publication {
             return try await store.publishedImagePreviewURL(publication, maxPixels: maxPixels, messageID: messageID, serverID: server)
@@ -133,20 +140,14 @@ actor ChatAttachmentFileActions {
         try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: staging) }
         let copy = staging.appendingPathComponent("attachment")
-        let original = source.resolvingSymlinksInPath()
-        guard try original.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
-            throw CocoaError(.fileReadUnsupportedScheme)
-        }
+        let original = try Self.regularFile(source)
         try fm.copyItem(at: original, to: copy)
-        let name = Self.safeName(filename)
-        let ext = Self.prefix((name as NSString).pathExtension, byteLimit: 32)
-        let base = Self.prefix((name as NSString).deletingPathExtension, byteLimit: 200)
-        let stem = base.isEmpty ? "Attachment" : base
+        let (stem, ext) = Self.filenameParts(filename)
         var suffix = 1
         while true {
             try Task.checkCancellation()
             let serial = suffix == 1 ? "" : " (\(suffix))"
-            let target = downloads.appendingPathComponent(stem + serial + (ext.isEmpty ? "" : "." + ext))
+            let target = downloads.appendingPathComponent(stem + serial + ext)
             // Both paths share a filesystem. An exclusive link publishes the complete copy at once.
             let failure = copy.withUnsafeFileSystemRepresentation { copyPath in
                 target.withUnsafeFileSystemRepresentation { targetPath -> Int32 in
@@ -162,6 +163,21 @@ actor ChatAttachmentFileActions {
         }
     }
 
+    private static func regularFile(_ source: URL) throws -> URL {
+        let original = source.resolvingSymlinksInPath()
+        guard try original.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        return original
+    }
+
+    private static func filenameParts(_ filename: String) -> (stem: String, extensionSuffix: String) {
+        let name = safeName(filename) as NSString
+        let ext = prefix(name.pathExtension, byteLimit: 32)
+        let stem = prefix(name.deletingPathExtension, byteLimit: 200)
+        return (stem.isEmpty ? "Attachment" : stem, ext.isEmpty ? "" : "." + ext)
+    }
+
     private static func prefix(_ value: String, byteLimit: Int) -> String {
         var bytes = 0
         return String(value.prefix { character in
@@ -171,7 +187,8 @@ actor ChatAttachmentFileActions {
     }
 
     func quickLookCopy(_ source: URL, filename: String) throws -> PublishedLocalFile {
-        try PublishedLocalFile(copying: source, title: Self.safeName(filename))
+        let (stem, ext) = Self.filenameParts(filename)
+        return try PublishedLocalFile(copying: Self.regularFile(source), title: stem + ext)
     }
 }
 

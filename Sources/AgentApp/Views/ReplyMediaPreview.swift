@@ -11,6 +11,7 @@ struct ChatPhotoGallery: View {
         Group {
             if let image = images.first, columns == 1 {
                 ReplyMediaPreview(store: store, attachment: image, inGallery: false) { selected = image }
+                    .id(image.id)
             } else if columns > 1 {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
                     ForEach(images) { image in
@@ -35,6 +36,14 @@ private struct ReplyMediaPreview: View {
     @State private var error: String?
     @State private var retry = 0
     @State private var hovered = false
+    @State private var loadedFor: ReplyAttachment.Source?
+
+    private struct LoadRequest: Equatable {
+        let attachmentID: ReplyAttachment.Source
+        let retry: Int
+    }
+
+    private var currentFile: URL? { loadedFor == attachment.id ? file : nil }
 
     var body: some View {
         Group {
@@ -43,10 +52,12 @@ private struct ReplyMediaPreview: View {
                     .aspectRatio(4 / 3.0, contentMode: .fit)
                     .overlay {
                         GeometryReader { geometry in
-                            preview(bounds: geometry.size)
+                            if geometry.size.width >= 1, geometry.size.height >= 1 {
+                                preview(bounds: geometry.size)
+                            }
                         }
                     }
-            } else if file != nil {
+            } else if currentFile != nil {
                 preview(bounds: CGSize(width: 420, height: 280))
             } else {
                 status.frame(maxWidth: 420, minHeight: 128)
@@ -55,6 +66,7 @@ private struct ReplyMediaPreview: View {
         .chatAttachmentFrame()
         .overlay(alignment: .topTrailing) {
             ChatAttachmentActions(attachment: attachment, store: store, copyImage: !inGallery, open: inGallery ? nil : open)
+                .id(attachment.id)
                 .padding(3)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
                 .padding(6)
@@ -62,7 +74,12 @@ private struct ReplyMediaPreview: View {
                 .allowsHitTesting(hovered)
         }
         .onHover { hovered = $0 }
-        .task(id: retry) {
+        .task(id: LoadRequest(attachmentID: attachment.id, retry: retry)) {
+            if loadedFor != attachment.id {
+                file = nil
+                error = nil
+                loadedFor = attachment.id
+            }
             guard file == nil else { return }
             error = nil
             do {
@@ -74,7 +91,7 @@ private struct ReplyMediaPreview: View {
     }
 
     @ViewBuilder private func preview(bounds: CGSize) -> some View {
-        if let file {
+        if let file = currentFile {
             Button(action: open) {
                 PreparedImage(source: .file(file), bounds: bounds, sizing: inGallery ? .fill : .natural)
             }
@@ -86,7 +103,7 @@ private struct ReplyMediaPreview: View {
     }
 
     private var status: some View {
-        ChatMediaStatus(kind: .image, error: error, retry: { retry += 1 })
+        ChatMediaStatus(kind: .image, error: loadedFor == attachment.id ? error : nil, retry: { retry += 1 })
     }
 }
 
@@ -95,6 +112,7 @@ struct ChatFileAttachmentCard: View {
     let attachment: ReplyAttachment
     @State private var size: Int64?
     @State private var showing = false
+    @State private var revealError: String?
 
     var body: some View {
         let (icon, tint) = fileStyle
@@ -106,7 +124,16 @@ struct ChatFileAttachmentCard: View {
                 .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Button { showing = true } label: {
+                Button {
+                    if case .published = attachment.id, attachment.publication != nil {
+                        showing = true
+                    } else if case .local = attachment.id {
+                        Task {
+                            do { try await attachment.revealInFinder(in: store) }
+                            catch { revealError = error.localizedDescription }
+                        }
+                    }
+                } label: {
                     Text(attachment.filename)
                         .font(.callout.weight(.medium))
                         .lineLimit(1)
@@ -136,9 +163,14 @@ struct ChatFileAttachmentCard: View {
         .chatAttachmentFrame()
         .accessibilityElement(children: .contain)
         .task { if size == nil { size = await attachment.size(in: store) } }
+        .alert("Could not reveal attachment", isPresented: Binding { revealError != nil } set: { if !$0 { revealError = nil } }) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(revealError ?? "") }
         .sheet(isPresented: $showing) {
             if case .published(let server, _) = attachment.id, let item = attachment.publication {
                 HerdrResultSheet(messageID: attachment.messageID, serverID: server, item: item, preview: nil)
+            } else {
+                UnavailableReplyAttachmentSheet()
             }
         }
     }
@@ -153,5 +185,18 @@ struct ChatFileAttachmentCard: View {
             return ("chevron.left.forwardslash.chevron.right", .indigo)
         }
         return ("doc", .blue)
+    }
+}
+
+struct UnavailableReplyAttachmentSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("This attachment is no longer available.")
+            Button("Close") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+        }
+        .padding(20)
     }
 }
