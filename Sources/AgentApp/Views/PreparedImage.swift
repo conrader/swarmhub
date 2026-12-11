@@ -42,6 +42,17 @@ actor PreparedImageCache {
             source = CGImageSourceCreateWithData(bytes as CFData, nil)
         }
         guard let source else { return nil }
+        return decode(source, key: key, pixels: pixels)
+    }
+
+    func image(data: Data, cacheKey: String, pixels: Int) -> CGImage? {
+        let key = "bytes/\(pixels)/\(cacheKey)" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return decode(source, key: key, pixels: pixels)
+    }
+
+    private func decode(_ source: CGImageSource, key: NSString, pixels: Int) -> CGImage? {
         var options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true]
         if pixels > 0 { options[kCGImageSourceThumbnailMaxPixelSize] = pixels }

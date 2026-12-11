@@ -199,16 +199,20 @@ struct ChatVideoAttachmentCard: View {
                 await loadLocalPoster(file)
                 return
             }
-            let variant = "video-poster-840"
-            if let file = await cache.cachedFileURL(for: item, storeURL: storeURL, server: server, token: client.token, variant: variant) {
-                poster = await PreparedImageCache.shared.image(.file(file), pixels: 840)
-                return
-            }
-            // Use the thumbnail endpoint directly so an older workspace never triggers the image cache's original-download fallback.
-            if let bytes = try? await client.publishedImageThumbnail(id: item.id, maxPixels: 840),
-               !Task.isCancelled,
-               let file = await cache.store(bytes, for: item, storeURL: storeURL, server: server, token: client.token, variant: variant) {
-                poster = await PreparedImageCache.shared.image(.file(file), pixels: 840)
+            if let videoPoster = try? await cache.videoPoster(
+                for: item, maxPixels: 840, storeURL: storeURL, server: server, client: client
+            ), !Task.isCancelled {
+                if let durationMs = videoPoster.metadata.durationMs {
+                    let seconds = durationMs / 1000
+                    details.duration = String(format: "%lld:%02lld", seconds / 60, seconds % 60)
+                }
+                if let width = videoPoster.metadata.width, let height = videoPoster.metadata.height {
+                    details.resolution = "\(width) × \(height)"
+                }
+                let posterKey = PublishedMediaCache.cacheKey(
+                    for: item, storeURL: storeURL, server: server, token: client.token, variant: "video-poster-v1-840"
+                )
+                poster = await PreparedImageCache.shared.image(data: videoPoster.data, cacheKey: posterKey, pixels: 840)
             }
         } else if case .local = attachment.id, let file = try? await attachment.original(in: store) {
             await loadLocalPoster(file)
