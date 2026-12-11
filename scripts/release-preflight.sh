@@ -21,11 +21,12 @@
 #                                SWARMHUB_CARGO_FLAGS work for cargo as they do in package-workspace.sh
 #   SWARMHUB_ALLOW_DIRTY=1       check a working tree with uncommitted changes
 set -u
+SECONDS=0
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR" || exit 2
 SKIP=",${SWARMHUB_PREFLIGHT_SKIP:-},"
 FAILED=0
-LOGS="$(mktemp -d "${TMPDIR:-/tmp}/release-preflight.XXXXXX")"
+LOGS="$(mktemp -d "${TMPDIR:-/tmp}/release-preflight.XXXXXX")" || exit 2
 trap 'rm -rf "$LOGS"' EXIT
 
 ok() { printf 'ok    %s\n' "$*"; }
@@ -89,7 +90,12 @@ if wanted scripts; then
       zsh -n "$script" 2> "$LOGS/syntax.log" || fail "scripts: $script does not parse: $(head -n 1 "$LOGS/syntax.log")"
     fi
   done
-  sh -n scripts/package-workspace.sh 2> "$LOGS/syntax.log" || fail "scripts: scripts/package-workspace.sh does not parse: $(head -n 1 "$LOGS/syntax.log")"
+  for script in scripts/package-workspace.sh scripts/build-cache.sh; do
+    sh -n "$script" 2> "$LOGS/syntax.log" || fail "scripts: $script does not parse: $(head -n 1 "$LOGS/syntax.log")"
+  done
+  for script in scripts/release-preflight.sh scripts/fast-release-m4.sh; do
+    bash -n "$script" 2> "$LOGS/syntax.log" || fail "scripts: $script does not parse: $(head -n 1 "$LOGS/syntax.log")"
+  done
   for script in scripts/release_feed.py scripts/workspace-manifest.py scripts/configure-updates.py scripts/verify-published-update.py; do
     python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$script" 2> "$LOGS/syntax.log" \
       || fail "scripts: $script does not parse: $(tail -n 1 "$LOGS/syntax.log")"
@@ -222,43 +228,82 @@ PY
   fi
 fi
 
-# The workspace server, built as a release is (package-workspace.sh: --release --locked). The build script runs the
-# same image check as above, among others.
-if wanted cargo; then
-  if ! command -v cargo >/dev/null 2>&1; then
-    fail "cargo: cargo is not installed here; the workspace server's release build was not checked."
-  elif (cd HerdrWorkspace && cargo build --release --locked ${SWARMHUB_CARGO_FLAGS:-}) > "$LOGS/cargo.log" 2>&1; then
-    ok "cargo: cargo build --release --locked"
+# Cargo and SwiftPM have separate build directories. Join both before timing the UI.
+source "$ROOT_DIR/scripts/build-cache.sh" || exit 2
+init_build_cache || exit 2
+report_build_cache
+CHECKS_SECONDS=$SECONDS
+timed_build() {
+  local stage="$1" started=$SECONDS result=0
+  shift
+  "$@" > "$LOGS/$stage.log" 2>&1 || result=$?
+  printf '%s\n' "$((SECONDS - started))" > "$LOGS/$stage.seconds"
+  return "$result"
+}
+cargo_build() (
+  cd HerdrWorkspace && cargo build --release --locked ${SWARMHUB_CARGO_FLAGS:-}
+)
+swift_command() {
+  local action="$1"
+  shift
+  # The explicitly set flags, even an empty value, take precedence over the scratch path.
+  if [[ ${SWARMHUB_PREFLIGHT_SWIFT_FLAGS+x} ]]; then
+    swift "$action" $SWIFT_ARGS ${SWARMHUB_PREFLIGHT_SWIFT_FLAGS} "$@"
+  elif [[ -n "$SWARMHUB_SWIFT_SCRATCH" ]]; then
+    swift "$action" $SWIFT_ARGS --scratch-path "$SWARMHUB_SWIFT_SCRATCH" "$@"
   else
-    fail "cargo: cargo build --release --locked failed: $(first_error "$LOGS/cargo.log")"
+    swift "$action" $SWIFT_ARGS "$@"
+  fi
+}
+CARGO_PID=""
+SWIFT_PID=""
+if wanted cargo; then
+  if command -v cargo >/dev/null 2>&1; then
+    timed_build cargo cargo_build &
+    CARGO_PID=$!
+  else
+    fail "cargo: cargo is not installed here; the workspace server's release build was not checked."
   fi
 fi
-
-# The app. Only on a Mac: package-release.sh builds it there.
 if wanted swift; then
   if [[ "$(uname -s)" != Darwin ]]; then
     skip "swift: the app builds only on a Mac."
   elif ! command -v swift >/dev/null 2>&1; then
     fail "swift: swift is not installed here; the app's build was not checked."
   else
-    # A plain string, not an array: an empty array under `set -u` stops macOS's bash 3.2.
     SWIFT_ARGS=""
     [[ "${SWARMHUB_PREFLIGHT_SWIFT:-}" != release ]] || SWIFT_ARGS="-c release"
-    # shellcheck disable=SC2086
-    if swift build $SWIFT_ARGS ${SWARMHUB_PREFLIGHT_SWIFT_FLAGS:-} > "$LOGS/swift.log" 2>&1; then
-      ok "swift: swift build${SWIFT_ARGS:+ $SWIFT_ARGS}"
-      # Gate releases on UI snappiness (bot switch, sidebar scroll, typing isolation, live ticks).
-      # shellcheck disable=SC2086
-      if swift test $SWIFT_ARGS ${SWARMHUB_PREFLIGHT_SWIFT_FLAGS:-} --no-parallel --filter BotSwitchBenchmarkTests > "$LOGS/swift-bench.log" 2>&1; then
-        ok "swift: BotSwitchBenchmarkTests"
-      else
-        fail "swift: BotSwitchBenchmarkTests failed: $(first_error "$LOGS/swift-bench.log")"
-      fi
-    else
-      fail "swift: swift build${SWIFT_ARGS:+ $SWIFT_ARGS} failed: $(first_error "$LOGS/swift.log")"
-    fi
+    timed_build swift swift_command build &
+    SWIFT_PID=$!
   fi
 fi
+if [[ -n "$CARGO_PID" ]]; then
+  if wait "$CARGO_PID"; then
+    ok "cargo: cargo build --release --locked"
+  else
+    fail "cargo: cargo build --release --locked failed: $(first_error "$LOGS/cargo.log")"
+  fi
+fi
+if [[ -n "$SWIFT_PID" ]]; then
+  if wait "$SWIFT_PID"; then
+    ok "swift: swift build${SWIFT_ARGS:+ $SWIFT_ARGS}"
+    if timed_build bench swift_command test --no-parallel --filter BotSwitchBenchmarkTests; then
+      ok "swift: BotSwitchBenchmarkTests"
+    else
+      fail "swift: BotSwitchBenchmarkTests failed: $(first_error "$LOGS/bench.log")"
+    fi
+  else
+    fail "swift: swift build${SWIFT_ARGS:+ $SWIFT_ARGS} failed: $(first_error "$LOGS/swift.log")"
+  fi
+fi
+
+printf 'timing: checks=%ss' "$CHECKS_SECONDS"
+for stage in cargo swift bench; do
+  if [[ -f "$LOGS/$stage.seconds" ]]; then
+    printf ' %s=%ss' "$stage" "$(cat "$LOGS/$stage.seconds")"
+  fi
+done
+printf ' total=%ss\n' "$SECONDS"
 
 if (( FAILED > 0 )); then
   echo "release-preflight: $FAILED check(s) failed. Do not merge into main until they pass."

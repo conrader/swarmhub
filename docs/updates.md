@@ -209,3 +209,35 @@ Omit the candidate ZIP to build from the checkout. The test checks that the olde
 - A bare executable, a test run, a snapshot, a UI smoke run and a benchmark never look for updates. `SWARMHUB_DISABLE_UPDATES=1` turns them off for any other launch.
 - `SWARMHUB_WORKSPACE_FEED` (app) and `SWARMHUB_UPDATE_FEED` (server) name a mirror: `https`, or `http` on `127.0.0.1`.
 - The server's side is described in `HerdrWorkspace/README.md`, *Versions and updates*.
+
+### Reuse build outputs on the release Mac
+
+Run `./scripts/fast-release-m4.sh --preflight-only [commit]` to fetch a commit from origin
+and check it on the release Mac. The runner keeps a detached checkout at
+`~/work/Swarmhub/release-runner` and uses `~/work/Swarmhub/build-cache` for Cargo and
+SwiftPM. It refuses to start while a release is building. The local checkout must be clean
+unless `SWARMHUB_ALLOW_DIRTY=1` is set. Only the selected commit is transferred to the build
+host. Keep the runner checkout clean.
+
+For a signed release, use `./scripts/fast-release-m4.sh --release [commit]` from a
+terminal. Set and export the signing and notarization variables in
+`~/.config/swarmhub/release-runner.env` on the Mac. The runner runs preflight, stages and
+checks the release, then waits for you to publish using the printed commands. Press Enter
+after publication to verify the live appcast, installer and workspace assets against the
+previously installed app. Set `SWARMHUB_INSTALLED_PLIST` in the remote environment file if
+that app is installed somewhere other than `/Applications/SwarmHub.app`.
+
+For a new workspace server, stage its Linux executable and fragment as described above.
+Set `SWARMHUB_RELEASE_BUILD_WORKSPACE=1` with the release's workspace notes to build,
+sign and notarize the two macOS workspace binaries alongside the app. Clear stale workspace
+fragments from earlier releases before staging a new workspace release. When carrying over
+the public workspace manifest, keep `dist/workspace` free of staged fragments.
+
+For direct script invocations, set `SWARMHUB_BUILD_CACHE_DIR` to an absolute directory
+to reuse build outputs. The scripts also use the default cache if it exists. Set
+`SWARMHUB_NO_BUILD_CACHE=1` to disable that automatic default. An explicit
+`CARGO_TARGET_DIR` or `SWARMHUB_PREFLIGHT_SWIFT_FLAGS` keeps precedence. Cache directories
+may contain checkout-specific build state, so use the same checkout for the fastest warm
+runs. Preflight waits for both compiler jobs to finish before starting
+`BotSwitchBenchmarkTests`. The timing lines show elapsed seconds per stage. Parallel
+stages overlap, so their times can add up to more than the total.

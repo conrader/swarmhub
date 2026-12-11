@@ -18,6 +18,38 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 die() { echo "ERROR: $*" >&2; exit 1; }
+SECONDS=0
+CHECKS_SECONDS=0 APP_SECONDS=0 APPCAST_SECONDS=0 MANIFEST_SECONDS=0
+WORKSPACE_PID="" DMG_PID="" RELEASE_WORK=""
+join_release_job() {
+  local name="$1" pid="$2" result=0
+  wait "$pid" || result=$?
+  if (( result != 0 )); then
+    echo "ERROR: $name failed (exit $result)." >&2
+  fi
+  return "$result"
+}
+finish_release() {
+  local result=$?
+  # Foreground failure must still drain and check every job before removing its staging files.
+  if [[ -n "$WORKSPACE_PID" ]]; then join_release_job workspace "$WORKSPACE_PID" || result=1; fi
+  if [[ -n "$DMG_PID" ]]; then join_release_job dmg "$DMG_PID" || result=1; fi
+  printf 'timing: checks=%ss app=%ss appcast=%ss manifest=%ss' \
+    "$CHECKS_SECONDS" "$APP_SECONDS" "$APPCAST_SECONDS" "$MANIFEST_SECONDS"
+  if [[ -n "$RELEASE_WORK" ]]; then
+    local stage
+    for stage in workspace dmg; do
+      if [[ -f "$RELEASE_WORK/$stage.seconds" ]]; then
+        printf ' %s=%ss' "$stage" "$(<"$RELEASE_WORK/$stage.seconds")"
+      fi
+    done
+    rm -rf "$RELEASE_WORK"
+  fi
+  printf ' total=%ss\n' "$SECONDS"
+  return "$result"
+}
+trap finish_release EXIT
+
 [[ $# == 1 && "$1" == v* ]] || die "usage: $0 v<version>"
 TAG="$1"
 REPO="conrader/swarmhub"
@@ -70,20 +102,47 @@ elif [[ "$PUBLISHED" == "$BUILD" || "$(printf '%s\n%s\n' "$PUBLISHED" "$BUILD" |
   die "CFBundleVersion is $BUILD, and build $PUBLISHED is already published. Raise CFBundleVersion."
 fi
 
-# 2. The app: built for release, signed with the Developer ID, notarized and stapled (ZIP for Sparkle + branded DMG for users).
-ZIP="$(./scripts/package-release.sh | tail -1)"
+CHECKS_SECONDS=$SECONDS
+RELEASE_WORK="$(mktemp -d "$ROOT_DIR/.build/release.XXXXXX")"
+# A new workspace release can build its two macOS programs while Swift builds the app.
+# The Cargo targets share one cache and run serially inside package-workspace.sh.
+if [[ "${SWARMHUB_RELEASE_BUILD_WORKSPACE:-}" == 1 ]]; then
+  (
+    started=$SECONDS
+    ./scripts/package-workspace.sh
+    printf '%s\n' "$((SECONDS - started))" > "$RELEASE_WORK/workspace.seconds"
+  ) &
+  WORKSPACE_PID=$!
+fi
+
+# 2. Build the universal app, then sign, notarize and staple it before consuming its archive.
+started=$SECONDS
+ZIP="$(./scripts/package-release.sh | tee /dev/stderr | tail -1)"
 APP_TEAM="$(/usr/bin/unzip -p "$ZIP" 'SwarmHub.app/Contents/Resources/SOURCE.txt' | sed -n 's/^signing_team=//p')"
 [[ -n "$APP_TEAM" && "$APP_TEAM" != adhoc && "$APP_TEAM" != "not set" ]] || die "The packaged app has no Developer ID team."
+APP_SECONDS=$((SECONDS - started))
 DMG="${ZIP%.zip}.dmg"
-DMG_UNPACK="$(mktemp -d "$ROOT_DIR/.build/dmg-unpack.XXXXXX")"
-trap 'rm -rf "$DMG_UNPACK"' EXIT
-/usr/bin/ditto -x -k "$ZIP" "$DMG_UNPACK"
-DMG="$("$ROOT_DIR/scripts/package-dmg.sh" "$DMG_UNPACK/SwarmHub.app" "$DMG" | tail -1)"
-rm -rf "$DMG_UNPACK"
+# DMG packaging and notarization use their own staging and can overlap update verification.
+(
+  started=$SECONDS
+  /usr/bin/ditto -x -k "$ZIP" "$RELEASE_WORK"
+  "$ROOT_DIR/scripts/package-dmg.sh" "$RELEASE_WORK/SwarmHub.app" "$DMG"
+  printf '%s\n' "$((SECONDS - started))" > "$RELEASE_WORK/dmg.seconds"
+) &
+DMG_PID=$!
 
 # 3. The appcast: the archive's EdDSA signature and the release notes.
+started=$SECONDS
 ./scripts/generate-appcast.sh "$TAG" "$ZIP"
+APPCAST_SECONDS=$((SECONDS - started))
 
+if [[ -n "$WORKSPACE_PID" ]]; then
+  workspace_result=0
+  join_release_job workspace "$WORKSPACE_PID" || workspace_result=$?
+  WORKSPACE_PID=""
+  (( workspace_result == 0 )) || exit "$workspace_result"
+fi
+started=$SECONDS
 # 4. The workspace server: this release's programs, or the published manifest carried over unchanged.
 MANIFEST="$ROOT_DIR/dist/workspace-manifest.json"
 : > "$MANIFEST"; : > "$MANIFEST.sig"
@@ -132,6 +191,12 @@ if [[ -s "$MANIFEST" ]]; then
     (( ${CARRIED[(Ie)$WANTED]} )) || MISSING+=("$WANTED")
   done
 fi
+
+MANIFEST_SECONDS=$((SECONDS - started))
+dmg_result=0
+join_release_job dmg "$DMG_PID" || dmg_result=$?
+DMG_PID=""
+(( dmg_result == 0 )) || exit "$dmg_result"
 
 # 5. What to upload. The update files go to `updates`, under version-named files (the zip and the programs), so
 # --clobber replaces only appcast.xml and the manifest; older files stay for clients mid-download (docs/updates.md has

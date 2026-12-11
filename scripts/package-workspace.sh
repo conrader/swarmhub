@@ -35,6 +35,9 @@ if [ -n "$(git -C "$ROOT_DIR" status --porcelain -- HerdrWorkspace)" ] && [ "${S
   exit 1
 fi
 cd "$ROOT_DIR/HerdrWorkspace"
+. "$ROOT_DIR/scripts/build-cache.sh"
+init_build_cache
+report_build_cache
 if [ "$(uname -s)" = Linux ]; then
   case "$(uname -m)" in
     x86_64|aarch64) RUST_TARGET="$(uname -m)-unknown-linux-musl" ;;
@@ -74,7 +77,7 @@ for ARCH in aarch64 x86_64; do
   # shellcheck disable=SC2086
   cargo build --release --locked --target "$ARCH-apple-darwin" ${SWARMHUB_CARGO_FLAGS:-}
 done
-built() { echo "$ROOT_DIR/HerdrWorkspace/target/$1-apple-darwin/release/swarmhub-herdr"; }
+built() { echo "${CARGO_TARGET_DIR:-target}/$1-apple-darwin/release/swarmhub-herdr"; }
 VERSION="$("$(built "$NATIVE")" version --json | python3 -c '
 import json, sys
 said = json.load(sys.stdin)

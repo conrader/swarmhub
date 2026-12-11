@@ -10,7 +10,12 @@ fi
 TOOLCHAIN="$XCODE_DIR/Toolchains/XcodeDefault.xctoolchain"
 SDK="$XCODE_DIR/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
 cd "$ROOT_DIR"
+source "$ROOT_DIR/scripts/build-cache.sh"
+init_build_cache
+report_build_cache
 source "$ROOT_DIR/scripts/sparkle-tools.sh"
+SCRATCH_FLAGS=()
+[[ -z "$SWARMHUB_SWIFT_SCRATCH" ]] || SCRATCH_FLAGS=(--scratch-path "$SWARMHUB_SWIFT_SCRATCH")
 BUILD_CONFIGURATION="${SWARMHUB_BUILD_CONFIGURATION:-debug}"
 if [[ "$BUILD_CONFIGURATION" != debug && "$BUILD_CONFIGURATION" != release ]]; then
   echo "ERROR: SWARMHUB_BUILD_CONFIGURATION must be debug or release." >&2
@@ -26,8 +31,8 @@ fi
 
 # SWARMHUB_FORCE_SWIFTC=1 (or the older TORVLI_FORCE_SWIFTC=1) takes the swiftc fallback even when xcrun works, so both paths can be checked.
 if [[ "${SWARMHUB_FORCE_SWIFTC:-${TORVLI_FORCE_SWIFTC:-}}" != "1" ]] && /usr/bin/xcrun --sdk macosx --show-sdk-path >/dev/null 2>&1; then
-  swift build "${ARCH_FLAGS[@]}" --configuration "$BUILD_CONFIGURATION"
-  BUILD_DIR="$(swift build "${ARCH_FLAGS[@]}" --configuration "$BUILD_CONFIGURATION" --show-bin-path)"
+  swift build "${SCRATCH_FLAGS[@]}" "${ARCH_FLAGS[@]}" --configuration "$BUILD_CONFIGURATION"
+  BUILD_DIR="$(swift build "${SCRATCH_FLAGS[@]}" "${ARCH_FLAGS[@]}" --configuration "$BUILD_CONFIGURATION" --show-bin-path)"
   ensure_sparkle
 else
   echo "Using the swiftc fallback ($XCODE_DIR)."
@@ -85,4 +90,5 @@ if [[ "$SPARKLE_FRAMEWORK" != "$BUILD_DIR/Sparkle.framework" ]]; then
   rm -rf "$BUILD_DIR/Sparkle.framework"
   /usr/bin/ditto "$SPARKLE_FRAMEWORK" "$BUILD_DIR/Sparkle.framework"
 fi
+mkdir -p "$ROOT_DIR/.build"
 printf '%s\n' "$BUILD_DIR" > "$ROOT_DIR/.build/agentapp-bin-path"

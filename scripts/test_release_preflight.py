@@ -22,7 +22,7 @@ class ReleasePreflightTests(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory()
         root = self.root = Path(self.scratch.name) / "repo"
         (root / "scripts").mkdir(parents=True)
-        for name in ("release-preflight.sh", "configure-updates.py"):
+        for name in ("release-preflight.sh", "configure-updates.py", "build-cache.sh"):
             shutil.copy(SCRIPTS / name, root / "scripts" / name)
         (root / "Resources").mkdir()
         self.plist("1.0.0", "10")
@@ -159,6 +159,57 @@ class ReleasePreflightTests(unittest.TestCase):
         self.fake("swift", "echo 'Sources/A.swift:3:1: error: cannot find X in scope'; exit 1\n")
         code, failures, out = self.run_preflight(SWARMHUB_PREFLIGHT_SKIP="scripts,resources")
         self.assertEqual(failures, ["FAIL  swift: swift build failed: Sources/A.swift:3:1: error: cannot find X in scope"], out)
+
+    def test_build_cache_defaults_and_overrides(self):
+        cache = Path(self.scratch.name) / "work/Swarmhub/build-cache"
+        cache.mkdir(parents=True)
+        cache = cache.resolve()
+        cargo_target = Path(self.scratch.name) / "cargo-target-path"
+        self.fake("cargo", 'printf "%s" "$CARGO_TARGET_DIR" > "$HOME/cargo-target"\n')
+        self.fake("swift", 'printf "[%s]" "$@" >> "$HOME/swift-paths"; printf "\\n" >> "$HOME/swift-paths"\n')
+        self.fake("uname", 'echo Darwin\n')
+
+        def run(**env):
+            calls = Path(self.scratch.name) / "swift-paths"
+            calls.write_text("")
+            code, failures, out = self.run_preflight(SWARMHUB_PREFLIGHT_SKIP="scripts,resources", **env)
+            self.assertEqual((code, failures), (0, []), out)
+            self.assertRegex(out, r"timing: checks=\d+s cargo=\d+s swift=\d+s bench=\d+s total=\d+s")
+            return (Path(self.scratch.name) / "cargo-target").read_text(), calls.read_text()
+
+        target, calls = run(CARGO_TARGET_DIR="")
+        self.assertEqual(target, str(cache / "cargo-target"))
+        self.assertEqual(calls.count(f"[--scratch-path][{cache / 'swift-build'}]"), 2)
+        explicit_cache = cache / "path with spaces"
+        target, calls = run(SWARMHUB_NO_BUILD_CACHE="1", SWARMHUB_BUILD_CACHE_DIR=str(explicit_cache),
+                            CARGO_TARGET_DIR=str(cargo_target))
+        self.assertEqual(target, str(cargo_target))
+        self.assertEqual(calls.count(f"[--scratch-path][{explicit_cache / 'swift-build'}]"), 2)
+        target, calls = run(CARGO_TARGET_DIR="", SWARMHUB_PREFLIGHT_SWIFT_FLAGS="--scratch-path /tmp/override")
+        self.assertEqual(target, str(cache / "cargo-target"))
+        self.assertEqual(calls.count("[--scratch-path][/tmp/override]"), 2)
+        self.assertNotIn(str(cache), calls)
+        target, calls = run(CARGO_TARGET_DIR="", SWARMHUB_NO_BUILD_CACHE="1")
+        self.assertEqual(target, "")
+        self.assertNotIn("--scratch-path", calls)
+
+    def test_benchmark_waits_for_cargo_and_both_build_failures_are_reported(self):
+        self.fake("cargo", 'sleep 0.2; touch "$HOME/cargo-done"\n')
+        self.fake("swift", 'if [ "$1" = test ]; then test -f "$HOME/cargo-done"; fi\n')
+        self.fake("uname", 'echo Darwin\n')
+        code, failures, out = self.run_preflight(SWARMHUB_PREFLIGHT_SKIP="scripts,resources")
+        self.assertEqual((code, failures), (0, []), out)
+        self.assertIn("ok    swift: BotSwitchBenchmarkTests", out)
+
+        self.fake("cargo", 'echo "error: cargo failure"; exit 1\n')
+        self.fake("swift", 'echo "error: swift failure"; exit 2\n')
+        code, failures, out = self.run_preflight(SWARMHUB_PREFLIGHT_SKIP="scripts,resources")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(failures, [
+            "FAIL  cargo: cargo build --release --locked failed: error: cargo failure",
+            "FAIL  swift: swift build failed: error: swift failure",
+        ], out)
+        self.assertNotIn("bench=", out)
 
     def registry(self, token_ok, code, body=""):
         # A curl that answers the token request and then the manifest request as GHCR would.

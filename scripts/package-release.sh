@@ -28,6 +28,7 @@ if [[ "$BUILD_CONFIGURATION" != release && "${SWARMHUB_REHEARSAL_PACKAGE:-}" != 
 fi
 UNIVERSAL=0
 [[ "$BUILD_CONFIGURATION" != release ]] || UNIVERSAL=1
+# build.sh applies SWARMHUB_BUILD_CACHE_DIR and records the actual SwiftPM binary path.
 SWARMHUB_BUILD_UNIVERSAL="$UNIVERSAL" SWARMHUB_BUILD_CONFIGURATION="$BUILD_CONFIGURATION" "$ROOT_DIR/scripts/build.sh"
 BUILD_DIR="$(cat "$ROOT_DIR/.build/agentapp-bin-path")"
 source "$ROOT_DIR/scripts/sparkle-tools.sh"
@@ -79,7 +80,7 @@ cp -R "$ROOT_DIR/Resources/ChromeExtension" "$APP_DIR/Contents/Resources/ChromeE
 # The Icon Composer icon, as Assets.car (CFBundleIconName = AppIcon): macOS 26 and later draw the app's icon from it in
 # the Default, Dark, Clear and Tinted icon styles. Without it macOS darkens the icns itself on a Mac with dark icons.
 # actool also writes an AppIcon.icns of its own; the iconset's icns below replaces it.
-/usr/bin/xcrun actool "$ROOT_DIR/Resources/AppIcon/AppIcon.icon" --compile "$APP_DIR/Contents/Resources" --platform macosx --minimum-deployment-target 14.0 --app-icon AppIcon --output-partial-info-plist "$ROOT_DIR/.build/appicon-partial.plist" >/dev/null
+/usr/bin/xcrun actool "$ROOT_DIR/Resources/AppIcon/AppIcon.icon" --compile "$APP_DIR/Contents/Resources" --platform macosx --minimum-deployment-target 14.0 --app-icon AppIcon --output-partial-info-plist "$STAGING/appicon-partial.plist" >/dev/null
 # P23: the app icon for macOS before 26 (CFBundleIconFile = AppIcon in Info.plist), with its own 16 and 32 px drawings.
 /usr/bin/iconutil -c icns "$ROOT_DIR/Resources/AppIcon/AppIcon.iconset" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
 # P38: the light and dark Dock icons AppIconAppearance picks at run time (the icns stays the light Finder fallback).
