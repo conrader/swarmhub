@@ -1,0 +1,4 @@
+BEGIN IMMEDIATE;
+ALTER TABLE person_pending ADD COLUMN preempt_after_ms INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 148;
+COMMIT;

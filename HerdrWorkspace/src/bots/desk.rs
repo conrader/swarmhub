@@ -822,12 +822,12 @@ fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool {
     db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM journal r
-             WHERE r.reply_for = ?1 AND r.kind = 'reply'
+             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk'
                AND r.id > coalesce((
                    SELECT max(t.id) FROM journal t
                    JOIN journal l ON l.launch_key = ?1
                    WHERE t.kind = 'task'
-                     AND t.state != 'not_sent'
+                     AND t.state != 'not_sent' AND t.detail IS NOT 'fast_desk_direct'
                      AND (t.launch_key = ?1
                           OR (t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms))
                ), 0)
@@ -854,6 +854,24 @@ pub(crate) fn is_effectively_working(
     };
     !(crate::antigravity_agent::idle_with_background_tasks(screen)
         && (!has_live_draft || turn_replied))
+}
+
+/// A queued message can use Fast Front Desk only after the current turn has
+/// been running for three seconds.
+pub(crate) fn busy_front_desk_turn(w: &Workspace, core_id: &str, agent: &Terminal) -> Option<(i64, i64)> {
+    if !agent.status.as_ref().is_some_and(|status| matches!(status.state.as_str(), "working" | "running")) {
+        return None;
+    }
+    let db = w.history.reader().ok()?;
+    let (active, journal_started, _) = super::turn_guard::active_turn_kind(
+        &db, core_id, &agent.address, agent.created_ms, agent.launch_key(),
+    ).ok()?;
+    let dispatched = db.query_row(
+        "SELECT dispatched_ms FROM session_active_task WHERE launch_key=?1 AND task_id=?2",
+        params![agent.launch_key(), active], |row| row.get::<_, i64>(0),
+    ).optional().ok().flatten();
+    let started = dispatched.unwrap_or(journal_started);
+    (active > 0 && started > 0 && now().saturating_sub(started) > 3_000).then_some((active, started))
 }
 
 /// Returns `true` when `agent` is genuinely mid-turn. Returns `false` when the agent is not
@@ -2642,9 +2660,9 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         .db()
         .ok()
         .and_then(|db| {
-            db.prepare_cached("SELECT DISTINCT bot FROM person_pending WHERE state='pending' AND bot IS NOT NULL")
+            db.prepare_cached("SELECT DISTINCT bot FROM person_pending WHERE state='pending' AND bot IS NOT NULL AND preempt_after_ms<=?1")
                 .ok()?
-                .query_map([], |row| row.get(0))
+                .query_map([at], |row| row.get(0))
                 .ok()?
                 .collect::<rusqlite::Result<std::collections::HashSet<String>>>()
                 .ok()

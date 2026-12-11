@@ -2720,29 +2720,6 @@ async fn send_message_inner(
             prompt.insert_str(0, &tag);
         }
     }
-    let mut escalate_meta: Option<(Option<fast_desk::EffortHint>, Option<String>)> = None;
-    if let (Some(bid), Some(key)) = (bot_id.as_deref(), agent.launch_key())
-        && files.is_empty()
-        && quote.is_none()
-    {
-        match fast_desk::handle_bot_message(&w, bid, key, record, &body.text).await {
-            fast_desk::DispatchOutcome::Direct { reply } => {
-                return Ok(Json(json!({
-                    "task_id": record,
-                    "delivered": true,
-                    "fast_desk": true,
-                    "mode": "direct",
-                    "reply": reply,
-                    "effort": "low",
-                }))
-                .into_response());
-            }
-            fast_desk::DispatchOutcome::Escalate { effort, ack } => {
-                escalate_meta = Some((effort, ack));
-            }
-            fast_desk::DispatchOutcome::Fallback { .. } => {}
-        }
-    }
     if body.queue_if_busy {
         let agent_busy = agent
             .status
@@ -2764,12 +2741,16 @@ async fn send_message_inner(
             .unwrap_or(false)
         });
         if agent_busy || has_pending {
-            if let Err(err) = w.history.enqueue_person_pending(
+            let active = (agent_busy && bot_id.is_some())
+                .then(|| bots::desk::busy_front_desk_turn(&w, &hello.core.id, &agent))
+                .flatten();
+            if let Err(err) = w.history.enqueue_person_pending_with_triage(
                 bot_id.as_deref(),
                 &hello.core.id,
                 &agent,
                 record,
                 &prompt,
+                active.is_some(),
             ) {
                 let _ = w.history.finish(
                     record,
@@ -2779,32 +2760,34 @@ async fn send_message_inner(
                 );
                 return Err(ApiError::Storage(err).recorded(record));
             }
-            // The queue row is durable before the guard steers the running turn.
-            if agent_busy && bot_id.is_some() {
-                let w_preempt = w.clone();
+            // The desk can claim the durable row while Fast Front Desk runs.
+            if agent_busy && let (Some(bot_id), Some(key)) = (bot_id, agent.launch_key()) {
+                let key = key.to_owned();
                 let core_id = hello.core.id.clone();
+                let w_preempt = w.clone();
+                let force_handoff = !files.is_empty() || quote.is_some();
                 tokio::spawn(async move {
-                    if let Some(bot_id) = bot_id.filter(|_| antigravity_agent::working(&agent)) {
+                    if let Some((active, started)) = active {
+                        fast_desk::handle_busy_message(
+                            &w_preempt, &bot_id, &key, record, active, started, &body.text, force_handoff,
+                        ).await;
+                    }
+                    if !w_preempt.history.release_fast_desk_preemption(record).unwrap_or(false) {
+                        return;
+                    }
+                    if antigravity_agent::working(&agent) {
                         bots::turn_guard::preempt_antigravity_background_turn(
                             &w_preempt, &core_id, &bot_id, &agent,
                         ).await;
                     } else {
                         let _ = bots::turn_guard::preempt_background_turn_if_working(
-                            &w_preempt,
-                            &core_id,
-                            &agent,
-                        )
-                        .await;
+                            &w_preempt, &core_id, &agent,
+                        ).await;
                     }
                 });
             }
             bots::desk::kick();
-            let mut payload = json!({"task_id": record, "queued": true, "priority": "person"});
-            if let Some((effort, ack)) = escalate_meta {
-                payload["mode"] = json!("escalate");
-                payload["effort"] = json!(effort.map(fast_desk::EffortHint::as_str));
-                payload["ack"] = json!(ack);
-            }
+            let payload = json!({"task_id": record, "queued": true, "priority": "person"});
             return Ok((StatusCode::ACCEPTED, Json(payload)).into_response());
         }
     }

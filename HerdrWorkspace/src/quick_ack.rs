@@ -685,7 +685,7 @@ async fn acknowledge(
     if let Err(message) = request.validate() {
         return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response());
     }
-    // Prefer Direct-API Fast Front Desk acknowledgement when configured (sub-second, no CLI spawn).
+    // Reuse a configured direct provider here. Busy-message triage runs independently of this route.
     let fast_desk_bot = w
         .history
         .db()

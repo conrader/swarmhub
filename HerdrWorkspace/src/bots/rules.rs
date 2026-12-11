@@ -325,7 +325,8 @@ pub(crate) fn newest_task(
     db.query_row(
         "SELECT max(t.id) FROM journal l JOIN journal t
            ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
-         WHERE l.launch_key=?1 AND t.kind='task' AND t.state!='not_sent' AND t.text!='' AND t.id<?2",
+         WHERE l.launch_key=?1 AND t.kind='task' AND t.state!='not_sent' AND t.detail IS NOT 'fast_desk_direct'
+           AND t.text!='' AND t.id<?2",
         params![key, before.unwrap_or(i64::MAX)],
         |row| row.get(0),
     )

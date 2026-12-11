@@ -435,14 +435,15 @@ impl History {
         instructions: &str,
     ) -> Result<Option<(i64, String)>, StoreError> {
         Ok(self.db()?.query_row(
-            "INSERT INTO journal (launch_key, core_id, agent, kind, state, text, at_ms, profile_id, launch_runtime, launch_instructions)
-             SELECT lower(hex(randomblob(16))), ?1, ?2, 'task', 'pending', ?3, ?4, ?5, ?6, NULLIF(?7,'')
+            "INSERT INTO journal (launch_key, core_id, agent, kind, state, text, at_ms, profile_id, launch_runtime, launch_instructions, task_origin)
+             SELECT lower(hex(randomblob(16))), ?1, ?2, 'task', 'pending', ?3, ?4, ?5, ?6, NULLIF(?7,''), ?8
              WHERE ?5 IS NULL OR NOT EXISTS (
                 SELECT 1 FROM journal WHERE profile_id=?5 AND core_id=?1 AND state='pending'
                    AND launch_key IS NOT NULL
              )
              RETURNING id, launch_key",
-            params![core_id, name, task, now(), profile, runtime, instructions],
+            params![core_id, name, task, now(), profile, runtime, instructions,
+                crate::bots::rotation::background_marker(task).map(|_| "system")],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?)
     }
@@ -1028,24 +1029,79 @@ pub(crate) struct PersonPending {
 }
 
 impl History {
-    /// Durably enqueues a person's direct message to be delivered immediately when the agent's
-    /// active turn ends, ahead of any queued `bot_outbox` items for that bot.
+    #[cfg(test)]
     pub(crate) fn enqueue_person_pending(
+        &self, bot: Option<&str>, core_id: &str, agent: &Terminal, task: i64, prompt: &str,
+    ) -> Result<i64, StoreError> {
+        self.enqueue_person_pending_with_triage(bot, core_id, agent, task, prompt, false)
+    }
+
+    /// The triage deadline gates background interruption only. A free agent
+    /// can immediately claim any pending task for normal delivery.
+    pub(crate) fn enqueue_person_pending_with_triage(
         &self,
         bot: Option<&str>,
         core_id: &str,
         agent: &Terminal,
         task: i64,
         prompt: &str,
+        triage: bool,
     ) -> Result<i64, StoreError> {
         let db = self.db()?;
+        let at = now();
+        let preempt_after = if triage {
+            at + crate::fast_desk::BUSY_TRIAGE_TIMEOUT.as_millis() as i64
+        } else {
+            0
+        };
         Ok(db.query_row(
-            "INSERT INTO person_pending (bot, core_id, address, created_ms, task, prompt, state, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)
+            "INSERT INTO person_pending
+                 (bot, core_id, address, created_ms, task, prompt, state, created_at_ms, preempt_after_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8)
              RETURNING id",
-            params![bot, core_id, agent.address, agent.created_ms, task, prompt, now()],
+            params![bot, core_id, agent.address, agent.created_ms, task, prompt, at, preempt_after],
             |row| row.get(0),
         )?)
+    }
+
+    pub(crate) fn release_fast_desk_preemption(&self, task: i64) -> Result<bool, StoreError> {
+        Ok(self.db()?.execute(
+            "UPDATE person_pending SET preempt_after_ms=0 WHERE task=?1 AND state='pending'",
+            [task],
+        )? == 1)
+    }
+
+    pub(crate) fn waiting_to_preempt(db: &Connection, bot: &str) -> rusqlite::Result<Option<i64>> {
+        db.query_row(
+            "SELECT min(created_at_ms) FROM person_pending
+             WHERE bot=?1 AND state IN ('pending','delivering') AND preempt_after_ms<=?2",
+            params![bot, now()], |r| r.get(0),
+        )
+    }
+
+    pub(crate) fn fast_desk_task_waiting(
+        db: &Connection, task: i64, bot: &str, key: &str,
+    ) -> rusqlite::Result<bool> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM person_pending p JOIN journal j
+                ON j.core_id=p.core_id AND j.address=p.address AND j.created_ms=p.created_ms
+                WHERE p.task=?1 AND p.bot=?2 AND j.launch_key=?3 AND p.state='pending')",
+            params![task, bot, key], |row| row.get(0),
+        )
+    }
+
+    /// The delivery worker and the Fast Front Desk can only settle a task once.
+    pub(crate) fn reconcile_fast_desk_task(
+        db: &Connection, task: i64, bot: &str, key: &str,
+    ) -> rusqlite::Result<bool> {
+        if !Self::fast_desk_task_waiting(db, task, bot, key)? {
+            return Ok(false);
+        }
+        db.execute(
+            "UPDATE person_pending SET state='delivered', finished_ms=?2, prompt=''
+             WHERE task=?1 AND state='pending'",
+            params![task, now()],
+        ).map(|changed| changed == 1)
     }
 
     /// True while a bot has any person-priority message waiting or currently being delivered.
@@ -1536,6 +1592,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-todo-waterfalls.sql"),
         include_str!("migrate-client-message-id.sql"),
         include_str!("migrate-retry-not-sent.sql"),
+        include_str!("migrate-person-queue-triage.sql"),
     ]
 }
 
@@ -1727,14 +1784,14 @@ pub(crate) fn migrate(
             } else {
                 db.execute_batch(script)?;
             }
-        } else if matches!(target, 139 | 140) {
+        } else if matches!(target, 139 | 140 | 148) {
             // A historical migration may be replayed and reset user_version while keeping newer columns.
             let mut sql = String::new();
             for line in script.lines() {
                 if let Some((table, definition)) = line.strip_prefix("ALTER TABLE ")
                     .and_then(|line| line.split_once(" ADD COLUMN "))
                 {
-                    let column = definition.split_whitespace().next().ok_or("Missing guidance column name.")?;
+                    let column = definition.split_whitespace().next().ok_or("Missing migration column name.")?;
                     let exists = db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
                         params![table, column], |row| row.get::<_, bool>(0),
@@ -2066,6 +2123,7 @@ fn stamp_reply_links(
                  FROM journal t
                  WHERE t.core_id = ?1 AND t.address = ?2 AND t.created_ms = ?3
                    AND t.kind = 'task' AND t.state != 'not_sent' AND t.id < ?4
+                   AND t.detail IS NOT 'fast_desk_direct'
                    AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=t.id AND p.state!='delivered')
                    AND t.id NOT IN (SELECT launch FROM warm_launches WHERE first_task_ms IS NULL)
                  ORDER BY t.id DESC LIMIT 1",
@@ -2703,6 +2761,19 @@ mod tests {
             let permissions = fs::metadata(data.join(name)).unwrap().permissions();
             assert_eq!(permissions.mode() & 0o077, 0, "{name} must remain private");
         }
+    }
+
+    #[test]
+    fn background_launch_records_system_origin_before_dispatch() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("journal")).unwrap();
+        let (id, _) = history.start_launch(
+            "core", "Ada", "SwarmHub handoff\n\nMy first message:\n[Mission cycle 2]", None, "{}", "",
+        ).unwrap().unwrap();
+        let origin: String = history.db().unwrap().query_row(
+            "SELECT task_origin FROM journal WHERE id=?1", [id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(origin, "system");
     }
 
     #[test]

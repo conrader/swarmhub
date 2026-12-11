@@ -65,6 +65,54 @@ const FIRST_MESSAGE_MARKER: &str = "\n\nMy first message:\n";
 const CARRY_OVER_LEAD: &str = "The chat so far, carried over from your previous session";
 const RELEASE_NOTE_LEAD: &str = "Merging and releasing: before merging into main, run `scripts/release-preflight.sh` on the PR branch when the repository has it;";
 
+/// Recognizes the delivery marker on a legacy launch task, including warm
+/// launch envelopes that carry instructions before the actual task.
+pub(crate) fn background_marker(text: &str) -> Option<super::turn_guard::ActiveTurnKind> {
+    use super::turn_guard::ActiveTurnKind;
+
+    let unwrapped = crate::profiles::unwrap_launch_task(text.trim_start());
+    let text = unwrapped.as_deref().unwrap_or(text).trim_start();
+    let markers = [
+        "My first message:", "Current user message:",
+    ];
+    let is_wrapped = [
+        "Standing instructions", "Choice cards", "[SwarmHub handoff", "SwarmHub handoff",
+        notes::STANDING_LEAD, CARRY_OVER_LEAD, crate::warm::NOTE_LEAD,
+    ].iter().any(|prefix| text.starts_with(prefix));
+    let payload = if is_wrapped {
+        // Select the first envelope separator, ignoring mentions in the body.
+        text.split_inclusive('\n').scan(0, |offset, line| {
+            let start = *offset;
+            *offset += line.len();
+            Some((start + line.len() - line.trim_start().len(), line.trim_start()))
+        }).find_map(|(start, line)| {
+            markers.iter().find(|marker| line.starts_with(**marker))
+                .map(|marker| &text[start + marker.len()..])
+        }).unwrap_or(text)
+    } else {
+        markers.iter().find_map(|marker| text.strip_prefix(marker)).unwrap_or(text)
+    };
+    let classify = |line: &str| {
+        if line.starts_with("[From SwarmHub] Your helper") {
+            Some(ActiveTurnKind::HelperWakeup)
+        } else if line.starts_with("[Planned check-in") {
+            Some(ActiveTurnKind::Checkin)
+        } else if ["[From SwarmHub]", "[Mission cycle", "[Message from the bot",
+                   "[Report from the bot", "[Answer from the bot"]
+            .iter().any(|prefix| line.starts_with(prefix))
+        {
+            Some(ActiveTurnKind::OtherBackground)
+        } else {
+            None
+        }
+    };
+    if is_wrapped {
+        payload.lines().map(str::trim_start).find_map(classify)
+    } else {
+        classify(payload.trim_start().lines().next()?)
+    }
+}
+
 pub(super) fn ready(agent: &Terminal) -> bool {
     agent.require_live().is_ok()
         && agent
@@ -311,7 +359,7 @@ fn strip_carry_over(text: &str) -> &str {
     text
 }
 
-pub(super) fn sanitize_task(raw: &str, bot_instructions: &str) -> String {
+pub(crate) fn sanitize_task(raw: &str, bot_instructions: &str) -> String {
     let unwrapped = unwrap_launch_json(raw);
     let without_profile = crate::person_profile::strip_prompt_context(unwrapped);
     let s = strip_standing_instructions(without_profile.trim(), bot_instructions);
