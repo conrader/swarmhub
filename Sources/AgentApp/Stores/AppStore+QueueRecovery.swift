@@ -351,6 +351,10 @@ extension AppStore {
             TurnWaitCopy.clearDestination(of: next.bubble)
             endWait(next.bubble, in: next.conversation)
             addWarning(warning, in: next.conversation, after: next.bubble)
+            if warning == TurnWaitCopy.predecessorNotConfirmed {
+                if bubble.metadata[SteerKey.steer] == "failed" { bubble.metadata[TurnWaitCopy.predecessorRetry] = "1" }
+                recordError(reason: .send, bot: next.conversation as? Bot, detail: warning)
+            }
         }
     }
 }

@@ -61,6 +61,7 @@ extension AppStore {
             assistant = ChatMessage(role: .assistant, content: "", isStreaming: true, metadata: [TurnKey.forUser: trigger.id.uuidString], authorID: bot.id, turnState: .incomplete)
             group.messages.append(assistant)
         }
+        if activeBackend is HerdrBackend { assistant.metadata[TurnKey.agent] = HerdrTurnStatus.connecting.code }
         if runningTurns[group.id]?.token == token { group.activeMemberID = bot.id }
         if let turn = turn(token: token) {
             turn.botID = bot.id; turn.assistant = assistant; turn.backend = activeBackend
@@ -128,7 +129,9 @@ extension AppStore {
                 throw failure
             }
             let stream = try await activeBackend.send(.init(sessionID: sessionID, systemPrompt: bot.outboundPersona,
-                messages: [(role: "user", content: context)], images: herdr == nil ? images : [], files: files))
+                messages: [(role: "user", content: context)], images: herdr == nil ? images : [], files: files,
+                clientMessageID: trigger.id.uuidString,
+                deliveryRetryTarget: HerdrClient.DeliveryTarget.decode(assistant.metadata[TurnKey.deliveryRetryTarget])))
             if herdr == nil, isCurrent(token) { setSteerAvailable((try? await activeBackend.features())?.contains("run_steer") == true, token: token) }
             end = try await consumeTurn(stream, assistant: assistant, bot: bot, group: group, cumulativeReplacements: herdr != nil)
         } catch is CancellationError { end = .stoppedByUser

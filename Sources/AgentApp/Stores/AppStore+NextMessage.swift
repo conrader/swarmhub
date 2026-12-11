@@ -137,6 +137,10 @@ extension AppStore {
         return (state == "failed" || state == "next" && !waiting) && (knownConversation ?? conversation(containing: bubble.id)) != nil
     }
 
+    func resendTitle(for bubble: ChatMessage) -> String {
+        bubble.metadata[TurnWaitCopy.predecessorRetry] == "1" ? "Retry" : SteerCopy.sendAsNext
+    }
+
     /// "Send as next message" pressed. False when the bubble is not a failed steer or its chat can't send.
     @discardableResult func sendAsNextMessage(_ bubble: ChatMessage) -> Bool {
         guard canSendAsNextMessage(bubble), let conversation = conversation(containing: bubble.id) else { return false }
@@ -144,6 +148,7 @@ extension AppStore {
         bubble.metadata[SteerKey.explicitNext] = "1"
         bubble.metadata[SteerKey.steer] = "next"
         guard enqueueNextMessage(QueuedNextMessage(conversation: conversation, bubble: bubble)) else { bubble.metadata[SteerKey.steer] = "failed"; return false }
+        bubble.metadata[TurnWaitCopy.predecessorRetry] = nil
         chatScroll.personSent(conversation.id)
         objectWillChange.send(); save()
         sendQueuedNextMessage()
@@ -590,6 +595,7 @@ enum TurnWaitCopy {
     static let promotedToSteer = "Queued send moved into the current answer."
     static let cancelled = "Queued send cancelled. You can send this message again."
     static let behind = "Waiting: an earlier message in this chat goes first."
+    static let predecessorRetry = "predecessorRetry"
     static let predecessorNotConfirmed = "Not sent because the preceding message could not be confirmed. You can send this message again."
     static let notSent = "Not sent: it was still waiting for a free turn."
     static let predecessorFailed = "Sent without waiting for the earlier message, which failed. Retry that one from its row."

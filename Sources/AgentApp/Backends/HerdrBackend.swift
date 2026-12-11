@@ -141,7 +141,7 @@ struct HerdrBackend: AgentBackend {
     ```
     """
 
-    private struct EffectivePermissions: Decodable { let autonomy: String }
+    private struct EffectivePermissions: Decodable, Sendable { let autonomy: String }
     var hasFullEffectivePermissions = false
 
     static let operationalMarker = "Standing operational approvals:"
@@ -264,23 +264,26 @@ struct HerdrBackend: AgentBackend {
             configured.messageNote = client.expectsDocumentReview ? Self.documentReviewNote : Self.teamNote
         }
         if name == agentName, serverID != nil, !client.expectsDocumentReview {
-            let policy: EffectivePermissions? = try? await client.get("/api/bot-effective-policy/\(botID.uuidString.lowercased())")
+            let policy: EffectivePermissions? = try? await HerdrClient.withDeliveryTransport {
+                try await client.get("/api/bot-effective-policy/\(botID.uuidString.lowercased())")
+            }
             configured.hasFullEffectivePermissions = policy?.autonomy == "full"
         }
         try Task.checkCancellation()
         let backend = configured
-        _ = handingOver.swap(name == agentName && (handoff != nil || prepareDirect != nil))
+        _ = handingOver.swap(request.deliveryRetryTarget == nil && name == agentName && (handoff != nil || prepareDirect != nil))
         return AsyncThrowingStream { continuation in
             let produce: @Sendable () async -> Void = {
                 let started = ContinuousClock.now
                 var delivered = false
+                let submitted = LockedValue(false)
                 do {
                     // A start ahead of time that is still on its way ends first, so this message never starts a second agent.
-                    if name == backend.agentName, let starting = backend.starting {
+                    if request.deliveryRetryTarget == nil, name == backend.agentName, let starting = backend.starting {
                         continuation.yield(.status(HerdrTurnStatus.starting(program: starting.program).code))
                         await starting.settled()
                     }
-                    continuation.yield(.status(HerdrTurnStatus.sending.code))
+                    continuation.yield(.status(HerdrTurnStatus.connecting.code))
                     let report: @Sendable (HerdrTurnStatus) -> Void = { status in
                         switch status {
                         case .waitingForIdle: _ = backend.preparingSession.swap(sessionID)
@@ -291,11 +294,13 @@ struct HerdrBackend: AgentBackend {
                     }
                     // Optional history belongs to this turn, alongside the user's question.
                     var context = QuestionContext(text: text, files: files)
-                    if name == backend.agentName {
+                    if name == backend.agentName, request.deliveryRetryTarget == nil {
                         let sources: [HerdrHandoffSource]
                         if let prepare = backend.prepareDirect {
                             // The previous reply may already be saved while Core still owns the terminal.
-                            let workspace = try await backend.client.workspaceForDelivery(name: name, allowingPersonQueue: HerdrClient.allowsPersonQueue, status: report)
+                            let workspace = try await HerdrClient.withDeliveryTransport(status: report) {
+                                try await backend.client.workspaceForDelivery(name: name, allowingPersonQueue: HerdrClient.allowsPersonQueue, status: report)
+                            }
                             sources = try await prepare(workspace, report)
                         } else { sources = [backend.handoff].compactMap { $0 } }
                         context = try await backend.questionContext(text: text, files: files, sources: sources)
@@ -308,7 +313,11 @@ struct HerdrBackend: AgentBackend {
                                                                 reminder: backend.managementReminder(for: text),
                                                                 once: backend.notes, changing: backend.rosters,
                                                                 projects: backend.projects, files: attachments, workspaceID: backend.botID, resync: backend.projectsChanged, synced: { backend.onProjectsSynced?() },
-                                                                willSubmit: { _ = backend.preparingSession.swap(nil) }, status: report)
+                                                                clientMessageID: request.clientMessageID, retryTarget: request.deliveryRetryTarget,
+                                                                willSubmit: {
+                                                                    _ = submitted.swap(true)
+                                                                    _ = backend.preparingSession.swap(nil)
+                                                                }, status: report)
                     }
                     let turn: HerdrClient.Turn
                     do {
@@ -318,6 +327,7 @@ struct HerdrBackend: AgentBackend {
                         context.omitted += context.included.map { ($0.0, "The server said: " + reason) }
                         context.included.removeAll()
                         try Task.checkCancellation()
+                        _ = submitted.swap(false)
                         turn = try await submit(text, files)
                     }
                     delivered = true
@@ -385,7 +395,14 @@ struct HerdrBackend: AgentBackend {
                 } catch HerdrClient.Failure.notDelivered(let reason) {
                     continuation.finish(throwing: HerdrClient.Failure.notDelivered(reason))
                 } catch {
-                    continuation.finish(throwing: delivered ? StreamBreak(delivered: true, underlying: error) : error)
+                    if delivered {
+                        continuation.finish(throwing: StreamBreak(delivered: true, underlying: error))
+                    } else if !submitted.current, let network = error as? URLError,
+                              [.timedOut, .networkConnectionLost].contains(network.code) {
+                        continuation.finish(throwing: HerdrClient.Failure.notDelivered("The workspace connection stalled before the message was sent."))
+                    } else {
+                        continuation.finish(throwing: error)
+                    }
                 }
             }
             if name == agentName {

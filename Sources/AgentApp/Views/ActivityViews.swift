@@ -107,7 +107,8 @@ struct ActivityRow: View {
             } else if said?.isFailing == true {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppColor.caution).accessibilityHidden(true)
             } else { ProgressView().controlSize(.mini) }
-            Text(ActivityCopy.liveLine(activity, since: message.createdAt, lastText: message.lastTextAt, now: now, status: reported)).monospacedDigit().layoutPriority(1)
+            let acceptedAt = message.metadata[TurnKey.acceptedAt].flatMap(TimeInterval.init).map(Date.init(timeIntervalSinceReferenceDate:))
+            Text(ActivityCopy.liveLine(activity, since: acceptedAt ?? message.createdAt, lastText: message.lastTextAt, now: now, status: reported)).monospacedDigit().layoutPriority(1)
                 .accessibilityIdentifier("reply.status")
             if said == nil, phase == .working, let preview = activity?.current?.preview {
                 Text(preview).font(.caption.monospaced()).foregroundStyle(AppColor.mark).lineLimit(1).truncationMode(.middle)

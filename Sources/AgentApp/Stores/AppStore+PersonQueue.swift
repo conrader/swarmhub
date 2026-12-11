@@ -27,7 +27,9 @@ extension AppStore {
                 if settled { submitDirectFollowUps(in: bot) }
                 sendQueuedNextMessage()
             }
-            guard let workspace = try? await backend.client.workspace(), workspace.supportsPersonQueue,
+            guard let workspace = try? await HerdrClient.withDeliveryTransport(operation: {
+                try await backend.client.workspace()
+            }), workspace.supportsPersonQueue,
                   workspace.core == receipt.core, let agent = backend.client.liveAgent(named: bot.herdrAgentName, in: workspace),
                   agent.address == receipt.address, agent.createdMs == receipt.createdMs,
                   agent.status?.state == "working",
@@ -54,9 +56,13 @@ extension AppStore {
                 let harness = workspace.templates.first { $0.name == agent.template }?.runtime?.harness
                 let reference = workspace.codexTurnSteer == true && harness?.lowercased() == "codex"
                     && text.utf8.count + HerdrClient.codexReferenceBytes <= (files.isEmpty ? HerdrClient.messageBytes : 12 * 1024)
-                    ? UUID().uuidString : nil
-                let result = try await backend.client.sendMessage(text, files: files, to: agent, core: receipt.core,
-                                                                  turnReference: reference, queueIfBusy: true)
+                    ? (workspace.supportsMessageIdempotency ? user.id.uuidString : UUID().uuidString) : nil
+                let clientMessageID = workspace.supportsMessageIdempotency ? user.id.uuidString : nil
+                let result = try await HerdrClient.withDeliveryTransport {
+                    try await backend.client.sendPreparedMessage(text, files: files, to: agent, core: receipt.core,
+                                                                 turnReference: reference, queueIfBusy: true,
+                                                                 clientMessageID: clientMessageID)
+                }
                 guard let taskID = result.taskId else { throw HerdrClient.Failure.personQueueUnconfirmed }
                 let queuedTurn = HerdrClient.Turn(core: receipt.core, address: receipt.address, createdMs: receipt.createdMs,
                                                 after: receipt.after, launched: false, codexReference: reference, personQueued: true, taskID: taskID)
@@ -66,10 +72,16 @@ extension AppStore {
             } catch {
                 let ambiguous = submitted && TurnOutcome.classify(error: error).ambiguous
                 delivery = ambiguous ? .unconfirmed : .failed
+                if let uncertain = error as? HerdrClient.IdempotentDeliveryUnconfirmed {
+                    assistant.metadata[TurnKey.deliveryRetryTarget] = uncertain.target.metadata
+                    user.metadata[TurnKey.deliveryRetryTarget] = "1"
+                }
                 assistant.turnState = .notSent
                 assistant.metadata[TurnKey.ambiguous] = ambiguous ? "1" : nil
                 assistant.metadata[TurnKey.why] = "error"
-                addWarning(error.localizedDescription, in: bot, after: user)
+                let metadata = assistant.metadata[TurnKey.deliveryRetryTarget] == nil ? [:] : [TurnKey.deliveryWarningFor: user.id.uuidString]
+                addWarning(error.localizedDescription, in: bot, after: user, metadata: metadata)
+                recordError(reason: .send, bot: bot, detail: error.localizedDescription)
             }
             guard bots.contains(where: { $0 === bot }), bot.messages.contains(where: { $0 === user }) else { return }
             settled = true
@@ -90,7 +102,14 @@ extension AppStore {
     }
 
     func updateHerdrDelivery(_ delivery: HerdrMessageDelivery, for assistant: ChatMessage, in conversation: any Conversation) {
-        guard let user = trigger(of: assistant, in: conversation), HerdrMessageDelivery(user) != delivery else { return }
+        guard let user = trigger(of: assistant, in: conversation) else { return }
+        if let bot = conversation as? Bot {
+            if delivery == .unconfirmed || delivery == .unknown {
+                turns.herdrDeliveryNotices[bot.id] = user.id
+            } else if turns.herdrDeliveryNotices[bot.id] == user.id {
+                turns.herdrDeliveryNotices[bot.id] = nil
+            }
+        }
         user.metadata[HerdrMessageDelivery.key] = delivery.rawValue
     }
 
@@ -118,6 +137,20 @@ extension AppStore {
         return herdrDelivery(for: assistant, in: conversation) == .queued
     }
 
+    func canDismissHerdrDeliveryNotice(for bot: Bot) -> Bool {
+        guard turn(in: bot) == nil,
+              let user = bot.messages.last(where: { $0.role == .user }),
+              turns.herdrDeliveryNotices[bot.id] == user.id else { return false }
+        let lastReply = bot.messages.last(where: { $0.role == .assistant })
+        return lastReply?.metadata[TurnKey.forUser] == user.id.uuidString
+    }
+
+    func dismissHerdrDeliveryNotice(for bot: Bot) {
+        guard turns.herdrDeliveryNotices.removeValue(forKey: bot.id) != nil else { return }
+        bot.objectWillChange.send()
+        objectWillChange.send()
+    }
+
     func herdrComposerNotice(for bot: Bot) -> String? {
         guard bot.backend == .herdr else { return nil }
         let current = turn(in: bot)?.assistant
@@ -125,9 +158,13 @@ extension AppStore {
         let workspaceReconnect = status == .reconnecting || current?.metadata[TurnKey.reconnecting] == "1"
         let reply = current ?? bot.messages.last(where: { $0.role == .assistant })
         let runtimeWarning = reply?.turnState == .finished ? nil : reply?.metadata[HerdrMessageDelivery.runtimeWarningKey]
-        let offline = reply?.turnState != .finished && reply?.metadata[HerdrMessageDelivery.workspaceWarningKey] == "1"
         let delivery = bot.messages.last(where: { $0.role == .user })
-        let latest = delivery.flatMap(HerdrMessageDelivery.init)?.line
+        let state = delivery.flatMap(HerdrMessageDelivery.init)
+        let uncertain = state == .unconfirmed || state == .unknown
+        let showUnconfirmed = canDismissHerdrDeliveryNotice(for: bot)
+        let offline = reply?.turnState != .finished && reply?.metadata[HerdrMessageDelivery.workspaceWarningKey] == "1"
+            && (!uncertain || showUnconfirmed)
+        let latest = (uncertain && !showUnconfirmed ? nil : state?.line)
             ?? delivery.flatMap { $0.isSteer ? SteerCopy.caption($0) : ($0.isQueuedUserMessage ? "Queued on this Mac" : nil) }
         let connection: String? = if workspaceReconnect {
             "Reconnecting to the workspace. Provider connection status is unknown."

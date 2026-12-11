@@ -461,23 +461,28 @@ extension AppStore {
                     scan += 1
                 }
             } else if row.role == .assistant,
-                      row.turnState == .notSent,
-                      row.metadata[TurnKey.ambiguous] == "1",
+                      (row.turnState == .notSent && row.metadata[TurnKey.ambiguous] == "1"
+                       || row.turnState == .finished && row.metadata[TurnKey.why] == "later"),
                       let userIDString = row.metadata[TurnKey.forUser],
                       let userID = UUID(uuidString: userIDString) {
-                let hasConfirmedReply = rows.contains { other in
-                    other !== row
-                        && other.role == .assistant
-                        && other.turnState != .notSent
-                        && !other.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        && (other.metadata[TurnKey.forUser] == userIDString || other.replyToID == userID)
-                        && (!(conversation is GroupChat) || row.authorID == nil || other.authorID == row.authorID)
-                } || hasSubsequentAssistantReply(after: index, for: row, in: rows, isGroup: conversation is GroupChat)
-                guard hasConfirmedReply else { continue }
-
-                [TurnKey.ambiguous, TurnKey.why, TurnKey.retry, TurnKey.end].forEach { row.metadata[$0] = nil }
+                let proof = confirmedDelivery(for: userID, failedRow: row, after: index, in: rows, isGroup: conversation is GroupChat)
+                if proof == nil {
+                    // Older clients inferred delivery from an unrelated later assistant row.
+                    if row.turnState == .finished {
+                        row.turnState = .notSent
+                        row.metadata[TurnKey.why] = "error"
+                        row.metadata[TurnKey.ambiguous] = "1"
+                        changed = true
+                    }
+                    continue
+                }
+                let why = proof == .coalesced ? "later" : nil
+                guard row.turnState != .finished || row.metadata[TurnKey.why] != why else { continue }
+                [TurnKey.ambiguous, TurnKey.retry, TurnKey.end, TurnKey.deliveryRetryTarget].forEach { row.metadata[$0] = nil }
                 row.turnState = .finished
-                row.metadata[TurnKey.why] = "later"
+                row.metadata[TurnKey.why] = why
+                trigger(of: row, in: conversation)?.metadata[TurnKey.deliveryRetryTarget] = nil
+                updateHerdrDelivery(.delivered, for: row, in: conversation)
                 reconciledUserIDs.insert(userID)
                 changed = true
 
@@ -517,6 +522,30 @@ extension AppStore {
             objectWillChange.send()
         }
         return changed
+    }
+
+    private enum ConfirmedDelivery: Equatable { case direct, coalesced }
+
+    private func confirmedDelivery(for userID: UUID, failedRow: ChatMessage, after index: Int,
+                                   in rows: [ChatMessage], isGroup: Bool) -> ConfirmedDelivery? {
+        let userIDString = userID.uuidString
+        var direct = false
+        for reply in rows where reply !== failedRow && reply.role == .assistant
+            && reply.turnState != .notSent && !reply.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if isGroup, let authorID = failedRow.authorID, reply.authorID != authorID { continue }
+            let shared = reply.sharedWorkspaceQuestionIDs
+            if shared.contains(userID), rows.dropFirst(index + 1).contains(where: {
+                $0.role == .user && $0.id != userID && shared.contains($0.id)
+                    && $0.metadata[GoalKey.attempt] == nil && $0.metadata[HerdrBotRelay.Key.kind] == nil
+            }) {
+                // Both task IDs were recorded in the same workspace reply.
+                return .coalesced
+            }
+            if reply.metadata[TurnKey.forUser] == userIDString || reply.replyToID == userID {
+                direct = true
+            }
+        }
+        return direct ? .direct : nil
     }
 
     private func hasOriginConfirmedReply(for steerRow: ChatMessage, in rows: [ChatMessage]) -> Bool {

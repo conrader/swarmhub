@@ -52,7 +52,7 @@ private struct TurnStateFooterBody: View {
                     Text(text)
                 }
             }
-            if store.canRetry(message) {
+            if (message.metadata[TurnKey.deliveryRetryTarget] == nil || message.authorID != nil), store.canRetry(message) {
                 Button { store.retry(message) } label: {
                     Text(TurnStateFooter.retryTitle(for: message)).fontWeight(.medium).foregroundStyle(Color.accentColor)
                 }

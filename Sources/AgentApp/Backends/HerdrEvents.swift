@@ -202,14 +202,17 @@ extension HerdrClient {
         let client = self
         return AsyncThrowingStream { continuation in
             let task = Task {
+                var port: Int?
                 do {
                     var request = try client.request("/api/agents/\(agent.address)/\(agent.createdMs)/events" + (after.map { "?after=\($0)" } ?? ""), method: "GET", body: nil)
                     request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                     // Silence for longer than two of the bridge's 15 s heartbeats means the connection is dead.
                     request.timeoutInterval = Self.streamIdle
                     request = try await client.prepared(request)
+                    port = request.url?.port
                     var parser = HerdrSSEParser()
-                    for try await chunk in (client.byteSource ?? { HerdrByteStream.open($0) })(request) {
+                    for try await chunk in (client.byteSource ?? { HerdrByteStream.open($0, idleTimeout: Self.streamIdle) })(request) {
+                        if let port { client.tunnelAnswered?(port) }
                         for frame in parser.feed(chunk) {
                             switch frame {
                             case .comment: continuation.yield(.heartbeat)
@@ -218,7 +221,10 @@ extension HerdrClient {
                         }
                     }
                     continuation.finish()
-                } catch { continuation.finish(throwing: error) }
+                } catch {
+                    if let port { _ = await client.recoverTransport(after: error, on: port) }
+                    continuation.finish(throwing: error)
+                }
             }
             continuation.onTermination = { _ in task.cancel() }
         }

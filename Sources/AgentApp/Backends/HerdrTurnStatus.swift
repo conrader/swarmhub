@@ -7,6 +7,7 @@ import Foundation
 /// A status travels through the chat's stream as its `code` (`AgentEvent.status`), and the reply row keeps that under
 /// `TurnKey.agent` while the turn runs. Foundation only, like the rest of the Herdr client.
 enum HerdrTurnStatus: Equatable, Sendable {
+    case connecting, reconnectingTunnel
     /// The message is on its way to the server.
     case sending
     case reconnecting
@@ -60,6 +61,8 @@ enum HerdrTurnStatus: Equatable, Sendable {
         case .personQueued: ("personQueued", nil)
         case .personSent: ("personSent", nil)
         case .runtimeReconnecting(let program, _): ("runtimeReconnecting", program)
+        case .connecting: ("connecting", nil)
+        case .reconnectingTunnel: ("reconnectingTunnel", nil)
         case .sending: ("sending", nil)
         case .starting(let program): ("starting", program)
         case .delivered(let program): ("delivered", program)
@@ -87,6 +90,8 @@ enum HerdrTurnStatus: Equatable, Sendable {
         case "providerTurnFailed": self = .runtimeFailed(connection: false)
         case "personQueued": self = .personQueued
         case "personSent": self = .personSent
+        case "connecting": self = .connecting
+        case "reconnectingTunnel": self = .reconnectingTunnel
         case "sending": self = .sending
         case "starting": self = .starting(program: program)
         case "delivered": self = .delivered(program: program)
@@ -116,6 +121,8 @@ enum HerdrTurnStatus: Equatable, Sendable {
         case .personQueued: "Queued on the workspace"
         case .personSent: "Sent to the agent"
         case .runtimeReconnecting(let program, _): "\(program ?? "The agent") reported that it is reconnecting."
+        case .connecting: "Connecting to workspace…"
+        case .reconnectingTunnel: "Reconnecting tunnel…"
         case .sending: "Sending…"
         case .starting(let program): "Starting \(program ?? "the agent")…"
         case .delivered(let program): "Delivered to \(program ?? "the agent")…"
@@ -143,7 +150,7 @@ enum HerdrTurnStatus: Equatable, Sendable {
     /// reading, unless the agent program is still starting, waits at a prompt in its terminal, or reported an error.
     static func duringHandoff(_ status: HerdrTurnStatus) -> HerdrTurnStatus {
         switch status {
-        case .starting, .blocked, .failing, .waitingForIdle, .reconnecting, .personQueued, .personSent, .runtimeReconnecting, .runtimeRecovered, .runtimeFailed: return status
+        case .connecting, .reconnectingTunnel, .starting, .blocked, .failing, .waitingForIdle, .reconnecting, .personQueued, .personSent, .runtimeReconnecting, .runtimeRecovered, .runtimeFailed: return status
         case .sending, .delivered, .working, .finishing, .summarising, .readingHistory: return .readingHistory
         }
     }
@@ -151,6 +158,13 @@ enum HerdrTurnStatus: Equatable, Sendable {
     /// The agent is not moving and only the person can change that: the line says so whatever else the reply shows
     /// (a tool step that waits for a permission is still "running").
     var needsPerson: Bool { if case .blocked = self { true } else { false } }
+
+    var isSendTransport: Bool {
+        switch self {
+        case .connecting, .sending, .reconnectingTunnel: true
+        default: false
+        }
+    }
 
     var isFailing: Bool { if case .failing = self { true } else { false } }
 

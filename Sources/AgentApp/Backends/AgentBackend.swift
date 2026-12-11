@@ -7,6 +7,8 @@ struct AgentRequest: Sendable {
     /// `data:image/...` URLs sent as image parts with the last user message.
     var images: [String] = []
     var files: [HerdrClient.TaskFile] = []
+    var clientMessageID: String? = nil
+    var deliveryRetryTarget: HerdrClient.DeliveryTarget? = nil
 }
 
 /// What answers a bot's messages. `HerdrBackend` is the one real implementation (an agent that Herdr Core runs);

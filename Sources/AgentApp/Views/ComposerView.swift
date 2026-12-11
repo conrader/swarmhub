@@ -14,6 +14,7 @@ struct ComposerView: View {
     var queueFollowUp: (() -> Void)? = nil
     var workspaceQueued = false
     var deliveryNotice: String? = nil
+    var dismissDeliveryNotice: (() -> Void)? = nil
     var openDeliveryTerminal: (() -> Void)? = nil
     var dock: ChatComposerDock? = nil
     var contextUsage: ComposerContextUsage? = nil
@@ -205,6 +206,9 @@ struct ComposerView: View {
                                     .accessibilityIdentifier("composer.deliveryStatus")
                                 if let openDeliveryTerminal {
                                     Button("Open terminal", action: openDeliveryTerminal).buttonStyle(.link)
+                                }
+                                if let dismissDeliveryNotice {
+                                    Button("Dismiss", action: dismissDeliveryNotice).buttonStyle(.link)
                                 }
                             }
                             .font(.caption).padding(.horizontal, 12).padding(.vertical, 7)

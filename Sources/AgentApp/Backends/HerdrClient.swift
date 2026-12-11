@@ -191,6 +191,9 @@ struct HerdrClient: Sendable {
             guard parts.count >= 3 else { return false }
             return (parts[0], parts[1], parts[2]) >= (0, 2, 64)
         }
+        var messageIdempotency: Bool? = nil
+        var supportsMessageIdempotency: Bool { messageIdempotency == true }
+
         // The person queue shipped with workspace 0.2.70, before a capability flag.
         var supportsPersonQueue: Bool {
             guard let version = bridge?.version else { return false }
@@ -347,6 +350,22 @@ struct HerdrClient: Sendable {
     var expectedSessionCapCents: Int? = nil
     var forwardedHost: String? = nil
     var session: URLSession = .shared
+    private static let deliverySession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpMaximumConnectionsPerHost = 6
+        configuration.timeoutIntervalForResource = 35
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: TestRunGuard.guarded(configuration))
+    }()
+    static func withDeliveryTransport<T: Sendable>(status: @escaping @Sendable (HerdrTurnStatus) -> Void = { _ in },
+                                                    operation: @Sendable () async throws -> T) async rethrows -> T {
+        try await $deliveryStatus.withValue(status, operation: operation)
+    }
+
+    private static let deliveryReadSeconds: TimeInterval = 8
+    private static let deliveryPostSeconds: TimeInterval = 15
+    @TaskLocal private static var deliveryStatus: (@Sendable (HerdrTurnStatus) -> Void)?
+    var deliveryHistory = HerdrDeliveryHistory()
     /// Dedicated URLSession for chat media previews (images and video Range requests) so multi-MB transfers
     /// never queue behind or starve control-plane API / SSE traffic on `URLSession.shared` over SSH tunnels.
     static let mediaSession: URLSession = {
@@ -387,6 +406,8 @@ struct HerdrClient: Sendable {
     var prepare: (@Sendable () async throws -> Int)? = nil
     /// Recovers a dropped connection (such as a half-dead SSH port forward) before retrying an idempotent request once.
     var recover: (@Sendable () async throws -> Int)? = nil
+    var recoverTunnel: (@Sendable (Int) async throws -> Int)? = nil
+    var tunnelAnswered: (@Sendable (Int) -> Void)? = nil
     /// Optional selection check for mutations initiated from a workspace-specific view.
     var beforeMutation: (@MainActor @Sendable () throws -> Void)? = nil
     /// How a turn is followed: on the bridge's event stream (`HerdrEvents.swift`), with the polling routes as the
@@ -720,19 +741,45 @@ struct HerdrClient: Sendable {
         try await sendMessage(text, to: agent, expectedCore: expectedCore, turnReference: turnReference).queued == true
     }
 
-    struct MessageDelivery: Decodable {
+    struct DeliveryTarget: Codable, Sendable, Equatable {
+        let core: String
+        let agent: AgentRef
+
+        var metadata: String? {
+            (try? JSONEncoder().encode(self)).map { String(decoding: $0, as: UTF8.self) }
+        }
+
+        static func decode(_ metadata: String?) -> Self? {
+            metadata.flatMap { try? JSONDecoder().decode(Self.self, from: Data($0.utf8)) }
+        }
+    }
+
+    struct IdempotentDeliveryUnconfirmed: LocalizedError {
+        let target: DeliveryTarget
+        var errorDescription: String? { "The workspace could not confirm delivery. Choose Retry to check or resend this message." }
+    }
+
+    struct MessageDelivery: Decodable, Sendable {
         let queued: Bool?
         let taskId: Int?
         let priority: String?
     }
 
     func sendMessage(_ text: String, to agent: Agent, expectedCore: String? = nil, turnReference: String? = nil,
-                     queueIfBusy: Bool = false) async throws -> MessageDelivery {
+                     queueIfBusy: Bool = false, clientMessageID: String? = nil) async throws -> MessageDelivery {
         var body: [String: Any] = ["text": text]
         body["expected_core"] = expectedCore
         body["turn_reference"] = turnReference
+        body["client_message_id"] = clientMessageID
         if queueIfBusy { body["queue_if_busy"] = true }
-        return try await post("/api/agents/\(agent.address)/\(agent.createdMs)/messages", body, sendingTask: true)
+        let base = "/api/agents/\(agent.address)/\(agent.createdMs)"
+        if clientMessageID != nil {
+            do { return try await post(base + "/message", body, sendingTask: true) }
+            catch Failure.http(404, "The Herdr workspace answered HTTP 404.") {
+                // Older route tables use the plural spelling. A route miss occurred before delivery.
+            }
+        }
+        return try await post(base + "/messages", body, sendingTask: true)
     }
 
     func interrupt(_ agent: Agent) async throws -> StopOutcome {
@@ -757,7 +804,14 @@ struct HerdrClient: Sendable {
     /// The Stop hook can save the last reply before Core releases the terminal. A bot ask or routine
     /// can also own it. Only poll the original session, before reading the history cursor or posting.
     func workspaceForDelivery(name: String, allowingPersonQueue: Bool = false, status: @Sendable (HerdrTurnStatus) -> Void) async throws -> Workspace {
-        let initial = try await workspace(useCache: false)
+        let initial: Workspace
+        if let cached = await readCache?.freshWorkspace(), cached.core != nil, cached.supportsPersonQueue,
+           let live = liveAgent(named: name, in: cached), live.status?.state != "blocked",
+           allowingPersonQueue || live.status?.state != "working" {
+            initial = cached
+        } else {
+            initial = try await workspace(useCache: false)
+        }
         guard let agent = liveAgent(named: name, in: initial) else { return initial }
         if agent.status?.state == "blocked" { throw agent.promptFailure(program: initial.program(of: agent)) }
         guard agent.status?.state == "working", !(allowingPersonQueue && initial.supportsPersonQueue) else { return initial }
@@ -880,15 +934,48 @@ struct HerdrClient: Sendable {
     }
 
     func sendMessage(_ text: String, files: [TaskFile], to agent: Agent, core: String, turnReference: String? = nil,
-                     queueIfBusy: Bool = false) async throws -> MessageDelivery {
+                     queueIfBusy: Bool = false, clientMessageID: String? = nil) async throws -> MessageDelivery {
         guard !files.isEmpty else {
-            return try await sendMessage(text, to: agent, expectedCore: core, turnReference: turnReference, queueIfBusy: queueIfBusy)
+            return try await sendMessage(text, to: agent, expectedCore: core, turnReference: turnReference,
+                                         queueIfBusy: queueIfBusy, clientMessageID: clientMessageID)
         }
-        let path = "/api/agents/\(agent.address)/\(agent.createdMs)/messages/with-files"
+        let base = "/api/agents/\(agent.address)/\(agent.createdMs)"
         var body: [String: Any] = ["text": text, "expected_core": core]
         body["turn_reference"] = turnReference
+        body["client_message_id"] = clientMessageID
         if queueIfBusy { body["queue_if_busy"] = true }
-        return try await postFileTask(path, body, files: files, sendingTask: true)
+        if clientMessageID != nil {
+            do { return try await postFileTask(base + "/message/with-files", body, files: files, sendingTask: true) }
+            catch Failure.http(404, "The Herdr workspace answered HTTP 404.") {}
+        }
+        return try await postFileTask(base + "/messages/with-files", body, files: files, sendingTask: true)
+    }
+
+    /// The bridge deduplicates this exact submission and returns its original task ID.
+    func sendPreparedMessage(_ text: String, files: [TaskFile], to agent: Agent, core: String, turnReference: String? = nil,
+                             queueIfBusy: Bool, clientMessageID: String?) async throws -> MessageDelivery {
+        let retryDelays: [Duration] = [.seconds(1), .milliseconds(2500)]
+        let target = DeliveryTarget(core: core, agent: agent.ref)
+        for attempt in 0...retryDelays.count {
+            do {
+                let result = try await sendMessage(text, files: files, to: agent, core: core, turnReference: turnReference,
+                                                   queueIfBusy: queueIfBusy, clientMessageID: clientMessageID)
+                if clientMessageID != nil, result.taskId == nil { throw IdempotentDeliveryUnconfirmed(target: target) }
+                return result
+            } catch {
+                try Task.checkCancellation()
+                guard clientMessageID != nil else { throw error }
+                if TurnOutcome.classify(error: error).ambiguous, attempt < retryDelays.count {
+                    try await Task.sleep(for: retryDelays[attempt])
+                    continue
+                }
+                if attempt > 0 || TurnOutcome.classify(error: error).ambiguous {
+                    throw IdempotentDeliveryUnconfirmed(target: target)
+                }
+                throw error
+            }
+        }
+        throw IdempotentDeliveryUnconfirmed(target: target)
     }
 
     func steer(_ turn: Turn, text: String, files: [TaskFile]) async throws {
@@ -979,16 +1066,46 @@ struct HerdrClient: Sendable {
     /// through), and is told the list as it is now in front of the message, once per change (`notes`' `revised`); a
     /// list that could not be set is not announced.
     /// An agent that was started ahead of time (`warm`) and is still starting gets the message all the same: the bridge
-    /// keeps it and types it once the agent is ready (`Turn.queued`). `status` hears that the agent program is
-    /// starting, as it does before a launch.
+    /// keeps it and types it once the agent is ready (`Turn.queued`). `status` reports the transport stage and any
+    /// confirmed launch or warm-start wait.
     func deliver(_ text: String, name: String, template: String?, model: String? = nil, instructions: String? = nil, reminder: String? = nil,
                  once: [(marker: String, note: String)] = [], changing: [(lead: String, note: String)] = [],
                  projects: [HerdrBotProject] = [], files: [TaskFile] = [], workspaceID: UUID? = nil, resync: Bool = false, synced: @Sendable () -> Void = {},
-                 willSubmit: @Sendable () -> Void = {}, status: @Sendable (HerdrTurnStatus) -> Void = { _ in }) async throws -> Turn {
+                 clientMessageID: String? = nil, retryTarget: DeliveryTarget? = nil,
+                 willSubmit: @Sendable () -> Void = {}, status: @escaping @Sendable (HerdrTurnStatus) -> Void = { _ in }) async throws -> Turn {
+        do {
+            return try await Self.withDeliveryTransport(status: status) {
+                try await submitDelivery(text, name: name, template: template, model: model, instructions: instructions,
+                                         reminder: reminder, once: once, changing: changing, projects: projects, files: files,
+                                         workspaceID: workspaceID, resync: resync, synced: synced, clientMessageID: clientMessageID,
+                                         retryTarget: retryTarget, willSubmit: willSubmit, status: status)
+            }
+        } catch {
+            try Task.checkCancellation()
+            if let retryTarget { throw IdempotentDeliveryUnconfirmed(target: retryTarget) }
+            throw error
+        }
+    }
+
+    private func submitDelivery(_ text: String, name: String, template: String?, model: String?, instructions: String?, reminder: String?,
+                                once: [(marker: String, note: String)], changing: [(lead: String, note: String)],
+                                projects: [HerdrBotProject], files: [TaskFile], workspaceID: UUID?, resync: Bool, synced: @Sendable () -> Void,
+                                clientMessageID: String?, retryTarget: DeliveryTarget?, willSubmit: @Sendable () -> Void, status: @Sendable (HerdrTurnStatus) -> Void) async throws -> Turn {
         try Self.validateMessage(text)
         try TaskFile.validate(files)
         var text = Self.plain(text, bytes: Int.max)
-        let current = try await workspaceForDelivery(name: name, allowingPersonQueue: Self.allowsPersonQueue, status: status)
+        status(.connecting)
+        let current: Workspace
+        if let retryTarget {
+            current = try await workspace(useCache: false)
+            guard clientMessageID != nil, current.supportsMessageIdempotency, current.core == retryTarget.core,
+                  liveAgent(named: name, in: current)?.ref == retryTarget.agent else {
+                throw IdempotentDeliveryUnconfirmed(target: retryTarget)
+            }
+        } else {
+            current = try await workspaceForDelivery(name: name, allowingPersonQueue: Self.allowsPersonQueue, status: status)
+        }
+        let messageID = current.supportsMessageIdempotency ? clientMessageID : nil
         var files = files
         if current.groupWorkflowFile != true, let index = files.firstIndex(where: \.isWorkflow) {
             files[index].isWorkflow = false
@@ -1009,7 +1126,7 @@ struct HerdrClient: Sendable {
         var reservedBytes = 0
         let harness = runtimeTemplate?.runtime?.harness?.lowercased()
         if harness == "codex", current.codexTurnSteer == true {
-            let reference = UUID().uuidString
+            let reference = messageID ?? UUID().uuidString
             let marked = "[SwarmHub turn \(reference)]\n" + text
             // Keep the normal turn usable when it occupies the full first-message budget.
             let steerBudget = (active == nil || active?.warm == true)
@@ -1027,7 +1144,7 @@ struct HerdrClient: Sendable {
         } else if current.terminalTurnSteer == true,
                   let harness,
                   ["claude code", "claude", "antigravity cli", "antigravity", "gemini cli", "gemini"].contains(harness) {
-            steerReference = UUID().uuidString
+            steerReference = messageID ?? UUID().uuidString
         }
         if active == nil, !files.isEmpty, current.launchAttachments != true {
             try Self.validateMessage(text, limit: Self.firstMessageBudget(instructions: instructions, hasFiles: true))
@@ -1040,17 +1157,19 @@ struct HerdrClient: Sendable {
         }
         if let agent = active {
             try checkLaunchRestrictions(of: agent)
-            if agent.status?.state == "blocked" { throw agent.promptFailure(program: current.program(of: agent)) }
-            // Started ahead of time and not ready yet: the bridge keeps the message and types it when the agent is.
-            if agent.isStarting { status(.starting(program: current.program(of: agent))) }
-            let saved = try await history(core: core, address: agent.address, createdMs: agent.createdMs)
-            let after = saved.map(\.id).max() ?? 0
-            let afterTool = (try? await preview(core: core, address: agent.address, createdMs: agent.createdMs))?.tools.map(\.seq).max() ?? 0
+            if retryTarget == nil, agent.status?.state == "blocked" { throw agent.promptFailure(program: current.program(of: agent)) }
+            let historySession = HerdrDeliveryHistory.Session(core: core, agent: agent.ref)
+            let cache = readCache?.deliveryHistory ?? deliveryHistory
+            async let livePreview = try? preview(core: core, address: agent.address, createdMs: agent.createdMs)
+            let saved = try await cache.read(historySession) { before in
+                try await self.historyPage(core: core, address: agent.address, createdMs: agent.createdMs, before: before)
+            }
+            let afterTool = await livePreview?.tools.map(\.seq).max() ?? 0
             var applied = true
             if resync {
                 do { try await setAgentProjects(projects, for: agent); synced() } catch { applied = false }
             }
-            let tasks = saved.filter(\.reachedAgent).map(\.text)
+            let tasks = saved.tasks.filter(\.reachedAgent).map(\.text)
             let notes = Self.notes(reminder: reminder, once: once, tasks: tasks, changing: changing,
                                    revised: applied ? [(HerdrProjectNote.lead, HerdrProjectNote.note(projects), projects.isEmpty)] : [])
             // An agent that was started ahead of time and has read nothing yet (the bridge says `warm` until a task
@@ -1071,32 +1190,41 @@ struct HerdrClient: Sendable {
             }
             if !files.isEmpty { try Self.validateMessage(body, limit: 12 * 1024) }
             try Task.checkCancellation()
+            status(.sending)
             willSubmit()
             let priority = Self.allowsPersonQueue && current.supportsPersonQueue
             let sent: MessageDelivery
             do {
-                sent = try await sendMessage(body, files: files, to: agent, core: core, turnReference: wireReference, queueIfBusy: priority)
-            } catch where priority && TurnOutcome.classify(error: error).ambiguous {
-                // A lost POST response has no task ID to reconcile, and v0.8.179 cannot deduplicate a second POST.
-                throw Failure.personQueueUnconfirmed
+                sent = try await sendPreparedMessage(body, files: files, to: agent, core: core, turnReference: wireReference,
+                                                     queueIfBusy: priority, clientMessageID: messageID)
+            } catch {
+                await cache.invalidate(historySession)
+                // A lost POST response has no task ID to reconcile. The bridge cannot deduplicate a second POST.
+                if messageID == nil, priority && TurnOutcome.classify(error: error).ambiguous { throw Failure.personQueueUnconfirmed }
+                throw error
             }
             let personQueued = sent.queued == true && sent.priority == "person"
             if personQueued, sent.taskId == nil { throw Failure.personQueueUnconfirmed }
+            if agent.isStarting { status(.starting(program: current.program(of: agent))) }
+            let after = messageID.flatMap { _ in sent.taskId }.map { min(saved.after, max(0, $0 - 1)) } ?? saved.after
             return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: after, launched: false,
                         steerReference: personQueued ? nil : steerReference, codexReference: harness == "codex" ? steerReference : nil, submittedText: body,
                         priorSpendRefusals: agent.spendRefusals ?? 0, afterTool: afterTool, program: current.program(of: agent),
                         queued: sent.queued == true, personQueued: personQueued,
-                        allowsConcurrentPersonMessages: priority, taskID: sent.taskId)
+                        allowsConcurrentPersonMessages: priority || messageID != nil, taskID: sent.taskId)
         }
-        status(.starting(program: Self.program(template: template, in: current)))
         try Self.validateMessage(text, limit: Self.firstMessageBudget(instructions: instructions, hasFiles: !files.isEmpty))
         let first = Self.firstTask(text, instructions: instructions)
-        willSubmit()
-        let agent = try await start(name: name, template: template, model: model, task: first, projects: projects, workspaceID: workspaceID, files: files, turnReference: wireReference, in: current)
+        let agent = try await start(name: name, template: template, model: model, task: first, projects: projects,
+                                    workspaceID: workspaceID, files: files, turnReference: wireReference, in: current) {
+            status(.sending)
+            willSubmit()
+        }
         if resync { synced() }
         if agent.openCodeFirstTask == "uncertain" { throw Failure.unconfirmedDelivery }
         if agent.openCodeFirstTask == "not_sent" { throw Failure.notDelivered("OpenCode did not accept the first task.") }
         if agent.firstMessage?.sent == false { throw agent.promptFailure(program: current.program(of: agent)) }
+        status(.starting(program: current.program(of: agent) ?? Self.program(template: template, in: current)))
         return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: 0, launched: true, steerReference: steerReference,
                     codexReference: harness == "codex" ? steerReference : nil, submittedText: first, program: current.program(of: agent),
                     allowsConcurrentPersonMessages: Self.allowsPersonQueue && current.supportsPersonQueue, taskID: agent.taskId)
@@ -1105,7 +1233,7 @@ struct HerdrClient: Sendable {
     /// Starts this bot's agent from `template` (nil: the first the server can start), on `model` when the template
     /// takes one, with `task` as its first task, or with none (ahead of time, `launch`).
     /// A bot that ran before keeps its saved profile, so its earlier sessions stay together in the workspace.
-    func start(name: String, template: String?, model: String?, task: String?, projects: [HerdrBotProject], workspaceID: UUID? = nil, files: [TaskFile] = [], turnReference: String? = nil, in current: Workspace) async throws -> Agent {
+    func start(name: String, template: String?, model: String?, task: String?, projects: [HerdrBotProject], workspaceID: UUID? = nil, files: [TaskFile] = [], turnReference: String? = nil, in current: Workspace, willSubmit: () -> Void = {}) async throws -> Agent {
         guard let chosen = current.launchTemplate(named: template) else { throw HerdrRetiredProgram.missing(template, else: Failure.noTemplate) }
         if let role = expectedReviewedRole,
            current.reviewedRolesV1 != true || current.core != role.core || chosen.name != role.template
@@ -1132,6 +1260,8 @@ struct HerdrClient: Sendable {
                 : Self.defaultModel(offered: offered)
         }
         let projectIDs = try await validateProjectAssignments(projects, agentName: name)
+        try Task.checkCancellation()
+        willSubmit()
         return try await launch(name: known?.runtimeName ?? name, template: chosen.name, task: task, profileID: known?.id, modelID: modelID, projects: projectIDs, workspaceID: current.botWorkspaces == true ? workspaceID : nil, files: files, expectedCore: current.core, turnReference: turnReference)
     }
 
@@ -1401,7 +1531,17 @@ struct HerdrClient: Sendable {
 
     func request(_ path: String, method: String, body: Data?, timeout: TimeInterval = Self.requestSeconds) throws -> URLRequest {
         guard let url = URL(string: baseURL.absoluteString + path), let host = baseURL.host else { throw Failure.invalidURL }
-        var request = URLRequest(url: url, timeoutInterval: timeout)
+        let interval: TimeInterval
+        if Self.deliveryStatus == nil {
+            interval = timeout
+        } else if method == "GET" || method == "HEAD" {
+            interval = min(timeout, Self.deliveryReadSeconds)
+        } else if path == "/api/agents" || path.contains("/with-files") {
+            interval = min(timeout, 30)
+        } else {
+            interval = min(timeout, Self.deliveryPostSeconds)
+        }
+        var request = URLRequest(url: url, timeoutInterval: interval)
         request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         // The bridge compares Origin with Host on every POST (its browser page sends both).
@@ -1466,7 +1606,8 @@ struct HerdrClient: Sendable {
 
     /// A request's body and status as they came, for routes whose refusals carry more than a sentence (`HerdrProjects.swift`).
     func raw(_ request: URLRequest) async throws -> (data: Data, status: Int) {
-        let (data, response) = try await rawResponse(request, on: session)
+        let target = Self.deliveryStatus != nil && session === URLSession.shared ? Self.deliverySession : session
+        let (data, response) = try await rawResponse(request, on: target)
         return (data, response?.statusCode ?? 0)
     }
 
@@ -1538,23 +1679,39 @@ struct HerdrClient: Sendable {
         let isMutation = preparedRequest.httpMethod != nil && preparedRequest.httpMethod != "GET" && preparedRequest.httpMethod != "HEAD"
         if ["POST", "PATCH", "DELETE"].contains(preparedRequest.httpMethod ?? ""), let beforeMutation { try await beforeMutation() }
         if isMutation { await readCache?.invalidate() }
-        do {
-            let (data, response) = try await targetSession.data(for: preparedRequest)
+        func transfer(_ request: URLRequest) async throws -> (Data, HTTPURLResponse?) {
+            let (data, response) = try await targetSession.data(for: request)
+            let http = response as? HTTPURLResponse
+            if http != nil, let port = request.url?.port { tunnelAnswered?(port) }
             if isMutation { await readCache?.invalidate() }
-            return (data, response as? HTTPURLResponse)
-        } catch where recover != nil && Self.isIdempotent(preparedRequest) && Self.isRetryableConnectionDrop(error) {
-            try Task.checkCancellation()
-            var retryRequest = preparedRequest
-            if let recover {
-                let port = try await recover()
-                retryRequest = try retargeted(retryRequest, toPort: port)
-            }
-            retryRequest.setValue("close", forHTTPHeaderField: "Connection")
-            try Task.checkCancellation()
-            let (data, response) = try await targetSession.data(for: retryRequest)
-            if isMutation { await readCache?.invalidate() }
-            return (data, response as? HTTPURLResponse)
+            return (data, http)
         }
+        do {
+            return try await transfer(preparedRequest)
+        } catch {
+            try Task.checkCancellation()
+            let idempotent = Self.isIdempotent(preparedRequest)
+            var replacement: Int?
+            if let port = preparedRequest.url?.port, recoverTunnel != nil {
+                replacement = await recoverTransport(after: error, on: port, restore: isMutation ? .sending : .connecting)
+            } else if idempotent, let recover, Self.isRetryableConnectionDrop(error) {
+                replacement = try await recover()
+            }
+            // A POST can have reached the bridge even when the response was lost.
+            guard idempotent, let replacement else { throw error }
+            var retry = try retargeted(preparedRequest, toPort: replacement)
+            retry.setValue("close", forHTTPHeaderField: "Connection")
+            try Task.checkCancellation()
+            return try await transfer(retry)
+        }
+    }
+
+    func recoverTransport(after error: Error, on port: Int, restore: HerdrTurnStatus = .connecting) async -> Int? {
+        guard !Task.isCancelled, let recoverTunnel,
+              Self.isRetryableConnectionDrop(error) || (error as? URLError)?.code == .timedOut else { return nil }
+        Self.deliveryStatus?(.reconnectingTunnel)
+        defer { Self.deliveryStatus?(restore) }
+        return try? await recoverTunnel(port)
     }
 
     private struct Problem: Decodable { let error: String; let outcome: String? }

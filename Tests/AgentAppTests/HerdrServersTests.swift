@@ -375,7 +375,7 @@ private final class LockedBox<T>: @unchecked Sendable {
     let onDefault = try store.herdrBackend(for: first).client, onBox = try store.herdrBackend(for: second).client
     #expect(onDefault.token == "token-one" && onBox.token == "token-two")
     #expect(onBox.prepare != nil && onDefault.prepare == nil, "only an SSH server opens a forward")
-    #expect(onBox.recover != nil && onDefault.recover == nil, "only an SSH server recovers a forward")
+    #expect(onBox.recoverTunnel != nil && onDefault.recoverTunnel == nil, "only an SSH server recovers a forward")
     store.removeHerdrServer(boxServer)
     #expect(store.herdrServers.map(\.id) == ["default"] && store.herdrServer(for: second).id == "default" && keys.key(for: "herdr.box1").isEmpty)
     store.removeHerdrServer(store.herdrServers[0])

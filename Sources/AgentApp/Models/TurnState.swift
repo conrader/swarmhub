@@ -52,6 +52,9 @@ struct TurnOutcome: Equatable {
             return .init(state: .notSent, why: "sign-in required", reason: reason)
         }
         let streamBreak = error as? StreamBreak
+        if (streamBreak?.underlying ?? error) is HerdrClient.IdempotentDeliveryUnconfirmed {
+            return .init(state: .notSent, why: "timeout", ambiguous: true, reason: reason)
+        }
         if let failure = (streamBreak?.underlying ?? error) as? HerdrClient.Failure {
             if failure == .unconfirmedDelivery || failure == .personQueueUnconfirmed || failure == .startNotObserved {
                 return .init(state: .notSent, why: "error", ambiguous: true, reason: reason)
@@ -147,6 +150,8 @@ enum TurnKey {
     static let reconnecting = "reconnecting"
     /// What the turn is waiting for, as the agent's server reports it (`HerdrTurnStatus.code`); only while it runs.
     static let agent = "agent"
+    static let acceptedAt = "herdrAcceptedAt"
+    static let deliveryRetryTarget = "herdrDeliveryRetryTarget"
 }
 
 /// An app-only line about a message the restart left in doubt. It is shown in the chat and never sent as history.

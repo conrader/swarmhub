@@ -174,6 +174,7 @@ struct MessageRowView: View, @MainActor Equatable {
             || message.isQueuedUserMessage
             || message.isHeldForBurst
             || message.failedSteerRecipient != nil
+            || message.metadata[TurnKey.deliveryRetryTarget] != nil
             || message.metadata[SteerKey.steer] != nil
             || message.metadata[SteerKey.correction] != nil
         )
@@ -568,8 +569,12 @@ private struct MessageLiveStatusSectionBody: View {
                 .foregroundStyle(.tertiary)
                 .accessibilityIdentifier("message.waitingForAnswer")
         }
-        if canSendAsNext {
-            Button(SteerCopy.sendAsNext) { store.sendAsNextMessage(message) }
+        if let retry = store.idempotentRetryRow(for: message, in: knownConversation) {
+            Button("Retry") { store.retry(retry) }
+                .controlSize(.small)
+                .accessibilityIdentifier("message.delivery.retry")
+        } else if canSendAsNext {
+            Button(store.resendTitle(for: message)) { store.sendAsNextMessage(message) }
                 .controlSize(.small).help("Sends this text as a normal message once the current answer ends")
         }
     }

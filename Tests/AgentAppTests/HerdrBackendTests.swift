@@ -55,9 +55,18 @@ func herdrStopFindsTheRightAgentWhileDeliveryIsStillSending(inGroup: Bool, outco
     let client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "t", session: session)
     let backend = HerdrBackend(client: client, botName: "Ada", botID: id, template: nil)
     let stream = try await backend.send(.init(sessionID: sessionID, systemPrompt: "", messages: [(role: "user", content: "Hello")], images: []))
-    let consuming = Task { for try await _ in stream {} }
+    let statuses = AwaitableLog<HerdrTurnStatus>()
+    let consuming = Task {
+        for try await event in stream {
+            if case .status(let code) = event, let status = HerdrTurnStatus(code: code) { statuses.append(status) }
+        }
+    }
     defer { consuming.cancel() }
     try await MockHTTPProtocol.log(host).wait(ceiling: .seconds(5)) { $0.contains { $0.url?.path == target + "/messages" } }
+    try await statuses.wait(ceiling: .seconds(5)) { $0.contains(.sending) }
+    #expect(statuses.all.first == .connecting && statuses.all.last == .sending)
+    let reportsTransportOnly = statuses.all.allSatisfy { $0.isSendTransport }
+    #expect(reportsTransportOnly)
     let expected: StopOutcome = switch outcome {
     case "stopped", "exited": .requested
     case "still_working": .stillWorking

@@ -56,13 +56,13 @@ extension AppStore {
     }
 
     /// Adds to the recent errors list without an alert, for a failure the chat already shows on a message's row.
-    func recordError(reason: DismissedError.Reason, bot: Bot? = nil) {
+    func recordError(reason: DismissedError.Reason, bot: Bot? = nil, detail: String? = nil) {
         UIClickDiagnostics.shared.recordUIError(
             domain: reason.rawValue,
-            error: reason.explanation,
+            error: detail ?? reason.explanation,
             botID: bot?.id,
             botName: bot?.name,
-            userVisible: false
+            userVisible: true
         )
         guard persistenceEnabled else { return }
         let entry = DismissedError(id: UUID(), date: now(), botID: bot?.id, reason: reason)

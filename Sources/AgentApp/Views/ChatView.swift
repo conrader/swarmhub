@@ -735,6 +735,7 @@ private struct ChatComposerHost: View {
                      queueFollowUp: bot.backend == .herdr ? { send(queueFollowUp: true) } : nil,
                      workspaceQueued: store.isWorkspaceQueued(in: bot),
                      deliveryNotice: notice,
+                     dismissDeliveryNotice: store.canDismissHerdrDeliveryNotice(for: bot) ? { store.dismissHerdrDeliveryNotice(for: bot) } : nil,
                      openDeliveryTerminal: decision == nil ? openDeliveryTerminal : nil,
                      dock: dock,
                      contextUsage: ComposerContextUsage(store: store, bot: bot, usageEntry: store.usageEntry(for: bot)),

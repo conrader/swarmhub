@@ -32,6 +32,7 @@ import Foundation
     var nextMessages: [QueuedNextMessage] = []
     var checkingPromptQueues: Set<UUID> = []
     var submittingDirectFollowUps: Set<UUID> = []
+    var herdrDeliveryNotices: [UUID: UUID] = [:]
     /// Lines the person sent to a bot in a quick burst, held until they pause (`AppStore+BurstHold.swift`).
     var bursts: [UUID: HeldBurst] = [:]
     /// Flushed bursts waiting for their acknowledgement sentence, by bot.
@@ -61,7 +62,7 @@ extension AppStore {
             }
         }
         // What the agent's server says the turn is waiting for; it goes with the reply into each new part.
-        var agentStatus: String?
+        var agentStatus = assistant.metadata[TurnKey.agent]
         let bufferID = group == nil ? bot.id : assistant.id
         if group == nil, liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
         // A token, tool or status event redraws the chat it changed (and, in a group, the member's sidebar row), not
@@ -223,6 +224,13 @@ extension AppStore {
                 } else {
                     agentStatus = value
                     row.metadata[TurnKey.agent] = value
+                    if row.metadata[TurnKey.acceptedAt] == nil, let status = HerdrTurnStatus(code: value) {
+                        switch status {
+                        case .delivered, .working, .personSent:
+                            row.metadata[TurnKey.acceptedAt] = String(now().timeIntervalSinceReferenceDate)
+                        default: break
+                        }
+                    }
                 }
                 if group == nil, let status = HerdrTurnStatus(code: value) {
                     switch status {
@@ -264,6 +272,17 @@ extension AppStore {
                     chatChanged()
                 }
             case .accepted(let receipt):
+                assistant.metadata[TurnKey.deliveryRetryTarget] = nil
+                let acceptedConversation: any Conversation = group as (any Conversation)? ?? bot
+                if let user = trigger(of: assistant, in: acceptedConversation),
+                   user.metadata.removeValue(forKey: TurnKey.deliveryRetryTarget) != nil {
+                    acceptedConversation.messages.removeAll {
+                        $0.role == .system && $0.metadata[TurnKey.deliveryWarningFor] == user.id.uuidString
+                    }
+                }
+                if receipt.personQueued != true {
+                    assistant.metadata[TurnKey.acceptedAt] = String(now().timeIntervalSinceReferenceDate)
+                }
                 if let taskID = receipt.taskID,
                    let userID = assistant.metadata[TurnKey.forUser],
                    let user = (group as (any Conversation)? ?? bot).messages.first(where: { $0.id.uuidString == userID }) {
@@ -328,6 +347,11 @@ extension AppStore {
         assistant.turnState = outcome.state
         assistant.metadata[TurnKey.why] = outcome.state == .finished ? nil : outcome.why
         assistant.metadata[TurnKey.ambiguous] = outcome.ambiguous ? "1" : nil
+        if case .error(let error) = end,
+           let uncertain = error as? HerdrClient.IdempotentDeliveryUnconfirmed {
+            assistant.metadata[TurnKey.deliveryRetryTarget] = uncertain.target.metadata
+            trigger(of: assistant, in: conversation)?.metadata[TurnKey.deliveryRetryTarget] = "1"
+        }
         switch end {
         case .error(HerdrClient.Failure.signInRequired(let agent, let program)):
             showSignIn(for: bot, in: conversation as? GroupChat, agent: agent, program: program)
@@ -336,15 +360,19 @@ extension AppStore {
         case .failedByAgent where alert:
             recordError(reason: .agent, bot: bot)
             notify(bot: bot, group: conversation as? GroupChat, kind: .failure, body: outcome.reason ?? "The agent reported a failure.")
-        case .error(let error) where alert && !TransientNetwork.isTransient(error):
-            recordError(reason: .send, bot: bot)
-            notify(bot: bot, group: conversation as? GroupChat, kind: .failure, body: error.localizedDescription)
+        case .error(let error) where alert && (outcome.state == .notSent || !TransientNetwork.isTransient(error)):
+            recordError(reason: .send, bot: bot, detail: error.localizedDescription)
+            if !TransientNetwork.isTransient(error) {
+                notify(bot: bot, group: conversation as? GroupChat, kind: .failure, body: error.localizedDescription)
+            }
         default: break
         }
         if warn, let reason = outcome.reason {
             var text = reason
             if case .error(let error) = end { text = error.localizedDescription }
-            addWarning("\(bot.name): \(text)", in: conversation, after: assistant)
+            let metadata = assistant.metadata[TurnKey.deliveryRetryTarget] == nil ? [:]
+                : assistant.metadata[TurnKey.forUser].map { [TurnKey.deliveryWarningFor: $0] } ?? [:]
+            addWarning("\(bot.name): \(text)", in: conversation, after: assistant, metadata: metadata)
         }
         if case .stopsRest = outcome.round { turns.failureStreak += 1 } else if outcome.state == .finished { noteTurnSuccess() }
         if outcome.state != .notSent { reconcileUncertainSteers(in: conversation) }
@@ -469,6 +497,7 @@ extension AppStore {
             if case .error(let error) = end {
                 let cause = (error as? StreamBreak)?.underlying ?? error
                 queueUnconfirmed = (cause as? HerdrClient.Failure) == .personQueueUnconfirmed
+                    || cause is HerdrClient.IdempotentDeliveryUnconfirmed
                 if HerdrClient.canResumeRead(after: cause) || (error as? StreamBreak)?.isEndOfStream == true {
                     assistant.metadata[HerdrMessageDelivery.workspaceWarningKey] = "1"
                 } else if (cause as? HerdrClient.Failure) == .silent,
@@ -534,7 +563,12 @@ extension AppStore {
                                 systemPrompt: String, backend activeBackend: any AgentBackend, token: UUID, files: [HerdrClient.TaskFile]) async -> TurnEnd {
         var end: TurnEnd
         do {
-            let stream = try await activeBackend.send(.init(sessionID: turnSessionID(in: conversation, bot: bot), systemPrompt: systemPrompt, messages: history, images: images, files: files))
+            let stream = try await activeBackend.send(.init(
+                sessionID: turnSessionID(in: conversation, bot: bot), systemPrompt: systemPrompt,
+                messages: history, images: images, files: files,
+                clientMessageID: trigger(of: assistant, in: conversation)?.id.uuidString,
+                deliveryRetryTarget: HerdrClient.DeliveryTarget.decode(assistant.metadata[TurnKey.deliveryRetryTarget])
+            ))
             if !(activeBackend is HerdrBackend), isCurrent(token) {
                 let flags = try? await activeBackend.features()
                 setSteerAvailable(flags?.contains("run_steer") == true, token: token)
@@ -577,7 +611,7 @@ extension AppStore {
     func resetForResend(_ assistant: ChatMessage, status: String) {
         assistant.content = ""; assistant.activity = nil; assistant.publishedResults = nil; assistant.lastTextAt = nil; assistant.streamingPlaceholder = nil
         assistant.turnState = .incomplete; assistant.isStreaming = true
-        [TurnKey.why, TurnKey.ambiguous, TurnKey.agent].forEach { assistant.metadata[$0] = nil }
+        [TurnKey.why, TurnKey.ambiguous, TurnKey.agent, TurnKey.acceptedAt].forEach { assistant.metadata[$0] = nil }
         assistant.metadata["status"] = status
         assistant.metadata[TurnKey.reconnecting] = status == TurnErrorCopy.reconnecting ? "1" : nil
         objectWillChange.send()

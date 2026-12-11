@@ -136,7 +136,8 @@ extension AppStore {
             client = HerdrClient(baseURL: forwardedURL, token: token)
             client.forwardedHost = "127.0.0.1:\(server.port)"
             client.prepare = { try await tunnels.ensure(server, avoiding: reserved) }
-            client.recover = { try await tunnels.recover(server, avoiding: reserved) }
+            client.recoverTunnel = { try await tunnels.recover(server, avoiding: reserved, failedPort: $0) }
+            client.tunnelAnswered = { tunnels.answered(server, on: $0) }
         } else {
             client = HerdrClient(baseURL: baseURL, token: token)
         }

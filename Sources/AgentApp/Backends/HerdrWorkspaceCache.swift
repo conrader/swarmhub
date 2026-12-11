@@ -9,6 +9,7 @@ import Foundation
 actor HerdrWorkspaceCache {
     static let defaultTTL: Duration = .seconds(3)
 
+    let deliveryHistory = HerdrDeliveryHistory()
     let ttl: Duration
     private let now: @Sendable () -> ContinuousClock.Instant
 
@@ -42,6 +43,11 @@ actor HerdrWorkspaceCache {
         inFlightWorkspace = nil
         cachedProfiles = nil
         inFlightProfiles = nil
+    }
+
+    func freshWorkspace() -> HerdrClient.Workspace? {
+        guard let cachedWorkspace, now() - cachedWorkspace.at < min(ttl, .seconds(3)) else { return nil }
+        return cachedWorkspace.value
     }
 
     func workspace(useCache: Bool = false, fetch: @escaping @Sendable () async throws -> HerdrClient.Workspace) async throws -> HerdrClient.Workspace {

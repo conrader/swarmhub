@@ -295,7 +295,7 @@ enum HerdrTunnel {
     static func options(for server: HerdrServer, home: String = HerdrTunnel.realHome) -> [String]? {
         guard server.kind == .ssh, let endpoint = server.sshEndpoint, isSafe(user: server.sshUser) else { return nil }
         var arguments = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15",
-                         "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3"]
+                         "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "-o", "TCPKeepAlive=yes"]
         if let port = endpoint.port { arguments += ["-p", String(port)] }
         if !server.sshKeyPath.isEmpty {
             let path = server.sshKeyPath.hasPrefix("~/") ? (home as NSString).appendingPathComponent(String(server.sshKeyPath.dropFirst(2))) : server.sshKeyPath
@@ -417,6 +417,24 @@ private final class HerdrTunnelPIDRegistry: @unchecked Sendable {
     }
 }
 
+/// Counts failures for one listener. An HTTP response means the forward is reachable.
+struct HerdrTunnelHealth {
+    private var consecutiveStalls = 0
+    private var lastRecycle: ContinuousClock.Instant?
+
+    mutating func answered() { consecutiveStalls = 0 }
+
+    mutating func stalled(at now: ContinuousClock.Instant) -> Bool {
+        consecutiveStalls = min(consecutiveStalls + 1, 2)
+        return consecutiveStalls == 2 && lastRecycle.map { now - $0 >= .seconds(15) } != false
+    }
+
+    mutating func recycled(at now: ContinuousClock.Instant) {
+        consecutiveStalls = 0
+        lastRecycle = now
+    }
+}
+
 /// The app's open forwards, one per `.ssh` server. `ensure` is called before every request to such a server
 /// (`HerdrClient.prepare`): it returns at once while the forward is up, and opens it again when ssh has ended (the
 /// Mac slept, the network changed). Nothing here is saved; closing the app closes its forwards.
@@ -444,6 +462,7 @@ final class HerdrTunnels: @unchecked Sendable {
     private var opening: [String: Task<Int, Error>] = [:]
     /// One recovery at a time per server so concurrent connection drops don't thrash a fresh tunnel.
     private var recovering: [String: (id: UUID, task: Task<Int, Error>)] = [:]
+    private var health: [String: HerdrTunnelHealth] = [:]
     private let isPortFree: @Sendable (Int) -> Bool
 
     init(isPortFree: @escaping @Sendable (Int) -> Bool = HerdrTunnels.isFree) {
@@ -509,37 +528,66 @@ final class HerdrTunnels: @unchecked Sendable {
     func isOpen(_ id: String) -> Bool { lock.withLock { entries[id].map { $0.process.isRunning && $0.ready } ?? false } }
 
     func ensure(_ server: HerdrServer, avoiding configuredPorts: Set<Int>) async throws -> Int {
-        let port = try forwardPort(for: server, avoiding: configuredPorts)
-        guard let arguments = HerdrTunnel.forwardArguments(for: server, localPort: port) else { throw HerdrTunnel.Failure.notSSH }
-        let pending: Task<Int, Error>? = lock.withLock {
-            if let running = opening[server.id] { return running }
-            if let entry = entries[server.id], forwardPorts[server.id] == port,
-               entry.process.isRunning, entry.ready, entry.arguments == arguments { return nil }
+        try await ensure(server, avoiding: configuredPorts, joiningRecovery: true)
+    }
+
+    private func ensure(_ server: HerdrServer, avoiding configuredPorts: Set<Int>, joiningRecovery: Bool) async throws -> Int {
+        let (port, pending): (Int, Task<Int, Error>?) = try lock.withLock {
+            let port = try forwardPorts[server.id] ?? pickPort(for: server, avoiding: configuredPorts)
+            guard let arguments = HerdrTunnel.forwardArguments(for: server, localPort: port) else { throw HerdrTunnel.Failure.notSSH }
+            if joiningRecovery, let recovery = recovering[server.id] { return (port, recovery.task) }
+            if let running = opening[server.id] { return (port, running) }
+            if let entry = entries[server.id], entry.process.isRunning, entry.ready, entry.arguments == arguments { return (port, nil) }
             let task = Task {
                 try await self.startForward(server, avoiding: configuredPorts) { port, arguments in
                     try await self.open(server, port: port, arguments: arguments)
                 }
             }
             opening[server.id] = task
-            return task
+            return (port, task)
         }
         guard let pending else { return port }
         defer { lock.withLock { if opening[server.id] == pending { opening[server.id] = nil } } }
         return try await pending.value
     }
 
-    /// Checks whether the current forward still answers; if not (e.g. a half-dead SSH tunnel after sleep/wake
-    /// that has not yet hit the ServerAlive timeout), closes the dead forward and reopens it via `ensure`.
-    /// Concurrent recovery calls for the same server coalesce onto one in-flight task.
-    func recover(_ server: HerdrServer, avoiding configuredPorts: Set<Int>) async throws -> Int {
+    func answered(_ server: HerdrServer, on port: Int) {
+        lock.withLock {
+            guard forwardPorts[server.id] == port else { return }
+            health[server.id, default: HerdrTunnelHealth()].answered()
+        }
+    }
+
+    /// A failed request and a failed independent HTTP probe are two indications of a wedged forward.
+    /// The replacement uses a new authority, so every URLSession opens fresh TCP connections.
+    func recover(_ server: HerdrServer, avoiding configuredPorts: Set<Int>, failedPort: Int) async throws -> Int {
         try await recover(
             server,
             avoiding: configuredPorts,
             isAlive: { self.isOpen(server.id) },
-            probe: { await Self.answers(port: $0) },
+            probe: { port in
+                guard port == failedPort else { return true }
+                self.lock.withLock {
+                    _ = self.health[server.id, default: HerdrTunnelHealth()].stalled(at: .now)
+                }
+                if await Self.answers(port: port) {
+                    self.answered(server, on: port)
+                    return true
+                }
+                return !self.lock.withLock {
+                    self.health[server.id, default: HerdrTunnelHealth()].stalled(at: .now)
+                }
+            },
             reopen: {
-                self.close(server.id)
-                return try await self.ensure(server, avoiding: configuredPorts)
+                try self.lock.withLock {
+                    guard let current = self.forwardPorts[server.id] else { throw CancellationError() }
+                    guard current == failedPort else { return }
+                    // A process that already exited can be reopened even during the healthy-process backoff.
+                    _ = try self.pickPort(for: server, avoiding: configuredPorts, replacing: failedPort)
+                    self.health[server.id, default: HerdrTunnelHealth()].recycled(at: .now)
+                    if let entry = self.entries.removeValue(forKey: server.id) { Self.killForward(entry) }
+                }
+                return try await self.ensure(server, avoiding: configuredPorts, joiningRecovery: false)
             }
         )
     }
@@ -569,6 +617,7 @@ final class HerdrTunnels: @unchecked Sendable {
                 if isAlive(), let port = self.lock.withLock({ self.forwardPorts[server.id] }), await probe(port) {
                     return port
                 }
+                try Task.checkCancellation()
                 return try await reopen()
             }
             recovering[server.id] = (id, task)
@@ -606,16 +655,18 @@ final class HerdrTunnels: @unchecked Sendable {
     /// would never see a polite one, so it is killed outright.
     func close(_ id: String) {
         let entry = lock.withLock { entries.removeValue(forKey: id) }
-        if let entry {
-            let pid = entry.process.processIdentifier
-            if entry.process.isRunning { kill(pid, SIGKILL) }
-            HerdrTunnelPIDRegistry.shared.unregister(pid)
-        }
+        if let entry { Self.killForward(entry) }
+    }
+
+    private static func killForward(_ entry: Entry) {
+        let pid = entry.process.processIdentifier
+        if entry.process.isRunning { kill(pid, SIGKILL) }
+        HerdrTunnelPIDRegistry.shared.unregister(pid)
     }
 
     func release(_ id: String) {
         close(id)
-        lock.withLock { forwardPorts[id] = nil }
+        lock.withLock { forwardPorts[id] = nil; health[id] = nil }
     }
 
     func closeAll() {
@@ -707,11 +758,18 @@ final class HerdrTunnels: @unchecked Sendable {
         (port + 1...port + 20).first { $0 <= 65535 && isFree($0) }
     }
 
+    private static let probeSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 3
+        config.timeoutIntervalForResource = 3
+        return URLSession(configuration: TestRunGuard.guarded(config))
+    }()
+
     /// Whether anything speaks HTTP on this machine's loopback port (the bridge's own page needs no token).
     static func answers(port: Int) async -> Bool {
         guard let url = URL(string: "\(HerdrServer.loopback(port: port))/") else { return false }
         var request = URLRequest(url: url, timeoutInterval: 3); request.httpMethod = "GET"
         request.setValue("close", forHTTPHeaderField: "Connection")
-        return (try? await URLSession.shared.data(for: request)) != nil
+        return (try? await probeSession.data(for: request)) != nil
     }
 }

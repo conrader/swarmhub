@@ -368,7 +368,11 @@ import Testing
 
     let recovered = ChatMessage(role: .assistant, content: "All services healthy.", turnState: .finished)
     bot.messages.append(recovered)
+    #expect(!store.reconcileUncertainSteers(in: bot))
+    #expect(ambiguousReply.turnState == .notSent && ambiguousReply.metadata[TurnKey.ambiguous] == "1")
+    recovered.replyToID = user.id
     #expect(store.reconcileUncertainSteers(in: bot))
+    #expect(ambiguousReply.metadata[TurnKey.why] == nil)
     #expect(ambiguousReply.turnState == .finished)
     #expect(ambiguousReply.metadata[TurnKey.ambiguous] == nil)
     #expect(!bot.messages.contains { $0 === warning })

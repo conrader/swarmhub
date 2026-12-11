@@ -4,6 +4,15 @@ import Foundation
 extension AppStore {
     // MARK: Retry
 
+    func idempotentRetryRow(for user: ChatMessage, in conversation: (any Conversation)?) -> ChatMessage? {
+        guard user.role == .user, user.metadata[TurnKey.deliveryRetryTarget] != nil,
+              let conversation = conversation ?? self.conversation(containing: user.id), conversation is Bot,
+              let row = conversation.messages.last(where: {
+                  $0.metadata[TurnKey.forUser] == user.id.uuidString && $0.metadata[TurnKey.deliveryRetryTarget] != nil
+              }), canRetry(row, in: conversation) else { return nil }
+        return row
+    }
+
     /// Offered on a `notSent` or idle, settled `incomplete` reply row: in a bot chat any such row; in a group only a current member's newest row.
     func canRetry(_ row: ChatMessage) -> Bool {
         guard isRetryableState(row), let conversation = conversation(containing: row.id) else { return false }
@@ -20,14 +29,19 @@ extension AppStore {
         guard isRetryableState(row) else { return false }
         if row.turnState == .incomplete, !isIdle(conversation) { return false }
         guard let user = trigger(of: row, in: conversation),
-              HerdrMessageDelivery(user)?.blocksRetry != true,
               DraftCard.permitsLegacyDelivery(user, in: conversation),
               !isSteeredContinuation(row, trigger: user, in: conversation) else { return false }
+        if let delivery = HerdrMessageDelivery(user), delivery.blocksRetry {
+            // A lost submission receipt has no task ID to look up. Retrying this row still requires
+            // the existing duplicate-delivery confirmation. A tracked queue entry owns its own recovery.
+            guard delivery == .unconfirmed, row.metadata[TurnKey.ambiguous] == "1", row.deliveryReceipt == nil else { return false }
+        }
         if row.turnState == .incomplete && user.isDraftSend { return false }
         if let group = conversation as? GroupChat {
             guard let id = row.authorID, group.memberIDs.contains(id), let bot = bots.first(where: { $0.id == id }),
                   !bot.isReadOnlyArchive, (try? backend(for: bot)) != nil else { return false }
-            return group.messages.last { $0.role == .assistant && $0.authorID == id } === row
+            return row.metadata[TurnKey.deliveryRetryTarget] != nil
+                || group.messages.last { $0.role == .assistant && $0.authorID == id } === row
         }
         guard let bot = conversation as? Bot, !bot.isReadOnlyArchive else { return false }
         return (try? backend(for: bot)) != nil
@@ -60,7 +74,8 @@ extension AppStore {
     /// Retry on a `notSent` or `incomplete` row: claims the chat's slot and sends the message it answers again, into the same row.
     /// A row whose message may have reached the server (`ambiguous` or `incomplete`) needs a second tap to confirm.
     func needsDuplicateDeliveryConfirmation(_ row: ChatMessage) -> Bool {
-        row.turnState == .incomplete || row.metadata[TurnKey.ambiguous] == "1"
+        HerdrClient.DeliveryTarget.decode(row.metadata[TurnKey.deliveryRetryTarget]) == nil
+            && (row.turnState == .incomplete || row.metadata[TurnKey.ambiguous] == "1")
     }
 
     func retry(_ row: ChatMessage, sendAnyway: Bool = false) {
@@ -87,6 +102,7 @@ extension AppStore {
         let run = group.map { GroupRun(groupID: $0.id) }
         let turn = beginTurn(in: conversation, bot: bot, assistant: row, groupRun: run), token = turn.token
         row.metadata[TurnKey.retry] = nil
+        if let bot = conversation as? Bot { dismissHerdrDeliveryNotice(for: bot) }
         chatScroll.personSent(conversation.id)
         objectWillChange.send()
         turn.task = Task { [weak self] in
@@ -109,6 +125,7 @@ extension AppStore {
         }
         let priorReply = ReplySnapshot(row)
         priorReply.prepareForRetry(row)
+        if activeBackend is HerdrBackend { row.metadata[TurnKey.agent] = HerdrTurnStatus.connecting.code }
         if let failure = saveBeforeSending() {
             restoreRefusedRetry(row, snapshot: priorReply, failure: failure, bot: bot, in: conversation)
             return
@@ -149,7 +166,7 @@ extension AppStore {
             row.runSummary = nil
             row.turnState = .incomplete
             row.isStreaming = true
-            [TurnKey.why, TurnKey.ambiguous, TurnKey.retry, TurnKey.end, TurnKey.agent, "status"].forEach { row.metadata[$0] = nil }
+            [TurnKey.why, TurnKey.ambiguous, TurnKey.retry, TurnKey.end, TurnKey.agent, TurnKey.acceptedAt, "status"].forEach { row.metadata[$0] = nil }
         }
 
         func restore(_ row: ChatMessage) {

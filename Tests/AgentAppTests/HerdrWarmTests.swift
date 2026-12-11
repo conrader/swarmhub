@@ -228,10 +228,10 @@ private final class WarmBridge: @unchecked Sendable {
     #expect(agent.isStarting && HerdrAgentReadiness(agent, in: early) == .starting(program: "Agent One"))
     let heard = LockedTrace()
     let turn = try await client.deliver("hi", name: "ada-abc123", template: nil, instructions: "Be brief.", status: { heard.add($0.code) })
-    #expect(!turn.launched && turn.queued && turn.starting && heard.read() == [HerdrTurnStatus.starting(program: "Agent One").code], "the message is with the bridge, which keeps it")
+    #expect(!turn.launched && turn.queued && turn.starting && heard.read() == [HerdrTurnStatus.connecting.code, HerdrTurnStatus.sending.code, HerdrTurnStatus.starting(program: "Agent One").code], "the message is with the bridge, which keeps it")
     #expect(bridge.texts == [HerdrClient.firstTask("hi", instructions: "Be brief.")] && bridge.launches.count == 1)
     let reply = try await client.reply(to: turn, status: { heard.add($0.code) })
-    #expect(reply == "ok" && bridge.texts.count == 1 && heard.read().allSatisfy { $0 == HerdrTurnStatus.starting(program: "Agent One").code }, "typed once, and the chat said \"starting\" meanwhile")
+    #expect(reply == "ok" && bridge.texts.count == 1 && heard.read().dropFirst(2).allSatisfy { $0 == HerdrTurnStatus.starting(program: "Agent One").code }, "typed once, and the chat said \"starting\" meanwhile")
     let later = try await client.workspace()
     #expect(HerdrAgentReadiness(later.agents.first, in: later) == .ready)
 
@@ -254,7 +254,7 @@ private final class WarmBridge: @unchecked Sendable {
     #expect(refused == .unavailable && bridge.launches.isEmpty)
     let heard = LockedTrace()
     let turn = try await client.deliver("hi", name: "ada-abc123", template: nil, instructions: "Be brief.", status: { heard.add($0.code) })
-    #expect(turn.launched && bridge.launches.count == 1 && bridge.launches[0]["warm"] == nil && heard.read() == [HerdrTurnStatus.starting(program: "Agent One").code])
+    #expect(turn.launched && bridge.launches.count == 1 && bridge.launches[0]["warm"] == nil && heard.read() == [HerdrTurnStatus.connecting.code, HerdrTurnStatus.sending.code, HerdrTurnStatus.starting(program: "Agent One").code])
     let now = try await client.workspace(), live = try #require(now.agents.first)
     #expect(live.ready == nil && !live.isStarting && HerdrAgentReadiness(live, in: now) == .ready, "an agent of a bridge that says nothing about readiness is ready")
     // An agent that shows a prompt in its terminal is running but takes no message: the header says so.
@@ -302,7 +302,7 @@ private final class WarmBridge: @unchecked Sendable {
     try await waitUntil { bridge.launchRequests == 1 }
     #expect(store.send(text: "hi", bot: bot, conversation: bot, replyToID: nil))
     let reply = try #require(bot.messages.last)
-    try await waitUntil { reply.metadata[TurnKey.agent] != nil }
+    try await waitUntil { reply.metadata[TurnKey.agent] == HerdrTurnStatus.starting(program: nil).code }
     #expect(reply.metadata[TurnKey.agent].flatMap(HerdrTurnStatus.init(code:)) == .starting(program: nil) && bridge.texts.isEmpty && bridge.launchRequests == 1 && store.warmHerdrAgent(for: bot) == nil)
     #expect(store.workingLine(for: bot) == "Starting the agent…", "the sidebar says the same")
     bridge.release()
