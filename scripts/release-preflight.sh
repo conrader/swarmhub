@@ -27,7 +27,38 @@ cd "$ROOT_DIR" || exit 2
 SKIP=",${SWARMHUB_PREFLIGHT_SKIP:-},"
 FAILED=0
 LOGS="$(mktemp -d "${TMPDIR:-/tmp}/release-preflight.XXXXXX")" || exit 2
-trap 'rm -rf "$LOGS"' EXIT
+CARGO_PID=""
+SWIFT_PID=""
+stop_background_builds() {
+  local pid
+  for pid in "$CARGO_PID" "$SWIFT_PID"; do
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      pkill -P "$pid" 2>/dev/null || true
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  CARGO_PID=""
+  SWIFT_PID=""
+}
+cleanup() {
+  stop_background_builds
+  rm -rf "$LOGS"
+}
+interrupt_preflight() {
+  local sig="$1" code=130
+  case "$sig" in
+    HUP) code=129 ;;
+    INT) code=130 ;;
+    TERM) code=143 ;;
+  esac
+  stop_background_builds
+  exit "$code"
+}
+trap cleanup EXIT
+trap 'interrupt_preflight INT' INT
+trap 'interrupt_preflight TERM' TERM
+trap 'interrupt_preflight HUP' HUP
 
 ok() { printf 'ok    %s\n' "$*"; }
 skip() { printf 'SKIP  %s\n' "$*"; }
@@ -255,8 +286,6 @@ swift_command() {
     swift "$action" $SWIFT_ARGS "$@"
   fi
 }
-CARGO_PID=""
-SWIFT_PID=""
 if wanted cargo; then
   if command -v cargo >/dev/null 2>&1; then
     timed_build cargo cargo_build &
@@ -279,13 +308,16 @@ if wanted swift; then
 fi
 if [[ -n "$CARGO_PID" ]]; then
   if wait "$CARGO_PID"; then
+    CARGO_PID=""
     ok "cargo: cargo build --release --locked"
   else
+    CARGO_PID=""
     fail "cargo: cargo build --release --locked failed: $(first_error "$LOGS/cargo.log")"
   fi
 fi
 if [[ -n "$SWIFT_PID" ]]; then
   if wait "$SWIFT_PID"; then
+    SWIFT_PID=""
     ok "swift: swift build${SWIFT_ARGS:+ $SWIFT_ARGS}"
     if timed_build bench swift_command test --no-parallel --filter BotSwitchBenchmarkTests; then
       ok "swift: BotSwitchBenchmarkTests"
@@ -293,6 +325,7 @@ if [[ -n "$SWIFT_PID" ]]; then
       fail "swift: BotSwitchBenchmarkTests failed: $(first_error "$LOGS/bench.log")"
     fi
   else
+    SWIFT_PID=""
     fail "swift: swift build${SWIFT_ARGS:+ $SWIFT_ARGS} failed: $(first_error "$LOGS/swift.log")"
   fi
 fi

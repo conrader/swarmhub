@@ -25,7 +25,7 @@ case "$origin" in
     ;;
 esac
 
-run_remote() {
+run_remote_build() {
   set -euo pipefail
   local mode="$1" commit="$2" origin="$3"
   local work="$HOME/work/Swarmhub"
@@ -84,26 +84,38 @@ run_remote() {
     local tag
     tag="v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
     ./scripts/release.sh "$tag"
-    printf 'Publish using the commands above, then press Enter to verify the public release.\n'
-    IFS= read -r
-    local trusted_plist="${SWARMHUB_INSTALLED_PLIST:-/Applications/SwarmHub.app/Contents/Info.plist}"
-    local manifest_args=()
-    if [[ -s dist/workspace-manifest.json ]]; then
-      manifest_args=(--workspace-manifest dist/workspace-manifest.json)
-    fi
-    # Guard the empty array for Bash 3.2 with nounset.
-    python3 scripts/verify-published-update.py "$trusted_plist" ${manifest_args[@]+"${manifest_args[@]}"}
   fi
 }
 
-remote_input() {
-  printf '%s\n' "$(declare -f die)" "$(declare -f run_remote)" 'run_remote "$@"'
-  if [[ "$mode" == --release ]]; then
-    # Forward one confirmation line after the remote script requests it.
-    IFS= read -r reply < /dev/tty && printf '%s\n' "$reply"
+run_remote_verify() {
+  set -euo pipefail
+  local runner="$HOME/work/Swarmhub/release-runner"
+  cd "$runner"
+  if [[ -f "$HOME/.config/swarmhub/release-runner.env" ]]; then
+    source "$HOME/.config/swarmhub/release-runner.env"
   fi
+  local trusted_plist="${SWARMHUB_INSTALLED_PLIST:-/Applications/SwarmHub.app/Contents/Info.plist}"
+  local manifest_args=()
+  if [[ -s dist/workspace-manifest.json ]]; then
+    manifest_args=(--workspace-manifest dist/workspace-manifest.json)
+  fi
+  # Guard the empty array for Bash 3.2 with nounset.
+  python3 scripts/verify-published-update.py "$trusted_plist" ${manifest_args[@]+"${manifest_args[@]}"}
+}
+
+emit_build_script() {
+  printf '%s\n' "$(declare -f die)" "$(declare -f run_remote_build)" 'run_remote_build "$@"'
+}
+
+emit_verify_script() {
+  printf '%s\n' "$(declare -f run_remote_verify)" 'run_remote_verify'
 }
 
 printf -v remote_command 'exec /bin/bash -s -- %q %q %q' "$mode" "$commit" "$origin"
-# Process substitution lets SSH return promptly if it fails before the publication prompt.
-exec ssh -T mini-m4 "$remote_command" < <(remote_input)
+ssh -T mini-m4 "$remote_command" < <(emit_build_script)
+
+if [[ "$mode" == --release ]]; then
+  printf 'Publish using the commands above, then press Enter to verify the public release.\n'
+  IFS= read -r
+  ssh -T mini-m4 'exec /bin/bash -s' < <(emit_verify_script)
+fi
