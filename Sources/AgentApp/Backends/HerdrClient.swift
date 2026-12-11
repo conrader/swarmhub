@@ -1449,6 +1449,63 @@ struct HerdrClient: Sendable {
         try await rawResponse(request, on: effectiveMediaSession)
     }
 
+    func publishedVideoBytes(id: Int, start: Int64, end: Int64?) async throws
+        -> (URLSession.AsyncBytes, HTTPURLResponse) {
+        var request = try request("/api/library/files/\(id)/download?inline=1", method: "GET", body: nil)
+        request.setValue("bytes=\(start)-\(end.map(String.init) ?? "")", forHTTPHeaderField: "Range")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request = try await prepared(request)
+        try Task.checkCancellation()
+        let transfer: (URLSession.AsyncBytes, URLResponse)
+        do {
+            transfer = try await effectiveMediaSession.bytes(for: request)
+        } catch where recover != nil && Self.isRetryableConnectionDrop(error) {
+            try Task.checkCancellation()
+            guard let recover else { throw error }
+            let port = try await recover()
+            request = try retargeted(request, toPort: port)
+            request.setValue("close", forHTTPHeaderField: "Connection")
+            try Task.checkCancellation()
+            transfer = try await effectiveMediaSession.bytes(for: request)
+        }
+        let (bytes, response) = transfer
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 || http.statusCode == 206 else {
+            bytes.task.cancel()
+            throw Self.failure(status: (response as? HTTPURLResponse)?.statusCode ?? 0, body: Data())
+        }
+        return (bytes, http)
+    }
+
+    struct VideoMetadata: Codable, Equatable, Sendable {
+        let durationMs: Int64?
+        let width: Int?
+        let height: Int?
+
+        init(response: HTTPURLResponse) {
+            durationMs = response.value(forHTTPHeaderField: "X-Media-Duration-Ms")
+                .flatMap { Int64($0) }.flatMap { $0 >= 0 ? $0 : nil }
+            width = response.value(forHTTPHeaderField: "X-Media-Width")
+                .flatMap { Int($0) }.flatMap { $0 > 0 ? $0 : nil }
+            height = response.value(forHTTPHeaderField: "X-Media-Height")
+                .flatMap { Int($0) }.flatMap { $0 > 0 ? $0 : nil }
+        }
+    }
+
+    struct VideoPoster: Codable, Sendable {
+        let data: Data
+        let metadata: VideoMetadata
+    }
+
+    func publishedVideoPoster(id: Int, maxPixels: Int = 840) async throws -> VideoPoster? {
+        let urlRequest = try request(
+            "/api/library/files/\(id)/image?thumb=1&max=\(maxPixels)", method: "GET", body: nil
+        )
+        let (data, response) = try await rawMedia(urlRequest)
+        guard let response, response.statusCode == 200, !data.isEmpty,
+              response.mimeType == "image/jpeg" else { return nil }
+        return VideoPoster(data: data, metadata: VideoMetadata(response: response))
+    }
+
     private func rawResponse(_ request: URLRequest, on targetSession: URLSession) async throws -> (data: Data, response: HTTPURLResponse?) {
         let preparedRequest = try await prepared(request)
         try Task.checkCancellation()

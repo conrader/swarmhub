@@ -10,6 +10,7 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
         let status: Int
         let headers: [String: String]
         let body: Data
+        var finishes = true
     }
 
     typealias Handler = @Sendable (URLRequest) -> Reply?
@@ -59,7 +60,7 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
         if !reply.body.isEmpty {
             client?.urlProtocol(self, didLoad: reply.body)
         }
-        client?.urlProtocolDidFinishLoading(self)
+        if reply.finishes { client?.urlProtocolDidFinishLoading(self) }
     }
 
     override func stopLoading() {
@@ -78,6 +79,153 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
         let customSession = URLSession(configuration: .ephemeral)
         let injectedClient = HerdrClient(baseURL: URL(string: "http://127.0.0.1:8787")!, token: "tok", session: customSession)
         #expect(injectedClient.effectiveMediaSession === customSession)
+    }
+
+    @Test func openEndedVideoStreamsInOneRequestAndReplaysFromDisk() async throws {
+        let payload = Data((0..<(HerdrVideoResourceLoader.chunkSize * 3)).map { UInt8($0 % 251) })
+        let http = RangeMockURLProtocol.serve { _ in
+            .init(status: 206, headers: [
+                "Content-Type": "video/mp4", "Content-Length": "\(payload.count)",
+                "Content-Range": "bytes 0-\(payload.count - 1)/\(payload.count)",
+            ], body: payload)
+        }
+        let fixture = try videoLoaderFixture(host: http.host, session: http.session)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let received = AwaitableLog<Data>()
+        let lengths = AwaitableLog<Int64>()
+        try await fixture.loader.loadBytes(start: 0, end: nil,
+                                          onInfo: { length, _ in lengths.append(length) },
+                                          onData: { received.append($0) })
+        #expect(lengths.all == [Int64(payload.count)])
+        #expect(received.all.count > 1)
+        #expect(received.all.allSatisfy { $0.count <= HerdrVideoResourceLoader.chunkSize })
+        #expect(received.all.reduce(into: Data()) { $0.append($1) } == payload)
+        let replay = AwaitableLog<Data>()
+        try await fixture.loader.loadBytes(start: 2, end: 15, onInfo: { _, _ in }, onData: { replay.append($0) })
+        #expect(replay.all == [payload.subdata(in: 2..<16)])
+        #expect(RangeMockURLProtocol.recorded(http.host).map { $0.value(forHTTPHeaderField: "Range") } == ["bytes=0-"])
+    }
+
+    @Test func boundedPartialReadsPopulateTheDiskCacheOnlyAfterFullCoverage() async throws {
+        let payload = Data((0..<100).map { UInt8($0) })
+        let http = RangeMockURLProtocol.serve { request in
+            let raw = request.value(forHTTPHeaderField: "Range") ?? ""
+            let bounds = raw.dropFirst("bytes=".count).split(separator: "-").compactMap { Int($0) }
+            guard bounds.count == 2, bounds[0] <= bounds[1], bounds[1] < payload.count else {
+                return .init(status: 416, headers: [:], body: Data())
+            }
+            let start = bounds[0], end = bounds[1]
+            return .init(status: 206, headers: [
+                "Content-Type": "video/mp4", "Content-Range": "bytes \(start)-\(end)/\(payload.count)",
+                "Content-Length": "\(end - start + 1)",
+            ], body: payload.subdata(in: start..<(end + 1)))
+        }
+        let fixture = try videoLoaderFixture(host: http.host, session: http.session)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let tail = AwaitableLog<Data>()
+        try await fixture.loader.loadBytes(start: 50, end: 99, onInfo: { _, _ in }, onData: { tail.append($0) })
+        #expect(tail.all == [payload.subdata(in: 50..<100)])
+        let partial = await fixture.cache.cachedFileURL(
+            for: fixture.item, storeURL: fixture.storeURL, server: fixture.server, token: fixture.client.token
+        )
+        #expect(partial == nil)
+        try await fixture.loader.loadBytes(start: 0, end: 49, onInfo: { _, _ in }, onData: { _ in })
+        let cached = try #require(await fixture.cache.cachedFileURL(
+            for: fixture.item, storeURL: fixture.storeURL, server: fixture.server, token: fixture.client.token
+        ))
+        #expect(try Data(contentsOf: cached) == payload)
+        #expect(RangeMockURLProtocol.recorded(http.host).map { $0.value(forHTTPHeaderField: "Range") }
+                == ["bytes=50-99", "bytes=0-49"])
+    }
+
+    @Test func boundedVideoSeekKeepsOffsetsWhenServerIgnoresRange() async throws {
+        let payload = Data((0..<(HerdrVideoResourceLoader.chunkSize + 99)).map { UInt8($0 % 251) })
+        let http = RangeMockURLProtocol.serve { _ in
+            .init(status: 200, headers: ["Content-Type": "video/mp4", "Content-Length": "\(payload.count)"], body: payload)
+        }
+        let fixture = try videoLoaderFixture(host: http.host, session: http.session)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let received = AwaitableLog<Data>()
+        let start = Int64(HerdrVideoResourceLoader.chunkSize / 4 - 15)
+        let end = start + 40
+        try await fixture.loader.loadBytes(start: start, end: end, onInfo: { _, _ in }, onData: { received.append($0) })
+        #expect(received.all.reduce(into: Data()) { $0.append($1) } == payload.subdata(in: Int(start)..<Int(end + 1)))
+        let replay = AwaitableLog<Data>()
+        try await fixture.loader.loadBytes(start: 0, end: nil, onInfo: { _, _ in }, onData: { replay.append($0) })
+        #expect(replay.all.reduce(into: Data()) { $0.append($1) } == payload)
+        #expect(RangeMockURLProtocol.recorded(http.host).map { $0.value(forHTTPHeaderField: "Range") } == ["bytes=\(start)-\(end)"])
+    }
+
+    @Test func videoDeliversBeforeEOFAndCancellationStopsTheTransfer() async throws {
+        let first = Data(repeating: 42, count: HerdrVideoResourceLoader.chunkSize)
+        let total = first.count * 2
+        let http = RangeMockURLProtocol.serve { _ in
+            .init(status: 206, headers: [
+                "Content-Type": "video/mp4", "Content-Length": "\(total)",
+                "Content-Range": "bytes 0-\(total - 1)/\(total)",
+            ], body: first, finishes: false)
+        }
+        let fixture = try videoLoaderFixture(host: http.host, session: http.session)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let received = AwaitableLog<Data>()
+        let loader = fixture.loader
+        let task = Task {
+            try await loader.loadBytes(start: 0, end: nil, onInfo: { _, _ in }, onData: { received.append($0) })
+        }
+        defer { task.cancel() }
+        try await received.wait { !$0.isEmpty }
+        #expect(received.all[0] == first.prefix(HerdrVideoResourceLoader.chunkSize / 4))
+        task.cancel()
+        await #expect(throws: (any Error).self) { try await task.value }
+        try await RangeMockURLProtocol.stops.wait { $0.contains(http.host) }
+        #expect(RangeMockURLProtocol.recorded(http.host).count == 1)
+        #expect(!FileManager.default.fileExists(atPath: fixture.directory.appending(path: "cache").path))
+    }
+
+    @Test func videoPosterCachesJPEGAndOptionalMetadataTogether() async throws {
+        let jpeg = Data([0xff, 0xd8, 0xff, 0xd9])
+        let http = RangeMockURLProtocol.serve { _ in
+            .init(status: 200, headers: [
+                "Content-Type": "image/jpeg", "X-Media-Duration-Ms": "1234", "X-Media-Width": "1920",
+                "X-Media-Height": "0",
+            ], body: jpeg)
+        }
+        let fixture = try videoLoaderFixture(host: http.host, session: http.session)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let first = try #require(try await fixture.cache.videoPoster(
+            for: fixture.item, maxPixels: 420, storeURL: fixture.storeURL, server: fixture.server, client: fixture.client
+        ))
+        let reopened = PublishedMediaCache(directory: fixture.directory.appending(path: "cache"))
+        let cached = try #require(try await reopened.videoPoster(
+            for: fixture.item, maxPixels: 420, storeURL: fixture.storeURL, server: fixture.server, client: fixture.client
+        ))
+        #expect(cached.data == jpeg)
+        #expect(cached.metadata == first.metadata)
+        #expect(cached.metadata.durationMs == 1234)
+        #expect(cached.metadata.width == 1920)
+        #expect(cached.metadata.height == nil)
+        let requests = RangeMockURLProtocol.recorded(http.host)
+        #expect(requests.count == 1)
+        #expect(requests.first?.url?.query == "thumb=1&max=420")
+
+        let unavailable = RangeMockURLProtocol.serve { _ in .init(status: 404, headers: [:], body: Data()) }
+        let client = HerdrClient(baseURL: URL(string: "http://\(unavailable.host)")!, token: "tok", session: unavailable.session)
+        #expect(try await client.publishedVideoPoster(id: 1) == nil)
+    }
+
+    private func videoLoaderFixture(host: String, session: URLSession) throws -> (
+        loader: HerdrVideoResourceLoader, directory: URL, storeURL: URL, server: HerdrServer,
+        client: HerdrClient, item: HerdrPublishedResult, cache: PublishedMediaCache
+    ) {
+        let storeURL = temporaryStore()
+        let directory = storeURL.deletingLastPathComponent()
+        let server = HerdrServer(id: host, name: "Video", kind: .address, address: "http://\(host)")
+        let client = HerdrClient(baseURL: URL(string: server.address)!, token: "tok", session: session)
+        let item = try #require(HerdrPublishedResult(.init(id: 127, kind: "artifact", text: "", detail: "clip.mp4")))
+        let cache = PublishedMediaCache(directory: directory.appending(path: "cache"))
+        let loader = HerdrVideoResourceLoader(item: item, filename: item.title, storeURL: storeURL,
+                                             server: server, client: client, cache: cache)
+        return (loader, directory, storeURL, server, client, item, cache)
     }
 
     @Test func parsesContentRangeHeadersCleanly() {

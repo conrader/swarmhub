@@ -51,6 +51,7 @@ actor PublishedMediaCache {
     }
     private var memoryIndex: [String: URL] = [:]
     private var inFlight: [String: Task<URL, Error>] = [:]
+    private var postersInFlight: [String: Task<HerdrClient.VideoPoster?, Error>] = [:]
     private var trackedBytes = 0
     private var trackedCount = 0
     private var hasScannedDirectory = false
@@ -189,20 +190,55 @@ actor PublishedMediaCache {
         }
     }
 
-    /// Persists an already-downloaded immutable artifact (e.g. after Range video streaming completes) so
-    /// subsequent opens load directly from disk.
-    @discardableResult
-    func store(_ data: Data, for item: HerdrPublishedResult, storeURL: URL, server: HerdrServer,
-               token: String, variant: String = "full") -> URL? {
-        guard data.count <= byteLimit else { return nil }
-        let hash = Self.cacheKey(for: item, storeURL: storeURL, server: server, token: token, variant: variant)
+    /// Publishes a completed staging file without allocating a video-sized Data buffer.
+    func storeVideo(at stagingURL: URL, length: Int64, for item: HerdrPublishedResult, storeURL: URL,
+                    server: HerdrServer, token: String) {
+        guard length > 0, length <= Int64(byteLimit) else { return }
+        let hash = Self.cacheKey(for: item, storeURL: storeURL, server: server, token: token)
+        guard existingURL(hash: hash, filename: item.title) == nil else { return }
         let url = fileLocation(hash: hash, filename: item.title)
+        let fm = FileManager.default
         do {
-            try save(data, to: url, hash: hash)
-            return url
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            // Publish atomically even if the system temp directory is on another volume.
+            let localStaging = directory.appending(path: ".video-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: localStaging) }
+            try fm.moveItem(at: stagingURL, to: localStaging)
+            try fm.moveItem(at: localStaging, to: url)
+            try recordSavedFile(at: url, length: Int(length), hash: hash)
         } catch {
-            return nil
+            // Playback has already received the bytes. A cache failure is harmless.
         }
+    }
+
+    func videoPoster(for item: HerdrPublishedResult, maxPixels: Int = 840, storeURL: URL,
+                    server: HerdrServer, client: HerdrClient) async throws -> HerdrClient.VideoPoster? {
+        let hash = Self.cacheKey(for: item, storeURL: storeURL, server: server, token: client.token,
+                                 variant: "video-poster-v1-\(maxPixels)")
+        let filename = "poster.json"
+        if let file = existingURL(hash: hash, filename: filename),
+           let data = try? Data(contentsOf: file),
+           let poster = try? JSONDecoder().decode(HerdrClient.VideoPoster.self, from: data) {
+            return poster
+        }
+        try Task.checkCancellation()
+        if let pending = postersInFlight[hash] {
+            let poster = try await pending.value
+            try Task.checkCancellation()
+            return poster
+        }
+        let task = Task<HerdrClient.VideoPoster?, Error> {
+            guard let poster = try await client.publishedVideoPoster(id: item.id, maxPixels: maxPixels) else { return nil }
+            if let data = try? JSONEncoder().encode(poster), data.count <= byteLimit {
+                try? save(data, to: fileLocation(hash: hash, filename: filename), hash: hash)
+            }
+            return poster
+        }
+        postersInFlight[hash] = task
+        defer { postersInFlight.removeValue(forKey: hash) }
+        let poster = try await task.value
+        try Task.checkCancellation()
+        return poster
     }
 
     func data(for item: HerdrPublishedResult, in message: UUID, storeURL: URL,
@@ -324,11 +360,16 @@ actor PublishedMediaCache {
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try data.write(to: url, options: .atomic)
+        try recordSavedFile(at: url, length: data.count, hash: hash)
+    }
+
+    private func recordSavedFile(at url: URL, length: Int, hash: String?) throws {
         if let hash { memoryIndex[hash] = url }
-        trackedBytes += data.count
+        trackedBytes += length
         trackedCount += 1
         guard !hasScannedDirectory || trackedBytes > byteLimit || trackedCount > fileLimit else { return }
         let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+        let fm = FileManager.default
         let urls = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
         let entries = try urls.map { ($0, try $0.resourceValues(forKeys: keys)) }
             .sorted { ($0.1.contentModificationDate ?? .distantPast) > ($1.1.contentModificationDate ?? .distantPast) }
@@ -372,6 +413,15 @@ extension AppStore {
         guard let server = herdrServer(id: serverID) else { throw BackendError.unavailable("The server that published this result is no longer configured.") }
         let client = try herdrClient(for: server)
         return try await PublishedMediaCache.shared.imagePreviewURL(for: item, maxPixels: maxPixels, in: messageID, storeURL: fileURL, server: server, client: client)
+    }
+
+    func publishedVideoPoster(_ item: HerdrPublishedResult, maxPixels: Int = 840,
+                              serverID: String) async throws -> HerdrClient.VideoPoster? {
+        guard let server = herdrServer(id: serverID) else { throw BackendError.unavailable("The server that published this result is no longer configured.") }
+        let client = try herdrClient(for: server)
+        return try await PublishedMediaCache.shared.videoPoster(
+            for: item, maxPixels: maxPixels, storeURL: fileURL, server: server, client: client
+        )
     }
 
     func publishedVideoSource(_ item: HerdrPublishedResult, serverID: String) async throws -> ChatVideoSource {

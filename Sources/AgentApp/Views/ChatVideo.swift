@@ -43,10 +43,7 @@ enum ChatVideoSource: Equatable {
 /// clips into `PublishedMediaCache` so subsequent opens play straight from disk.
 final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
     static let scheme = "swarmhub-video"
-    /// Chunk size for open-ended Range requests so playback begins after the first chunk arrives.
-    static let chunkSize: Int64 = 512 * 1024
-    /// Maximum total size kept in the in-memory completion assembler before skipping write-back.
-    private static let maxAssembleBytes: Int64 = 32 * 1024 * 1024
+    static let chunkSize = 256 * 1024
 
     let queue = DispatchQueue(label: "swarmhub.chat-video-loader", qos: .userInitiated)
     private let item: HerdrPublishedResult
@@ -56,14 +53,11 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
     private let client: HerdrClient
     private let cache: PublishedMediaCache
     private let fallbackUTI: String
-    private let cacheKey: String
 
     // All mutable state below is accessed strictly on `queue`.
     private var totalLength: Int64?
-    private var resolvedUTI: String?
-    private var fullData: Data?
-    private var persistedToDisk = false
-    private var chunks: [Int64: Data] = [:]
+    private var resolvedMIME: String?
+    private let spool = VideoSpool()
     private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
 
     init(
@@ -81,7 +75,6 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
         self.client = client
         self.cache = cache
         self.fallbackUTI = Self.uti(forFilename: filename)
-        self.cacheKey = PublishedMediaCache.cacheKey(for: item, storeURL: storeURL, server: server, token: client.token)
         super.init()
     }
 
@@ -117,6 +110,7 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
         queue.async { [self] in
             for task in activeTasks.values { task.cancel() }
             activeTasks.removeAll()
+            spool.cancel()
         }
     }
 
@@ -125,29 +119,39 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
     ) -> Bool {
         dispatchPrecondition(condition: .onQueue(queue))
-        if let fullData {
-            fulfill(loadingRequest, fromFullData: fullData)
-            return true
-        }
         let id = ObjectIdentifier(loadingRequest)
-        let dataRequest = loadingRequest.dataRequest
-        let startOffset = dataRequest?.currentOffset ?? dataRequest?.requestedOffset ?? 0
-        let requestedLength = Int64(dataRequest?.requestedLength ?? 0)
-        let toEnd = dataRequest?.requestsAllDataToEndOfResource ?? false
-        let needsInfoOnly = dataRequest == nil || (requestedLength == 0 && !toEnd)
-        let knownTotal = totalLength
+        let data = loadingRequest.dataRequest
+        let start = data.map { max($0.currentOffset, $0.requestedOffset) } ?? 0
+        let (endExclusive, overflow) = data.map { $0.requestedOffset.addingReportingOverflow(Int64($0.requestedLength)) }
+            ?? (0, false)
+        let end: Int64? = data?.requestsAllDataToEndOfResource == true ? nil : (overflow ? .max : endExclusive - 1)
+        let infoOnly = end.map { $0 < start } ?? false
+        let knownInfo = totalLength.map { ($0, resolvedMIME) }
 
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.serve(
-                loadingRequest: loadingRequest,
-                requestID: id,
-                startOffset: startOffset,
-                requestedLength: requestedLength,
-                toEnd: toEnd,
-                needsInfoOnly: needsInfoOnly,
-                knownTotal: knownTotal
-            )
+            defer { queue.sync { _ = activeTasks.removeValue(forKey: id) } }
+            do {
+                if infoOnly, let knownInfo {
+                    queue.sync { self.populateInfo(loadingRequest, totalLength: knownInfo.0, mimeType: knownInfo.1) }
+                } else {
+                    try await loadBytes(
+                        start: infoOnly ? 0 : start, end: infoOnly ? 1 : end,
+                        onInfo: { length, mimeType in
+                            self.populateInfo(loadingRequest, totalLength: length, mimeType: mimeType)
+                        },
+                        onData: { chunk in
+                            if !infoOnly, self.activeTasks[id] != nil,
+                               !loadingRequest.isCancelled, !loadingRequest.isFinished {
+                                loadingRequest.dataRequest?.respond(with: chunk)
+                            }
+                        }
+                    )
+                }
+                finish(loadingRequest, requestID: id, error: nil)
+            } catch {
+                finish(loadingRequest, requestID: id, error: error)
+            }
         }
         activeTasks[id] = task
         return true
@@ -158,205 +162,201 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
         didCancel loadingRequest: AVAssetResourceLoadingRequest
     ) {
         dispatchPrecondition(condition: .onQueue(queue))
-        let id = ObjectIdentifier(loadingRequest)
-        activeTasks.removeValue(forKey: id)?.cancel()
+        activeTasks.removeValue(forKey: ObjectIdentifier(loadingRequest))?.cancel()
     }
 
-    private func serve(
-        loadingRequest: AVAssetResourceLoadingRequest,
-        requestID: ObjectIdentifier,
-        startOffset: Int64,
-        requestedLength: Int64,
-        toEnd: Bool,
-        needsInfoOnly: Bool,
-        knownTotal: Int64?
-    ) async {
-        defer {
-            queue.async { [weak self] in
-                self?.activeTasks.removeValue(forKey: requestID)
-            }
+    private func finish(_ request: AVAssetResourceLoadingRequest, requestID: ObjectIdentifier, error: Error?) {
+        guard !Task.isCancelled else { return }
+        queue.sync {
+            guard activeTasks[requestID] != nil, !request.isCancelled, !request.isFinished else { return }
+            if let error { request.finishLoading(with: error) }
+            else { request.finishLoading() }
         }
-        do {
-            // A parallel request may have completed the file since this request started.
-            if let existing = await cachedFullDataOnQueue() {
-                queue.async { [weak self] in
-                    guard let self, !loadingRequest.isCancelled else { return }
-                    self.fulfill(loadingRequest, fromFullData: existing)
-                }
-                return
-            }
+    }
 
-            if needsInfoOnly {
-                let slice: HerdrClient.MediaSliceResponse? = if knownTotal == nil {
-                    try await cache.videoSlice(cacheKey: cacheKey, id: item.id, range: 0...1, client: client)
-                } else { nil }
-                try Task.checkCancellation()
-                queue.async { [weak self] in
-                    guard let self, !loadingRequest.isCancelled else { return }
-                    if let slice {
-                        if slice.isPartial { self.recordSlice(slice) }
-                        else { self.recordFullData(slice.data, mimeType: slice.contentType) }
-                    }
-                    if let length = self.totalLength {
-                        self.populateInfo(loadingRequest, totalLength: length, mimeType: nil)
-                    }
-                    loadingRequest.finishLoading()
-                }
-                return
-            }
-
-            var cursor = startOffset
-            var remaining = toEnd ? (knownTotal.map { max(0, $0 - cursor) } ?? Int64.max) : max(0, requestedLength)
-            var total = knownTotal
-
+    // Callbacks are serialized on the resource-loader queue, so delivery applies backpressure
+    // and AVFoundation never sees a pile of queued, video-sized chunks.
+    func loadBytes(
+        start: Int64, end: Int64?,
+        onInfo: (Int64, String?) -> Void,
+        onData: (Data) -> Void
+    ) async throws {
+        if let file = await cache.cachedFileURL(for: item, storeURL: storeURL, server: server, token: client.token),
+           let handle = try? FileHandle(forReadingFrom: file) {
+            defer { try? handle.close() }
+            let length = Int64(try handle.seekToEnd())
+            let mime = queue.sync { resolvedMIME }
+            try Task.checkCancellation()
+            queue.sync { onInfo(length, mime) }
+            let limit = min(length, end.map { $0 == .max ? $0 : $0 + 1 } ?? length)
+            guard start < limit else { return }
+            try handle.seek(toOffset: UInt64(start))
+            var remaining = limit - start
             while remaining > 0 {
                 try Task.checkCancellation()
-                let span = min(remaining, Self.chunkSize)
-                let end: Int64
-                if let total {
-                    guard cursor < total else { break }
-                    end = cursor + min(span, total - cursor) - 1
-                } else {
-                    end = cursor + span - 1
-                }
-                guard end >= cursor else { break }
-
-                let slice = try await cache.videoSlice(cacheKey: cacheKey, id: item.id, range: cursor...end, client: client)
-                try Task.checkCancellation()
-
-                if !slice.isPartial {
-                    // Older server or mock returned 200 OK with the complete payload: cache it and answer directly.
-                    queue.async { [weak self] in
-                        guard let self, !loadingRequest.isCancelled else { return }
-                        self.recordFullData(slice.data, mimeType: slice.contentType)
-                        self.fulfill(loadingRequest, fromFullData: slice.data)
-                    }
-                    return
-                }
-
-                total = slice.totalLength
-                let received = slice.data
-                let finished = received.isEmpty || (cursor + Int64(received.count) >= slice.totalLength)
-                let nextCursor = cursor + Int64(received.count)
-                if toEnd {
-                    remaining = max(0, slice.totalLength - nextCursor)
-                } else {
-                    remaining = max(0, remaining - Int64(received.count))
-                }
-                cursor = nextCursor
-
-                let shouldFinish = finished || remaining == 0
-                queue.async { [weak self] in
-                    guard let self, !loadingRequest.isCancelled else { return }
-                    self.recordSlice(slice)
-                    self.populateInfo(loadingRequest, totalLength: slice.totalLength, mimeType: slice.contentType)
-                    if !received.isEmpty {
-                        loadingRequest.dataRequest?.respond(with: received)
-                    }
-                    if shouldFinish {
-                        loadingRequest.finishLoading()
-                    }
-                }
-                if shouldFinish { return }
+                guard let chunk = try handle.read(upToCount: Int(min(Int64(Self.chunkSize), remaining))),
+                      !chunk.isEmpty else { throw URLError(.cannotDecodeContentData) }
+                queue.sync { onData(chunk) }
+                remaining -= Int64(chunk.count)
             }
+            return
+        }
 
-            queue.async {
-                if !loadingRequest.isCancelled && !loadingRequest.isFinished {
-                    loadingRequest.finishLoading()
-                }
-            }
-        } catch {
-            if Task.isCancelled { return }
-            queue.async {
-                if !loadingRequest.isCancelled && !loadingRequest.isFinished {
-                    loadingRequest.finishLoading(with: error)
-                }
-            }
+        let (bytes, response) = try await client.publishedVideoBytes(id: item.id, start: start, end: end)
+        let transfer = bytes.task
+        defer { transfer.cancel() }
+        try await withTaskCancellationHandler {
+            try await consume(bytes, response: response, start: start, end: end, onInfo: onInfo, onData: onData)
+        } onCancel: {
+            transfer.cancel()
         }
     }
 
-    private func cachedFullDataOnQueue() async -> Data? {
-        await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                continuation.resume(returning: self?.fullData)
+    private func consume(
+        _ bytes: URLSession.AsyncBytes, response: HTTPURLResponse, start: Int64, end: Int64?,
+        onInfo: (Int64, String?) -> Void, onData: (Data) -> Void
+    ) async throws {
+        let mime = response.mimeType
+        let partial = response.statusCode == 206
+        let total: Int64?
+        let expectedEnd: Int64?
+        if partial {
+            guard let range = HerdrClient.parseContentRange(response.value(forHTTPHeaderField: "Content-Range")),
+                  range.start == start, range.end < range.total,
+                  range.end == min(end ?? (range.total - 1), range.total - 1) else {
+                throw HerdrClient.Failure.http(206, "The server returned an invalid partial media response.")
             }
+            total = range.total
+            expectedEnd = range.end + 1
+        } else {
+            // A server ignoring Range sends the complete representation from byte zero.
+            let contentLength = response.value(forHTTPHeaderField: "Content-Length").flatMap { Int64($0) }
+                ?? response.expectedContentLength
+            total = contentLength >= 0 ? contentLength : nil
+            expectedEnd = total
+        }
+
+        try Task.checkCancellation()
+        if let total { queue.sync { onInfo(total, mime) } }
+
+        let deliveryEnd = end.map { $0 == .max ? $0 : $0 + 1 } ?? .max
+        let cacheable = total.map { $0 <= VideoSpool.limit } ?? true
+        var position = partial ? start : 0
+        // For a large 200 fallback we can stop once the seek is satisfied.
+        let stop = !partial && !cacheable ? min(deliveryEnd, expectedEnd ?? .max) : expectedEnd
+        let firstChunkSize = Self.chunkSize / 4
+        var chunk = Data(capacity: firstChunkSize)
+        var flushAt = Int(min(Int64(firstChunkSize), (stop ?? .max) - position))
+
+        func flush() throws {
+            try Task.checkCancellation()
+            let next = position + Int64(chunk.count)
+            guard expectedEnd.map({ next <= $0 }) ?? true else { throw URLError(.cannotDecodeContentData) }
+            queue.sync {
+                let from = max(start, position)
+                let to = min(deliveryEnd, next)
+                if from < to {
+                    if from == position && to == next { onData(chunk) }
+                    else { onData(chunk.subdata(in: Int(from - position)..<Int(to - position))) }
+                }
+                if cacheable { spool.write(chunk, offset: position) }
+            }
+            position = next
+            flushAt = Int(min(Int64(Self.chunkSize), (stop ?? .max) - position))
+            chunk = Data(capacity: flushAt)
+        }
+
+        if flushAt > 0 {
+            for try await byte in bytes {
+                chunk.append(byte)
+                if chunk.count == flushAt {
+                    try flush()
+                    if flushAt == 0 { break }
+                }
+            }
+        }
+        if !chunk.isEmpty { try flush() }
+        try Task.checkCancellation()
+        if let stop, position != stop { throw URLError(.cannotDecodeContentData) }
+        let length = total ?? position
+        if total == nil { queue.sync { onInfo(length, mime) } }
+        if cacheable, let file = queue.sync(execute: { spool.takeCompleted(length: length) }) {
+            defer { try? FileManager.default.removeItem(at: file) }
+            await cache.storeVideo(at: file, length: length, for: item, storeURL: storeURL, server: server, token: client.token)
         }
     }
 
     private func populateInfo(_ loadingRequest: AVAssetResourceLoadingRequest, totalLength: Int64, mimeType: String?) {
         dispatchPrecondition(condition: .onQueue(queue))
+        guard activeTasks[ObjectIdentifier(loadingRequest)] != nil,
+              !loadingRequest.isFinished, !loadingRequest.isCancelled else { return }
         self.totalLength = totalLength
-        if let uti = Self.uti(forMIMEType: mimeType) { resolvedUTI = uti }
+        if let mimeType { resolvedMIME = mimeType }
         guard let info = loadingRequest.contentInformationRequest else { return }
-        info.contentType = resolvedUTI ?? fallbackUTI
+        info.contentType = Self.uti(forMIMEType: resolvedMIME) ?? fallbackUTI
         info.contentLength = totalLength
         info.isByteRangeAccessSupported = true
     }
 
-    private func recordFullData(_ data: Data, mimeType: String?) {
-        dispatchPrecondition(condition: .onQueue(queue))
-        fullData = data
-        totalLength = Int64(data.count)
-        if let uti = Self.uti(forMIMEType: mimeType) { resolvedUTI = uti }
-        chunks.removeAll()
-        persistOnce(data)
-    }
+    /// Sparse, private staging file shared by overlapping AVFoundation reads. Only complete coverage is published.
+    private final class VideoSpool {
+        static let limit: Int64 = 64 * 1024 * 1024
+        private var file: (URL, FileHandle)?
+        private var coverage: [Range<Int64>] = []
+        private var disabled = false
 
-    private func recordSlice(_ slice: HerdrClient.MediaSliceResponse) {
-        dispatchPrecondition(condition: .onQueue(queue))
-        totalLength = slice.totalLength
-        if let uti = Self.uti(forMIMEType: slice.contentType) { resolvedUTI = uti }
-        guard !persistedToDisk, slice.totalLength > 0, slice.totalLength <= Self.maxAssembleBytes, !slice.data.isEmpty else {
-            return
-        }
-        if (chunks[slice.rangeStart]?.count ?? 0) < slice.data.count {
-            chunks[slice.rangeStart] = slice.data
-        }
-        // Check coverage before allocating or copying. Most paused clips remain partial.
-        let sorted = chunks.sorted { $0.key < $1.key }
-        var cursor: Int64 = 0
-        for (start, data) in sorted {
-            if start > cursor { return }
-            cursor = max(cursor, start + Int64(data.count))
-        }
-        guard cursor == slice.totalLength else { return }
-        var assembled = Data(capacity: Int(slice.totalLength))
-        for (start, data) in sorted {
-            let skip = assembled.count - Int(start)
-            if skip < data.count { assembled.append(data.dropFirst(skip)) }
-        }
-        fullData = assembled
-        chunks.removeAll()
-        persistOnce(assembled)
-    }
+        deinit { discard() }
 
-    private func persistOnce(_ data: Data) {
-        dispatchPrecondition(condition: .onQueue(queue))
-        guard !persistedToDisk else { return }
-        persistedToDisk = true
-        let item = self.item, storeURL = self.storeURL, server = self.server, token = self.client.token, cache = self.cache
-        Task.detached(priority: .utility) {
-            await cache.store(data, for: item, storeURL: storeURL, server: server, token: token)
-        }
-    }
-
-    private func fulfill(_ loadingRequest: AVAssetResourceLoadingRequest, fromFullData data: Data) {
-        dispatchPrecondition(condition: .onQueue(queue))
-        guard !loadingRequest.isCancelled, !loadingRequest.isFinished else { return }
-        populateInfo(loadingRequest, totalLength: Int64(data.count), mimeType: nil)
-        if let dataRequest = loadingRequest.dataRequest {
-            let offset = Int(max(0, dataRequest.currentOffset))
-            if offset < data.count {
-                let end = dataRequest.requestsAllDataToEndOfResource
-                    ? data.count
-                    : min(data.count, offset + max(0, dataRequest.requestedLength))
-                if end > offset {
-                    let slice = data.subdata(in: offset..<end)
-                    dataRequest.respond(with: slice)
+        func write(_ data: Data, offset: Int64) {
+            guard !disabled, !data.isEmpty, offset + Int64(data.count) <= Self.limit else { return }
+            do {
+                if file == nil {
+                    let url = FileManager.default.temporaryDirectory.appending(path: "swarmhub-video-\(UUID().uuidString)")
+                    guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                        disabled = true
+                        return
+                    }
+                    do { file = (url, try FileHandle(forWritingTo: url)) }
+                    catch { try? FileManager.default.removeItem(at: url); throw error }
                 }
+                guard let (_, handle) = file else { return }
+                try handle.seek(toOffset: UInt64(offset))
+                try handle.write(contentsOf: data)
+                var range = offset..<(offset + Int64(data.count))
+                let first = coverage.firstIndex { $0.upperBound >= range.lowerBound } ?? coverage.endIndex
+                var last = first
+                while last < coverage.endIndex, coverage[last].lowerBound <= range.upperBound {
+                    range = min(range.lowerBound, coverage[last].lowerBound)..<max(range.upperBound, coverage[last].upperBound)
+                    last += 1
+                }
+                coverage.replaceSubrange(first..<last, with: [range])
+            } catch {
+                disabled = true
+                discard()
             }
         }
-        loadingRequest.finishLoading()
+
+        func takeCompleted(length: Int64) -> URL? {
+            guard coverage.count == 1, coverage.first == 0..<length, let (url, handle) = file else { return nil }
+            disabled = true
+            do { try handle.close() }
+            catch { discard(); return nil }
+            file = nil
+            return url
+        }
+
+        func cancel() {
+            disabled = true
+            discard()
+        }
+
+        private func discard() {
+            if let (url, handle) = file {
+                try? handle.close()
+                try? FileManager.default.removeItem(at: url)
+                file = nil
+            }
+        }
     }
 }
 

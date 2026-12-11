@@ -3021,6 +3021,21 @@ async fn download_file(
     method: axum::http::Method,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    if query.thumb.unwrap_or(0) != 0 {
+        let image = media_http::ImageQuery {
+            thumb: query.thumb,
+            max: query.max,
+            w: None,
+        };
+        return media_http::serve_artifact_image(
+            w.history,
+            id,
+            &headers,
+            &method,
+            image.target_max_dim(),
+        )
+        .await;
+    }
     media_http::serve_artifact(
         w.history,
         id,

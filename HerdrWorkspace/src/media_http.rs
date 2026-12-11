@@ -3,7 +3,7 @@
 //! Supports RFC 9110 byte ranges (`Accept-Ranges: bytes`, `206 Partial Content`, `416 Range Not Satisfiable`),
 //! conditional `ETag` / `If-None-Match` (`304 Not Modified`), explicit `Cache-Control`, `HEAD` probes without
 //! reading full blobs, chunked streaming without buffering entire multi-megabyte files in RAM, and cached
-//! downscaled PNG and JPEG thumbnails for fast inline chat previews.
+//! downscaled images and JPEG video posters for fast inline chat previews.
 
 use crate::{
     ApiError, file_preview,
@@ -22,6 +22,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     pin::Pin,
+    process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll},
     time::Duration,
@@ -29,7 +30,7 @@ use std::{
 use tokio::sync::mpsc;
 
 /// Chunk size for streaming SQLite blobs and disk files without holding multi-MB buffers in RAM.
-pub(crate) const STREAM_CHUNK: usize = 256 * 1024;
+pub(crate) const STREAM_CHUNK: usize = 512 * 1024;
 const DEFAULT_THUMB_MAX_DIM: u32 = 840;
 const MIN_THUMB_MAX_DIM: u32 = 64;
 const MAX_THUMB_MAX_DIM: u32 = 2048;
@@ -299,7 +300,7 @@ pub(crate) async fn serve_artifact(
     };
 
     // Sniff magic bytes (64 B only) when serving inline or byte-ranged media so AVPlayer/images get exact MIME.
-    let content_type = if inline || has_range {
+    let sniffed_type = if inline || has_range || *method == Method::HEAD {
         let head = history_http::read(&history, move |db| History::artifact_slice_on(db, id, 0, 64))
             .await
             .map_err(ApiError::Journal)?
@@ -308,10 +309,15 @@ pub(crate) async fn serve_artifact(
     } else {
         "application/octet-stream"
     };
+    let content_type = if inline || has_range {
+        sniffed_type
+    } else {
+        "application/octet-stream"
+    };
     let disposition = content_disposition(&name, inline);
 
     if *method == Method::HEAD || length == 0 {
-        return Ok(build_media_response(
+        let mut response = build_media_response(
             status,
             Body::empty(),
             content_type,
@@ -320,7 +326,16 @@ pub(crate) async fn serve_artifact(
             content_range,
             &etag,
             IMMUTABLE_CACHE,
-        ));
+        );
+        if *method == Method::HEAD && video_format(&name, sniffed_type).is_some() {
+            let prefix = video_cache_prefix(history.file(), id, total);
+            if let Ok(Some(metadata)) =
+                tokio::task::spawn_blocking(move || cached_video_metadata(&prefix)).await
+            {
+                metadata.attach(&mut response);
+            }
+        }
+        return Ok(response);
     }
 
     // Small slice (typical AVPlayer moov/header probe or small image): single snapshot read.
@@ -344,39 +359,28 @@ pub(crate) async fn serve_artifact(
         ));
     }
 
-    // Large payload: stream 256 KB chunks on a blocking worker via a dedicated read-only SQLite connection.
+    // Incremental SQLite BLOB reads avoid materializing the full video for every chunk.
     let db_path = history.file().to_path_buf();
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     tokio::task::spawn_blocking(move || {
-        let conn = match Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            Ok(c) => {
-                let _ = c.busy_timeout(Duration::from_millis(500));
-                c
-            }
-            Err(err) => {
-                let _ = tx.blocking_send(Err(std::io::Error::other(err.to_string())));
-                return;
-            }
-        };
-        let mut offset = start;
-        let mut remaining = length;
-        while remaining > 0 {
-            let take = (remaining as usize).min(STREAM_CHUNK);
-            match History::artifact_slice_on(&conn, id, offset, take) {
-                Ok(Some(chunk)) if !chunk.is_empty() => {
-                    let got = chunk.len() as u64;
-                    offset += got;
-                    remaining = remaining.saturating_sub(got);
-                    if tx.blocking_send(Ok(Bytes::from(chunk))).is_err() {
-                        break;
-                    }
-                }
-                Ok(_) => break,
-                Err(err) => {
-                    let _ = tx.blocking_send(Err(std::io::Error::other(err.to_string())));
+        let result = (|| {
+            let conn = open_media_db(&db_path).map_err(std::io::Error::other)?;
+            let mut blob = conn.blob_open("main", "artifacts", "data", id, true)
+                .map_err(std::io::Error::other)?;
+            blob.seek(SeekFrom::Start(start))?;
+            let mut remaining = length;
+            while remaining > 0 {
+                let mut chunk = vec![0; remaining.min(STREAM_CHUNK as u64) as usize];
+                blob.read_exact(&mut chunk)?;
+                remaining -= chunk.len() as u64;
+                if tx.blocking_send(Ok(Bytes::from(chunk))).is_err() {
                     break;
                 }
             }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            let _ = tx.blocking_send(Err(err));
         }
     });
 
@@ -578,11 +582,12 @@ pub(crate) async fn stream_disk_file(
 pub(crate) struct ImageQuery {
     pub(crate) w: Option<u32>,
     pub(crate) thumb: Option<u8>,
+    pub(crate) max: Option<u32>,
 }
 
 impl ImageQuery {
     pub(crate) fn target_max_dim(&self) -> Option<u32> {
-        if let Some(w) = self.w {
+        if let Some(w) = self.w.or(self.max) {
             Some(w.clamp(MIN_THUMB_MAX_DIM, MAX_THUMB_MAX_DIM))
         } else if self.thumb.unwrap_or(0) != 0 {
             Some(DEFAULT_THUMB_MAX_DIM)
@@ -596,6 +601,8 @@ impl ImageQuery {
 #[derive(serde::Deserialize, Default)]
 pub(crate) struct DownloadQuery {
     pub(crate) inline: Option<u8>,
+    pub(crate) thumb: Option<u8>,
+    pub(crate) max: Option<u32>,
 }
 
 /// Serves `/api/library/files/{id}/image` with optional cached PNG and JPEG downsampling (`?w=` / `?thumb=1`),
@@ -611,6 +618,48 @@ pub(crate) async fn serve_artifact_image(
         .await
         .map_err(ApiError::Journal)?
         .ok_or(ApiError::NotFound)?;
+
+    if let Some(dim) = max_dim {
+        let head = history_http::read(&history, move |db| History::artifact_slice_on(db, id, 0, 64))
+            .await
+            .map_err(ApiError::Journal)?
+            .unwrap_or_default();
+        let mime = safe_media_content_type(&name, &head).unwrap_or_default();
+        if let Some(format) = video_format(&name, mime) {
+            let path = video_cache_prefix(history.file(), id, total)
+                .with_file_name(format!("video-v1-{id}-{total}-{dim}.jpg"));
+            let cached_path = path.clone();
+            let cached = tokio::task::spawn_blocking(move || read_video_poster(&cached_path))
+                .await
+                .map_err(|_| StoreError)?;
+            let (jpeg, metadata) = if let Some(cached) = cached {
+                cached
+            } else {
+                let db = history.file().to_owned();
+                let permit = VIDEO_POSTER_WORKERS.acquire().await.map_err(|_| StoreError)?;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    read_video_poster(&path).or_else(|| extract_video_poster(&path, &db, id, dim, format))
+                })
+                .await
+                .map_err(|_| StoreError)?
+                .ok_or(ApiError::NotFound)?
+            };
+            let etag = format!("\"video-v1-{id}-{total}-{dim}\"");
+            let mut response = serve_bytes(
+                &name,
+                jpeg,
+                headers,
+                method,
+                &etag,
+                IMMUTABLE_CACHE,
+                Some("image/jpeg"),
+                None,
+            );
+            metadata.attach(&mut response);
+            return Ok(response);
+        }
+    }
 
     let variant = max_dim.unwrap_or(0);
     let etag = if max_dim.is_some() {
@@ -704,6 +753,196 @@ pub(crate) async fn serve_artifact_image(
     ))
 }
 
+fn open_media_db(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_millis(500))?;
+    Ok(conn)
+}
+
+fn video_format(name: &str, mime: &str) -> Option<&'static str> {
+    match mime {
+        "video/mp4" | "video/quicktime" => Some("mov"),
+        "video/webm" => Some("matroska"),
+        "audio/ogg" if name.to_ascii_lowercase().ends_with(".ogv") => Some("ogg"),
+        "" | "application/octet-stream" => match name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+            "mp4" | "mov" | "m4v" => Some("mov"),
+            "webm" | "mkv" => Some("matroska"),
+            "avi" => Some("avi"),
+            "ogv" => Some("ogg"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+const POSTER_LIMIT: u64 = 8 * 1024 * 1024;
+const PROBE_LIMIT: u64 = 4096;
+static VIDEO_POSTER_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct VideoMetadata {
+    duration_ms: Option<u64>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+impl VideoMetadata {
+    fn attach(&self, response: &mut Response) {
+        for (name, value) in [
+            ("x-media-duration-ms", self.duration_ms),
+            ("x-media-width", self.width.map(u64::from)),
+            ("x-media-height", self.height.map(u64::from)),
+        ] {
+            if let Some(value) = value {
+                response.headers_mut().insert(name, value.into());
+            }
+        }
+    }
+
+    fn from_probe(bytes: &[u8]) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Stream {
+            width: u32,
+            height: u32,
+        }
+        #[derive(serde::Deserialize)]
+        struct Format {
+            duration: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Probe {
+            #[serde(default)]
+            streams: Vec<Stream>,
+            format: Option<Format>,
+        }
+
+        let probe: Probe = serde_json::from_slice(bytes).ok()?;
+        let duration_ms = probe.format.and_then(|f| f.duration)
+            .and_then(|seconds| seconds.parse::<f64>().ok())
+            .map(|seconds| (seconds * 1000.0).round())
+            .filter(|ms| *ms >= 0.0 && *ms < u64::MAX as f64)
+            .map(|ms| ms as u64);
+        let stream = probe.streams.first();
+        Some(Self {
+            duration_ms,
+            width: stream.map(|s| s.width).filter(|n| *n > 0),
+            height: stream.map(|s| s.height).filter(|n| *n > 0),
+        })
+    }
+}
+
+fn video_cache_prefix(db: &Path, id: i64, total: u64) -> PathBuf {
+    db.with_file_name("media-thumbs").join(format!("video-v1-{id}-{total}-"))
+}
+
+fn read_limited(file: &Path, limit: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(file)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+fn read_video_metadata(poster: &Path) -> Option<VideoMetadata> {
+    serde_json::from_slice(&read_limited(&poster.with_extension("json"), PROBE_LIMIT)?).ok()
+}
+
+fn cached_video_metadata(prefix: &Path) -> Option<VideoMetadata> {
+    let stem = prefix.file_name()?.to_str()?;
+    std::fs::read_dir(prefix.parent()?).ok()?.filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jpg")
+            && path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(stem)))
+        .find_map(|path| read_video_metadata(&path))
+}
+
+fn read_video_poster(poster: &Path) -> Option<(Vec<u8>, VideoMetadata)> {
+    let jpeg = read_limited(poster, POSTER_LIMIT)?;
+    is_jpeg(&jpeg).then(|| (jpeg, read_video_metadata(poster).unwrap_or_default()))
+}
+
+fn is_jpeg(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0xd8, 0xff]) && bytes.ends_with(&[0xff, 0xd9])
+}
+
+fn extract_video_poster(
+    poster: &Path,
+    db: &Path,
+    id: i64,
+    dim: u32,
+    format: &str,
+) -> Option<(Vec<u8>, VideoMetadata)> {
+    // FFmpeg needs a seekable input for movies with a trailing index. Use a private file and
+    // stream the SQLite BLOB into it. Only explicit container demuxers and local I/O are allowed.
+    let mut input = tempfile::NamedTempFile::new().ok()?;
+    {
+        let conn = open_media_db(db).ok()?;
+        let mut blob = conn.blob_open("main", "artifacts", "data", id, true).ok()?;
+        std::io::copy(&mut blob, input.as_file_mut()).ok()?;
+    }
+
+    let mut command = media_tool("ffmpeg", format);
+    command.args(["-threads", "1", "-max_pixels", "33554432"])
+        .arg("-i").arg(input.path())
+        .args(["-map", "0:V:0", "-frames:v", "1", "-filter_threads", "1", "-vf"])
+        .arg(format!("scale=w='min(iw,{dim})':h='min(ih,{dim})':force_original_aspect_ratio=decrease"))
+        .args(["-an", "-sn", "-dn", "-c:v", "mjpeg", "-threads", "1", "-f", "image2pipe", "pipe:1"]);
+    let runtime = tokio::runtime::Handle::current();
+    let jpeg = runtime.block_on(run_media_tool(command, POSTER_LIMIT, Duration::from_secs(5)))?;
+    if !is_jpeg(&jpeg) {
+        return None;
+    }
+
+    let mut probe = media_tool("ffprobe", format);
+    probe.args(["-select_streams", "V:0", "-show_entries", "stream=width,height:format=duration",
+        "-of", "json", "-i"]).arg(input.path());
+    let metadata = runtime.block_on(run_media_tool(probe, PROBE_LIMIT, Duration::from_secs(2)))
+        .and_then(|bytes| VideoMetadata::from_probe(&bytes));
+    if let Some(metadata) = &metadata
+        && let Ok(json) = serde_json::to_vec(metadata)
+    {
+        let _ = write_thumb_cache(&poster.with_extension("json"), &json);
+    }
+    let _ = write_thumb_cache(poster, &jpeg);
+    Some((jpeg, metadata.unwrap_or_default()))
+}
+
+fn media_tool(binary: &str, format: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(binary);
+    command.args(["-v", "error", "-max_alloc", "134217728", "-protocol_whitelist", "file",
+        "-format_whitelist", "mov,matroska,webm,avi,ogg", "-f", format]);
+    if format == "mov" {
+        command.args(["-enable_drefs", "0", "-use_absolute_path", "0"]);
+    }
+    command
+}
+
+async fn run_media_tool(
+    mut command: tokio::process::Command, limit: u64, timeout: Duration,
+) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut child = command.stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
+        .kill_on_drop(true).spawn().ok()?;
+    let mut stdout = child.stdout.take()?.take(limit + 1);
+    let mut bytes = Vec::new();
+    let result = tokio::time::timeout(timeout, async {
+        stdout.read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > limit {
+            return Ok(false);
+        }
+        Ok::<_, std::io::Error>(child.wait().await?.success())
+    }).await;
+    if matches!(result, Ok(Ok(true))) {
+        Some(bytes)
+    } else {
+        let _ = child.kill().await;
+        None
+    }
+}
+
 fn thumb_cache_path(db_file: &Path, id: i64, total: u64, dim: u32, name: &str) -> PathBuf {
     let ext = match Path::new(name).extension().and_then(|ext| ext.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") => "jpg",
@@ -731,8 +970,13 @@ fn write_thumb_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         Err(err) => return Err(err),
     }
     let tmp = thumb_temp_path(path);
-    std::fs::write(&tmp, bytes)?;
-    let _ = std::fs::rename(&tmp, path);
+    if let Err(error) = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+        return Ok(());
+    }
     // Prune oldest thumbnails if directory grows past MAX_CACHED_THUMBS.
     if let Ok(entries) = std::fs::read_dir(dir) {
         let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
@@ -754,6 +998,9 @@ fn write_thumb_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             files.sort_by_key(|(_, t)| *t);
             let remove = files.len() - MAX_CACHED_THUMBS;
             for (old, _) in files.into_iter().take(remove) {
+                if old.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("video-v1-")) {
+                    let _ = std::fs::remove_file(old.with_extension("json"));
+                }
                 let _ = std::fs::remove_file(old);
             }
         }
@@ -915,7 +1162,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let history = History::open_at(&temp.path().join("workspace")).unwrap();
 
-        // Build a synthetic MP4 larger than STREAM_CHUNK (300 KB) to exercise chunked streaming.
+        // Build a synthetic MP4 larger than STREAM_CHUNK to exercise chunked streaming.
         let mut payload = Vec::with_capacity(STREAM_CHUNK + 40_000);
         payload.extend_from_slice(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41");
         while payload.len() < STREAM_CHUNK + 40_000 {
@@ -1017,6 +1264,95 @@ mod tests {
         );
         let full = to_bytes(resp.into_body(), payload.len() + 1024).await.unwrap();
         assert_eq!(&full[..], &payload[..]);
+    }
+
+    const TEST_CLIP: &[u8] = include_bytes!("../../Tests/Fixtures/chat-media/clip.mp4");
+
+    fn video_artifact(history: &History, bytes: &[u8]) -> i64 {
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+             VALUES ('core', 'a', 1, 'RunStage', 'artifact', 'saved', '', 'clip.m4v', 1000)",
+            [],
+        ).unwrap();
+        let id = db.last_insert_rowid();
+        db.execute("INSERT INTO artifacts (id, data) VALUES (?1, ?2)", rusqlite::params![id, bytes]).unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn cached_video_poster_has_immutable_etag_and_metadata_on_thumbnail_and_head() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let id = video_artifact(&history, TEST_CLIP);
+        let path = video_cache_prefix(history.file(), id, TEST_CLIP.len() as u64)
+            .with_file_name(format!("video-v1-{id}-{}-64.jpg", TEST_CLIP.len()));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&[120; 3], 1, 1, image::ExtendedColorType::Rgb8).unwrap();
+        let metadata = VideoMetadata::from_probe(br#"{"streams":[{"width":96,"height":64}],
+            "format":{"duration":"1.000"}}"#).unwrap();
+        write_thumb_cache(&path.with_extension("json"), &serde_json::to_vec(&metadata).unwrap()).unwrap();
+        write_thumb_cache(&path, &jpeg).unwrap();
+
+        let response = serve_artifact_image(history.clone(), id, &HeaderMap::new(), &Method::GET, Some(64))
+            .await.unwrap();
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], IMMUTABLE_CACHE);
+        assert_eq!(response.headers()["x-media-duration-ms"], "1000");
+        assert_eq!(response.headers()["x-media-width"], "96");
+        assert_eq!(response.headers()["x-media-height"], "64");
+        let mut conditional = HeaderMap::new();
+        conditional.insert(header::IF_NONE_MATCH, response.headers()[header::ETAG].clone());
+        assert_eq!(to_bytes(response.into_body(), POSTER_LIMIT as usize).await.unwrap().as_ref(), jpeg.as_slice());
+        let response = serve_artifact_image(history.clone(), id, &conditional, &Method::GET, Some(64)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(response.headers()["x-media-width"], "96");
+        let response = serve_artifact(history, id, &HeaderMap::new(), &Method::HEAD, true).await.unwrap();
+        assert_eq!(response.headers()["x-media-duration-ms"], "1000");
+        assert_eq!(response.headers()["x-media-height"], "64");
+        assert!(to_bytes(response.into_body(), 1).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn corrupt_video_returns_not_found_without_caching_a_poster() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let id = video_artifact(&history, b"not a movie");
+        let response = serve_artifact_image(history.clone(), id, &HeaderMap::new(), &Method::GET, Some(64)).await;
+        assert!(matches!(response, Err(ApiError::NotFound)));
+        assert!(!video_cache_prefix(history.file(), id, 11).parent().unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_extracts_a_bounded_video_poster_when_installed() {
+        let mut version = tokio::process::Command::new("ffmpeg");
+        version.arg("-version");
+        if run_media_tool(version, 8192, Duration::from_secs(5)).await.is_none() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let id = video_artifact(&history, TEST_CLIP);
+        let response = serve_artifact_image(history.clone(), id, &HeaderMap::new(), &Method::GET, Some(64))
+            .await.unwrap();
+        let jpeg = to_bytes(response.into_body(), POSTER_LIMIT as usize).await.unwrap();
+        let dimensions = imagesize::blob_size(&jpeg).unwrap();
+        assert_eq!(dimensions.width, 64);
+        assert!(dimensions.height < 64);
+        assert!(history.file().with_file_name("media-thumbs")
+            .join(format!("video-v1-{id}-{}-64.jpg", TEST_CLIP.len())).is_file());
+    }
+
+    #[tokio::test]
+    async fn video_tools_reject_missing_binaries_excess_output_and_timeouts() {
+        let missing = tokio::process::Command::new("/nonexistent/swarmhub-media-tool");
+        assert!(run_media_tool(missing, 1024, Duration::from_secs(1)).await.is_none());
+        let yes = tokio::process::Command::new("yes");
+        assert!(run_media_tool(yes, 1024, Duration::from_secs(1)).await.is_none());
+        let mut sleep = tokio::process::Command::new("sleep");
+        sleep.arg("5");
+        assert!(run_media_tool(sleep, 1024, Duration::from_millis(20)).await.is_none());
     }
 
     #[tokio::test]
