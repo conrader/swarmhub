@@ -48,7 +48,31 @@ finish_release() {
   printf ' total=%ss\n' "$SECONDS"
   return "$result"
 }
+stop_release_job() {
+  local pid="$1" child
+  local -a children
+  children=(${(f)"$(pgrep -P "$pid" || true)"})
+  for child in "${children[@]}"; do
+    stop_release_job "$child"
+  done
+  kill -TERM "$pid" 2>/dev/null || true
+}
+interrupt_release() {
+  trap '' INT TERM HUP
+  local pid
+  for pid in "$WORKSPACE_PID" "$DMG_PID"; do
+    [[ -z "$pid" ]] || stop_release_job "$pid"
+  done
+  for pid in "$WORKSPACE_PID" "$DMG_PID"; do
+    [[ -z "$pid" ]] || wait "$pid" 2>/dev/null || true
+  done
+  WORKSPACE_PID="" DMG_PID=""
+  exit "$1"
+}
 trap finish_release EXIT
+trap 'interrupt_release 130' INT
+trap 'interrupt_release 143' TERM
+trap 'interrupt_release 129' HUP
 
 [[ $# == 1 && "$1" == v* ]] || die "usage: $0 v<version>"
 TAG="$1"
@@ -103,6 +127,7 @@ elif [[ "$PUBLISHED" == "$BUILD" || "$(printf '%s\n%s\n' "$PUBLISHED" "$BUILD" |
 fi
 
 CHECKS_SECONDS=$SECONDS
+mkdir -p "$ROOT_DIR/.build"
 RELEASE_WORK="$(mktemp -d "$ROOT_DIR/.build/release.XXXXXX")"
 # A new workspace release can build its two macOS programs while Swift builds the app.
 # The Cargo targets share one cache and run serially inside package-workspace.sh.

@@ -34,10 +34,10 @@ if [ -n "$(git -C "$ROOT_DIR" status --porcelain -- HerdrWorkspace)" ] && [ "${S
   echo "ERROR: HerdrWorkspace has uncommitted changes. Commit them, or set SWARMHUB_ALLOW_DIRTY=1 for a build you will not publish." >&2
   exit 1
 fi
-cd "$ROOT_DIR/HerdrWorkspace"
 . "$ROOT_DIR/scripts/build-cache.sh"
 init_build_cache
 report_build_cache
+cd "$ROOT_DIR/HerdrWorkspace"
 if [ "$(uname -s)" = Linux ]; then
   case "$(uname -m)" in
     x86_64|aarch64) RUST_TARGET="$(uname -m)-unknown-linux-musl" ;;
@@ -46,7 +46,7 @@ if [ "$(uname -s)" = Linux ]; then
   # A static musl build also runs on distributions with an older glibc than the build host.
   # shellcheck disable=SC2086
   cargo build --release --locked --target "$RUST_TARGET" ${SWARMHUB_CARGO_FLAGS:-}
-  BUILT="${CARGO_TARGET_DIR:-target}/$RUST_TARGET/release/swarmhub-herdr"
+  BUILT="${CARGO_TARGET_DIR:-$ROOT_DIR/HerdrWorkspace/target}/$RUST_TARGET/release/swarmhub-herdr"
   ELF_HEADERS="$(LC_ALL=C readelf --program-headers --dynamic "$BUILT")"
   if printf '%s\n' "$ELF_HEADERS" | grep -Eq 'INTERP|\(NEEDED\)'; then
     echo "Linux release contains a dynamic loader or shared-library dependency." >&2
@@ -77,7 +77,7 @@ for ARCH in aarch64 x86_64; do
   # shellcheck disable=SC2086
   cargo build --release --locked --target "$ARCH-apple-darwin" ${SWARMHUB_CARGO_FLAGS:-}
 done
-built() { echo "${CARGO_TARGET_DIR:-target}/$1-apple-darwin/release/swarmhub-herdr"; }
+built() { echo "${CARGO_TARGET_DIR:-$ROOT_DIR/HerdrWorkspace/target}/$1-apple-darwin/release/swarmhub-herdr"; }
 VERSION="$("$(built "$NATIVE")" version --json | python3 -c '
 import json, sys
 said = json.load(sys.stdin)

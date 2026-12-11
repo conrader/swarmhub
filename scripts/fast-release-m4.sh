@@ -5,10 +5,9 @@ set -euo pipefail
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [[ $# == 1 || $# == 2 ]] || die "usage: $0 --preflight-only|--release [commit]"
 case "$1" in
-  --preflight-only) ssh_options=(-T) ;;
+  --preflight-only) ;;
   --release)
     [[ -t 0 ]] || die "--release needs a terminal to confirm publication before checking the live feed."
-    ssh_options=(-t)
     ;;
   *) die "usage: $0 --preflight-only|--release [commit]" ;;
 esac
@@ -33,10 +32,29 @@ run_remote() {
   local runner="$work/release-runner"
   local lock="$work/release-runner.lock"
   mkdir -p "$work"
-  mkdir "$lock" || die "another fast release runner owns $lock."
-  # The EXIT trap also runs if any command fails under errexit.
-  trap "rmdir $(printf '%q' "$lock")" EXIT
-  if pgrep -fl '[r]elease\.sh|[x]codebuild|[p]ackage-release' >&2; then
+  if ! mkdir "$lock" 2>/dev/null; then
+    local pid_files=("$lock"/pid.*)
+    local owner="${pid_files[0]##*.}"
+    if [[ ${#pid_files[@]} == 1 && "$owner" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$owner" 2>/dev/null &&
+        ! ps -p "$owner" -o pid= >/dev/null 2>&1 &&
+        rm "$lock/pid.$owner" 2>/dev/null && rmdir "$lock" 2>/dev/null &&
+        mkdir "$lock" 2>/dev/null; then
+      printf 'Recovered stale release lock from PID %s.\n' "$owner" >&2
+    else
+      die "another fast release runner owns $lock."
+    fi
+  fi
+  # EXIT handles both normal completion and the explicit exits from signal traps.
+  trap "rm -f $(printf '%q' "$lock/pid.$$"); rmdir $(printf '%q' "$lock")" EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  : > "$lock/pid.$$"
+  local active
+  active="$(pgrep -fl '[r]elease\.sh|[x]codebuild|[p]ackage-release' |
+    awk -v self="$$" -v parent="$PPID" '$1 != self && $1 != parent' || true)"
+  if [[ -n "$active" ]]; then
+    printf '%s\n' "$active" >&2
     die "a release build is active on the Mac."
   fi
   if [[ ! -e "$runner" ]]; then
@@ -78,7 +96,14 @@ run_remote() {
   fi
 }
 
-# Pass the script as a quoted command so stdin stays available for the publication prompt.
-printf -v remote_script '%s\n%s\nrun_remote %q %q %q' "$(declare -f die)" "$(declare -f run_remote)" "$mode" "$commit" "$origin"
-printf -v remote_command 'exec /bin/bash -c %q' "$remote_script"
-exec ssh "${ssh_options[@]}" mini-m4 "$remote_command"
+remote_input() {
+  printf '%s\n' "$(declare -f die)" "$(declare -f run_remote)" 'run_remote "$@"'
+  if [[ "$mode" == --release ]]; then
+    # Forward one confirmation line after the remote script requests it.
+    IFS= read -r reply < /dev/tty && printf '%s\n' "$reply"
+  fi
+}
+
+printf -v remote_command 'exec /bin/bash -s -- %q %q %q' "$mode" "$commit" "$origin"
+# Process substitution lets SSH return promptly if it fails before the publication prompt.
+exec ssh -T mini-m4 "$remote_command" < <(remote_input)

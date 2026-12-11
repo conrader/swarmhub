@@ -193,6 +193,65 @@ class ReleasePreflightTests(unittest.TestCase):
         self.assertEqual(target, "")
         self.assertNotIn("--scratch-path", calls)
 
+    def test_df_failure_warns_under_errexit_and_pipefail(self):
+        self.fake("df", "exit 1\n")
+        result = subprocess.run(
+            ["/bin/bash", "-euo", "pipefail", "-c",
+             'source "$1"; report_build_cache; echo continued', "bash",
+             str(SCRIPTS / "build-cache.sh")],
+            env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
+                 "SWARMHUB_BUILD_CACHE_DIR": self.scratch.name},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("cannot determine free disk space for build cache", result.stderr)
+        self.assertEqual(result.stdout.strip(), "continued")
+
+    def test_linux_workspace_uses_cache_and_cargo_target_paths(self):
+        shutil.copy(SCRIPTS / "package-workspace.sh", self.root / "scripts")
+        (self.root / "scripts/workspace-manifest.py").write_text("")
+        self.fake("uname", 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac\n')
+        self.fake("readelf", 'test -x "$3"\n')
+        self.fake("cargo", """target="${CARGO_TARGET_DIR:-target}/$5/release"
+mkdir -p "$target"
+cat > "$target/swarmhub-herdr" <<'PROGRAM'
+#!/bin/sh
+echo '{"version":"1.0.0","target":"x86_64-linux"}'
+PROGRAM
+chmod +x "$target/swarmhub-herdr"
+""")
+        environment = {key: value for key, value in os.environ.items()
+                       if not key.startswith("SWARMHUB_") and key != "CARGO_TARGET_DIR"}
+        environment.update(PATH=f"{self.bin}:{os.environ['PATH']}", HOME=self.scratch.name,
+                           SWARMHUB_BUILD_CACHE_DIR="relative cache")
+        repo = self.root.resolve()
+        cache = repo / "relative cache"
+        for override in ("", str(repo / "external target")):
+            with self.subTest(override=override):
+                result = subprocess.run(
+                    ["/bin/sh", "scripts/package-workspace.sh"], cwd=repo,
+                    env={**environment, "CARGO_TARGET_DIR": override}, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                target = Path(override) if override else cache / "cargo-target"
+                self.assertTrue((target / "x86_64-unknown-linux-musl/release/swarmhub-herdr").is_file())
+                self.assertTrue((repo / "dist/workspace/swarmhub-herdr-1.0.0-x86_64-linux").is_file())
+                self.assertFalse((repo / "HerdrWorkspace/relative cache").exists())
+
+    @unittest.skipUnless(shutil.which("zsh"), "release.sh requires zsh")
+    def test_release_creates_staging_in_a_clean_checkout(self):
+        source = (SCRIPTS / "release.sh").read_text()
+        # Run the real staging and EXIT cleanup without signing credentials or build tools.
+        staging = source[source.index("CHECKS_SECONDS=$SECONDS"):source.index("# A new workspace release")]
+        result = subprocess.run(
+            ["zsh", "-c", source[:source.index('[[ $# == 1')] + staging
+             + 'test -d "$RELEASE_WORK" && exit 42', str(self.root / "scripts/release.sh")],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertTrue((self.root / ".build").is_dir())
+        self.assertEqual(list((self.root / ".build").iterdir()), [])
+
     def test_benchmark_waits_for_cargo_and_both_build_failures_are_reported(self):
         self.fake("cargo", 'sleep 0.2; touch "$HOME/cargo-done"\n')
         self.fake("swift", 'if [ "$1" = test ]; then test -f "$HOME/cargo-done"; fi\n')
