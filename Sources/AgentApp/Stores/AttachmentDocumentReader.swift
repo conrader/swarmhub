@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 /// Documents read on the Mac: a document's text goes out as ordinary text.
 enum DocumentKind: String, Sendable, CaseIterable {
-    case pdf, rtf, doc, docx, xlsx, pptx, csv
+    case pdf, rtf, doc, docx, xlsx, pptx, csv, tsv
     var mimeType: String {
         switch self {
         case .pdf: "application/pdf"
@@ -15,6 +15,7 @@ enum DocumentKind: String, Sendable, CaseIterable {
         case .xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         case .pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation"
         case .csv: "text/csv"
+        case .tsv: "text/tab-separated-values"
         }
     }
     var label: String { rawValue.uppercased() }
@@ -32,14 +33,15 @@ enum DocumentKind: String, Sendable, CaseIterable {
         let type = UTType(filenameExtension: url.pathExtension)
         if type?.conforms(to: .pdf) == true { return .pdf }
         if type?.conforms(to: .rtf) == true { return .rtf }
-        switch url.pathExtension.lowercased() {
+        let ext = url.pathExtension.lowercased()
+        switch ext {
         case "doc": return .doc
         case "docx": return .docx
         case "xlsx", "xlsm": return .xlsx
         case "pptx": return .pptx
         case "csv", "tsv":
             if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-               size > AttachmentEncoder.maxTextBytes { return .csv }
+               size > AttachmentEncoder.maxTextBytes { return ext == "tsv" ? .tsv : .csv }
         default: break
         }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
@@ -89,7 +91,7 @@ enum AttachmentDocumentReader {
         switch kind {
         case .pdf: return try readPDF(url, name: name, limits: limits, pageHook: pageHook)
         case .xlsx, .pptx: return try readOffice(url, kind: kind, name: name, limits: limits, pageHook: pageHook)
-        case .csv: return try readDelimitedText(url, name: name, limits: limits)
+        case .csv, .tsv: return try readDelimitedText(url, kind: kind, name: name, limits: limits)
         default: return try readText(url, kind: kind, name: name, limits: limits)
         }
     }
@@ -206,11 +208,11 @@ extension AttachmentDocumentReader {
     private static let textLimitMarker = "[truncated: text limit reached]"
     private static let archiveLimitMarker = "[truncated: archive processing limit reached]"
 
-    private static func readDelimitedText(_ url: URL, name: String, limits: DocumentLimits) throws -> DocumentExtraction {
+    private static func readDelimitedText(_ url: URL, kind: DocumentKind, name: String, limits: DocumentLimits) throws -> DocumentExtraction {
         guard let handle = try? FileHandle(forReadingFrom: url) else { throw AttachmentError.unreadable(name) }
         defer { try? handle.close() }
         var data = Data()
-        while let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty {
+        while let chunk = try readAttachmentBytes(handle, count: 256 * 1024, name: name), !chunk.isEmpty {
             try Task.checkCancellation()
             guard chunk.count <= limits.sourceBytes - data.count else {
                 let cap = limits.sourceBytes
@@ -240,23 +242,28 @@ extension AttachmentDocumentReader {
         // Span the budget plus one character to determine whether there is more text.
         let preview = text.prefix(limits.textCharacters + 1)
         guard preview.contains(where: { !$0.isWhitespace }) else { throw AttachmentError.noText(name) }
-        let format = url.pathExtension.uppercased()
-        var result = DocumentExtraction(kind: .csv)
+        var result = DocumentExtraction(kind: kind)
         result.truncated = preview.count > limits.textCharacters
         result.text = result.truncated ? markedPreview(String(preview), limit: limits.textCharacters, marker: textLimitMarker) : text
-        result.summary = "\(format): text extracted" + (result.truncated ? " (truncated)" : "")
+        result.summary = "\(kind.label): text extracted" + (result.truncated ? " (truncated)" : "")
         return result
     }
 
-    private static func markedPreview(_ text: String, limit: Int, marker: String) -> String {
+    private static func markedPreview(_ text: String, limit: Int, marker: String, officeHeadings: Bool = false) -> String {
         guard limit > marker.count + 2 else { return String(marker.prefix(limit)) }
         let budget = limit - marker.count - 2
         let prefix = text.prefix(budget + 1)
         if prefix.count <= budget { return text.isEmpty ? marker : text + "\n\n" + marker }
         let visible = prefix.dropLast()
-        let end = visible.lastIndex(where: { $0.isNewline })
-        let body = end.map { visible[..<$0] } ?? visible
-        return body.isEmpty ? marker : String(body) + "\n\n" + marker
+        let completeLines = visible.lastIndex(where: { $0.isNewline }).map { visible[..<$0] } ?? visible
+        let hasContent = completeLines.split(whereSeparator: { $0.isNewline }).contains { line in
+            if officeHeadings, line.hasSuffix(" ---"), line.hasPrefix("--- Sheet ") || line.hasPrefix("--- Slide ") {
+                return false
+            }
+            return line.contains { !$0.isWhitespace }
+        }
+        let body = hasContent ? completeLines : visible
+        return String(body) + "\n\n" + marker
     }
 
     private static func readOffice(_ url: URL, kind: DocumentKind, name: String, limits: DocumentLimits,
@@ -268,7 +275,7 @@ extension AttachmentDocumentReader {
             parts = try workbookSheets(in: archive)
             sharedStrings = try archive.parse("xl/sharedStrings.xml", as: .sharedStrings)
         } else {
-            parts = archive.numberedParts(prefix: "ppt/slides/slide").map { ("", $0) }
+            parts = try presentationSlides(in: archive).map { ("", $0) }
             sharedStrings = nil
         }
         guard !parts.isEmpty else { throw AttachmentError.noText(name) }
@@ -304,7 +311,7 @@ extension AttachmentDocumentReader {
 
         guard result.textPages > 0 || marker != nil else { throw AttachmentError.noText(name) }
         if let marker {
-            result.text = markedPreview(result.text, limit: limits.textCharacters, marker: marker)
+            result.text = markedPreview(result.text, limit: limits.textCharacters, marker: marker, officeHeadings: true)
             result.truncated = true
             result.summary = "\(total) (truncated)"
         } else {
@@ -315,19 +322,39 @@ extension AttachmentDocumentReader {
 
     private static func workbookSheets(in archive: OfficeArchive) throws -> [(name: String, path: String)] {
         let sheets = try archive.parse("xl/workbook.xml", as: .workbook)?.sheets ?? []
-        if let relationships = try archive.parse("xl/_rels/workbook.xml.rels", as: .relationships), !sheets.isEmpty {
-            return try sheets.map { sheet in
-                guard let target = relationships.targets[sheet.id] else { throw AttachmentError.unreadable(archive.name) }
-                let path = target.hasPrefix("/") ? String(target.dropFirst()) : "xl/" + target
-                guard path.hasPrefix("xl/worksheets/"), archive.contains(path) else {
-                    throw AttachmentError.unreadable(archive.name)
-                }
-                return (sheet.name, path)
+        if let relationships = try archive.parse("xl/_rels/workbook.xml.rels", as: .worksheetRelationships), !sheets.isEmpty {
+            return try sheets.compactMap { sheet in
+                guard let target = relationships.targets[sheet.id] else { return nil }
+                return (sheet.name, try archive.resolve(target, relativeTo: "xl"))
             }
         }
         return archive.numberedParts(prefix: "xl/worksheets/sheet").enumerated().map { index, path in
             (index < sheets.count ? sheets[index].name : "Sheet \(index + 1)", path)
         }
+    }
+
+    private static func presentationSlides(in archive: OfficeArchive) throws -> [String] {
+        let presentationPath = "ppt/presentation.xml"
+        let relationshipsPath = "ppt/_rels/presentation.xml.rels"
+        guard archive.hasEntry(presentationPath), archive.hasEntry(relationshipsPath) else {
+            return archive.numberedParts(prefix: "ppt/slides/slide")
+        }
+        guard let presentation = try archive.parse(presentationPath, as: .presentation),
+              let relationships = try archive.parse(relationshipsPath, as: .slideRelationships) else {
+            throw AttachmentError.unreadable(archive.name)
+        }
+        return try presentation.slideIDs.map { id in
+            guard let target = relationships.targets[id] else { throw AttachmentError.unreadable(archive.name) }
+            return try archive.resolve(target, relativeTo: "ppt")
+        }
+    }
+}
+
+private func readAttachmentBytes(_ handle: FileHandle, count: Int, name: String) throws -> Data? {
+    do {
+        return try handle.read(upToCount: count)
+    } catch {
+        throw AttachmentError.unreadable(name)
     }
 }
 
@@ -335,34 +362,79 @@ extension AttachmentDocumentReader {
 /// bytes, independently of the uncompressed sizes reported in the archive directory.
 private final class OfficeArchive {
     let name: String
-    private let url: URL
+    private static let globCharacters = CharacterSet(charactersIn: "*?[]\\")
+    private let archivePath: String
+    private let temporaryDirectory: URL?
     private var entries: [String: Int] = [:]
     private var remainingBytes = 128 * 1024 * 1024
 
     init(url: URL, name: String) throws {
-        self.url = url
         self.name = name
         guard let handle = try? FileHandle(forReadingFrom: url) else { throw AttachmentError.unreadable(name) }
         defer { try? handle.close() }
-        let magic = try handle.read(upToCount: 8) ?? Data()
+        let magic = try readAttachmentBytes(handle, count: 8, name: name) ?? Data()
         if magic == Data([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
             throw AttachmentError.locked(name)
         }
         guard magic.starts(with: [0x50, 0x4B, 0x03, 0x04]) else { throw AttachmentError.unreadable(name) }
-        let listing = try unzip(["-Z", "-1", url.path], limit: 4 * 1024 * 1024)
+        // Info-ZIP also expands archive names, but a backslash-escaped archive path is not
+        // reliably unescaped before opening. Use a fixed literal name in a private directory.
+        if url.path.rangeOfCharacter(from: Self.globCharacters) != nil {
+            let directory = FileManager.default.temporaryDirectory.appending(path: "SwarmHub-Office-\(UUID())")
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                        attributes: [.posixPermissions: 0o700])
+            } catch {
+                throw AttachmentError.unreadable(name)
+            }
+            do {
+                try FileManager.default.createSymbolicLink(at: directory.appending(path: "archive.zip"), withDestinationURL: url)
+            } catch {
+                try? FileManager.default.removeItem(at: directory)
+                throw AttachmentError.unreadable(name)
+            }
+            temporaryDirectory = directory
+            archivePath = "./archive.zip"
+        } else {
+            temporaryDirectory = nil
+            archivePath = url.path
+        }
+        let listing = try unzip(["-Z", "-1", archivePath], limit: 4 * 1024 * 1024)
         guard !listing.capped else { throw AttachmentError.unreadable(name) }
         for line in String(decoding: listing.data, as: UTF8.self).split(separator: "\n") {
             entries[String(line), default: 0] += 1
         }
     }
 
-    /// The entry must be unique and literal in Info-ZIP's pattern syntax. Relative path
-    /// components, wildcards, escape characters and control characters are disallowed.
+    deinit {
+        if let temporaryDirectory { try? FileManager.default.removeItem(at: temporaryDirectory) }
+    }
+
+    func hasEntry(_ path: String) -> Bool { entries[path] != nil }
+
+    /// Validate the literal entry name before passing its escaped form to Info-ZIP.
     func contains(_ path: String) -> Bool {
         guard entries[path] == 1, path.utf8.count <= 1024, !path.hasPrefix("-"),
-              path.rangeOfCharacter(from: CharacterSet(charactersIn: "*?[]\\").union(.controlCharacters)) == nil
+              path.rangeOfCharacter(from: .controlCharacters) == nil
         else { return false }
         return path.components(separatedBy: "/").allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+    }
+
+    func resolve(_ target: String, relativeTo directory: String) throws -> String {
+        var components = target.hasPrefix("/") ? [] : [directory]
+        let relative = target.hasPrefix("/") ? target.dropFirst() : target[...]
+        for component in relative.split(separator: "/", omittingEmptySubsequences: false) {
+            switch component {
+            case ".": continue
+            case "..":
+                guard components.popLast() != nil else { throw AttachmentError.unreadable(name) }
+            case "": throw AttachmentError.unreadable(name)
+            default: components.append(String(component))
+            }
+        }
+        let path = components.joined(separator: "/")
+        guard contains(path) else { throw AttachmentError.unreadable(name) }
+        return path
     }
 
     func numberedParts(prefix: String) -> [String] {
@@ -375,11 +447,16 @@ private final class OfficeArchive {
 
     func parse(_ path: String, as part: OfficeXML.Part, budget: Int = 0, sharedStrings: [String] = [],
                sharedStringsCapped: Bool = false) throws -> OfficeXML? {
-        guard entries[path] != nil else { return nil }
+        guard hasEntry(path) else { return nil }
         guard contains(path) else { throw AttachmentError.unreadable(name) }
         let canPreview = part == .worksheet || part == .slide || part == .sharedStrings
         let limit = min(remainingBytes, canPreview ? 32 * 1024 * 1024 : 4 * 1024 * 1024)
-        let xml = try unzip(["-p", url.path, path], limit: limit)
+        var pattern = ""
+        for scalar in path.unicodeScalars {
+            if Self.globCharacters.contains(scalar) { pattern.append("\\") }
+            pattern.unicodeScalars.append(scalar)
+        }
+        let xml = try unzip(["-p", archivePath, pattern], limit: limit)
         remainingBytes -= xml.data.count
 
         // OOXML does not require DTDs. Reject declarations before XMLParser can expand entities.
@@ -409,6 +486,7 @@ private final class OfficeArchive {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
         process.arguments = arguments
+        if let temporaryDirectory { process.currentDirectoryURL = temporaryDirectory }
         process.environment = ["LC_ALL": "en_US.UTF-8"]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe
@@ -425,7 +503,8 @@ private final class OfficeArchive {
             process.waitUntilExit()
         }
         var data = Data()
-        while let chunk = try output.read(upToCount: min(64 * 1024, limit - data.count + 1)), !chunk.isEmpty {
+        while let chunk = try readAttachmentBytes(output, count: min(64 * 1024, limit - data.count + 1), name: name),
+              !chunk.isEmpty {
             try Task.checkCancellation()
             if data.count + chunk.count > limit {
                 data.append(chunk.prefix(limit - data.count))
@@ -440,7 +519,7 @@ private final class OfficeArchive {
 }
 
 private final class OfficeXML: NSObject, XMLParserDelegate {
-    enum Part { case workbook, relationships, sharedStrings, worksheet, slide }
+    enum Part { case workbook, presentation, worksheetRelationships, slideRelationships, sharedStrings, worksheet, slide }
     private let part: Part
     private let sharedStrings: [String]
     private let sharedStringsCapped: Bool
@@ -457,6 +536,7 @@ private final class OfficeXML: NSObject, XMLParserDelegate {
     private var inString = false
 
     private(set) var sheets: [(name: String, id: String)] = []
+    private(set) var slideIDs: [String] = []
     private(set) var targets: [String: String] = [:]
     private(set) var strings: [String] = []
     private(set) var text = ""
@@ -490,9 +570,19 @@ private final class OfficeXML: NSObject, XMLParserDelegate {
                let id = attributes["r:id"] ?? attributes.first(where: { $0.key.hasSuffix(":id") })?.value {
                 sheets.append((name, id))
             }
-        case .relationships:
+        case .presentation:
+            if element == "sldId", parent == "sldIdLst" {
+                guard let id = attributes["r:id"] ?? attributes.first(where: { $0.key.hasSuffix(":id") })?.value else {
+                    invalid = true
+                    parser.abortParsing()
+                    return
+                }
+                slideIDs.append(id)
+            }
+        case .worksheetRelationships, .slideRelationships:
+            let relationshipType = part == .worksheetRelationships ? "/worksheet" : "/slide"
             if element == "Relationship", parent == "Relationships",
-               attributes["TargetMode"] != "External", attributes["Type"]?.hasSuffix("/worksheet") == true,
+               attributes["TargetMode"] != "External", attributes["Type"]?.hasSuffix(relationshipType) == true,
                let id = attributes["Id"], let target = attributes["Target"] {
                 targets[id] = target
             }
@@ -521,6 +611,37 @@ private final class OfficeXML: NSObject, XMLParserDelegate {
         case .slide:
             collectingText = element == "t" && (parent == "r" || parent == "fld")
         }
+    }
+
+    private func rejectDeclaration(_ parser: XMLParser) {
+        invalid = true
+        parser.abortParsing()
+    }
+
+    func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
+        rejectDeclaration(parser)
+    }
+
+    func parser(_ parser: XMLParser, foundExternalEntityDeclarationWithName name: String, publicID: String?, systemID: String?) {
+        rejectDeclaration(parser)
+    }
+
+    func parser(_ parser: XMLParser, foundElementDeclarationWithName name: String, model: String) {
+        rejectDeclaration(parser)
+    }
+
+    func parser(_ parser: XMLParser, foundAttributeDeclarationWithName name: String, forElement element: String,
+                type: String?, defaultValue: String?) {
+        rejectDeclaration(parser)
+    }
+
+    func parser(_ parser: XMLParser, foundNotationDeclarationWithName name: String, publicID: String?, systemID: String?) {
+        rejectDeclaration(parser)
+    }
+
+    func parser(_ parser: XMLParser, foundUnparsedEntityDeclarationWithName name: String, publicID: String?,
+                systemID: String?, notationName: String?) {
+        rejectDeclaration(parser)
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
@@ -601,9 +722,9 @@ private final class OfficeXML: NSObject, XMLParserDelegate {
     }
 
     private func finishRow(_ parser: XMLParser) {
-        let lineBreaks = lastPrintedRow == 0 ? max(0, rowNumber - 1) : rowNumber - lastPrintedRow
+        let lineBreaks = lastPrintedRow == 0 ? min(rowNumber - 1, 2) : min(rowNumber - lastPrintedRow, 3)
         if lineBreaks > 0 {
-            append(String(repeating: "\n", count: min(lineBreaks, remaining + 1)), to: parser)
+            append(String(repeating: "\n", count: lineBreaks), to: parser)
         }
         var previousColumn = 0
         for (index, cell) in cells.sorted(by: { $0.key < $1.key }) {

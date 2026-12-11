@@ -62,12 +62,16 @@ extension ChatAttachment {
 
     var isDocument: Bool {
         guard kind == .text, let document = DocumentKind(mimeType: mimeType) else { return false }
-        return document != .csv || summary != nil
+        return (document != .csv && document != .tsv) || summary != nil
     }
 
     var documentLabel: String? {
         guard isDocument, let document = DocumentKind(mimeType: mimeType) else { return nil }
-        guard let pageCount else { return document.label }
+        guard let pageCount else {
+            // Older extracted TSV attachments were stored with the CSV MIME type.
+            if document == .csv, (name as NSString).pathExtension.lowercased() == "tsv" { return DocumentKind.tsv.label }
+            return document.label
+        }
         let unit = switch document {
         case .xlsx: "sheet"
         case .pptx: "slide"

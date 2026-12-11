@@ -17,7 +17,7 @@ struct OfficeAttachmentTests {
         let url = folder.appending(path: name)
         let zip = Process()
         zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-        zip.arguments = ["-q", url.path] + entries.keys.sorted()
+        zip.arguments = ["-q", "--no-wild", url.path] + entries.keys.sorted()
         zip.currentDirectoryURL = contents
         try zip.run()
         zip.waitUntilExit()
@@ -125,6 +125,76 @@ struct OfficeAttachmentTests {
         #expect(!text.contains("--- Sheet 2"))
     }
 
+    @Test(arguments: ["Budget [2026].xlsx", "report?.xlsx"])
+    func archiveNameIsReadLiterally(name: String) throws {
+        let (folder, _) = try workspace()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let entry = "xl/worksheets/sheet1.xml"
+        let url = try archive([entry: worksheet("<row><c><v>42</v></c></row>")], name: name, in: folder)
+        let decoy = name == "report?.xlsx" ? "report1.xlsx" : "Budget 2.xlsx"
+        _ = try archive([entry: worksheet("<row><c><v>978</v></c></row>")], name: decoy, in: folder)
+        let extraction = try AttachmentDocumentReader.read(url, kind: .xlsx, name: name)
+        #expect(extraction.text == "--- Sheet 1: Sheet 1 ---\n42")
+    }
+
+    @Test func workbookSkipsChartSheetsAndNormalizesWorksheetTargets() throws {
+        let (folder, _) = try workspace()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let name = "mixed.xlsx"
+        let url = try archive([
+            "xl/workbook.xml": """
+                <workbook xmlns:r="\(documentRelationships)"><sheets>
+                <sheet name="Chart" r:id="chart"/>
+                <sheet name="Data" r:id="data"/>
+                <sheet name="Other" r:id="other"/>
+                </sheets></workbook>
+                """,
+            "xl/_rels/workbook.xml.rels": """
+                <Relationships>
+                <Relationship Id="chart" Type="\(documentRelationships)/chartsheet" Target="chartsheets/sheet1.xml"/>
+                <Relationship Id="data" Type="\(documentRelationships)/worksheet" Target="./worksheets/sheet1.xml"/>
+                <Relationship Id="other" Type="\(documentRelationships)/worksheet" Target="../worksheets/sheet[2].xml"/>
+                </Relationships>
+                """,
+            "xl/chartsheets/sheet1.xml": "<chartsheet/>",
+            "xl/worksheets/sheet1.xml": worksheet("<row><c><v>42</v></c></row>"),
+            "worksheets/sheet2.xml": worksheet("<row><c><v>978</v></c></row>"),
+            "worksheets/sheet[2].xml": worksheet("<row><c><v>84</v></c></row>"),
+        ], name: name, in: folder)
+        let extraction = try AttachmentDocumentReader.read(url, kind: .xlsx, name: name)
+        #expect(extraction.pageCount == 2)
+        #expect(extraction.text == "--- Sheet 1: Data ---\n42\n\n--- Sheet 2: Other ---\n84")
+    }
+
+    @Test(arguments: [DocumentKind.xlsx, .csv])
+    func directoriesReportUnreadable(kind: DocumentKind) throws {
+        let (folder, _) = try workspace()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let name = "directory.\(kind.rawValue)"
+        let url = folder.appending(path: name)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        #expect(throws: AttachmentError.unreadable(name)) {
+            try AttachmentDocumentReader.read(url, kind: kind, name: name)
+        }
+    }
+
+    @Test func sparseWorksheetPreservesDistantRowsWithinThePreviewBudget() throws {
+        let (folder, _) = try workspace()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let name = "sparse.xlsx"
+        let url = try archive([
+            "xl/worksheets/sheet1.xml": worksheet("""
+                <row r="100000"><c r="A100000"><v>42</v></c></row>
+                <row r="200000"><c r="A200000"><v>84</v></c></row>
+                """),
+        ], name: name, in: folder)
+        var limits = DocumentLimits.standard
+        limits.textCharacters = 80
+        let extraction = try AttachmentDocumentReader.read(url, kind: .xlsx, name: name, limits: limits)
+        #expect(!extraction.truncated)
+        #expect(extraction.text == "--- Sheet 1: Sheet 1 ---\n\n\n42\n\n\n84")
+    }
+
     @Test func workbookReadCanBeCancelledBetweenSheets() async throws {
         let (folder, encoder) = try workspace()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -186,6 +256,54 @@ struct OfficeAttachmentTests {
         #expect(capped.extraction?.text.hasSuffix("[truncated: text limit reached]") == true)
     }
 
+    @Test func presentationUsesDeclaredSlideOrderAndOmitsUnlistedParts() throws {
+        let (folder, _) = try workspace()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let name = "reordered.pptx"
+        let url = try archive([
+            "ppt/presentation.xml": """
+                <p:presentation xmlns:p="urn:p" xmlns:r="\(documentRelationships)"><p:sldIdLst>
+                <p:sldId id="256" r:id="last"/><p:sldId id="257" r:id="first"/>
+                </p:sldIdLst></p:presentation>
+                """,
+            "ppt/_rels/presentation.xml.rels": """
+                <Relationships xmlns="\(packageRelationships)">
+                <Relationship Id="first" Type="\(documentRelationships)/slide" Target="slides/slide2.xml"/>
+                <Relationship Id="last" Type="\(documentRelationships)/slide" Target="./slides/slide10.xml"/>
+                </Relationships>
+                """,
+            "ppt/slides/slide2.xml": "<sld><r><t>Second</t></r></sld>",
+            "ppt/slides/slide3.xml": "<sld><r><t>Unlisted</t></r></sld>",
+            "ppt/slides/slide10.xml": "<sld><r><t>First</t></r></sld>",
+        ], name: name, in: folder)
+        let extraction = try AttachmentDocumentReader.read(url, kind: .pptx, name: name)
+        #expect(extraction.pageCount == 2)
+        #expect(extraction.text == "--- Slide 1 ---\nFirst\n\n--- Slide 2 ---\nSecond")
+    }
+
+    @Test func truncatedPreviewKeepsContentAfterTheOnlyVisibleNewline() throws {
+        let (folder, _) = try workspace()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let marker = "\n\n[truncated: text limit reached]"
+        let longLine = String(repeating: "A", count: 100)
+        let name = "long-slide.pptx"
+        let url = try archive([
+            "ppt/slides/slide1.xml": "<sld><p><r><t>\(longLine)</t></r></p></sld>",
+        ], name: name, in: folder)
+        let heading = "--- Slide 1 ---\n"
+        var limits = DocumentLimits.standard
+        limits.textCharacters = heading.count + 8 + marker.count
+        let slide = try AttachmentDocumentReader.read(url, kind: .pptx, name: name, limits: limits)
+        #expect(slide.truncated)
+        #expect(slide.text == heading + String(longLine.prefix(8)) + marker)
+
+        let csv = folder.appending(path: "long-row.csv")
+        try Data(("\n" + longLine).utf8).write(to: csv)
+        let delimited = try AttachmentDocumentReader.read(csv, kind: .csv, name: csv.lastPathComponent, limits: limits)
+        #expect(delimited.truncated)
+        #expect(delimited.text == String(("\n" + longLine).prefix(limits.textCharacters - marker.count)) + marker)
+    }
+
     @Test(arguments: ["utf8.csv", "utf16.tsv", "latin1.csv"])
     func largeDelimitedTextDecodesAndTruncatesAtLineBoundaries(name: String) async throws {
         let (folder, encoder) = try workspace()
@@ -201,15 +319,25 @@ struct OfficeAttachmentTests {
         let (items, details) = try await encoder.prepareAllDetailed(fileURL: url)
         let item = try #require(items.first)
         let text = try #require(item.text)
-        #expect(details?.kind == .csv && details?.truncated == true)
-        #expect(item.mimeType == "text/csv" && item.isDocument)
+        let kind: DocumentKind = name.hasSuffix(".tsv") ? .tsv : .csv
+        #expect(details?.kind == kind && details?.truncated == true)
+        #expect(item.mimeType == (kind == .tsv ? "text/tab-separated-values" : "text/csv") && item.isDocument)
+        #expect(item.documentLabel == (kind == .tsv ? "TSV" : "CSV"))
         #expect(item.summary == "\(url.pathExtension.uppercased()): text extracted (truncated)")
         #expect(text.hasPrefix(line))
         #expect(text.count <= DocumentLimits.standard.textCharacters)
         #expect(text.hasSuffix("café\(delimiter)price\n\n[truncated: text limit reached]"))
     }
 
-    @Test func archiveRejectsWildcardRelationshipsAndDTD() async throws {
+    @Test func legacyAndPlainTextTSVAttachmentsDisplayAppropriately() {
+        let legacy = ChatAttachment(id: UUID(), kind: .text, name: "legacy.TSV", mimeType: "text/csv", byteCount: 400_000,
+                                    summary: "TSV: text extracted (truncated)")
+        let plain = ChatAttachment(id: UUID(), kind: .text, name: "small.tsv", mimeType: "text/tab-separated-values", byteCount: 5)
+        #expect(legacy.isDocument && legacy.documentLabel == "TSV")
+        #expect(!plain.isDocument && plain.documentLabel == nil)
+    }
+
+    @Test func archiveRejectsWildcardRelationships() async throws {
         let (folder, encoder) = try workspace()
         defer { try? FileManager.default.removeItem(at: folder) }
         let url = try archive([
@@ -218,9 +346,25 @@ struct OfficeAttachmentTests {
             "xl/worksheets/sheet1.xml": worksheet("<row><c><v>978</v></c></row>"),
         ], name: "wildcard.xlsx", in: folder)
         await #expect(throws: AttachmentError.unreadable("wildcard.xlsx")) { try await encoder.prepareAll(fileURL: url) }
-        let entity = try archive([
-            "ppt/slides/slide1.xml": "<!DOCTYPE sld [<!ENTITY test SYSTEM 'file:///etc/passwd'>]><sld><r><t>&test;</t></r></sld>",
-        ], name: "entity.pptx", in: folder)
-        await #expect(throws: AttachmentError.unreadable("entity.pptx")) { try await encoder.prepareAll(fileURL: entity) }
+    }
+
+    @Test(arguments: [
+        "<!ENTITY test 'replacement'>",
+        "<!ENTITY test SYSTEM 'file:///nonexistent'>",
+        "<!ELEMENT sld ANY>",
+        "<!ATTLIST sld type CDATA #IMPLIED>",
+        "<!NOTATION image SYSTEM 'image/png'>",
+        "<!NOTATION image SYSTEM 'image/png'><!ENTITY test SYSTEM 'example.png' NDATA image>",
+    ])
+    func officeXMLRejectsDTDDeclarations(declaration: String) throws {
+        let (folder, _) = try workspace()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let name = "declaration.pptx"
+        let url = try archive([
+            "ppt/slides/slide1.xml": "<!DOCTYPE sld [\(declaration)]><sld><r><t>Slide</t></r></sld>",
+        ], name: name, in: folder)
+        #expect(throws: AttachmentError.unreadable(name)) {
+            try AttachmentDocumentReader.read(url, kind: .pptx, name: name)
+        }
     }
 }
