@@ -125,7 +125,7 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
       report({event: "error", detail: "The screen could not be opened."});
       return;
     }
-    // Keep the local pointer visible, including when noVNC copies it to the drag overlay.
+    // Keep the local pointer visible, throughout the session.
     const useLocalCursor = () => { current._canvas.style.cursor = "default"; };
     current._cursor.clear = current._cursor.change = useLocalCursor;
     useLocalCursor();
@@ -168,7 +168,6 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
 
   function updateVisibility() {
     const paused = isPaused || document.hidden;
-    if (paused) releaseStuckCapture();
     rfb?.setUpdatesPaused(paused);
     if (!paused) refit();
   }
@@ -236,28 +235,10 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
     return true;
   }
 
-  function releaseStuckCapture() {
-    const capture = document.getElementById("noVNC_mouse_capture_elem");
-    if (!capture || capture.style.display === "none") return false;
-    capture.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, buttons: 0 }));
-    return true;
-  }
-
-  window.addEventListener("blur", releaseStuckCapture);
   document.addEventListener("visibilitychange", updateVisibility);
-  window.addEventListener("mousedown", (e) => {
-    if (!e.target || e.target.id !== "noVNC_mouse_capture_elem") return;
-    if (!releaseStuckCapture() || !rfb || rfb.viewOnly || !rfb._canvas) return;
-    e.stopImmediatePropagation();
-    e.preventDefault();
-    rfb._canvas.dispatchEvent(new MouseEvent("mousedown", e));
-  }, { capture: true });
 
   screen.addEventListener("pointerdown", (e) => {
     if (!rfb || rfb.viewOnly) return;
-    if (rfb._canvas && document.activeElement !== rfb._canvas) {
-      try { rfb.focus({ preventScroll: true }); } catch (_) {}
-    }
     const ring = document.createElement("span");
     ring.className = e.button === 2 ? "click-ripple right" : "click-ripple";
     ring.style.setProperty("--x", `${e.clientX}px`);

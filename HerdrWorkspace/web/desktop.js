@@ -129,7 +129,7 @@
       const url = new URL(path,location.origin);
       url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
       const rfb = stream = new RFB(screen,url.href,{shared:true});
-      // Keep the local pointer visible, including when noVNC copies it to the drag overlay.
+      // Keep the local pointer visible, throughout the session.
       const useLocalCursor = () => { rfb._canvas.style.cursor = "default"; };
       rfb._cursor.clear = rfb._cursor.change = useLocalCursor;
       useLocalCursor();

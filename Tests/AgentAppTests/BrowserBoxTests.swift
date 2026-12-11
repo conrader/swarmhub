@@ -430,14 +430,13 @@ private func closedLoopbackPort() -> Int? {
     #expect(!script.contains("-SendCutText=0"))
 }
 
-@Test func viewerWiresClipboardAndStuckCaptureRecovery() throws {
+@Test func viewerWiresClipboardAndVisibilityUpdates() throws {
     let page = try String(contentsOf: repoRoot.appending(path: "Resources/BrowserBox/viewer.html"), encoding: .utf8)
     #expect(page.contains("current.addEventListener(\"clipboard\""))
     #expect(page.contains("rfb.clipboardPasteFrom(capped)"))
     #expect(page.contains("sendCtrlShortcut"))
     #expect(page.contains("pasteAndTrigger"))
-    #expect(page.contains("noVNC_mouse_capture_elem"))
-    #expect(page.contains("releaseStuckCapture"))
+    #expect(page.contains("document.addEventListener(\"visibilitychange\", updateVisibility)"))
 }
 
 @MainActor @Test func viewerClipboardBridgeSyncsBothWaysAndDeduplicates() {
@@ -574,63 +573,13 @@ private func closedLoopbackPort() -> Int? {
     #expect(!viewer.webView.mouseDownCanMoveWindow)
 }
 
-@MainActor @Test func stationaryClickInViewerDispatchesMouseDownAndUpWithoutPriorMove() async throws {
-    _ = NSApplication.shared
-    let viewer = BrowserBoxViewer()
-    let readyExpectation = LockBox(false)
-    let listener = try #require(closedLoopbackPort())
-    viewer.show(path: goodTicket, control: false, connection: URL(string: "http://127.0.0.1:\(listener)")!)
-    let deadline = Date().addingTimeInterval(10)
-    while Date() < deadline {
-        let loaded = try? await viewer.webView.evaluateJavaScript("typeof window.swarmBox === 'object'") as? Bool
-        if loaded == true { readyExpectation.withLock { $0 = true }; break }
-        try await Task.sleep(for: .milliseconds(50))
-    }
-    #expect(readyExpectation.withLock { $0 })
-
-    // Simulate a dangling capture overlay (e.g. missed mouseup) and verify a stationary mousedown directly on
-    // #noVNC_mouse_capture_elem (without a prior window blur) recovers and forwards mousedown to the canvas.
-    let result = try await viewer.webView.evaluateJavaScript("""
-    (() => {
-      window.RFB = function(target) {
-        const canvas = document.createElement('canvas');
-        canvas.width = 400; canvas.height = 300;
-        target.appendChild(canvas);
-        this._canvas = canvas;
-        this._cursor = {};
-        this.viewOnly = false;
-        this._display = { pending: () => false, flip() {} };
-        this.setUpdatesPaused = () => {};
-        this.addEventListener = () => {};
-        this.disconnect = () => {};
-      };
-      window.swarmBox.connect('/desktop/session/' + 'A'.repeat(43), true);
-      const canvas = document.querySelector('#screen canvas');
-      const proxy = document.createElement('div');
-      proxy.id = 'noVNC_mouse_capture_elem';
-      proxy.style.cssText = 'position:fixed;inset:0;z-index:10000;';
-      let released = false, proxyDownCount = 0;
-      proxy.addEventListener('mouseup', () => { released = true; proxy.style.display = 'none'; });
-      proxy.addEventListener('mousedown', () => { proxyDownCount++; });
-      document.body.appendChild(proxy);
-      let downCount = 0, upCount = 0;
-      canvas.addEventListener('mousedown', () => downCount++);
-      canvas.addEventListener('mouseup', () => upCount++);
-      proxy.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, buttons: 1, clientX: 50, clientY: 50 }));
-      canvas.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, buttons: 0, clientX: 50, clientY: 50 }));
-      return { released, proxyDownCount, downCount, upCount };
-    })()
-    """) as? [String: Any]
-    #expect(result?["released"] as? Bool == true)
-    #expect(result?["proxyDownCount"] as? Int == 0)
-    #expect(result?["downCount"] as? Int == 1)
-    #expect(result?["upCount"] as? Int == 1)
-}
-
 @MainActor @Test func viewerKeepsNativeBrowserBoxCursorAndSendsClicksAndDragsThroughNoVNC() async throws {
     _ = NSApplication.shared
     let viewer = BrowserBoxViewer()
-    viewer.webView.frame = NSRect(x: 0, y: 0, width: 400, height: 300)
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+    window.contentView = viewer.webView
+    defer { window.orderOut(nil) }
     // The empty ticket loads the app's page without opening a screen connection.
     viewer.show(path: "", control: false, connection: URL(string: "http://127.0.0.1:9")!)
     let deadline = Date().addingTimeInterval(10)
@@ -695,14 +644,14 @@ private func closedLoopbackPort() -> Int? {
       const watch = open(false);
       const watchingCursors = cursorStates(watch);
       mouse(watch, 'mousedown', 1, 50);
-      const watchingCapture = document.captureElement !== null;
+      const watchingCapture = rfb._mouseCaptured;
       window.swarmBox.disconnect();
       const canvas = open(true);
       const controllingCursors = cursorStates(canvas);
       mouse(canvas, 'mousedown', 1, 50);
       // A stationary release can land on the canvas before hit testing the new overlay.
       mouse(canvas, 'mouseup', 0, 50);
-      const stationaryCapture = document.captureElement !== null;
+      const stationaryCapture = rfb._mouseCaptured;
       const click = packets.splice(0);
       // The next press should hit the canvas without recovery moving the remote pointer.
       mouse(document.elementFromPoint(50, 30), 'mousedown', 1, 50);
@@ -710,21 +659,47 @@ private func closedLoopbackPort() -> Int? {
       const nextClick = packets.splice(0);
 
       mouse(canvas, 'mousedown', 1, 50);
-      const proxy = document.getElementById('noVNC_mouse_capture_elem');
-      const capturedCursor = getComputedStyle(proxy).cursor;
+      const capturedTarget = document.elementFromPoint(60, 30) === canvas;
       const draggingCursors = cursorStates(canvas);
-      mouse(proxy, 'mousemove', 1, 60);
-      mouse(proxy, 'mousemove', 1, 70);
-      mouse(proxy, 'mouseup', 0, 70);
+      rfb._mouseLastMoveTime = 0;
+      mouse(document.elementFromPoint(60, 30), 'mousemove', 1, 60);
+      // Leave one move queued, then release at a different coordinate.
+      rfb._mouseLastMoveTime = Date.now();
+      mouse(document.elementFromPoint(70, 30), 'mousemove', 1, 70);
+      mouse(canvas, 'mouseup', 0, 75);
       const drag = packets.splice(0);
+
+      mouse(canvas, 'mousedown', 1, 50);
+      const outside = document.elementFromPoint(250, 30);
+      rfb._mouseLastMoveTime = 0;
+      mouse(outside, 'mousemove', 1, 250);
+      mouse(outside, 'mouseup', 0, 250);
+      const outsideDrag = packets.splice(0);
+
+      mouse(canvas, 'mousedown', 1, 50);
+      rfb._mouseLastMoveTime = 0;
+      mouse(canvas, 'mousemove', 1, 60);
+      window.dispatchEvent(new Event('blur'));
+      const cancelledDrag = packets.splice(0);
+
+      mouse(canvas, 'mousedown', 1, 50);
+      window.swarmBox.pause(true);
+      const pausedDrag = packets.splice(0);
+      window.swarmBox.pause(false);
+
+      mouse(canvas, 'mousedown', 1, 50);
+      mouse(canvas, 'mousedown', 1, 55);
+      mouse(canvas, 'mouseup', 0, 55);
+      const recoveredDrag = packets.splice(0);
 
       mouse(canvas, 'mousedown', 1, 50);
       const beforeWatching = packets.splice(0);
       rfb.viewOnly = true;
       // Press right while watching, then release the previously forwarded left button.
       mouse(canvas, 'mousedown', 3, 50);
-      mouse(proxy, 'mouseup', 2, 50);
-      const releasedWhileWatchingCapture = document.captureElement !== null;
+      mouse(canvas, 'mouseup', 2, 50);
+      mouse(canvas, 'mouseup', 0, 50);
+      const releasedWhileWatchingCapture = rfb._mouseCaptured;
       const whileWatching = packets.splice(0);
       rfb.viewOnly = false;
       mouse(canvas, 'mousemove', 2, 55);
@@ -733,11 +708,14 @@ private func closedLoopbackPort() -> Int? {
 
       mouse(canvas, 'mousedown', 1, 50);
       window.swarmBox.disconnect();
+      packets.length = 0;
+      window.browserBoxDragFixture = { open, packets };
       return {
         watchingCapture, stationaryCapture, releasedWhileWatchingCapture,
-        disconnectedCapture: document.captureElement !== null,
+        disconnectedCapture: rfb._mouseCaptured,
         click, nextClick, drag, beforeWatching, whileWatching, afterWatching,
-        watchingCursors, controllingCursors, capturedCursor, draggingCursors
+        watchingCursors, controllingCursors, capturedTarget, draggingCursors,
+        outsideDrag, cancelledDrag, pausedDrag, recoveredDrag
       };
     })()
     """) as? [String: Any])
@@ -745,17 +723,45 @@ private func closedLoopbackPort() -> Int? {
     #expect(result["watchingCursors"] as? [String] == nativeCursors)
     #expect(result["controllingCursors"] as? [String] == nativeCursors)
     #expect(result["draggingCursors"] as? [String] == nativeCursors)
-    #expect(result["capturedCursor"] as? String == "default")
+    #expect(result["capturedTarget"] as? Bool == true)
     #expect(result["watchingCapture"] as? Bool == false)
     #expect(result["stationaryCapture"] as? Bool == false)
     #expect(result["disconnectedCapture"] as? Bool == false)
     #expect(result["click"] as? [[Int]] == [[1, 60, 40], [0, 60, 40]])
     #expect(result["nextClick"] as? [[Int]] == [[1, 60, 40], [0, 60, 40]])
-    #expect(result["drag"] as? [[Int]] == [[1, 60, 40], [1, 80, 40], [1, 100, 40], [0, 100, 40]])
+    #expect(result["drag"] as? [[Int]] == [[1, 60, 40], [1, 80, 40], [1, 100, 40], [0, 110, 40]])
+    #expect(result["outsideDrag"] as? [[Int]] == [[1, 60, 40], [1, 398, 40], [0, 398, 40]])
+    #expect(result["cancelledDrag"] as? [[Int]] == [[1, 60, 40], [1, 80, 40], [0, 80, 40]])
+    #expect(result["pausedDrag"] as? [[Int]] == [[1, 60, 40], [0, 60, 40]])
+    #expect(result["recoveredDrag"] as? [[Int]] == [[1, 60, 40], [0, 60, 40], [1, 70, 40], [0, 70, 40]])
     #expect(result["beforeWatching"] as? [[Int]] == [[1, 60, 40]])
     #expect(result["whileWatching"] as? [[Int]] == [])
     #expect(result["releasedWhileWatchingCapture"] as? Bool == false)
     #expect(result["afterWatching"] as? [[Int]] == [[0, 70, 40]])
+
+    // Let AppKit and WebKit deliver the drag to the same canvas through the native input pipeline.
+    window.makeKeyAndOrderFront(nil)
+    _ = try await viewer.webView.evaluateJavaScript("window.browserBoxDragFixture.open(true); null")
+    for (index, type, x) in [(0, NSEvent.EventType.leftMouseDown, 50.0),
+                             (1, .leftMouseDragged, 60.0),
+                             (2, .leftMouseDragged, 70.0),
+                             (3, .leftMouseUp, 75.0)] {
+        let event = try #require(NSEvent.mouseEvent(
+            with: type, location: CGPoint(x: x, y: 270), modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: index, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1
+        ))
+        window.sendEvent(event)
+        // WebKit dispatches native events out of process. Wait for this event's packet before sending the next.
+        _ = try await viewer.webView.callAsyncJavaScript("""
+        const deadline = performance.now() + 2000;
+        while (window.browserBoxDragFixture.packets.length <= index && performance.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        """, arguments: ["index": index], contentWorld: .page)
+    }
+    let nativeDrag = try await viewer.webView.evaluateJavaScript("window.browserBoxDragFixture.packets")
+    #expect(nativeDrag as? [[Int]] == [[1, 60, 40], [1, 80, 40], [1, 100, 40], [0, 110, 40]])
 }
 
 // MARK: Passkeys & 2FA client models

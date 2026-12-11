@@ -380,86 +380,6 @@ function stopEvent(e2) {
   e2.stopPropagation();
   e2.preventDefault();
 }
-var _captureRecursion = false;
-var _elementForUnflushedEvents = null;
-document.captureElement = null;
-function _captureProxy(e2) {
-  if (_captureRecursion) return;
-  // A stationary release can still target the canvas. Let it handle the
-  // original event, but end capture before its handler stops propagation.
-  if (e2.type === "mouseup" && e2.target === document.captureElement) {
-    releaseCapture();
-    return;
-  }
-  const newEv = new e2.constructor(e2.type, e2);
-  _captureRecursion = true;
-  if (document.captureElement) {
-    document.captureElement.dispatchEvent(newEv);
-  } else {
-    _elementForUnflushedEvents.dispatchEvent(newEv);
-  }
-  _captureRecursion = false;
-  e2.stopPropagation();
-  if (newEv.defaultPrevented) {
-    e2.preventDefault();
-  }
-  if (e2.type === "mouseup") {
-    releaseCapture();
-  }
-}
-function _capturedElemChanged() {
-  const proxyElem = document.getElementById("noVNC_mouse_capture_elem");
-  proxyElem.style.cursor = window.getComputedStyle(document.captureElement).cursor;
-}
-var _captureObserver = new MutationObserver(_capturedElemChanged);
-function setCapture(target) {
-  if (target.setCapture) {
-    target.setCapture();
-    document.captureElement = target;
-  } else {
-    releaseCapture();
-    let proxyElem = document.getElementById("noVNC_mouse_capture_elem");
-    if (proxyElem === null) {
-      proxyElem = document.createElement("div");
-      proxyElem.id = "noVNC_mouse_capture_elem";
-      proxyElem.style.position = "fixed";
-      proxyElem.style.top = "0px";
-      proxyElem.style.left = "0px";
-      proxyElem.style.width = "100%";
-      proxyElem.style.height = "100%";
-      proxyElem.style.zIndex = 1e4;
-      proxyElem.style.display = "none";
-      document.body.appendChild(proxyElem);
-      proxyElem.addEventListener("contextmenu", _captureProxy);
-      proxyElem.addEventListener("mousemove", _captureProxy);
-      proxyElem.addEventListener("mouseup", _captureProxy);
-    }
-    document.captureElement = target;
-    _captureObserver.observe(target, { attributes: true });
-    _capturedElemChanged();
-    proxyElem.style.display = "";
-    window.addEventListener("mousemove", _captureProxy);
-    window.addEventListener("mouseup", _captureProxy, true);
-  }
-}
-function releaseCapture() {
-  if (document.releaseCapture) {
-    document.releaseCapture();
-    document.captureElement = null;
-  } else {
-    if (!document.captureElement) {
-      return;
-    }
-    _elementForUnflushedEvents = document.captureElement;
-    document.captureElement = null;
-    _captureObserver.disconnect();
-    const proxyElem = document.getElementById("noVNC_mouse_capture_elem");
-    proxyElem.style.display = "none";
-    window.removeEventListener("mousemove", _captureProxy);
-    window.removeEventListener("mouseup", _captureProxy, true);
-  }
-}
-
 // noVNC-1.6.0/core/util/eventtarget.js
 var EventTargetMixin = class {
   constructor() {
@@ -11480,6 +11400,7 @@ var RFB = class _RFB extends EventTargetMixin {
     };
     this._mousePos = {};
     this._mouseButtonMask = 0;
+    this._mouseCaptured = false;
     this._mouseLastMoveTime = 0;
     this._viewportDragging = false;
     this._viewportDragPos = {};
@@ -11494,6 +11415,8 @@ var RFB = class _RFB extends EventTargetMixin {
       focusCanvas: this._focusCanvas.bind(this),
       handleResize: this._handleResize.bind(this),
       handleMouse: this._handleMouse.bind(this),
+      handleCapturedMouse: this._handleCapturedMouse.bind(this),
+      cancelMouseCapture: this._cancelMouseCapture.bind(this),
       handleWheel: this._handleWheel.bind(this),
       handleGesture: this._handleGesture.bind(this),
       handleRSAAESCredentialsRequired: this._handleRSAAESCredentialsRequired.bind(this),
@@ -11812,9 +11735,7 @@ var RFB = class _RFB extends EventTargetMixin {
   }
   _disconnect() {
     Debug(">> RFB.disconnect");
-    if (document.captureElement === this._canvas) {
-      releaseCapture();
-    }
+    this._stopMouseCapture();
     this._cursor.detach();
     this._canvas.removeEventListener("gesturestart", this._eventHandlers.handleGesture);
     this._canvas.removeEventListener("gesturemove", this._eventHandlers.handleGesture);
@@ -11934,6 +11855,7 @@ var RFB = class _RFB extends EventTargetMixin {
     _RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
   }
   setUpdatesPaused(paused) {
+    if (paused) this._cancelMouseCapture();
     if (this._updatesPaused === paused) return;
     this._updatesPaused = paused;
     if (this._rfbConnectionState !== "connected") return;
@@ -12209,6 +12131,35 @@ var RFB = class _RFB extends EventTargetMixin {
     }
     return bmask;
   }
+  _startMouseCapture() {
+    if (this._mouseCaptured) return;
+    this._mouseCaptured = true;
+    // Keep the canvas under the pointer. An overlay changes the browser's
+    // drag hit target immediately after mousedown.
+    window.addEventListener("mousemove", this._eventHandlers.handleCapturedMouse, true);
+    window.addEventListener("mouseup", this._eventHandlers.handleCapturedMouse, true);
+    window.addEventListener("blur", this._eventHandlers.cancelMouseCapture);
+  }
+  _stopMouseCapture() {
+    if (!this._mouseCaptured) return;
+    this._mouseCaptured = false;
+    window.removeEventListener("mousemove", this._eventHandlers.handleCapturedMouse, true);
+    window.removeEventListener("mouseup", this._eventHandlers.handleCapturedMouse, true);
+    window.removeEventListener("blur", this._eventHandlers.cancelMouseCapture);
+  }
+  _handleCapturedMouse(ev) {
+    // Events hitting the canvas reach its normal handler. Handle events
+    // outside it in the capture phase before another element can consume them.
+    if (ev.target !== this._canvas) this._handleMouse(ev);
+  }
+  _cancelMouseCapture() {
+    if (!this._mouseCaptured) return;
+    this._stopMouseCapture();
+    this._viewportDragging = false;
+    if (this._mouseButtonMask) {
+      this._handleMouseButton(this._mousePos.x, this._mousePos.y, 0);
+    }
+  }
   _handleMouse(ev) {
     if (ev.type === "click") {
       if (ev.target !== this._canvas) {
@@ -12220,20 +12171,25 @@ var RFB = class _RFB extends EventTargetMixin {
     if (ev.type === "click" || ev.type === "contextmenu" || this._rfbConnectionState !== "connected") {
       return;
     }
+    const down = ev.type === "mousedown";
+    const up = ev.type === "mouseup";
+    let bmask = _RFB._convertButtonMask(ev.buttons);
+    // AppKit-delivered WebKit events can have an empty buttons snapshot even
+    // when mousedown identifies a pressed button. Use the transition itself.
+    const changed = _RFB._convertButtonMask([1, 4, 2, 8, 16][ev.button]);
+    if (down) bmask |= changed;
+    if (up) {
+      bmask &= ~changed;
+      if (!bmask) this._stopMouseCapture();
+    }
     if (this._viewOnly && !this.dragViewport) {
-      if (ev.type === "mouseup") {
+      if (up) {
         // Clear released buttons without adopting presses made while watching.
-        this._mouseButtonMask &= _RFB._convertButtonMask(ev.buttons);
+        this._mouseButtonMask &= bmask;
       }
       return;
     }
-    let pos = clientToElement(
-      ev.clientX,
-      ev.clientY,
-      this._canvas
-    );
-    let bmask = _RFB._convertButtonMask(ev.buttons);
-    let down = ev.type == "mousedown";
+    const pos = clientToElement(ev.clientX, ev.clientY, this._canvas);
     switch (ev.type) {
       case "mousedown":
       case "mouseup":
@@ -12255,7 +12211,15 @@ var RFB = class _RFB extends EventTargetMixin {
           }
         }
         if (down) {
-          setCapture(this._canvas);
+          if (this._mouseCaptured) {
+            // A new press can follow a missed release. Keep any other buttons
+            // that are still held and release the old press before resending it.
+            const held = this._mouseButtonMask & bmask & ~changed;
+            if (held !== this._mouseButtonMask) {
+              this._handleMouseButton(this._mousePos.x, this._mousePos.y, held);
+            }
+          }
+          this._startMouseCapture();
         }
         this._handleMouseButton(pos.x, pos.y, bmask);
         break;
@@ -12275,7 +12239,10 @@ var RFB = class _RFB extends EventTargetMixin {
     }
   }
   _handleMouseButton(x, y, bmask) {
-    this._flushMouseMoveTimer(x, y);
+    // Send the last queued drag position with the old button mask before
+    // sending the button transition at the event's own coordinates.
+    this._flushMouseMoveTimer(this._mousePos.x, this._mousePos.y);
+    this._mousePos = { x, y };
     this._mouseButtonMask = bmask;
     this._sendMouse(x, y, this._mouseButtonMask);
   }
