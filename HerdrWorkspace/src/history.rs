@@ -29,6 +29,17 @@ struct Store {
     note_vectors: crate::project_notes::VectorCache,
 }
 
+pub(crate) struct MessageReceipt {
+    pub task_id: i64,
+    pub queued: bool,
+    pub priority: Option<&'static str>,
+}
+
+pub(crate) enum MessageAdmission {
+    New(i64, Option<String>),
+    Existing(MessageReceipt),
+}
+
 /// How often `watch_changes` looks at the journal while an event stream is open.
 const WATCH_EVERY: Duration = Duration::from_millis(200);
 
@@ -458,7 +469,32 @@ impl History {
     ) -> Result<(i64, Option<String>), StoreError> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Ok(Self::insert_task(tx, core_id, agent, task, quote, allow_thread_answer, files, "system")?)
+        Ok(Self::insert_task(tx, core_id, agent, task, quote, allow_thread_answer, files, "system", None)?)
+    }
+
+    pub(crate) fn message_receipt(
+        db: &Connection, core: &str, address: &str, created: u64, message_id: &str,
+    ) -> rusqlite::Result<Option<MessageReceipt>> {
+        db.query_row(
+            "SELECT j.id, j.client_message_warm_queued,
+                    EXISTS(SELECT 1 FROM person_pending p WHERE p.task=j.id)
+             FROM journal j WHERE j.core_id=?1 AND j.address=?2 AND j.created_ms=?3
+               AND j.client_message_id=?4 AND j.kind='task'",
+            params![core, address, created, message_id],
+            |row| {
+                let person: bool = row.get(2)?;
+                Ok(MessageReceipt {
+                    task_id: row.get(0)?,
+                    queued: person || row.get::<_, bool>(1)?,
+                    priority: person.then_some("person"),
+                })
+            },
+        ).optional()
+    }
+
+    pub(crate) fn mark_warm_message_queued(&self, task: i64) -> Result<(), StoreError> {
+        self.db()?.execute("UPDATE journal SET client_message_warm_queued=1 WHERE id=?1", [task])?;
+        Ok(())
     }
 
     /// The direct-message route has already staged its files. Only a refused BEGIN IMMEDIATE
@@ -471,7 +507,8 @@ impl History {
         quote: Option<&ReplyQuote>,
         allow_thread_answer: bool,
         files: &[crate::groups::Upload],
-    ) -> rusqlite::Result<Option<(i64, Option<String>)>> {
+        client_message_id: Option<&str>,
+    ) -> rusqlite::Result<Option<MessageAdmission>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut db = match connect(self.file(), Duration::ZERO) {
             // Connection setup can itself need the schema lock. No transaction has started.
@@ -488,7 +525,19 @@ impl History {
                 }
             }
             match db.transaction_with_behavior(TransactionBehavior::Immediate) {
-                Ok(tx) => return Self::insert_task(tx, core_id, agent, task, quote, allow_thread_answer, files, "user").map(Some),
+                Ok(tx) => {
+                    // BEGIN IMMEDIATE serializes the lookup with all other writes.
+                    // Another request that committed since the early HTTP check wins here.
+                    if let Some(key) = client_message_id
+                        && let Some(receipt) = Self::message_receipt(&tx, core_id, &agent.address, agent.created_ms, key)?
+                    {
+                        return Ok(Some(MessageAdmission::Existing(receipt)));
+                    }
+                    let (id, token) = Self::insert_task(
+                        tx, core_id, agent, task, quote, allow_thread_answer, files, "user", client_message_id,
+                    )?;
+                    return Ok(Some(MessageAdmission::New(id, token)));
+                }
                 Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => continue,
                 Err(error) => return Err(error),
             }
@@ -505,14 +554,15 @@ impl History {
         allow_thread_answer: bool,
         files: &[crate::groups::Upload],
         origin: &str,
+        client_message_id: Option<&str>,
     ) -> rusqlite::Result<(i64, Option<String>)> {
         // The first message to an agent that was started ahead of it is that agent's launch row (`warm`).
         if quote.is_none()
             && let Some(id) = crate::warm::take_first_task(&tx, core_id, agent, task, now())?
         {
             tx.execute(
-                "UPDATE journal SET task_origin=?2 WHERE id=?1",
-                params![id, origin],
+                "UPDATE journal SET task_origin=?2,client_message_id=?3 WHERE id=?1",
+                params![id, origin, client_message_id],
             )?;
             for file in files {
                 tx.execute(
@@ -524,9 +574,9 @@ impl History {
             return Ok((id, None));
         }
         let (id,token) = tx.query_row(
-            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms, in_reply_to, reply_excerpt, thread_reply_token, task_origin)
+            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms, in_reply_to, reply_excerpt, thread_reply_token, task_origin, client_message_id)
              VALUES (?1, ?2, ?3, ?4, 'task', 'pending', ?5, ?6, ?7, ?8,
-                    CASE WHEN ?9 THEN lower(hex(randomblob(16))) END, ?10) RETURNING id,thread_reply_token",
+                    CASE WHEN ?9 THEN lower(hex(randomblob(16))) END, ?10, ?11) RETURNING id,thread_reply_token",
             params![
                 core_id,
                 agent.address,
@@ -538,6 +588,7 @@ impl History {
                 quote.map(|quote| quote.text.as_str()),
                 quote.is_some() && allow_thread_answer,
                 origin,
+                client_message_id,
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -1477,6 +1528,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-note-revision-supersession.sql"),
         include_str!("migrate-person-queue-claim-time.sql"),
         include_str!("migrate-bot-todo-waterfalls.sql"),
+        include_str!("migrate-client-message-id.sql"),
     ]
 }
 
@@ -2510,6 +2562,28 @@ mod tests {
         assert_eq!(saved, (rejection.into(), 1));
     }
 
+    #[tokio::test]
+    async fn client_message_id_is_claimed_atomically_and_scoped_to_the_session() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let mut agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state":"live","address":"t1","created_ms":42,"name":"operator",
+        })).unwrap();
+        let first = history.start_message("core", &agent, "First", None, false, &[], Some("key")).await.unwrap().unwrap();
+        let MessageAdmission::New(id, _) = first else { panic!("expected new message"); };
+        history.mark_warm_message_queued(id).unwrap();
+        let retry = history.start_message("core", &agent, "Retry", None, false, &[], Some("key")).await.unwrap().unwrap();
+        let MessageAdmission::Existing(receipt) = retry else { panic!("expected existing message"); };
+        assert_eq!(receipt.task_id, id);
+        assert!(receipt.queued);
+        assert_eq!(receipt.priority, None);
+        let another_core = history.start_message("other", &agent, "Other Core", None, false, &[], Some("key")).await.unwrap().unwrap();
+        assert!(matches!(another_core, MessageAdmission::New(other, _) if other != id));
+        agent.created_ms += 1;
+        let another_session = history.start_message("core", &agent, "New session", None, false, &[], Some("key")).await.unwrap().unwrap();
+        assert!(matches!(another_session, MessageAdmission::New(other, _) if other != id));
+    }
+
     #[test]
     fn read_snapshots_run_while_the_writer_is_locked_and_see_commits() {
         let scratch = tempfile::tempdir().unwrap();
@@ -2895,11 +2969,14 @@ mod tests {
         history.finish(launch_id, State::Sent, None, Some(&agent)).unwrap();
 
         // 1. User message stamped via Tier 2 (session_active_task.is_user = 1).
-        let (user_q1, _) = history
-            .start_message("core", &agent, "What is the deploy status?", None, false, &[])
+        let MessageAdmission::New(user_q1, _) = history
+            .start_message("core", &agent, "What is the deploy status?", None, false, &[], None)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected new message");
+        };
         history.set_active_task_from_journal(&key, user_q1).unwrap();
         history.finish(user_q1, State::Sent, None, None).unwrap();
         assert!(publish_reply(history.file(), &key, "Agent", "Deploy is green.", Some("r1")).unwrap());
@@ -2916,11 +2993,14 @@ mod tests {
         assert!(r1_json.get("reply_to_ids").is_none());
 
         // 2. Second user question arrives, then a system/helper wakeup runs before it is answered.
-        let (user_q2, _) = history
-            .start_message("core", &agent, "Can you also check billing?", None, false, &[])
+        let MessageAdmission::New(user_q2, _) = history
+            .start_message("core", &agent, "Can you also check billing?", None, false, &[], None)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected new message");
+        };
         history.finish(user_q2, State::Sent, None, None).unwrap();
 
         let (sys_wakeup, _) = history
@@ -2975,23 +3055,32 @@ mod tests {
         .unwrap();
         history.finish(l2, State::Sent, None, Some(&agent2)).unwrap();
 
-        let (q1, _) = history
-            .start_message("core", &agent1, "First question", None, false, &[])
+        let MessageAdmission::New(q1, _) = history
+            .start_message("core", &agent1, "First question", None, false, &[], None)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected new message");
+        };
         history.finish(q1, State::Sent, None, None).unwrap();
-        let (q2, _) = history
-            .start_message("core", &agent1, "Second question", None, false, &[])
+        let MessageAdmission::New(q2, _) = history
+            .start_message("core", &agent1, "Second question", None, false, &[], None)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected new message");
+        };
         history.finish(q2, State::Sent, None, None).unwrap();
-        let (other_q, _) = history
-            .start_message("core", &agent2, "Foreign session question", None, false, &[])
+        let MessageAdmission::New(other_q, _) = history
+            .start_message("core", &agent2, "Foreign session question", None, false, &[], None)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected new message");
+        };
         history.finish(other_q, State::Sent, None, None).unwrap();
 
         // Even with a system task active, explicit [reply-to:q1,q2,other_q] overrides and strips tag.
@@ -3051,11 +3140,14 @@ mod tests {
         assert_eq!(r_sys.reply_to_id, None);
 
         // User task with no session_active_task row -> Tier 3 stamps it.
-        let (user_id, _) = history
-            .start_message("core", &agent, "User question", None, false, &[])
+        let MessageAdmission::New(user_id, _) = history
+            .start_message("core", &agent, "User question", None, false, &[], None)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected new message");
+        };
         history.finish(user_id, State::Sent, None, None).unwrap();
         assert!(publish_reply(history.file(), &key, "Agent", "User ack", Some("t3-user")).unwrap());
         let r_user = history
@@ -3114,11 +3206,14 @@ mod tests {
         let quote = History::direct_reply_quote(&history.db().unwrap(), "core", "t1", 100, root_id)
             .unwrap()
             .unwrap();
-        let (followup_id, token) = history
-            .start_message("core", &agent, "Thread question", Some(&quote), true, &[])
+        let MessageAdmission::New(followup_id, token) = history
+            .start_message("core", &agent, "Thread question", Some(&quote), true, &[], None)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected new message");
+        };
         history.finish(followup_id, State::Sent, None, None).unwrap();
 
         // Threaded follow-ups (in_reply_to IS NOT NULL) are excluded from unanswered_user_questions.

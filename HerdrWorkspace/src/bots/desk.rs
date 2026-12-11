@@ -3913,11 +3913,14 @@ mod tests {
             .unwrap();
 
         // User asks a question; it is delivered and currently unanswered.
-        let (user_q, _) = history
-            .start_message("core", &agent, "Did the release finish?", None, false, &[])
+        let crate::history::MessageAdmission::New(user_q, _) = history
+            .start_message("core", &agent, "Did the release finish?", None, false, &[], None)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected new message");
+        };
         history
             .finish(user_q, crate::history::State::Sent, None, None)
             .unwrap();
@@ -5107,16 +5110,22 @@ Started the background server.\n\
         let w = test_workspace(&history, socket);
 
         let old_term: Terminal = serde_json::from_value(terminals.lock().unwrap()[0].clone()).unwrap();
-        let (pending_task, _) = history
-            .start_message("core", &old_term, "Konrad queued msg", None, false, &[])
-            .await.unwrap().unwrap();
+        let crate::history::MessageAdmission::New(pending_task, _) = history
+            .start_message("core", &old_term, "Konrad queued msg", None, false, &[], None)
+            .await.unwrap().unwrap()
+        else {
+            panic!("expected new message");
+        };
         let pending_id = history
             .enqueue_person_pending(Some(&bot.id), "core", &old_term, pending_task, "Konrad queued msg")
             .unwrap();
         let mut queued = vec![(pending_id, pending_task)];
         for text in ["Second follow-up", "Third follow-up"] {
-            let (task, _) = history.start_message("core", &old_term, text, None, false, &[])
-                .await.unwrap().unwrap();
+            let crate::history::MessageAdmission::New(task, _) = history.start_message("core", &old_term, text, None, false, &[], None)
+                .await.unwrap().unwrap()
+            else {
+                panic!("expected new message");
+            };
             let prompt = format!("[SwarmHub message #{task}]\n{text}");
             let id = history.enqueue_person_pending(Some(&bot.id), "core", &old_term, task, &prompt).unwrap();
             queued.push((id, task));

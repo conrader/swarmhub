@@ -579,7 +579,10 @@ fn supersession_migration_backfills_only_unarchived_history() {
     archive_note(&db, 1, archived_note, true, 3000).unwrap();
     db.execute("UPDATE note_revisions SET archived_ms=NULL WHERE proposal=?1", [note]).unwrap();
     db.execute_batch(
-        "DROP TABLE bot_todo_deps;
+        "DROP INDEX journal_client_message_id;
+         ALTER TABLE journal DROP COLUMN client_message_warm_queued;
+         ALTER TABLE journal DROP COLUMN client_message_id;
+         DROP TABLE bot_todo_deps;
          DROP INDEX bot_todos_by_parent;
          ALTER TABLE bot_todos DROP COLUMN parent_id;
          ALTER TABLE bot_todos DROP COLUMN sort_order;

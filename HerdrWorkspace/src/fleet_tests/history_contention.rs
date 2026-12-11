@@ -53,6 +53,93 @@ fn records(w: &Workspace) -> usize {
         .unwrap()
 }
 
+fn idempotent_send(api: &TestApi, path: &str, key: &str, queue_if_busy: bool) -> reqwest::RequestBuilder {
+    api.client.post(format!("{ORIGIN}{path}"))
+        .bearer_auth(AUTH)
+        .header("origin", ORIGIN)
+        .header("content-type", "application/json")
+        .body(json!({"text":TEXT, "client_message_id":key, "queue_if_busy":queue_if_busy}).to_string())
+}
+
+#[tokio::test]
+async fn client_message_id_deduplicates_concurrent_direct_posts() {
+    let (_root, w, core, api) = fixture();
+    let singular = "/api/agents/t1/1/message";
+    let (a, b) = tokio::join!(
+        idempotent_send(&api, MESSAGE, " client-a ", false).send(),
+        idempotent_send(&api, singular, "client-a", false).send(),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.status(), StatusCode::OK);
+    assert_eq!(b.status(), StatusCode::OK);
+    let (a, b) = (body(a).await, body(b).await);
+    let (original, duplicate) = if a["deduplicated"] == true { (b, a) } else { (a, b) };
+    assert_eq!(duplicate, json!({
+        "task_id":original["task_id"],"delivered":true,"queued":false,
+        "priority":null,"deduplicated":true,
+    }));
+    assert_eq!(core.writes().len(), 1);
+    let response = idempotent_send(&api, singular, "client-b", false).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_ne!(body(response).await["task_id"], original["task_id"]);
+    assert_eq!(core.writes().len(), 2);
+    assert_eq!(records(&w), 2);
+
+    for key in ["  ".to_owned(), "x".repeat(129)] {
+        let response = idempotent_send(&api, MESSAGE, &key, false).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(records(&w), 2);
+}
+
+#[tokio::test]
+async fn client_message_id_preserves_the_person_pending_receipt() {
+    let (_root, w, core, api) = fixture();
+    core.agents(vec![session(&w.history, "jarvis-id", "t1", 1, "blocked")]);
+    let response = idempotent_send(&api, MESSAGE, "queued-one", true).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let first = body(response).await;
+    let response = idempotent_send(&api, MESSAGE, "queued-one", true).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await, json!({
+        "task_id":first["task_id"],"delivered":true,"queued":true,
+        "priority":"person","deduplicated":true,
+    }));
+    let response = idempotent_send(&api, MESSAGE, "queued-two", true).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_ne!(body(response).await["task_id"], first["task_id"]);
+    assert_eq!(records(&w), 2);
+    let pending: i64 = w.history.db().unwrap().query_row(
+        "SELECT count(*) FROM person_pending WHERE state='pending'", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(pending, 2);
+    assert!(core.writes().is_empty());
+}
+
+#[tokio::test]
+async fn client_message_id_deduplicates_multipart_before_staging() {
+    let (_root, w, core, api) = fixture();
+    core.stages_files();
+    let upload = || api.client.post(format!("{ORIGIN}/api/agents/t1/1/message/with-files"))
+        .bearer_auth(AUTH)
+        .header("origin", ORIGIN)
+        .header("content-type", format!("multipart/form-data; boundary={BOUNDARY}"))
+        .body(multipart(
+            &json!({"text":TEXT,"expected_core":"core","client_message_id":"attachment"}),
+            &[("item.png", vec![1, 2, 3])],
+        ));
+    let response = upload().send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let first = body(response).await;
+    let response = upload().send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let retry = body(response).await;
+    assert_eq!(retry["task_id"], first["task_id"]);
+    assert_eq!(retry["deduplicated"], true);
+    assert_eq!(core.writes().len(), 2);
+    assert_eq!(records(&w), 1);
+}
+
 #[tokio::test]
 async fn released_writer_admits_one_task_and_stages_the_attachment_once() {
     let (_root, w, core, api) = fixture();

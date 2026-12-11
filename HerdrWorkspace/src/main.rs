@@ -516,6 +516,11 @@ fn workspace_router(workspace: Workspace) -> Router {
         .route("/api/agents/{id}/{created}/steer", post(steer))
         .route("/api/agents/{id}/{created}/steer/with-files", post(steer_files).layer(DefaultBodyLimit::max(task_files::UPLOAD_LIMIT)))
         .route("/api/agents/{id}/{created}/messages", post(send))
+        .route("/api/agents/{id}/{created}/message", post(send))
+        .route(
+            "/api/agents/{id}/{created}/message/with-files",
+            post(send_with_files).layer(DefaultBodyLimit::max(task_files::UPLOAD_LIMIT)),
+        )
         .route(
             "/api/agents/{id}/{created}/messages/with-files",
             post(send_with_files).layer(DefaultBodyLimit::max(task_files::UPLOAD_LIMIT)),
@@ -1429,7 +1434,7 @@ fn workspace_roster(
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
-               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
+               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"message_idempotency":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
                "remote_hosts":remote_hosts,
                "reviewed_roles_v1":hello.supports_reviewed_role(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
@@ -2056,6 +2061,7 @@ async fn output(
 #[serde(deny_unknown_fields)]
 struct Message {
     text: String,
+    client_message_id: Option<String>,
     turn_reference: Option<String>,
     reply_to: Option<ReplyTarget>,
     expected_core: Option<String>,
@@ -2093,10 +2099,11 @@ async fn send_with_files(
     send_message(w, id, created, body, files).await
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum TerminalAccess {
     Task,
     Interactive,
+    Message(String),
 }
 
 /// One gate per terminal incarnation. The task gate serializes sends and helper admission.
@@ -2549,6 +2556,26 @@ async fn send_message(
     w: Workspace,
     id: String,
     created: u64,
+    mut body: Message,
+    files: Vec<groups::Upload>,
+) -> Result<Response, ApiError> {
+    let Some(key) = body.client_message_id.as_deref() else {
+        return send_message_inner(w, id, created, body, files).await;
+    };
+    let key = key.trim();
+    if key.is_empty() || key.chars().count() > 128 {
+        return Err(Failure::Input("client_message_id must contain 1 to 128 characters.").into());
+    }
+    body.client_message_id = Some(key.to_owned());
+    // An HTTP disconnect must not cancel delivery after the journal claims the ID.
+    tokio::spawn(send_message_inner(w, id, created, body, files))
+        .await.map_err(|_| Failure::Uncertain)?
+}
+
+async fn send_message_inner(
+    w: Workspace,
+    id: String,
+    created: u64,
     body: Message,
     files: Vec<groups::Upload>,
 ) -> Result<Response, ApiError> {
@@ -2562,6 +2589,19 @@ async fn send_message(
     {
         return Err(CHANGED);
     }
+    let admission = if let Some(key) = body.client_message_id.as_deref() {
+        let gate = terminal_gate(&w, &id, created, TerminalAccess::Message(key.to_owned()))
+            .write_owned().await;
+        let db = w.history.reader().map_err(StoreError::from)?;
+        if let Some(receipt) = History::message_receipt(&db, &hello.core.id, &id, created, key)
+            .map_err(StoreError::from)?
+        {
+            return Ok(duplicate_message_receipt(receipt));
+        }
+        Some(gate)
+    } else {
+        None
+    };
     if !files.is_empty() && (!hello.supports("terminal.put") || body.text.len() > 12 * 1024) {
         return Err(Failure::Input(
             "Attachments require file staging support and a task of 12 KiB or less.",
@@ -2607,15 +2647,20 @@ async fn send_message(
         .filter(|instruction| base.as_ref().is_some_and(|base| base.len() + instruction.len() + 32 <= 16_384));
     core::validate_task(base.as_deref().unwrap_or(&text))?;
     // A token the person pasted is typed to the agent for this turn, but kept out of the saved history.
-    let (record, token) = w.history.start_message(
+    let attempt = w.history.start_message(
         &hello.core.id,
         &agent,
         &secret_mask::mask(&body.text),
         quote.as_ref(),
         instruction.is_some(),
         &files,
+        body.client_message_id.as_deref(),
     ).await.map_err(|error| ApiError::Journal(history_http::Error::writing(error)))?
         .ok_or(ApiError::Journal(history_http::Error::AdmissionBusy))?;
+    let (record, token) = match attempt {
+        history::MessageAdmission::Existing(receipt) => return Ok(duplicate_message_receipt(receipt)),
+        history::MessageAdmission::New(record, token) => (record, token),
+    };
     // The person asked this agent for something: a bot may take its browser back from a take-over.
     browser_box::person_wrote(&agent.display_name());
     let mut prompt = base.unwrap_or(text);
@@ -2726,6 +2771,13 @@ async fn send_message(
     // The journal keeps the person's own words; a bot's agent is typed the person's message first with any waiting quiet tells below a separator.
     let (prompt, riding) = bots::desk::with_person_riders(&w.history, &agent, prompt);
     let queued = warm::starting(&w.history, &agent);
+    if queued && body.client_message_id.is_some() {
+        // Keep the 202 receipt even after the warm agent becomes ready.
+        if let Err(error) = w.history.mark_warm_message_queued(record) {
+            let _ = w.history.finish(record, DeliveryState::NotSent, None, None);
+            return Err(ApiError::Storage(error).recorded(record));
+        }
+    }
     let action = tokio::spawn(async move {
         let _turn = task_turn(&w, &agent.address, agent.created_ms).await;
         let wait = if queued {
@@ -2745,7 +2797,18 @@ async fn send_message(
             Json(json!({"task_id":record,"status":null,"started":null,"queued":true})),
         ).into_response());
     }
+    drop(admission);
     message_receipt(record, action.await.unwrap_or(Err(Failure::Uncertain)))
+}
+
+fn duplicate_message_receipt(receipt: history::MessageReceipt) -> Response {
+    Json(json!({
+        "delivered": true,
+        "task_id": receipt.task_id,
+        "queued": receipt.queued,
+        "priority": receipt.priority,
+        "deduplicated": true,
+    })).into_response()
 }
 
 fn message_receipt(record: i64, outcome: Result<core::Delivery, Failure>) -> Result<Response, ApiError> {

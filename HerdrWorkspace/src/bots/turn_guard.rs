@@ -1805,8 +1805,11 @@ mod tests {
             history.enqueue_person_pending(Some(&bot.id), "core", &working_agent, task, "Follow-up").unwrap();
         };
         let queue_followup = || async {
-            let (task, _) = history.start_message("core", &working_agent, "Follow-up", None, false, &[])
-                .await.unwrap().unwrap();
+            let crate::history::MessageAdmission::New(task, _) = history.start_message("core", &working_agent, "Follow-up", None, false, &[], None)
+                .await.unwrap().unwrap()
+            else {
+                panic!("expected new message");
+            };
             queue(task);
             task
         };
