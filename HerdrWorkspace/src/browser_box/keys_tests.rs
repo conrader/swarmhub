@@ -268,12 +268,16 @@ fn cdp_coordinator_lifecycle_replay_cross_tab_sync_and_removal() {
     assert_eq!(msgs[0]["params"]["enableUI"], false);
     assert_eq!(msgs[0]["sessionId"], "S1");
     assert_eq!(msgs[1]["method"], "WebAuthn.addVirtualAuthenticator");
-    assert_eq!(msgs[1]["params"]["options"]["protocol"], "ctap2");
-    assert_eq!(msgs[1]["params"]["options"]["transport"], "internal");
-    assert_eq!(msgs[1]["params"]["options"]["hasResidentKey"], true);
-    assert_eq!(msgs[1]["params"]["options"]["hasUserVerification"], true);
-    assert_eq!(msgs[1]["params"]["options"]["isUserVerified"], true);
-    assert_eq!(msgs[1]["params"]["options"]["automaticPresenceSimulation"], true);
+    let platform_options = json!({
+        "protocol": "ctap2",
+        "ctap2Version": "ctap2_1",
+        "transport": "internal",
+        "hasResidentKey": true,
+        "hasUserVerification": true,
+        "isUserVerified": true,
+        "automaticPresenceSimulation": true
+    });
+    assert_eq!(msgs[1]["params"]["options"], platform_options);
     let add_auth_id = msgs[1]["id"].as_u64().unwrap();
 
     // Virtual authenticator created -> replays existing persisted credential.
@@ -285,11 +289,18 @@ fn cdp_coordinator_lifecycle_replay_cross_tab_sync_and_removal() {
     assert_eq!(replay[0]["method"], "WebAuthn.addCredential");
     assert_eq!(replay[0]["sessionId"], "S1");
     assert_eq!(replay[0]["params"]["authenticatorId"], "auth-1");
-    assert_eq!(replay[0]["params"]["credential"]["credentialId"], "cred-existing");
-    assert_eq!(replay[0]["params"]["credential"]["privateKey"], "EXISTING_PKCS8_KEY");
-    assert_eq!(replay[0]["params"]["credential"]["userHandle"], "dXNlcg==");
-    assert_eq!(replay[0]["params"]["credential"]["userName"], "ops@acme.io");
-    assert_eq!(replay[0]["params"]["credential"]["signCount"], 3);
+    assert_eq!(
+        replay[0]["params"]["credential"],
+        json!({
+            "credentialId": "cred-existing",
+            "rpId": "stripe.com",
+            "isResidentCredential": true,
+            "privateKey": "EXISTING_PKCS8_KEY",
+            "userHandle": "dXNlcg==",
+            "userName": "ops@acme.io",
+            "signCount": 3
+        })
+    );
 
     // Tab 2 attaches too, testing fallback when ctap2Version is rejected.
     let msgs2 = coord.on_cdp_message(&json!({
@@ -302,13 +313,16 @@ fn cdp_coordinator_lifecycle_replay_cross_tab_sync_and_removal() {
         "error": {"code": -32602, "message": "Invalid ctap2Version"}
     }));
     assert_eq!(retry.len(), 1);
-    assert!(retry[0]["params"]["options"].get("ctap2Version").is_none());
+    let mut fallback_options = platform_options;
+    fallback_options.as_object_mut().unwrap().remove("ctap2Version");
+    assert_eq!(retry[0]["params"]["options"], fallback_options);
     let retry_id = retry[0]["id"].as_u64().unwrap();
     let replay2 = coord.on_cdp_message(&json!({
         "id": retry_id,
         "result": {"authenticatorId": "auth-2"}
     }));
     assert_eq!(replay2.len(), 1);
+    assert_eq!(replay2[0]["params"]["credential"], replay[0]["params"]["credential"]);
 
     // Site creates a brand new passkey in Tab 1 -> persisted & synced to Tab 2!
     let sync = coord.on_cdp_message(&json!({

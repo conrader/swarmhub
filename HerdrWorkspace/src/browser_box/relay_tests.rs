@@ -2684,7 +2684,7 @@ async fn browser_passkeys_list_mcp_tool_cold_warm_filter_and_never_leaks_private
     assert_ne!(empty_reply["result"]["isError"], true);
     let empty_text = empty_reply["result"]["content"][0]["text"].as_str().unwrap();
     let empty_json: Value = serde_json::from_str(empty_text).unwrap();
-    assert_eq!(empty_json["virtualAuthenticatorActive"], true);
+    assert_eq!(empty_json["virtualAuthenticatorActive"], false);
     assert_eq!(empty_json["protocol"], "ctap2");
     assert_eq!(empty_json["passkeys"].as_array().unwrap().len(), 0);
     assert_eq!(r.runs("passkeys-mcp"), 0);

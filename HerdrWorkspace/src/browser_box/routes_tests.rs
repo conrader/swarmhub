@@ -797,8 +797,10 @@ async fn browser_box_keys_totp_and_passkey_routes() {
         )
         .unwrap();
 
-        // Start the box via ticket() so WebAuthn supervisor attaches to the mock CDP server.
+        // The first browser ticket waits for Chrome to register its platform authenticator.
+        assert!(!r.w.browser_boxes.webauthn_active(&r.bot));
         let _ = r.ticket(false).await;
+        assert!(r.w.browser_boxes.webauthn_active(&r.bot));
         (t2["id"].as_str().unwrap().to_string(), typed_rx, removed_rx)
     };
 

@@ -2213,7 +2213,9 @@ impl Relay {
                     }
                 };
                 return self
-                    .to_client(&answer_passkeys_list(id, &self.data, &self.bot, rp_id))
+                    .to_client(&answer_passkeys_list(
+                        id, &self.data, &self.bot, rp_id, self.boxes.webauthn_active(&self.bot),
+                    ))
                     .await;
             }
             // Any subsequent normal browser action from the bot automatically cancels an active watch
@@ -2632,7 +2634,13 @@ fn answer_totp_code(id: &Value, data: &Path, bot: &str, issuer_or_id: Option<&st
     json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
 }
 
-fn answer_passkeys_list(id: &Value, data: &Path, bot: &str, rp_id: Option<&str>) -> Value {
+fn answer_passkeys_list(
+    id: &Value,
+    data: &Path,
+    bot: &str,
+    rp_id: Option<&str>,
+    active: bool,
+) -> Value {
     let views = match super::keys::list_views(data, bot) {
         Ok(v) => v,
         Err(why) => return tool_error(id, &why),
@@ -2657,7 +2665,7 @@ fn answer_passkeys_list(id: &Value, data: &Path, bot: &str, rp_id: Option<&str>)
         })
         .collect();
     let payload = json!({
-        "virtualAuthenticatorActive": true,
+        "virtualAuthenticatorActive": active,
         "protocol": "ctap2",
         "rpIdFilter": filter,
         "passkeys": passkeys,

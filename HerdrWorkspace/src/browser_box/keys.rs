@@ -30,7 +30,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
 };
 #[cfg(test)]
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -1280,6 +1280,7 @@ impl WebAuthnCoordinator {
     }
 
     fn add_virtual_auth_params(include_ctap2_version: bool) -> Value {
+        // Chromium exposes virtual platform support to sites only for internal UV authenticators.
         let mut options = json!({
             "protocol": "ctap2",
             "transport": "internal",
@@ -2173,9 +2174,18 @@ pub(crate) async fn connect_via_websocket(cdp_http_base: &str) -> Result<CdpStre
 pub(crate) struct AuthenticatorHandle {
     cmd_tx: mpsc::UnboundedSender<CoordinatorCmd>,
     shutdown: Option<oneshot::Sender<()>>,
+    active: watch::Receiver<bool>,
 }
 
 impl AuthenticatorHandle {
+    pub(crate) fn is_active(&self) -> bool {
+        *self.active.borrow()
+    }
+
+    pub(crate) fn subscribe_active(&self) -> watch::Receiver<bool> {
+        self.active.clone()
+    }
+
     pub(crate) fn remove_passkey(&self, credential_id: String) {
         let _ = self
             .cmd_tx
@@ -2260,6 +2270,7 @@ pub(crate) fn spawn_authenticator(
 ) -> AuthenticatorHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CoordinatorCmd>();
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let (active_tx, active) = watch::channel(false);
 
     tokio::spawn(async move {
         let mut last_connect_err: Option<String> = None;
@@ -2312,6 +2323,10 @@ pub(crate) fn spawn_authenticator(
                                 break;
                             }
                         }
+                        let active = coord.sessions.values().any(|session| session.authenticator_id.is_some());
+                        if *active_tx.borrow() != active {
+                            active_tx.send_replace(active);
+                        }
                     }
                     cmd = cmd_rx.recv() => {
                         let Some(cmd) = cmd else {
@@ -2326,6 +2341,7 @@ pub(crate) fn spawn_authenticator(
                     }
                 }
             }
+            active_tx.send_replace(false);
             // Chrome may have restarted inside the box; wait briefly and reconnect.
             tokio::select! {
                 _ = &mut stop_rx => return,
@@ -2337,6 +2353,7 @@ pub(crate) fn spawn_authenticator(
     AuthenticatorHandle {
         cmd_tx,
         shutdown: Some(stop_tx),
+        active,
     }
 }
 

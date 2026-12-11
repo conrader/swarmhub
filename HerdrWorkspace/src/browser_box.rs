@@ -842,6 +842,7 @@ impl Boxes {
                 return Err(why);
             }
         };
+        self.start_webauthn(data, bot, &runtime, &owner).await;
         let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
         self.running.lock().unwrap().insert(
             bot.to_string(),
@@ -854,11 +855,10 @@ impl Boxes {
                 generation,
             },
         );
-        self.start_webauthn(data, bot, &runtime, &owner);
         Ok((port, secrets))
     }
 
-    fn start_webauthn(&self, data: &Path, bot: &str, runtime: &Runtime, owner: &runtime::Owner) {
+    async fn start_webauthn(&self, data: &Path, bot: &str, runtime: &Runtime, owner: &runtime::Owner) {
         #[cfg(test)]
         let handle = self
             .webauthn_connect
@@ -874,8 +874,16 @@ impl Boxes {
         #[cfg(test)]
         let _ = (runtime, owner);
         if let Some(handle) = handle {
+            let mut active = handle.subscribe_active();
             self.webauthn.lock().unwrap().insert(bot.to_string(), handle);
+            // Sites can probe platform availability as soon as the first page loads.
+            // Keep the box usable if Chrome's CDP connection fails or has no page yet.
+            let _ = tokio::time::timeout(Duration::from_secs(5), active.wait_for(|ready| *ready)).await;
         }
+    }
+
+    pub(crate) fn webauthn_active(&self, bot: &str) -> bool {
+        self.webauthn.lock().unwrap().get(bot).is_some_and(keys::AuthenticatorHandle::is_active)
     }
 
     pub(crate) fn stop_webauthn(&self, bot: &str) {
