@@ -193,6 +193,8 @@ struct HerdrClient: Sendable {
         }
         var messageIdempotency: Bool? = nil
         var supportsMessageIdempotency: Bool { messageIdempotency == true }
+        var asyncMessageIngest: Bool? = nil
+        var supportsAsyncMessageIngest: Bool { asyncMessageIngest == true }
 
         // The person queue shipped with workspace 0.2.70, before a capability flag.
         var supportsPersonQueue: Bool {
@@ -846,15 +848,17 @@ struct HerdrClient: Sendable {
         let queued: Bool?
         let taskId: Int?
         let priority: String?
+        var acceptedAsync: Bool? = nil
     }
 
     func sendMessage(_ text: String, to agent: Agent, expectedCore: String? = nil, turnReference: String? = nil,
-                     queueIfBusy: Bool = false, clientMessageID: String? = nil) async throws -> MessageDelivery {
+                     queueIfBusy: Bool = false, asyncAccept: Bool = false, clientMessageID: String? = nil) async throws -> MessageDelivery {
         var body: [String: Any] = ["text": text]
         body["expected_core"] = expectedCore
         body["turn_reference"] = turnReference
         body["client_message_id"] = clientMessageID
         if queueIfBusy { body["queue_if_busy"] = true }
+        if asyncAccept { body["async_accept"] = true }
         let base = "/api/agents/\(agent.address)/\(agent.createdMs)"
         if clientMessageID != nil {
             do { return try await post(base + "/message", body, sendingTask: true) }
@@ -1017,16 +1021,17 @@ struct HerdrClient: Sendable {
     }
 
     func sendMessage(_ text: String, files: [TaskFile], to agent: Agent, core: String, turnReference: String? = nil,
-                     queueIfBusy: Bool = false, clientMessageID: String? = nil) async throws -> MessageDelivery {
+                     queueIfBusy: Bool = false, asyncAccept: Bool = false, clientMessageID: String? = nil) async throws -> MessageDelivery {
         guard !files.isEmpty else {
             return try await sendMessage(text, to: agent, expectedCore: core, turnReference: turnReference,
-                                         queueIfBusy: queueIfBusy, clientMessageID: clientMessageID)
+                                         queueIfBusy: queueIfBusy, asyncAccept: asyncAccept, clientMessageID: clientMessageID)
         }
         let base = "/api/agents/\(agent.address)/\(agent.createdMs)"
         var body: [String: Any] = ["text": text, "expected_core": core]
         body["turn_reference"] = turnReference
         body["client_message_id"] = clientMessageID
         if queueIfBusy { body["queue_if_busy"] = true }
+        if asyncAccept { body["async_accept"] = true }
         if clientMessageID != nil {
             do { return try await postFileTask(base + "/message/with-files", body, files: files, sendingTask: true) }
             catch Failure.http(404, "The Herdr workspace answered HTTP 404.") {}
@@ -1036,13 +1041,13 @@ struct HerdrClient: Sendable {
 
     /// The bridge deduplicates this exact submission and returns its original task ID.
     func sendPreparedMessage(_ text: String, files: [TaskFile], to agent: Agent, core: String, turnReference: String? = nil,
-                             queueIfBusy: Bool, clientMessageID: String?, retryingDelivery: Bool = false) async throws -> MessageDelivery {
+                             queueIfBusy: Bool, asyncAccept: Bool = false, clientMessageID: String?, retryingDelivery: Bool = false) async throws -> MessageDelivery {
         let retryDelays: [Duration] = [.seconds(1), .milliseconds(2500)]
         let target = DeliveryTarget(core: core, agent: agent.ref)
         for attempt in 0...retryDelays.count {
             do {
                 let result = try await sendMessage(text, files: files, to: agent, core: core, turnReference: turnReference,
-                                                   queueIfBusy: queueIfBusy, clientMessageID: clientMessageID)
+                                                   queueIfBusy: queueIfBusy, asyncAccept: asyncAccept, clientMessageID: clientMessageID)
                 if clientMessageID != nil, result.taskId == nil { throw IdempotentDeliveryUnconfirmed(target: target) }
                 return result
             } catch {
@@ -1291,10 +1296,11 @@ struct HerdrClient: Sendable {
             status(.sending)
             willSubmit()
             let priority = Self.allowsPersonQueue && current.supportsPersonQueue
+            let asyncAccept = current.supportsAsyncMessageIngest
             let sent: MessageDelivery
             do {
                 sent = try await sendPreparedMessage(body, files: files, to: agent, core: core, turnReference: wireReference,
-                                                     queueIfBusy: priority, clientMessageID: messageID,
+                                                     queueIfBusy: priority, asyncAccept: asyncAccept, clientMessageID: messageID,
                                                      retryingDelivery: retryTarget != nil)
             } catch {
                 await cache.invalidate(historySession)
@@ -1303,7 +1309,7 @@ struct HerdrClient: Sendable {
                     throw agent.promptFailure(program: current.program(of: agent))
                 }
                 // A lost POST response has no task ID to reconcile. The bridge cannot deduplicate a second POST.
-                if messageID == nil, priority && TurnOutcome.classify(error: error).ambiguous { throw Failure.personQueueUnconfirmed }
+                if messageID == nil, (priority || asyncAccept) && TurnOutcome.classify(error: error).ambiguous { throw Failure.personQueueUnconfirmed }
                 throw error
             }
             let personQueued = sent.queued == true && sent.priority == "person"

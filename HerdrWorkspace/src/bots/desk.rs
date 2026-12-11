@@ -68,6 +68,32 @@ pub(crate) fn kick() {
     WAKE.notify_one();
 }
 
+/// Immediately dispatches a newly enqueued person message in a background task
+/// using the same per-bot/session `BUSY` guard and `deliver_person` path as the desk loop.
+pub(crate) fn dispatch_person_now(w: Workspace, item: crate::history::PersonPending) {
+    let key_slot = item.bot.clone().unwrap_or_else(|| {
+        format!("session:{}:{}:{}", item.core_id, item.address, item.created_ms)
+    });
+    let busy_key = (w.history.file().to_owned(), key_slot);
+    let free = BUSY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(busy_key.clone());
+    if !free {
+        kick();
+        return;
+    }
+    tokio::spawn(async move {
+        let wake = deliver_person(&w, &item).await;
+        BUSY.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&busy_key);
+        if wake {
+            kick();
+        }
+    });
+}
+
 #[cfg(test)]
 pub(crate) fn kick_count() -> u64 {
     KICK_COUNT.load(std::sync::atomic::Ordering::SeqCst)

@@ -1434,7 +1434,7 @@ fn workspace_roster(
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
-               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"message_idempotency":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
+               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"message_idempotency":true,"async_message_ingest":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
                "remote_hosts":remote_hosts,
                "reviewed_roles_v1":hello.supports_reviewed_role(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
@@ -2067,6 +2067,8 @@ struct Message {
     expected_core: Option<String>,
     #[serde(default)]
     queue_if_busy: bool,
+    #[serde(default)]
+    async_accept: bool,
 }
 
 #[derive(Deserialize)]
@@ -2712,7 +2714,7 @@ async fn send_message_inner(
         let saved_key: String;
         let key = if let Some(key) = agent.launch_key() {
             key
-        } else if body.queue_if_busy {
+        } else if body.queue_if_busy || body.async_accept {
             saved_key = db.query_row(
                 "SELECT launch_key FROM journal WHERE agent=?1 AND core_id=?2
                  AND address=?3 AND created_ms=?4 AND launch_key IS NOT NULL AND state!='not_sent'
@@ -2735,7 +2737,7 @@ async fn send_message_inner(
             prompt.insert_str(0, &tag);
         }
     }
-    if body.queue_if_busy {
+    if body.queue_if_busy || body.async_accept {
         let agent_busy = agent
             .status
             .as_ref()
@@ -2755,11 +2757,11 @@ async fn send_message_inner(
             )
             .unwrap_or(false)
         });
-        if agent_busy || has_pending {
+        if agent_busy || has_pending || body.async_accept {
             let active = (agent_busy && bot_id.is_some())
                 .then(|| bots::desk::busy_front_desk_turn(&w, &hello.core.id, &agent))
                 .flatten();
-            if let Err(err) = w.history.enqueue_person_pending_with_triage(
+            let pending_id = match w.history.enqueue_person_pending_with_triage(
                 bot_id.as_deref(),
                 &hello.core.id,
                 &agent,
@@ -2767,16 +2769,19 @@ async fn send_message_inner(
                 &prompt,
                 active.is_some(),
             ) {
-                let _ = w.history.finish(
-                    record,
-                    DeliveryState::NotSent,
-                    Some("The workspace could not queue the message."),
-                    None,
-                );
-                return Err(ApiError::Storage(err).recorded(record));
-            }
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = w.history.finish(
+                        record,
+                        DeliveryState::NotSent,
+                        Some("The workspace could not queue the message."),
+                        None,
+                    );
+                    return Err(ApiError::Storage(err).recorded(record));
+                }
+            };
             // The desk can claim the durable row while Fast Front Desk runs.
-            if agent_busy && let Some(bot_id) = bot_id {
+            if agent_busy && let Some(bot_id) = bot_id.clone() {
                 let core_id = hello.core.id.clone();
                 let w_preempt = w.clone();
                 let force_handoff = !files.is_empty() || quote.is_some();
@@ -2805,7 +2810,31 @@ async fn send_message_inner(
                     }
                 });
             }
+            if body.async_accept && !agent_busy && !has_pending {
+                bots::desk::dispatch_person_now(
+                    w.clone(),
+                    history::PersonPending {
+                        id: pending_id,
+                        bot: bot_id,
+                        core_id: hello.core.id.clone(),
+                        address: id.clone(),
+                        created_ms: created,
+                        task: record,
+                        prompt,
+                    },
+                );
+            }
             bots::desk::kick();
+            if body.async_accept {
+                let payload = json!({
+                    "delivered": true,
+                    "task_id": record,
+                    "queued": true,
+                    "priority": "person",
+                    "accepted_async": true,
+                });
+                return Ok((StatusCode::OK, Json(payload)).into_response());
+            }
             let payload = json!({"task_id": record, "queued": true, "priority": "person"});
             return Ok((StatusCode::ACCEPTED, Json(payload)).into_response());
         }
@@ -4066,6 +4095,239 @@ Started background server.\n\
                 .unwrap();
             assert_eq!(row, ("task".into(), "sent".into(), Some("steer".into())));
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn async_accept_idle_returns_immediately_and_delivers_in_background() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (root, history) = bots::testing::journal(&["Main"]);
+        let key = bots::testing::session(&history, "Main", "t1");
+        let agent_name = bots::testing::bot(&history, "Main").agent_name;
+        let agent_json = json!({
+            "address": "t1", "created_ms": 1, "name": agent_name,
+            "state": "live", "template": "fixture",
+            "status": {"state": "idle"}, "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let socket = root.path().join("core.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let release_send = std::sync::Arc::new(tokio::sync::Notify::new());
+        let send_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let sent_texts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let release_clone = release_send.clone();
+        let started_clone = send_started.clone();
+        let sent_clone = sent_texts.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let agent = agent_json.clone();
+                let release = release_clone.clone();
+                let started = started_clone.clone();
+                let sent = sent_clone.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "hello" => json!({
+                                "generation": 1, "version": "test", "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill", "terminal.keys"
+                                ]
+                            }),
+                            "terminal.get" => agent.clone(),
+                            "terminal.read" => json!({"text": "> ", "complete": true}),
+                            "templates.list" => json!({"templates": [{"name": "fixture", "description": "test"}]}),
+                            "terminal.send" => {
+                                started.notify_waiters();
+                                release.notified().await;
+                                sent.lock().unwrap().push(req["params"]["text"].as_str().unwrap_or("").to_owned());
+                                json!({"status": "working", "started": true, "turn": 1})
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                        let _ = writer.write_all(resp.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+
+        let w = test_workspace(socket, history.clone());
+        let body: Message = serde_json::from_value(json!({
+            "text": "Instant hello",
+            "async_accept": true,
+            "client_message_id": "msg-async-1"
+        })).unwrap();
+        // Must return immediately even while terminal.send is blocked on `release_send`.
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            send_message(w.clone(), "t1".into(), 1, body, vec![]),
+        ).await.expect("async_accept must not block on slow Core delivery").unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let payload: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap(),
+        ).unwrap();
+        assert_eq!(payload["delivered"], json!(true));
+        assert_eq!(payload["queued"], json!(true));
+        assert_eq!(payload["priority"], json!("person"));
+        assert_eq!(payload["accepted_async"], json!(true));
+        let task_id = payload["task_id"].as_i64().unwrap();
+
+        // Duplicate client_message_id must deduplicate to the same task_id.
+        let dup_body: Message = serde_json::from_value(json!({
+            "text": "Instant hello",
+            "async_accept": true,
+            "client_message_id": "msg-async-1"
+        })).unwrap();
+        let dup_resp = send_message(w.clone(), "t1".into(), 1, dup_body, vec![]).await.unwrap();
+        let dup_payload: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dup_resp.into_body(), 64 * 1024).await.unwrap(),
+        ).unwrap();
+        assert_eq!(dup_payload["task_id"], json!(task_id));
+        assert_eq!(dup_payload["deduplicated"], json!(true));
+
+        // Background delivery should reach terminal.send and finish once released.
+        tokio::time::timeout(std::time::Duration::from_secs(2), send_started.notified())
+            .await.expect("background task should start terminal.send");
+        release_send.notify_waiters();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let state: String = history.db().unwrap()
+                .query_row("SELECT state FROM journal WHERE id=?1", [task_id], |r| r.get(0))
+                .unwrap();
+            if state == "sent" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "journal should transition to sent, stuck at {state}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let pending_state: String = history.db().unwrap()
+            .query_row("SELECT state FROM person_pending WHERE task=?1", [task_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending_state, "delivered");
+        assert_eq!(sent_texts.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn async_accept_busy_triggers_fast_desk_and_preemption() {
+        let (root, history) = bots::testing::journal(&["Main"]);
+        let key = bots::testing::session(&history, "Main", "t1");
+        let bot = bots::testing::bot(&history, "Main");
+        history.db().unwrap().execute(
+            "UPDATE journal SET text='[From SwarmHub] Your helper finished.', at_ms=1
+             WHERE launch_key=?1",
+            [&key],
+        ).unwrap();
+        let terminal = json!({
+            "address": "t1", "created_ms": 42, "name": bot.agent_name, "state": "live",
+            "template": "antigravity", "status": {"state": "working", "app": "antigravity"},
+            "labels": {"swarmhub.workspace": "agent"}
+        });
+        let socket = root.path().join("core.sock");
+        let (sent, sent_notice, server) = spawn_mock_core(&socket, terminal);
+        let w = test_workspace(socket, history.clone());
+        let body = serde_json::from_value(json!({"text": "Follow-up", "async_accept": true})).unwrap();
+        let response = send_message_inner(w, "t1".into(), 42, body, vec![]).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap(),
+        ).unwrap();
+        assert_eq!(payload["accepted_async"], json!(true));
+        assert_eq!(payload["queued"], json!(true));
+        assert_eq!(payload["priority"], json!("person"));
+        tokio::time::timeout(std::time::Duration::from_secs(2), sent_notice.notified())
+            .await.expect("the busy helper turn should receive a preemption steer");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn async_accept_background_failure_marks_not_sent_and_clears_client_message_id() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (root, history) = bots::testing::journal(&["Main"]);
+        let key = bots::testing::session(&history, "Main", "t1");
+        let agent_name = bots::testing::bot(&history, "Main").agent_name;
+        let agent_json = json!({
+            "address": "t1", "created_ms": 1, "name": agent_name,
+            "state": "live", "template": "fixture",
+            "status": {"state": "idle"}, "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let socket = root.path().join("core.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let agent = agent_json.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let resp = match method {
+                            "hello" => json!({"jsonrpc": "2.0", "id": id, "result": {
+                                "generation": 1, "version": "test", "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill", "terminal.keys"
+                                ]
+                            }}),
+                            "terminal.get" => json!({"jsonrpc": "2.0", "id": id, "result": agent.clone()}),
+                            "terminal.read" => json!({"jsonrpc": "2.0", "id": id, "result": {"text": "> ", "complete": true}}),
+                            "templates.list" => json!({"jsonrpc": "2.0", "id": id, "result": {"templates": [{"name": "fixture", "description": "test"}]}}),
+                            "terminal.send" => json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "error": {"code": -32000, "message": "Terminal rejected input", "data": {"kind": "invalid_params"}}
+                            }),
+                            other => panic!("unexpected mock core method: {other}"),
+                        }.to_string();
+                        let _ = writer.write_all(resp.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+
+        let w = test_workspace(socket, history.clone());
+        let body: Message = serde_json::from_value(json!({
+            "text": "Will fail",
+            "async_accept": true,
+            "client_message_id": "msg-fail-1"
+        })).unwrap();
+        let resp = send_message(w.clone(), "t1".into(), 1, body, vec![]).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let payload: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap(),
+        ).unwrap();
+        let task_id = payload["task_id"].as_i64().unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let row: (String, Option<String>) = history.db().unwrap()
+                .query_row("SELECT state, client_message_id FROM journal WHERE id=?1", [task_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            if row.0 == "not_sent" {
+                assert_eq!(row.1, None, "client_message_id must be cleared on not_sent for clean retry");
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "journal should transition to not_sent, stuck at {}", row.0);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let pending_state: String = history.db().unwrap()
+            .query_row("SELECT state FROM person_pending WHERE task=?1", [task_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending_state, "failed");
         server.abort();
     }
 }
