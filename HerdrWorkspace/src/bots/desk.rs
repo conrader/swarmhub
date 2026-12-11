@@ -862,13 +862,14 @@ pub(crate) fn busy_front_desk_turn(w: &Workspace, core_id: &str, agent: &Termina
     if !agent.status.as_ref().is_some_and(|status| matches!(status.state.as_str(), "working" | "running")) {
         return None;
     }
+    let key = agent.launch_key()?;
     let db = w.history.reader().ok()?;
     let (active, journal_started, _) = super::turn_guard::active_turn_kind(
-        &db, core_id, &agent.address, agent.created_ms, agent.launch_key(),
+        &db, core_id, &agent.address, agent.created_ms, Some(key),
     ).ok()?;
     let dispatched = db.query_row(
         "SELECT dispatched_ms FROM session_active_task WHERE launch_key=?1 AND task_id=?2",
-        params![agent.launch_key(), active], |row| row.get::<_, i64>(0),
+        params![key, active], |row| row.get::<_, i64>(0),
     ).optional().ok().flatten();
     let started = dispatched.unwrap_or(journal_started);
     (active > 0 && started > 0 && now().saturating_sub(started) > 3_000).then_some((active, started))

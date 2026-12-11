@@ -106,11 +106,7 @@ pub(crate) fn background_marker(text: &str) -> Option<super::turn_guard::ActiveT
             None
         }
     };
-    if is_wrapped {
-        payload.lines().map(str::trim_start).find_map(classify)
-    } else {
-        classify(payload.trim_start().lines().next()?)
-    }
+    classify(payload.trim_start().lines().next()?)
 }
 
 pub(super) fn ready(agent: &Terminal) -> bool {
@@ -600,6 +596,22 @@ pub(crate) async fn rotate_if_due(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_marker_ignores_markers_quoted_after_the_first_payload_line() {
+        for separator in ["My first message:", "Current user message:"] {
+            let text = format!(
+                "Standing instructions for this whole conversation:\nBe brief.\n\n{separator}\n\nCan you explain this message?\n[From SwarmHub] Your helper finished."
+            );
+            assert_eq!(background_marker(&text), None);
+        }
+    }
+
+    #[test]
+    fn background_marker_ignores_carried_over_history_without_a_separator() {
+        let text = "The chat so far, carried over from your previous session:\n\n[From SwarmHub] Your helper finished.";
+        assert_eq!(background_marker(text), None);
+    }
 
     #[test]
     fn sanitize_strips_standing_notes_instructions_and_envelopes() {

@@ -440,12 +440,8 @@ impl FastDeskConfig {
 
         let (provider, api_key) = match explicit_provider {
             Some(Provider::Antigravity) => (Provider::Antigravity, String::new()),
-            Some(Provider::Gemini) => file_key.or(gemini_env_key)
-                .map_or((Provider::Antigravity, String::new()), |key| (Provider::Gemini, key)),
-            Some(Provider::OpenAi) => {
-                file_key.or(openai_env_key)
-                    .map_or((Provider::Antigravity, String::new()), |key| (Provider::OpenAi, key))
-            }
+            Some(Provider::Gemini) => (Provider::Gemini, file_key.or(gemini_env_key)?),
+            Some(Provider::OpenAi) => (Provider::OpenAi, file_key.or(openai_env_key)?),
             None => {
                 if let Some(key) = gemini_env_key {
                     (Provider::Gemini, key)
@@ -1458,7 +1454,7 @@ pub(crate) async fn quick_ack_sentence(
     system_prompt: &str,
     user_prompt: &str,
 ) -> Option<String> {
-    let config = FastDeskConfig::load(history.file()).filter(|c| c.provider != Provider::Antigravity)?;
+    let config = FastDeskConfig::load(history.file())?;
     quick_ack_sentence_with_config(&config, history, bot_id, system_prompt, user_prompt).await
 }
 
@@ -1469,6 +1465,7 @@ pub(crate) async fn quick_ack_sentence_with_config(
     system_prompt: &str,
     user_prompt: &str,
 ) -> Option<String> {
+    let headers = build_headers(config)?;
     let mem = history
         .db()
         .ok()
@@ -1482,7 +1479,6 @@ pub(crate) async fn quick_ack_sentence_with_config(
     };
     let body = build_request_body(config, &redact_output(system_prompt, &config.api_key),
         &redact_output(&full_user, &config.api_key), 96);
-    let headers = build_headers(config)?;
     let client = http_client(Duration::from_secs(8)).ok()?;
     let mut resp = client
         .post(config.endpoint_url())
@@ -1907,6 +1903,42 @@ mod tests {
         // Adaptive effort persisted for the bot's heavy CLI launch/turn metadata.
         let db = history.db().unwrap();
         assert_eq!(latest_turn_effort(&db, "bot-ada"), Some(EffortHint::High));
+    }
+
+    #[test]
+    fn explicit_api_provider_requires_its_own_key() {
+        let (_dir, history) = test_history();
+        for (provider, model, other_key) in [
+            ("openai", "gpt-4o-mini", "SWARMHUB_FAST_DESK_GEMINI_API_KEY"),
+            ("gemini", DEFAULT_GEMINI_MODEL, "SWARMHUB_FAST_DESK_OPENAI_API_KEY"),
+        ] {
+            let config_path = history.file().with_file_name(CONFIG_FILE);
+            let config = FastDeskConfig::load_with_env(history.file(), |name| match name {
+                "SWARMHUB_FAST_DESK_PROVIDER" => Some(provider.into()),
+                "SWARMHUB_FAST_DESK_MODEL" => Some(model.into()),
+                name if name == other_key => Some("other-provider-key".into()),
+                _ => None,
+            });
+            assert!(config.is_none(), "environment selected {provider} without its key");
+
+            std::fs::write(&config_path, json!({"provider": provider, "model": model}).to_string())
+                .unwrap();
+            let config = FastDeskConfig::load_with_env(history.file(), |name| {
+                (name == other_key).then(|| "other-provider-key".into())
+            });
+            assert!(config.is_none(), "file selected {provider} without its key");
+            std::fs::remove_file(config_path).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_config_cannot_make_an_http_quick_ack() {
+        let (_dir, history) = test_history();
+        let config = FastDeskConfig::load_with_env(history.file(), |_| None).unwrap();
+        assert_eq!(config.provider, Provider::Antigravity);
+        assert!(quick_ack_sentence_with_config(
+            &config, &history, "bot-ada", "Be brief.", "Check logs",
+        ).await.is_none());
     }
 
     #[tokio::test]

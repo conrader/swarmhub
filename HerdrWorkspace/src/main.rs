@@ -2708,7 +2708,22 @@ async fn send_message_inner(
         prompt.insert_str(INTRO.len(), &format!("{instruction}{token}"));
     }
     let bot_id = w.history.reader().ok().and_then(|db| {
-        let key = agent.launch_key()?;
+        // A terminal can lose its launch label while the journal still knows its owner.
+        let saved_key: String;
+        let key = if let Some(key) = agent.launch_key() {
+            key
+        } else if body.queue_if_busy {
+            saved_key = db.query_row(
+                "SELECT launch_key FROM journal WHERE agent=?1 AND core_id=?2
+                 AND address=?3 AND created_ms=?4 AND launch_key IS NOT NULL AND state!='not_sent'
+                 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![agent.display_name(), hello.core.id, agent.address, agent.created_ms],
+                |row| row.get(0),
+            ).ok()?;
+            &saved_key
+        } else {
+            return None;
+        };
         match bots::of_launch(&db, key).ok()? {
             bots::Who::Bot(bot) => Some(bot.id),
             _ => None,
@@ -2761,21 +2776,21 @@ async fn send_message_inner(
                 return Err(ApiError::Storage(err).recorded(record));
             }
             // The desk can claim the durable row while Fast Front Desk runs.
-            if agent_busy && let (Some(bot_id), Some(key)) = (bot_id, agent.launch_key()) {
-                let key = key.to_owned();
+            if agent_busy && let Some(bot_id) = bot_id {
                 let core_id = hello.core.id.clone();
                 let w_preempt = w.clone();
                 let force_handoff = !files.is_empty() || quote.is_some();
                 tokio::spawn(async move {
-                    if let Some((active, started)) = active {
+                    if let (Some((active, started)), Some(key)) = (active, agent.launch_key()) {
                         fast_desk::handle_busy_message(
-                            &w_preempt, &bot_id, &key, record, active, started, &body.text, force_handoff,
+                            &w_preempt, &bot_id, key, record, active, started, &body.text, force_handoff,
                         ).await;
                     }
                     if !w_preempt.history.release_fast_desk_preemption(record).unwrap_or(false) {
                         return;
                     }
-                    if antigravity_agent::working(&agent) {
+                    // Antigravity's delayed interrupt needs a launch label to revalidate the turn.
+                    if antigravity_agent::working(&agent) && agent.launch_key().is_some() {
                         bots::turn_guard::preempt_antigravity_background_turn(
                             &w_preempt, &core_id, &bot_id, &agent,
                         ).await;
@@ -3497,14 +3512,17 @@ mod steer_turn_tests {
     pub(super) fn spawn_mock_core(
         socket: &std::path::Path,
         agent: serde_json::Value,
-    ) -> (Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    ) -> (Arc<Mutex<Vec<String>>>, Arc<tokio::sync::Notify>, tokio::task::JoinHandle<()>) {
         let listener = UnixListener::bind(socket).unwrap();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let sent_copy = sent.clone();
+        let sent_notice = Arc::new(tokio::sync::Notify::new());
+        let notice = sent_notice.clone();
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let agent = agent.clone();
                 let sent = sent_copy.clone();
+                let notice = notice.clone();
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
                     let mut lines = BufReader::new(reader).lines();
@@ -3532,6 +3550,7 @@ mod steer_turn_tests {
                             "templates.list" => json!({"templates":[{"name":"fixture","description":"test"}]}),
                             "terminal.send" => {
                                 sent.lock().unwrap().push(p["text"].as_str().unwrap().to_owned());
+                                notice.notify_one();
                                 json!({"status":"working","started":true})
                             }
                             other => panic!("unexpected mock core method: {other}"),
@@ -3543,7 +3562,43 @@ mod steer_turn_tests {
                 });
             }
         });
-        (sent, task)
+        (sent, sent_notice, task)
+    }
+
+    #[tokio::test]
+    async fn person_pending_preempts_a_busy_bot_without_a_launch_label() {
+        let (root, history) = bots::testing::journal(&["Main"]);
+        let key = bots::testing::session(&history, "Main", "t1");
+        let bot = bots::testing::bot(&history, "Main");
+        history.db().unwrap().execute(
+            "UPDATE journal SET text='[From SwarmHub] Your helper finished.', at_ms=1
+             WHERE launch_key=?1",
+            [&key],
+        ).unwrap();
+
+        let terminal = json!({
+            "address": "t1", "created_ms": 42, "name": bot.agent_name, "state": "live",
+            "template": "antigravity", "status": {"state": "working", "app": "antigravity"},
+            "labels": {"swarmhub.workspace": "agent"}
+        });
+        let agent = serde_json::from_value(terminal.clone()).unwrap();
+        let socket = root.path().join("core.sock");
+        let (sent, sent_notice, server) = spawn_mock_core(&socket, terminal);
+        let w = test_workspace(socket, history.clone());
+        assert_eq!(bots::desk::busy_front_desk_turn(&w, "core", &agent), None);
+        let body = serde_json::from_value(json!({"text": "Follow-up", "queue_if_busy": true})).unwrap();
+        let response = send_message_inner(w, "t1".into(), 42, body, vec![]).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        let preempt_after: i64 = history.db().unwrap().query_row(
+            "SELECT preempt_after_ms FROM person_pending WHERE bot=?1",
+            [&bot.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(preempt_after, 0, "a missing launch label disables triage");
+        tokio::time::timeout(std::time::Duration::from_secs(2), sent_notice.notified())
+            .await.expect("the busy helper turn should receive a preemption steer");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        server.abort();
     }
 
     #[tokio::test]
@@ -3562,7 +3617,7 @@ mod steer_turn_tests {
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
         });
         let socket = root.path().join("core.sock");
-        let (sent, server) = spawn_mock_core(&socket, agent_json);
+        let (sent, _, server) = spawn_mock_core(&socket, agent_json);
         let w = test_workspace(socket, history.clone());
 
         // 1. Steering into a person turn sends clean text and records a journal task with detail='steer'.
@@ -3670,7 +3725,7 @@ mod steer_turn_tests {
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
         });
         let socket = root.path().join("core-blocked.sock");
-        let (sent, server) = spawn_mock_core(&socket, agent_json);
+        let (sent, _, server) = spawn_mock_core(&socket, agent_json);
         let w = test_workspace(socket, history.clone());
 
         let before: i64 = history
@@ -3720,7 +3775,7 @@ mod steer_turn_tests {
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
         });
         let socket_idle = root.path().join("core-idle-fallback.sock");
-        let (sent_idle, server_idle) = spawn_mock_core(&socket_idle, idle_agent);
+        let (sent_idle, _, server_idle) = spawn_mock_core(&socket_idle, idle_agent);
         let w_idle = test_workspace(socket_idle, history.clone());
 
         let resp = steer_turn(

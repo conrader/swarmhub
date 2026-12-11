@@ -541,7 +541,7 @@ mod tests {
         let (root, history) = crate::bots::testing::journal(&["Main"]);
         let key = crate::bots::testing::session(&history, "Main", "t1");
         let core = root.path().join("core.sock");
-        let (_, core_task) = spawn_mock_core(&core, json!({
+        let (_, _, core_task) = spawn_mock_core(&core, json!({
             "address":"t1","created_ms":1,"name":"Main","state":"live","template":"fixture",
             "status":{"state":"working"},"labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
         }));
