@@ -275,15 +275,32 @@ impl History {
         }
         migrate(&db, crate::bots::configured_server_timezone().as_deref())?;
         recover_interrupted_parks(&db)?;
-        db.execute(
+        let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+        // A reply is durable proof of delivery even when the process stopped before
+        // committing the queue settlement. Other interrupted writes are ambiguous.
+        tx.execute(
+            "UPDATE journal SET state='sent' WHERE state='pending' AND id IN (
+                SELECT p.task FROM person_pending p JOIN person_turn_members m ON m.task=p.task
+                WHERE p.state='delivering' AND (
+                    EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=p.task) OR
+                    EXISTS (SELECT 1 FROM task_reply_receipts WHERE task=m.lead)
+                )
+             )",
+            [],
+        )?;
+        tx.execute(
             "UPDATE journal SET state = 'unconfirmed' WHERE state = 'pending'
                AND NOT EXISTS (SELECT 1 FROM person_pending WHERE task = journal.id AND state = 'pending')",
             [],
         )?;
-        db.execute(
-            "UPDATE person_pending SET state = 'failed', finished_ms = ?1, prompt = '' WHERE state = 'delivering'",
+        tx.execute(
+            "UPDATE person_pending SET state=CASE WHEN EXISTS (
+                 SELECT 1 FROM journal WHERE id=person_pending.task AND state='sent'
+             ) THEN 'delivered' ELSE 'failed' END,
+             finished_ms=?1, prompt='' WHERE state='delivering'",
             [now()],
         )?;
+        tx.commit()?;
         db.execute(
             "UPDATE group_deliveries SET state = 'unconfirmed' WHERE state = 'pending'",
             [],
@@ -1027,6 +1044,128 @@ impl History {
         .collect()
     }
 
+    /// Claims the consecutive messages that can share one delivery. The journal keeps
+    /// the individual task IDs, while the first task identifies the runtime turn.
+    pub(crate) fn claim_person_burst(
+        db: &mut Connection,
+        head: &PersonPending,
+        coalesce: bool,
+    ) -> rusqlite::Result<Option<(Vec<PersonPending>, String)>> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM person_pending
+             WHERE id=?1 AND state='pending' AND address=?2 AND created_ms=?3)",
+            params![head.id, head.address, head.created_ms],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
+        let mut batch = vec![head.clone()];
+        let mut prompt = head.prompt.clone();
+        if coalesce && head.bot.is_some() {
+            let mut rows = tx.prepare_cached(
+                "SELECT p.id,p.core_id,p.address,p.created_ms,p.task,p.prompt,
+                        j.text,j.in_reply_to IS NOT NULL OR EXISTS(
+                            SELECT 1 FROM direct_task_files WHERE task_id=p.task)
+                 FROM person_pending p JOIN journal j ON j.id=p.task
+                 WHERE p.bot=?1 AND p.state='pending' AND p.id>=?2 ORDER BY p.id",
+            )?;
+            let mut rows = rows.query(params![head.bot, head.id])?;
+            const SEPARATOR: &str = "\n\n--- Next queued message ---\n\n";
+            while let Some(row) = rows.next()? {
+                let text: String = row.get(6)?;
+                if row.get::<_, bool>(7)? || text.trim_start().starts_with('/')
+                    || crate::agent::claude_control::is_control_message(&text)
+                {
+                    break;
+                }
+                let id = row.get(0)?;
+                if id == head.id {
+                    continue;
+                }
+                let next = PersonPending {
+                    id,
+                    bot: head.bot.clone(),
+                    core_id: row.get(1)?,
+                    address: row.get(2)?,
+                    created_ms: row.get(3)?,
+                    task: row.get(4)?,
+                    prompt: row.get(5)?,
+                };
+                if next.core_id != head.core_id || next.address != head.address
+                    || next.created_ms != head.created_ms
+                    || prompt.len() + SEPARATOR.len() + next.prompt.len() > crate::core::MAX_TASK_BYTES
+                {
+                    break;
+                }
+                prompt.push_str(SEPARATOR);
+                prompt.push_str(&next.prompt);
+                batch.push(next);
+            }
+        }
+        for item in &batch {
+            Self::claim_person_pending(&tx, item.id)?;
+            tx.execute(
+                "INSERT INTO person_turn_members(task, lead) VALUES (?1, ?2)",
+                params![item.task, head.task],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some((batch, prompt)))
+    }
+
+    pub(crate) fn release_person_burst(
+        db: &mut Connection,
+        batch: &[PersonPending],
+        launch: Option<&str>,
+        previous: Option<(i64, i64, i64)>,
+    ) -> rusqlite::Result<()> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(key) = launch {
+            let lead = batch[0].task;
+            if let Some((task, is_user, dispatched)) = previous {
+                tx.execute(
+                    "UPDATE session_active_task SET task_id=?3,is_user=?4,dispatched_ms=?5
+                     WHERE launch_key=?1 AND task_id=?2",
+                    params![key, lead, task, is_user, dispatched],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM session_active_task WHERE launch_key=?1 AND task_id=?2",
+                    params![key, lead],
+                )?;
+            }
+        }
+        for item in batch {
+            Self::release_person_pending(&tx, item.id)?;
+            tx.execute("DELETE FROM person_turn_members WHERE task=?1", [item.task])?;
+        }
+        tx.commit()
+    }
+
+    pub(crate) fn finish_person_burst(
+        db: &mut Connection,
+        batch: &[PersonPending],
+        queue_state: &str,
+        state: State,
+        detail: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lead = batch[0].task;
+        for item in batch {
+            tx.execute(
+                "UPDATE journal SET state=CASE WHEN ?2='start_not_observed' AND (
+                    EXISTS (SELECT 1 FROM task_reply_receipts WHERE task=?4)
+                    OR EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=?1)
+                 ) THEN 'sent' ELSE ?2 END, detail=?3
+                 WHERE id=?1 AND state='pending'",
+                params![item.task, state.as_str(), detail, lead],
+            )?;
+            Self::finish_person_pending(&tx, item.id, queue_state)?;
+        }
+        tx.commit()
+    }
+
     /// Atomically claims a pending person message for delivery (`pending` -> `delivering`).
     pub(crate) fn claim_person_pending(db: &Connection, id: i64) -> rusqlite::Result<bool> {
         let changed = db.execute(
@@ -1513,9 +1652,19 @@ pub(crate) fn migrate(
         version = target;
     }
     crate::project_notes::prepare_search(db)?;
-    // Idempotent hot-path indexes for large journals (avoids full-table scans without changing user_version).
+    // Idempotent burst membership schema and hot-path indexes.
     db.execute_batch(
-        "CREATE INDEX IF NOT EXISTS journal_launch_by_agent ON journal(agent, id DESC) WHERE launch_key IS NOT NULL;
+        "CREATE TABLE IF NOT EXISTS person_turn_members (
+             task INTEGER PRIMARY KEY REFERENCES journal(id) ON DELETE CASCADE,
+             lead INTEGER NOT NULL REFERENCES journal(id) ON DELETE CASCADE
+         );
+         CREATE INDEX IF NOT EXISTS person_turn_members_by_lead ON person_turn_members(lead);
+         CREATE TRIGGER IF NOT EXISTS person_turn_reply_observed AFTER INSERT ON task_reply_receipts
+         BEGIN
+             UPDATE journal SET state='sent' WHERE state='start_not_observed'
+                 AND id IN (SELECT task FROM person_turn_members WHERE lead=NEW.task);
+         END;
+         CREATE INDEX IF NOT EXISTS journal_launch_by_agent ON journal(agent, id DESC) WHERE launch_key IS NOT NULL;
          CREATE INDEX IF NOT EXISTS journal_parent_bot ON journal(parent_bot_id, id) WHERE parent_bot_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS journal_pending_by_profile ON journal(profile_id, core_id) WHERE state = 'pending';",
     )?;
@@ -1697,6 +1846,23 @@ pub(crate) fn unanswered_user_questions(
     .collect()
 }
 
+fn link_reply_to_task(db: &Connection, reply_id: i64, task_id: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO journal_reply_links (reply_id, task_id)
+         SELECT ?1, ?2 UNION ALL
+         SELECT ?1, task FROM person_turn_members
+         WHERE lead=(SELECT lead FROM person_turn_members WHERE task=?2)",
+        params![reply_id, task_id],
+    )?;
+    db.execute(
+        "UPDATE journal SET state='sent' WHERE state='start_not_observed'
+         AND id IN (SELECT l.task_id FROM journal_reply_links l
+                    JOIN person_turn_members m ON m.task=l.task_id WHERE l.reply_id=?1)",
+        [reply_id],
+    )?;
+    Ok(())
+}
+
 fn stamp_reply_links(
     db: &Connection,
     launch_key: &str,
@@ -1742,10 +1908,7 @@ fn stamp_reply_links(
                 params![valid[0], reply_id],
             )?;
             for task_id in valid {
-                db.execute(
-                    "INSERT OR IGNORE INTO journal_reply_links (reply_id, task_id) VALUES (?1, ?2)",
-                    params![reply_id, task_id],
-                )?;
+                link_reply_to_task(db, reply_id, task_id)?;
             }
             return Ok(());
         }
@@ -1774,10 +1937,7 @@ fn stamp_reply_links(
                     "UPDATE journal SET reply_to_id = ?1 WHERE id = ?2",
                     params![task_id, reply_id],
                 )?;
-                db.execute(
-                    "INSERT OR IGNORE INTO journal_reply_links (reply_id, task_id) VALUES (?1, ?2)",
-                    params![reply_id, task_id],
-                )?;
+                link_reply_to_task(db, reply_id, task_id)?;
             }
         }
         // When is_user == 0 (helper wakeup / desk task), intentionally leave reply_to_id = NULL
@@ -1795,6 +1955,7 @@ fn stamp_reply_links(
                  FROM journal t
                  WHERE t.core_id = ?1 AND t.address = ?2 AND t.created_ms = ?3
                    AND t.kind = 'task' AND t.state != 'not_sent' AND t.id < ?4
+                   AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=t.id AND p.state!='delivered')
                    AND t.id NOT IN (SELECT launch FROM warm_launches WHERE first_task_ms IS NULL)
                  ORDER BY t.id DESC LIMIT 1",
                 params![core_id, addr, created, reply_id],
@@ -1809,10 +1970,7 @@ fn stamp_reply_links(
                     "UPDATE journal SET reply_to_id = ?1 WHERE id = ?2",
                     params![task_id, reply_id],
                 )?;
-                db.execute(
-                    "INSERT OR IGNORE INTO journal_reply_links (reply_id, task_id) VALUES (?1, ?2)",
-                    params![reply_id, task_id],
-                )?;
+                link_reply_to_task(db, reply_id, task_id)?;
             }
         }
     }
@@ -2455,6 +2613,31 @@ mod tests {
         assert_eq!(state_of("journal", task3), "unconfirmed");
         assert!(History::has_person_pending_for_bot(&db, "comms-id").unwrap());
         assert!(!History::has_person_pending_for_session(&db, None, "core", "t2", 20).unwrap());
+    }
+
+    #[test]
+    fn person_pending_keeps_commands_atomic_and_preserves_a_single_prompt() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state":"live","address":"t1","created_ms":10
+        })).unwrap();
+        let mut queued = Vec::new();
+        for (text, prompt) in [("First", "  First prompt  "), ("/compact", "/compact"), ("Last", "Last prompt")] {
+            let (task, _) = history.start_task("core", &agent, text, None, false, &[]).unwrap();
+            let id = history.enqueue_person_pending(Some("bot"), "core", &agent, task, prompt).unwrap();
+            queued.push((id, prompt));
+        }
+        let mut db = history.db().unwrap();
+        for (id, original) in queued {
+            let waiting = History::pending_person_messages(&db).unwrap();
+            let (batch, prompt) = History::claim_person_burst(&mut db, &waiting[0], true).unwrap().unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].id, id);
+            assert_eq!(prompt, original);
+            History::finish_person_burst(&mut db, &batch, "delivered", State::Sent, None).unwrap();
+        }
+        assert!(History::pending_person_messages(&db).unwrap().is_empty());
     }
 
     #[test]

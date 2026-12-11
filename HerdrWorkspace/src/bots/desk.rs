@@ -1510,120 +1510,105 @@ fn ready_outbox_at(db: &rusqlite::Connection, at: i64) -> Vec<Waiting> {
     .unwrap_or_default()
 }
 
-/// Delivers one queued person-priority message once its agent's active turn finishes.
-/// Returns `true` when the row settled (delivered or failed) and the desk should wake immediately.
+/// Delivers the next queued person turn once its agent is free.
 async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> bool {
-    let claimed = w.history.db().is_ok_and(|db| {
-        let _ = crate::history::History::expire_stale_person_pending(&db);
-        crate::history::History::claim_person_pending(&db, item.id).unwrap_or(false)
-    });
-    if !claimed {
-        return false;
-    }
-    let release = || {
-        if let Ok(db) = w.history.db() {
-            let _ = crate::history::History::release_person_pending(&db, item.id);
-        }
-    };
+    use crate::{core::Failure, history::{History, State}};
+
     let fail = |why: &str| {
-        if let Ok(db) = w.history.db() {
-            let _ = crate::history::History::finish_person_pending(&db, item.id, "failed");
+        if let Ok(mut db) = w.history.db()
+            && let Ok(Some((batch, _))) = History::claim_person_burst(&mut db, item, false)
+        {
+            return History::finish_person_burst(&mut db, &batch, "failed", State::NotSent, Some(why)).is_ok();
         }
-        let _ = w.history.finish(item.task, crate::history::State::NotSent, Some(why), None);
+        false
     };
     let Ok(hello) = w.core.identify().await else {
-        release();
         return false;
     };
     if hello.core.id != item.core_id {
-        fail("Herdr Core changed before the queued message could be sent.");
-        return true;
+        return fail("Herdr Core changed before the queued message could be sent.");
     }
     let agent = if let Some(ref bot_id) = item.bot
         && (item.address.is_empty() || item.created_ms == 0)
     {
         match resolve_bot_agent_for_person(w, &hello.core.id, bot_id).await {
-            Ok(Some(agent)) => {
-                if let Ok(db) = w.history.db() {
-                    let _ = db.execute(
-                        "UPDATE person_pending SET address=?2, created_ms=?3 WHERE id=?1 AND state='delivering'",
-                        params![item.id, agent.address, agent.created_ms],
-                    );
-                }
-                agent
-            }
-            Ok(None) => {
-                release();
-                return false;
-            }
-            Err(why) => {
-                fail(&why);
-                return true;
-            }
+            Ok(Some(agent)) => agent,
+            Ok(None) => return false,
+            Err(why) => return fail(&why),
         }
     } else {
         match w.core.agent(&item.address, item.created_ms).await {
             Ok(agent) if agent.require_live().is_ok() => agent,
-            Ok(_) | Err(crate::core::Failure::Missing) => {
-                if item.bot.is_some()
-                    && w.history.db().is_ok_and(|db| {
-                        db.query_row(
-                            "SELECT address='' OR created_ms=0 FROM person_pending WHERE id=?1",
-                            [item.id],
-                            |r| r.get::<_, bool>(0),
-                        )
-                        .unwrap_or(false)
-                    })
-                {
-                    release();
-                    return false;
-                }
-                fail("The agent ended before the queued message could be sent.");
-                return true;
+            Ok(_) | Err(Failure::Missing) => {
+                return fail("The agent ended before the queued message could be sent.");
             }
-            Err(_) => {
-                release();
-                return false;
-            }
+            Err(_) => return false,
         }
     };
-    let busy = agent
-        .status
-        .as_ref()
-        .is_some_and(|s| matches!(s.state.as_str(), "blocked" | "error"))
+    let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
+    let Ok(agent) = w.core.agent(&agent.address, agent.created_ms).await else {
+        return false;
+    };
+    if agent.require_live().is_err()
+        || agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "blocked" | "error"))
         || effectively_working(w, &agent).await
-        || agent
-            .launch_key()
-            .is_some_and(|key| w.approvals.waits_on(key).unwrap_or(true));
-    if busy {
-        release();
+        || agent.launch_key().is_some_and(|key| w.approvals.waits_on(key).unwrap_or(true))
+    {
         return false;
     }
     let agent = if crate::antigravity_agent::artifact_footer(&agent) {
-        crate::antigravity_agent::recover_footer_if_free(w, &agent)
-            .await
-            .unwrap_or(agent)
+        crate::antigravity_agent::recover_footer_if_free(w, &agent).await.unwrap_or(agent)
     } else {
         agent
     };
     if crate::bot_agent_settings::delivery(w, &agent, Some(&hello.core.id), item.bot.as_deref()).is_err() {
-        release();
         return false;
     }
-    let (prompt, riding) = with_person_riders(&w.history, &agent, item.prompt.clone());
-    let wait = if warm::starting(&w.history, &agent) {
-        warm::Wait::Queued
-    } else {
-        warm::Wait::Held
+    let starting = warm::starting(&w.history, &agent);
+    let coalesce = !warm::Start::of(&w.history, &agent).warm;
+    let (batch, prompt, active) = {
+        let Ok(mut db) = w.history.db() else { return false };
+        let _ = History::expire_stale_person_pending(&db);
+        let Ok(Some((batch, prompt))) = History::claim_person_burst(&mut db, item, coalesce) else {
+            return false;
+        };
+        let active = agent.launch_key().and_then(|key| {
+            db.query_row(
+                "SELECT task_id,is_user,dispatched_ms FROM session_active_task WHERE launch_key=?1",
+                [key],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            ).optional().ok().flatten()
+        });
+        (batch, prompt, active)
     };
-    let sent = crate::deliver_task_waiting(w.clone(), agent, item.task, prompt, wait).await;
+    if let Some(key) = agent.launch_key() {
+        let _ = w.history.set_active_task_from_journal(key, item.task);
+    }
+    let (prompt, riding) = with_person_riders(&w.history, &agent, prompt);
+    let wait = if starting { warm::Wait::Queued } else { warm::Wait::Held };
+    let sent = w.send_to_agent_waiting(&agent, prompt, None, Some(item.task), wait).await;
+    let Ok(mut db) = w.history.db() else { return false };
+    let (queue_state, state, detail) = match &sent {
+        Ok(delivery) if delivery.started == Some(false) => ("delivered", State::StartNotObserved, None),
+        Ok(_) => ("delivered", State::Sent, None),
+        Err(error) if matches!(error, Failure::Unreachable)
+            || matches!(error, Failure::Rejected(kind, _) if matches!(kind.as_str(), "blocked" | "status_mismatch")) =>
+        {
+            // These failures prove that the terminal write did not happen.
+            let _ = History::release_person_burst(&mut db, &batch, agent.launch_key(), active);
+            return false;
+        }
+        Err(error) => {
+            let (state, detail) = crate::delivery_failure(error);
+            ("failed", state, detail)
+        }
+    };
+    if History::finish_person_burst(&mut db, &batch, queue_state, state, detail).is_err() {
+        return false;
+    }
+    drop(db);
     if sent.is_ok() {
         person_rode(&w.history, &riding, item.task);
-        if let Ok(db) = w.history.db() {
-            let _ = crate::history::History::finish_person_pending(&db, item.id, "delivered");
-        }
-    } else if let Ok(db) = w.history.db() {
-        let _ = crate::history::History::finish_person_pending(&db, item.id, "failed");
     }
     true
 }
@@ -4685,6 +4670,13 @@ Started the background server.\n\
                             ]}),
                             "terminal.read" => serde_json::json!({"text": ">\n", "complete": true}),
                             "terminal.send" => {
+                                let refused = terminals.lock().unwrap().iter().any(|t| t["test_refuse_send"] == true);
+                                if refused {
+                                    let resp = serde_json::json!({"jsonrpc":"2.0","id":id,
+                                        "error":{"message":"Busy","data":{"kind":"status_mismatch"}}});
+                                    writer.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                                    continue;
+                                }
                                 send_calls.lock().unwrap().push(req["params"].clone());
                                 serde_json::json!({"status": "working", "started": true, "turn": 1})
                             }
@@ -5117,11 +5109,19 @@ Started the background server.\n\
 
         let old_term: Terminal = serde_json::from_value(terminals.lock().unwrap()[0].clone()).unwrap();
         let (pending_task, _) = history
-            .start_task("core", &old_term, "Konrad queued msg", None, false, &[])
-            .unwrap();
+            .start_message("core", &old_term, "Konrad queued msg", None, false, &[])
+            .await.unwrap().unwrap();
         let pending_id = history
             .enqueue_person_pending(Some(&bot.id), "core", &old_term, pending_task, "Konrad queued msg")
             .unwrap();
+        let mut queued = vec![(pending_id, pending_task)];
+        for text in ["Second follow-up", "Third follow-up"] {
+            let (task, _) = history.start_message("core", &old_term, text, None, false, &[])
+                .await.unwrap().unwrap();
+            let prompt = format!("[SwarmHub message #{task}]\n{text}");
+            let id = history.enqueue_person_pending(Some(&bot.id), "core", &old_term, task, &prompt).unwrap();
+            queued.push((id, task));
+        }
         let stale_snapshot = crate::history::History::pending_person_messages(&history.db().unwrap())
             .unwrap()
             .into_iter()
@@ -5172,6 +5172,7 @@ Started the background server.\n\
             "address": "t2",
             "created_ms": 99,
             "name": bot.agent_name,
+            "test_refuse_send": true,
             "state": "live",
             "template": "antigravity",
             "status": {"state": "idle", "msg": ""},
@@ -5183,23 +5184,40 @@ Started the background server.\n\
             .into_iter()
             .find(|p| p.id == pending_id)
             .unwrap();
+        assert!(!deliver_person(&w, &refreshed_row).await);
+        assert!(send_calls.lock().unwrap().is_empty());
+        let states = |pending, task| history.db().unwrap().query_row(
+            "SELECT p.state,j.state FROM person_pending p JOIN journal j ON j.id=p.task
+             WHERE p.id=?1 AND p.task=?2",
+            params![pending, task],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ).unwrap();
+        for &(pending, task) in &queued {
+            assert_eq!(states(pending, task), ("pending".into(), "pending".into()));
+        }
+        terminals.lock().unwrap()[0]["test_refuse_send"] = serde_json::json!(false);
         assert!(deliver_person(&w, &refreshed_row).await);
+        assert!(!deliver_person(&w, &refreshed_row).await);
 
         let calls = send_calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["terminal"].as_str(), Some("t2"));
-        assert!(calls[0]["text"].as_str().unwrap_or("").contains("Konrad queued msg"));
+        let text = calls[0]["text"].as_str().unwrap();
+        let first = text.find("Konrad queued msg").unwrap();
+        let second = text.find(&format!("[SwarmHub message #{}]\nSecond follow-up", queued[1].1)).unwrap();
+        let third = text.find(&format!("[SwarmHub message #{}]\nThird follow-up", queued[2].1)).unwrap();
+        assert!(first < second && second < third);
         drop(calls);
 
+        for &(pending, task) in &queued {
+            assert_eq!(states(pending, task), ("delivered".into(), "sent".into()));
+        }
         let db = history.db().unwrap();
-        let state: String = db
-            .query_row("SELECT state FROM person_pending WHERE id=?1", [pending_id], |r| r.get(0))
-            .unwrap();
-        assert_eq!(state, "delivered");
-        let task_state: String = db
-            .query_row("SELECT state FROM journal WHERE id=?1", [pending_task], |r| r.get(0))
-            .unwrap();
-        assert_eq!(task_state, "sent");
+        assert!(crate::history::publish_reply_on(&db, &key2, "test", "One answer", None).unwrap());
+        let linked: Vec<i64> = db.prepare(
+            "SELECT task_id FROM journal_reply_links WHERE reply_id=(SELECT max(id) FROM journal) ORDER BY task_id"
+        ).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(linked, queued.iter().map(|&(_, task)| task).collect::<Vec<_>>());
 
         server.abort();
     }

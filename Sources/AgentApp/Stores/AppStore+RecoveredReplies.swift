@@ -229,6 +229,15 @@ extension AppStore {
                                     in bot: Bot, group: GroupChat?, serverID: String) {
         let conversation: any Conversation = group as (any Conversation)? ?? bot
         guard let index = conversation.messages.firstIndex(where: { $0 === row }) else { return }
+        let journalID = "\(serverID):\(reply.id)"
+        let sharedTasks = row.deliveryReceipt?.personQueued == true ? (reply.replyToIds ?? []) : []
+        if sharedTasks.count > 1, row.attachments.isEmpty,
+           row.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let saved = conversation.messages.first(where: { $0 !== row && $0.metadata["herdrJournal"] == journalID }) {
+            saved.linkSharedWorkspaceReply(to: sharedTasks, serverID: serverID, in: conversation.messages)
+            conversation.messages.remove(at: index)
+            return
+        }
         row.metadata[HerdrMessageDelivery.runtimeWarningKey] = nil
         let origin = row.metadata[TurnReplyText.origin] ?? row.id.uuidString
         // Older receipts can predate explicit steer ownership. Only cross adjacent guidance
@@ -271,7 +280,10 @@ extension AppStore {
                                            seconds: answer.runSummary?.seconds, tools: answer.runSummary?.tools ?? answer.activity?.total ?? 0)
         }
         let targetRow = earlier.first ?? answer
-        targetRow.metadata["herdrJournal"] = "\(serverID):\(reply.id)"
+        targetRow.metadata["herdrJournal"] = journalID
+        if sharedTasks.count > 1 {
+            targetRow.linkSharedWorkspaceReply(to: sharedTasks, serverID: serverID, in: conversation.messages)
+        }
         lookupCaches.invalidateServerCards()
         let replyToId = reply.replyToId ?? reply.answerTo?.id ?? reply.replyTo?.id ?? receiptTaskID
         Self.applyHerdrReplyCorrelation(
@@ -303,4 +315,21 @@ extension AppStore {
         }
     }
 
+}
+
+
+extension ChatMessage {
+    var sharedWorkspaceQuestionIDs: [UUID] {
+        metadata["sharedWorkspaceQuestionIDs"]?.split(separator: ",").compactMap {
+            UUID(uuidString: String($0))
+        } ?? []
+    }
+
+    @MainActor fileprivate func linkSharedWorkspaceReply(to tasks: [Int], serverID: String, in messages: [ChatMessage]) {
+        let taskKeys = Set(tasks.map { AppStore.herdrTaskIDValue(serverID: serverID, taskID: $0) })
+        let questions = messages.filter {
+            $0.role == .user && $0.metadata[AppStore.herdrTaskIDKey].map(taskKeys.contains) == true
+        }
+        metadata["sharedWorkspaceQuestionIDs"] = questions.map { $0.id.uuidString }.joined(separator: ",")
+    }
 }

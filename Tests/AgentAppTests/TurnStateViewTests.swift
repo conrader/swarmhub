@@ -189,3 +189,33 @@ private func savedReplyPlaceholder(personQueued: Bool) -> ChatMessage {
     #expect(TurnStateFooter.text(for: recovering) == "Checking the workspace for your reply…")
     #expect(store.workspaceActivity().first?.detail == "Checking for a saved reply")
 }
+
+@MainActor @Test func workspaceQueueCaptionClearsWhenDeliveryStarts() {
+    let user = ChatMessage(role: .user, content: "Follow-up")
+    user.metadata[HerdrMessageDelivery.key] = HerdrMessageDelivery.queued.rawValue
+    #expect(HerdrMessageDelivery(user)?.queuedTranscriptLine == "Queued behind the current turn")
+    user.metadata[HerdrMessageDelivery.key] = HerdrMessageDelivery.sent.rawValue
+    #expect(HerdrMessageDelivery(user)?.queuedTranscriptLine == nil)
+    #expect(HerdrMessageDelivery(user)?.line == "Sent to the agent")
+}
+
+
+@MainActor @Test func recoveredWorkspaceBurstShowsOneAnswerLinkedToBothMessages() {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Echo", backend: .mock)
+    let first = ChatMessage(role: .user, content: "First", metadata: [AppStore.herdrTaskIDKey: "server:1"])
+    let second = ChatMessage(role: .user, content: "Second", metadata: [AppStore.herdrTaskIDKey: "server:2"])
+    let firstPlaceholder = savedReplyPlaceholder(personQueued: true)
+    let secondPlaceholder = savedReplyPlaceholder(personQueued: true)
+    bot.messages = [first, firstPlaceholder, second, secondPlaceholder]
+    let reply = HerdrClient.Item(id: 3, kind: "reply", text: "Shared answer", state: "received",
+                                 replyToId: 1, replyToIds: [1, 2])
+
+    store.restoreSavedAnswer(reply, results: [], for: firstPlaceholder, in: bot, group: nil, serverID: "server")
+    store.restoreSavedAnswer(reply, results: [], for: secondPlaceholder, in: bot, group: nil, serverID: "server")
+
+    let projection = ChatQueuePresentation(bot.messages)
+    #expect(bot.messages.filter { $0.role == .assistant }.map(\.content) == ["Shared answer"])
+    #expect(projection.answerByQuestionID[first.id] === firstPlaceholder)
+    #expect(projection.answerByQuestionID[second.id] === firstPlaceholder)
+}

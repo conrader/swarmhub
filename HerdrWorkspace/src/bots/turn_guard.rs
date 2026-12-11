@@ -78,11 +78,14 @@ impl ActiveTurnKind {
     }
 }
 
+const HUMAN_PREEMPT_BACKGROUND_STEER: &str = "[From SwarmHub] URGENT — A human message just arrived while you are handling background work. Save or hand off remaining work and finish this turn promptly so the human's message can be delivered and answered directly.";
+
 pub(crate) fn preemption_steer_message(kind: ActiveTurnKind) -> Option<&'static str> {
     match kind {
         ActiveTurnKind::HelperWakeup => Some(HUMAN_PREEMPT_HELPER_STEER),
         ActiveTurnKind::Checkin => Some(HUMAN_PREEMPT_CHECKIN_STEER),
-        ActiveTurnKind::Human | ActiveTurnKind::OtherBackground => None,
+        ActiveTurnKind::OtherBackground => Some(HUMAN_PREEMPT_BACKGROUND_STEER),
+        ActiveTurnKind::Human => None,
     }
 }
 
@@ -98,24 +101,22 @@ pub(crate) fn active_turn_kind(
         .prepare_cached(
             "SELECT id, at_ms, task_origin, detail FROM journal
              WHERE kind='task' AND core_id=?1 AND address=?2 AND created_ms=?3 AND state!='not_sent'
+               AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=journal.id
+                   AND p.state!='delivered'
+                   AND (p.state!='delivering' OR NOT EXISTS (
+                       SELECT 1 FROM session_active_task a WHERE a.launch_key=?4 AND a.task_id=p.task)))
+               AND (task_origin IS NOT 'user' OR state NOT IN ('pending','sending') OR EXISTS (
+                   SELECT 1 FROM session_active_task a WHERE a.launch_key=?4 AND a.task_id=journal.id))
+               AND NOT EXISTS (SELECT 1 FROM person_turn_members m WHERE m.task=journal.id AND m.lead!=m.task)
              ORDER BY id DESC LIMIT 1",
         )?
-        .query_row(params![core_id, address, created_ms as i64], |row| {
+        .query_row(params![core_id, address, created_ms as i64, launch_key], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .optional()?;
     let Some((turn_id, started_ms, task_origin, detail)) = latest else {
         return Ok((0, 0, ActiveTurnKind::Human));
     };
-    if let Some(key) = launch_key {
-        let active_user: Option<(i64, i64)> = db
-            .prepare_cached("SELECT task_id, is_user FROM session_active_task WHERE launch_key=?1")?
-            .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        if matches!(active_user, Some((sat_task, 1)) if sat_task >= turn_id) {
-            return Ok((turn_id, started_ms, ActiveTurnKind::Human));
-        }
-    }
     if task_origin.as_deref() == Some("user") || detail.as_deref() == Some("steer") {
         return Ok((turn_id, started_ms, ActiveTurnKind::Human));
     }
@@ -415,7 +416,7 @@ impl TurnGuard {
                 }
             }
 
-            if obs.turn_kind.is_background_housekeeping()
+            if obs.turn_kind.is_background_outbox()
                 && obs.person_waiting
                 && !obs.already_preempted
                 && !entry.background_preempted
@@ -732,6 +733,10 @@ pub(crate) async fn tick_and_steer(
             .iter()
             .find(|agent| agent.state == "live" && agent.launch_key() == Some(steer.launch_key.as_str()))
         {
+            if steer.reason == NudgeReason::HumanPreemptBackground {
+                let _ = preempt_background_turn(w, core_id, terminal, Some(steer.turn_id)).await;
+                continue;
+            }
             if w.core
                 .send_if_working(terminal, &steer.message)
                 .await
@@ -739,10 +744,6 @@ pub(crate) async fn tick_and_steer(
             {
                 if steer.reason == NudgeReason::MarathonCeiling {
                     let _ = record_marathon_ceiling_notice(&w.history, steer);
-                } else if steer.reason == NudgeReason::HumanPreemptBackground
-                    && let Ok(db) = w.history.db()
-                {
-                    mark_turn_preempted(&db, steer.turn_id);
                 }
             }
         }
@@ -751,13 +752,22 @@ pub(crate) async fn tick_and_steer(
 }
 
 /// Immediately injects a high-priority preemption steer via `core.send_if_working` when a human
-/// message arrives while the bot is mid-turn on a background housekeeping turn (helper wakeup or
-/// planned check-in). No-ops on human-initiated turns, non-working agents, or already-preempted
+/// message arrives while the bot is mid-turn on background work.
+/// No-ops on human-initiated turns, non-working agents, or already-preempted
 /// turns. Returns `true` when a preemption steer was sent.
 pub(crate) async fn preempt_background_turn_if_working(
     w: &Workspace,
     core_id: &str,
     agent: &Terminal,
+) -> bool {
+    preempt_background_turn(w, core_id, agent, None).await
+}
+
+async fn preempt_background_turn(
+    w: &Workspace,
+    core_id: &str,
+    agent: &Terminal,
+    expected_turn: Option<i64>,
 ) -> bool {
     if agent.require_live().is_err() {
         return false;
@@ -769,6 +779,7 @@ pub(crate) async fn preempt_background_turn_if_working(
     if !working {
         return false;
     }
+    let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
     let (turn_id, turn_kind, already_preempted) = match w.history.db().and_then(|db| {
         let (turn_id, _, kind) = active_turn_kind(
             &db,
@@ -784,7 +795,7 @@ pub(crate) async fn preempt_background_turn_if_working(
         Ok(info) => info,
         Err(_) => return false,
     };
-    if already_preempted {
+    if already_preempted || expected_turn.is_some_and(|expected| expected != turn_id) {
         return false;
     }
     let Some(message) = preemption_steer_message(turn_kind) else {
@@ -1451,6 +1462,16 @@ mod tests {
         }))
         .unwrap();
 
+        let queue = |task| {
+            history.enqueue_person_pending(Some(&bot.id), "core", &working_agent, task, "Follow-up").unwrap();
+        };
+        let queue_followup = || async {
+            let (task, _) = history.start_message("core", &working_agent, "Follow-up", None, false, &[])
+                .await.unwrap().unwrap();
+            queue(task);
+            task
+        };
+
         // 1. Human-initiated active turn: must NOT preempt or call Core.
         {
             let db = history.db().unwrap();
@@ -1461,6 +1482,7 @@ mod tests {
             ))
             .unwrap();
         }
+        queue_followup().await;
         assert!(!preempt_background_turn_if_working(&w, "core", &working_agent).await);
         assert!(send_calls.lock().unwrap().is_empty());
 
@@ -1469,14 +1491,21 @@ mod tests {
             let db = history.db().unwrap();
             db.execute_batch(&format!(
                 "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
-                 VALUES (2,'core','t1',100,'{}','task','sent','Helper finished',2000);
+                 VALUES (10,'core','t1',100,'{}','task','sent','Helper finished',2000);
                  INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
-                 VALUES ('{}','outcome','Helper finished','typed',2,2000,9999999);",
+                 VALUES ('{}','outcome','Helper finished','typed',10,2000,9999999);",
                 bot.agent_name, bot.id
             ))
             .unwrap();
         }
+        let queued = queue_followup().await;
         assert!(preempt_background_turn_if_working(&w, "core", &working_agent).await);
+        {
+            let db = history.db().unwrap();
+            assert!(is_turn_already_preempted(&db, 10));
+            assert!(!is_turn_already_preempted(&db, queued));
+        }
+        queue_followup().await;
         // Second arrival during the same helper-wakeup turn is deduped via `bg_preempted:{turn_id}`.
         assert!(!preempt_background_turn_if_working(&w, "core", &working_agent).await);
         {
@@ -1491,16 +1520,21 @@ mod tests {
             let db = history.db().unwrap();
             db.execute_batch(&format!(
                 "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
-                 VALUES (3,'core','t1',100,'{}','task','sent','Check-in',3000);
+                 VALUES (20,'core','t1',100,'{}','task','sent','Check-in',3000);
                  INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
-                 VALUES ('{}','checkin','Check-in','typed',3,3000,9999999);",
+                 VALUES ('{}','checkin','Check-in','typed',20,3000,9999999);",
                 bot.agent_name, bot.id
             ))
             .unwrap();
         }
+        let queued = queue_followup().await;
+        assert_eq!(active_turn_kind(&history.db().unwrap(), "core", "t1", 100, Some(MAIN_KEY)).unwrap().0, 20);
         assert!(preempt_background_turn_if_working(&w, "core", &working_agent).await);
         {
             let calls = send_calls.lock().unwrap();
+            let db = history.db().unwrap();
+            assert!(is_turn_already_preempted(&db, 20));
+            assert!(!is_turn_already_preempted(&db, queued));
             assert_eq!(calls.len(), 2);
             assert_eq!(calls[1]["if"], "working");
             assert_eq!(calls[1]["text"], HUMAN_PREEMPT_CHECKIN_STEER);

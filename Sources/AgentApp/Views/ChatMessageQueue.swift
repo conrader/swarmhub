@@ -146,8 +146,10 @@ struct ChatQueuePresentation {
                 if message.role == .assistant { lastAssistantIndex = transcript.count }
                 transcript.append(message)
                 order.append(message.id)
-                if message.role == .assistant, let questionID = message.replyToID, answerByQuestionID[questionID] == nil {
-                    answerByQuestionID[questionID] = message
+                if message.role == .assistant {
+                    for questionID in message.answeredQuestionIDs where answerByQuestionID[questionID] == nil {
+                        answerByQuestionID[questionID] = message
+                    }
                 }
             }
         }
@@ -159,6 +161,10 @@ struct ChatQueuePresentation {
 }
 
 extension ChatMessage {
+    var answeredQuestionIDs: [UUID] {
+        (replyToID.map { [$0] } ?? []) + sharedWorkspaceQuestionIDs
+    }
+
     var isQueuedUserMessage: Bool { role == .user && metadata[TurnWaitCopy.key] == "waiting" }
 }
 

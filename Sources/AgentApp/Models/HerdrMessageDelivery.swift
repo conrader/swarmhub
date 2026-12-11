@@ -22,6 +22,10 @@ enum HerdrMessageDelivery: String {
         }
     }
 
+    var queuedTranscriptLine: String? {
+        self == .queued ? "Queued behind the current turn" : nil
+    }
+
     var blocksRetry: Bool { self == .queued || self == .sent || self == .unconfirmed }
 
     static func runtimeWarning(program: String?, detail: String?) -> String {

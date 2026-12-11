@@ -214,7 +214,7 @@ struct MessageRowView: View, @MainActor Equatable {
                     Label(automatic, systemImage: "clock.arrow.circlepath").font(.caption2).foregroundStyle(.secondary)
                 }
                 if let delivery = HerdrMessageDelivery(message) {
-                    Text(delivery.line).font(.caption2).foregroundStyle(.secondary)
+                    Text(delivery.queuedTranscriptLine ?? delivery.line).font(.caption2).foregroundStyle(.secondary)
                         .accessibilityIdentifier("chat.message.deliveryStatus")
                 }
                 if message.isSteer || message.isCorrection, let caption = SteerCopy.caption(message) {
@@ -336,6 +336,7 @@ struct MessageRowView: View, @MainActor Equatable {
         && isAfterLatestReply
         && answerMessage == nil
         && message.metadata[AppStore.herdrTaskIDKey] != nil
+        && HerdrMessageDelivery(message)?.queuedTranscriptLine == nil
         && !message.isQueuedUserMessage
         && !message.isHeldForBurst
         && !message.isSteer
@@ -516,7 +517,8 @@ private struct MessageLiveStatusSectionBody: View {
 
     var body: some View {
         let canSendAsNext = store.canSendAsNextMessage(message, in: knownConversation)
-        let showsLiveDelivery = store.deliveryStatusLine(for: message, now: store.now()) != nil
+        let showsLiveDelivery = HerdrMessageDelivery(message)?.queuedTranscriptLine == nil
+            && store.deliveryStatusLine(for: message, now: store.now()) != nil
         let heldBurstBot = store.heldBurstBot(forLastRow: message)
         if showsLiveDelivery || heldBurstBot != nil {
             HStack(spacing: 6) {

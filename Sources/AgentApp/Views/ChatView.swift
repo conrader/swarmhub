@@ -37,8 +37,9 @@ struct ChatView: View {
     static func answerByQuestionID(_ shown: some Collection<ChatMessage>) -> [UUID: ChatMessage] {
         var map: [UUID: ChatMessage] = [:]
         for message in shown where message.role == .assistant {
-            guard let questionID = message.replyToID, map[questionID] == nil else { continue }
-            map[questionID] = message
+            for questionID in message.answeredQuestionIDs where map[questionID] == nil {
+                map[questionID] = message
+            }
         }
         return map
     }
@@ -47,9 +48,10 @@ struct ChatView: View {
     static func answerMap(cached: [UUID: ChatMessage], tail: ArraySlice<ChatMessage>) -> [UUID: ChatMessage] {
         var extra: [UUID: ChatMessage]?
         for message in tail where message.role == .assistant {
-            guard let questionID = message.replyToID, cached[questionID] == nil else { continue }
-            if extra == nil { extra = cached }
-            if extra?[questionID] == nil { extra?[questionID] = message }
+            for questionID in message.answeredQuestionIDs where cached[questionID] == nil {
+                if extra == nil { extra = cached }
+                if extra?[questionID] == nil { extra?[questionID] = message }
+            }
         }
         return extra ?? cached
     }

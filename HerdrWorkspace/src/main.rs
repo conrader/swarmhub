@@ -2681,6 +2681,7 @@ async fn send_message(
                 );
                 return Err(ApiError::Storage(err).recorded(record));
             }
+            // The queue row is durable before the guard steers the running turn.
             if agent_busy && bot_id.is_some() {
                 let w_preempt = w.clone();
                 let core_id = hello.core.id.clone();
