@@ -419,7 +419,7 @@ private struct InspectorTodosContent: View {
                 if errorNotice == nil, unsupportedNotice == nil { emptyState }
             } else {
                 if !buckets.groups.isEmpty {
-                    groupAttention(buckets.groups)
+                    GroupAttention(panel: self, groups: buckets.groups)
                 }
 
                 // 1. Failed / Needs Attention (sticky until resolved or dismissed)
@@ -449,7 +449,7 @@ private struct InspectorTodosContent: View {
                 }
 
                 if !buckets.groups.isEmpty {
-                    groupedPlans(buckets.groups)
+                    GroupedPlans(panel: self, groups: buckets.groups)
                 }
 
                 // 3. In Progress (auto-tracked helpers + active todos + live turn steps + active goals)
@@ -737,6 +737,13 @@ private struct InspectorTodosContent: View {
         var id: String { scoped.id }
     }
 
+    private struct GroupAttention: View {
+        let panel: InspectorTodosContent
+        let groups: [TodoGroup]
+
+        var body: some View { panel.groupAttention(groups) }
+    }
+
     @ViewBuilder private func groupAttention(_ groups: [TodoGroup]) -> some View {
         let attention = groups.flatMap { group in
             ([group.node.todo] + group.node.descendants)
@@ -753,17 +760,32 @@ private struct InspectorTodosContent: View {
         }
     }
 
+    private struct GroupedPlans: View {
+        let panel: InspectorTodosContent
+        let groups: [TodoGroup]
+
+        var body: some View { panel.groupedPlans(groups) }
+    }
+
     @ViewBuilder private func groupedPlans(_ groups: [TodoGroup]) -> some View {
         let firstOpen = Set(groups.filter { $0.node.hasOpenTodos }.prefix(3).map(\.id))
         sectionHeader("Plans / Groups", count: groups.count, symbol: "list.bullet.indent")
             .accessibilityIdentifier("inspector.todos.groups")
         ForEach(groups) { group in
-            groupCard(group, defaultExpanded: group.node.hasActiveSteps || firstOpen.contains(group.id))
+            GroupCard(panel: self, group: group, defaultExpanded: group.node.hasActiveSteps || firstOpen.contains(group.id))
                 .inspectorCard(padding: 9)
         }
     }
 
-    private func groupCard(_ group: TodoGroup, defaultExpanded: Bool) -> AnyView {
+    private struct GroupCard: View {
+        let panel: InspectorTodosContent
+        let group: TodoGroup
+        let defaultExpanded: Bool
+
+        var body: some View { panel.groupCard(group, defaultExpanded: defaultExpanded) }
+    }
+
+    private func groupCard(_ group: TodoGroup, defaultExpanded: Bool) -> some View {
         let node = group.node
         let key = group.id
         let rowID = "inspector.todos.group.\(key)"
@@ -781,7 +803,7 @@ private struct InspectorTodosContent: View {
                 }
             }
         )
-        return AnyView(VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 5) {
                 DisclosureGroup(isExpanded: expanded) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -792,7 +814,8 @@ private struct InspectorTodosContent: View {
                             if child.children.isEmpty {
                                 botTodoCard(child.todo, on: group.server, tree: group.tree)
                             } else {
-                                groupCard(TodoGroup(server: group.server, node: child, tree: group.tree),
+                                GroupCard(panel: self,
+                                          group: TodoGroup(server: group.server, node: child, tree: group.tree),
                                           defaultExpanded: child.hasActiveSteps)
                             }
                         }
@@ -847,7 +870,7 @@ private struct InspectorTodosContent: View {
             if showingQuickAdd, quickAddParent?.id == key {
                 quickAddCard(botID: node.todo.botID, name: node.todo.botName, server: group.server, parent: node.todo)
             }
-        })
+        }
     }
 
     @ViewBuilder private func botTodoCard(
