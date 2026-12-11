@@ -597,6 +597,7 @@ private func closedLoopbackPort() -> Int? {
         canvas.width = 400; canvas.height = 300;
         target.appendChild(canvas);
         this._canvas = canvas;
+        this._cursor = {};
         this.viewOnly = false;
         this._display = { pending: () => false, flip() {} };
         this.setUpdatesPaused = () => {};
@@ -626,7 +627,7 @@ private func closedLoopbackPort() -> Int? {
     #expect(result?["upCount"] as? Int == 1)
 }
 
-@MainActor @Test func takeoverSendsStationaryClickAndDragThroughNoVNC() async throws {
+@MainActor @Test func viewerKeepsNativeBrowserBoxCursorAndSendsClicksAndDragsThroughNoVNC() async throws {
     _ = NSApplication.shared
     let viewer = BrowserBoxViewer()
     viewer.webView.frame = NSRect(x: 0, y: 0, width: 400, height: 300)
@@ -682,11 +683,22 @@ private func closedLoopbackPort() -> Int? {
           bubbles: true, cancelable: true, buttons, clientX: x, clientY: y
         }));
       }
+      function cursorStates(canvas) {
+        const states = [getComputedStyle(canvas).cursor];
+        // Exercise the real noVNC update path with empty, transparent and opaque cursor images.
+        for (const [rgba, size] of [[[], 0], [[255, 0, 0, 0], 1], [[255, 0, 0, 255], 1]]) {
+          rfb._updateCursor(new Uint8Array(rgba), 0, 0, size, size);
+          states.push(getComputedStyle(canvas).cursor);
+        }
+        return states;
+      }
       const watch = open(false);
+      const watchingCursors = cursorStates(watch);
       mouse(watch, 'mousedown', 1, 50);
       const watchingCapture = document.captureElement !== null;
       window.swarmBox.disconnect();
       const canvas = open(true);
+      const controllingCursors = cursorStates(canvas);
       mouse(canvas, 'mousedown', 1, 50);
       // A stationary release can land on the canvas before hit testing the new overlay.
       mouse(canvas, 'mouseup', 0, 50);
@@ -699,6 +711,8 @@ private func closedLoopbackPort() -> Int? {
 
       mouse(canvas, 'mousedown', 1, 50);
       const proxy = document.getElementById('noVNC_mouse_capture_elem');
+      const capturedCursor = getComputedStyle(proxy).cursor;
+      const draggingCursors = cursorStates(canvas);
       mouse(proxy, 'mousemove', 1, 60);
       mouse(proxy, 'mousemove', 1, 70);
       mouse(proxy, 'mouseup', 0, 70);
@@ -722,10 +736,16 @@ private func closedLoopbackPort() -> Int? {
       return {
         watchingCapture, stationaryCapture, releasedWhileWatchingCapture,
         disconnectedCapture: document.captureElement !== null,
-        click, nextClick, drag, beforeWatching, whileWatching, afterWatching
+        click, nextClick, drag, beforeWatching, whileWatching, afterWatching,
+        watchingCursors, controllingCursors, capturedCursor, draggingCursors
       };
     })()
     """) as? [String: Any])
+    let nativeCursors = Array(repeating: "default", count: 4)
+    #expect(result["watchingCursors"] as? [String] == nativeCursors)
+    #expect(result["controllingCursors"] as? [String] == nativeCursors)
+    #expect(result["draggingCursors"] as? [String] == nativeCursors)
+    #expect(result["capturedCursor"] as? String == "default")
     #expect(result["watchingCapture"] as? Bool == false)
     #expect(result["stationaryCapture"] as? Bool == false)
     #expect(result["disconnectedCapture"] as? Bool == false)
@@ -1125,6 +1145,8 @@ private func closedLoopbackPort() -> Int? {
       try {
         let createdDisplay = null;
         window.RFB = function(target) {
+          this._canvas = document.createElement('canvas');
+          this._cursor = {};
           this._display = {
             pending: () => false,
             flip() { flipCount++; }

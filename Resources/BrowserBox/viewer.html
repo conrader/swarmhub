@@ -125,6 +125,10 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
       report({event: "error", detail: "The screen could not be opened."});
       return;
     }
+    // Keep the local pointer visible, including when noVNC copies it to the drag overlay.
+    const useLocalCursor = () => { current._canvas.style.cursor = "default"; };
+    current._cursor.clear = current._cursor.change = useLocalCursor;
+    useLocalCursor();
     // The old socket is closed, but its last frame can cover the new canvas during negotiation.
     if (previousFrame) {
       previousFrame.classList.add("previous-frame");

@@ -132,9 +132,10 @@ test("the native viewer holds its last frame through negotiation and drops it on
   class RFB extends EventTarget {
     constructor(target) {
       super();
-      this._canvas = {classList: {add() {}}, remove() {
+      this._canvas = {style: {}, classList: {add() {}}, remove() {
         target.children = target.children.filter((child) => child !== this);
       }};
+      this._cursor = {};
       target.append(this._canvas);
       this._display = {pending: () => false, flip() {}};
       this._rfbConnectionState = "connecting";
@@ -175,4 +176,63 @@ test("the native viewer holds its last frame through negotiation and drops it on
   assert.ok(screen.children.includes(frames[2]._canvas));
   frames[3].dispatchEvent(new Event("disconnect"));
   assert.deepEqual(screen.children, []);
+});
+
+test("the web viewer uses the native cursor while watching and controlling", async () => {
+  const page = await readFile(new URL("../web/desktop.js", import.meta.url), "utf8");
+  const elements = new Map();
+  const document = {
+    body: {append() {}},
+    createElement: () => ({
+      replaceChildren() {},
+      setAttribute() {},
+
+      callbacks: {},
+      addEventListener(name, callback) { this.callbacks[name] = callback; },
+      showModal() { this.open = true; }
+    }),
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, this.createElement());
+      return elements.get(id);
+    },
+    addEventListener() {}
+  };
+  const streams = [];
+  class RFB extends EventTarget {
+    constructor() {
+      super();
+      this._canvas = {style: {cursor: "none"}};
+      this._cursor = {
+        clear: () => { this._canvas.style.cursor = "none"; },
+        change: () => { this._canvas.style.cursor = "url(remote.png), default"; }
+      };
+      this._display = {flip() {}};
+      streams.push(this);
+    }
+    disconnect() {}
+    setUpdatesPaused() {}
+  }
+  const window = {addEventListener() {}};
+  vm.runInNewContext(page.replace('import("/vendor/novnc.js")', 'Promise.resolve({default: MockRFB})'), {
+    window, document, MockRFB: RFB, URL, location: {origin: "http://localhost", protocol: "http:"},
+    app: {authorized: true, online: true, token: "token", core: "core"},
+    active: () => ({bot: "bot"}),
+    idOf: () => "agent",
+    api: async (_path, request) => request ? {path: "/desktop/session/" + "A".repeat(43)} : {state: "running"}
+  });
+  await window.swarmDesktop.render();
+  const modes = [["desktop-open", true], ["desktop-control", false]];
+  for (const [button, viewOnly] of modes) {
+    document.getElementById(button).callbacks.click();
+    await new Promise(setImmediate);
+    const rfb = streams.at(-1);
+    assert.ok(rfb, document.getElementById("desktop-status").textContent);
+    assert.equal(rfb.viewOnly, viewOnly);
+    assert.equal(rfb._canvas.style.cursor, "default");
+    rfb._cursor.clear();
+    assert.equal(rfb._canvas.style.cursor, "default");
+    rfb._cursor.change();
+    assert.equal(rfb._canvas.style.cursor, "default");
+  }
+  assert.equal(streams.length, 2);
 });
