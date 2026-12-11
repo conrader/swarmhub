@@ -22,6 +22,28 @@ struct GroupTodosPanel: View {
     }
 }
 
+enum GroupedTodoAction: String, Equatable {
+    case start = "Start"
+    case forceStart = "Start anyway"
+    case markDone = "Mark Done"
+    case rename = "Rename todo"
+    case dismiss = "Dismiss"
+
+    static func available(for todo: FleetBotTodo, isGroupParent: Bool) -> [Self] {
+        guard todo.parsedSource != .helper, !todo.isDismissed,
+              isGroupParent || todo.isQueued else { return [] }
+        var actions: [Self] = []
+        if todo.isQueued {
+            actions.append(todo.isReady ? .start : .forceStart)
+        }
+        if todo.isOpen {
+            actions.append(.markDone)
+        }
+        actions.append(contentsOf: [.rename, .dismiss])
+        return actions
+    }
+}
+
 private struct InspectorTodosContent: View {
     enum Target {
         case bot(Bot)
@@ -736,6 +758,9 @@ private struct InspectorTodosContent: View {
     private func groupCard(_ group: TodoGroup, defaultExpanded: Bool) -> AnyView {
         let node = group.node
         let key = group.id
+        let rowID = "inspector.todos.group.\(key)"
+        let actions = GroupedTodoAction.available(for: node.todo, isGroupParent: true)
+        let isBusy = updatingTodos.contains(key)
         let expanded = Binding(
             get: { expandedGroups.contains(key) || (defaultExpanded && !collapsedGroups.contains(key)) },
             set: { value in
@@ -792,7 +817,7 @@ private struct InspectorTodosContent: View {
                     .accessibilityLabel(showsBotTag ? "\(node.todo.botName), \(node.todo.title)" : node.todo.title)
                     .accessibilityValue("\(node.doneLeafCount) of \(node.totalLeafCount) steps done")
                 }
-                .accessibilityIdentifier("inspector.todos.group.\(key).disclosure")
+                .accessibilityIdentifier("\(rowID).disclosure")
 
                 inlineActionButton(symbol: "plus", tint: .secondary, help: "Add step",
                                    accessibilityLabel: "Add a step to \(node.todo.title)") {
@@ -802,7 +827,14 @@ private struct InspectorTodosContent: View {
                     draftETA = ""
                 }
                 .disabled(addingTodo)
-                .accessibilityIdentifier("inspector.todos.group.\(key).add")
+                .accessibilityIdentifier("\(rowID).add")
+
+                if !actions.isEmpty {
+                    groupedTodoMenu(actions, todo: node.todo, on: group.server, rowID: rowID, isBusy: isBusy)
+                }
+            }
+            .contextMenu {
+                groupedTodoButtons(actions, todo: node.todo, on: group.server, rowID: rowID, isBusy: isBusy)
             }
             if showingQuickAdd, quickAddParent?.id == key {
                 quickAddCard(botID: node.todo.botID, name: node.todo.botName, server: group.server, parent: node.todo)
@@ -817,6 +849,7 @@ private struct InspectorTodosContent: View {
         let rowID = "inspector.todos.\(inAttention ? "attention" : tree == nil ? "flat" : "step").\(key)"
         let blockers = tree?.blockerTitles(for: todo) ?? todo.blockedBy.map { "#todo-\($0)" }
         let isBusy = updatingTodos.contains(key)
+        let actions = tree == nil ? [] : GroupedTodoAction.available(for: todo, isGroupParent: false)
         let bot = findBot(id: todo.botID, name: todo.botName, on: server)
         let mention = AppStore.makeTodoMention(
             todo,
@@ -894,6 +927,9 @@ private struct InspectorTodosContent: View {
                             }
                         }
                     }
+                    if !actions.isEmpty {
+                        groupedTodoMenu(actions, todo: todo, on: server, rowID: rowID, isBusy: isBusy)
+                    }
                     mentionButton(mention)
                         .accessibilityIdentifier("\(rowID).mention")
                 }
@@ -955,18 +991,22 @@ private struct InspectorTodosContent: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(rowID)
         .contextMenu {
-            if todo.isBlocked && !todo.isInProgress {
-                Button("Start anyway") {
-                    Task { await transitionTodo(todo, to: "in_progress", on: server, force: true) }
+            if !actions.isEmpty {
+                groupedTodoButtons(actions, todo: todo, on: server, rowID: rowID, isBusy: isBusy)
+            } else {
+                if todo.isBlocked && !todo.isInProgress {
+                    Button("Start anyway") {
+                        Task { await transitionTodo(todo, to: "in_progress", on: server, force: true) }
+                    }
+                    .disabled(isBusy)
+                    .accessibilityIdentifier("\(rowID).forceStart")
+                }
+                Button("Rename todo") {
+                    renameTitle = todo.title
+                    todoToRename = ScopedItem(server: server, item: todo)
                 }
                 .disabled(isBusy)
-                .accessibilityIdentifier("\(rowID).forceStart")
             }
-            Button("Rename todo") {
-                renameTitle = todo.title
-                todoToRename = ScopedItem(server: server, item: todo)
-            }
-            .disabled(isBusy)
         }
         .inspectorCard(padding: tree == nil || inAttention ? 9 : 6)
         .overlay {
@@ -979,6 +1019,52 @@ private struct InspectorTodosContent: View {
                     .strokeBorder(AppColor.caution.opacity(0.35), lineWidth: 1)
                     .allowsHitTesting(false)
             }
+        }
+    }
+
+    private func groupedTodoMenu(
+        _ actions: [GroupedTodoAction], todo: FleetBotTodo, on server: HerdrServer,
+        rowID: String, isBusy: Bool
+    ) -> some View {
+        Menu {
+            groupedTodoButtons(actions, todo: todo, on: server, rowID: rowID, isBusy: isBusy)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.caption)
+                .frame(width: 18, height: 18)
+        }
+        .menuIndicator(.hidden)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(isBusy)
+        .help("Todo actions")
+        .accessibilityLabel("Actions for \(todo.title)")
+        .accessibilityIdentifier("\(rowID).actions")
+    }
+
+    private func groupedTodoButtons(
+        _ actions: [GroupedTodoAction], todo: FleetBotTodo, on server: HerdrServer,
+        rowID: String, isBusy: Bool
+    ) -> some View {
+        ForEach(actions, id: \.self) { action in
+            Button(action.rawValue, role: action == .dismiss ? .destructive : nil) {
+                switch action {
+                case .start, .forceStart:
+                    Task {
+                        await transitionTodo(todo, to: "in_progress", on: server,
+                                             force: action == .forceStart ? true : nil)
+                    }
+                case .markDone:
+                    Task { await transitionTodo(todo, to: "done", on: server) }
+                case .rename:
+                    renameTitle = todo.title
+                    todoToRename = ScopedItem(server: server, item: todo)
+                case .dismiss:
+                    Task { await transitionTodo(todo, to: "dismissed", on: server) }
+                }
+            }
+            .disabled(isBusy)
+            .accessibilityIdentifier("\(rowID).\(action == .forceStart ? "forceStart" : action.rawValue)")
         }
     }
 

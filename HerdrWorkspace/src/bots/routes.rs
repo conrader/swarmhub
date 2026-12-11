@@ -1001,6 +1001,8 @@ async fn create_todo(State(w): State<Workspace>, Path(id): Path<String>, bytes: 
             &bytes,
             "Send a todo title and any optional status, eta, parent_id, depends_on, sort_order, or detail.",
         )?;
+        super::todos::validate_sort_order(wanted.sort_order)
+            .map_err(|why| refusal(StatusCode::BAD_REQUEST, "invalid", &why))?;
         let item = super::todos::Placement {
             parent_id: wanted.parent_id,
             depends_on: wanted.depends_on,
@@ -1958,6 +1960,20 @@ mod tests {
                 .header("Content-Type", "application/json")
                 .body(payload.to_string())
         };
+        let invalid_order = request(
+            reqwest::Method::POST,
+            endpoint.clone(),
+            json!({"title":"Out of range","sort_order":i64::MAX}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(invalid_order.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_of(invalid_order).await["error"],
+            "sort_order must be between 0 and 1000000000."
+        );
+
         let invalid_plan = request(
             reqwest::Method::POST,
             format!("{endpoint}/plan"),

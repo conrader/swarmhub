@@ -1663,9 +1663,11 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 75);
+        assert_eq!(tools.len(), 77);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
+            "todo_add_plan",
+            "todo_review",
             "gcal_calendars",
             "gcal_events",
             "gcal_freebusy",

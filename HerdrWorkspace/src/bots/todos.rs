@@ -5,10 +5,13 @@ use super::{Bot, Who};
 use crate::core::Terminal;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) const DONE_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 pub(crate) const DONE_PER_BOT_LIMIT: i64 = 50;
+const FLEET_LIMIT: i64 = 1000;
+const LIST_TEXT_LIMIT: i64 = 200;
+const MAX_SORT_ORDER: i64 = 1_000_000_000;
 const TITLE_MAX_CHARS: usize = 240;
 const HELPER_TITLE_MAX_CHARS: usize = 120;
 const ETA_MAX_CHARS: usize = 40;
@@ -201,24 +204,34 @@ pub(crate) fn closed_failure_detail(reason: Option<&str>, exit_code: Option<i32>
     }
 }
 
-fn hydrate(db: &Connection, mut todo: BotTodo) -> rusqlite::Result<BotTodo> {
-    let mut statement = db.prepare_cached(
-        "SELECT p.id, p.status NOT IN ('done', 'dismissed')
-         FROM bot_todo_deps d JOIN bot_todos p ON p.id = d.depends_on_id
-         WHERE d.todo_id = ?1 ORDER BY p.id",
-    )?;
-    for row in statement.query_map([todo.id], |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)))? {
-        let (id, open) = row?;
-        todo.depends_on.push(id);
-        if open {
-            todo.blocked_by.push(id);
+fn hydrate_many(db: &Connection, todos: &mut [BotTodo]) -> rusqlite::Result<()> {
+    for chunk in todos.chunks_mut(200) {
+        let indices: HashMap<_, _> = chunk.iter().enumerate()
+            .map(|(index, todo)| (todo.id, index))
+            .collect();
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let mut statement = db.prepare_cached(&format!(
+            "SELECT d.todo_id, p.id, p.status NOT IN ('done', 'dismissed')
+             FROM bot_todo_deps d JOIN bot_todos p ON p.id = d.depends_on_id
+             WHERE d.todo_id IN ({placeholders}) ORDER BY d.todo_id, p.id",
+        ))?;
+        let rows = statement.query_map(rusqlite::params_from_iter(indices.keys()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, bool>(2)?))
+        })?;
+        for row in rows {
+            let (todo_id, prerequisite, open) = row?;
+            let todo = &mut chunk[indices[&todo_id]];
+            todo.depends_on.push(prerequisite);
+            if open {
+                todo.blocked_by.push(prerequisite);
+            }
         }
     }
-    Ok(todo)
+    Ok(())
 }
 
 pub(crate) fn one(db: &Connection, bot_id: &str, id: i64) -> rusqlite::Result<Option<BotTodo>> {
-    let todo = db
+    let mut todo = db
         .prepare_cached(
             "SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
                 t.helper_launch, t.helper_name, t.eta, t.detail,
@@ -229,7 +242,8 @@ pub(crate) fn one(db: &Connection, bot_id: &str, id: i64) -> rusqlite::Result<Op
         )?
         .query_row(params![id, bot_id], read_todo)
         .optional()?;
-    todo.map(|todo| hydrate(db, todo)).transpose()
+    hydrate_many(db, todo.as_mut_slice())?;
+    Ok(todo)
 }
 
 type Checked<T> = rusqlite::Result<Result<T, String>>;
@@ -429,6 +443,13 @@ pub(crate) fn create_one(
         .map(|mut plan| plan.todos.remove(0)))
 }
 
+pub(super) fn validate_sort_order(sort_order: Option<i64>) -> Result<(), String> {
+    if sort_order.is_some_and(|order| !(0..=MAX_SORT_ORDER).contains(&order)) {
+        return Err(format!("sort_order must be between 0 and {MAX_SORT_ORDER}."));
+    }
+    Ok(())
+}
+
 fn insert_plan(
     db: &Connection,
     bot: &str,
@@ -437,6 +458,7 @@ fn insert_plan(
     now: i64,
     sort_order: Option<i64>,
 ) -> Checked<CreatedPlan> {
+    checked!(validate_sort_order(sort_order));
     if items.is_empty() || items.len() > 100 {
         return Ok(Err("A todo plan needs between 1 and 100 items.".into()));
     }
@@ -548,8 +570,7 @@ fn next_order(
         params![bot, parent, previous_max, id],
         |r| r.get(0),
     )?;
-    max.checked_add(1)
-        .ok_or(rusqlite::Error::IntegralValueOutOfRange(0, max))
+    Ok(max.saturating_add(1))
 }
 
 #[cfg(test)]
@@ -798,19 +819,22 @@ pub(super) fn open(
          LIMIT ?3",
     )?;
     let rows = statement.query_map(params![bot_id, include_helpers, limit], read_todo)?;
-    rows.map(|row| hydrate(db, row?)).collect()
+    let mut todos = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    hydrate_many(db, &mut todos)?;
+    Ok(todos)
 }
 
-/// Includes all open todos and their done children plus the newest 24h of standalone completions.
+/// Includes open todos, their visible plan context, and recent completions up to the fleet limit.
 pub(crate) fn collect_fleet(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<BotTodo>> {
     let cutoff = now_ms.saturating_sub(DONE_WINDOW_MS);
-    grouped_todos(db, None, Some(cutoff))
+    grouped_todos(db, None, Some(cutoff), FLEET_LIMIT)
 }
 
 fn grouped_todos(
     db: &Connection,
     bot: Option<&str>,
     cutoff: Option<i64>,
+    limit: i64,
 ) -> rusqlite::Result<Vec<BotTodo>> {
     let mut statement = db.prepare_cached(
         "WITH RECURSIVE open_todos AS (
@@ -821,22 +845,34 @@ fn grouped_todos(
          ),
          visible(id) AS (
              SELECT id FROM open_todos
-             UNION SELECT t.parent_id FROM bot_todos t JOIN visible v ON v.id = t.id
-                 WHERE ?3 IS NOT NULL AND t.parent_id IS NOT NULL
+             UNION
+             SELECT t.id FROM visible v JOIN bot_todos child ON child.id = v.id
+             JOIN bot_todos t ON t.id = child.parent_id AND t.bot = child.bot
+             WHERE t.status != 'dismissed' AND t.source IN ('user', 'bot')
+         ),
+         descendants(id, bot, depth) AS (
+             SELECT t.id, t.bot, 0 FROM visible v JOIN bot_todos t ON t.id = v.id
+             UNION
+             SELECT t.id, t.bot, d.depth + 1
+             FROM descendants d JOIN bot_todos t ON t.parent_id = d.id AND t.bot = d.bot
+             WHERE d.depth < 5 AND t.source IN ('user', 'bot') AND t.status = 'done'
+         ),
+         plan_rows AS (
+             SELECT DISTINCT id FROM descendants
          ),
          recent_done AS (
              SELECT t.id, ROW_NUMBER() OVER (
                  PARTITION BY t.bot ORDER BY coalesce(t.completed_ms, t.updated_ms) DESC, t.id DESC
              ) AS rn
              FROM bot_todos t
-             WHERE t.source IN ('user', 'bot') AND t.status = 'done'
+             WHERE (?3 IS NULL OR t.bot = ?3)
+               AND t.source IN ('user', 'bot') AND t.status = 'done'
                AND coalesce(t.completed_ms, t.updated_ms) >= ?1
+               AND t.id NOT IN (SELECT id FROM plan_rows)
          ),
          included AS (
-             SELECT id FROM visible
-             UNION SELECT t.id FROM bot_todos t JOIN visible p ON p.id = t.parent_id
-                 WHERE t.source IN ('user', 'bot') AND t.status = 'done'
-             UNION SELECT id FROM recent_done WHERE rn <= ?2
+             SELECT id FROM plan_rows
+             UNION ALL SELECT id FROM recent_done WHERE rn <= ?2
          )
          SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
                 t.helper_launch, t.helper_name, t.eta, t.detail,
@@ -850,17 +886,23 @@ fn grouped_todos(
              WHEN 'in_progress' THEN 2
              WHEN 'queued' THEN 3
              WHEN 'done' THEN 4
+             ELSE 5
            END,
            CASE WHEN t.status = 'queued' THEN t.created_ms ELSE -t.updated_ms END,
-           t.id DESC",
+           t.id DESC
+         LIMIT ?4",
     )?;
-    let rows = statement.query_map(params![cutoff, DONE_PER_BOT_LIMIT, bot], read_todo)?;
-    rows.map(|row| hydrate(db, row?)).collect()
+    let rows = statement.query_map(params![cutoff, DONE_PER_BOT_LIMIT, bot, limit], read_todo)?;
+    let mut todos = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    hydrate_many(db, &mut todos)?;
+    Ok(todos)
 }
 
 /// Formats open user and bot tasks for the CLI and MCP.
 pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> {
-    let mut items = grouped_todos(db, Some(&bot.id), None)?;
+    let mut items = grouped_todos(db, Some(&bot.id), None, LIST_TEXT_LIMIT + 1)?;
+    let truncated = items.len() > LIST_TEXT_LIMIT as usize;
+    items.truncate(LIST_TEXT_LIMIT as usize);
     if items.is_empty() {
         return Ok("No open todos.".into());
     }
@@ -927,6 +969,9 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
     }
     for todo in children.get(&None).into_iter().flatten() {
         render(todo, 0, &children, &progress, &mut lines);
+    }
+    if truncated {
+        lines.push(format!("Todo list truncated to {LIST_TEXT_LIMIT} items."));
     }
     Ok(lines.join("\n"))
 }
@@ -1334,6 +1379,124 @@ mod tests {
             1000,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn fleet_keeps_old_done_ancestors_and_deep_descendants() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let created = plan(
+            &db,
+            serde_json::json!([
+                {"key":"parent","title":"Done parent"},
+                {"key":"open","title":"Open root","parent":"parent"},
+                {"key":"subgroup","title":"Done subgroup","parent":"open"},
+                {"key":"leaf","title":"Done leaf","parent":"subgroup"}
+            ]),
+        ).unwrap();
+        for key in ["parent", "subgroup", "leaf"] {
+            transition(&db, "alpha", created.keys[key], "done", None, None, 2000)
+                .unwrap().unwrap();
+        }
+
+        let fleet = collect_fleet(&db, 2001 + DONE_WINDOW_MS).unwrap();
+        assert_eq!(
+            fleet.into_iter().map(|todo| todo.id).collect::<HashSet<_>>(),
+            created.keys.into_values().collect()
+        );
+    }
+
+    #[test]
+    fn grouped_queries_exclude_dismissed_parents_of_open_steps() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let created = plan(
+            &db,
+            serde_json::json!([
+                {"key":"parent","title":"Dismissed parent"},
+                {"key":"child","title":"Open child","parent":"parent"}
+            ]),
+        ).unwrap();
+        transition(&db, "alpha", created.keys["parent"], "dismissed", None, None, 2000)
+            .unwrap().unwrap();
+
+        let bot = super::super::all(&db).unwrap().into_iter()
+            .find(|bot| bot.id == "alpha").unwrap();
+        let list = list_text(&db, &bot).unwrap();
+        assert_eq!(list, format!("#todo-{} [ready] Open child", created.keys["child"]));
+        let fleet = collect_fleet(&db, 2001).unwrap();
+        assert_eq!(fleet.len(), 1);
+        assert_eq!(fleet[0].id, created.keys["child"]);
+    }
+
+    #[test]
+    fn visible_plan_completions_preserve_standalone_completion_budget() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let root = create(&db, "alpha", "Open plan", "queued", "user", None, 1000)
+            .unwrap().unwrap();
+        for i in 0..=DONE_PER_BOT_LIMIT {
+            db.execute(
+                "INSERT INTO bot_todos (bot, title, status, source, parent_id, created_ms, updated_ms)
+                 VALUES ('alpha', 'Standalone', 'done', 'bot', NULL, 1000, ?1),
+                        ('alpha', 'Plan step', 'done', 'bot', ?2, 1000, ?1 + 100)",
+                params![1000 + i, root.id],
+            ).unwrap();
+        }
+
+        let fleet = collect_fleet(&db, 2000).unwrap();
+        assert_eq!(fleet.iter().filter(|todo| todo.parent_id == Some(root.id)).count() as i64,
+                   DONE_PER_BOT_LIMIT + 1);
+        assert_eq!(fleet.iter().filter(|todo| todo.title == "Standalone").count() as i64,
+                   DONE_PER_BOT_LIMIT);
+    }
+
+    #[test]
+    fn list_text_caps_rows_and_fleet_hydrates_dependencies_across_chunks() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let prerequisite = create(&db, "alpha", "Prerequisite", "queued", "user", None, 1000)
+            .unwrap().unwrap();
+        db.execute(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1)
+             INSERT INTO bot_todos (bot, title, status, source, created_ms, updated_ms)
+             SELECT 'alpha', 'Queued work', 'queued', 'bot', 1000 + n, 1000 FROM seq",
+            [FLEET_LIMIT],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO bot_todo_deps (todo_id, depends_on_id)
+             SELECT id, ?1 FROM bot_todos WHERE id != ?1",
+            [prerequisite.id],
+        ).unwrap();
+
+        let bot = super::super::all(&db).unwrap().into_iter()
+            .find(|bot| bot.id == "alpha").unwrap();
+        let list = list_text(&db, &bot).unwrap();
+        assert_eq!(list.lines().count(), LIST_TEXT_LIMIT as usize + 1);
+        assert!(list.ends_with(&format!("Todo list truncated to {LIST_TEXT_LIMIT} items.")));
+        assert_eq!(list.matches("[blocked by").count(), LIST_TEXT_LIMIT as usize - 1);
+
+        let fleet = collect_fleet(&db, 3000).unwrap();
+        assert_eq!(fleet.len(), FLEET_LIMIT as usize);
+        assert_eq!(fleet[0].id, prerequisite.id);
+        for todo in &fleet[1..] {
+            assert_eq!(todo.depends_on, [prerequisite.id]);
+            assert_eq!(todo.blocked_by, [prerequisite.id]);
+        }
+    }
+
+    #[test]
+    fn legacy_max_sort_order_allows_automatic_ordering() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO bot_todos (bot, title, status, source, created_ms, updated_ms, sort_order)
+             VALUES ('alpha', 'Legacy todo', 'queued', 'user', 1000, 1000, ?1)",
+            [i64::MAX],
+        ).unwrap();
+        let todo = create(&db, "alpha", "New todo", "queued", "user", None, 2000)
+            .unwrap().unwrap();
+        assert_eq!(todo.sort_order, i64::MAX);
     }
 
     #[test]

@@ -295,7 +295,7 @@ pub(crate) const TODO_LEAD: &str = "Open persistent Todos";
 
 pub(crate) fn todo_context(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<String> {
     const SHOWN: usize = 6;
-    let items = super::todos::open(db, bot, false, -1)?;
+    let items = super::todos::open(db, bot, false, 200)?;
     if items.is_empty() {
         return Ok(String::new());
     }

@@ -14,6 +14,31 @@ import Testing
         )
     }
 
+    @Test func groupParentActionsCoverReadyBlockedAndCompletedPlans() {
+        #expect(GroupedTodoAction.available(for: groupedTodo(), isGroupParent: true)
+                == [.start, .markDone, .rename, .dismiss])
+        #expect(GroupedTodoAction.available(for: groupedTodo(blockedBy: [2]), isGroupParent: true)
+                == [.forceStart, .markDone, .rename, .dismiss])
+        #expect(GroupedTodoAction.available(for: groupedTodo(status: "done"), isGroupParent: true)
+                == [.rename, .dismiss])
+        #expect(GroupedTodoAction.available(for: groupedTodo(source: "helper"), isGroupParent: true).isEmpty)
+    }
+
+    @Test func queuedGroupedStepsCanBeCompletedOrDismissedRegardlessOfBlockers() {
+        #expect(GroupedTodoAction.available(for: groupedTodo(parentID: 3), isGroupParent: false)
+                == [.start, .markDone, .rename, .dismiss])
+        #expect(GroupedTodoAction.available(for: groupedTodo(parentID: 3, blockedBy: [2]), isGroupParent: false)
+                == [.forceStart, .markDone, .rename, .dismiss])
+    }
+
+    private func groupedTodo(
+        status: String = "queued", source: String = "user", parentID: Int? = nil, blockedBy: [Int] = []
+    ) -> FleetBotTodo {
+        FleetBotTodo(id: 1, botID: "bot", botName: "Bot", title: "Plan work", status: status,
+                     source: source, createdMs: 1, updatedMs: 1, parentID: parentID,
+                     dependsOn: blockedBy, blockedBy: blockedBy)
+    }
+
     // MARK: - 1. Right-panel persistence
 
     @Test func inspectorTabVisibilityAndTodosScopePersistAcrossRestarts() {
