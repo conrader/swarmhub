@@ -578,7 +578,14 @@ fn supersession_migration_backfills_only_unarchived_history() {
     let db = p.history.db().unwrap();
     archive_note(&db, 1, archived_note, true, 3000).unwrap();
     db.execute("UPDATE note_revisions SET archived_ms=NULL WHERE proposal=?1", [note]).unwrap();
-    db.pragma_update(None, "user_version", 142).unwrap();
+    db.execute_batch(
+        "DROP TABLE bot_todo_deps;
+         DROP INDEX bot_todos_by_parent;
+         ALTER TABLE bot_todos DROP COLUMN parent_id;
+         ALTER TABLE bot_todos DROP COLUMN sort_order;
+         ALTER TABLE person_pending DROP COLUMN claimed_at_ms;
+         PRAGMA user_version=142;",
+    ).unwrap();
 
     crate::history::migrate(&db, None).unwrap();
     crate::history::migrate(&db, None).unwrap();

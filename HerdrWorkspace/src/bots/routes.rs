@@ -68,6 +68,7 @@ pub(crate) fn routes() -> Router<Workspace> {
             post(close_promise),
         )
         .route("/api/bots/{id}/todos", get(bot_todos).post(create_todo))
+        .route("/api/bots/{id}/todos/plan", post(create_todo_plan))
         .route("/api/bots/{id}/todos/{todo}", patch(update_todo))
 }
 
@@ -960,10 +961,13 @@ async fn close_promise(
 #[serde(deny_unknown_fields)]
 struct NewTodo {
     title: String,
-    #[serde(default)]
     status: Option<String>,
-    #[serde(default)]
     eta: Option<String>,
+    parent_id: Option<i64>,
+    #[serde(default)]
+    depends_on: Vec<i64>,
+    sort_order: Option<i64>,
+    detail: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -971,10 +975,17 @@ struct NewTodo {
 struct PatchTodo {
     status: Option<String>,
     title: Option<String>,
-    #[serde(default)]
     detail: Option<String>,
-    #[serde(default)]
     eta: Option<String>,
+    #[serde(default)]
+    force: bool,
+    #[serde(default, deserialize_with = "present_parent")]
+    parent_id: Option<Option<i64>>,
+    depends_on: Option<Vec<i64>>,
+}
+
+fn present_parent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(d).map(Some)
 }
 
 async fn bot_todos(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
@@ -988,22 +999,34 @@ async fn create_todo(State(w): State<Workspace>, Path(id): Path<String>, bytes: 
     answered((|| {
         let wanted: NewTodo = body(
             &bytes,
-            "Send title (required), and optionally status (queued or in_progress) and eta.",
+            "Send a todo title and any optional status, eta, parent_id, depends_on, sort_order, or detail.",
         )?;
-        let status = wanted.status.as_deref().unwrap_or("queued");
+        let item = super::todos::Placement {
+            parent_id: wanted.parent_id,
+            depends_on: wanted.depends_on,
+            detail: wanted.detail,
+        }
+        .into_item(wanted.title, wanted.status, wanted.eta);
         let created = for_bot(&w, &id, |ctx, bot| {
-            super::todos::create(
-                ctx.db,
-                &bot.id,
-                &wanted.title,
-                status,
-                "user",
-                wanted.eta.as_deref(),
-                ctx.now,
-            )
+            super::todos::create_one(ctx.db, &bot.id, item, "user", ctx.now, wanted.sort_order)
         })?
         .map_err(|why| invalid(&why))?;
         Ok((StatusCode::CREATED, Json(json!({"todo": created}))).into_response())
+    })())
+}
+
+async fn create_todo_plan(
+    State(w): State<Workspace>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    answered((|| {
+        let plan: super::todos::Plan = body(&bytes, "Send an object with an items array.")?;
+        let created = for_bot(&w, &id, |ctx, bot| {
+            super::todos::create_plan(ctx.db, &bot.id, plan.items, "user", ctx.now)
+        })?
+        .map_err(|why| invalid(&why))?;
+        Ok((StatusCode::CREATED, Json(created)).into_response())
     })())
 }
 
@@ -1013,21 +1036,35 @@ async fn update_todo(
     bytes: Bytes,
 ) -> Response {
     answered((|| {
-        let patch: PatchTodo = body(
-            &bytes,
-            "Send a title to rename the todo, or a status with optional detail and eta.",
-        )?;
-        let updated = match (patch.status.as_deref(), patch.title.as_deref()) {
-            (Some(status), None) => for_bot(&w, &id, |ctx, bot| {
-                super::todos::transition(
-                    ctx.db, &bot.id, todo, status, patch.detail.as_deref(), patch.eta.as_deref(), ctx.now,
-                )
-            })?,
-            (None, Some(title)) if patch.detail.is_none() && patch.eta.is_none() => {
-                for_bot(&w, &id, |ctx, bot| super::todos::rename(ctx.db, &bot.id, todo, title, ctx.now))?
-            }
-            _ => return Err(invalid("Send a title to rename the todo, or a status with optional detail and eta.")),
+        let help =
+            "Send a title, status, detail, eta, parent_id, or depends_on to update the todo.";
+        let patch: PatchTodo = body(&bytes, help)?;
+        if patch.title.is_none()
+            && patch.status.is_none()
+            && patch.detail.is_none()
+            && patch.eta.is_none()
+            && patch.parent_id.is_none()
+            && patch.depends_on.is_none()
+        {
+            return Err(invalid(help));
         }
+        let updated = for_bot(&w, &id, |ctx, bot| {
+            super::todos::patch(
+                ctx.db,
+                &bot.id,
+                todo,
+                super::todos::TodoPatch {
+                    title: patch.title,
+                    status: patch.status,
+                    detail: patch.detail,
+                    eta: patch.eta,
+                    force: patch.force,
+                    parent_id: patch.parent_id,
+                    depends_on: patch.depends_on,
+                },
+                ctx.now,
+            )
+        })?
         .map_err(|why| invalid(&why))?
         .ok_or_else(|| {
             refusal(
@@ -1036,7 +1073,7 @@ async fn update_todo(
                 "This bot has no todo with this id.",
             )
         })?;
-        Ok(Json(json!({"todo": updated})).into_response())
+        Ok(Json(updated).into_response())
     })())
 }
 
@@ -1912,11 +1949,114 @@ mod tests {
             .unwrap();
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
 
+        let endpoint = format!("{base}/api/bots/{bot_id}/todos");
+        let request = |method, url, payload: Value| {
+            client
+                .request(method, url)
+                .bearer_auth(&token)
+                .header("Origin", &origin)
+                .header("Content-Type", "application/json")
+                .body(payload.to_string())
+        };
+        let invalid_plan = request(
+            reqwest::Method::POST,
+            format!("{endpoint}/plan"),
+            json!({"items":[
+                {"key":"scene","title":"Rollback scene"},
+                {"title":"Invalid child","parent":"unknown"},
+            ]}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(invalid_plan.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let after_rollback = client
+            .get(&endpoint)
+            .bearer_auth(&token)
+            .header("Origin", &origin)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            json_of(after_rollback).await["todos"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let plan = request(
+            reqwest::Method::POST,
+            format!("{endpoint}/plan"),
+            json!({"items":[
+                {"key":"scene","title":"Scene 2"},
+                {"key":"voice","title":"Voice","parent":"scene"},
+                {"key":"render","title":"Render","depends_on":["voice"]},
+            ]}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(plan.status(), StatusCode::CREATED);
+        let plan = json_of(plan).await;
+        let scene = plan["keys"]["scene"].as_i64().unwrap();
+        let voice = plan["keys"]["voice"].as_i64().unwrap();
+        let render = plan["keys"]["render"].as_i64().unwrap();
+        assert_eq!(plan["todos"][1]["parent_id"], scene);
+        assert_eq!(plan["todos"][2]["blocked_by"], json!([voice]));
+
+        let stills = request(reqwest::Method::POST, endpoint.clone(), json!({
+            "title":"Stills","parent_id":scene,"sort_order":0,"depends_on":[voice],"detail":"Use the art brief"
+        })).send().await.unwrap();
+        assert_eq!(stills.status(), StatusCode::CREATED);
+        let stills = json_of(stills).await;
+        let stills_id = stills["todo"]["id"].as_i64().unwrap();
+        assert_eq!(stills["todo"]["sort_order"], 0);
+        assert_eq!(stills["todo"]["detail"], "Use the art brief");
+        let patch =
+            |id, payload| request(reqwest::Method::PATCH, format!("{endpoint}/{id}"), payload);
+
+        let detached = patch(stills_id, json!({"parent_id":null,"depends_on":[]}))
+            .send()
+            .await
+            .unwrap();
+        let detached = json_of(detached).await;
+        assert!(detached["todo"]["parent_id"].is_null());
+        assert_eq!(detached["todo"]["depends_on"], json!([]));
+        let blocked = patch(render, json!({"status":"in_progress"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(json_of(blocked).await.to_string().contains("force=true"));
+        let forced = patch(render, json!({"status":"in_progress","force":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json_of(forced).await["todo"]["status"], "in_progress");
+        let queued = patch(render, json!({"status":"queued"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(queued.status(), StatusCode::OK);
+        let review = patch(
+            voice,
+            json!({"status":"in_review","detail":"Approve the read"}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(json_of(review).await["todo"]["detail"], "Approve the read");
+        let approved = patch(voice, json!({"status":"done"})).send().await.unwrap();
+        let approved = json_of(approved).await;
+        assert_eq!(approved["unblocked"][0]["id"], render);
+        assert_eq!(approved["unblocked"][0]["blocked_by"], json!([]));
+        assert_eq!(approved["parent_complete"]["id"], scene);
+
         server.abort();
     }
 
-    #[tokio::test]
-    async fn bot_todo_cli_commands_execute_end_to_end() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bot_todo_cli_and_mcp_commands_execute_end_to_end() {
         let scratch = tempfile::tempdir().unwrap();
         let (_journal, history) = testing::journal(&["Jarvis"]);
         let key = testing::session(&history, "Jarvis", "t1");
@@ -1955,6 +2095,7 @@ mod tests {
                 title: "Verify release checksum".into(),
                 eta: Some("~5m".into()),
                 active: false,
+                placement: Default::default(),
             },
         )
         .await
@@ -1965,14 +2106,22 @@ mod tests {
         let listed = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoList)
             .await
             .unwrap();
-        assert!(listed.contains(&added) && listed.contains("[queued]") && listed.contains("[ETA ~5m]"), "{listed}");
+        assert!(
+            listed.contains(&added) && listed.contains("[ready]") && listed.contains("[ETA ~5m]"),
+            "{listed}"
+        );
 
         assert_eq!(listed.lines().count(), 1);
         assert!(listed.contains("Verify release checksum"));
 
-        let started = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoStart { id })
-            .await
-            .unwrap();
+        let started = crate::bots::answer(
+            &w,
+            Ok("core".into()),
+            &key,
+            crate::bots::Ask::TodoStart { id, force: false },
+        )
+        .await
+        .unwrap();
         assert!(started.contains(&added), "{started}");
 
         let failed = crate::bots::answer(
@@ -2009,6 +2158,7 @@ mod tests {
                 title: "Drop me".into(),
                 eta: None,
                 active: true,
+                placement: Default::default(),
             },
         )
         .await
@@ -2021,5 +2171,76 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(empty_again, "No open todos.");
+
+        let execute = |ask| crate::bots::answer(&w, Ok("core".into()), &key, ask);
+        let plan = execute(crate::bots::Ask::TodoPlan {
+            items: serde_json::from_value(json!([
+                {"key":"scene","title":"Scene 4"},
+                {"key":"voice","title":"Voice","parent":"scene"},
+                {"key":"stills","title":"Stills","parent":"scene","depends_on":["voice"]}
+            ]))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+        let plan: Value = serde_json::from_str(&plan).unwrap();
+        let scene = plan["keys"]["scene"].as_i64().unwrap();
+        let voice = plan["keys"]["voice"].as_i64().unwrap();
+        let stills = plan["keys"]["stills"].as_i64().unwrap();
+        let listed = execute(crate::bots::Ask::TodoList).await.unwrap();
+        assert_eq!(
+            listed,
+            format!(
+                "#todo-{scene} [ready] Scene 4 [0/2 done]\n  #todo-{voice} [ready] Voice\n  #todo-{stills} [blocked by #todo-{voice}] Stills"
+            )
+        );
+        assert!(
+            execute(crate::bots::Ask::TodoStart {
+                id: stills,
+                force: false
+            })
+            .await
+            .unwrap_err()
+            .contains("Voice")
+        );
+        let mcp_call = |name, arguments| {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            });
+            let reply = super::super::mcp::handle_message(&request, true, &|action| {
+                let crate::helpers::Action::Bot(ask) = action else {
+                    panic!("expected a bot action");
+                };
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(execute(ask)))
+            }).unwrap();
+            let result = &reply["result"];
+            assert_ne!(result["isError"], true, "{reply}");
+            result["content"][0]["text"].as_str().unwrap().to_owned()
+        };
+        mcp_call("todo_review", json!({"id":voice,"detail":"Approve the read"}));
+        let listed = mcp_call("todo_list", json!({}));
+        assert!(listed.contains(&format!("  #todo-{voice} [in_review] Voice — Approve the read")));
+        let completed = mcp_call("todo_done", json!({"id":voice}));
+        assert!(completed.contains(&format!("Newly unblocked: #todo-{stills} Stills")));
+        let listed = mcp_call("todo_list", json!({}));
+        assert!(
+            listed.contains("Scene 4 [1/2 done]")
+                && listed.contains(&format!("  #todo-{stills} [ready]"))
+        );
+        let completed = mcp_call("todo_done", json!({"id":stills}));
+        assert!(completed.contains(&format!("All children of #todo-{scene}")));
+        let mcp_plan = mcp_call("todo_add_plan", json!({"items":[
+            {"key":"render","title":"Render","parent":scene,"depends_on":[stills],"active":true}
+        ]}));
+        let mcp_plan: Value = serde_json::from_str(&mcp_plan).unwrap();
+        assert_eq!(mcp_plan["todos"][0]["status"], "in_progress");
+        assert_eq!(mcp_plan["todos"][0]["parent_id"], scene);
+        assert_eq!(mcp_plan["todos"][0]["blocked_by"], json!([]));
+        mcp_call("todo_done", json!({"id":scene}));
+        let listed = mcp_call("todo_list", json!({}));
+        let render = mcp_plan["keys"]["render"].as_i64().unwrap();
+        assert!(listed.contains(&format!("#todo-{scene} [done] Scene 4 [2/3 done]")));
+        assert!(listed.contains(&format!("  #todo-{render} [in_progress] Render")));
     }
 }

@@ -5,10 +5,10 @@ use super::{Bot, Who};
 use crate::core::Terminal;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 pub(crate) const DONE_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
-pub(crate) const DONE_PER_BOT_LIMIT: i64 = 20;
+pub(crate) const DONE_PER_BOT_LIMIT: i64 = 50;
 const TITLE_MAX_CHARS: usize = 240;
 const HELPER_TITLE_MAX_CHARS: usize = 120;
 const ETA_MAX_CHARS: usize = 40;
@@ -29,6 +29,24 @@ pub(crate) struct BotTodo {
     pub created_ms: i64,
     pub updated_ms: i64,
     pub completed_ms: Option<i64>,
+    #[serde(default)]
+    pub parent_id: Option<i64>,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub depends_on: Vec<i64>,
+    #[serde(default)]
+    pub blocked_by: Vec<i64>,
+}
+
+impl BotTodo {
+    fn is_open(&self) -> bool {
+        !matches!(self.status.as_str(), "done" | "dismissed")
+    }
+
+    pub(crate) fn is_blocked(&self) -> bool {
+        self.is_open() && !self.blocked_by.is_empty()
+    }
 }
 
 fn read_todo(row: &Row<'_>) -> rusqlite::Result<BotTodo> {
@@ -46,6 +64,10 @@ fn read_todo(row: &Row<'_>) -> rusqlite::Result<BotTodo> {
         created_ms: row.get(10)?,
         updated_ms: row.get(11)?,
         completed_ms: row.get(12)?,
+        parent_id: row.get(13)?,
+        sort_order: row.get(14)?,
+        depends_on: Vec::new(),
+        blocked_by: Vec::new(),
     })
 }
 
@@ -179,61 +201,523 @@ pub(crate) fn closed_failure_detail(reason: Option<&str>, exit_code: Option<i32>
     }
 }
 
+fn hydrate(db: &Connection, mut todo: BotTodo) -> rusqlite::Result<BotTodo> {
+    let mut statement = db.prepare_cached(
+        "SELECT p.id, p.status NOT IN ('done', 'dismissed')
+         FROM bot_todo_deps d JOIN bot_todos p ON p.id = d.depends_on_id
+         WHERE d.todo_id = ?1 ORDER BY p.id",
+    )?;
+    for row in statement.query_map([todo.id], |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)))? {
+        let (id, open) = row?;
+        todo.depends_on.push(id);
+        if open {
+            todo.blocked_by.push(id);
+        }
+    }
+    Ok(todo)
+}
+
 pub(crate) fn one(db: &Connection, bot_id: &str, id: i64) -> rusqlite::Result<Option<BotTodo>> {
-    db.prepare_cached(
-        "SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
+    let todo = db
+        .prepare_cached(
+            "SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
                 t.helper_launch, t.helper_name, t.eta, t.detail,
-                t.created_ms, t.updated_ms, t.completed_ms
+                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order
          FROM bot_todos t
          JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
          WHERE t.id = ?1 AND t.bot = ?2",
-    )?
-    .query_row(params![id, bot_id], read_todo)
-    .optional()
+        )?
+        .query_row(params![id, bot_id], read_todo)
+        .optional()?;
+    todo.map(|todo| hydrate(db, todo)).transpose()
 }
 
-pub(crate) fn create(
-    db: &Connection,
-    bot_id: &str,
-    title: &str,
-    status: &str,
-    source: &str,
-    eta: Option<&str>,
-    now_ms: i64,
-) -> rusqlite::Result<Result<BotTodo, String>> {
-    let title = match validate_title(title) {
-        Ok(title) => title,
-        Err(why) => return Ok(Err(why)),
+type Checked<T> = rusqlite::Result<Result<T, String>>;
+
+fn atomic<T>(db: &Connection, write: impl FnOnce() -> Checked<T>) -> Checked<T> {
+    db.execute_batch("SAVEPOINT bot_todo_write")?;
+    let result = write();
+    if !matches!(result, Ok(Ok(_))) {
+        db.execute_batch("ROLLBACK TO bot_todo_write; RELEASE bot_todo_write")?;
+    } else if let Err(error) = db.execute_batch("RELEASE bot_todo_write") {
+        db.execute_batch("ROLLBACK TO bot_todo_write; RELEASE bot_todo_write")?;
+        return Err(error);
+    }
+    result
+}
+
+macro_rules! checked {
+    ($result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(why)),
+        }
     };
-    if !matches!(status, "queued" | "in_progress") {
-        return Ok(Err("New todos must start as queued or in_progress.".into()));
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum KeyOrId {
+    Key(String),
+    Id(i64),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlanItem {
+    pub key: Option<String>,
+    pub title: String,
+    pub parent: Option<KeyOrId>,
+    #[serde(default)]
+    pub depends_on: Vec<KeyOrId>,
+    pub status: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    pub eta: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Plan {
+    pub items: Vec<PlanItem>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CreatedPlan {
+    pub todos: Vec<BotTodo>,
+    pub keys: BTreeMap<String, i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Placement {
+    pub parent_id: Option<i64>,
+    #[serde(default)]
+    pub depends_on: Vec<i64>,
+    pub detail: Option<String>,
+}
+
+impl Placement {
+    pub(crate) fn into_item(
+        self,
+        title: String,
+        status: Option<String>,
+        eta: Option<String>,
+    ) -> PlanItem {
+        PlanItem {
+            title,
+            status,
+            eta,
+            parent: self.parent_id.map(KeyOrId::Id),
+            depends_on: self.depends_on.into_iter().map(KeyOrId::Id).collect(),
+            detail: self.detail,
+            ..PlanItem::default()
+        }
+    }
+}
+
+fn require_reference(db: &Connection, bot: &str, id: i64) -> Checked<()> {
+    let valid: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_todos WHERE id = ?1 AND bot = ?2 AND source IN ('user', 'bot'))",
+        params![id, bot], |row| row.get(0),
+    )?;
+    Ok(if valid {
+        Ok(())
+    } else {
+        Err(format!("Unknown user or bot todo #todo-{id} for this bot."))
+    })
+}
+
+fn check_graph(db: &Connection, id: i64, check_parent: bool, check_deps: bool) -> Checked<()> {
+    if check_parent {
+        let (cycle, max_depth): (bool, i64) = db.query_row(
+            "WITH RECURSIVE
+             parents(id) AS (
+                 SELECT parent_id FROM bot_todos WHERE id = ?1 AND parent_id IS NOT NULL
+                 UNION
+                 SELECT t.parent_id FROM parents p JOIN bot_todos t ON t.id = p.id WHERE t.parent_id IS NOT NULL
+             ),
+             ancestors(id, depth) AS (
+                 SELECT ?1, 0
+                 UNION ALL
+                 SELECT t.parent_id, a.depth + 1 FROM ancestors a JOIN bot_todos t ON t.id = a.id
+                 WHERE t.parent_id IS NOT NULL AND a.depth < 4
+             ),
+             descendants(id, depth) AS (
+                 SELECT ?1, 0
+                 UNION ALL
+                 SELECT t.id, d.depth + 1 FROM descendants d JOIN bot_todos t ON t.parent_id = d.id
+                 WHERE d.depth < 4 AND t.bot = (SELECT bot FROM bot_todos WHERE id = ?1)
+             )
+             SELECT EXISTS(SELECT 1 FROM parents WHERE id = ?1),
+                    (SELECT max(depth) FROM ancestors) + (SELECT max(depth) FROM descendants)",
+            [id], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if cycle {
+            return Ok(Err(format!("Parent cycle at #todo-{id}.")));
+        }
+        // Depth counts levels, including the root.
+        if max_depth >= 4 {
+            return Ok(Err("Todo nesting is limited to 4 levels.".into()));
+        }
+    }
+    if check_deps {
+        let cycle: bool = db.query_row(
+            "WITH RECURSIVE reachable(id) AS (
+                 SELECT depends_on_id FROM bot_todo_deps WHERE todo_id = ?1
+                 UNION
+                 SELECT d.depends_on_id FROM bot_todo_deps d JOIN reachable r ON d.todo_id = r.id
+             ) SELECT EXISTS(SELECT 1 FROM reachable WHERE id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if cycle {
+            return Ok(Err(format!("Dependency cycle at #todo-{id}.")));
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn add_dependencies(db: &Connection, bot: &str, id: i64, deps: &[i64]) -> Checked<()> {
+    for &dep in deps {
+        if dep == id {
+            return Ok(Err(format!("#todo-{id} cannot depend on itself.")));
+        }
+        checked!(require_reference(db, bot, dep)?);
+        db.execute(
+            "INSERT INTO bot_todo_deps (todo_id, depends_on_id) VALUES (?1, ?2)
+             ON CONFLICT(todo_id, depends_on_id) DO NOTHING",
+            params![id, dep],
+        )?;
+    }
+    Ok(Ok(()))
+}
+
+fn blocked_error(db: &Connection, todo: &BotTodo) -> rusqlite::Result<String> {
+    let mut prerequisites = Vec::new();
+    let mut statement = db.prepare_cached("SELECT title FROM bot_todos WHERE id = ?1")?;
+    for id in &todo.blocked_by {
+        let title: String = statement.query_row([id], |r| r.get(0))?;
+        prerequisites.push(format!("#todo-{id} ({title})"));
+    }
+    Ok(format!(
+        "Cannot start #todo-{}: blocked by {}. Use force=true to override.",
+        todo.id,
+        prerequisites.join(", ")
+    ))
+}
+
+pub(crate) fn create_plan(
+    db: &Connection,
+    bot: &str,
+    items: Vec<PlanItem>,
+    source: &str,
+    now: i64,
+) -> Checked<CreatedPlan> {
+    insert_plan(db, bot, items, source, now, None)
+}
+
+pub(crate) fn create_one(
+    db: &Connection,
+    bot: &str,
+    item: PlanItem,
+    source: &str,
+    now: i64,
+    sort_order: Option<i64>,
+) -> Checked<BotTodo> {
+    Ok(insert_plan(db, bot, vec![item], source, now, sort_order)?
+        .map(|mut plan| plan.todos.remove(0)))
+}
+
+fn insert_plan(
+    db: &Connection,
+    bot: &str,
+    items: Vec<PlanItem>,
+    source: &str,
+    now: i64,
+    sort_order: Option<i64>,
+) -> Checked<CreatedPlan> {
+    if items.is_empty() || items.len() > 100 {
+        return Ok(Err("A todo plan needs between 1 and 100 items.".into()));
     }
     if !matches!(source, "helper" | "bot" | "user") {
         return Ok(Err("Invalid todo source.".into()));
     }
-    let eta = match validate_eta(eta) {
-        Ok(eta) => eta,
-        Err(why) => return Ok(Err(why)),
-    };
-    let bot_exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bots WHERE id = ?1 AND removed_ms IS NULL)",
-        [bot_id],
-        |row| row.get(0),
+    atomic(db, || {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bots WHERE id = ?1 AND removed_ms IS NULL)",
+            [bot],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(Err("This bot is no longer registered.".into()));
+        }
+        let mut keys = BTreeMap::new();
+        let mut ids = Vec::with_capacity(items.len());
+        // Capture the last ID before inserting so numeric references can only target existing todos.
+        let previous_max: i64 =
+            db.query_row("SELECT coalesce(max(id), 0) FROM bot_todos", [], |r| {
+                r.get(0)
+            })?;
+        for item in &items {
+            let title = checked!(validate_title(&item.title));
+            let eta = checked!(validate_eta(item.eta.as_deref()));
+            let detail = checked!(validate_detail(item.detail.as_deref()));
+            let status = item.status.as_deref().unwrap_or(if item.active {
+                "in_progress"
+            } else {
+                "queued"
+            });
+            if !matches!(status, "queued" | "in_progress")
+                || (item.active && status != "in_progress")
+            {
+                return Ok(Err("New todos must start as queued or in_progress.".into()));
+            }
+            let id: i64 = db.query_row(
+                "INSERT INTO bot_todos (bot, title, status, source, eta, detail, created_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7) RETURNING id",
+                params![bot, title, status, source, eta, detail, now], |r| r.get(0),
+            )?;
+            if let Some(key) = &item.key {
+                if key.trim().is_empty() || keys.insert(key.clone(), id).is_some() {
+                    return Ok(Err("Todo plan keys must be non-empty and unique.".into()));
+                }
+            }
+            ids.push(id);
+        }
+        let resolve = |reference: &KeyOrId| match reference {
+            KeyOrId::Key(key) => keys
+                .get(key)
+                .copied()
+                .ok_or_else(|| format!("Unknown todo plan key {key:?}.")),
+            KeyOrId::Id(id) if *id <= previous_max && !ids.contains(id) => Ok(*id),
+            KeyOrId::Id(id) => Err(format!(
+                "#todo-{id} must be an existing todo. Use a key for items in the plan."
+            )),
+        };
+        for (&id, item) in ids.iter().zip(&items) {
+            let parent = checked!(item.parent.as_ref().map(resolve).transpose());
+            if let Some(parent) = parent {
+                checked!(require_reference(db, bot, parent)?);
+            }
+            let deps = checked!(
+                item.depends_on
+                    .iter()
+                    .map(resolve)
+                    .collect::<Result<Vec<_>, _>>()
+            );
+            checked!(add_dependencies(db, bot, id, &deps)?);
+            // Unplaced rows from this batch still have their default sort_order of zero.
+            let order = match sort_order {
+                Some(order) => order,
+                None => next_order(db, bot, parent, Some(previous_max), Some(id))?,
+            };
+            db.execute(
+                "UPDATE bot_todos SET parent_id = ?2, sort_order = ?3 WHERE id = ?1",
+                params![id, parent, order],
+            )?;
+        }
+        let mut todos = Vec::with_capacity(ids.len());
+        for id in ids {
+            let todo = one(db, bot, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            checked!(check_graph(
+                db,
+                id,
+                todo.parent_id.is_some(),
+                !todo.depends_on.is_empty()
+            )?);
+            if todo.status == "in_progress" && todo.is_blocked() {
+                return Ok(Err(blocked_error(db, &todo)?));
+            }
+            todos.push(todo);
+        }
+        Ok(Ok(CreatedPlan { todos, keys }))
+    })
+}
+
+fn next_order(
+    db: &Connection,
+    bot: &str,
+    parent: Option<i64>,
+    previous_max: Option<i64>,
+    id: Option<i64>,
+) -> rusqlite::Result<i64> {
+    let max: i64 = db.query_row(
+        "SELECT coalesce(max(sort_order), 0) FROM bot_todos
+         WHERE bot = ?1 AND parent_id IS ?2 AND (?3 IS NULL OR id <= ?3 OR id < ?4)",
+        params![bot, parent, previous_max, id],
+        |r| r.get(0),
     )?;
-    if !bot_exists {
-        return Ok(Err("This bot is no longer registered.".into()));
+    max.checked_add(1)
+        .ok_or(rusqlite::Error::IntegralValueOutOfRange(0, max))
+}
+
+#[cfg(test)]
+pub(crate) fn create(
+    db: &Connection,
+    bot: &str,
+    title: &str,
+    status: &str,
+    source: &str,
+    eta: Option<&str>,
+    now: i64,
+) -> Checked<BotTodo> {
+    let item =
+        Placement::default().into_item(title.into(), Some(status.into()), eta.map(str::to_owned));
+    create_one(db, bot, item, source, now, None)
+}
+
+#[derive(Default)]
+pub(crate) struct TodoPatch {
+    pub status: Option<String>,
+    pub title: Option<String>,
+    pub detail: Option<String>,
+    pub eta: Option<String>,
+    pub force: bool,
+    pub parent_id: Option<Option<i64>>,
+    pub depends_on: Option<Vec<i64>>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ChangedTodo {
+    pub todo: BotTodo,
+    pub unblocked: Vec<BotTodo>,
+    pub parent_complete: Option<BotTodo>,
+}
+
+impl ChangedTodo {
+    pub(crate) fn append_completion(&self, mut message: String) -> String {
+        for todo in &self.unblocked {
+            message.push_str(&format!(
+                "\nNewly unblocked: #todo-{} {}",
+                todo.id, todo.title
+            ));
+        }
+        if let Some(parent) = &self.parent_complete {
+            message.push_str(&format!(
+                "\nAll children of #todo-{} ({}) are done or dismissed.",
+                parent.id, parent.title
+            ));
+        }
+        message
     }
-    let id: i64 = db.query_row(
-        "INSERT INTO bot_todos (bot, title, status, source, eta, created_ms, updated_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
-         RETURNING id",
-        params![bot_id, title, status, source, eta, now_ms],
-        |row| row.get(0),
-    )?;
-    let Some(created) = one(db, bot_id, id)? else {
-        return Ok(Err("This bot is no longer registered.".into()));
-    };
-    Ok(Ok(created))
+}
+
+pub(crate) fn patch(
+    db: &Connection,
+    bot: &str,
+    id: i64,
+    changes: TodoPatch,
+    now: i64,
+) -> Checked<Option<ChangedTodo>> {
+    atomic(db, || {
+        let Some(before) = one(db, bot, id)? else {
+            return Ok(Ok(None));
+        };
+        if before.source == "helper"
+            && (changes.title.is_some() || changes.parent_id.is_some() || changes.depends_on.is_some())
+        {
+            return Ok(Err("Only user and bot todos can be renamed, grouped, or linked.".into()));
+        }
+        if let Some(parent) = changes.parent_id {
+            if let Some(parent) = parent {
+                checked!(require_reference(db, bot, parent)?);
+            }
+            if parent != before.parent_id {
+                let order = next_order(db, bot, parent, None, None)?;
+                db.execute(
+                    "UPDATE bot_todos SET parent_id = ?2, sort_order = ?3, updated_ms = ?4 WHERE id = ?1",
+                    params![id, parent, order, now],
+                )?;
+            }
+        }
+        if let Some(deps) = &changes.depends_on {
+            db.execute("DELETE FROM bot_todo_deps WHERE todo_id = ?1", [id])?;
+            checked!(add_dependencies(db, bot, id, deps)?);
+            db.execute(
+                "UPDATE bot_todos SET updated_ms = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+        }
+        checked!(check_graph(
+            db,
+            id,
+            changes.parent_id.is_some(),
+            changes.depends_on.is_some()
+        )?);
+        if let Some(title) = &changes.title {
+            let title = checked!(validate_title(title));
+            db.execute(
+                "UPDATE bot_todos SET title = ?2, updated_ms = ?3 WHERE id = ?1",
+                params![id, title, now],
+            )?;
+        }
+        if let Some(status) = &changes.status {
+            if status == "in_progress" && !changes.force {
+                let effective = one(db, bot, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                if !effective.blocked_by.is_empty() {
+                    return Ok(Err(blocked_error(db, &effective)?));
+                }
+            }
+            checked!(transition(
+                db,
+                bot,
+                id,
+                status,
+                changes.detail.as_deref(),
+                changes.eta.as_deref(),
+                now
+            )?);
+        } else if changes.detail.is_some() || changes.eta.is_some() {
+            let detail = checked!(validate_detail(changes.detail.as_deref()));
+            let eta = checked!(validate_eta(changes.eta.as_deref()));
+            db.execute(
+                "UPDATE bot_todos SET detail = CASE WHEN ?2 THEN ?3 ELSE detail END,
+                     eta = CASE WHEN ?4 THEN ?5 ELSE eta END, updated_ms = ?6 WHERE id = ?1",
+                params![
+                    id,
+                    changes.detail.is_some(),
+                    detail,
+                    changes.eta.is_some(),
+                    eta,
+                    now
+                ],
+            )?;
+        }
+        let todo = one(db, bot, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let mut unblocked = Vec::new();
+        let mut parent_complete = None;
+        if before.is_open() && !todo.is_open() {
+            let mut statement = db.prepare_cached(
+                "SELECT t.id FROM bot_todo_deps d JOIN bot_todos t ON t.id = d.todo_id
+                 WHERE d.depends_on_id = ?1 AND t.bot = ?2 AND t.status = 'queued'
+                 ORDER BY t.sort_order, t.id",
+            )?;
+            for row in statement.query_map(params![id, bot], |r| r.get(0))? {
+                if let Some(child) = one(db, bot, row?)?.filter(|t| !t.is_blocked()) {
+                    unblocked.push(child);
+                }
+            }
+        }
+        if before.is_open() && !todo.is_open() {
+            if let Some(parent_id) = todo.parent_id {
+                let open_child: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bot_todos WHERE bot = ?1 AND parent_id = ?2
+                     AND status NOT IN ('done', 'dismissed'))",
+                    params![bot, parent_id],
+                    |r| r.get(0),
+                )?;
+                if !open_child {
+                    parent_complete = one(db, bot, parent_id)?.filter(BotTodo::is_open);
+                }
+            }
+        }
+        Ok(Ok(Some(ChangedTodo {
+            todo,
+            unblocked,
+            parent_complete,
+        })))
+    })
 }
 
 pub(crate) fn transition(
@@ -283,25 +767,6 @@ pub(crate) fn transition(
     Ok(Ok(one(db, bot_id, id)?))
 }
 
-pub(super) fn rename(
-    db: &Connection,
-    bot_id: &str,
-    id: i64,
-    title: &str,
-    now_ms: i64,
-) -> rusqlite::Result<Result<Option<BotTodo>, String>> {
-    let title = match validate_title(title) {
-        Ok(title) => title,
-        Err(why) => return Ok(Err(why)),
-    };
-    let changed = db.execute(
-        "UPDATE bot_todos SET title = ?3, updated_ms = ?4
-         WHERE id = ?1 AND bot = ?2 AND source IN ('user', 'bot')",
-        params![id, bot_id, title, now_ms],
-    )?;
-    Ok(Ok(if changed == 0 { None } else { one(db, bot_id, id)? }))
-}
-
 /// Includes internal helper records when testing lifecycle transitions.
 #[cfg(test)]
 pub(crate) fn open_for_bot(db: &Connection, bot_id: &str) -> rusqlite::Result<Vec<BotTodo>> {
@@ -312,10 +777,10 @@ pub(crate) fn open_for_bot(db: &Connection, bot_id: &str) -> rusqlite::Result<Ve
 pub(super) fn open(
     db: &Connection, bot_id: &str, include_helpers: bool, limit: i64,
 ) -> rusqlite::Result<Vec<BotTodo>> {
-    db.prepare_cached(
+    let mut statement = db.prepare_cached(
         "SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
                 t.helper_launch, t.helper_name, t.eta, t.detail,
-                t.created_ms, t.updated_ms, t.completed_ms
+                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order
          FROM bot_todos t
          JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
          WHERE t.bot = ?1
@@ -327,94 +792,141 @@ pub(super) fn open(
              WHEN 'in_review' THEN 1
              WHEN 'in_progress' THEN 2
              WHEN 'queued' THEN 3
-             ELSE 4
-           END ASC,
-           CASE WHEN t.status = 'queued' THEN t.created_ms ELSE -t.updated_ms END ASC,
-           t.id ASC
+           END,
+           CASE WHEN t.status = 'queued' THEN t.created_ms ELSE -t.updated_ms END,
+           t.id
          LIMIT ?3",
-    )?
-    .query_map(params![bot_id, include_helpers, limit], read_todo)?
-    .collect()
+    )?;
+    let rows = statement.query_map(params![bot_id, include_helpers, limit], read_todo)?;
+    rows.map(|row| hydrate(db, row?)).collect()
 }
 
-/// Collects fleet todos across all active bots: all `failed`, `in_review`, `in_progress`, `queued` items
-/// plus recent `done` items from the last 24h (capped at `DONE_PER_BOT_LIMIT` per bot).
-/// `dismissed` items and removed bots are always excluded.
+/// Includes all open todos and their done children plus the newest 24h of standalone completions.
 pub(crate) fn collect_fleet(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<BotTodo>> {
     let cutoff = now_ms.saturating_sub(DONE_WINDOW_MS);
-    db.prepare_cached(
-        "WITH open_todos AS (
-             SELECT t.id, t.bot, b.name AS bot_name, t.title, t.status, t.source,
-                    t.helper_launch, t.helper_name, t.eta, t.detail,
-                    t.created_ms, t.updated_ms, t.completed_ms
-             FROM bot_todos t
+    grouped_todos(db, None, Some(cutoff))
+}
+
+fn grouped_todos(
+    db: &Connection,
+    bot: Option<&str>,
+    cutoff: Option<i64>,
+) -> rusqlite::Result<Vec<BotTodo>> {
+    let mut statement = db.prepare_cached(
+        "WITH RECURSIVE open_todos AS (
+             SELECT t.id FROM bot_todos t
              JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
-             WHERE t.source IN ('user', 'bot')
-               AND t.status IN ('failed', 'in_review', 'in_progress', 'queued')
+             WHERE (?3 IS NULL OR t.bot = ?3) AND t.source IN ('user', 'bot')
+               AND t.status NOT IN ('done', 'dismissed')
+         ),
+         visible(id) AS (
+             SELECT id FROM open_todos
+             UNION SELECT t.parent_id FROM bot_todos t JOIN visible v ON v.id = t.id
+                 WHERE ?3 IS NOT NULL AND t.parent_id IS NOT NULL
          ),
          recent_done AS (
-             SELECT t.id, t.bot, b.name AS bot_name, t.title, t.status, t.source,
-                    t.helper_launch, t.helper_name, t.eta, t.detail,
-                    t.created_ms, t.updated_ms, t.completed_ms,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY t.bot
-                        ORDER BY coalesce(t.completed_ms, t.updated_ms) DESC, t.id DESC
-                    ) AS rn
+             SELECT t.id, ROW_NUMBER() OVER (
+                 PARTITION BY t.bot ORDER BY coalesce(t.completed_ms, t.updated_ms) DESC, t.id DESC
+             ) AS rn
              FROM bot_todos t
-             JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
-             WHERE t.source IN ('user', 'bot')
-               AND t.status = 'done'
+             WHERE t.source IN ('user', 'bot') AND t.status = 'done'
                AND coalesce(t.completed_ms, t.updated_ms) >= ?1
+         ),
+         included AS (
+             SELECT id FROM visible
+             UNION SELECT t.id FROM bot_todos t JOIN visible p ON p.id = t.parent_id
+                 WHERE t.source IN ('user', 'bot') AND t.status = 'done'
+             UNION SELECT id FROM recent_done WHERE rn <= ?2
          )
-         SELECT id, bot, bot_name, title, status, source,
-                helper_launch, helper_name, eta, detail,
-                created_ms, updated_ms, completed_ms
-         FROM (
-             SELECT * FROM open_todos
-             UNION ALL
-             SELECT id, bot, bot_name, title, status, source,
-                    helper_launch, helper_name, eta, detail,
-                    created_ms, updated_ms, completed_ms
-             FROM recent_done
-             WHERE rn <= ?2
-         )
+         SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
+                t.helper_launch, t.helper_name, t.eta, t.detail,
+                t.created_ms, t.updated_ms, t.completed_ms, t.parent_id, t.sort_order
+         FROM included i JOIN bot_todos t ON t.id = i.id
+         JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
          ORDER BY
-           CASE status
+           CASE t.status
              WHEN 'failed' THEN 0
              WHEN 'in_review' THEN 1
              WHEN 'in_progress' THEN 2
              WHEN 'queued' THEN 3
              WHEN 'done' THEN 4
-             ELSE 5
-           END ASC,
-           CASE WHEN status = 'queued' THEN created_ms ELSE -updated_ms END ASC,
-           id DESC
-         LIMIT 1000",
-    )?
-    .query_map(params![cutoff, DONE_PER_BOT_LIMIT], read_todo)?
-    .collect()
+           END,
+           CASE WHEN t.status = 'queued' THEN t.created_ms ELSE -t.updated_ms END,
+           t.id DESC",
+    )?;
+    let rows = statement.query_map(params![cutoff, DONE_PER_BOT_LIMIT, bot], read_todo)?;
+    rows.map(|row| hydrate(db, row?)).collect()
 }
 
 /// Formats open user and bot tasks for the CLI and MCP.
 pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> {
-    let items = open(db, &bot.id, false, 201)?;
+    let mut items = grouped_todos(db, Some(&bot.id), None)?;
     if items.is_empty() {
         return Ok("No open todos.".into());
     }
-    let mut lines = Vec::with_capacity(items.len());
-    for item in items.iter().take(200) {
-        let mut parts = vec![format!("#todo-{} [{}]", item.id, item.status)];
-        parts.push(item.title.clone());
-        if let Some(eta) = &item.eta {
-            parts.push(format!("[ETA {eta}]"));
-        }
-        if let Some(detail) = &item.detail {
-            parts.push(format!("— {detail}"));
-        }
-        lines.push(parts.join(" "));
+    items.sort_by_key(|t| (t.sort_order, t.id));
+    let ids: HashSet<_> = items.iter().map(|t| t.id).collect();
+    let mut children = BTreeMap::<Option<i64>, Vec<&BotTodo>>::new();
+    for todo in &items {
+        children
+            .entry(todo.parent_id.filter(|id| ids.contains(id)))
+            .or_default()
+            .push(todo);
     }
-    if items.len() > 200 {
-        lines.push("Only the first 200 open todos are shown.".into());
+    let mut statement = db.prepare_cached(
+        "SELECT parent_id, count(*) FILTER (WHERE status IN ('done', 'dismissed')), count(*)
+         FROM bot_todos WHERE bot = ?1 AND parent_id IS NOT NULL
+         AND source IN ('user', 'bot') GROUP BY parent_id",
+    )?;
+    let progress = statement
+        .query_map([&bot.id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .collect::<rusqlite::Result<BTreeMap<i64, (usize, usize)>>>()?;
+    let mut lines = Vec::with_capacity(items.len());
+    fn render(
+        todo: &BotTodo,
+        depth: usize,
+        children: &BTreeMap<Option<i64>, Vec<&BotTodo>>,
+        progress: &BTreeMap<i64, (usize, usize)>,
+        lines: &mut Vec<String>,
+    ) {
+        let status = match todo.status.as_str() {
+            "queued" if todo.is_blocked() => format!(
+                "blocked by {}",
+                todo.blocked_by
+                    .iter()
+                    .map(|id| format!("#todo-{id}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "queued" => "ready".into(),
+            status => status.to_owned(),
+        };
+        let mut line = format!(
+            "{}#todo-{} [{status}] {}",
+            "  ".repeat(depth),
+            todo.id,
+            todo.title
+        );
+        let nested = children
+            .get(&Some(todo.id))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if let Some((done, total)) = progress.get(&todo.id) {
+            line.push_str(&format!(" [{done}/{total} done]"));
+        }
+        if let Some(eta) = &todo.eta {
+            line.push_str(&format!(" [ETA {eta}]"));
+        }
+        if let Some(detail) = &todo.detail {
+            line.push_str(&format!(" — {detail}"));
+        }
+        lines.push(line);
+        for child in nested {
+            render(child, depth + 1, children, progress, lines);
+        }
+    }
+    for todo in children.get(&None).into_iter().flatten() {
+        render(todo, 0, &children, &progress, &mut lines);
     }
     Ok(lines.join("\n"))
 }
@@ -813,6 +1325,218 @@ mod tests {
         (dir, history)
     }
 
+    fn plan(db: &Connection, items: serde_json::Value) -> Result<CreatedPlan, String> {
+        create_plan(
+            db,
+            "alpha",
+            serde_json::from_value(items).unwrap(),
+            "bot",
+            1000,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn waterfall_plan_validates_both_graphs_atomically() {
+        use serde_json::json;
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let foreign = create(&db, "beta", "Foreign", "queued", "user", None, 1000)
+            .unwrap()
+            .unwrap()
+            .id;
+        let helper = create(&db, "alpha", "Helper", "queued", "helper", None, 1000)
+            .unwrap()
+            .unwrap()
+            .id;
+        for items in [
+            json!([]),
+            json!(vec![json!({"title":"Too many"}); 101]),
+            json!([{"title":"Blank key","key":" "}]),
+            json!([{"title":"First","key":"x"},{"title":"Duplicate","key":"x"}]),
+            json!([{"title":"OK"},{"title":"Missing parent","parent":"missing"}]),
+            json!([{"title":"OK"},{"title":"Missing prerequisite","depends_on":[99999]}]),
+            json!([{"title":"Foreign parent","parent":foreign}]),
+            json!([{"title":"Foreign prerequisite","depends_on":[foreign]}]),
+            json!([{"title":"Helper parent","parent":helper}]),
+            json!([{"title":"Helper prerequisite","depends_on":[helper]}]),
+            json!([{"title":"Parent cycle","key":"x","parent":"y"},{"title":"Parent cycle","key":"y","parent":"x"}]),
+            json!([{"title":"Self parent","key":"x","parent":"x"}]),
+            json!([{"title":"Dep cycle","key":"x","depends_on":["y"]},{"title":"Dep cycle","key":"y","depends_on":["x"]}]),
+            json!([{"title":"Self dep","key":"x","depends_on":["x"]}]),
+            json!([{"title":"Root","key":"a"},{"title":"L2","key":"b","parent":"a"},
+                   {"title":"L3","key":"c","parent":"b"},{"title":"L4","key":"d","parent":"c"},
+                   {"title":"L5","key":"e","parent":"d"}]),
+            json!([{"title":"Prerequisite","key":"a"},{"title":"Premature","depends_on":["a"],"status":"in_progress"}]),
+        ] {
+            assert!(plan(&db, items.clone()).is_err(), "{items}");
+            assert!(open(&db, "alpha", false, -1).unwrap().is_empty(), "{items}");
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM bot_todo_deps", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+
+        let created = plan(&db, json!([
+            {"key":"render","title":"Render","parent":"scene","depends_on":["voice","voice","stills"]},
+            {"key":"scene","title":"Scene 1"},
+            {"key":"voice","title":"Voice","parent":"scene"},
+            {"key":"stills","title":"Stills","parent":"scene"},
+            {"key":"nested","title":"Nested","parent":"voice"},
+            {"title":"Fourth level","parent":"nested"}
+        ])).unwrap();
+        let k = &created.keys;
+        assert_eq!(created.todos[0].depends_on, [k["voice"], k["stills"]]);
+        assert_eq!(created.todos[0].blocked_by, created.todos[0].depends_on);
+        assert!(created.todos[0].is_blocked());
+        assert_eq!(created.todos[0].sort_order, 1);
+        assert_eq!(created.todos[2].sort_order, 2);
+        let existing = plan(
+            &db,
+            json!([{"title":"Another child","parent":k["scene"],"depends_on":[k["voice"]]}]),
+        )
+        .unwrap();
+        assert_eq!(existing.todos[0].sort_order, 4);
+
+        for (id, change) in [
+            (
+                k["scene"],
+                TodoPatch {
+                    parent_id: Some(Some(k["voice"])),
+                    ..Default::default()
+                },
+            ),
+            (
+                k["voice"],
+                TodoPatch {
+                    depends_on: Some(vec![k["render"]]),
+                    ..Default::default()
+                },
+            ),
+            (
+                k["scene"],
+                TodoPatch {
+                    parent_id: Some(Some(existing.todos[0].id)),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            assert!(patch(&db, "alpha", id, change, 1100).unwrap().is_err());
+        }
+        let other_root = plan(&db, json!([{"title":"Another root"}])).unwrap().todos[0].id;
+        let too_deep = patch(
+            &db,
+            "alpha",
+            k["scene"],
+            TodoPatch {
+                parent_id: Some(Some(other_root)),
+                ..Default::default()
+            },
+            1200,
+        )
+        .unwrap();
+        assert!(too_deep.err().unwrap().contains("4 levels"));
+        assert_eq!(
+            one(&db, "alpha", k["scene"]).unwrap().unwrap().parent_id,
+            None
+        );
+        assert!(
+            one(&db, "alpha", k["voice"])
+                .unwrap()
+                .unwrap()
+                .depends_on
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn waterfall_review_force_completion_and_fleet_progress() {
+        use serde_json::json;
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let created = plan(
+            &db,
+            json!([
+                {"key":"scene","title":"Scene"},
+                {"key":"voice","title":"Voice","parent":"scene"},
+                {"key":"stills","title":"Stills","parent":"scene"},
+                {"key":"render","title":"Render","depends_on":["voice","stills"]}
+            ]),
+        )
+        .unwrap();
+        let k = &created.keys;
+        let change = |key, status: &str, detail: Option<&str>, force| {
+            patch(
+                &db,
+                "alpha",
+                k[key],
+                TodoPatch {
+                    status: Some(status.into()),
+                    detail: detail.map(str::to_owned),
+                    force,
+                    ..Default::default()
+                },
+                2000,
+            )
+            .unwrap()
+        };
+        let blocked = change("render", "in_progress", None, false).err().unwrap();
+        assert!(blocked.contains(&format!("#todo-{} (Voice)", k["voice"])));
+        assert!(blocked.contains(&format!("#todo-{} (Stills)", k["stills"])));
+        assert!(blocked.contains("force=true"));
+        assert_eq!(
+            change("render", "in_progress", None, true)
+                .unwrap()
+                .unwrap()
+                .todo
+                .status,
+            "in_progress"
+        );
+        change("render", "queued", None, false).unwrap();
+        let review = change("voice", "in_review", Some("Approve the read"), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(review.todo.status, "in_review");
+        assert_eq!(review.todo.detail.as_deref(), Some("Approve the read"));
+        assert!(
+            change("voice", "done", None, false)
+                .unwrap()
+                .unwrap()
+                .unblocked
+                .is_empty()
+        );
+        let fleet = collect_fleet(&db, 2001 + DONE_WINDOW_MS).unwrap();
+        assert!(
+            fleet
+                .iter()
+                .any(|todo| todo.id == k["voice"] && todo.status == "done")
+        );
+        let still_blocked = fleet.iter().find(|todo| todo.id == k["render"]).unwrap();
+        assert_eq!(still_blocked.blocked_by, [k["stills"]]);
+
+        let finished = change("stills", "dismissed", None, false).unwrap().unwrap();
+        assert_eq!(
+            finished
+                .unblocked
+                .iter()
+                .map(|todo| todo.id)
+                .collect::<Vec<_>>(),
+            [k["render"]]
+        );
+        assert_eq!(finished.parent_complete.unwrap().id, k["scene"]);
+        assert!(
+            change("stills", "dismissed", None, false)
+                .unwrap()
+                .unwrap()
+                .unblocked
+                .is_empty()
+        );
+        let active = plan(&db, json!([{"title":"Use the approved voice","status":"in_progress","depends_on":[k["voice"]]}])).unwrap();
+        assert!(active.todos[0].blocked_by.is_empty());
+    }
+
     #[test]
     fn extract_helper_title_strips_markdown_and_truncates_at_120_chars() {
         assert_eq!(
@@ -902,15 +1626,23 @@ mod tests {
     }
 
     #[test]
-    fn fleet_collection_caps_done_per_bot_at_20_and_excludes_removed_bots() {
+    fn fleet_collection_caps_done_per_bot_at_50_and_excludes_removed_bots() {
         let (_dir, history) = setup();
         let db = history.db().unwrap();
         let now_ms = 1_800_000_000_000_i64;
 
-        for i in 0..25 {
-            let todo = create(&db, "alpha", &format!("Task {i}"), "queued", "bot", None, now_ms + i)
-                .unwrap()
-                .unwrap();
+        for i in 0..55 {
+            let todo = create(
+                &db,
+                "alpha",
+                &format!("Task {i}"),
+                "queued",
+                "bot",
+                None,
+                now_ms + i,
+            )
+            .unwrap()
+            .unwrap();
             transition(&db, "alpha", todo.id, "done", None, None, now_ms + 100 + i)
                 .unwrap()
                 .unwrap();
@@ -924,11 +1656,15 @@ mod tests {
         .unwrap();
 
         let fleet = collect_fleet(&db, now_ms + 500).unwrap();
-        assert_eq!(fleet.len(), 20);
-        assert!(fleet.iter().all(|t| t.bot_id == "alpha" && t.status == "done"));
-        // Newest 20 kept (Task 24 down to Task 5).
-        assert_eq!(fleet[0].title, "Task 24");
-        assert_eq!(fleet[19].title, "Task 5");
+        assert_eq!(fleet.len(), 50);
+        assert!(
+            fleet
+                .iter()
+                .all(|t| t.bot_id == "alpha" && t.status == "done")
+        );
+        // Newest 50 kept (Task 54 down to Task 5).
+        assert_eq!(fleet[0].title, "Task 54");
+        assert_eq!(fleet[49].title, "Task 5");
     }
 
     #[test]

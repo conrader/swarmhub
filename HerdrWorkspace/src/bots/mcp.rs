@@ -238,6 +238,18 @@ fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Missing required string argument `{key}`."))
 }
 
+fn optional_todo_arg<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    key: &str,
+) -> Result<Option<T>, String> {
+    args.get(key)
+        .map(|value| {
+            serde_json::from_value(value.clone())
+                .map_err(|error| format!("Invalid argument `{key}`: {error}"))
+        })
+        .transpose()
+}
+
 fn required_id(args: &Value, key: &str) -> Result<i64, String> {
     let raw = args.get(key).ok_or_else(|| format!("Missing required integer argument `{key}`."))?;
     let parsed = raw
@@ -475,14 +487,28 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         "todo_add" => cli::Ask::TodoAdd {
             title: required_str(args, "title")?.to_owned(),
             eta: optional_str(args, "eta"),
-            active: match args.get("active") {
-                None => false,
-                Some(value) => value.as_bool().ok_or("Argument `active` must be a boolean.")?,
+            active: optional_todo_arg(args, "active")?.unwrap_or_default(),
+            placement: super::todos::Placement {
+                parent_id: optional_todo_arg(args, "parent_id")?,
+                depends_on: optional_todo_arg(args, "depends_on")?.unwrap_or_default(),
+                detail: optional_todo_arg(args, "detail")?,
             },
         },
+        "todo_add_plan" => cli::Ask::TodoPlan {
+            items: optional_todo_arg(args, "items")?.ok_or("Argument `items` is required.")?,
+        },
         "todo_list" => cli::Ask::TodoList,
-        "todo_start" => cli::Ask::TodoStart { id: required_id(args, "id")? },
-        "todo_done" => cli::Ask::TodoDone { id: required_id(args, "id")? },
+        "todo_start" => cli::Ask::TodoStart {
+            id: required_id(args, "id")?,
+            force: optional_todo_arg(args, "force")?.unwrap_or_default(),
+        },
+        "todo_review" => cli::Ask::TodoReview {
+            id: required_id(args, "id")?,
+            detail: optional_todo_arg(args, "detail")?,
+        },
+        "todo_done" => cli::Ask::TodoDone {
+            id: required_id(args, "id")?,
+        },
         "todo_fail" => cli::Ask::TodoFail {
             id: required_id(args, "id")?,
             reason: required_str(args, "reason")?.to_owned(),
@@ -764,14 +790,48 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
 }
 
 fn tool_definitions() -> Value {
+    let todo_reference =
+        json!({"oneOf": [{"type": "string", "minLength": 1}, {"type": "integer", "minimum": 1}]});
     let mut tools = json!([
         {
             "name": "todo_add",
             "description": "Track a persistent task. Set active when work has started.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"title": {"type": "string"}, "eta": {"type": "string"}, "active": {"type": "boolean"}},
+                "properties": {
+                    "title": {"type": "string"}, "eta": {"type": "string"}, "active": {"type": "boolean"},
+                    "parent_id": {"type": "integer", "minimum": 1},
+                    "depends_on": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+                    "detail": {"type": "string"}
+                },
                 "required": ["title"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "todo_add_plan",
+            "description": "Atomically create a scene-grouped plan with prerequisites. Reference other items by their local keys, or existing todos by integer ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"items": {
+                    "type": "array", "minItems": 1, "maxItems": 100,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "key": {"type": "string", "minLength": 1},
+                            "title": {"type": "string"},
+                            "parent": todo_reference,
+                            "depends_on": {"type": "array", "items": todo_reference},
+                            "status": {"enum": ["queued", "in_progress"]},
+                            "active": {"type": "boolean"},
+                            "eta": {"type": "string"},
+                            "detail": {"type": "string"}
+                        },
+                        "required": ["title"],
+                        "additionalProperties": false
+                    }
+                }},
+                "required": ["items"],
                 "additionalProperties": false
             }
         },
@@ -787,10 +847,20 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "todo_start",
-            "description": "Mark a task in progress.",
+            "description": "Start a ready task. Use force only to deliberately override unfinished prerequisites.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"id": {"type": "integer", "minimum": 1}},
+                "properties": {"id": {"type": "integer", "minimum": 1}, "force": {"type": "boolean"}},
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "todo_review",
+            "description": "Mark a task as awaiting person approval.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "integer", "minimum": 1}, "detail": {"type": "string"}},
                 "required": ["id"],
                 "additionalProperties": false
             }
@@ -1692,12 +1762,74 @@ mod tests {
     fn mcp_todos_dispatch_the_same_asks_as_the_cli() {
         use cli::Ask::*;
         let cases = [
-            ("todo_add", json!({"title":" Ship ", "eta":"10m", "active":true}),
-             TodoAdd { title: "Ship".into(), eta: Some("10m".into()), active: true }),
-            ("todo_add", json!({"title":"Queue"}),
-             TodoAdd { title: "Queue".into(), eta: None, active: false }),
+            (
+                "todo_add",
+                json!({"title":" Ship ", "eta":"10m", "active":true}),
+                TodoAdd {
+                    title: "Ship".into(),
+                    eta: Some("10m".into()),
+                    active: true,
+                    placement: Default::default(),
+                },
+            ),
+            (
+                "todo_add",
+                json!({"title":"Queue"}),
+                TodoAdd {
+                    title: "Queue".into(),
+                    eta: None,
+                    active: false,
+                    placement: Default::default(),
+                },
+            ),
+            (
+                "todo_add",
+                json!({"title":"Child","parent_id":3,"depends_on":[7,8],"detail":"Draft ready"}),
+                TodoAdd {
+                    title: "Child".into(),
+                    eta: None,
+                    active: false,
+                    placement: super::super::todos::Placement {
+                        parent_id: Some(3),
+                        depends_on: vec![7, 8],
+                        detail: Some("Draft ready".into()),
+                    },
+                },
+            ),
+            (
+                "todo_add_plan",
+                json!({"items":[{"key":"scene","title":"Scene","active":true}]}),
+                TodoPlan {
+                    items: vec![super::super::todos::PlanItem {
+                        key: Some("scene".into()),
+                        title: "Scene".into(),
+                        active: true,
+                        ..Default::default()
+                    }],
+                },
+            ),
+            (
+                "todo_start",
+                json!({"id":8,"force":true}),
+                TodoStart { id: 8, force: true },
+            ),
+            (
+                "todo_review",
+                json!({"id":8,"detail":"Approve the stills"}),
+                TodoReview {
+                    id: 8,
+                    detail: Some("Approve the stills".into()),
+                },
+            ),
             ("todo_list", json!({}), TodoList),
-            ("todo_start", json!({"id":8}), TodoStart { id: 8 }),
+            (
+                "todo_start",
+                json!({"id":8}),
+                TodoStart {
+                    id: 8,
+                    force: false,
+                },
+            ),
             ("todo_done", json!({"id":8}), TodoDone { id: 8 }),
             ("todo_fail", json!({"id":8,"reason":"Blocked"}), TodoFail { id: 8, reason: "Blocked".into() }),
             ("todo_dismiss", json!({"id":8}), TodoDismiss { id: 8 }),
@@ -1720,6 +1852,12 @@ mod tests {
         for (name, args) in [
             ("todo_add", json!({"title":" "})),
             ("todo_add", json!({"title":"Task", "active":"true"})),
+            ("todo_add", json!({"title":"Task", "depends_on":["7"]})),
+            (
+                "todo_add_plan",
+                json!({"items":[{"title":"Stage","parent":true}]}),
+            ),
+            ("todo_start", json!({"id":8,"force":"true"})),
             ("todo_done", json!({"id":0})),
             ("todo_fail", json!({"id":8})),
         ] {

@@ -50,8 +50,10 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot park status ID         inspect your park and its receipt
   swarmhub-herdr bot park judge -           submit a delegated execute signature as JSON
   swarmhub-herdr bot park backstop -        submit a delegated auto_execute signature as JSON
-  swarmhub-herdr bot todo add [--eta 10m] [--active] TITLE   add a queued (or --active) todo
-  swarmhub-herdr bot todo start ID          mark a todo in_progress
+  swarmhub-herdr bot todo add [--eta ETA] [--active] [--parent ID] [--depends-on IDS] [--detail DETAIL] TITLE   add a queued (or --active) todo
+  swarmhub-herdr bot todo start [--force] ID          mark a todo in_progress
+  swarmhub-herdr bot todo plan -            create a todo plan from JSON on stdin
+  swarmhub-herdr bot todo review [--detail DETAIL] ID  await person approval
   swarmhub-herdr bot todo done ID           mark a todo done
   swarmhub-herdr bot todo fail ID REASON    mark a todo failed with a reason
   swarmhub-herdr bot todo dismiss ID        dismiss a todo
@@ -252,11 +254,31 @@ pub(crate) enum Ask {
         eta: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         active: bool,
+        #[serde(default)]
+        placement: super::todos::Placement,
     },
-    TodoStart { id: i64 },
-    TodoDone { id: i64 },
-    TodoFail { id: i64, reason: String },
-    TodoDismiss { id: i64 },
+    TodoPlan {
+        items: Vec<super::todos::PlanItem>,
+    },
+    TodoStart {
+        id: i64,
+        #[serde(default)]
+        force: bool,
+    },
+    TodoReview {
+        id: i64,
+        detail: Option<String>,
+    },
+    TodoDone {
+        id: i64,
+    },
+    TodoFail {
+        id: i64,
+        reason: String,
+    },
+    TodoDismiss {
+        id: i64,
+    },
     TodoList,
 }
 
@@ -576,12 +598,47 @@ fn parse(
             }
         }
         ("bot", "todo") => {
-            const TODO_USAGE: &str = "Use bot todo add [--eta \"10m\"] [--active] TITLE, start ID, done ID, fail ID REASON, dismiss ID, or list.";
+            const TODO_USAGE: &str = "Use bot todo add [--eta ETA] [--active] [--parent ID] [--depends-on IDS] [--detail DETAIL] TITLE, plan -, start [--force] ID, review [--detail DETAIL] ID, done ID, fail ID REASON, dismiss ID, or list.";
             match rest {
                 ["list"] => Ask::TodoList,
-                ["start", number] => Ask::TodoStart { id: todo_id(Some(number))? },
-                ["done", number] => Ask::TodoDone { id: todo_id(Some(number))? },
-                ["dismiss", number] => Ask::TodoDismiss { id: todo_id(Some(number))? },
+                ["plan", "-"] => {
+                    #[derive(Deserialize)]
+                    #[serde(untagged)]
+                    enum Input {
+                        Object(super::todos::Plan),
+                        Array(Vec<super::todos::PlanItem>),
+                    }
+                    let input = text(&["-"], "Send a JSON todo plan on stdin.")?;
+                    let items = match serde_json::from_str(&input)
+                        .map_err(|e| format!("Invalid todo plan: {e}"))?
+                    {
+                        Input::Object(plan) => plan.items,
+                        Input::Array(items) => items,
+                    };
+                    Ask::TodoPlan { items }
+                }
+                ["start", number] => Ask::TodoStart {
+                    id: todo_id(Some(number))?,
+                    force: false,
+                },
+                ["start", "--force", number] => Ask::TodoStart {
+                    id: todo_id(Some(number))?,
+                    force: true,
+                },
+                ["review", number] => Ask::TodoReview {
+                    id: todo_id(Some(number))?,
+                    detail: None,
+                },
+                ["review", "--detail", detail, number] => Ask::TodoReview {
+                    id: todo_id(Some(number))?,
+                    detail: Some((*detail).into()),
+                },
+                ["done", number] => Ask::TodoDone {
+                    id: todo_id(Some(number))?,
+                },
+                ["dismiss", number] => Ask::TodoDismiss {
+                    id: todo_id(Some(number))?,
+                },
                 ["fail", number, words @ ..] => Ask::TodoFail {
                     id: todo_id(Some(number))?,
                     reason: text(words, "Say why the todo failed.")?,
@@ -589,37 +646,47 @@ fn parse(
                 ["add", tail @ ..] => {
                     let mut eta: Option<String> = None;
                     let mut active = false;
+                    let mut placement = super::todos::Placement::default();
                     let mut tail = tail;
                     while let Some(first) = tail.first().copied() {
                         if first == "--" {
                             tail = &tail[1..];
                             break;
-                        } else if first == "--active" {
+                        }
+                        if first == "--active" {
                             active = true;
                             tail = &tail[1..];
-                        } else if first == "--eta" {
-                            let value = *tail.get(1).ok_or(TODO_USAGE)?;
-                            if eta.is_some() {
-                                return Err(TODO_USAGE.into());
-                            }
-                            eta = Some(value.to_owned());
-                            tail = &tail[2..];
-                        } else if let Some(value) = first.strip_prefix("--eta=") {
-                            if eta.is_some() {
-                                return Err(TODO_USAGE.into());
-                            }
-                            eta = Some(value.to_owned());
-                            tail = &tail[1..];
-                        } else if first.starts_with("--") {
-                            return Err(TODO_USAGE.into());
-                        } else {
+                            continue;
+                        }
+                        if !first.starts_with("--") {
                             break;
                         }
+                        let (flag, value, consumed) = match first.split_once('=') {
+                            Some((flag, value)) => (flag, value, 1),
+                            None => (first, *tail.get(1).ok_or(TODO_USAGE)?, 2),
+                        };
+                        match flag {
+                            "--eta" if eta.is_none() => eta = Some(value.to_owned()),
+                            "--parent" if placement.parent_id.is_none() => {
+                                placement.parent_id = Some(todo_id(Some(&value))?)
+                            }
+                            "--depends-on" => {
+                                for id in value.split(',') {
+                                    placement.depends_on.push(todo_id(Some(&id.trim()))?);
+                                }
+                            }
+                            "--detail" if placement.detail.is_none() => {
+                                placement.detail = Some(value.to_owned())
+                            }
+                            _ => return Err(TODO_USAGE.into()),
+                        }
+                        tail = &tail[consumed..];
                     }
                     Ask::TodoAdd {
                         title: text(tail, "Give the todo title.")?,
                         eta,
                         active,
+                        placement,
                     }
                 }
                 _ => return Err(TODO_USAGE.into()),
@@ -1246,6 +1313,51 @@ mod tests {
     }
 
     #[test]
+    fn parses_waterfall_todo_cli_flags_and_both_stdin_shapes() {
+        let flags = [
+            "todo",
+            "add",
+            "--parent",
+            "2",
+            "--depends-on",
+            "3,4",
+            "--detail",
+            "Director notes",
+            "Child",
+        ].map(str::to_owned);
+        let Command::Ask(Ask::TodoAdd {
+            title, placement, ..
+        }) = parse("bot", &flags, || unreachable!()).unwrap()
+        else {
+            panic!("expected add");
+        };
+        assert_eq!(title, "Child");
+        assert_eq!(placement.parent_id, Some(2));
+        assert_eq!(placement.depends_on, [3, 4]);
+        assert_eq!(placement.detail.as_deref(), Some("Director notes"));
+        assert_eq!(
+            ask("bot", "todo start --force 4"),
+            Ask::TodoStart { id: 4, force: true }
+        );
+        assert_eq!(
+            ask("bot", "todo review --detail approved? 4"),
+            Ask::TodoReview {
+                id: 4,
+                detail: Some("approved?".into())
+            }
+        );
+        for input in [r#"[{"title":"Scene"}]"#, r#"{"items":[{"title":"Scene"}]}"#] {
+            let args = ["todo", "plan", "-"].map(str::to_owned);
+            let Command::Ask(Ask::TodoPlan { items }) =
+                parse("bot", &args, || Ok(input.into())).unwrap()
+            else {
+                panic!("expected plan");
+            };
+            assert_eq!(items[0].title, "Scene");
+        }
+    }
+
+    #[test]
     fn reads_bot_todo_commands() {
         assert_eq!(
             ask("bot", "todo add Ship zero-token queue"),
@@ -1253,6 +1365,7 @@ mod tests {
                 title: "Ship zero-token queue".into(),
                 eta: None,
                 active: false,
+                placement: Default::default(),
             }
         );
         assert_eq!(
@@ -1261,6 +1374,7 @@ mod tests {
                 title: "Run mini-m4 build".into(),
                 eta: Some("10m".into()),
                 active: true,
+                placement: Default::default(),
             }
         );
         assert_eq!(
@@ -1269,9 +1383,16 @@ mod tests {
                 title: "from stdin".into(),
                 eta: Some("~20m".into()),
                 active: false,
+                placement: Default::default(),
             }
         );
-        assert_eq!(ask("bot", "todo start 4"), Ask::TodoStart { id: 4 });
+        assert_eq!(
+            ask("bot", "todo start 4"),
+            Ask::TodoStart {
+                id: 4,
+                force: false
+            }
+        );
         assert_eq!(ask("bot", "todo done #todo-4"), Ask::TodoDone { id: 4 });
         assert_eq!(ask("bot", "todo dismiss #4"), Ask::TodoDismiss { id: 4 });
         assert_eq!(

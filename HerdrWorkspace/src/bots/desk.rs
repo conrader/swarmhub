@@ -342,38 +342,33 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             status,
             summary,
         } => crate::triggers::record_outcome(ctx, &bot, event_id, &status, &summary)?,
-        Ask::TodoAdd { title, eta, active } => {
-            let status = if active { "in_progress" } else { "queued" };
-            super::todos::create(ctx.db, &bot.id, &title, status, "bot", eta.as_deref(), ctx.now)?
+        Ask::TodoAdd { title, eta, active, placement } => {
+            let status = active.then(|| "in_progress".to_owned());
+            let item = placement.into_item(title, status, eta);
+            super::todos::create_one(ctx.db, &bot.id, item, "bot", ctx.now, None)?
                 .map(|todo| format!("#todo-{}", todo.id))
         }
-        Ask::TodoStart { id } => {
-            match super::todos::transition(ctx.db, &bot.id, id, "in_progress", None, None, ctx.now)? {
-                Ok(Some(_)) => Ok(format!("Started #todo-{id}.")),
-                Ok(None) => Err(format!("You have no todo #{id}. See yours with: {cmd} bot todo list")),
-                Err(why) => Err(why),
-            }
+        Ask::TodoPlan { items } => {
+            super::todos::create_plan(ctx.db, &bot.id, items, "bot", ctx.now)?
+                .and_then(|plan| serde_json::to_string(&plan).map_err(|error| error.to_string()))
         }
-        Ask::TodoDone { id } => {
-            match super::todos::transition(ctx.db, &bot.id, id, "done", None, None, ctx.now)? {
-                Ok(Some(_)) => Ok(format!("Completed #todo-{id}.")),
-                Ok(None) => Err(format!("You have no todo #{id}. See yours with: {cmd} bot todo list")),
-                Err(why) => Err(why),
-            }
-        }
-        Ask::TodoFail { id, reason } => {
-            match super::todos::transition(ctx.db, &bot.id, id, "failed", Some(&reason), None, ctx.now)? {
-                Ok(Some(_)) => Ok(format!("Marked #todo-{id} failed.")),
-                Ok(None) => Err(format!("You have no todo #{id}. See yours with: {cmd} bot todo list")),
-                Err(why) => Err(why),
-            }
-        }
-        Ask::TodoDismiss { id } => {
-            match super::todos::transition(ctx.db, &bot.id, id, "dismissed", None, None, ctx.now)? {
-                Ok(Some(_)) => Ok(format!("Dismissed #todo-{id}.")),
-                Ok(None) => Err(format!("You have no todo #{id}. See yours with: {cmd} bot todo list")),
-                Err(why) => Err(why),
-            }
+        action @ (Ask::TodoStart { .. } | Ask::TodoReview { .. } | Ask::TodoDone { .. }
+            | Ask::TodoFail { .. } | Ask::TodoDismiss { .. }) => {
+            use super::todos::{TodoPatch, patch};
+            let (id, status, detail, force, message) = match action {
+                Ask::TodoStart { id, force } => (id, "in_progress", None, force, format!("Started #todo-{id}.")),
+                Ask::TodoReview { id, detail } => (id, "in_review", detail, false, format!("#todo-{id} is awaiting person approval.")),
+                Ask::TodoDone { id } => (id, "done", None, false, format!("Completed #todo-{id}.")),
+                Ask::TodoFail { id, reason } => (id, "failed", Some(reason), false, format!("Marked #todo-{id} failed.")),
+                Ask::TodoDismiss { id } => (id, "dismissed", None, false, format!("Dismissed #todo-{id}.")),
+                _ => unreachable!(),
+            };
+            patch(ctx.db, &bot.id, id, TodoPatch {
+                status: Some(status.into()), detail, force, ..TodoPatch::default()
+            }, ctx.now)?.and_then(|changed| {
+                changed.map(|changed| changed.append_completion(message))
+                    .ok_or_else(|| format!("You have no todo #{id}. See yours with: {cmd} bot todo list"))
+            })
         }
         Ask::TodoList => Ok(super::todos::list_text(ctx.db, &bot)?),
     })

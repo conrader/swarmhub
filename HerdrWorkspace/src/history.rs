@@ -1426,6 +1426,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-circuit-breaker-incremental.sql"),
         include_str!("migrate-note-revision-supersession.sql"),
         include_str!("migrate-person-queue-claim-time.sql"),
+        include_str!("migrate-bot-todo-waterfalls.sql"),
     ]
 }
 
@@ -3050,6 +3051,63 @@ mod tests {
             .unwrap();
         assert_eq!(answers_task, Some(followup_id));
         assert_eq!(reply_to_id, None);
+    }
+
+    #[test]
+    fn bot_todo_waterfall_migration_upgrades_v144_and_enforces_links() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        for script in migrations().iter().take(144) {
+            db.execute_batch(script).unwrap();
+        }
+        let insert =
+            "INSERT INTO bot_todos (id, bot, title, status, source, created_ms, updated_ms)
+                      VALUES (?1, 'bot', 'Task', 'queued', 'user', 0, 0)";
+        db.execute(insert, [1]).unwrap();
+        migrate(&db, None).unwrap();
+        let upgraded: (Option<i64>, i64) = db
+            .query_row(
+                "SELECT parent_id, sort_order FROM bot_todos WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(upgraded, (None, 0));
+        for (index, expected) in [
+            ("bot_todos_by_parent", "bot,parent_id,sort_order,id"),
+            ("bot_todo_deps_by_dep", "depends_on_id"),
+        ] {
+            let columns: String = db.query_row(
+                "SELECT group_concat(name) FROM (SELECT name FROM pragma_index_info(?1) ORDER BY seqno)",
+                [index], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(columns, expected);
+        }
+        db.execute(insert, [2]).unwrap();
+        assert!(
+            db.execute("UPDATE bot_todos SET parent_id = 99 WHERE id = 2", [])
+                .is_err()
+        );
+        db.execute("UPDATE bot_todos SET parent_id = 1 WHERE id = 2", [])
+            .unwrap();
+        let dep = "INSERT INTO bot_todo_deps (todo_id, depends_on_id) VALUES (?1, ?2)";
+        for invalid in [[1, 1], [1, 99], [99, 1]] {
+            assert!(db.execute(dep, invalid).is_err());
+        }
+        db.execute(dep, [1, 2]).unwrap();
+        db.execute(dep, [2, 1]).unwrap();
+        assert!(db.execute(dep, [2, 1]).is_err());
+        db.execute("DELETE FROM bot_todos WHERE id = 1", [])
+            .unwrap();
+        let parent: Option<i64> = db
+            .query_row("SELECT parent_id FROM bot_todos WHERE id = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let remaining_deps: i64 = db
+            .query_row("SELECT count(*) FROM bot_todo_deps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((parent, remaining_deps), (None, 0));
     }
 
     #[test]

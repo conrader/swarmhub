@@ -204,7 +204,7 @@ pub(crate) fn standing(
     }
     note.push_str(&format!(
         "- Record promises via MCP `promise_record` or `{cmd} promise add --by 30m \"WHAT\"`; close: `{cmd} promise done ID`.\n\
-         - Use Todo as your persistent task tracker. Record multi-step, blocked, waiting-on-person, and deferred user tasks with `todo_add` or `{cmd} bot todo add [--eta \"10m\"] \"TITLE\"`. Check `todo_list` to resume existing work without duplicating it. Mark the task `todo_start` when you begin, keep unfinished tasks tracked across turns and rotations, and use `todo_done` only after verifying the requested outcome end to end. Use `todo_fail` to record a failure with its reason and `todo_dismiss` when a task no longer needs attention."
+         - Your persistent task tracker covers multi-step, blocked, waiting-on-person, and deferred user tasks. Add with `todo_add` or `{cmd} bot todo add [--eta \"10m\"] \"TITLE\"`. Resume with `todo_list` and `todo_start`. For waterfall plans use `todo_add_plan` with `parent` and `depends_on`. Request approval with `todo_review`. To unblock dependents, use `todo_done` only after verifying the requested outcome end to end. Use `todo_fail` with a reason or `todo_dismiss` to cancel."
     ));
     if fleet_configured {
         note.push_str(&format!("\n- Queue fixture jobs with `{cmd} bot job submit KEY -`. Record reviews and reserve fixes with `bot job review -`. Escalate at the limit.\n- Recover completions with `bot completion inbox [JOB:ATTEMPT]`. Acknowledge with `bot completion ack JOB:ATTEMPT` and reuse its key.\n- File a park with `{cmd} bot park file ID -`."));
@@ -295,25 +295,50 @@ pub(crate) const TODO_LEAD: &str = "Open persistent Todos";
 
 pub(crate) fn todo_context(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<String> {
     const SHOWN: usize = 6;
-    let items = super::todos::open(db, bot, false, SHOWN as i64 + 1)?;
+    let items = super::todos::open(db, bot, false, -1)?;
     if items.is_empty() {
         return Ok(String::new());
     }
     let mut text = format!("{TODO_LEAD} (use `todo_list` for the queue):");
-    for todo in items.iter().take(SHOWN) {
+    let blocked = items
+        .iter()
+        .filter(|todo| todo.status == "queued" && todo.is_blocked())
+        .count();
+    let ready = items
+        .iter()
+        .filter(|todo| todo.status != "queued" || !todo.is_blocked());
+    for todo in ready.take(SHOWN) {
         let short = |value: &str, budget: usize| {
             let single = value.split_whitespace().collect::<Vec<_>>().join(" ");
             super::rotation::clip_bytes(&single, budget)
         };
-        text.push_str(&format!("\n- #todo-{} [{}] {}", todo.id, todo.status, short(&todo.title, 100)));
+        text.push_str(&format!(
+            "\n- #todo-{} [{}] {}",
+            todo.id,
+            todo.status,
+            short(&todo.title, 100)
+        ));
+        if let Some(parent_id) = todo.parent_id {
+            if let Some(parent) = super::todos::one(db, bot, parent_id)? {
+                text.push_str(&format!(" (in {})", short(&parent.title, 56)));
+            }
+        }
         if let Some(detail) = &todo.detail {
             text.push_str(&format!(" — {}", short(detail, 60)));
         }
     }
-    if items.len() > SHOWN {
+    if blocked > 0 {
+        text.push_str(&format!(
+            "\n- {blocked} blocked queued tasks. See `todo_list` for prerequisites."
+        ));
+    }
+    if items.len() - blocked > SHOWN {
         text.push_str("\n- More open tasks are available via `todo_list`.");
     }
-    Ok(crate::secret_mask::mask(&text))
+    Ok(super::rotation::clip_bytes(
+        &crate::secret_mask::mask(&text),
+        1799,
+    ))
 }
 
 /// Appends volatile Turn-1 context at the tail of a task while preserving any trailing
@@ -626,6 +651,61 @@ pub(crate) fn is_quiet(reply: &str) -> bool {
 mod tests {
     use super::*;
     use crate::bots::testing;
+
+    #[test]
+    fn todo_context_prioritizes_review_and_ready_work_over_blocked_queue() {
+        use super::super::todos::{PlanItem, TodoPatch, create_plan, patch};
+        use serde_json::json;
+        let (_dir, history) = testing::journal(&["Infra"]);
+        let db = history.db().unwrap();
+        let mut items = vec![
+            json!({"key":"scene","title":"Scene 2"}),
+            json!({"key":"voice","title":"Voice","parent":"scene"}),
+        ];
+        for i in 0..8 {
+            items.push(json!({"title":format!("Blocked stage {i}"),"depends_on":["voice"]}));
+        }
+        items.extend([
+            json!({"key":"ready","title":"Independent stills","parent":"scene"}),
+            json!({"key":"failed","title":"Failed export"}),
+            json!({"key":"active","title":"Active export","status":"in_progress"}),
+        ]);
+        let items: Vec<PlanItem> = serde_json::from_value(json!(items)).unwrap();
+        let created = create_plan(&db, "infra-id", items, "bot", 1000)
+            .unwrap()
+            .unwrap();
+        for (key, status, detail) in [
+            ("voice", "in_review", "Approve the read"),
+            ("failed", "failed", "Encoding failed"),
+        ] {
+            patch(
+                &db,
+                "infra-id",
+                created.keys[key],
+                TodoPatch {
+                    status: Some(status.into()),
+                    detail: Some(detail.into()),
+                    ..Default::default()
+                },
+                2000,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        }
+        let text = todo_context(&db, "infra-id").unwrap();
+        let failed = text.find("[failed] Failed export").unwrap();
+        let review = text
+            .find("[in_review] Voice (in Scene 2) — Approve the read")
+            .unwrap();
+        let active = text.find("[in_progress] Active export").unwrap();
+        let ready = text
+            .find("[queued] Independent stills (in Scene 2)")
+            .unwrap();
+        assert!(failed < review && review < active && active < ready);
+        assert!(text.contains("8 blocked queued tasks") && !text.contains("Blocked stage"));
+        assert!(text.len() < 1800);
+    }
 
     #[test]
     fn todo_notes_show_only_current_bots_open_tracked_work_and_bound_the_context() {

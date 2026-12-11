@@ -1929,6 +1929,8 @@ mod job_delivery {
                 db.prepare("SELECT t.log_cursor,g.format_retried,m.format_retried
                     FROM triggers t,bot_goals g,bot_missions m").unwrap();
                 db.execute_batch(migrations[99]).unwrap(); // v100 is safe to reapply.
+                // Reapplying v100 does not remove any later schema changes.
+                db.pragma_update(None, "user_version", history::latest_version()).unwrap();
                 let delivery = db.query_row("SELECT give_up_ms,retry_after_ms FROM bot_outbox
                     JOIN bot_outbox_undelivered USING(id) WHERE id=?", [id],
                     |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?))).unwrap();
