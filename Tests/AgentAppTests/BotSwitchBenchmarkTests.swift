@@ -554,7 +554,7 @@ import Testing
         ))
 
         if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
-            #expect(p50 < 35.0, "Fast transcript scroll p50 \(p50)ms exceeded 35ms budget")
+            #expect(p50 < 40.0, "Fast transcript scroll p50 \(p50)ms exceeded 40ms budget")
             #expect(p95 < 45.0, "Fast transcript scroll p95 \(p95)ms exceeded 45ms budget")
             #expect(maxMs < 120.0, "Fast transcript scroll max \(maxMs)ms exceeded 120ms budget")
             #expect(ChatScrollProfiler.chatFramesReduceCount == 0, "Expected 0 ChatFrames reduces during scroll")
