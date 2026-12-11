@@ -184,6 +184,8 @@ pub(crate) enum Action {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reply {
+    #[serde(skip)]
+    quick_action_name: Option<String>,
     text: String,
     error: Option<String>,
     /// The named helper has not answered its task yet (`helper wait` asks again).
@@ -283,7 +285,7 @@ pub(crate) fn fit<'a>(
     Ok((template, target))
 }
 
-fn valid_helper_name(name: &str) -> bool {
+pub(crate) fn valid_helper_name(name: &str) -> bool {
     (1..=NAME_LIMIT).contains(&name.len())
         && name.as_bytes()[0].is_ascii_alphanumeric()
         && name
@@ -755,7 +757,7 @@ async fn perform(
                 (false, ..) => None,
             };
             let wanted = (difficulty.as_str(), name, task, cwd, worktree, after, chain_review);
-            return start(w, request.launch, wanted, diff, defer).await;
+            return start(w, request.launch, wanted, diff, defer, None).await;
         }
         Action::Approvals => {
             let _ = registered(w, &request.launch).await?;
@@ -1051,6 +1053,7 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
             }
             Ok(Reply {
                 text: format!("Stopped {name}. Its answer stays readable."),
+                quick_action_name: Some(name),
                 ..Reply::default()
             })
         }
@@ -1950,6 +1953,7 @@ async fn start(
     ),
     review: Option<(String, String)>,
     defer: bool,
+    parent_gate: Option<&tokio::sync::OwnedRwLockWriteGuard<()>>,
 ) -> Result<(Reply, Option<Deferred>), String> {
     let core_id = registered(w, &key).await?;
     let nested = stored(w.history.db())?
@@ -2289,7 +2293,11 @@ async fn start(
         .find(|agent| agent.launch_key() == Some(key.as_str()) && agent.require_live().is_ok())
         .ok_or("Only a running SwarmHub agent can start helpers.")?;
     // Serialize admission with recovery of this exact parent. Recovery may have ended it while we waited.
-    let parent_turn = crate::task_turn(w, &parent.address, parent.created_ms).await;
+    let parent_turn = if parent_gate.is_none() {
+        Some(crate::task_turn(w, &parent.address, parent.created_ms).await)
+    } else {
+        None
+    };
     let agents = w.core.agents().await.map_err(explain)?;
     let parent = agents.iter().find(|candidate| candidate.address == parent.address
         && candidate.created_ms == parent.created_ms && candidate.launch_key() == Some(key.as_str())
@@ -2494,6 +2502,7 @@ async fn start(
     let (address, undelivered) = tokio::spawn(launch)
         .await
         .map_err(|_| "The helper launch was interrupted. Run `swarmhub-herdr helper list`.")??;
+    let quick_action_name = undelivered.is_none().then(|| name.clone());
     let text = match undelivered {
         None => format!(
             "Started helper {described} as {address}{folder}.{worktree_text}\n{next}\n{stays}"
@@ -2505,10 +2514,39 @@ async fn start(
     Ok((
         Reply {
             text,
+            quick_action_name,
             ..Reply::default()
         },
         None,
     ))
+}
+
+pub(crate) async fn start_from_fast_desk(
+    w: &Workspace,
+    key: &str,
+    name: Option<String>,
+    difficulty: Option<String>,
+    worktree: bool,
+    task: String,
+    after: Option<String>,
+    cwd: String,
+    gate: &tokio::sync::OwnedRwLockWriteGuard<()>,
+) -> Result<String, String> {
+    let (reply, _) = start(
+        w,
+        key.to_owned(),
+        (difficulty.as_deref().unwrap_or("medium"), name, task, Some(cwd),
+            worktree.then(worktree::Wanted::default), after, None),
+        None,
+        false,
+        Some(gate),
+    ).await?;
+    reply.quick_action_name.ok_or_else(|| "The helper did not receive its task.".into())
+}
+
+pub(crate) async fn stop_from_fast_desk(w: &Workspace, key: &str, name: String) -> Result<String, String> {
+    manage(w, key.to_owned(), Action::Stop { name }).await?
+        .quick_action_name.ok_or_else(|| "The helper is no longer active.".into())
 }
 
 fn chained_review_task(branch: &str, base: &str) -> String {
@@ -4733,6 +4771,7 @@ mod tests {
                 (difficulty, Some("explicit".into()), "main".into(), Some(checkout.to_str().unwrap().into()), None, None, None),
                 Some(("fixture diff".into(), "fixture fingerprint".into())),
                 true,
+                None,
             ).await.unwrap();
             let review = review.unwrap();
             let selection = w.history.db().unwrap().query_row(

@@ -1177,16 +1177,16 @@ impl History {
         coalesce: bool,
     ) -> rusqlite::Result<Option<(Vec<PersonPending>, String)>> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM person_pending
-             WHERE id=?1 AND state='pending' AND address=?2 AND created_ms=?3)",
+        let Some(prompt) = tx.query_row(
+            "SELECT prompt FROM person_pending
+             WHERE id=?1 AND state='pending' AND address=?2 AND created_ms=?3",
             params![head.id, head.address, head.created_ms],
-            |row| row.get::<_, bool>(0),
-        )? {
+            |row| row.get::<_, String>(0),
+        ).optional()? else {
             return Ok(None);
-        }
-        let mut batch = vec![head.clone()];
-        let mut prompt = head.prompt.clone();
+        };
+        let mut batch = vec![PersonPending { prompt: prompt.clone(), ..head.clone() }];
+        let mut prompt = prompt;
         if coalesce && head.bot.is_some() {
             let mut rows = tx.prepare_cached(
                 "SELECT p.id,p.core_id,p.address,p.created_ms,p.task,p.prompt,
@@ -2123,7 +2123,7 @@ fn stamp_reply_links(
                  FROM journal t
                  WHERE t.core_id = ?1 AND t.address = ?2 AND t.created_ms = ?3
                    AND t.kind = 'task' AND t.state != 'not_sent' AND t.id < ?4
-                   AND t.detail IS NOT 'fast_desk_direct'
+                   AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action'
                    AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=t.id AND p.state!='delivered')
                    AND t.id NOT IN (SELECT launch FROM warm_launches WHERE first_task_ms IS NULL)
                  ORDER BY t.id DESC LIMIT 1",
@@ -2153,6 +2153,28 @@ pub(crate) fn publish_reply_on(
     text: &str,
     event_key: Option<&str>,
 ) -> Result<bool, StoreError> {
+    publish_reply_with_links(db, launch_key, source, text, event_key, true)
+}
+
+/// An interim reply leaves the queued task awaiting the main bot's answer.
+pub(crate) fn publish_interim_reply_on(
+    db: &Connection,
+    launch_key: &str,
+    source: &str,
+    text: &str,
+    event_key: &str,
+) -> Result<bool, StoreError> {
+    publish_reply_with_links(db, launch_key, source, text, Some(event_key), false)
+}
+
+fn publish_reply_with_links(
+    db: &Connection,
+    launch_key: &str,
+    source: &str,
+    text: &str,
+    event_key: Option<&str>,
+    link_task: bool,
+) -> Result<bool, StoreError> {
     let (explicit_ids, clean_text) = parse_reply_to_tag(text);
     let reply_at = now();
     let inserted: Option<(i64, String, Option<String>, Option<i64>)> = db
@@ -2167,15 +2189,17 @@ pub(crate) fn publish_reply_on(
         )
         .optional()?;
     if let Some((reply_id, core_id, address, created_ms)) = inserted {
-        stamp_reply_links(
-            db,
-            launch_key,
-            reply_id,
-            &core_id,
-            address.as_deref(),
-            created_ms,
-            &explicit_ids,
-        )?;
+        if link_task {
+            stamp_reply_links(
+                db,
+                launch_key,
+                reply_id,
+                &core_id,
+                address.as_deref(),
+                created_ms,
+                &explicit_ids,
+            )?;
+        }
         let _ = crate::bots::todos::on_helper_replied(db, launch_key, clean_text, reply_at);
         return Ok(true);
     }

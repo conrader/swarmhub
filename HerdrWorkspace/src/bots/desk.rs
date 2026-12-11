@@ -771,7 +771,7 @@ pub(crate) fn maybe_nudge_unanswered(
     let finished_wakeup: bool = ctx.db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM journal r
-             WHERE r.reply_for = ?1 AND r.kind = 'reply'
+             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk'
                AND r.id > ?2 AND r.reply_to_id IS NULL AND r.answers_task IS NULL
          )",
         params![key, active_task_id],
@@ -827,7 +827,7 @@ fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool {
                    SELECT max(t.id) FROM journal t
                    JOIN journal l ON l.launch_key = ?1
                    WHERE t.kind = 'task'
-                     AND t.state != 'not_sent' AND t.detail IS NOT 'fast_desk_direct'
+                     AND t.state != 'not_sent' AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action'
                      AND (t.launch_key = ?1
                           OR (t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms))
                ), 0)
@@ -1050,6 +1050,7 @@ pub(crate) fn read_replies(w: &Workspace) -> Result<(), crate::history::StoreErr
             .prepare_cached(
                 "SELECT id,reply_for,text FROM journal
                  WHERE id>?1 AND kind='reply' AND reply_for IS NOT NULL AND answers_task IS NULL
+                   AND detail IS NOT 'fast_desk'
                    AND NOT EXISTS(SELECT 1 FROM bot_history h WHERE h.journal=journal.id AND h.code='routine_result')
                  ORDER BY id LIMIT 50",
             )?

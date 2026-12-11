@@ -2,7 +2,7 @@
 //!
 //! The read-only lane uses explicitly configured direct APIs or the Antigravity
 //! subscription CLI. It races normal delivery and can settle a queued question
-//! only while the task is still pending. Actions stay in the person's delivery lane.
+//! only while the task is still pending.
 
 use crate::{
     Workspace,
@@ -37,6 +37,7 @@ pub(crate) const BUSY_TRIAGE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RECENT_MESSAGES_LIMIT: usize = 15;
 const MAX_HEADER_BUFFER_BYTES: usize = 160;
+const MAX_ACTION_HEADER_BYTES: usize = 24 * 1024;
 const MAX_REPLY_BYTES: usize = 24 * 1024;
 const MAX_COHERENCE_CHARS: usize = 360;
 
@@ -569,10 +570,47 @@ pub(crate) struct TriageContext {
     pub user_message: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum QuickAction {
+    TodoAdd { title: String, eta: Option<String>, parent_id: Option<i64>, active: Option<bool> },
+    TodoDone { id: i64 },
+    TodoDismiss { id: i64 },
+    TodoStart { id: i64, force: Option<bool> },
+    InterruptTurn { follow_up: Option<String> },
+    HelperStart { name: Option<String>, difficulty: Option<String>, worktree: Option<bool>, task: String, after: Option<String> },
+    HelperStop { name: String },
+}
+
+impl QuickAction {
+    fn valid(&self, api_key: &str) -> bool {
+        let plain = |value: &str| {
+            crate::core::validate_task(value).is_ok() && redact_output(value, api_key) == value
+        };
+        let optional = |value: &Option<String>| value.as_deref().is_none_or(plain);
+        match self {
+            Self::TodoAdd { title, eta, parent_id, .. } => {
+                plain(title) && optional(eta) && parent_id.is_none_or(|id| id > 0)
+            }
+            Self::TodoDone { id } | Self::TodoDismiss { id } | Self::TodoStart { id, .. } => *id > 0,
+            Self::InterruptTurn { follow_up } => {
+                follow_up.as_deref().is_none_or(|text| text.trim().is_empty() || plain(text))
+            }
+            Self::HelperStart { name, difficulty, task, after, .. } => {
+                name.as_deref().is_none_or(|name| crate::helpers::valid_helper_name(name) && plain(name))
+                    && difficulty.as_deref().is_none_or(|tier| matches!(tier, "easy" | "medium" | "hard"))
+                    && plain(task) && optional(after)
+            }
+            Self::HelperStop { name } => crate::helpers::valid_helper_name(name) && plain(name),
+        }
+    }
+}
+
 /// Structured first-line routing decision parsed from the Fast Front Desk stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
     Direct,
+    Action(Option<QuickAction>),
     Escalate(EffortHint),
 }
 
@@ -580,6 +618,7 @@ pub(crate) enum Route {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Direct { reply: String },
+    Action(QuickAction),
     Escalate { effort: EffortHint, ack: Option<String> },
 }
 
@@ -690,6 +729,12 @@ fn parse_route_prefix<'a>(line: &'a str, fallback_effort: EffortHint) -> Option<
         .trim_start()
         .trim_start_matches('`')
         .trim_start();
+    if let Some(payload) = strip_ascii_prefix(inner, "ACTION") {
+        let action = (line.len() <= MAX_ACTION_HEADER_BYTES && payload.starts_with([' ', '\t']))
+            .then(|| serde_json::from_str::<QuickAction>(payload.trim()).ok())
+            .flatten();
+        return Some((Route::Action(action), ""));
+    }
     let after_mode = strip_ascii_prefix(inner, "MODE:")?.trim_start();
     if let Some(after_direct) = strip_ascii_prefix(after_mode, "DIRECT") {
         let tail = if after_direct.is_empty() {
@@ -750,7 +795,11 @@ impl TriageStream {
     }
 
     pub(crate) fn route(&self) -> Option<Route> {
-        self.route
+        match &self.route {
+            Some(Route::Direct) => Some(Route::Direct),
+            Some(Route::Escalate(effort)) => Some(Route::Escalate(*effort)),
+            _ => None,
+        }
     }
 
     /// Feeds a raw text delta from the SSE stream. Returns any new body text ready to stream live.
@@ -801,7 +850,11 @@ impl TriageStream {
         }
 
         // Guard against a model emitting a long paragraph without any newline or MODE prefix.
-        if self.header_buf.len() >= MAX_HEADER_BUFFER_BYTES {
+        let action = strip_ascii_prefix(self.header_buf.trim_start().trim_start_matches('`').trim_start(), "ACTION").is_some();
+        if action && self.header_buf.len() >= MAX_ACTION_HEADER_BYTES {
+            self.header_buf.clear();
+            self.route = Some(Route::Action(None));
+        } else if !action && self.header_buf.len() >= MAX_HEADER_BUFFER_BYTES {
             let buffered = std::mem::take(&mut self.header_buf);
             if let Some((route, inline_tail)) = parse_route_prefix(&buffered, self.fallback_effort) {
                 self.route = Some(route);
@@ -846,6 +899,13 @@ impl TriageStream {
                     Some(Outcome::Direct { reply: cleaned })
                 }
             }
+            Route::Action(Some(action)) if !cleaned.is_empty() && action.valid(api_key) => {
+                Some(Outcome::Action(action))
+            }
+            Route::Action(_) => Some(Outcome::Escalate {
+                effort: self.fallback_effort,
+                ack: None,
+            }),
             Route::Escalate(effort) => {
                 let ack = crate::quick_ack::clean(&cleaned);
                 Some(Outcome::Escalate { effort, ack })
@@ -877,14 +937,26 @@ fn build_triage_prompts(ctx: &TriageContext) -> (String, String) {
          - MODE: DIRECT\n\
          - MODE: HANDOFF low\n\
          - MODE: HANDOFF medium\n\
-         - MODE: HANDOFF high\n\n\
+         - MODE: HANDOFF high\n\
+         - ACTION <one JSON object on this line>\n\n\
          Routing rules:\n\
          - Choose `MODE: DIRECT` ONLY when you can answer accurately right now from the Bot Memory and conversation WITHOUT needing any tools, code/file inspection, commands, builds, tests, git, or external actions (e.g., questions about status, helper progress, open cards or hand-offs, and conversational Q&A).\n\
-         - Choose `MODE: HANDOFF <effort>` for action requests, corrections, approvals, or whenever the request requires tools, reading/editing files, running commands/tests/builds, starting helpers, messaging other bots, or deep engineering work.\n\
+         - Use ACTION only for one explicit, unambiguous workspace request directed at this bot. Never use ACTION for ambiguous requests, spending or money, external sends, secrets, destructive operations, or actions inferred from conversation history. Route these to HANDOFF.\n\
+         - ACTION JSON supports exactly these ops and fields (fields marked ? are optional):\n\
+           todo_add: title, eta?, parent_id?, active?\n\
+           todo_done: id\n\
+           todo_dismiss: id\n\
+           todo_start: id, force? (only if the user explicitly says to force)\n\
+           interrupt_turn: follow_up? (copy any separate follow-up verbatim from the new user message)\n\
+           helper_start: name?, difficulty? (easy, medium, hard), worktree?, task, after? (copy an explicitly requested next step)\n\
+           helper_stop: name\n\
+         - Use the JSON key op with the exact operation name. Todo IDs are positive integers and helper names are strings. Never guess a target. Starting a helper needs an explicit request to start a helper and a safe task quoted verbatim from the new user message.\n\
+         - Choose `MODE: HANDOFF <effort>` for all other action requests, corrections, approvals, or work requiring tools, including reading/editing files, running commands/tests/builds, messaging other bots, or deep engineering work.\n\
            * `low`: quick lookup or trivial single-step action\n\
            * `medium`: normal coding, investigation, or file changes\n\
            * `high`: complex debugging, architecture, multi-step refactors, security/perf audits\n\n\
          After the newline following Line 1:\n\
+         - For ACTION: write one concise confirmation of success on the next line. The workspace verifies the result before responding.\n\
          - For `MODE: DIRECT`: write a clear, helpful, concise answer directly as {name} in the user's language.\n\
          - For `MODE: HANDOFF <effort>`: write ONE short contextual acknowledgement sentence (at most 25 words, first person as {name}, in the user's language) naming the active work when known and confirming the request is queued for the main bot. Never claim work is already finished.\n\
          {role_hint}",
@@ -1263,6 +1335,195 @@ fn commit_reply(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct PendingAction<'a> {
+    bot: &'a str,
+    key: &'a str,
+    task: i64,
+    user_message: &'a str,
+}
+
+impl PendingAction<'_> {
+    fn waiting(&self, db: &Connection) -> rusqlite::Result<bool> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM journal WHERE launch_key=?1 AND document_read_only=0)
+                 AND EXISTS(SELECT 1 FROM journal WHERE id=?2 AND state='pending')
+                 AND NOT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND event_key=?3)",
+            params![self.key, self.task, self.event_key()],
+            |row| row.get::<_, bool>(0),
+        ).and_then(|allowed| {
+            if allowed {
+                History::fast_desk_task_waiting(db, self.task, self.bot, self.key)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    fn event_key(&self) -> String {
+        format!("fast-desk-action-{}", self.task)
+    }
+
+    fn settle(
+        &self,
+        ctx: &bots::Ctx<'_>,
+        reply: &str,
+        follow_up: Option<&str>,
+    ) -> rusqlite::Result<Result<(), StoreError>> {
+        let reply = secret_mask::mask(reply);
+        let event_key = self.event_key();
+        let published = if let Some(follow_up) = follow_up {
+            let prompt = secret_mask::mask(&format!(
+                "Fast Front Desk already interrupted the previous turn. Handle only this follow-up:\n{follow_up}"
+            ));
+            let updated = ctx.db.execute(
+                "UPDATE person_pending SET preempt_after_ms=0, prompt=?2
+                 WHERE task=?1 AND state='pending'",
+                params![self.task, prompt],
+            )?;
+            if updated != 1 {
+                return Ok(Err(StoreError));
+            }
+            crate::history::publish_interim_reply_on(ctx.db, self.key, "fast_desk", &reply, &event_key)
+        } else {
+            if !History::reconcile_fast_desk_task(ctx.db, self.task, self.bot, self.key)? {
+                return Ok(Err(StoreError));
+            }
+            let updated = ctx.db.execute(
+                "UPDATE journal SET state='sent', detail='fast_desk_action' WHERE id=?1 AND state='pending'",
+                [self.task],
+            )?;
+            if updated != 1 {
+                return Ok(Err(StoreError));
+            }
+            crate::history::publish_reply_on(
+                ctx.db, self.key, "fast_desk", &format!("[reply-to:{}]\n{reply}", self.task), Some(&event_key),
+            )
+        };
+        if !matches!(published, Ok(true)) {
+            return Ok(Err(StoreError));
+        }
+        rules::entry(ctx, self.bot, "said", &reply, rules::About {
+            code: Some("fast_desk_action"),
+            journal: Some(self.task),
+            ..Default::default()
+        }, false, false)?;
+        let request = memory::one_line(&secret_mask::mask(self.user_message), 180);
+        let note = format!("[Fast Front Desk executed this action. Do not repeat it.] User request: {request}. Result: {reply}");
+        rules::post(ctx, rules::Post {
+            bot: self.bot,
+            text: &note,
+            cause: "note",
+            quiet: true,
+            deferred: true,
+            ..rules::Post::default()
+        })?;
+        Ok(Ok(()))
+    }
+
+    fn todo(&self, history: &History, action: QuickAction) -> Result<(), StoreError> {
+        use bots::todos::{Placement, TodoPatch, create_one, patch};
+
+        bots::attempt(history, |ctx| {
+            if !self.waiting(ctx.db)? {
+                return Ok(Err(StoreError));
+            }
+            let (changed, verb) = match action {
+                QuickAction::TodoAdd { title, eta, parent_id, active } => {
+                    let status = if active.unwrap_or(false) { "in_progress" } else { "queued" };
+                    let item = Placement { parent_id, ..Default::default() }.into_item(
+                        secret_mask::mask(&title), Some(status.into()), eta.map(|eta| secret_mask::mask(&eta)),
+                    );
+                    (create_one(ctx.db, self.bot, item, "user", ctx.now, None)?.map(Some), "Added")
+                }
+                action => {
+                    let (id, status, force, verb) = match action {
+                        QuickAction::TodoDone { id } => (id, "done", false, "Completed"),
+                        QuickAction::TodoDismiss { id } => (id, "dismissed", false, "Dismissed"),
+                        QuickAction::TodoStart { id, force } => (id, "in_progress", force.unwrap_or(false), "Started"),
+                        _ => return Ok(Err(StoreError)),
+                    };
+                    let changed = patch(ctx.db, self.bot, id, TodoPatch {
+                        status: Some(status.into()), force, ..Default::default()
+                    }, ctx.now)?.map(|todo| todo.map(|changed| changed.todo));
+                    (changed, verb)
+                }
+            };
+            let Ok(Some(todo)) = changed else {
+                return Ok(Err(StoreError));
+            };
+            self.settle(ctx, &format!("{verb} #todo-{}.", todo.id), None)
+        })?
+    }
+
+    async fn execute(
+        &self,
+        w: &Workspace,
+        core_id: &str,
+        agent: &crate::core::Terminal,
+        active_task: i64,
+        action: QuickAction,
+    ) -> Result<(), StoreError> {
+        if !action.valid("") {
+            return Err(StoreError);
+        }
+        let gate = crate::task_turn(w, &agent.address, agent.created_ms).await;
+        if !self.waiting(&*w.history.db()?)? {
+            return Err(StoreError);
+        }
+        let (reply, follow_up) = match action {
+            QuickAction::InterruptTurn { ref follow_up } => {
+                let follow_up = follow_up.as_deref().map(str::trim).filter(|text| !text.is_empty());
+                if follow_up.is_some_and(|text| {
+                    !self.user_message.trim_end().ends_with(text)
+                        || crate::core::validate_task(&format!(
+                            "Fast Front Desk already interrupted the previous turn. Handle only this follow-up:\n{text}"
+                        )).is_err()
+                })
+                    || !bots::turn_guard::interrupt_fast_desk_turn(w, core_id, agent, active_task).await
+                {
+                    return Err(StoreError);
+                }
+                let reply = if follow_up.is_some() {
+                    "Interrupted the active turn. Your follow-up is queued."
+                } else {
+                    "Interrupted the active turn."
+                };
+                (reply.into(), follow_up.map(str::to_owned))
+            }
+            QuickAction::HelperStart { name, difficulty, worktree, task, after } => {
+                if !self.user_message.contains(task.trim())
+                    || after.as_ref().is_some_and(|step| !self.user_message.contains(step.trim()))
+                {
+                    return Err(StoreError);
+                }
+                let runtime = agent.name.as_deref().ok_or(StoreError)?;
+                let uuid = crate::core::bot_folder_name(self.bot);
+                let cwd = match crate::core::bot_workspace(uuid.as_deref(), runtime).map_err(|_| StoreError)? {
+                    Some(path) => path.into_os_string().into_string().ok(),
+                    None => crate::core::agent_cwd().map_err(|_| StoreError)?,
+                }.ok_or(StoreError)?;
+                let name = crate::helpers::start_from_fast_desk(
+                    w, self.key, name, difficulty, worktree.unwrap_or(false),
+                    secret_mask::mask(&task), after.map(|step| secret_mask::mask(&step)), cwd, &gate,
+                ).await.map_err(|_| StoreError)?;
+                (format!("Started helper {name}."), None)
+            }
+            QuickAction::HelperStop { name } => {
+                let name = crate::helpers::stop_from_fast_desk(w, self.key, name).await.map_err(|_| StoreError)?;
+                (format!("Stopped helper {name}."), None)
+            }
+            todo => return self.todo(&w.history, todo),
+        };
+        bots::attempt(&w.history, |ctx| {
+            if !self.waiting(ctx.db)? {
+                return Ok(Err(StoreError));
+            }
+            self.settle(ctx, &reply, follow_up.as_deref())
+        })?
+    }
+}
+
 /// Result from exercising the standalone HTTP streaming lane.
 #[cfg(test)]
 #[derive(Debug)]
@@ -1283,14 +1544,16 @@ pub(crate) enum DispatchOutcome {
 pub(crate) async fn handle_busy_message(
     w: &Workspace,
     bot_id: &str,
-    launch_key: &str,
+    core_id: &str,
+    agent: &crate::core::Terminal,
     task_record: i64,
     active_task: i64,
     started_ms: i64,
     user_message: &str,
     force_handoff: bool,
-) {
-    let Some(config) = FastDeskConfig::load(w.history.file()) else { return };
+) -> bool {
+    let Some(launch_key) = agent.launch_key() else { return false };
+    let Some(config) = FastDeskConfig::load(w.history.file()) else { return false };
     let Some(context) = w.history.reader().ok().and_then(|db| {
         let mut ctx = build_context(&db, bot_id, user_message).ok().flatten()?;
         let work: String = db.query_row("SELECT text FROM journal WHERE id=?1", [active_task],
@@ -1304,10 +1567,43 @@ pub(crate) async fn handle_busy_message(
             ctx.memory.push_str("The message includes an attachment or quoted reply. Route this message to the main bot.\n");
         }
         Some(ctx)
-    }) else { return };
+    }) else { return false };
     let outcome = busy_triage(stream_triage(&config, &context, |_, _| {})).await;
-    finish_busy_message(&w.history, &w.drafts, bot_id, launch_key, task_record,
-        user_message, force_handoff, outcome);
+    let pending = PendingAction { bot: bot_id, key: launch_key, task: task_record, user_message };
+    route_busy_message(w, core_id, agent, active_task, pending,
+        force_handoff || redact_output(user_message, &config.api_key) != user_message, outcome).await
+}
+
+async fn route_busy_message(
+    w: &Workspace,
+    core_id: &str,
+    agent: &crate::core::Terminal,
+    active_task: i64,
+    pending: PendingAction<'_>,
+    force_handoff: bool,
+    outcome: Option<Outcome>,
+) -> bool {
+    let outcome = match outcome {
+        Some(Outcome::Action(action)) if !force_handoff => {
+            if pending.execute(w, core_id, agent, active_task, action).await.is_ok() {
+                w.history.notify_changed();
+                bots::desk::kick();
+                return true;
+            }
+            Some(Outcome::Escalate {
+                effort: EffortHint::classify_heuristic(pending.user_message),
+                ack: None,
+            })
+        }
+        Some(Outcome::Action(_)) => Some(Outcome::Escalate {
+            effort: EffortHint::classify_heuristic(pending.user_message),
+            ack: None,
+        }),
+        other => other,
+    };
+    finish_busy_message(&w.history, &w.drafts, pending.bot, pending.key, pending.task,
+        pending.user_message, force_handoff, outcome);
+    false
 }
 
 async fn busy_triage(provider: impl Future<Output = Option<Outcome>>) -> Option<Outcome> {
@@ -1432,7 +1728,7 @@ pub(crate) async fn handle_bot_message_with_config(
                 ack,
             }
         }
-        None => {
+        None | Some(Outcome::Action(_)) => {
             drafts.clear_fast_draft(launch_key);
             let effort = history.db().ok().and_then(|db| {
                 let eff = resolve_effort_for_bot(&db, Some(bot_id), None, Some(user_message));
@@ -1558,13 +1854,13 @@ mod tests {
         register(&db, &reg, 1_000).unwrap().unwrap();
         db.execute(
             "INSERT INTO journal (launch_key, parent_bot_id, core_id, address, created_ms, agent, kind, state, text, at_ms)
-             VALUES (?1, ?2, 'core-1', 'agent-1', 100, ?3, 'task', 'sent', 'init', 1000)",
+             VALUES (?1, ?2, 'core-1', 't1', 100, ?3, 'task', 'sent', 'init', 1000)",
             params![launch_key, bot_id, name.to_ascii_lowercase()],
         )
         .unwrap();
         db.query_row(
             "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms)
-             VALUES ('core-1', 'agent-1', 100, ?1, 'task', 'pending', 'What is the status?', 2000) RETURNING id",
+             VALUES ('core-1', 't1', 100, ?1, 'task', 'pending', 'What is the status?', 2000) RETURNING id",
             [name.to_ascii_lowercase()],
             |r| r.get(0),
         )
@@ -1613,7 +1909,7 @@ mod tests {
             let bot = "bot-ada";
             let task = seed_bot_and_launch(&history, bot, "Ada", key);
             let agent = serde_json::from_value(json!({
-                "address": "agent-1", "name": "ada", "created_ms": 100, "state": "live",
+                "address": "t1", "name": "ada", "created_ms": 100, "state": "live",
                 "status": {"state": "working"}, "labels": {"swarmhub.launch": key},
             })).unwrap();
             let pending = history.enqueue_person_pending_with_triage(
@@ -1643,7 +1939,7 @@ mod tests {
             assert_eq!(state, expected);
             assert_eq!(History::waiting_to_preempt(&db, bot).unwrap().is_some(), expected == "pending");
             let (current, _, _) = crate::bots::turn_guard::active_turn_kind(
-                &db, "core-1", "agent-1", 100, Some(key),
+                &db, "core-1", "t1", 100, Some(key),
             ).unwrap();
             assert_eq!(current, active);
             let links: i64 = db.query_row("SELECT count(*) FROM journal_reply_links WHERE task_id=?", [task], |r| r.get(0)).unwrap();
@@ -1659,6 +1955,224 @@ mod tests {
                 assert_eq!(draft.unwrap().text, "I’m watching the deployment and have queued your request.");
             } else {
                 assert!(draft.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn fast_desk_action_protocol() {
+        let task = "Read the documentation. ".repeat(20);
+        for action in [
+            json!({"op":"todo_add","title":"Review","eta":"tomorrow","parent_id":1,"active":true}),
+            json!({"op":"todo_done","id":9}),
+            json!({"op":"todo_dismiss","id":9}),
+            json!({"op":"todo_start","id":9,"force":true}),
+            json!({"op":"interrupt_turn","follow_up":"Review"}),
+            json!({"op":"helper_start","name":"review","difficulty":"medium","task":task,"worktree":true,"after":"Summarize"}),
+            json!({"op":"helper_stop","name":"review"}),
+        ] {
+            let expected = serde_json::from_value::<QuickAction>(action.clone()).unwrap();
+            let text = format!("ACTION {action}\r\nUnverified confirmation #todo-999");
+            let mut stream = TriageStream::new(EffortHint::Low);
+            for chunk in text.as_bytes().chunks(11) {
+                stream.push(std::str::from_utf8(chunk).unwrap());
+                assert!(stream.route().is_none());
+            }
+            assert_eq!(stream.finish(""), Some(Outcome::Action(expected)));
+        }
+
+        for line in [
+            r#"{"op":"unknown"}"#,
+            r#"{"op":"todo_done","id":9,"extra":false}"#,
+            r#"{"op":"todo_done"}"#,
+            r#"{"op":"todo_done","id":"9"}"#,
+            r#"{"op":"todo_done","id":0}"#,
+            r#"{"op":"todo_add","title":" "}"#,
+            r#"{"op":"todo_add","title":"private-key-for-test"}"#,
+            r#"{"op":"todo_start","id":9"#,
+            r#"{"op":"helper_start","task":"Inspect docs","difficulty":"extreme"}"#,
+            r#"{"op":"helper_start","task":"Inspect docs","name":"../foreign"}"#,
+            r#"{"op":"helper_stop","name":""}"#,
+            r#"{"op":"helper_stop","name":"a","launch_key":"foreign"}"#,
+        ] {
+            let mut stream = TriageStream::new(EffortHint::Low);
+            stream.push(&format!("ACTION {line}\nDo not publish this"));
+            assert!(stream.route().is_none(), "{line}");
+            assert_eq!(stream.finish("private-key-for-test"), Some(Outcome::Escalate {
+                effort: EffortHint::Low, ack: None,
+            }), "{line}");
+        }
+    }
+
+    fn queued_action<'a>(history: &History, user_message: &'a str) -> (PendingAction<'a>, crate::core::Terminal, i64) {
+        let key = "12345678901234567890123456789012";
+        let bot = "bot-ada";
+        let task = seed_bot_and_launch(history, bot, "Ada", key);
+        let agent = serde_json::from_value(json!({
+            "address": "t1", "name": "ada", "created_ms": 100, "state": "live",
+            "turn": 1, "status": {"state": "working", "app": "antigravity"},
+            "labels": {"swarmhub.launch": key},
+        })).unwrap();
+        history.enqueue_person_pending_with_triage(Some(bot), "core-1", &agent, task, user_message, true).unwrap();
+        history.set_active_task(key, task - 1, true).unwrap();
+        (PendingAction { bot, key, task, user_message }, agent, task - 1)
+    }
+
+    fn action_workspace(history: &History, socket: std::path::PathBuf) -> Workspace {
+        Workspace {
+            core: crate::core::Core(socket),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        }
+    }
+
+    fn assert_action(
+        db: &Connection,
+        pending: &PendingAction<'_>,
+        queue_state: &str,
+        confirmation: Option<&str>,
+    ) {
+        let (state, text): (String, String) = db.query_row(
+            "SELECT state,prompt FROM person_pending WHERE task=?1",
+            [pending.task], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(state, queue_state);
+        if state == "delivered" {
+            assert!(text.is_empty());
+        } else {
+            assert!(text.contains(pending.user_message) || confirmation.is_some());
+        }
+        let reply: Option<String> = db.query_row(
+            "SELECT text FROM journal WHERE reply_for=?1 AND detail='fast_desk' AND event_key=?2",
+            params![pending.key, pending.event_key()], |r| r.get(0),
+        ).optional().unwrap();
+        let structured: Option<String> = db.query_row(
+            "SELECT text FROM bot_history WHERE bot=?1 AND journal=?2 AND kind='said' AND code='fast_desk_action'",
+            params![pending.bot, pending.task], |r| r.get(0),
+        ).optional().unwrap();
+        assert_eq!(reply.as_deref(), confirmation);
+        assert_eq!(structured.as_deref(), confirmation);
+    }
+
+    #[tokio::test]
+    async fn fast_desk_executes_and_settles_todo_actions_atomically() {
+        for (result, op, verb) in [
+            ("in_progress", "todo_add", "Added"),
+            ("done", "todo_done", "Completed"),
+            ("dismissed", "todo_dismiss", "Dismissed"),
+            ("in_progress", "todo_start", "Started"),
+        ] {
+            let (dir, history) = test_history();
+            let (pending, agent, active) = queued_action(&history, "Update my todo");
+            let db = history.db().unwrap();
+            let item = bots::todos::create(&db, pending.bot, "Existing", "queued", "user", None, now()).unwrap().unwrap();
+            drop(db);
+            let action = if op == "todo_add" {
+                json!({"op":op,"title":"Review","active":true,"parent_id":item.id,"eta":"tomorrow"})
+            } else {
+                json!({"op":op,"id":item.id})
+            };
+            let mut parser = TriageStream::new(EffortHint::Low);
+            parser.push(&format!("ACTION {action}\nUpdated #todo-9999"));
+            let w = action_workspace(&history, dir.path().join("unused.sock"));
+            assert!(route_busy_message(&w, "core-1", &agent, active, pending, false, parser.finish("")).await);
+
+            let db = history.db().unwrap();
+            let id = if op == "todo_add" { item.id + 1 } else { item.id };
+            let todo = bots::todos::one(&db, pending.bot, id).unwrap().unwrap();
+            assert_eq!(todo.status, result);
+            assert_action(&db, &pending, "delivered", Some(&format!("{verb} #todo-{id}.")));
+            assert_eq!(bots::turn_guard::active_turn_kind(&db, "core-1", &agent.address,
+                agent.created_ms, Some(pending.key)).unwrap().0, active);
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_desk_missing_todo_or_helper_failure_preserves_pending_message() {
+        for action in [
+            QuickAction::TodoDone { id: 983 },
+            QuickAction::HelperStart {
+                name: None, difficulty: None, worktree: None, task: "inspect docs".into(), after: None,
+            },
+            QuickAction::HelperStop { name: "missing-helper".into() },
+        ] {
+            let (dir, history) = test_history();
+            let (pending, agent, active) = queued_action(&history, "Please inspect docs");
+            let w = action_workspace(&history, dir.path().join("unavailable.sock"));
+            assert!(!route_busy_message(&w, "core-1", &agent, active, pending, false,
+                Some(Outcome::Action(action))).await);
+            assert!(history.release_fast_desk_preemption(pending.task).unwrap());
+            assert_action(&history.db().unwrap(), &pending, "pending", None);
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_desk_interrupts_antigravity_immediately_and_releases_follow_up() {
+        use tokio::{io::{AsyncBufReadExt, BufReader}, net::UnixListener};
+
+        for follow_up in [None, Some("Check the docs")] {
+            let (dir, history) = test_history();
+            let message = if follow_up.is_some() { "Stop. Check the docs" } else { "Stop" };
+            let (pending, agent, active) = queued_action(&history, message);
+            let stale_head = History::pending_person_messages(&history.db().unwrap()).unwrap().pop().unwrap();
+            let socket = dir.path().join("core.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let key = pending.key;
+            let rpc = tokio::spawn(async move {
+                for expected in ["terminal.get", "terminal.keys"] {
+                    let (conn, _) = listener.accept().await.unwrap();
+                    let mut conn = BufReader::new(conn);
+                    let mut line = String::new();
+                    conn.read_line(&mut line).await.unwrap();
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(req["method"], expected);
+                    let result = if expected == "terminal.get" {
+                        json!({
+                            "address":"t1","state":"live","created_ms":100,"turn":1,"template":"antigravity",
+                            "labels":{"swarmhub.workspace":"agent","swarmhub.launch":key},
+                            "status":{"state":"working","app":"antigravity"}
+                        })
+                    } else {
+                        assert_eq!(req["params"]["keys"], json!(["esc"]));
+                        json!({})
+                    };
+                    let reply = json!({"jsonrpc":"2.0","id":req["id"],"result":result});
+                    conn.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+            });
+            let w = action_workspace(&history, socket);
+            assert!(tokio::time::timeout(Duration::from_secs(2), route_busy_message(
+                &w, "core-1", &agent, active, pending, false,
+                Some(Outcome::Action(QuickAction::InterruptTurn { follow_up: follow_up.map(str::to_owned) })),
+            )).await.unwrap());
+            rpc.await.unwrap();
+
+            let mut db = history.db().unwrap();
+            if let Some(text) = follow_up {
+                assert_action(&db, &pending, "pending", Some("Interrupted the active turn. Your follow-up is queued."));
+                assert!(History::waiting_to_preempt(&db, pending.bot).unwrap().is_some());
+                let (batch, prompt) = History::claim_person_burst(&mut db, &stale_head, false).unwrap().unwrap();
+                assert_eq!(batch[0].task, pending.task);
+                assert!(prompt.ends_with(text));
+                assert!(prompt.contains("already interrupted"));
+                let links: i64 = db.query_row("SELECT count(*) FROM journal_reply_links WHERE task_id=?1",
+                    [pending.task], |r| r.get(0)).unwrap();
+                assert_eq!(links, 0);
+            } else {
+                assert_action(&db, &pending, "delivered", Some("Interrupted the active turn."));
             }
         }
     }
@@ -1733,7 +2247,7 @@ mod tests {
             let busy_task_id: i64 = db
                 .query_row(
                     "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms)
-                     VALUES ('core-1', 'agent-1', 100, 'ada', 'task', 'sent', 'long-running background job', 1500) RETURNING id",
+                     VALUES ('core-1', 't1', 100, 'ada', 'task', 'sent', 'long-running background job', 1500) RETURNING id",
                     [],
                     |r| r.get(0),
                 )

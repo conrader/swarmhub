@@ -2781,10 +2781,12 @@ async fn send_message_inner(
                 let w_preempt = w.clone();
                 let force_handoff = !files.is_empty() || quote.is_some();
                 tokio::spawn(async move {
-                    if let (Some((active, started)), Some(key)) = (active, agent.launch_key()) {
-                        fast_desk::handle_busy_message(
-                            &w_preempt, &bot_id, key, record, active, started, &body.text, force_handoff,
-                        ).await;
+                    if let Some((active, started)) = active
+                        && fast_desk::handle_busy_message(
+                            &w_preempt, &bot_id, &core_id, &agent, record, active, started, &body.text, force_handoff,
+                        ).await
+                    {
+                        return;
                     }
                     if !w_preempt.history.release_fast_desk_preemption(record).unwrap_or(false) {
                         return;

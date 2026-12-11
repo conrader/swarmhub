@@ -102,7 +102,7 @@ pub(crate) fn active_turn_kind(
     let latest: Option<(i64, i64, Option<String>, Option<String>, String)> = db
         .prepare_cached(
             "SELECT id, at_ms, task_origin, detail, text FROM journal
-             WHERE kind='task' AND core_id=?1 AND address=?2 AND created_ms=?3 AND state!='not_sent' AND detail IS NOT 'fast_desk_direct'
+             WHERE kind='task' AND core_id=?1 AND address=?2 AND created_ms=?3 AND state!='not_sent' AND detail IS NOT 'fast_desk_direct' AND detail IS NOT 'fast_desk_action'
                AND id NOT IN (SELECT launch FROM warm_launches WHERE first_task_ms IS NULL)
                AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=journal.id
                    AND p.state!='delivered'
@@ -842,6 +842,40 @@ pub(crate) async fn tick_and_steer(
 
 const AGY_PREEMPT_GRACE: std::time::Duration = std::time::Duration::from_secs(9);
 const AGY_PREEMPT_STEER: &str = "[From SwarmHub] Human waiting. Wrap up this turn now.";
+
+/// The caller holds the terminal task gate while validating the pending request and recording the result.
+pub(crate) async fn interrupt_fast_desk_turn(
+    w: &Workspace,
+    core_id: &str,
+    original: &Terminal,
+    active_task: i64,
+) -> bool {
+    let Ok(current) = w.core.agent(&original.address, original.created_ms).await else {
+        return false;
+    };
+    if current.launch_key() != original.launch_key()
+        || current.turn() != original.turn()
+        || current.require_live().is_err()
+        || !current.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
+        || !w.history.reader().is_ok_and(|db| {
+            active_turn_kind(&db, core_id, &current.address, current.created_ms, current.launch_key())
+                .is_ok_and(|(task, _, _)| task == active_task)
+        })
+    {
+        return false;
+    }
+    if crate::antigravity_agent::working(&current) {
+        return w.core.escape_antigravity(&current).await.is_ok();
+    }
+    if current.uses_opencode_api() {
+        match crate::opencode_agent::follow_up::interrupt(w.history.file(), &current).await {
+            Ok(Some(stopped)) => return stopped,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+    w.core.interrupt(&current).await.is_ok_and(|outcome| outcome == "stopped")
+}
 
 /// Revalidate both the journal turn and the waiting human lane under the terminal task gate.
 fn interruptible_agy_turn(
