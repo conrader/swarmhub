@@ -271,165 +271,55 @@ private struct ShowDetailsItemBody: View {
     }
 }
 
-/// The Details or Members column width: one app-wide setting, never per bot. Each chat kind (bot, group, helper, attention)
-/// builds its own split view, which opened at the default width again; the saved width seeds every one of them.
-enum InspectorWidth {
-    static let key = "inspector.width"
-    static let range: ClosedRange<CGFloat> = ChromeMetrics.infoWidth.min...max(ChromeMetrics.infoWidth.max, 680)
-    static func clamp(_ width: CGFloat) -> CGFloat { min(max(width, range.lowerBound), range.upperBound) }
-    static func load(from defaults: UserDefaults) -> CGFloat {
-        guard defaults.object(forKey: key) != nil else { return ChromeMetrics.infoWidth.ideal }
-        return clamp(CGFloat(defaults.double(forKey: key)))
-    }
-    static func save(_ width: CGFloat, to defaults: UserDefaults) {
-        guard width.isFinite, width > 0 else { return }
-        let clamped = Double(clamp(width))
-        if defaults.double(forKey: key) != clamped { defaults.set(clamped, forKey: key) }
-    }
-}
-
-/// Decides which observed panel widths are the person's choice. Window resizes, the panel being inserted, animations and a panel
-/// squeezed to its minimum by a narrow window all change the width without the person choosing it, so none of them are saved.
-struct InspectorWidthModel {
-    let defaults: UserDefaults
-    init(defaults: UserDefaults) { self.defaults = defaults }
-    /// Width to open the panel at: always the latest saved one, never a copy read earlier.
-    func idealOnPresent() -> CGFloat { InspectorWidth.load(from: defaults) }
-    mutating func panelClosed() {}
-    mutating func observe(width: CGFloat, dragging: Bool, windowResizing: Bool, squeezedByWindow: Bool = false) {
-        guard dragging, !windowResizing, !squeezedByWindow else { return }
-        InspectorWidth.save(width, to: defaults)
-    }
-}
-
-/// Invisible observer inside the inspector column of `RightColumn` that reports live width/collapsed state
-/// back to `AppStore` and restores a collapsed inspector when `Details` is explicitly re-opened.
-private final class RightColumnSplitGuardView: NSView {
+/// Reports native inspector collapse state for the Details command.
+private final class RightColumnSplitGuardView: PanelWidthProbe {
     weak var store: AppStore?
-    var idealWidth: CGFloat = ChromeMetrics.infoWidth.ideal
-    var lastRestoreGeneration = 0
+    var restoreGeneration = 0
 
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        guard window != nil else { return }
-        scheduleEnsureVisible(forceRestore: false)
-    }
-
-    override func layout() {
-        super.layout()
-        updateObservedState()
-    }
-
-    func restoreIfNeeded(generation: Int, idealWidth: CGFloat) {
-        self.idealWidth = idealWidth
-        let force = generation != lastRestoreGeneration
-        lastRestoreGeneration = generation
-        if force {
-            scheduleEnsureVisible(forceRestore: true)
-        }
-    }
-
-    private func enclosingRightSplit() -> (split: NSSplitView, pane: NSView)? {
-        var current: NSView? = self
-        while let node = current, let parent = node.superview {
-            if let split = parent as? NSSplitView, split.isVertical, split.arrangedSubviews.count >= 2,
-               split.arrangedSubviews.last === node {
-                return (split, node)
-            }
-            current = parent
-        }
-        return nil
-    }
-
-    private func updateObservedState() {
-        guard let store else { return }
-        if let (split, pane) = enclosingRightSplit() {
-            let collapsed = split.isSubviewCollapsed(pane) || pane.frame.width <= 1
-            store.lastObservedInspectorWidth = pane.frame.width
-            store.isInspectorCollapsedInSplit = collapsed
-        } else {
-            store.lastObservedInspectorWidth = bounds.width
-            store.isInspectorCollapsedInSplit = bounds.width <= 1
-        }
-    }
-
-    private func scheduleEnsureVisible(forceRestore: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let (split, pane) = self.enclosingRightSplit() else { return }
-            let collapsed = split.isSubviewCollapsed(pane) || pane.frame.width <= 1
-            if collapsed || forceRestore {
-                let totalWidth = split.bounds.width
-                let minTotal = ChromeMetrics.chatWidthWithInspector + ChromeMetrics.infoWidth.min
-                if totalWidth >= minTotal, (NSEvent.pressedMouseButtons & 1) == 0 {
-                    let targetInspector = min(max(self.idealWidth, ChromeMetrics.infoWidth.min), totalWidth - ChromeMetrics.chatWidthWithInspector)
-                    let dividerPosition = max(ChromeMetrics.chatWidthWithInspector, totalWidth - targetInspector)
-                    split.setPosition(dividerPosition, ofDividerAt: split.arrangedSubviews.count - 2)
-                }
-            }
-            self.updateObservedState()
-        }
+    override func paneDidLayout(width: CGFloat, collapsed: Bool) {
+        store?.lastObservedInspectorWidth = width
+        store?.isInspectorCollapsedInSplit = collapsed
     }
 }
 
 private struct RightColumnSplitGuard: NSViewRepresentable {
     let store: AppStore
-    let idealWidth: CGFloat
     let restoreGeneration: Int
 
     func makeNSView(context: Context) -> RightColumnSplitGuardView {
-        let view = RightColumnSplitGuardView()
+        let view = RightColumnSplitGuardView(panel: .inspector, defaults: store.defaults,
+                                             adjacentMinimum: ChromeMetrics.chatWidthWithInspector)
         view.store = store
-        view.idealWidth = idealWidth
-        view.lastRestoreGeneration = restoreGeneration
+        view.restoreGeneration = restoreGeneration
         return view
     }
 
     func updateNSView(_ view: RightColumnSplitGuardView, context: Context) {
-        view.store = store
-        view.restoreIfNeeded(generation: restoreGeneration, idealWidth: idealWidth)
+        if view.restoreGeneration != restoreGeneration {
+            view.restoreGeneration = restoreGeneration
+            view.restoreCollapsedPane()
+        }
     }
 }
 
 private struct RightColumn<Content: View, Panel: View>: View {
     @EnvironmentObject private var store: AppStore
-    /// Refreshed every time the panel opens, so it is never a stale copy of the saved width.
-    @State private var ideal: CGFloat?
     let isPresented: Bool
     let content: Content
     let panel: Panel
-    private var model: InspectorWidthModel { InspectorWidthModel(defaults: store.defaults) }
-    private var dragging: Bool { NSEvent.pressedMouseButtons & 1 != 0 }
+
     var body: some View {
-        let targetIdeal = ideal ?? model.idealOnPresent()
         HSplitView {
             content.layoutPriority(1)
             if isPresented {
-                panel.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: targetIdeal,
-                            maxWidth: InspectorWidth.range.upperBound)
-                    .background(RightColumnSplitGuard(store: store, idealWidth: targetIdeal, restoreGeneration: store.inspectorRestoreGeneration))
-                    .background(GeometryReader { proxy in
-                        Color.clear
-                            .onAppear {
-                                store.lastObservedInspectorWidth = proxy.size.width
-                                store.isInspectorCollapsedInSplit = proxy.size.width <= 1
-                            }
-                            .onChange(of: proxy.size.width) { _, width in
-                                store.lastObservedInspectorWidth = width
-                                store.isInspectorCollapsedInSplit = width <= 1
-                                var m = model
-                                m.observe(width: width, dragging: dragging, windowResizing: NSApp.keyWindow?.inLiveResize ?? false,
-                                          squeezedByWindow: width <= ChromeMetrics.infoWidth.min + 0.5)
-                            }
-                    })
+                panel.frame(minWidth: PanelWidth.inspector.range.lowerBound,
+                            idealWidth: PanelWidth.inspector.preferred(in: store.defaults),
+                            maxWidth: PanelWidth.inspector.range.upperBound)
+                    .background(RightColumnSplitGuard(store: store, restoreGeneration: store.inspectorRestoreGeneration))
             }
         }.ignoresSafeArea(.container, edges: .top)
-            .onAppear { ideal = model.idealOnPresent() }
-            .onChange(of: isPresented) { _, now in
-                if now {
-                    ideal = model.idealOnPresent()
-                } else {
+            .onChange(of: isPresented) { _, visible in
+                if !visible {
                     store.lastObservedInspectorWidth = 0
                     store.isInspectorCollapsedInSplit = false
                 }

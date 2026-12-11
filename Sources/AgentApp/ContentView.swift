@@ -75,8 +75,11 @@ struct ContentView: View {
         // a temporary collapse while resizing, even after the window has widened.
         return NavigationSplitView(columnVisibility: .constant(sidebarHidden ? .detailOnly : .all)) {
             SidebarView(selection: .constant(nil), belowWorkflowBar: selection.hasSampleBot, isVisible: !sidebarHidden)
-                .navigationSplitViewColumnWidth(min: SidebarMetrics.width.min, ideal: SidebarMetrics.width.ideal, max: SidebarMetrics.width.max)
-                .background(SidebarWidthClamp())
+                .navigationSplitViewColumnWidth(min: SidebarMetrics.width.min,
+                                                ideal: PanelWidth.sidebar.preferred(in: store.defaults),
+                                                max: SidebarMetrics.width.max)
+                .background(SidebarWidthClamp(defaults: store.defaults, adjacentMinimum: ChromeMetrics.chatWidthWithInspector
+                    + (inspectorPresented ? ChromeMetrics.infoWidth.min + 1 : 0)))
                 .disabled(store.storeRestoreOffer != nil)
                 .toolbar(removing: .sidebarToggle).ignoresSafeArea(.container, edges: .top)
         } detail: {

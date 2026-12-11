@@ -29,7 +29,6 @@ import SwiftUI
             return
         }
         AppIconAppearance.applyAtLaunch()
-        SidebarWidth.dropStaleSavedWidths()
         snapshotAppearance = ProcessInfo.processInfo.environment["AGENTAPP_APPEARANCE"]
         enableMenuBarExtra = !DockIconCoordinator.isAutomatedRun()
         let appStore: AppStore
@@ -43,6 +42,7 @@ import SwiftUI
             appStore = SetupPreview.isRequested() ? SetupPreview.makeStore()
                 : AppStore(demoMode: ProcessInfo.processInfo.environment["AGENTAPP_SNAPSHOT"] != nil)
         }
+        SidebarWidth.migrate(in: appStore.defaults)
         _store = StateObject(wrappedValue: appStore)
         if let path = UISmoke.reportPath() { UISmoke.start(store: appStore, path: path) }
         PerformanceMetrics.reportReady()
