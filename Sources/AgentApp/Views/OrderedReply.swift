@@ -72,7 +72,7 @@ struct OrderedReply: View {
             let indexes = layout.indexes
             ForEach(Array(segments.enumerated()), id: \.offset) { position, segment in
                 switch segment {
-                case .text(let text): MarkdownContent(message: message, actionTarget: actionTarget, text: text, indexes: indexes[position], renderedBlocks: projection.parts[position], summaryLines: layout.summaries[position])
+                case .text(let text): MarkdownContent(message: message, actionTarget: actionTarget, text: text, indexes: indexes[position], renderedBlocks: projection.parts[position], summaryLines: layout.summaries[position], attachmentsShownInMessage: true)
                 case .steps(let range): ActivityRow(message: message, expanded: stepsExpanded, range: range, live: position == segments.count - 1)
                 }
             }
@@ -81,7 +81,7 @@ struct OrderedReply: View {
             if case .text? = segments.last, message.isStreaming { ActivityRow(message: message, headerOnly: true) }
         } else {
             if placeholder == nil {
-                MarkdownContent(message: message, actionTarget: actionTarget, renderedBlocks: projection.parts[0], summaryLines: layout.summaries[0])
+                MarkdownContent(message: message, actionTarget: actionTarget, renderedBlocks: projection.parts[0], summaryLines: layout.summaries[0], attachmentsShownInMessage: true)
             }
             if let reviewer = message.commandReview { CommandReviewNote(reviewer: reviewer, sampleAssessment: true) }
             // P29: one row while streaming and after, so an open row stays open when the turn ends.

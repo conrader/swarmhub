@@ -305,7 +305,7 @@ struct MessageRowView: View, @MainActor Equatable {
                         .font(.caption).foregroundStyle(.secondary)
                         .help(message.metadata[GoalKey.evidence] ?? outcome)
                 }
-                if let results = resolvedPublishedResults { HerdrReplyFiles(messageID: message.id, results: results) }
+                replyAttachments
                 if message.turnState == .finished, let summary = message.runSummary {
                     Text(summary.line).font(.caption).foregroundStyle(.secondary)
                         .help("Elapsed time and tool calls reported to SwarmHub. The model label comes from this reply’s session.")
@@ -388,6 +388,19 @@ struct MessageRowView: View, @MainActor Equatable {
                     .overlay { if message.reactions.contains(emoji) { RoundedRectangle(cornerRadius: 6).strokeBorder(.tint, lineWidth: 1.5) } }
                     .accessibilityAddTraits(message.reactions.contains(emoji) ? .isSelected : []) } }.padding(10)
             }
+    }
+
+    @ViewBuilder private var replyAttachments: some View {
+        let local = message.role == .assistant && showsAssistantBody &&
+            storeRef?.store.replyMediaIsOnThisMac(message, target: actionTarget) == true
+            ? message.replyAttachmentLinks : []
+        if let results = resolvedPublishedResults {
+            HerdrReplyFiles(messageID: message.id, results: results, localMedia: local)
+        } else if !local.isEmpty {
+            StoreAware { relay in
+                ChatReplyAttachmentCards(store: relay.store, attachments: local.map { ReplyAttachment($0.url, messageID: message.id) })
+            }
+        }
     }
 
     private var resolvedPublishedResults: HerdrReplyResults? {

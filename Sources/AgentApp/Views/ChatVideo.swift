@@ -6,7 +6,7 @@ enum ChatMediaKind {
     case image, video
 
     init?(filename: String) {
-        guard let type = UTType(filenameExtension: (filename as NSString).pathExtension) else { return nil }
+        guard let type = UTType(filenameExtension: (filename as NSString).pathExtension.lowercased()) else { return nil }
         if type.conforms(to: .image) { self = .image }
         else if type.conforms(to: .movie) { self = .video }
         else { return nil }
@@ -360,26 +360,50 @@ final class HerdrVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
     }
 }
 
-/// AVKit supplies playback, scrubbing, volume and full-screen controls; opening a conversation never starts audio.
+/// Retains playback while a card moves between its inline and theater views.
+@MainActor final class ChatVideoPlayback {
+    fileprivate var player: AVPlayer?
+    fileprivate var loader: HerdrVideoResourceLoader?
+    fileprivate weak var view: AVPlayerView?
+
+    func pause() { player?.pause() }
+
+    fileprivate func reset() {
+        pause()
+        loader?.cancelAll()
+        loader = nil
+        player = nil
+    }
+
+    deinit { loader?.cancelAll() }
+}
+
+/// AVKit supplies playback, scrubbing, volume and full-screen controls; the attachment card mounts this view on demand.
 struct ChatVideo: View {
     let source: ChatVideoSource
+    let autoplay: Bool
+    let playback: ChatVideoPlayback?
+    let onMetadata: (@MainActor @Sendable (ChatVideoDetails) -> Void)?
     @State private var status = PlaybackStatus.loading
     @State private var attempt = 0
 
     fileprivate enum PlaybackStatus: Equatable { case loading, ready, failed }
 
-    init(url: URL) {
-        self.source = .url(url)
+    init(url: URL, autoplay: Bool = false) {
+        self.init(source: .url(url), autoplay: autoplay)
     }
 
-    init(source: ChatVideoSource) {
+    init(source: ChatVideoSource, autoplay: Bool = false, playback: ChatVideoPlayback? = nil, onMetadata: (@MainActor @Sendable (ChatVideoDetails) -> Void)? = nil) {
         self.source = source
+        self.autoplay = autoplay
+        self.playback = playback
+        self.onMetadata = onMetadata
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10)
         ZStack {
-            ChatVideoPlayer(source: source, status: $status)
+            ChatVideoPlayer(source: source, autoplay: autoplay, playback: playback, onMetadata: onMetadata, status: $status)
                 .id(attempt)
                 .accessibilityHidden(status != .ready)
                 .allowsHitTesting(status == .ready)
@@ -387,6 +411,7 @@ struct ChatVideo: View {
                 AppColor.raised
                 if status == .failed {
                     ChatMediaStatus(kind: .video, error: "Video preview unavailable") {
+                        playback?.reset()
                         status = .loading
                         attempt += 1
                     }
@@ -403,11 +428,15 @@ struct ChatVideo: View {
 
 private struct ChatVideoPlayer: NSViewRepresentable {
     let source: ChatVideoSource
+    let autoplay: Bool
+    let playback: ChatVideoPlayback?
+    let onMetadata: (@MainActor @Sendable (ChatVideoDetails) -> Void)?
     @Binding var status: ChatVideo.PlaybackStatus
 
     @MainActor final class Coordinator {
         var sourceKey: String = ""
         var loader: HerdrVideoResourceLoader?
+        var sharedPlayback: ChatVideoPlayback?
         var displayObservation: NSKeyValueObservation?
         var itemObservation: NSKeyValueObservation?
         var generation = UUID()
@@ -438,35 +467,41 @@ private struct ChatVideoPlayer: NSViewRepresentable {
 
     static func dismantleNSView(_ view: AVPlayerView, coordinator: Coordinator) {
         coordinator.invalidate()
-        view.player?.pause()
+        if let shared = coordinator.sharedPlayback {
+            if shared.view === view { shared.view = nil }
+        } else {
+            view.player?.pause()
+        }
         view.player = nil
+        coordinator.sharedPlayback = nil
         coordinator.sourceKey = ""
     }
 
     private func configure(_ view: AVPlayerView, coordinator: Coordinator) {
         coordinator.invalidate()
-        view.player?.pause()
+        if coordinator.sharedPlayback == nil { view.player?.pause() }
+        coordinator.sharedPlayback = playback
         coordinator.sourceKey = source.identityKey
+        let player: AVPlayer
         let playerItem: AVPlayerItem
-        switch source {
-        case .url(let url):
-            playerItem = AVPlayerItem(url: url)
-        case .published(_, let filename, let item, let storeURL, let server, let client):
-            let loader = HerdrVideoResourceLoader(
-                item: item,
-                filename: filename,
-                storeURL: storeURL,
-                server: server,
-                client: client
-            )
-            playerItem = AVPlayerItem(asset: loader.makeAsset())
-            // Buffer just enough for instant poster frame + smooth playback start instead of eagerly
-            // pulling all 6 MB across the SSH tunnel for every paused clip in the transcript.
-            playerItem.preferredForwardBufferDuration = 2.0
-            coordinator.loader = loader
+        let isNewPlayer: Bool
+        if let sharedPlayer = playback?.player, let sharedItem = sharedPlayer.currentItem {
+            player = sharedPlayer
+            playerItem = sharedItem
+            isNewPlayer = false
+        } else {
+            playerItem = makePlayerItem(coordinator: coordinator)
+            player = AVPlayer(playerItem: playerItem)
+            playback?.player = player
+            isNewPlayer = true
+        }
+        if let playback {
+            if playback.view !== view { playback.view?.player = nil }
+            playback.view = view
         }
         let generation = coordinator.generation
         let status = $status
+        let onMetadata = onMetadata
         coordinator.displayObservation = view.observe(\.isReadyForDisplay, options: [.initial, .new]) { @Sendable [weak coordinator] view, _ in
             Task { @MainActor in
                 guard coordinator?.generation == generation, view.isReadyForDisplay,
@@ -487,11 +522,99 @@ private struct ChatVideoPlayer: NSViewRepresentable {
                         // A movie container can hold audio only and will never display a video frame.
                         status.wrappedValue = .ready
                     }
+                    if let onMetadata {
+                        let details = await ChatVideoDetails.read(item.asset)
+                        if coordinator?.generation == generation { onMetadata(details) }
+                    }
                 default:
                     break
                 }
             }
         }
-        view.player = AVPlayer(playerItem: playerItem)
+        view.player = player
+        if autoplay, isNewPlayer { player.play() }
+    }
+
+    private func makePlayerItem(coordinator: Coordinator) -> AVPlayerItem {
+        switch source {
+        case .url(let url):
+            return AVPlayerItem(url: url)
+        case .published(_, let filename, let item, let storeURL, let server, let client):
+            let loader = HerdrVideoResourceLoader(
+                item: item,
+                filename: filename,
+                storeURL: storeURL,
+                server: server,
+                client: client
+            )
+            let playerItem = AVPlayerItem(asset: loader.makeAsset())
+            playerItem.preferredForwardBufferDuration = 2.0
+            if let playback {
+                playback.loader = loader
+            } else {
+                coordinator.loader = loader
+            }
+            return playerItem
+        }
+    }
+}
+
+struct ChatVideoDetails: Sendable {
+    var duration: String?
+    var resolution: String?
+
+    static func read(_ asset: AVAsset) async -> Self {
+        var result = Self()
+        if let time = try? await asset.load(.duration), time.seconds.isFinite,
+           time.seconds >= 0, time.seconds < Double(Int.max) {
+            let seconds = Int(time.seconds)
+            result.duration = String(format: "%lld:%02lld", Int64(seconds / 60), Int64(seconds % 60))
+        }
+        if let tracks = try? await asset.loadTracks(withMediaType: .video),
+           let track = tracks.first,
+           let (size, transform) = try? await track.load(.naturalSize, .preferredTransform) {
+            let bounds = CGRect(origin: .zero, size: size).applying(transform)
+            if bounds.width.isFinite, bounds.height.isFinite,
+               bounds.width > 0, bounds.height > 0,
+               bounds.width < CGFloat(Int.max), bounds.height < CGFloat(Int.max) {
+                result.resolution = "\(Int(bounds.width.rounded())) × \(Int(bounds.height.rounded()))"
+            }
+        }
+        return result
+    }
+}
+
+actor ChatLocalVideoPosters {
+    struct Preview: Sendable {
+        let image: CGImage?
+        let details: ChatVideoDetails
+    }
+
+    private final class Entry {
+        let preview: Preview
+        init(_ preview: Preview) { self.preview = preview }
+    }
+
+    static let shared = ChatLocalVideoPosters()
+    private let cache: NSCache<NSString, Entry> = {
+        let cache = NSCache<NSString, Entry>()
+        cache.totalCostLimit = 24 * 1024 * 1024
+        cache.countLimit = 64
+        return cache
+    }()
+
+    func preview(_ file: URL) async -> Preview {
+        let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let key = "\(values?.contentModificationDate?.timeIntervalSince1970 ?? 0)/\(values?.fileSize ?? 0)/\(file.path)" as NSString
+        if let hit = cache.object(forKey: key) { return hit.preview }
+        let asset = AVURLAsset(url: file)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 840, height: 480)
+        let image = try? await generator.image(at: .zero).image
+        let details = await ChatVideoDetails.read(asset)
+        let preview = Preview(image: image, details: details)
+        if let image { cache.setObject(Entry(preview), forKey: key, cost: image.bytesPerRow * image.height) }
+        return preview
     }
 }

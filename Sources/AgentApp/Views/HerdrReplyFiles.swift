@@ -4,16 +4,47 @@ import Quartz
 struct HerdrReplyFiles: View {
     let messageID: UUID
     let results: HerdrReplyResults
+    var localMedia: [ReplyMediaLink] = []
+
     var body: some View {
+        let attachments = results.items.filter { $0.kind == .file }.map {
+            ReplyAttachment($0, messageID: messageID, serverID: results.serverID)
+        } + localMedia.filter { results.publication(forLink: $0.url) == nil }.map {
+            ReplyAttachment($0.url, messageID: messageID)
+        }
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(results.items) { item in
+            if !attachments.isEmpty {
+                StoreAware { relay in
+                    ChatReplyAttachmentCards(store: relay.store, attachments: attachments)
+                }
+            }
+            ForEach(results.items.filter { $0.kind != .file }) { item in
                 if item.kind == .memory {
                     HerdrMemoryProposalCard(serverID: results.serverID, journalID: item.id)
                 } else {
-                    PublishedResultRow(messageID: messageID, serverID: results.serverID, item: item)
+                    PublishedPageRow(serverID: results.serverID, item: item)
                 }
             }
-        }.id(results.serverID)
+        }
+        .id(results.serverID)
+    }
+}
+
+struct ChatReplyAttachmentCards: View {
+    let store: AppStore
+    let attachments: [ReplyAttachment]
+
+    var body: some View {
+        let groups = ChatAttachmentGroups(attachments)
+        VStack(alignment: .leading, spacing: 8) {
+            ChatPhotoGallery(store: store, images: groups.images)
+            ForEach(groups.videos) { video in
+                ChatVideoAttachmentCard(store: store, attachment: video)
+            }
+            ForEach(groups.files) { file in
+                ChatFileAttachmentCard(store: store, attachment: file)
+            }
+        }
     }
 }
 
@@ -202,7 +233,7 @@ private struct HerdrMemoryProposalCardBody: View {
     }
 }
 
-final class PublishedLocalFile {
+final class PublishedLocalFile: Sendable {
     let url: URL
     private let ownsDirectory: Bool
 
@@ -221,6 +252,18 @@ final class PublishedLocalFile {
         catch { try? FileManager.default.removeItem(at: directory); throw error }
     }
 
+    init(copying source: URL, title: String) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        url = directory.appendingPathComponent(title)
+        ownsDirectory = true
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do { try FileManager.default.copyItem(at: source, to: url) }
+        catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+    }
+
     deinit {
         if ownsDirectory {
             try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
@@ -228,95 +271,24 @@ final class PublishedLocalFile {
     }
 }
 
-private struct PublishedResultRow: View {
-    let messageID: UUID
+private struct PublishedPageRow: View {
     let serverID: String
     let item: HerdrPublishedResult
-
-    var body: some View {
-        StoreAware { relay in
-            PublishedResultRowBody(store: relay.store, messageID: messageID, serverID: serverID, item: item)
-        }
-    }
-}
-
-private struct PublishedResultRowBody: View {
-    let store: AppStore
-    let messageID: UUID
-    let serverID: String
-    let item: HerdrPublishedResult
-    @State private var imageURL: URL?
-    @State private var videoSource: ChatVideoSource?
-    @State private var loadedKey: LoadKey?
-    @State private var error: String?
     @State private var showing = false
-    @State private var retry = 0
-
-    private struct LoadKey: Equatable {
-        let serverID: String
-        let itemID: Int
-        let retry: Int
-    }
-
-    private var kind: ChatMediaKind? { item.kind == .file ? ChatMediaKind(filename: item.title) : nil }
-    private var currentKey: LoadKey { LoadKey(serverID: serverID, itemID: item.id, retry: retry) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            if let kind {
-                if kind == .video, loadedKey == currentKey, let videoSource {
-                    ChatVideo(source: videoSource)
-                        .frame(maxWidth: 420)
-                        .frame(height: 236)
-                        .accessibilityLabel(item.title)
-                } else {
-                    ChatMediaSurface(bounds: CGSize(width: 420, height: kind == .image ? 280 : 236)) {
-                        if loadedKey == currentKey, let imageURL {
-                            Button { showing = true } label: {
-                                PreparedImage(source: .file(imageURL), bounds: CGSize(width: 420, height: 280))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Preview " + item.title)
-                        } else {
-                            ChatMediaStatus(kind: kind, error: error, retry: { retry += 1 })
-                        }
-                    }
-                }
-            }
-            if item.kind == .page, let excerpt = item.excerpt {
+        Group {
+            if let excerpt = item.excerpt {
                 PublishedBriefCard(title: item.title, excerpt: excerpt, revision: item.revision, routineAt: item.routineAt) { showing = true }
             } else {
                 Button { showing = true } label: {
-                    Label("Open " + item.title, systemImage: item.kind == .page ? "doc.richtext" : kind == .video ? "film" : kind == .image ? "photo" : "paperclip")
-                        .lineLimit(1)
-                        .help(item.title)
+                    Label("Open " + item.title, systemImage: "doc.richtext").lineLimit(1).help(item.title)
                 }
             }
         }
-        .task(id: currentKey) {
-            guard let kind, loadedKey != currentKey else { return }
-            error = nil
-            do {
-                switch kind {
-                case .image:
-                    let url = try await store.publishedImagePreviewURL(item, maxPixels: 840, messageID: messageID, serverID: serverID)
-                    try Task.checkCancellation()
-                    imageURL = url
-                    loadedKey = currentKey
-                case .video:
-                    let source = try await store.publishedVideoSource(item, serverID: serverID)
-                    try Task.checkCancellation()
-                    videoSource = source
-                    loadedKey = currentKey
-                }
-            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
-        }
         .sheet(isPresented: $showing) {
-            if item.kind == .page, let id = item.pageID {
+            if let id = item.pageID {
                 WorkspacePageReader(link: .init(serverID: serverID, pageID: id, revision: item.revision, title: item.title))
-            } else {
-                HerdrResultSheet(messageID: messageID, serverID: serverID, item: item, preview: nil,
-                                 imagePreview: loadedKey == currentKey ? imageURL : nil)
             }
         }
     }

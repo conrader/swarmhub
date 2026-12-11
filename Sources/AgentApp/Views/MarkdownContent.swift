@@ -15,6 +15,7 @@ struct MarkdownContent: View {
     var renderedBlocks: [TranscriptText.Block]? = nil
     /// The swarmhub lines of `text`, when the reply's render already read them (`RenderedReply.summaries`).
     var summaryLines: [SwarmhubSummary.Line]? = nil
+    var attachmentsShownInMessage = false
     var body: some View {
         let shownContent = message.content
         let source = text ?? shownContent
@@ -28,7 +29,8 @@ struct MarkdownContent: View {
                 case .markdown(let text):
                     ProseBlock(text: text, rendered: rendered.prose, parsedLinks: rendered.links, replyID: message.id, helperMedia: helperMedia, published: helperMedia?.published ?? message.publishedResults,
                                localMedia: helperMedia.map { $0.server.kind == .local } ?? storeRef?.store.replyMediaIsOnThisMac(message, target: actionTarget) ?? false,
-                               linkedFiles: helperMedia == nil ? storeRef?.store.linkedFiles(message, target: actionTarget) : nil)
+                               linkedFiles: helperMedia == nil ? storeRef?.store.linkedFiles(message, target: actionTarget) : nil,
+                               attachmentsShownInMessage: attachmentsShownInMessage, replyMedia: { message.replyAttachmentLinks })
                 case .code(_, let body):
                     if let run = rendered.run { CodeBlock(code: body, run: run) }
                 case .choices(let prompt, let options, _, let recommended):
@@ -48,7 +50,7 @@ struct MarkdownContent: View {
                     DraftCardView(message: message, target: actionTarget, index: index, draft: draft, shownContent: shownContent).id(draft)
                 case .image(let alt, let url):
                     if let video = URL(string: url), ["http", "https"].contains(video.scheme?.lowercased() ?? ""), ChatMediaKind(filename: video.lastPathComponent) == .video {
-                        ChatVideo(url: video).frame(maxWidth: 420).frame(height: 236).accessibilityLabel(alt)
+                        ChatLinkedVideo(url: video, title: alt)
                     } else { InlineImage(alt: alt, url: url) }
                 }
             }
@@ -198,6 +200,8 @@ struct ProseBlock: View {
     var localMedia = false
     /// Where a remote bot's server sends files this reply only linked to (from that bot's own folder).
     var linkedFiles: LinkedBotFiles? = nil
+    var attachmentsShownInMessage = false
+    var replyMedia: (() -> [ReplyMediaLink])? = nil
     @Environment(\.appStoreRef) private var storeRef
     @State private var selectedMedia: ReplyMediaLink?
     /// A linked path on a remote bot's machine this Mac cannot open: the name, and the server's reason when it refused.
@@ -227,7 +231,13 @@ struct ProseBlock: View {
                     case .publication(let local):
                         selectedMedia = media.first { $0.url == local } ?? ReplyMediaLink(url: local, title: local.lastPathComponent)
                     case .media(let file):
-                        selectedMedia = media.first { $0.url == file }
+                        if localMedia {
+                            selectedMedia = media.first { $0.url == file }
+                        } else if let linked = linkedFiles?.file(forLink: file) {
+                            openLinked(linked)
+                        } else {
+                            serverOnlyFile = (file.lastPathComponent, nil)
+                        }
                     case .linked(let file):
                         openLinked(file)
                     case .serverOnly(let name):
@@ -237,13 +247,20 @@ struct ProseBlock: View {
                     }
                     return true
                 }
-            if let replyID = mediaID {
+            if let replyID = mediaID, !attachmentsShownInMessage || !localMedia {
                 let previews = media.filter { publishedFile($0) == nil }
-                let gallery = previews.count > 1 && previews.allSatisfy { ChatMediaKind(filename: $0.url.lastPathComponent) == .image }
-                let layout = gallery ? AnyLayout(LibraryFlow(spacing: 8)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
-                layout {
-                    ForEach(previews) { link in
-                        ReplyMediaPreview(link: link, messageID: replyID, isLocal: localMedia, inGallery: gallery) { selectedMedia = link }
+                if !previews.isEmpty {
+                    if localMedia {
+                        StoreAware { relay in
+                            ChatReplyAttachmentCards(store: relay.store, attachments: previews.map {
+                                ReplyAttachment($0.url, messageID: replyID)
+                            })
+                        }
+                    } else {
+                        ForEach(previews) { link in
+                            Label(link.title + " · Ask the bot to publish this file from its workspace.", systemImage: "paperclip")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -260,7 +277,7 @@ struct ProseBlock: View {
                 if let url = URL(string: link), ["https", "http"].contains(url.scheme?.lowercased() ?? "") {
                     switch ChatMediaKind(filename: url.lastPathComponent) {
                     case .image: InlineImage(alt: url.lastPathComponent, url: link)
-                    case .video: ChatVideo(url: url).frame(maxWidth: 420).frame(height: 236).accessibilityLabel(url.lastPathComponent)
+                    case .video: ChatLinkedVideo(url: url, title: url.lastPathComponent)
                     case nil: EmptyView()
                     }
                 }
@@ -276,14 +293,55 @@ struct ProseBlock: View {
             HerdrResultSheet(linked: shown.file, preview: shown.local)
         }
         .sheet(item: $selectedMedia) { link in
-            if let replyID, let published, let item = publishedFile(link) {
-                HerdrResultSheet(messageID: helperMedia?.publicationID ?? replyID, serverID: published.serverID, item: item, preview: nil)
-            } else if let replyID = mediaID {
-                ImagePreviewSheet(title: link.title) {
-                    ReplyMediaPreview(link: link, messageID: replyID, isLocal: localMedia, expanded: true) {}
+            if let replyID, let file = attachment(for: link, replyID: replyID) {
+                switch file.kind {
+                case .image:
+                    let images = album(replyID: replyID, localLinks: replyMedia?() ?? media)
+                    StoreAware { relay in
+                        if let index = images.firstIndex(where: { $0.id == file.id }) {
+                            ChatAttachmentLightbox(store: relay.store, images: images, index: index)
+                        } else {
+                            ChatAttachmentLightbox(store: relay.store, images: [file], index: 0)
+                        }
+                    }
+                case .video:
+                    ImagePreviewSheet(title: file.filename) {
+                        StoreAware { relay in ChatVideoAttachmentCard(store: relay.store, attachment: file) }
+                    }
+                case nil:
+                    if let published, let item = file.publication {
+                        HerdrResultSheet(messageID: file.messageID, serverID: published.serverID, item: item, preview: nil)
+                    }
                 }
             }
         }
+    }
+
+    private func attachment(for link: ReplyMediaLink, replyID: UUID) -> ReplyAttachment? {
+        if let published, let item = publishedFile(link) {
+            return ReplyAttachment(item, messageID: helperMedia?.publicationID ?? replyID, serverID: published.serverID)
+        }
+        guard localMedia else { return nil }
+        return ReplyAttachment(link.url, messageID: helperMedia?.replyID ?? replyID)
+    }
+
+    private func album(replyID: UUID, localLinks: [ReplyMediaLink]) -> [ReplyAttachment] {
+        let publications = published.map { results in
+            results.items.filter { $0.kind == .file }.map {
+                ReplyAttachment($0, messageID: helperMedia?.publicationID ?? replyID, serverID: results.serverID)
+            }
+        } ?? []
+        let local = localLinks.filter { publishedFile($0) == nil }.compactMap { attachment(for: $0, replyID: replyID) }
+        return ChatAttachmentGroups(publications + local).images
+    }
+}
+
+extension ChatMessage {
+    var replyAttachmentLinks: [ReplyMediaLink] {
+        var seen = Set<URL>()
+        return replyLayout.text.parts.flatMap { part in
+            part.flatMap { $0.links?.media ?? [] }
+        }.filter { seen.insert($0.id).inserted }
     }
 }
 

@@ -55,6 +55,8 @@ struct PreparedImage: View {
     let source: ImageSource
     let bounds: CGSize
     var fullResolution = false
+    enum Sizing { case flexible, natural, fill }
+    var sizing: Sizing = .flexible
     @Environment(\.displayScale) private var scale
     @State private var bitmap: CGImage?
     @State private var loadedRequest: Request?
@@ -66,8 +68,19 @@ struct PreparedImage: View {
         let request = Request(source: source, pixels: fullResolution ? 0 : Int(ceil(max(bounds.width, bounds.height) * scale)))
         Group {
             if loadedRequest == request, let bitmap {
-                Image(decorative: bitmap, scale: scale).resizable().scaledToFit()
-                    .frame(maxWidth: min(bounds.width, CGFloat(bitmap.width)), maxHeight: bounds.height)
+                let image = Image(decorative: bitmap, scale: scale).resizable()
+                switch sizing {
+                case .fill:
+                    image.scaledToFill().frame(width: bounds.width, height: bounds.height).clipped()
+                case .natural:
+                    let width = CGFloat(bitmap.width) / scale
+                    let height = CGFloat(bitmap.height) / scale
+                    let factor = min(1, bounds.width / width, bounds.height / height)
+                    image.scaledToFit().frame(maxWidth: width * factor, maxHeight: height * factor)
+                case .flexible:
+                    image.scaledToFit()
+                        .frame(maxWidth: min(bounds.width, CGFloat(bitmap.width)), maxHeight: bounds.height)
+                }
             } else if loadedRequest == request, failed {
                 if bounds.height < 80 {
                     Image(systemName: "photo").foregroundStyle(.secondary).accessibilityLabel("Image preview unavailable")
