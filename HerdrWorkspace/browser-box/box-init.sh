@@ -105,6 +105,8 @@ CHROME_FLAGS=(
   --remote-debugging-port=9222
   --no-first-run
   --no-default-browser-check
+  --hide-crash-restore-bubble
+  --disable-session-crashed-bubble
   --proxy-server=http://door:3128
   # Chrome skips the proxy for loopback by default; a page could then reach the
   # tool/VNC/DevTools ports. Send loopback through the door too (it answers 403).
@@ -127,25 +129,6 @@ CHROME_FLAGS=(
   --lang="$SWARMHUB_LANG"
   --accept-lang="$SWARMHUB_ACCEPT_LANGUAGES"
 )
-# The languages pages are told (navigator.languages, Accept-Language) and the persistent /files
-# download/upload folder live in the profile once it exists, so they are written there before each start.
-set_languages() {
-  node - "$SWARMHUB_ACCEPT_LANGUAGES" <<'JS' || echo "box-init: could not set the profile's preferences" >&2
-const fs = require("fs");
-const file = "/profile/Default/Preferences";
-let prefs = {};
-try { prefs = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { if (e.code !== "ENOENT") process.exit(1); }
-prefs.intl = { ...(prefs.intl || {}), accept_languages: process.argv[2], selected_languages: process.argv[2] };
-if (fs.existsSync("/files")) {
-  prefs.download = { ...(prefs.download || {}), default_directory: "/files", prompt_for_download: false };
-  prefs.savefile = { ...(prefs.savefile || {}), default_directory: "/files" };
-  prefs.selectfile = { ...(prefs.selectfile || {}), last_directory: "/files" };
-}
-fs.mkdirSync("/profile/Default", { recursive: true });
-fs.writeFileSync(file + ".swarmhub", JSON.stringify(prefs));
-fs.renameSync(file + ".swarmhub", file);
-JS
-}
 # Chrome is started again whenever it exits, so a crash costs the agent one call, not the box:
 # Xvnc, VNC and the tool port stay up and Playwright reconnects to the new Chrome. (Chrome 158
 # crashes, for one, on a policy-blocked chrome:// page opened while an error page is still
@@ -156,7 +139,9 @@ run_chrome() {
   while :; do
     # A restarted box has a new hostname; Chrome would treat the old profile lock as foreign.
     rm -f /profile/SingletonLock /profile/SingletonCookie /profile/SingletonSocket
-    set_languages
+    # Clear the last session's crash state and refresh locale and file paths before each launch.
+    node /opt/swarmhub/chrome-preferences.mjs /profile /files "$SWARMHUB_ACCEPT_LANGUAGES" \
+      || echo "box-init: could not set the profile's preferences" >&2
     started=$SECONDS
     google-chrome-stable "${CHROME_FLAGS[@]}" about:blank &
     child=$!

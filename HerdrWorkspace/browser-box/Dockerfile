@@ -23,7 +23,7 @@ RUN mkdir -p /etc/opt/chrome/policies/managed /opt/swarmhub \
 
 COPY policy.json /etc/opt/chrome/policies/managed/swarmhub.json
 COPY openbox-rc.xml /opt/swarmhub/openbox-rc.xml
-COPY box-init.sh door.mjs cdp-visual.mjs mcp-proxy.mjs /opt/swarmhub/
+COPY box-init.sh chrome-preferences.mjs door.mjs cdp-visual.mjs mcp-proxy.mjs /opt/swarmhub/
 RUN chmod 0755 /opt/swarmhub/box-init.sh /opt/swarmhub/door.mjs /opt/swarmhub/cdp-visual.mjs /opt/swarmhub/mcp-proxy.mjs
 
 USER 10001:10001
