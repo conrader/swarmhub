@@ -938,20 +938,24 @@ import SwiftUI
     /// Returns `true` when polling should continue, `false` when the receipt settled, was cleared, or is no longer tracked.
     @discardableResult
     func refreshReceipt(_ item: Chat.Outgoing, for botID: String, in connection: UUID) async -> Bool {
-        guard !Task.isCancelled, let api = api(for: connection), let journal, let session = item.session,
-              chats[botID]?.outbox.contains(where: { $0.id == item.id && $0.tracksReceipt }) == true else { return false }
+        // The polling task may still hold the pre-recovery copy after a pending or failed status read.
+        guard !Task.isCancelled, let api = api(for: connection), let journal,
+              var item = chats[botID]?.outbox.first(where: { $0.id == item.id && $0.tracksReceipt }),
+              let session = item.session else { return false }
         if session.core.isEmpty, session.address == botID, item.taskID == nil {
             let path = "/api/bots/\(WorkspaceAPI.segment(botID))/messages/by-client/\(WorkspaceAPI.segment(item.id))"
-            guard let receipt: MessageReceipt = try? await api.get(path), let task = receipt.taskId else { return true }
+            guard let receipt: MessageReceipt = try? await api.get(path), let task = receipt.taskId, task > 0 else { return true }
             guard connection == connectionID, self.journal === journal, var chat = chats[botID],
                   let index = chat.outbox.firstIndex(where: { $0.id == item.id && $0.needsReview }) else { return false }
             chat.outbox[index].taskID = task
             chat.outbox[index].delivery = .queued
+            item = chat.outbox[index]
             chat.clearAcknowledgedDraft(item)
             chat.rebuild()
             chats[botID] = chat
+            syncFailedSendBots()
             save(chat, for: botID)
-            return false
+            // Admission only identifies the task. It may have settled while we were offline.
         }
         guard let id = item.taskID, id > 0 else { return false }
         if session.core.isEmpty && session.createdMs == 0 && session.address == botID {
@@ -961,7 +965,7 @@ import SwiftUI
             if chats[botID] != chat {
                 chats[botID] = chat
                 syncFailedSendBots()
-                save(chat, for: botID, immediately: false)
+                save(chat, for: botID, immediately: Self.isTerminalReceiptState(row.state))
             }
             return !Self.isTerminalReceiptState(row.state)
         }

@@ -1523,7 +1523,11 @@ private struct TranscriptFixtureView: View {
     #expect(reopened.chats["a"]?.draftAttachments == [photo])
     let lookup = Task { await reopened.refreshReceipt(lost, for: "a", in: reopened.connectionID) }
     try await f.next("/api/bots/a/messages/by-client/" + id).finish(#"{"queued":true,"task_id":41}"#, status: 202)
-    _ = await lookup.value
+    try await f.next("/api/bots/a/messages/41").loseResponse()
+    #expect(await lookup.value)
+    let retry = Task { await reopened.refreshReceipt(lost, for: "a", in: reopened.connectionID) }
+    try await f.next("/api/bots/a/messages/41").finish(#"{"id":41,"kind":"task","state":"pending","text":"photo","at_ms":10}"#)
+    #expect(await retry.value)
     let accepted = MobileStore(api: api, journalDirectory: f.directory)
     let item = try #require(accepted.outstandingReceipts["a"]?.first)
     #expect(item.taskID == 41 && item.delivery == .queued)
@@ -1560,4 +1564,45 @@ private struct TranscriptFixtureView: View {
     chat.apply(HistoryPage(items: [.init(id: 41, kind: "task", state: "sent", text: "one", atMs: 2)], before: nil))
     #expect(chat.lines.filter { $0.text == "one" }.count == 1)
     #expect(chat.outbox.compactMap(\.taskID) == [42])
+}
+
+@MainActor @Test(arguments: ["sent", "Delivery failed", "Cancelled before delivery."])
+func botQueueSettlesLostReceiptAfterOfflineCompletion(_ outcome: String) async throws {
+    let f = ChatFixture()
+    f.store.bots = [chatBot]
+    f.store.setDraft("offline", for: chatBot, in: f.connection)
+    let write = try #require(f.store.submit("offline", to: chatBot, in: f.connection))
+    try await f.next("/api/workspace").finish(#"{"core":"c","bot_message_queue":true,"agents":[],"templates":[]}"#)
+    try await f.next("/api/bots/a/messages").loseResponse()
+    await write.value
+
+    let api = try #require(f.store.api)
+    let reopened = MobileStore(api: api, journalDirectory: f.directory)
+    reopened.bots = [chatBot]
+    let lost = try #require(reopened.outstandingReceipts["a"]?.first)
+    let check = Task { await reopened.refreshReceipt(lost, for: "a", in: reopened.connectionID) }
+    let lookup = try await f.next("/api/bots/a/messages/by-client/" + lost.id)
+    #expect(lookup.request.httpMethod == "GET")
+    lookup.finish(#"{"queued":true,"task_id":41}"#, status: 202)
+    let status = try await f.next("/api/bots/a/messages/41")
+    #expect(status.request.httpMethod == "GET")
+    let failed = outcome != "sent"
+    let state = failed ? "not_sent" : "sent"
+    status.finish(#"{"id":41,"kind":"task","state":"\#(state)","detail":"\#(outcome)","text":"offline","at_ms":10}"#)
+    #expect(await check.value == false)
+    #expect((reopened.listSnapshot.rowsByBot["a"]?.failedSend ?? false) == failed)
+    let restored = MobileStore(api: api, journalDirectory: f.directory)
+    for store in [reopened, restored] {
+        #expect(store.outstandingReceipts.isEmpty)
+        #expect(store.chats["a"]?.draft.isEmpty != false)
+        if failed {
+            #expect(store.chats["a"]?.outbox.first?.delivery == .failed(outcome))
+        } else {
+            #expect(store.chats["a"]?.outbox.isEmpty != false)
+        }
+        await ChatRequests.expectNoRequests(to: [f.host]) {
+            await store.trackReceipts(in: store.connectionID)
+            #expect(await store.refreshReceipt(lost, for: "a", in: store.connectionID) == false)
+        }
+    }
 }
