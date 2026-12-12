@@ -160,12 +160,18 @@ extension AppStore {
     /// The ledger records submission before dispatch. Restored entries also wait for launch reconciliation.
     /// P39: per chat. Each chat's oldest entry goes once that chat has no turn and the turn limits allow it; a chat's later
     /// entries wait behind its first, and a restored entry holds its own chat only.
-    func sendQueuedNextMessage() {
+    func sendQueuedNextMessage(on workspaceServer: HerdrServer? = nil) {
         guard storeRestoreOffer == nil else { return }
-        defer { dispatchQueuedGoals() }
+        defer { if workspaceServer == nil { dispatchQueuedGoals() } }
         var held: Set<UUID> = []; var index = 0
         while index < turns.nextMessages.count {
             var next = turns.nextMessages[index]; let key = next.conversation.id
+            if let workspaceServer {
+                guard let bot = next.conversation as? Bot, herdrServer(for: bot) == workspaceServer,
+                      next.kind == .turn, canSubmitToWorkspace(next.bubble, bot: bot) else {
+                    held.insert(key); index += 1; continue
+                }
+            }
             if let bot = next.conversation as? Bot, isSleeping(bot),
                next.bubble.metadata[HerdrBotRelay.Key.kind] != nil || next.bubble.metadata[GoalKey.attempt] != nil {
                 index += 1
@@ -204,7 +210,9 @@ extension AppStore {
                 // Keep later uploads behind this bot's head, even if it is
                 // waiting for a retry. The next pass starts on acknowledgement.
                 held.insert(key)
-                uploadSubmission(next, bot: bot)
+                // A legacy prompt check may already be steering this same message.
+                // Its defer drains again after it settles or releases the claim.
+                if !turns.checkingPromptQueues.contains(next.id) { uploadSubmission(next, bot: bot) }
                 index += 1; continue
             }
             switch resolvePredecessor(for: next) {
@@ -286,6 +294,10 @@ extension AppStore {
             guard let client = try? herdrBackend(for: bot).client, let workspace = try? await client.workspace(),
                   workspace.core != nil, herdrServer(for: bot) == server,
                   turns.nextMessages.contains(where: { $0.id == next.id }) else { return }
+            // A bridge upgrade can coincide with a session change. Hand the still
+            // waiting claim to the bot queue before comparing legacy session IDs.
+            if workspace.botMessageQueue == true { botQueueCores[server] = workspace.core }
+            if canSubmitToWorkspace(next.bubble, bot: bot) { return }
             let name = bot.herdrAgentName
             let agent = client.liveAgent(named: name, in: workspace)
             if let core = next.bubble.metadata[TurnWaitCopy.busyCore],

@@ -39,7 +39,8 @@ import Testing
     }
 }
 
-@Test @MainActor func workspaceSubmissionMigratesWhileBusyAndReconcilesOnReconnect() async throws {
+@Test(arguments: [true, false]) @MainActor
+func workspaceSubmissionMigratesWhileBusyAndReconcilesOnReconnect(pathChanged: Bool) async throws {
     let defaults = isolatedDefaults()
     let bot = Bot(name: "Fixture", backend: .herdr)
     let id = bot.id.uuidString.lowercased()
@@ -47,6 +48,11 @@ import Testing
     let offline = LockedValue(true)
     let bodies = AwaitableLog<Data>()
     let http = MockHTTPProtocol.serve { request in
+        if request.url?.path == "/api/workspace" {
+            if offline.current { return (503, [:]) }
+            return (200, ["core": "new", "agents": [], "templates": [], "helper_session_parents": [],
+                          "archived_helper_parents": [], "bot_message_queue": true])
+        }
         if request.url?.path == endpoint, let data = request.bodyData {
             bodies.append(data)
             if offline.current { return (0, URLError(.networkConnectionLost)) }
@@ -85,8 +91,10 @@ import Testing
     try await waitUntil { user.metadata[AppStore.Submission.problem] != nil }
     #expect(user.metadata[AppStore.Submission.attempted] == "1")
     #expect(store.cancelQueuedChain(in: bot) == 0)
+    if !pathChanged { await store.refreshHerdrHelpers(on: server.id) }
     _ = offline.swap(false)
-    await store.handle(.pathUp)
+    if pathChanged { await store.handle(.pathUp) }
+    else { await store.refreshHerdrHelpers(on: server.id) }
     try await waitUntil { user.metadata[AppStore.herdrTaskIDKey] != nil }
     #expect(HerdrMessageDelivery(user) == .queued)
     #expect(store.turns.nextMessages.isEmpty)
@@ -220,4 +228,66 @@ import Testing
     #expect(quote["id"] as? Int == 45)
     #expect(quote["core"] as? String == "original")
     #expect(body["text"] as? String == "follow up")
+}
+
+@Test(arguments: [true, false]) @MainActor
+func workspaceSubmissionUpgradesWaitingHeadWithoutAnotherSend(promptCheck: Bool) async throws {
+    let defaults = isolatedDefaults()
+    let bot = Bot(name: "Fixture", backend: .herdr)
+    let id = bot.id.uuidString.lowercased()
+    let endpoint = "/api/bots/\(id)/messages"
+    let available = LockedValue(false)
+    let posts = AwaitableLog<Data>()
+    let http = MockHTTPProtocol.serve { request in
+        switch request.url?.path {
+        case "/api/workspace":
+            return (200, ["core": "new", "agents": [], "templates": [], "helper_session_parents": [],
+                          "archived_helper_parents": [], "bot_message_queue": available.current])
+        case endpoint:
+            if let data = request.bodyData { posts.append(data) }
+            return (202, ["queued": true, "task_id": 41])
+        case endpoint + "/41":
+            return (200, ["core": "", "address": "", "created_ms": 0, "state": "pending"])
+        default: return (404, [:])
+        }
+    }
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
+    let server = HerdrServer(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: "http://\(http.host)")
+    store.saveHerdrServer(server, token: "fixture")
+    store.herdrClientSetup = { $0.session = http.session }
+    store.bots = [bot]
+    defaults.set([id], forKey: "herdrTeamMembers.\(server.id)")
+    let prior = ChatMessage(role: .user, content: "prior")
+    let user = ChatMessage(role: .user, content: "kept")
+    bot.messages = [prior, user]
+    await store.refreshHerdrHelpers(on: server.id)
+    try #require(!store.usesWorkspaceQueue(bot))
+    if promptCheck {
+        user.metadata[TurnWaitCopy.promptServer] = server.id
+        user.metadata[TurnWaitCopy.busyCore] = "old"
+    } else {
+        store.turns.inFlightSteers.insert(prior.id)
+    }
+    try #require(store.waitForTurn(user, in: bot, reason: TurnWaitCopy.busy,
+                                   predecessor: promptCheck ? .independent : .message(prior.id)))
+    store.sendQueuedNextMessage()
+    #expect(posts.all.isEmpty)
+    #expect(store.turns.nextMessages.first?.bubble === user)
+    _ = available.swap(true)
+    if promptCheck {
+        try await waitUntil { store.turns.checkingPromptQueues.isEmpty }
+    } else {
+        await store.refreshHerdrHelpers(on: server.id)
+    }
+    try #require(store.turns.submittingDirectFollowUps.contains(user.id) || user.metadata[AppStore.herdrTaskIDKey] != nil)
+    await store.refreshHerdrHelpers(on: server.id)
+    await store.handle(.pathUp)
+    try await waitUntil { store.turns.nextMessages.isEmpty }
+    #expect(posts.all.count == 1)
+    let data = try #require(posts.all.first)
+    let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    #expect(body["text"] as? String == "kept")
+    #expect(body["client_message_id"] as? String == user.id.uuidString)
+    #expect(body["legacy_created_ms"] != nil)
+    #expect(bot.messages.compactMap { $0.deliveryReceipt?.taskID } == [41])
 }

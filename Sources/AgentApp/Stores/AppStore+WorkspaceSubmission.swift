@@ -140,11 +140,15 @@ extension AppStore {
         }
     }
 
-    func reconcileSubmissions() {
-        let pending = turns.nextMessages.filter { $0.bubble.metadata[Submission.reconnect] != nil }
-        guard !pending.isEmpty else { return }
+    func reconcileSubmissions(on server: HerdrServer? = nil) {
+        let pending = turns.nextMessages.filter { item in
+            guard item.bubble.metadata[Submission.reconnect] != nil else { return false }
+            guard let server else { return true }
+            return item.bubble.metadata[Submission.server] == server.id
+        }
+        guard !turns.nextMessages.isEmpty, server != nil || !pending.isEmpty else { return }
         for item in pending { item.bubble.metadata[Submission.problem] = nil }
-        sendQueuedNextMessage()
+        sendQueuedNextMessage(on: server)
     }
 
     func retrySubmission(_ user: ChatMessage) {
