@@ -2138,6 +2138,35 @@ impl Relay {
             .is_some_and(|up| matches!(&up.hold, UpstreamHold::Chrome(tool) if !tool.current()))
     }
 
+    // Reconnect and file preparation can yield after take_over. Linearize the actual
+    // write with handoff publication on every attempt, including notifications.
+    // Never hold the bot lock while connecting (which can acquire it again).
+    async fn forward(&mut self, mode: Option<Mode>, message: &Value) -> Result<bool, String> {
+        let tool = message["params"]["name"].as_str().unwrap_or_default();
+        let mutation = mode == Some(Mode::Box) && !is_tabs_list_call(tool, message);
+        let _held = if mutation {
+            let guard = self.boxes.start_lock(&self.bot).lock_owned().await;
+            if let Some(wait) = super::cleanup::handoff(&self.data, &self.bot)? {
+                return Err(waiting_for_person_error(&wait));
+            }
+            if crate::desktop::controlled(&self.key) {
+                return Err(PAUSED.into());
+            }
+            self.boxes.cancel_page_watch(&self.bot);
+            Some(guard)
+        } else {
+            None
+        };
+        let Some(up) = self.upstream.as_mut() else { return Ok(false) };
+        let write = send(&mut up.write, message);
+        // A stalled door must not block a handoff indefinitely.
+        Ok(if mutation {
+            matches!(timeout(REPLAY_WAIT, write).await, Ok(Ok(())))
+        } else {
+            write.await.is_ok()
+        })
+    }
+
     /// Handles one line from the agent; false ends the session. Only a single JSON object is
     /// relayed, and it goes out re-serialized, so the box sees exactly what was checked here.
     async fn from_client(&mut self, line: &[u8], box_lines: &mut mpsc::Receiver<(u64, Line)>) -> bool {
@@ -2280,12 +2309,8 @@ impl Relay {
                     ))
                     .await;
             }
-            // Any subsequent normal browser action from the bot automatically cancels an active watch
-            // so stale watches never fire later (read-only browser_tabs(list) preserves the watch).
-            if mode == Mode::Box && !is_tabs_list_call(&tool, &message) {
-                self.boxes.cancel_page_watch(&self.bot);
-            }
             if mode == Mode::Box && tool == STAGE_FILE {
+                self.boxes.cancel_page_watch(&self.bot);
                 let reply = match self.stage_workspace_file(&message).await {
                     Ok(staged) => {
                         self.boxes.touch(&self.bot);
@@ -2331,9 +2356,6 @@ impl Relay {
             };
             if held {
                 return true; // Nobody would hear why it was refused: dropped.
-            }
-            if mode == Mode::Box && !is_tabs_list_call(tool, &message) {
-                self.boxes.cancel_page_watch(&self.bot);
             }
             if mode == Mode::Box
                 && tool == FILE_UPLOAD
@@ -2383,8 +2405,7 @@ impl Relay {
         }
         let Some(id) = id else {
             // A notification: only a live box connection has any use for it.
-            if let Some(up) = self.upstream.as_mut()
-                && send(&mut up.write, &message).await.is_err()
+            if self.upstream.is_some() && matches!(self.forward(mode, &message).await, Ok(false))
             {
                 return self.drop_upstream(STOPPED, None).await;
             }
@@ -2401,9 +2422,12 @@ impl Relay {
                 why = could_not_start(failed);
                 break;
             }
-            let Some(up) = self.upstream.as_mut() else { break };
-            if send(&mut up.write, &message).await.is_ok() {
-                up.last_call = Instant::now();
+            let sent = match self.forward(mode, &message).await {
+                Err(why) => return self.to_client(&tool_error(&id, &why)).await,
+                Ok(sent) => sent,
+            };
+            if sent {
+                self.upstream.as_mut().unwrap().last_call = Instant::now();
                 self.pending.insert(id.to_string(), Pending { held_tabs, id: id.clone(), method: method.clone() });
                 if method == "tools/call" {
                     self.boxes.touch(&self.bot);

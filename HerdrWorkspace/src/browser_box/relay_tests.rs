@@ -2976,6 +2976,33 @@ async fn operator_handoff_survives_idle_sweep_and_new_mission_and_reports_chrome
 }
 
 #[tokio::test]
+async fn handoff_published_during_dispatch_blocks_a_warm_mutation() {
+    let bot = "relay-hand-race";
+    let r = rig(bot).await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "warm")).await;
+    assert_eq!(text_of(&c.recv().await), "warm");
+    let before = r.seen();
+    let reads = r.mode_reads();
+    let guards = r.boxes.lock_lifecycle_and_bot(&r.data(), bot).await.unwrap();
+    c.send(call(3, "browser_click", "late")).await;
+    // The warm relay can read the original empty hold, but cannot write yet.
+    assert!(timeout(Duration::from_millis(150), c.recv()).await.is_err());
+    assert!(r.mode_reads() > reads);
+    let (_, secrets) = r.boxes.running(bot).unwrap();
+    cleanup::hold(&r.data(), bot, &crate::browser_box::WaitingForPerson {
+        since_ms: crate::history::now(), handback_seq: 0, reason: None,
+        tab_index: None, door_digest: secrets.digest(),
+    }).unwrap();
+    drop(guards);
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("waiting on the person"));
+    assert_eq!(r.seen(), before);
+}
+
+#[tokio::test]
 async fn handoff_releases_both_locks_before_the_watch_probe() {
     let bot = "relay-hand-probe";
     let r = rig(bot).await;

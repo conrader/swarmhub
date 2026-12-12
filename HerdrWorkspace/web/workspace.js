@@ -67,8 +67,13 @@ function saveTabDraft(kind, key, value) {
   const shelf = tabDraftShelf();
   const slot = kind + ":" + key;
   shelf.delete(slot);
-  if (value && value.text.length <= 32 * 1024) shelf.set(slot, value);
-  while (shelf.size > 24) shelf.delete(shelf.keys().next().value);
+  // An unresolved server write must survive draft churn and JSON escaping.
+  if (value && (kind === "submission" || value.text.length <= 32 * 1024)) shelf.set(slot, value);
+  while (shelf.size > 24) {
+    const oldest = [...shelf.keys()].find(key => !key.startsWith("submission:"));
+    if (!oldest) break;
+    shelf.delete(oldest);
+  }
   try { sessionStorage.setItem(tabDraftKey, JSON.stringify([...shelf])); }
   catch { /* The current page keeps drafts even if tab storage is unavailable. */ }
 }
@@ -151,6 +156,8 @@ async function api(path, body, raw = false) {
   if (!response.ok || !data) {
     const error = new Error(data?.error || `The workspace returned HTTP ${response.status}.`);
     error.status = response.status;
+    error.rejected = data?.outcome === "not_sent" ||
+      (!data?.outcome && [400, 404, 409, 413, 415, 422].includes(response.status));
     throw error;
   }
   return data;
@@ -2167,13 +2174,19 @@ async function submitDirect(bot, key, slot, task, reply_to, files = []) {
   const path = bot ? botMessages(bot) : `/api/agents/${key}/messages`;
   const message = {text:task.trim() ? task : "Read the attached files.", reply_to};
   if (!bot) message.expected_core = app.core;
-  let submission;
+  let submission, prior;
   if (bot || app.asyncIngest) {
     const parts = [task, reply_to, files.map(f => [f.name, f.size, f.lastModified])];
     if (files.length) parts.push(fileDraft(slot).selection);
     const signature = JSON.stringify(parts);
-    const prior = readTabDraft("submission", slot);
-    submission = prior?.text === signature && prior.bot === bot?.id ? prior : {
+    prior = readTabDraft("submission", slot);
+    const retry = prior?.text === signature && prior.bot === bot?.id;
+    // Reselecting a file after reload also changes the signature. A failed
+    // receipt lookup cannot tell us whether the original upload committed.
+    if (prior && !retry && !confirm("The previous message may already be queued. Send this as a new task anyway? This could run both tasks.")) {
+      throw new Error("Kept the previous submission. Check its receipt before sending a new task.");
+    }
+    submission = retry ? prior : {
       text:signature, task, bot:bot?.id, template:bot?.template, model:bot?.model,
       id:randomID()
     };
@@ -2186,12 +2199,21 @@ async function submitDirect(bot, key, slot, task, reply_to, files = []) {
   }
   const token = app.token;
   let receipt;
-  if (files.length) {
-    const upload = new FormData();
-    upload.append("message", JSON.stringify(message));
-    for (const file of files) upload.append("file", file);
-    receipt = await api(path + "/with-files", upload);
-  } else receipt = await api(path, message);
+  try {
+    if (files.length) {
+      const upload = new FormData();
+      upload.append("message", JSON.stringify(message));
+      for (const file of files) upload.append("file", file);
+      receipt = await api(path + "/with-files", upload);
+    } else receipt = await api(path, message);
+  } catch (error) {
+    // Rejecting a retry does not settle a previous ambiguous attempt.
+    if (error.rejected && submission && submission !== prior && token === app.token &&
+        readTabDraft("submission", slot) === submission) {
+      saveTabDraft("submission", slot, null);
+    }
+    throw error;
+  }
   if (token !== app.token || !app.authorized) throw new Error("The workspace connection changed.");
   if (bot) rememberReceipt(bot, receipt, submission);
   saveTabDraft("submission", slot, null);

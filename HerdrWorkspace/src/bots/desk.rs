@@ -1681,7 +1681,9 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         match crate::stage_message(w, &agent, &hello.core.id, &item.prompt, &files).await {
             Ok(prompt) if crate::core::validate_task(&prompt).is_ok() => Some(prompt),
             Ok(_) => return fail("The message with its attachment paths is too long."),
-            Err(_) => return waiting("Waiting to stage attachments on the bot session."),
+            // Core may already have stored a partial upload. Keep the effects fence
+            // and finish this item so a permanent refusal cannot starve the FIFO.
+            Err(_) => return fail("Attachment staging failed. The task was not sent. Check the files and resend."),
         }
     } else { None };
     if let Some(request) = &durable {
@@ -4761,6 +4763,16 @@ Started the background server.\n\
         killed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         send_calls: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     ) -> tokio::task::JoinHandle<()> {
+        mock_core_with_start_gate(socket, terminals, killed, send_calls, None)
+    }
+
+    fn mock_core_with_start_gate(
+        socket: std::path::PathBuf,
+        terminals: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        killed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        send_calls: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        start_gate: Option<std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
+    ) -> tokio::task::JoinHandle<()> {
         use tokio::{
             io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
             net::UnixListener,
@@ -4770,6 +4782,7 @@ Started the background server.\n\
             while let Ok((stream, _)) = listener.accept().await {
                 let terminals = terminals.clone();
                 let killed = killed.clone();
+                let start_gate = start_gate.clone();
                 let send_calls = send_calls.clone();
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
@@ -4786,7 +4799,7 @@ Started the background server.\n\
                                 "methods": [
                                     "templates.list", "terminal.get", "terminal.list",
                                     "terminal.run", "terminal.read", "terminal.send",
-                                    "terminal.interrupt", "terminal.kill", "terminal.keys"
+                                    "terminal.interrupt", "terminal.kill", "terminal.keys", "terminal.put"
                                 ]
                             }),
                             "terminal.list" => {
@@ -4825,6 +4838,17 @@ Started the background server.\n\
                                 let text = list.first().and_then(|t|t["test_screen"].as_str()).unwrap_or(">\n");
                                 serde_json::json!({"text": text, "complete": true})
                             }
+                            "terminal.run" => {
+                                if let Some(gate) = &start_gate {
+                                    gate.0.notify_one();
+                                    gate.1.notified().await;
+                                }
+                                let resp = serde_json::json!({"jsonrpc":"2.0","id":id,
+                                    "error":{"message":"Start refused","data":{"kind":"status_mismatch"}}});
+                                writer.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                                continue;
+                            }
+                            "terminal.put" => serde_json::json!({"bytes":0,"path":""}),
                             "terminal.send" => {
                                 let refused = terminals.lock().unwrap().iter().any(|t| t["test_refuse_send"] == true);
                                 if refused {
@@ -5300,6 +5324,55 @@ Started the background server.\n\
             "aborted recovery must not consume recovery budget"
         );
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bot_messages_failed_staging_unblocks_fifo_and_absent_start_fences_cancel() {
+        use std::sync::{Arc, Mutex};
+        use crate::{bot_messages, history::History};
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let launch = testing::session(&history, "Alpha", "t1");
+        let bot = testing::bot(&history, "Alpha");
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address":"t1","created_ms":42,"name":bot.agent_name,"state":"live","template":"codex",
+            "status":{"state":"idle"},"labels":{"swarmhub.workspace":"agent","swarmhub.launch":launch}
+        })]));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("stage.sock");
+        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let server = mock_core_with_start_gate(socket.clone(), terminals.clone(), Arc::default(), sends.clone(), Some(gate.clone()));
+        let w = test_workspace(&history, socket);
+        let submit = |id: &str, files: &[crate::groups::Upload]| bot_messages::admit(
+            &history, &bot.id, serde_json::from_value(serde_json::json!({
+                "text":id,"client_message_id":id,"requested_template":"codex"
+            })).unwrap(), files).unwrap();
+        let first = submit("file", &[crate::groups::Upload { name:"sample.txt".into(), data:"abc".into() }]);
+        let second = submit("next", &[]);
+        let head = || History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+        assert!(deliver_person(&w, &head()).await);
+        assert!(sends.lock().unwrap().is_empty());
+        assert_eq!(history.db().unwrap().query_row(
+            "SELECT count(*) FROM person_pending p JOIN journal j ON j.id=p.task
+             WHERE p.task=?1 AND p.state='failed' AND p.effects_started=1
+               AND j.state='not_sent' AND j.detail LIKE 'Attachment staging failed%'",
+            [first], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(head().task, second);
+        assert!(deliver_person(&w, &head()).await);
+        assert_eq!(sends.lock().unwrap().len(), 1);
+
+        terminals.lock().unwrap().clear();
+        let third = submit("start", &[]);
+        let item = head();
+        assert_eq!(item.task, third);
+        let cancel_during_start = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.0.notified()).await.unwrap();
+            assert!(!bot_messages::cancel_pending(&history, &bot.id, third).unwrap());
+            gate.1.notify_one();
+        };
+        let (delivered, ()) = tokio::join!(deliver_person(&w, &item), cancel_during_start);
+        assert!(!delivered);
+        assert_eq!(head().task, third);
         server.abort();
     }
 

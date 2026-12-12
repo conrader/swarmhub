@@ -136,6 +136,7 @@ impl Request {
             CompletionLaunch::Unmapped => Err(hold("Waiting for a unique bot session.")),
             CompletionLaunch::Absent => {
                 let bot = self.current(w, task)?;
+                self.begin_effects(w, task)?;
                 start_configured(w, &bot, None, true)
                     .await
                     .map_err(|e| hold(&format!("Waiting to start the bot. {e}")))
