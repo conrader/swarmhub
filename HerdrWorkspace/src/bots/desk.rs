@@ -78,7 +78,8 @@ impl BusyGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(busy_key.clone());
-        free.then_some(Self(busy_key))
+        // Eager construction would drop a losing guard and release the current owner.
+        free.then(|| Self(busy_key))
     }
 }
 
@@ -3220,6 +3221,17 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_acquisition_does_not_release_the_busy_bot() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = (dir.path().to_owned(), "busy".to_owned());
+        let owner = super::BusyGuard::acquire(key.clone()).unwrap();
+        assert!(super::BusyGuard::acquire(key.clone()).is_none());
+        assert!(super::BusyGuard::acquire(key.clone()).is_none());
+        drop(owner);
+        assert!(super::BusyGuard::acquire(key).is_some());
+    }
+
     use super::*;
     use crate::bots::{Settings, plans::When, testing};
 
