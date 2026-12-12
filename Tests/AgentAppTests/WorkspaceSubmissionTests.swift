@@ -291,3 +291,77 @@ func workspaceSubmissionUpgradesWaitingHeadWithoutAnotherSend(promptCheck: Bool)
     #expect(body["legacy_created_ms"] != nil)
     #expect(bot.messages.compactMap { $0.deliveryReceipt?.taskID } == [41])
 }
+
+@Test @MainActor func workspaceSubmissionRejectsReplacementEndpoint() async throws {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Fixture", backend: .herdr)
+    let user = ChatMessage(role: .user, content: "private")
+    store.bots = [bot]
+    bot.messages = [user]
+    let http = MockHTTPProtocol.serve { _ in (404, [:]) }
+    var server = HerdrServer(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: "http://original")
+    store.saveHerdrServer(server, token: "fixture")
+    store.herdrClientSetup = { $0.session = http.session }
+    store.pinSubmission(user, bot: bot)
+    user.metadata[AppStore.Submission.attempted] = "1"
+    try #require(store.waitForTurn(user, in: bot, reason: "waiting", predecessor: .independent))
+    server.address = "http://\(http.host)"
+    store.saveHerdrServer(server, token: "fixture")
+    store.sendQueuedNextMessage()
+    try await waitUntil { user.metadata[AppStore.Submission.problem] != nil }
+    let row = ChatMessage(role: .assistant, content: "", metadata: [TurnKey.forUser: user.id.uuidString], turnState: .incomplete)
+    let turn = HerdrClient.Turn(core: "", address: "", createdMs: 0, after: 40, launched: false, personQueued: true, taskID: 41)
+    var receipt = HerdrDeliveryReceipt(server: server.id, turn: turn, text: user.content)
+    receipt.botID = bot.id
+    row.deliveryReceipt = receipt
+    bot.messages.append(row)
+    #expect(!store.canRecoverSavedReply(row, in: bot))
+    store.cancelSubmission(user)
+    try await waitUntil { store.errorMessage != nil }
+    #expect(MockHTTPProtocol.recorded(http.host).isEmpty)
+    server.kind = .ssh
+    server.sshHost = "one"
+    store.saveHerdrServers([server])
+    let another = ChatMessage(role: .user, content: "private")
+    store.pinSubmission(another, bot: bot)
+    server.sshHost = "two"
+    #expect(!store.matchesSubmission(another, server: server))
+}
+
+@Test @MainActor func workspaceSubmissionAbandonsUnverifiedLegacyAndKeepsHistoricalQuote() async throws {
+    let defaults = isolatedDefaults()
+    let bot = Bot(name: "Fixture", backend: .herdr)
+    let id = bot.id.uuidString.lowercased()
+    let posts = AwaitableLog<Data>()
+    let http = MockHTTPProtocol.serve { request in
+        if request.url?.path == "/api/bots/\(id)/messages", let data = request.bodyData {
+            posts.append(data)
+            if posts.all.count == 1 { return (409, ["error":"Cannot verify"]) }
+            return (202, ["queued":true, "task_id":41])
+        }
+        return (404, [:])
+    }
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
+    let server = HerdrServer(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: "http://\(http.host)")
+    store.saveHerdrServer(server, token: "fixture")
+    store.herdrClientSetup = { $0.session = http.session }
+    store.bots = [bot]
+    store.botQueueCores[server] = "new"
+    defaults.set([id], forKey: "herdrTeamMembers.\(server.id)")
+    let old = ChatMessage(role: .assistant, content: "historical", metadata: ["herdrJournal":"\(server.id):45"])
+    let user = ChatMessage(role: .user, content: "legacy", metadata: [
+        AppStore.Submission.reconcileOnly:"1", AppStore.Submission.attempted:"1"
+    ])
+    bot.messages = [old, user]
+    try #require(store.waitForTurn(user, in: bot, reason: "waiting", predecessor: .independent))
+    try #require(store.send(text: "next", bot: bot, conversation: bot, replyToID: old.id))
+    try await waitUntil { user.metadata[AppStore.Submission.problem] != nil }
+    #expect(posts.all.count == 1)
+    store.abandonSubmission(user)
+    try await waitUntil { posts.all.count == 2 && store.turns.nextMessages.isEmpty }
+    #expect(bot.messages.contains { $0.content == AppStore.Submission.abandoned })
+    let bodies = try posts.all.map { try #require(JSONSerialization.jsonObject(with: $0) as? [String: Any]) }
+    #expect(bodies[0]["reconcile_only"] as? Bool == true)
+    #expect(bodies[1]["reply_to"] == nil)
+    #expect(bodies[1]["text"] as? String == "In reply to “historical”\nnext")
+}

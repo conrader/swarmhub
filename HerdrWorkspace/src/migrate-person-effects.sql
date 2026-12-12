@@ -1,0 +1,4 @@
+BEGIN IMMEDIATE;
+ALTER TABLE person_pending ADD COLUMN effects_started INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 151;
+COMMIT;

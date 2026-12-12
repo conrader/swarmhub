@@ -100,6 +100,8 @@ extension AppStore {
     func canRecoverSavedReply(_ row: ChatMessage, in bot: Bot) -> Bool {
         guard let receipt = row.deliveryReceipt, bot.backend == .herdr, !bot.isReadOnlyArchive,
               receipt.server == herdrServer(for: bot).id, !row.isStreaming else { return false }
+        if receipt.botID != nil, let user = trigger(of: row, in: bot), user.metadata[Submission.server] != nil,
+           !matchesSubmission(user, server: herdrServer(for: bot)) { return false }
         return row.stopUnconfirmed || (row.turnState == .incomplete && row.metadata[TurnKey.why] != "error")
     }
 

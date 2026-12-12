@@ -41,11 +41,11 @@ extension AppStore {
     /// Writes one entry's state; false (and the reason shown) when the ledger refused it. A window that does not save keeps
     /// the queue in memory only.
     @discardableResult func recordNextMessage(_ next: QueuedNextMessage, _ state: NextMessageRecord.State,
-                                              foldedBaseText: String? = nil, foldedHeldIDs: [UUID]? = nil) -> Bool {
+                                              foldedBaseText: String? = nil, foldedHeldIDs: [UUID]? = nil, returnWarning: String? = nil) -> Bool {
         guard persistenceEnabled else { return true }
         do {
             try journal().put(NextMessageRecord(id: next.id, anchorID: next.anchorID, kind: next.kind,
-                                                text: next.bubble.content, state: state, predecessor: next.predecessor,
+                                                text: next.bubble.content, state: state, predecessor: next.predecessor, returnWarning: returnWarning,
                                                 foldedBaseText: foldedBaseText, foldedHeldIDs: foldedHeldIDs),
                               kind: Self.nextMessageKind, id: next.id.uuidString)
             return true
@@ -353,7 +353,11 @@ extension AppStore {
             // in endWait. Submitting/uncertain recovery never returns an approval, and a
             // post-dispatch wait or a stale cancel cannot unlock a later approval of the card.
             let bubble = next.bubble
-            if bubble.isDraftSend, bubble.metadata[TurnWaitCopy.initialDraftClaim] == next.id.uuidString,
+            if warning == Submission.abandoned {
+                bubble.metadata[Submission.problem] = nil
+                bubble.metadata[Submission.reconnect] = nil
+                bubble.metadata[SteerKey.steer] = "draftReturned"
+            } else if bubble.isDraftSend, bubble.metadata[TurnWaitCopy.initialDraftClaim] == next.id.uuidString,
                !turns.inFlightSteers.contains(bubble.id),
                !next.conversation.messages.contains(where: { $0.role == .assistant && $0.metadata[TurnKey.forUser] == bubble.id.uuidString }),
                let key = bubble.metadata[ChoiceReply.cardKey],

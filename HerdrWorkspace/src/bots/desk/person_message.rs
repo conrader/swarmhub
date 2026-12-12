@@ -110,6 +110,14 @@ impl Request {
         Ok(actual.as_deref() == (model != "@provider-default").then_some(model))
     }
 
+    pub(super) fn begin_effects(&self, w: &Workspace, task: i64) -> Result<(), Hold> {
+        if crate::bot_messages::begin_effects(&w.history, task).unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(hold("Waiting for the queue."))
+        }
+    }
+
     pub(super) async fn resolve(
         &self,
         w: &Workspace,
@@ -179,6 +187,7 @@ impl Request {
                     ));
                 }
                 self.current(w, task)?;
+                self.begin_effects(w, task)?;
                 w.core
                     .end(live)
                     .await

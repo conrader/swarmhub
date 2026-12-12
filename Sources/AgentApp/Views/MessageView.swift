@@ -219,6 +219,10 @@ struct MessageRowView: View, @MainActor Equatable {
                     Text("Draft on this Mac · workspace acceptance unconfirmed. " + problem)
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Check or retry") { storeRef?.store.retrySubmission(message) }
+                    if message.metadata[AppStore.Submission.attempted] != nil {
+                        Text("This may already have run. Sending again could duplicate it.").font(.caption)
+                        Button("Stop checking and continue queue") { storeRef?.store.abandonSubmission(message) }
+                    }
                 }
                 if let delivery = HerdrMessageDelivery(message) {
                     if delivery == .queued, message.metadata[AppStore.Submission.server] != nil {

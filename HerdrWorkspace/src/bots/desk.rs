@@ -1670,10 +1670,13 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     if crate::bot_agent_settings::delivery(w, &agent, Some(&hello.core.id), item.bot.as_deref()).is_err() {
         return waiting("Waiting for the bot’s reviewed session.");
     }
-    let staged = if durable.is_some() {
+    let staged = if let Some(request) = &durable {
         let Ok(files) = person_message::files(w, item.task) else { return waiting("Waiting to read attachments."); };
         if !files.is_empty() && !hello.supports("terminal.put") {
             return waiting("Waiting for attachment support on this Core.");
+        }
+        if !files.is_empty() && request.begin_effects(w, item.task).is_err() {
+            return waiting("Waiting for the queue.");
         }
         match crate::stage_message(w, &agent, &hello.core.id, &item.prompt, &files).await {
             Ok(prompt) if crate::core::validate_task(&prompt).is_ok() => Some(prompt),
@@ -5344,6 +5347,8 @@ Started the background server.\n\
         crate::history::publish_reply_on(&history.db().unwrap(),&key,"test","Finished.",None).unwrap();
         assert!(!deliver_person(&w,&original).await);
         assert_eq!(*killed.lock().unwrap(),vec!["t1"]);
+        // The replacement is still pending, but retiring t1 already committed the switch.
+        assert!(!crate::bot_messages::cancel_pending(&history, &bot.id, first).unwrap());
         let replacement = testing::session(&history,"Alpha","t2");
         terminals.lock().unwrap().push(serde_json::json!({
             "address":"t2","created_ms":42,"name":bot.agent_name,"state":"live","template":"codex",

@@ -28,6 +28,9 @@ const slotFor = (bot, core, key) => JSON.stringify(bot ? ["bot", bot.id] : [core
 const draftKey = () => slotFor(botTarget(), app.historyCore, app.selected);
 const canCompose = () => Boolean(botTarget()) || live(active());
 const replyDraft = () => app.replyDrafts.get(draftKey());
+// Even two File objects with identical metadata may contain different bytes.
+// Persist the selection identity with the file references across tab reloads.
+const randomID = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
 const emptyFileDraft = {files:[],missing:[]};
 const fileDraft = (key = draftKey()) => app.directFiles.get(key) || emptyFileDraft;
 const live = (agent) => agent?.state === "live" && !agent.reason;
@@ -83,12 +86,28 @@ function clearTabDrafts() {
   try { sessionStorage.removeItem(tabDraftKey); } catch { /* Storage may be blocked. */ }
 }
 
+// Move only the selected session's draft when it maps to this bot. A
+// competing draft stays in its own slot until the bot composer is cleared.
+function directDraft(slot, core, key) {
+  const saved = readTabDraft("direct", slot);
+  const legacy = slotFor(null, core, key);
+  if (saved || !key || !core || slot === legacy || app.drafts.get(slot) ||
+      app.replyDrafts.has(slot) || app.directFiles.has(slot) || readTabDraft("submission", slot)) return saved;
+  const old = readTabDraft("direct", legacy);
+  if (!old || readTabDraft("submission", legacy)) return saved;
+  const moved = {...old, reply:old.reply && {...old.reply, core:old.reply.core || core}};
+  tabDraftShelf().delete("direct:" + legacy);
+  app.drafts.delete(slot);
+  saveTabDraft("direct", slot, moved);
+  return moved;
+}
+
 function saveDirectDraft(key) {
   const text = app.drafts.get(key) || "";
   const reply = app.replyDrafts.get(key);
   const draft = fileDraft(key);
   const files = [...draft.missing, ...draft.files.map((file) => file.name)];
-  saveTabDraft("direct", key, text || reply || files.length ? { text, reply, files } : null);
+  saveTabDraft("direct", key, text || reply || files.length ? { text, reply, files, selection:draft.selection } : null);
 }
 function instructionMessage(task, instructions) {
   if (!instructions) return task;
@@ -580,7 +599,7 @@ $("handoff-form").addEventListener("submit", (event) => {
     field.focus();
     return;
   }
-  const savedDraft = readTabDraft("direct", key);
+  const savedDraft = directDraft(key, app.core, selected);
   if (savedDraft?.reply) {
     show("handoff-error", "That agent has a reply draft. Finish or clear it before handing off a new task.");
     return;
@@ -880,12 +899,12 @@ function select(key, core = app.core, profile = null, keepSession = false) {
     app.outputReady = false;
     $("queued-tasks").hidden = true;
     const slot = draftKey();
-    const saved = key || botTarget() ? readTabDraft("direct", slot) : null;
+    const saved = key || botTarget() ? directDraft(slot, core, key) : null;
     $("task").value = app.drafts.get(slot) ?? saved?.text ?? "";
     if (key || botTarget()) {
       app.drafts.set(slot, $("task").value);
       if (saved?.reply && !app.replyDrafts.has(slot)) app.replyDrafts.set(slot, saved.reply);
-      if (Array.isArray(saved?.files) && !app.directFiles.has(slot)) app.directFiles.set(slot,{files:[],missing:saved.files});
+      if (Array.isArray(saved?.files) && !app.directFiles.has(slot)) app.directFiles.set(slot,{files:[],missing:saved.files,selection:saved.selection});
     }
     $("output").textContent = "Waiting for output…";
     show("composer-error", "");
@@ -2003,7 +2022,7 @@ function queueDirectFiles(files, onError) {
     const index = missing.indexOf(file.name);
     if (index >= 0) missing.splice(index,1);
   }
-  app.directFiles.set(key,{files:next,missing});
+  app.directFiles.set(key,{files:next,missing,selection:randomID()});
   saveDirectDraft(key);
   show("composer-error", "");
   renderState();
@@ -2035,7 +2054,7 @@ function renderDirectFiles(draft) {
     remove.disabled = app.busy;
     remove.addEventListener("click", () => {
       if (app.busy || key !== draftKey()) return;
-      app.directFiles.set(key,{...draft,files:draft.files.filter((_,i) => i !== index)});
+      app.directFiles.set(key,{...draft,selection:randomID(),files:draft.files.filter((_,i) => i !== index)});
       saveDirectDraft(key);
       show("composer-error","");
       renderState();
@@ -2049,7 +2068,7 @@ function renderDirectFiles(draft) {
 $("direct-ignore-missing").addEventListener("click", () => {
   if ($("direct-ignore-missing").disabled) return;
   const key = draftKey();
-  app.directFiles.set(key,{...fileDraft(key),missing:[]});
+  app.directFiles.set(key,{...fileDraft(key),selection:randomID(),missing:[]});
   saveDirectDraft(key);
   renderState();
   if (!$("task").disabled) $("task").focus();
@@ -2150,11 +2169,13 @@ async function submitDirect(bot, key, slot, task, reply_to, files = []) {
   if (!bot) message.expected_core = app.core;
   let submission;
   if (bot || app.asyncIngest) {
-    const signature = JSON.stringify([task, reply_to, files.map(f => [f.name, f.size, f.lastModified])]);
+    const parts = [task, reply_to, files.map(f => [f.name, f.size, f.lastModified])];
+    if (files.length) parts.push(fileDraft(slot).selection);
+    const signature = JSON.stringify(parts);
     const prior = readTabDraft("submission", slot);
     submission = prior?.text === signature && prior.bot === bot?.id ? prior : {
       text:signature, task, bot:bot?.id, template:bot?.template, model:bot?.model,
-      id:Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("")
+      id:randomID()
     };
     message.client_message_id = submission.id;
     if (bot) {
@@ -2192,10 +2213,14 @@ async function refreshBotReceipts() {
       if (result?.task_id && current() && !app.busy && readTabDraft("submission", slot) === prior) {
         rememberReceipt(bot, result, prior);
         saveTabDraft("submission", slot, null);
-        const [text, quote, names] = JSON.parse(prior.text);
+        const [text, quote, names, selection] = JSON.parse(prior.text);
         const draft = fileDraft();
-        if (draft === originalDraft && $("task").value === text && replyDraft()?.id === quote?.id &&
-            JSON.stringify([...draft.missing, ...draft.files.map(f => f.name)]) === JSON.stringify(names.map(f => f[0]))) {
+        const sameFiles = names.length === 0 ? !draft.files.length && !draft.missing.length :
+          selection && selection === draft.selection && (draft.missing.length
+            ? !draft.files.length && JSON.stringify(draft.missing) === JSON.stringify(names.map(f => f[0]))
+            : JSON.stringify(draft.files.map(f => [f.name, f.size, f.lastModified])) === JSON.stringify(names));
+        if (draft === originalDraft && sameFiles && $("task").value === text && replyDraft()?.id === quote?.id &&
+            (!quote || (replyDraft()?.core || app.historyCore) === quote.core)) {
           clearDirect(slot);
           renderState();
         }

@@ -1702,6 +1702,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-person-queue-triage.sql"),
         include_str!("migrate-bot-person-messages.sql"),
         include_str!("migrate-browser-box-handoff.sql"),
+        include_str!("migrate-person-effects.sql"),
     ]
 }
 
@@ -1893,7 +1894,7 @@ pub(crate) fn migrate(
             } else {
                 db.execute_batch(script)?;
             }
-        } else if matches!(target, 139 | 140 | 148 | 149) {
+        } else if matches!(target, 139 | 140 | 148 | 149 | 151) {
             // A historical migration may be replayed and reset user_version while keeping newer columns.
             let mut sql = String::new();
             for line in script.lines() {
@@ -2573,14 +2574,14 @@ mod tests {
 
     #[test]
     fn migrations_preserve_queue_and_browser_handoff() -> rusqlite::Result<()> {
-        for start in [0, 148] {
+        for start in [0, 148, 150] {
             let db = Connection::open_in_memory()?;
             for script in migrations().iter().take(start) {
                 db.execute_batch(script)?;
             }
             let version = || db.query_row("PRAGMA user_version", [], |row| row.get::<_, usize>(0));
             assert_eq!(version()?, start);
-            if start == 148 {
+            if start >= 148 {
                 db.execute_batch(
                     "INSERT INTO journal (id,core_id,address,created_ms,agent,kind,state,text,at_ms)
                          VALUES (1,'core','t1',100,'bot','task','sent','legacy',100);
@@ -2591,9 +2592,9 @@ mod tests {
             }
             migrate(&db, None).unwrap();
             assert_eq!(version()?, latest_version());
-            if start == 148 {
+            if start >= 148 {
                 assert_eq!(db.query_row(
-                    "SELECT prompt FROM person_pending WHERE task=1 AND bot_message=0 AND client_id IS NULL",
+                    "SELECT prompt FROM person_pending WHERE task=1 AND bot_message=0 AND effects_started=0 AND client_id IS NULL",
                     [], |row| row.get::<_, String>(0),
                 )?, "legacy");
                 db.execute_batch(
@@ -2611,7 +2612,7 @@ mod tests {
                  WHERE p.prompt='legacy' AND k.client_id='client' AND h.handback_seq=7 AND h.door_digest=x'AB'",
                 [], |row| row.get(0),
             )?;
-            assert_eq!(preserved, usize::from(start == 148));
+            assert_eq!(preserved, usize::from(start >= 148));
         }
         Ok(())
     }

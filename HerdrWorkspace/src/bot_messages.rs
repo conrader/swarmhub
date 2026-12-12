@@ -235,13 +235,6 @@ pub(crate) fn admit(
     }
     let mut prompt = crate::runtime_task(&body.text, body.turn_reference.as_deref())?;
     let quote = if let Some(target) = body.reply_to {
-        if body
-            .expected_core
-            .as_ref()
-            .is_some_and(|core| core != &target.core)
-        {
-            return Err(ApiError::NotFound);
-        }
         let address = tx.query_row(
             "SELECT r.address,r.created_ms FROM journal r JOIN journal l ON l.launch_key=r.reply_for
              WHERE r.id=?1 AND r.core_id=?2 AND l.core_id=r.core_id AND l.address=r.address AND l.created_ms=r.created_ms
@@ -304,13 +297,24 @@ pub(crate) fn admit(
 #[serde(deny_unknown_fields)]
 struct Cancel {}
 
-fn cancel_pending(history: &History, bot: &str, task: i64) -> Result<bool, StoreError> {
+// Compete with cancellation in one SQLite write. Once Core may have seen a
+// file or session change, never promise cancellation, even after restart.
+// Keep the row pending and dispatch_ms untouched until prompt delivery.
+pub(crate) fn begin_effects(history: &History, task: i64) -> Result<bool, StoreError> {
+    Ok(history.db()?.execute(
+        "UPDATE person_pending SET effects_started=1
+         WHERE task=?1 AND bot_message=1 AND state='pending'",
+        [task],
+    )? == 1)
+}
+
+pub(crate) fn cancel_pending(history: &History, bot: &str, task: i64) -> Result<bool, StoreError> {
     let mut db = history.db()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let changed = tx.execute(
         "UPDATE person_pending SET state='cancelled',finished_ms=?3,prompt='',
              client_id=coalesce(client_id,(SELECT client_message_id FROM journal WHERE id=?2))
-         WHERE bot=?1 AND task=?2 AND state='pending'",
+         WHERE bot=?1 AND task=?2 AND state='pending' AND effects_started=0",
         params![bot.to_ascii_lowercase(), task, history::now()],
     )?;
     if changed == 1 {
@@ -466,6 +470,26 @@ mod tests {
             }
             assert!(cancel_pending(&history, "alpha-id", task).unwrap());
         }
+    }
+
+    #[test]
+    fn cancellation_and_pre_write_effects_exclude_each_other_across_restart() {
+        let (dir, history) = journal(&["Alpha"]);
+        let first = admit(&history, "alpha-id", body("cancel"), &[]).unwrap();
+        assert!(cancel_pending(&history, "alpha-id", first).unwrap());
+        assert!(!begin_effects(&history, first).unwrap());
+
+        let task = admit(&history, "alpha-id", body("stage"), &[]).unwrap();
+        assert!(begin_effects(&history, task).unwrap());
+        assert!(!cancel_pending(&history, "alpha-id", task).unwrap());
+        drop(history);
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        assert!(!cancel_pending(&history, "alpha-id", task).unwrap());
+        assert!(begin_effects(&history, task).unwrap());
+        let mut db = history.db().unwrap();
+        let head = History::pending_person_messages(&db).unwrap().remove(0);
+        assert_eq!(head.task, task);
+        assert!(History::claim_person_burst(&mut db, &head, false).unwrap().is_some());
     }
 
     #[test]
@@ -632,6 +656,16 @@ fn bot_thread_follows_replacement_without_pinning_the_quoted_core() {
     assert_eq!(page["items"][0]["id"], task);
     assert_eq!(page["items"][0]["thread_session"]["address"], "t1");
     assert_eq!(page["items"][1]["reply_to_id"], task);
+    drop(db);
+    let pinned = |source| serde_json::from_value(json!({
+        "text":"pinned","client_message_id":"cross-core","expected_core":"replacement",
+        "reply_to":{"core":source,"id":root}
+    })).unwrap();
+    assert!(matches!(admit(&history, "alpha-id", pinned("replacement"), &[]), Err(ApiError::NotFound)));
+    let second = admit(&history, "alpha-id", pinned("core"), &[]).unwrap();
+    let destination: String = history.db().unwrap().query_row(
+        "SELECT core_id FROM person_pending WHERE task=?1", [second], |r| r.get(0)).unwrap();
+    assert_eq!(destination, "replacement");
 }
 
 /// Only the roster and Core are simulated. The browser uploads to the actual HTTP

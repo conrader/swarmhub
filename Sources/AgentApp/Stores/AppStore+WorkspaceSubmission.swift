@@ -5,6 +5,8 @@ extension AppStore {
         static let journalCore = "herdrJournalCore"
         static let replyCore = "submissionReplyCore"
         static let replyID = "submissionReplyID"
+        static let endpoint = "submissionEndpoint"
+        static let abandoned = "Stopped checking. This message may already have run. Check the original workspace before sending again."
         static let server = "submissionServer"
         static let model = "submissionModel"
         static let template = "submissionTemplate"
@@ -34,19 +36,24 @@ extension AppStore {
 
     func pinSubmission(_ user: ChatMessage, bot: Bot) {
         guard user.metadata[Submission.server] == nil else { return }
-        user.metadata[Submission.server] = user.metadata[TurnWaitCopy.promptServer] ?? herdrServer(for: bot).id
+        let server = herdrServer(for: bot)
+        user.metadata[Submission.server] = user.metadata[TurnWaitCopy.promptServer] ?? server.id
+        if user.metadata[Submission.endpoint] == nil { user.metadata[Submission.endpoint] = Self.placeKey(server) }
         let copy = TeamSync.copies(in: defaults, server: herdrServer(for: bot).id)[bot.id.uuidString.lowercased()]
         user.metadata[Submission.model] = TeamSync.localModel(herdrModel(for: bot), copy: copy)
         user.metadata[Submission.template] = herdrTemplate(for: bot) ?? ""
         // Pin the original journal target across retries and launch changes. Local
         // quotes without a workspace identity keep their inline excerpt.
-        let server = herdrServer(for: bot)
         if let id = user.replyToID, let source = bot.messages.first(where: { $0.id == id && $0.role == .assistant }),
            let journal = HerdrJournalReceipt(source), journal.serverID == server.id,
-           let core = source.metadata[Submission.journalCore] ?? botQueueCores[server], !core.isEmpty {
+           let core = source.metadata[Submission.journalCore], !core.isEmpty {
             user.metadata[Submission.replyCore] = core
             user.metadata[Submission.replyID] = String(journal.id)
         }
+    }
+
+    func matchesSubmission(_ user: ChatMessage, server: HerdrServer) -> Bool {
+        user.metadata[Submission.server] == server.id && user.metadata[Submission.endpoint] == Self.placeKey(server)
     }
 
     /// The local claim covers only the upload. A crash or lost response repeats the same
@@ -59,14 +66,20 @@ extension AppStore {
               turns.submittingDirectFollowUps.insert(user.id).inserted else { return }
         if user.metadata[Submission.server] == nil { user.metadata[Submission.legacy] = "1" }
         pinSubmission(user, bot: bot)
-        guard user.metadata[Submission.server] == server.id, saveNow() == nil else {
+        guard matchesSubmission(user, server: server), saveNow() == nil else {
             turns.submittingDirectFollowUps.remove(user.id)
             user.metadata[Submission.problem] = "Check the original workspace and local storage."
+            objectWillChange.send()
             return
         }
         Task { [weak self] in
             guard let self else { return }
             defer { turns.submittingDirectFollowUps.remove(user.id) }
+            guard herdrServer(for: bot) == server, matchesSubmission(user, server: server) else {
+                user.metadata[Submission.problem] = "Restore the original workspace connection before retrying."
+                objectWillChange.send()
+                return
+            }
             let previouslyAttempted = user.metadata[Submission.attempted] != nil
             do {
                 let client = try herdrClient(for: server)
@@ -157,6 +170,18 @@ extension AppStore {
         sendQueuedNextMessage()
     }
 
+    func abandonSubmission(_ user: ChatMessage) {
+        guard storeRestoreOffer == nil, user.metadata[Submission.problem] != nil,
+              user.metadata[Submission.attempted] != nil, !turns.submittingDirectFollowUps.contains(user.id),
+              let next = turns.nextMessages.first(where: { $0.bubble === user && $0.kind == .turn }),
+              !next.conversation.messages.contains(where: { $0.metadata[TurnKey.forUser] == user.id.uuidString }),
+              recordNextMessage(next, .removed, returnWarning: Submission.abandoned) else { return }
+        turns.nextMessages.removeAll { $0.id == next.id }
+        giveBackBubble(next, warning: Submission.abandoned)
+        objectWillChange.send()
+        if saveNow() == nil { sendQueuedNextMessage() }
+    }
+
     func cancelSubmission(_ user: ChatMessage) {
         guard let bot = conversation(containing: user.id) as? Bot,
               let receipt = bot.messages.first(where: { $0.metadata[TurnKey.forUser] == user.id.uuidString })?.deliveryReceipt,
@@ -164,7 +189,12 @@ extension AppStore {
               receipt.server == herdrServer(for: bot).id else { return }
         Task {
             do {
-                let client = try herdrClient(for: herdrServer(for: bot))
+                let server = herdrServer(for: bot)
+                guard matchesSubmission(user, server: server), receipt.server == server.id else {
+                    errorMessage = "Restore the original workspace connection before cancelling."
+                    return
+                }
+                let client = try herdrClient(for: server)
                 let result: HerdrClient.CancelResult = try await client.post("/api/bots/\(bot.id.uuidString.lowercased())/messages/\(task)/cancel", [:])
                 if !result.cancelled { errorMessage = "The workspace could no longer cancel this message." }
             } catch { errorMessage = error.localizedDescription }

@@ -125,6 +125,41 @@ try {
   assert.equal(posts[3].p,"/api/agents/solo/5/messages");
   assert.equal(posts[3].body.expected_core,"core3");
   assert.equal(new Set(posts.map(row => row.body.client_message_id)).size,4);
+  if (!real) {
+    generation = 1;
+    const seed = async competing => {
+      await page.evaluate(({competing,original}) => {
+        const rows = [["direct:" + JSON.stringify(["core","t1/42"]),
+          {text:"old draft",reply:{id:original.id,text:original.text},files:["old.txt"]}]];
+        if (competing) rows.push(["direct:" + JSON.stringify(["bot","alpha-id"]),{text:"new draft"}]);
+        sessionStorage.setItem("swarmhub-tab-drafts-v1",JSON.stringify(rows));
+      }, {competing,original});
+      await page.reload();
+      await page.waitForSelector(".direct-reply");
+    };
+    await seed(true);
+    assert.equal(await page.inputValue("#task"),"new draft");
+    assert.equal(await page.evaluate(() => readTabDraft("direct",JSON.stringify(["core","t1/42"]))?.text),"old draft");
+    await seed(false);
+    assert.equal(await page.inputValue("#task"),"old draft");
+    assert.deepEqual(await page.evaluate(() => [replyDraft()?.core,replyDraft()?.id,fileDraft().missing]),["core",original.id,["old.txt"]]);
+    await page.evaluate(() => { clearDirect(draftKey()); renderState(); });
+    await page.fill("#task","same message");
+    await page.evaluate(() => queueDirectFiles([new File(["abc"],"same.txt",{lastModified:1})]));
+    await page.route(base + path + "/with-files", route => route.abort(), {times:1});
+    await page.click("#send");
+    await page.waitForSelector("#composer-error");
+    const prior = await page.evaluate(() => {
+      document.querySelector('[aria-label="Remove same.txt"]').click();
+      queueDirectFiles([new File(["xyz"],"same.txt",{lastModified:1})]);
+      return readTabDraft("submission",draftKey());
+    });
+    tasks.set(prior.id,{task_id:99,state:"pending"});
+    await page.evaluate(() => refreshBotReceipts());
+    await page.waitForFunction(() => !readTabDraft("submission",draftKey()));
+    assert.equal(await page.evaluate(() => fileDraft().files[0]?.text()),"xyz");
+    assert.equal(await page.inputValue("#task"),"same message");
+  }
   assert.deepEqual(errors,[]);
   console.log("PASS blocked upload, lost ACK, reload, cancellation, absent launch, model change, thread and standalone");
 } finally { await browser.close(); }

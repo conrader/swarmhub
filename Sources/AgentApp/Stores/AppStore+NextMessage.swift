@@ -465,6 +465,9 @@ extension AppStore {
     /// The user's message is already in `conversation`; it waits there with one line until a turn may start.
     func waitForTurn(_ user: ChatMessage, in conversation: any Conversation, reason: String, startupTarget: StartupSteerTarget? = nil,
                      predecessor: QueuePredecessor = .conversation, initialDraftSend: Bool = false, keepOnFailure: Bool = false) -> Bool {
+        if let bot = conversation as? Bot, bot.backend == .herdr, user.metadata[Submission.endpoint] == nil {
+            user.metadata[Submission.endpoint] = Self.placeKey(herdrServer(for: bot))
+        }
         user.metadata[TurnWaitCopy.key] = "waiting"
         var next = QueuedNextMessage(conversation: conversation, bubble: user, kind: .turn, predecessor: predecessor)
         // Only a freshly appended approval owns the card. A backend prompt refusal can
