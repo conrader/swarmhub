@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Foundation
 import Testing
 @testable import AgentApp
@@ -317,4 +318,96 @@ private func throughAIs(_ flow: inout SetupFlow) {
     let kept = try store.commitSetupWizard(server: server, key: nil, main: main, more: [],
                                            offer: serverOffer, aiRows: [signedOut, readyWizardAIs[1]])
     #expect(kept === imported && store.bots.count == 1)
+}
+
+@MainActor @Test func firstTaskResumesWithoutRestoringCredentialsOrSending() throws {
+    let defaults = isolatedDefaults(), keys = InMemoryKeyStore(), url = temporaryStore()
+    let fresh = AppStore(storeURL: url, autoStart: false, keyStore: keys, defaults: defaults)
+    #expect(FirstRun.settle(fresh) && FirstRun.resume(in: defaults).step == .welcome)
+    defaults.set(HerdrServer.Kind.ssh.rawValue, forKey: FirstRun.routeKey)
+    var flow = FirstRun.resume(in: defaults)
+    #expect(flow.step == .herdr && flow.herdr == HerdrServerDraft(kind: .ssh))
+    flow.herdr.key = "unsaved"
+    flow.herdr.sshDestination = "deploy@box.example.com"
+    flow.apply(.herdrTest(.failed("Offline")))
+    #expect(!flow.herdrReady && !flow.aisReady)
+    #expect(FirstRun.resume(in: defaults).herdr == HerdrServerDraft(kind: .ssh))
+    flow.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: serverOffer)))
+    flow.apply(.advance)
+    flow.apply(.aiRows([]))
+    #expect(!flow.aisReady)
+    flow.apply(.aiRows(readyWizardAIs))
+    flow.apply(.advance)
+    flow.mainBot.name = "Atlas"
+    let bot = try fresh.commitSetupWizard(server: boxServer, key: nil, main: flow.mainBot, more: [],
+                                          offer: serverOffer, aiRows: flow.assignmentAIRows)
+    #expect(defaults.object(forKey: FirstRun.routeKey) == nil)
+    #expect(bot.messages.isEmpty && fresh.drafts.text(for: bot.id).isEmpty)
+    let reopened = AppStore(storeURL: url, autoStart: false, keyStore: keys, defaults: defaults)
+    #expect(!FirstRun.settle(reopened))
+    let existing = try #require(reopened.bots.first { $0.id == bot.id })
+    #expect(existing.showsReleaseNotesExample)
+    for task in FirstTask.allCases {
+        reopened.draftFirstTask(task, for: existing)
+        #expect(reopened.drafts.text(for: existing.id) == task.prompt && existing.messages.isEmpty)
+        reopened.drafts.set("", for: existing.id)
+    }
+    reopened.drafts.set("my draft", for: existing.id)
+    reopened.draftFirstTask(.email, for: existing)
+    #expect(reopened.drafts.text(for: existing.id) == "my draft")
+    existing.messages.append(ChatMessage(role: .user, content: "already sent"))
+    reopened.drafts.set("", for: existing.id)
+    reopened.draftFirstTask(.notes, for: existing)
+    #expect(reopened.drafts.text(for: existing.id).isEmpty)
+}
+
+@MainActor @Test func setupStartButtonTracksChooseCancelAndBackCancel() async throws {
+    let store = wizardStore()
+    let button = SetupStartButton(configured: false) {}.defaultAppStorage(store.defaults)
+    let host = NSHostingView(rootView: button)
+    let initial = host.fittingSize.width
+    #expect(initial > 0)
+    store.defaults.set(HerdrServer.Kind.ssh.rawValue, forKey: FirstRun.routeKey)
+    FirstRun.dismissed(store.defaults, hasBots: false)
+    try await waitUntil { host.fittingSize.width > initial }
+    var returning = FirstRun.resume(in: store.defaults)
+    #expect(returning.showsResumeHint)
+    returning.apply(.back)
+    #expect(returning.step == .welcome && !returning.showsResumeHint)
+    store.defaults.removeObject(forKey: FirstRun.routeKey)
+    FirstRun.dismissed(store.defaults, hasBots: false)
+    try await waitUntil { host.fittingSize.width == initial }
+    #expect(FirstRun.resume(in: store.defaults).step == .welcome)
+}
+
+@MainActor @Test func resumeHintWrapsAtLargeSizesAndStaysGoneAfterFailedTestAndEdit() {
+    let banner = SetupResumeHint().font(.system(size: 28)).lineLimit(1)
+    let narrow = NSHostingView(rootView: banner.frame(width: 560 - 88))
+    let wide = NSHostingView(rootView: banner.fixedSize())
+    #expect(narrow.fittingSize.height > wide.fittingSize.height)
+    var flow = SetupFlow(resuming: .ssh)
+    #expect(flow.showsResumeHint)
+    flow.herdr.sshDestination = "old.example.com"
+    flow.apply(.herdrTest(.failed("Offline")))
+    flow.herdr.sshDestination = "new.example.com"
+    #expect(!flow.showsResumeHint && !flow.herdrReady)
+    flow.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: serverOffer)))
+    #expect(!flow.showsResumeHint && flow.herdrReady)
+}
+
+@MainActor @Test func setupGuidanceAnnouncesAnEligibleSignedInAIWhenUnknownComesFirst() {
+    var flow = SetupFlow()
+    flow.apply(.pickHerdr(.ssh))
+    flow.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: serverOffer)))
+    flow.apply(.advance)
+    var unknown = readyWizardAIs[0]
+    unknown.state = .unknown(canSignIn: false)
+    flow.apply(.aiRows([unknown]))
+    #expect(SetupAIsStep.guidance(for: flow, reading: false) == WizardCopy.aiUnverified)
+    flow.apply(.aiRows([unknown, readyWizardAIs[1]]))
+    #expect(flow.assignmentAIRows.map(\.id) == ["two", "one"])
+    #expect(SetupAIsStep.guidance(for: flow, reading: false) == WizardCopy.aiDetected(programTwo.name))
+    #expect(SetupAIsStep.guidance(for: flow, reading: true) == WizardCopy.aiChecking)
+    flow.apply(.aiOfferRefreshFailed)
+    #expect(SetupAIsStep.guidance(for: flow, reading: false) == WizardCopy.aiRefreshFailed)
 }

@@ -319,6 +319,28 @@ impl Runtime {
         Ok(Some((id, object)))
     }
 
+    /// Reattach only to an owned, running pair. Never log the inspected environment.
+    pub(in crate::browser_box) async fn held_secrets(&self, owner: &Owner) -> Result<super::Secrets, String> {
+        let missing = || crate::browser_box::HELD_UNAVAILABLE.to_string();
+        let (_, door) = self.inspect_owned(owner, "door").await?.ok_or_else(missing)?;
+        let (_, browser) = self.inspect_owned(owner, "box").await?.ok_or_else(missing)?;
+        if door["State"]["Running"] != true || browser["State"]["Running"] != true {
+            return Err(missing());
+        }
+        let env = door["Config"]["Env"].as_array().ok_or_else(missing)?;
+        let read = |key: &str| {
+            env.iter().filter_map(Value::as_str)
+                .find_map(|s| s.strip_prefix(key))
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_owned).ok_or_else(missing)
+        };
+        Ok(super::Secrets {
+            view: read("SWARMHUB_SECRET_VIEW=")?,
+            control: read("SWARMHUB_SECRET_CONTROL=")?,
+            tool: read("SWARMHUB_SECRET_TOOL=")?,
+        })
+    }
+
     pub(crate) async fn volume_exists(&self, owner: &Owner) -> Result<bool, String> {
         let Some((_, volume)) = self.inspect_owned(owner, "profile").await? else {
             return Ok(false);

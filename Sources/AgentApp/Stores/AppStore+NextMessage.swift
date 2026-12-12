@@ -25,7 +25,7 @@ struct QueuedNextMessage {
 extension AppStore {
     /// The button captures the claim ID so an old click cannot remove a newer send of the same row.
     func waitingDirectClaim(for bubble: ChatMessage) -> QueuedNextMessage? {
-        guard storeRestoreOffer == nil, bubble.role == .user, !bubble.isSteer,
+        guard storeRestoreOffer == nil, bubble.role == .user, !bubble.isSteer, bubble.metadata[Submission.attempted] == nil,
               bubble.metadata[TurnWaitCopy.key] == "waiting", !turns.inFlightSteers.contains(bubble.id), !turns.submittingDirectFollowUps.contains(bubble.id),
               let next = turns.nextMessages.first(where: { $0.bubble === bubble }),
               next.kind == .turn, next.predecessor != .conversation, let bot = next.conversation as? Bot,
@@ -199,6 +199,13 @@ extension AppStore {
                 guard !turns.saveFailing, recordNextMessage(next, .removed) else { return }
                 turns.nextMessages.remove(at: index)
                 continue
+            }
+            if next.kind == .turn, let bot = next.conversation as? Bot, canSubmitToWorkspace(next.bubble, bot: bot) {
+                // Keep later uploads behind this bot's head, even if it is
+                // waiting for a retry. The next pass starts on acknowledgement.
+                held.insert(key)
+                uploadSubmission(next, bot: bot)
+                index += 1; continue
             }
             switch resolvePredecessor(for: next) {
             case .ready: break
@@ -494,7 +501,7 @@ extension AppStore {
     @discardableResult func cancelQueuedChain(in conversation: any Conversation) -> Int {
         let matching = turns.nextMessages.filter {
             $0.conversation === conversation && !turns.inFlightSteers.contains($0.bubble.id)
-                && !turns.submittingDirectFollowUps.contains($0.bubble.id)
+                && !turns.submittingDirectFollowUps.contains($0.bubble.id) && $0.bubble.metadata[Submission.attempted] == nil
         }
         guard !matching.isEmpty else { return 0 }
         let cancelIDs = Set(matching.map(\.id))

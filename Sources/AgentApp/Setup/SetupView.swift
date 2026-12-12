@@ -3,7 +3,7 @@ import SwiftUI
 
 /// The setup window, its own scene so Settings, the quick switcher and the empty state can all open it. It is a
 /// wizard: where bots run, Connect, the server's AIs, the main bot and the optional bots. Back and Cancel on every step; closing the
-/// window counts as Cancel. Return goes on when the step is complete, Escape closes, and only the last button writes
+/// window counts as Cancel. Return goes on when the step is complete, Escape closes, and only the last button saves the bot
 /// (`AppStore.commitSetupWizard`): it then closes the window on the main bot's chat, with the keyboard in its composer.
 struct SetupView: View {
     static let windowID = "setup"
@@ -49,8 +49,14 @@ struct SetupView: View {
                     case .welcome:
                         SetupHerdrWelcomeStep(flow: $flow, advance: pickPlace, saved: store.herdrConfigured ? store.herdrServers : [],
                                               savedHostID: $savedHostID)
-                    case .herdr: SetupHerdrStep(flow: $flow, testing: testing, remoteProgress: remoteProgress, test: testHerdr)
-                    case .ais: SetupAIsStep(flow: $flow, install: installAI, add: addAI, signIn: signInAI, again: { failure = nil; readAIs(refreshOffer: true, retryRoutes: true) }, unavailableMutations: unavailableAIMutations)
+                    case .herdr:
+                        VStack(spacing: 12) {
+                            if flow.showsResumeHint {
+                                SetupResumeHint().font(.callout)
+                            }
+                            SetupHerdrStep(flow: $flow, testing: testing, remoteProgress: remoteProgress, test: testHerdr)
+                        }
+                    case .ais: SetupAIsStep(flow: $flow, reading: readingAIs, install: installAI, add: addAI, signIn: signInAI, again: { failure = nil; readAIs(refreshOffer: true, retryRoutes: true) }, unavailableMutations: unavailableAIMutations)
                             .disabled(readingAIs)
                     case .mainBot: SetupMainBotStep(flow: $flow, submit: leaveMainBot)
                     case .moreBots: SetupMoreBotsStep(flow: $flow)
@@ -68,6 +74,12 @@ struct SetupView: View {
                maxHeight: preset == nil ? .infinity : (presetHeight ?? Self.size.height)).background(AppColor.panel)
         .onAppear { if Self.cameBackUnasked(preset: preset, generation: store.setupGeneration) { closeUnasked() } else { restart() } }
         .onChange(of: store.setupGeneration) { _, _ in unasked = false; restart() }
+        .onChange(of: failure) { _, reason in
+            if let reason { AccessibilityNotification.Announcement(reason).post() }
+        }
+        .onChange(of: flow.herdrFailure) { _, reason in
+            if let reason { AccessibilityNotification.Announcement(reason).post() }
+        }
         .onChange(of: flow.herdrServer) { _, _ in unavailableAIMutations = [] }
         .onChange(of: flow.step, initial: true) { _, step in
             readProjects(step); progressFocused = true
@@ -110,7 +122,7 @@ struct SetupView: View {
     /// Back on the left, the step dots in the middle, Cancel and the default button (Return) on the right.
     private var footer: some View {
         VStack(spacing: 8) {
-            SetupWizardProgress(current: flow.stepIndex, count: flow.stepCount, name: flow.step == .projects ? WizardCopy.projectsStep : nil)
+            SetupWizardProgress(flow: flow)
                 .accessibilityFocused($progressFocused)
             HStack(spacing: 10) {
                 if flow.canGoBack {
@@ -171,15 +183,16 @@ struct SetupView: View {
         return more == 0 ? (flow.mainBotName.isEmpty ? WizardCopy.createMain : WizardCopy.create(flow.mainBotName)) : WizardCopy.createBots(more + 1)
     }
 
-    /// The wizard opens where `AppStore.wizardStart` says; on the main bot of a server that is already set up it
-    /// reads that server at once.
+    /// Preselect a known host without opening a tunnel or reading a secret on launch.
     private func restart() {
         cancelLocalDownload()
         abandonHerdr()
         flow = preset ?? SetupFlow(); testing = presetTesting; failure = nil; finished = false; projects = nil; aiSignIn = nil
-        savedHostID = nil
+        savedHostID = preset == nil && store.herdrConfigured ? store.theHerdrServer.id : nil
+        if preset == nil, savedHostID == nil, !store.hasRealBots {
+            flow = FirstRun.resume(in: store.defaults)
+        }
         aiGeneration = UUID(); readingAIs = false; unavailableAIMutations = []
-        if preset == nil, flow.readsSavedServer { testHerdr() }
     }
 
     /// On "Where are your projects?" the server's project servers are read with the access key Test used (the server
@@ -198,7 +211,10 @@ struct SetupView: View {
         failure = nil
         let tested = flow.herdrServer
         flow.apply(.back)
-        if flow.step == .welcome { store.abandonSetupHerdr(tested) }
+        if flow.step == .welcome {
+            if preset == nil { store.defaults.removeObject(forKey: FirstRun.routeKey) }
+            store.abandonSetupHerdr(tested)
+        }
     }
 
     /// Closes the forward Connect's Test opened, unless the last button saved its server.
@@ -208,10 +224,15 @@ struct SetupView: View {
     private func pickPlace() {
         guard flow.step == .welcome else { return }
         failure = nil
-        if let savedHostID, let server = store.herdrServer(id: savedHostID) {
+        if let savedHostID {
+            guard let server = store.herdrServer(id: savedHostID) else { restart(); return }
             flow.connectToSaved(server)
             testHerdr()
         } else {
+            guard !store.herdrConfigured else { restart(); return }
+            if preset == nil, !store.hasRealBots {
+                store.defaults.set(flow.place.rawValue, forKey: FirstRun.routeKey)
+            }
             flow.apply(.pickHerdr(flow.place))
             if flow.place == .local { testHerdr() }
         }
@@ -220,6 +241,7 @@ struct SetupView: View {
     /// Connect's Test, and the reading of a server that was set up before (the window then waits on the main bot).
     private func testHerdr() {
         guard flow.herdr.problem == nil, !testing, !installingRemote else { return }
+        flow.showsResumeHint = false
         let typed = flow.herdr, step = flow.step
         testing = true; failure = nil
         Task { await checkHerdr(typed, step: step) }
@@ -481,4 +503,12 @@ struct SetupAISignIn: Identifiable {
     let key: String?
     let start: HerdrClient.SignInStart
     var id: HerdrClient.AgentRef { start.agent }
+}
+
+struct SetupResumeHint: View {
+    var body: some View {
+        Text(WizardCopy.resume).foregroundStyle(.secondary)
+            .lineLimit(nil).multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+    }
 }

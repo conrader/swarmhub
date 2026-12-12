@@ -13,8 +13,14 @@
   const limit = 14 * 1024;
   let view = null;
 
+  function threadBot() {
+    return view && botTarget(view.key, view.core, window.agentProfiles.profileFor(view.key, view.core));
+  }
+
   function recipient() {
-    if (!view || !app.online || app.core !== view.core) return null;
+    if (!view || !app.online) return null;
+    if (threadBot()) return threadBot();
+    if (app.core !== view.core) return null;
     return app.agents.find((agent) => idOf(agent) === view.key && live(agent));
   }
 
@@ -24,7 +30,7 @@
     if (!view || !dialog.open) return;
     const agent = recipient();
     form.hidden = !agent || !view.loaded;
-    draft.disabled = app.busy || agent?.status?.state === "blocked";
+    draft.disabled = app.busy || (!app.asyncIngest && agent?.status?.state === "blocked");
     draft.setCustomValidity(textSize() > limit ? "Keep the reply at 14 KiB or less to leave room for the quote." : "");
     send.disabled = draft.disabled || !draft.value.trim() || !draft.validity.valid;
     send.textContent = view.sending ? "Sending…" : "Send reply";
@@ -170,7 +176,7 @@
     note("");
     renderState();
     try {
-      await api("/api/agents/" + thread.key + "/messages", {text:draft.value, reply_to:{core:thread.core, id:thread.anchor}});
+      await submitDirect(threadBot(), thread.key, thread.route, draft.value, {core:thread.core, id:thread.anchor});
       drafts.delete(thread.route);
       draft.value = "";
       thread.followLatest = true;

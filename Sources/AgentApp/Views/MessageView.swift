@@ -214,7 +214,18 @@ struct MessageRowView: View, @MainActor Equatable {
                 if let automatic = ChoiceReply.automaticCaption(message) {
                     Label(automatic, systemImage: "clock.arrow.circlepath").font(.caption2).foregroundStyle(.secondary)
                 }
+                if let problem = message.metadata[AppStore.Submission.problem] {
+                    Text("Draft on this Mac · workspace acceptance unconfirmed. " + problem)
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Check or retry") { storeRef?.store.retrySubmission(message) }
+                }
                 if let delivery = HerdrMessageDelivery(message) {
+                    if delivery == .queued, message.metadata[AppStore.Submission.server] != nil {
+                        if let reason = message.metadata[AppStore.Submission.reason] {
+                            Text(reason).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Button("Cancel queued message") { storeRef?.store.cancelSubmission(message) }
+                    }
                     Text(delivery.queuedTranscriptLine ?? delivery.line).font(.caption2).foregroundStyle(.secondary)
                         .accessibilityIdentifier("chat.message.deliveryStatus")
                 }

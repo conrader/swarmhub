@@ -1,6 +1,6 @@
 use super::*;
 use crate::browser_box::{
-    Settings,
+    Settings, cleanup,
     chrome::{self, Mode},
     lifecycle_tests::fake_cli,
     save,
@@ -28,6 +28,7 @@ struct Rig {
     boxes: Arc<Boxes>,
     socket: PathBuf,
     seen: Arc<StdMutex<Vec<String>>>,
+    tabs: Arc<StdMutex<Option<String>>>,
     /// The protocolVersion of each `initialize` the box got.
     asked: Arc<StdMutex<Vec<String>>>,
     kill: watch::Sender<u64>,
@@ -177,7 +178,7 @@ fn call(id: u64, name: &str, text: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{"text":text}}})
 }
 
-async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>>, asked: Arc<StdMutex<Vec<String>>>, mut kill: watch::Receiver<u64>, release: Arc<Notify>, closed: Arc<std::sync::atomic::AtomicUsize>) {
+async fn fake_box(stream: tokio::net::TcpStream, tabs: Arc<StdMutex<Option<String>>>, seen: Arc<StdMutex<Vec<String>>>, asked: Arc<StdMutex<Vec<String>>>, mut kill: watch::Receiver<u64>, release: Arc<Notify>, closed: Arc<std::sync::atomic::AtomicUsize>) {
     let (read, write) = stream.into_split();
     let write = Arc::new(tokio::sync::Mutex::new(write));
     let mut read = BufReader::new(read);
@@ -220,7 +221,8 @@ async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>
             }
             "tools/call" if message["params"]["name"] == "browser_tabs" => {
                 let action = message["params"]["arguments"]["action"].as_str().unwrap_or_default();
-                json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":format!("tabs:{action}")}]}})
+                let listing = tabs.lock().unwrap().clone().filter(|_| action == "list");
+                json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":listing.unwrap_or_else(|| format!("tabs:{action}"))}]}})
             }
             "tools/call" => json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":message["params"]["arguments"]["text"]}]}}),
             _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
@@ -279,11 +281,13 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
     let (kill, killed) = watch::channel(0u64);
     let release = Arc::new(Notify::new());
     let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tabs = Arc::new(StdMutex::new(None));
     {
+        let tabs = tabs.clone();
         let (seen, asked, release, closed) = (seen.clone(), asked.clone(), release.clone(), closed.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = door.accept().await {
-                tokio::spawn(fake_box(stream, seen.clone(), asked.clone(), killed.clone(), release.clone(), closed.clone()));
+                tokio::spawn(fake_box(stream, tabs.clone(), seen.clone(), asked.clone(), killed.clone(), release.clone(), closed.clone()));
             }
         });
     }
@@ -333,6 +337,7 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
         boxes,
         socket,
         seen,
+        tabs,
         asked,
         kill,
         release,
@@ -2450,11 +2455,13 @@ async fn rig_with_history(
     let (kill, killed) = watch::channel(0u64);
     let release = Arc::new(Notify::new());
     let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tabs = Arc::new(StdMutex::new(None));
     {
+        let tabs = tabs.clone();
         let (seen, asked, release, closed) = (seen.clone(), asked.clone(), release.clone(), closed.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = door.accept().await {
-                tokio::spawn(fake_box(stream, seen.clone(), asked.clone(), killed.clone(), release.clone(), closed.clone()));
+                tokio::spawn(fake_box(stream, tabs.clone(), seen.clone(), asked.clone(), killed.clone(), release.clone(), closed.clone()));
             }
         });
     }
@@ -2475,6 +2482,7 @@ async fn rig_with_history(
         boxes,
         socket,
         seen,
+        tabs,
         asked,
         kill,
         release,
@@ -2925,6 +2933,113 @@ fn tabs_call(id: u64, action: &str, index: Option<u64>) -> Value {
 }
 
 #[tokio::test]
+async fn operator_handoff_survives_idle_sweep_and_new_mission_and_reports_chrome_loss() {
+    let bot = "operator-6436";
+    let r = rig(bot).await;
+    let listing = "### Open tabs\n- 0: [](about:blank)\n- 1: [Docs](https://example.org/)\n- 2: (current) [App Store Connect](https://appstoreconnect.apple.com/)";
+    *r.tabs.lock().unwrap() = Some(listing.into());
+    let mut first = r.open().await;
+    first.start().await;
+    first.send(tabs_call(2, "list", None)).await;
+    assert_eq!(text_of(&first.recv().await), listing);
+    first.send(hand_to_person_call(3, Some("App Store Connect"), Some(2))).await;
+    let ack: Value = serde_json::from_str(text_of(&first.recv().await)).unwrap();
+    assert_eq!(ack["waiting_for_person"], true);
+    assert_eq!(ack["watching"], false, "no CDP probe available");
+    let original = cleanup::handoff(&r.data(), bot).unwrap().unwrap();
+    assert_eq!(original.tab_index, Some(2));
+    drop(first);
+    r.wait_closed(2).await; // readiness knock plus first mission's MCP connection
+    tokio::time::pause();
+    tokio::time::advance(IDLE + Duration::from_secs(60)).await;
+    tokio::time::resume();
+    r.boxes.sweep(&r.data()).await;
+    assert_eq!(cleanup::handoff(&r.data(), bot).unwrap().as_ref(), Some(&original));
+    assert!(r.boxes.running(bot).is_some());
+
+    let mut next = r.open_as("ffeeddccbbaa99887766554433221100").await;
+    next.start().await;
+    next.send(tabs_call(2, "list", None)).await;
+    assert_eq!(text_of(&next.recv().await), listing);
+    assert_eq!(r.runs(bot), 1);
+
+    // In-container Chrome can restart even though the same Docker pair is alive.
+    *r.tabs.lock().unwrap() = Some("### Open tabs\n- 0: (current) [](about:blank)".into());
+    next.send(tabs_call(3, "list", None)).await;
+    let lost = next.recv().await;
+    assert_eq!(lost["result"]["isError"], true, "{lost}");
+    assert!(text_of(&lost).contains("Chrome may have restarted"));
+    next.send(tabs_call(4, "new", None)).await;
+    assert_eq!(next.recv().await["result"]["isError"], true);
+    assert_eq!(cleanup::handoff(&r.data(), bot).unwrap(), Some(original));
+    assert_eq!(r.runs(bot), 1);
+}
+
+#[tokio::test]
+async fn handoff_releases_both_locks_before_the_watch_probe() {
+    let bot = "relay-hand-probe";
+    let r = rig(bot).await;
+    let lock = r.boxes.start_lock(bot);
+    let path = r.data().join("browser-box.lock");
+    assert!(r.boxes.page_probe.set(Arc::new(move |_, _| {
+        let file = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        file.try_lock().expect("lifecycle guard held during CDP probe");
+        let _held = lock.try_lock().expect("bot lock held during CDP probe");
+        Ok(fake_page_tab("T1", "https://example.org/", "Example", None, None))
+    })).is_ok());
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(hand_to_person_call(2, None, None)).await;
+    let ack: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(ack["watching"], true);
+    r.boxes.cancel_page_watch(bot);
+}
+
+#[tokio::test]
+async fn a_reply_allows_the_next_tool_notification_through_a_live_connection() {
+    let bot = "relay-hand-notify";
+    let r = rig(bot).await;
+    r.boxes.set_asked(Arc::new(|_, _| ("Operator".into(), true)));
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "warm")).await;
+    assert_eq!(text_of(&c.recv().await), "warm");
+    c.send(hand_to_person_call(3, None, None)).await;
+    assert!(c.recv().await["result"].get("isError").is_none());
+    c.send(json!({
+        "jsonrpc": "2.0", "method": "tools/call",
+        "params": {"name": "browser_navigate", "arguments": {"text": "resumed"}}
+    })).await;
+    // The ping response proves the fake box has processed all preceding messages.
+    c.send(json!({"jsonrpc":"2.0","id":4,"method":"ping"})).await;
+    assert_eq!(c.recv().await["id"], 4);
+    assert_eq!(r.seen().iter().filter(|m| m.as_str() == "tools/call").count(), 2);
+    assert!(cleanup::handoff(&r.data(), bot).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn failed_hold_release_keeps_the_person_in_control() {
+    let bot = "relay-hand-failed-release";
+    let r = rig(bot).await;
+    r.boxes.set_asked(Arc::new(|_, _| ("Operator".into(), true)));
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(hand_to_person_call(2, None, None)).await;
+    assert!(c.recv().await["result"].get("isError").is_none());
+    let key = crate::desktop::Screen::Box { bot: bot.into() }.key();
+    let _control = crate::desktop::acquire(key.clone()).unwrap();
+    rusqlite::Connection::open(r.data().join("workspace.sqlite3")).unwrap()
+        .execute_batch("CREATE TRIGGER reject_release BEFORE DELETE ON browser_box_handoff
+                        BEGIN SELECT RAISE(ABORT, 'release rejected'); END;").unwrap();
+    c.send(call(3, TAKE_BACK, "")).await;
+    let denied = c.recv().await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(text_of(&denied).contains("release rejected"), "{denied}");
+    assert!(crate::desktop::controlled(&key));
+    assert!(cleanup::handoff(&r.data(), bot).unwrap().is_some());
+}
+
+#[tokio::test]
 async fn hand_to_person_locks_mutations_and_tab_switches_while_allowing_tabs_list() {
     let r = rig("relay-hand-lock").await;
     r.boxes
@@ -3146,6 +3261,10 @@ async fn hand_to_person_cannot_be_bypassed_prematurely_and_clears_on_person_repl
     c.send(hand_to_person_call(7, Some("2FA"), None)).await;
     assert!(c.recv().await["result"].get("isError").is_none());
 
+    // A local take-back produces no upstream activity to reset the idle clock.
+    tokio::time::pause();
+    tokio::time::advance(IDLE + Duration::from_secs(60)).await;
+    tokio::time::resume();
     replied_at.store(crate::history::now() + 1000, std::sync::atomic::Ordering::SeqCst);
     c.send(json!({
         "jsonrpc": "2.0",
@@ -3157,6 +3276,8 @@ async fn hand_to_person_cannot_be_bypassed_prematurely_and_clears_on_person_repl
     let took = c.recv().await;
     assert!(took["result"].get("isError").is_none(), "{took}");
     assert_eq!(text_of(&took), WAITING_CLEARED);
+    r.boxes.sweep(&r.data()).await;
+    assert_eq!(r.boxes.state(&r.data(), "relay-hand-reply"), "running");
 
     // Once cleared, another browser_take_back reports NOT_TAKEN.
     c.send(json!({
@@ -3222,7 +3343,13 @@ async fn hand_to_person_auto_clears_after_take_control_hand_back_preserving_cdp_
     // Person finishes and hands control back (no chat message sent).
     drop(held);
 
-    // Soft lock auto-clears: subsequent navigate and tab select proceed cleanly and replay initialize.
+    // The first list releases the hold, so a blank page is a legitimate result.
+    let blank = "### Open tabs\n- 0: (current) [](about:blank)";
+    *r.tabs.lock().unwrap() = Some(blank.into());
+    c.send(tabs_call(10, "list", None)).await;
+    assert_eq!(text_of(&c.recv().await), blank);
+
+    // Subsequent navigate and tab select proceed cleanly.
     c.send(call(8, "browser_navigate", "after-handback")).await;
     let after = c.recv().await;
     assert_eq!(after["id"], 8);
@@ -3258,7 +3385,7 @@ async fn hand_to_person_clears_on_box_stop_and_is_refused_in_chrome_mode() {
     r.boxes.stop(&r.data(), "relay-hand-stop", false).await.unwrap();
     r.kill.send_modify(|n| *n += 1);
     tokio::time::sleep(Duration::from_millis(80)).await;
-    assert!(r.boxes.waiting_for_person("relay-hand-stop").is_none());
+    assert!(cleanup::handoff(&r.data(), "relay-hand-stop").unwrap().is_none());
 
     c.send(call(5, "browser_navigate", "fresh-box")).await;
     let fresh = c.recv().await;
@@ -3467,7 +3594,8 @@ async fn watch_page_wakes_once_with_redacted_url_and_cancels_on_subsequent_brows
     assert!(got[0].contains("https://dashboard.stripe.com/payments"), "{got:?}");
     assert!(!got[0].contains("tok_super_secret"), "{got:?}");
     assert!(!got[0].contains("TopSecretPwd42"), "{got:?}");
-    assert!(got[0].contains("browser_snapshot"), "{got:?}");
+    assert!(got[0].contains("wait for their reply or handback"), "{got:?}");
+    assert!(got[0].contains("inspect the page before continuing"), "{got:?}");
     assert!(!r.boxes.has_page_watch("relay-watch-e2e"));
 
     // Arm another watch (timeout clamped to max 1800s), then cancel via normal browser_navigate call!
@@ -3504,7 +3632,7 @@ async fn watch_page_wakes_once_with_redacted_url_and_cancels_on_subsequent_brows
 }
 
 #[tokio::test]
-async fn hand_to_person_auto_watch_wakes_and_clears_hold_but_suppresses_during_take_control() {
+async fn hand_to_person_auto_watch_wakes_without_releasing_hold_and_pauses_during_take_control() {
     let bot = "relay-hand-autowatch";
     let r = rig(bot).await;
     r.boxes
@@ -3538,7 +3666,7 @@ async fn hand_to_person_auto_watch_wakes_and_clears_hold_but_suppresses_during_t
     let mut c = r.open().await;
     c.start().await;
 
-    // 1. Hand to person with default watch_for_change=true: phone approval transitions page -> wakes bot & clears hold!
+    // 1. Hand to person with default watch_for_change=true: phone approval transitions page -> wakes bot while preserving the hold.
     c.send(hand_to_person_call(2, Some("Approve Google prompt on phone"), Some(0)))
         .await;
     let handed: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
@@ -3567,18 +3695,17 @@ async fn hand_to_person_auto_watch_wakes_and_clears_hold_but_suppresses_during_t
         assert!(tokio::time::Instant::now() < deadline, "auto-watch never woke bot");
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert!(r.boxes.waiting_for_person(bot).is_none(), "hold must be cleared on auto-wake");
+    assert!(cleanup::handoff(&r.data(), bot).unwrap().is_some());
     assert!(!r.boxes.has_page_watch(bot));
     let wake = notices.lock().unwrap().remove(0);
     assert!(wake.contains("https://myaccount.google.com/"), "{wake}");
     assert!(!wake.contains("pli=1"), "{wake}");
     assert!(wake.contains("Approve Google prompt on phone"), "{wake}");
 
-    // Bot can immediately inspect/navigate now without hitting waiting_for_person!
+    // A redirect alone cannot authorize an unrelated mission to take over.
     c.send(call(4, "browser_snapshot", "after-2fa")).await;
     let snap = c.recv().await;
-    assert!(snap["result"].get("isError").is_none(), "{snap}");
-    assert_eq!(text_of(&snap), "after-2fa");
+    assert_eq!(snap["result"]["isError"], true, "{snap}");
 
     // 2. Opt-out via watch_for_change: false arms no watcher.
     c.send(json!({

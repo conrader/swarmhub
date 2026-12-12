@@ -14,7 +14,19 @@ const app = { agents: [], templates: [], selected: null, drafts: new Map(), repl
   attachments: false, connectedFiles: false, attaching: false, file: null, fileRequest: 0, fileGroup: null, filePreviewUrl: null, terminalAttach: false };
 const idOf = (agent) => `${agent.address}/${agent.created_ms}`;
 const active = () => app.historyCore === app.core ? app.agents.find((agent) => idOf(agent) === app.selected) : undefined;
-const draftKey = () => JSON.stringify([app.historyCore, app.selected]);
+// A launch can vanish or move to another Core while its draft or POST is outstanding.
+function botTarget(key = app.selected, core = app.historyCore, profile = window.agentProfiles.current()) {
+  if (!app.botQueue) return null;
+  const agent = core === app.core && app.agents.find(item => idOf(item) === key);
+  if (agent?.parent) return null;
+  if (agent?.bot) return app.bots.find(bot => bot.id === agent.bot) || {id:agent.bot};
+  if (!profile || (key && !profile.sessions.some(item => item.core === core && idOf(item) === key))) return null;
+  const matches = app.bots.filter(bot => bot.agent_name === profile.runtime_name);
+  return matches.length === 1 ? matches[0] : null;
+}
+const slotFor = (bot, core, key) => JSON.stringify(bot ? ["bot", bot.id] : [core, key]);
+const draftKey = () => slotFor(botTarget(), app.historyCore, app.selected);
+const canCompose = () => Boolean(botTarget()) || live(active());
 const replyDraft = () => app.replyDrafts.get(draftKey());
 const emptyFileDraft = {files:[],missing:[]};
 const fileDraft = (key = draftKey()) => app.directFiles.get(key) || emptyFileDraft;
@@ -261,7 +273,7 @@ function renderState() {
   $("takeover").hidden = !app.terminalAttach || !live(agent);
   $("takeover").disabled = !connected || !live(agent);
   if (!hasSelection) toggleDetails(false);
-  $("composer").hidden = !agent || !live(agent);
+  $("composer").hidden = !canCompose();
   const blocked = agent?.status?.state === "blocked";
   $("blocked-agent").hidden = !connected || !blocked;
   if (blocked) {
@@ -270,16 +282,16 @@ function renderState() {
     if ($("blocked-agent-message").textContent !== message) $("blocked-agent-message").textContent = message;
   }
   $("blocked-agent-terminal").hidden = $("takeover").hidden || $("takeover").disabled;
-  $("task").disabled = !connected || !live(agent) || app.busy || app.attaching || blocked;
+  $("task").disabled = !connected || !canCompose() || app.busy || app.attaching || (blocked && !botTarget() && !app.asyncIngest);
   $("task-skill").disabled = $("task").disabled;
   const draftFiles = fileDraft();
   $("attach").hidden = !app.attachments;
-  $("attach").disabled = !connected || !live(agent) || app.busy || app.attaching || draftFiles.files.length >= 4;
+  $("attach").disabled = !connected || !canCompose() || app.busy || app.attaching || draftFiles.files.length >= 4;
   $("connected-attach").hidden = !app.attachments || !app.connectedFiles;
   $("connected-attach").disabled = $("attach").disabled;
   $("attach").textContent = app.attaching ? "Attaching…" : "Attach files";
   renderDirectFiles(draftFiles);
-  $("task").placeholder = blocked ? "This agent needs attention before it can take another task." : "Give your agent a task…";
+  $("task").placeholder = blocked && !botTarget() ? "This agent needs attention before it can take another task." : "Give your agent a task…";
   const quote = replyDraft();
   $("direct-reply-target").hidden = !quote;
   $("direct-reply-excerpt").textContent = quote?.text || "";
@@ -290,9 +302,11 @@ function renderState() {
     : "Keep the reply at 14 KiB or less to leave room for the quote." : "");
   $("task").setAttribute("aria-describedby", quote ? "direct-reply-target direct-reply-limit" : "composer-error direct-reply-limit");
   for (const button of $("tasks").querySelectorAll(".direct-reply")) button.disabled = $("task").disabled;
-  $("send").disabled = $("task").disabled || !taskOk($("task").value) || Boolean(tooLong)
+  const fileOnly = draftFiles.files.length > 0 && botTarget() && !$("task").value.trim();
+  $("task").required = !fileOnly;
+  $("send").disabled = $("task").disabled || (!fileOnly && !taskOk($("task").value)) || Boolean(tooLong)
     || draftFiles.missing.length > 0 || (draftFiles.files.length > 0 && !app.attachments);
-  $("send").textContent = app.busy ? "Please wait…" : quote ? "Send reply ↑" : "Send task ↑";
+  $("send").textContent = !app.online ? "Offline · draft only" : app.busy ? "Please wait…" : quote ? "Send reply ↑" : "Send task ↑";
   $("agent-controls").hidden = !live(agent);
   $("interrupt").disabled = $("end").disabled = !connected || !live(agent) || app.busy;
   $("agent-template").textContent = agent?.template || config?.template || "—";
@@ -499,7 +513,7 @@ function stageDirectReply(entry) {
   if ($("task").disabled) return;
   const chars = Array.from(entry.text.replace(/(?![\n\t])\p{Cc}/gu, ""));
   const text = chars.slice(0,320).join("") + (chars.length > 320 ? "…" : "");
-  app.replyDrafts.set(draftKey(), {id:entry.id, text});
+  app.replyDrafts.set(draftKey(), {id:entry.id, core:app.historyCore, text});
   saveDirectDraft(draftKey());
   show("composer-error", "");
   renderState();
@@ -550,11 +564,11 @@ $("handoff-form").addEventListener("submit", (event) => {
     show("handoff-error", "That session is unavailable. Choose another running agent.");
     return;
   }
-  if (app.busy || app.attaching || agent.status?.state === "blocked") {
+  if (app.busy || app.attaching || (agent.status?.state === "blocked" && !(app.botQueue && agent.bot))) {
     show("handoff-error", "That agent isn’t ready for a new task. Try again or choose another agent.");
     return;
   }
-  const key = JSON.stringify([app.core, selected]);
+  const key = slotFor(botTarget(selected, app.core, window.agentProfiles.profileFor(selected, app.core)), app.core, selected);
   if (app.replyDrafts.has(key)) {
     show("handoff-error", "That agent has a reply draft. Finish or clear it before handing off a new task.");
     return;
@@ -756,7 +770,12 @@ function historyRow(entry, canRemember = false, imported = false, path = null, o
       article.append(detail);
     }
     if (!imported && path && (entry.kind === "task" || reply)) article.append(window.messageReactions.button(entry, path));
-    if (!imported && thread && (reply || entry.reply_to)) article.append(window.directThreads.button(thread, entry));
+    if (!imported && thread && (reply || entry.reply_to)) {
+      const source = entry.thread_session;
+      const root = source ? {...thread, core:source.core, key:idOf(source),
+        path:`/api/history/${encodeURIComponent(source.core)}/${idOf(source)}`} : thread;
+      article.append(window.directThreads.button(root, entry));
+    }
     return article;
 }
 
@@ -847,20 +866,23 @@ async function readHistory(older = false) {
   }
 }
 
-function select(key, core = app.core, profile = null) {
+function select(key, core = app.core, profile = null, keepSession = false) {
+  app.keepSession = keepSession;
   window.groupWorkspace?.leave();
+  const previousSlot = draftKey();
   app.selectedProfile = profile ?? (key ? window.agentProfiles.profileFor(key, core)?.id ?? null : null);
   $("workspace").dataset.mobileView = key || app.selectedProfile ? "agent" : "empty";
-  if (app.selected !== key || app.historyCore !== (key ? core : null)) {
-    if (app.selected) app.drafts.set(draftKey(), $("task").value);
+  if (app.selected !== key || app.historyCore !== (key ? core : null) || previousSlot !== slotFor(botTarget(key, core), key ? core : null, key)) {
+    if (app.selected) app.drafts.set(previousSlot, $("task").value);
     app.selected = key;
     app.historyCore = key ? core : null;
     app.history = newHistory();
     app.outputReady = false;
+    $("queued-tasks").hidden = true;
     const slot = draftKey();
-    const saved = key ? readTabDraft("direct", slot) : null;
+    const saved = key || botTarget() ? readTabDraft("direct", slot) : null;
     $("task").value = app.drafts.get(slot) ?? saved?.text ?? "";
-    if (key) {
+    if (key || botTarget()) {
       app.drafts.set(slot, $("task").value);
       if (saved?.reply && !app.replyDrafts.has(slot)) app.replyDrafts.set(slot, saved.reply);
       if (Array.isArray(saved?.files) && !app.directFiles.has(slot)) app.directFiles.set(slot,{files:[],missing:saved.files});
@@ -873,6 +895,7 @@ function select(key, core = app.core, profile = null) {
   showEntries();
   void readOutput();
   void readHistory();
+  if (app.online && botTarget()) void refreshBotReceipts();
 }
 
 async function readOutput() {
@@ -914,6 +937,9 @@ async function refresh() {
     app.templates = state.templates;
     app.catalogWarning = state.runtime_catalog_warning;
     app.attachments = Boolean(state.attachments);
+    app.botQueue = Boolean(state.bot_message_queue);
+    app.bots = state.bot_targets || [];
+    app.asyncIngest = Boolean(state.async_message_ingest && state.message_idempotency);
     app.connectedFiles = Boolean(state.connected_files);
     app.terminalAttach = Boolean(state.terminal_attach);
     app.online = true;
@@ -928,7 +954,12 @@ async function refresh() {
     if (!app.selectedProfile && app.selected) {
       app.selectedProfile = window.agentProfiles.profileFor(app.selected, app.historyCore)?.id ?? null;
     }
-    if (app.selected && !app.selectedProfile && !active()) {
+    const target = botTarget();
+    const latest = target && window.agentProfiles.current()?.sessions.find(item => item.core === app.core &&
+      app.agents.some(agent => agent.bot === target.id && live(agent) && idOf(agent) === idOf(item)));
+    if (!app.keepSession && latest && !live(active()) && (app.selected !== idOf(latest) || app.historyCore !== latest.core)) {
+      select(idOf(latest), latest.core, app.selectedProfile);
+    } else if (app.selected && !app.selectedProfile && !active()) {
       select(null);
       show("notice", "The selected agent is no longer available.");
     } else if (!app.selected && !app.selectedProfile && !window.groupWorkspace?.active() && window.agentProfiles.rows().length) {
@@ -970,6 +1001,7 @@ async function refresh() {
     $("refresh").disabled = false;
     if (change === app.change) window.workspacePages?.syncLocation();
     if (app.authorized) void window.groupWorkspace?.refresh();
+    if (app.online && botTarget()) void refreshBotReceipts();
     void window.workspaceAttention?.refresh();
     void window.workspaceActivity?.refresh();
     if (change !== app.change) void refresh();
@@ -1005,7 +1037,7 @@ function openChatLink(hash) {
   if (!text?.trim()) return;
   if (text.length > 1000 || query.getAll("draft").length !== 1) {
     show("notice", "The draft in this link is invalid or longer than 1,000 characters.");
-  } else if (app.online && live(active())) {
+  } else if (app.online && canCompose()) {
     if ($("task").value || replyDraft() || fileDraft().files.length || fileDraft().missing.length || app.busy || app.attaching) {
       show("notice", "The linked draft was skipped because this conversation already has a draft or is sending one.");
       return;
@@ -1903,7 +1935,7 @@ $("launch-form").addEventListener("submit", async (event) => {
 });
 
 $("task").addEventListener("input", () => {
-  if (app.selected) {
+  if (app.selected || botTarget()) {
     const key = draftKey();
     app.drafts.set(key, $("task").value);
     saveDirectDraft(key);
@@ -1935,14 +1967,14 @@ function attachLocalFiles(files) {
 }
 
 function directDictationDraft() {
-  if (!app.authorized || !app.online || !live(active()) || window.groupWorkspace?.active()) return null;
+  if (!app.authorized || !app.online || !canCompose() || window.groupWorkspace?.active()) return null;
   const field = $("task");
   return {key:draftKey(), field, canEdit:!field.disabled,
     limit:(fileDraft().files.length ? 12 : replyDraft() ? 14 : 16) * 1024};
 }
 
 function directAttachmentDraft() {
-  if (!app.authorized || !app.online || !app.attachments || !live(active())
+  if (!app.authorized || !app.online || !app.attachments || !canCompose()
     || window.groupWorkspace?.active()) return null;
   const {files} = fileDraft();
   return {key:draftKey(), canAdd:canStageAttachment(),
@@ -2061,7 +2093,7 @@ function bindComposerFiles(form, task, canAttach, addFiles, showError) {
 }
 
 function canStageAttachment() {
-  return !app.attaching && !app.busy && app.attachments && app.online && live(active());
+  return !app.attaching && !app.busy && app.attachments && app.online && canCompose();
 }
 
 async function queueConnectedFile(request, onError) {
@@ -2091,37 +2123,139 @@ async function queueConnectedFile(request, onError) {
   }
 }
 
+const botMessages = bot => "/api/bots/" + encodeURIComponent(bot.id) + "/messages";
+
+function clearDirect(slot) {
+  app.drafts.delete(slot);
+  app.replyDrafts.delete(slot);
+  app.directFiles.delete(slot);
+  saveDirectDraft(slot);
+  if (slot === draftKey()) {
+    $("task").value = "";
+    show("composer-error", "");
+  }
+}
+
+function rememberReceipt(bot, receipt, submission) {
+  if (!Number.isSafeInteger(receipt?.task_id) || receipt.task_id < 1) {
+    throw new Error("The workspace did not confirm a queued task. Keep this draft to retry.");
+  }
+  saveTabDraft("queued", bot.id + "/" + receipt.task_id,
+    {text:submission.task.slice(0, 80) || "Attachments", bot:bot.id, task:receipt.task_id});
+}
+
+async function submitDirect(bot, key, slot, task, reply_to, files = []) {
+  const path = bot ? botMessages(bot) : `/api/agents/${key}/messages`;
+  const message = {text:task.trim() ? task : "Read the attached files.", reply_to};
+  if (!bot) message.expected_core = app.core;
+  let submission;
+  if (bot || app.asyncIngest) {
+    const signature = JSON.stringify([task, reply_to, files.map(f => [f.name, f.size, f.lastModified])]);
+    const prior = readTabDraft("submission", slot);
+    submission = prior?.text === signature && prior.bot === bot?.id ? prior : {
+      text:signature, task, bot:bot?.id, template:bot?.template, model:bot?.model,
+      id:Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("")
+    };
+    message.client_message_id = submission.id;
+    if (bot) {
+      if (submission.template) message.requested_template = submission.template;
+      if (submission.model) message.requested_model = submission.model;
+    } else message.async_accept = true;
+    saveTabDraft("submission", slot, submission);
+  }
+  const token = app.token;
+  let receipt;
+  if (files.length) {
+    const upload = new FormData();
+    upload.append("message", JSON.stringify(message));
+    for (const file of files) upload.append("file", file);
+    receipt = await api(path + "/with-files", upload);
+  } else receipt = await api(path, message);
+  if (token !== app.token || !app.authorized) throw new Error("The workspace connection changed.");
+  if (bot) rememberReceipt(bot, receipt, submission);
+  saveTabDraft("submission", slot, null);
+}
+
+let checkingReceipts = false;
+async function refreshBotReceipts() {
+  const bot = botTarget();
+  if (!bot || checkingReceipts || app.busy) return;
+  checkingReceipts = true;
+  const slot = draftKey();
+  const token = app.token;
+  const current = () => app.authorized && app.token === token && slot === draftKey();
+  try {
+    const prior = readTabDraft("submission", slot);
+    const originalDraft = fileDraft();
+    if (prior?.bot === bot.id) {
+      const result = await api(botMessages(bot) + "/by-client/" + encodeURIComponent(prior.id)).catch(() => null);
+      if (result?.task_id && current() && !app.busy && readTabDraft("submission", slot) === prior) {
+        rememberReceipt(bot, result, prior);
+        saveTabDraft("submission", slot, null);
+        const [text, quote, names] = JSON.parse(prior.text);
+        const draft = fileDraft();
+        if (draft === originalDraft && $("task").value === text && replyDraft()?.id === quote?.id &&
+            JSON.stringify([...draft.missing, ...draft.files.map(f => f.name)]) === JSON.stringify(names.map(f => f[0]))) {
+          clearDirect(slot);
+          renderState();
+        }
+      }
+    }
+    if (!current()) return;
+    const queued = [...tabDraftShelf()].filter(([key, row]) => key.startsWith("queued:") && row.bot === bot.id);
+    const rows = await Promise.all(queued.map(async ([key, item]) => {
+      const path = botMessages(bot) + "/" + item.task;
+      const status = await api(path).catch(() => null);
+      if (!current()) return;
+      if (status && status.state !== "pending") {
+        if (status.state !== "sent") show("notice", status.detail || "Delivery unconfirmed. Check the conversation.");
+        saveTabDraft("queued", key.slice("queued:".length), null);
+        return;
+      }
+      const row = document.createElement("div");
+      row.textContent = `Queued on server · ${item.text} · ${status?.detail || ""} `;
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.textContent = "Cancel";
+      cancel.onclick = async () => {
+        cancel.disabled = true;
+        try {
+          const result = await api(path + "/cancel", {});
+          if (!result.cancelled) show("notice", "The workspace could no longer cancel this message.");
+          void refreshBotReceipts();
+        } catch (error) { show("notice", error.message); cancel.disabled = false; }
+      };
+      row.append(cancel);
+      return row;
+    }));
+    if (current()) {
+      $("queued-tasks").replaceChildren(...rows.filter(Boolean));
+      $("queued-tasks").hidden = !$("queued-tasks").childElementCount;
+    }
+  } finally { checkingReceipts = false; }
+}
+
 $("composer").addEventListener("submit", async (event) => {
   event.preventDefault();
   const agent = active();
-  if ($("send").disabled || !agent) return;
-  const key = idOf(agent);
+  const bot = botTarget();
+  if ($("send").disabled || (!agent && !bot)) return;
+  const key = app.selected;
   const draftId = draftKey();
   const current = () => draftKey() === draftId;
   const task = $("task").value;
   const files = fileDraft(draftId).files;
   const quote = replyDraft();
-  const reply_to = quote ? {id:quote.id, core:app.historyCore} : undefined;
+  const reply_to = quote ? {id:quote.id, core:quote.core || app.historyCore} : undefined;
   app.busy = true;
   show("composer-error", "");
   renderState();
   try {
-    const path = `/api/agents/${key}/messages`;
-    const message = {text:task, reply_to, expected_core:app.core};
-    if (files.length) {
-      const upload = new FormData();
-      upload.append("message", JSON.stringify(message));
-      for (const file of files) upload.append("file",file);
-      await api(path + "/with-files",upload);
-    } else await api(path,message);
-    app.drafts.delete(draftId);
-    app.replyDrafts.delete(draftId);
-    app.directFiles.delete(draftId);
-    saveDirectDraft(draftId);
-    if (current()) $("task").value = "";
+    await submitDirect(bot, key, draftId, task, reply_to, files);
+    clearDirect(draftId);
   } catch (error) {
     if (current()) show("composer-error", error.message);
-    else show("notice", `${title(agent)}: ${error.message}`);
+    else show("notice", `${agent ? title(agent) : bot.agent_name || bot.id}: ${error.message}`);
   } finally {
     app.busy = false;
     renderState();

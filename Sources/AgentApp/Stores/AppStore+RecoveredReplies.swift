@@ -8,6 +8,7 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
     let createdMs: UInt64
     let after: Int
     let taskDigest: Data
+    var botID: UUID? = nil
     var taskID: Int? = nil
     var personQueued: Bool? = nil
     var codexReference: String? = nil
@@ -39,12 +40,12 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
             switch task.state {
             case "pending": return .waiting
             case "not_sent": return .notSent(task.detail)
-            case "sent":
+            case "sent", "start_not_observed":
                 if let reply = rows.first(where: {
                     $0.id > taskID && $0.kind == "reply" && !$0.isMemoryProposal && !$0.text.isEmpty
                         && ($0.replyToId == taskID || $0.replyToIds?.contains(taskID) == true || $0.answerTo?.id == taskID)
                 }) { return .answered(reply, []) }
-                return .sent
+                return task.startNotObserved ? .waiting : .sent
             default: return .unresolved
             }
         }
@@ -65,12 +66,13 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
         return .waiting
     }
 
-    func read(from client: HerdrClient) async throws -> Outcome {
+    func read(from client: HerdrClient, session: HerdrClient.QueueStatus? = nil) async throws -> Outcome {
         var items: [HerdrClient.Item] = []
         var before: Int?
         repeat {
             try Task.checkCancellation()
-            let page = try await client.historyPage(core: core, address: address, createdMs: createdMs, before: before)
+            let page = try await client.historyPage(core: session?.core ?? core, address: session?.address ?? address,
+                                                    createdMs: session?.createdMs ?? createdMs, before: before)
             items.append(contentsOf: page.items)
             guard let next = page.before, next > after else { break }
             guard before.map({ next < $0 }) ?? true else { return .unresolved }
@@ -140,9 +142,25 @@ extension AppStore {
             return !Task.isCancelled && current()
         }
         var outcome: HerdrDeliveryReceipt.Outcome
+        var journalCore = receipt.core
         guard current() else { return false }
         do {
-            outcome = try await receipt.read(from: client)
+            if let id = receipt.botID, let task = receipt.taskID {
+                let status: HerdrClient.QueueStatus = try await client.get("/api/bots/\(id.uuidString.lowercased())/messages/\(task)")
+                guard current() else { return false }
+                if let user = trigger(of: row, in: conversation), user.metadata[Submission.reason] != status.detail {
+                    user.metadata[Submission.reason] = status.detail
+                    bot.objectWillChange.send()
+                }
+                if status.state == "pending" { return true }
+                if status.state == "not_sent" { outcome = .notSent(status.detail) }
+                else if status.state == "sent" || status.state == "start_not_observed" {
+                    journalCore = status.core
+                    outcome = try await receipt.read(from: client, session: status)
+                } else { outcome = .unresolved }
+            } else {
+                outcome = try await receipt.read(from: client)
+            }
         } catch HerdrClient.Failure.http(let code, _) where code == 404 || code == 410 {
             outcome = .unresolved
         } catch {
@@ -156,6 +174,7 @@ extension AppStore {
                 bot.objectWillChange.send()
                 save()
             }
+            if receipt.botID != nil { return true }
             let workspace: HerdrClient.Workspace
             do {
                 workspace = try await client.workspace()
@@ -216,7 +235,7 @@ extension AppStore {
             if let reason { addWarning(reason, in: conversation, after: row) }
         case .answered(let reply, let results):
             if receipt.personQueued == true { updateHerdrDelivery(.sent, for: row, in: conversation) }
-            restoreSavedAnswer(reply, results: results, for: row, in: bot, group: group, serverID: server.id)
+            restoreSavedAnswer(reply, results: results, for: row, in: bot, group: group, serverID: server.id, journalCore: journalCore)
         }
         row.deliveryReceipt = nil
         bot.objectWillChange.send()
@@ -226,15 +245,25 @@ extension AppStore {
     }
 
     func restoreSavedAnswer(_ reply: HerdrClient.Item, results: [HerdrPublishedResult], for row: ChatMessage,
-                                    in bot: Bot, group: GroupChat?, serverID: String) {
+                                    in bot: Bot, group: GroupChat?, serverID: String, journalCore: String? = nil) {
         let conversation: any Conversation = group as (any Conversation)? ?? bot
         guard let index = conversation.messages.firstIndex(where: { $0 === row }) else { return }
         let journalID = "\(serverID):\(reply.id)"
         let sharedTasks = row.deliveryReceipt?.personQueued == true ? (reply.replyToIds ?? []) : []
-        if sharedTasks.count > 1, row.attachments.isEmpty,
+        // The team feed may already have imported this answer while the client
+        // was offline. Preserve its identity and link the existing row.
+        if sharedTasks.count > 1 || row.deliveryReceipt?.botID == bot.id, row.attachments.isEmpty,
            row.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           let saved = conversation.messages.first(where: { $0 !== row && $0.metadata["herdrJournal"] == journalID }) {
-            saved.linkSharedWorkspaceReply(to: sharedTasks, serverID: serverID, in: conversation.messages)
+           let saved = conversation.messages.first(where: {
+               $0 !== row && $0.role == .assistant && $0.metadata["herdrJournal"] == journalID
+           }) {
+            if let journalCore { saved.metadata[Submission.journalCore] = journalCore }
+            if sharedTasks.count > 1 {
+                saved.linkSharedWorkspaceReply(to: sharedTasks, serverID: serverID, in: conversation.messages)
+            } else {
+                Self.applyHerdrReplyCorrelation(to: saved, replyToId: reply.replyToId ?? row.deliveryReceipt?.taskID,
+                                               replyToExcerpt: reply.replyToExcerpt, serverID: serverID, in: conversation.messages)
+            }
             conversation.messages.remove(at: index)
             return
         }
@@ -281,6 +310,7 @@ extension AppStore {
         }
         let targetRow = earlier.first ?? answer
         targetRow.metadata["herdrJournal"] = journalID
+        if let journalCore { targetRow.metadata[Submission.journalCore] = journalCore }
         if sharedTasks.count > 1 {
             targetRow.linkSharedWorkspaceReply(to: sharedTasks, serverID: serverID, in: conversation.messages)
         }

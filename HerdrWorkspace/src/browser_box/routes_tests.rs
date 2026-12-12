@@ -183,7 +183,7 @@ async fn status_says_off_until_enabled() {
     assert_eq!(r.get(&path).await, (200, json!({"state":"stopped","runtime":null})));
     // Opening the desktop is a first use: it starts the box.
     r.ticket(false).await;
-    assert_eq!(r.get(&path).await, (200, json!({"state":"running","runtime":"docker"})));
+    assert_eq!(r.get(&path).await, (200, json!({"state":"running","runtime":"docker","can_resume":true})));
     assert_eq!(r.post(&format!("{path}/stop"), json!({})).await, (200, json!({"state":"stopped"})));
     assert_eq!(r.get(&path).await.1["state"], "stopped");
 }
@@ -215,11 +215,14 @@ async fn a_second_controller_is_refused() {
     assert_eq!(r.w.browser_boxes.viewers_for_test(&r.bot), 1);
     assert_eq!(r.upgrade(&second).await.err(), Some(409));
     // A watcher is not a controller: it still connects.
+    let delayed = r.ticket(true).await;
     let watching = r.upgrade(&r.ticket(false).await).await.expect("a viewer connects");
     assert_eq!(r.w.browser_boxes.viewers_for_test(&r.bot), 2);
     held.close(None).await.unwrap();
     drop(held);
     r.until_released().await;
+    assert_eq!(r.upgrade(&delayed).await.err(), Some(409));
+    assert!(!crate::desktop::controlled(&r.key()));
     assert!(r.upgrade(&r.ticket(true).await).await.is_ok());
     drop(watching);
 }
@@ -847,4 +850,43 @@ async fn browser_box_keys_totp_and_passkey_routes() {
         .unwrap()
         .unwrap();
     assert_eq!(removed_cid, "live-cred-1");
+}
+
+#[tokio::test]
+async fn resuming_a_screen_cannot_reverse_stop_or_redeem_an_old_grant() {
+    let r = rig("box-resume", true).await;
+    let path = format!("/api/browser-boxes/{}", r.bot);
+    let ticket = r.ticket(true).await;
+    assert_eq!(r.post(&format!("{path}/stop"), json!({})).await.0, 200);
+    assert_eq!(r.post(&path, json!({"control":false,"existing_only":true})).await.0, 409);
+    assert_eq!(r.get(&path).await.1["state"], "stopped");
+    let new = r.ticket(false).await;
+    assert_eq!(r.upgrade(&ticket).await.err(), Some(409));
+    assert!(!crate::desktop::controlled(&r.key()));
+    assert!(r.upgrade(&new).await.is_ok());
+}
+
+#[tokio::test]
+async fn failed_takeover_does_not_replace_the_viewed_box() {
+    let r = rig("box-door-retry", true).await;
+    let watcher = r.upgrade(&r.ticket(false).await).await.unwrap();
+    let boxes = &r.w.browser_boxes;
+    let (port, original) = boxes.running(&r.bot).unwrap();
+    // Reject the door handshake once without touching a real browser or daemon.
+    let reject = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    boxes.running.lock().unwrap().get_mut(&r.bot).unwrap().port = reject.local_addr().unwrap().port();
+    let failure = tokio::spawn(async move { drop(reject.accept().await.unwrap()) });
+    assert_eq!(r.upgrade(&r.ticket(true).await).await.err(), Some(409));
+    failure.await.unwrap();
+    assert!(!crate::desktop::controlled(&r.key()));
+    assert_eq!(boxes.viewers_for_test(&r.bot), 1);
+    assert_eq!(boxes.running(&r.bot).unwrap().1.digest(), original.digest());
+    boxes.running.lock().unwrap().get_mut(&r.bot).unwrap().port = port;
+    drop(watcher);
+    let path = format!("/api/browser-boxes/{}", r.bot);
+    let (status, body) = r.post(&path, json!({"control":false,"existing_only":true})).await;
+    assert_eq!(status, 200);
+    let _resumed = r.upgrade(body["path"].as_str().unwrap()).await.unwrap();
+    assert_eq!(boxes.running(&r.bot).unwrap().1.digest(), original.digest());
+    assert!(!crate::desktop::controlled(&r.key()));
 }

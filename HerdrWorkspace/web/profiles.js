@@ -200,7 +200,7 @@
     const profile = current();
     const composer = byId("profile-first-compose");
     const field = byId("profile-first-task");
-    composer.hidden = !app.authorized || !profile || profile.sessions.length !== 0;
+    composer.hidden = !app.authorized || !profile || profile.sessions.length !== 0 || Boolean(botTarget());
     const text = composer.hidden ? "" : firstTask(profile.id);
     if (field.value !== text) field.value = text;
     const tooLong = text.length > 0 && new TextEncoder().encode(text).length > 16384;
@@ -278,7 +278,7 @@
   byId("profile-session").addEventListener("change", (event) => {
     const profile = current();
     const item = profile?.sessions.find((item) => event.target.value === item.core + "/" + idOf(item));
-    if (item) select(idOf(item), item.core, profile.id);
+    if (item) select(idOf(item), item.core, profile.id, true);
     event.target.focus();
   });
   byId("profile-start").addEventListener("click", () => { if (current()) openLaunch(current()); });

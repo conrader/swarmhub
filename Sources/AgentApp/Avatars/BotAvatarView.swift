@@ -206,7 +206,12 @@ struct ChatWelcome: View {
             VStack(spacing: 10) {
                 BotAvatar(bot: bot, size: 72, motion: .showcase, isWorking: store.isWorking(bot), probe: "showcase", facing: .down, isSelected: true)
                 Text("Say hello to \(bot.name)").font(.system(size: 17, weight: .semibold))
-                Text(store.createsHerdrBots(bot) ? "Ask for anything, or for a new bot to help." : "Ask for anything.").font(.callout).foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
+                if bot.showsReleaseNotesExample && !bot.isDemo && bot.backend == .herdr {
+                    Text("Write your own task or choose a draft to edit before sending.").font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text(store.createsHerdrBots(bot) ? "Ask for anything, or for a new bot to help." : "Ask for anything.").font(.callout).foregroundStyle(.secondary)
+                }
             }.frame(maxWidth: .infinity).padding(.vertical, 36)
         }
     }

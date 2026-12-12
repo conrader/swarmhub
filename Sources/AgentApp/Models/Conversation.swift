@@ -115,10 +115,12 @@ extension ChatMessage {
 
     /// A historical card keeps its quote on the user row so queue recovery and retries
     /// send the same question even if the agent has since moved on.
-    var modelText: String {
+    var modelText: String { modelText(includingQuote: true) }
+
+    func modelText(includingQuote: Bool) -> String {
         if role == .user, let request = metadata[GoalKey.request] { return request }
         if role == .user, let prefix = metadata[HelperGuidanceKey.prefix] { return prefix + "\n" + content }
-        let text = role == .user && metadata[ChoiceReply.quoteKey] != nil ? "In reply to “\(metadata[ChoiceReply.quoteKey] ?? "")”\n\(content)" : content
+        let text = includingQuote && role == .user && metadata[ChoiceReply.quoteKey] != nil ? "In reply to “\(metadata[ChoiceReply.quoteKey] ?? "")”\n\(content)" : content
         guard role == .user, metadata[QuickAckKey.forwarded] == "1", let sentence = metadata[QuickAckKey.sentence], !sentence.isEmpty else { return text }
         return text + QuickAckCopy.forward(sentence)
     }

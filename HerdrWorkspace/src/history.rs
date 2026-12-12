@@ -81,6 +81,8 @@ pub struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_to: Option<ReplyQuote>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    thread_session: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     followups: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     answer_to: Option<ReplyQuote>,
@@ -292,6 +294,21 @@ impl History {
         migrate(&db, crate::bots::configured_server_timezone().as_deref())?;
         recover_interrupted_parks(&db)?;
         let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+        // A bot upload cannot cross the terminal write boundary without committing
+        // dispatch_ms. Restore pre-write claims after a crash, never ambiguous writes.
+        tx.execute_batch(
+            "CREATE TEMP TABLE interrupted_uploads AS
+                SELECT p.task FROM person_pending p JOIN journal j ON j.id=p.task
+                 WHERE p.bot_message=1 AND p.state='delivering' AND p.dispatch_ms IS NULL AND j.state='pending'
+                   AND NOT EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=p.task)
+                   AND NOT EXISTS (SELECT 1 FROM task_reply_receipts WHERE task=p.task);
+             DELETE FROM person_turn_members WHERE task IN interrupted_uploads;
+             DELETE FROM session_active_task WHERE task_id IN interrupted_uploads;
+             UPDATE journal SET address=NULL,created_ms=NULL,detail='Waiting to retry after restart.'
+               WHERE id IN interrupted_uploads;
+             UPDATE person_pending SET state='pending',claimed_at_ms=NULL WHERE task IN interrupted_uploads;
+             DROP TABLE interrupted_uploads;"
+        )?;
         // A reply is durable proof of delivery even when the process stopped before
         // committing the queue settlement. Other interrupted writes are ambiguous.
         tx.execute(
@@ -733,7 +750,7 @@ impl History {
                       SELECT count(*) FROM journal followup WHERE followup.in_reply_to=journal.id AND followup.kind='task'
                     ) END,
                     answers_task, (SELECT substr(text,1,180) FROM journal task WHERE task.id=journal.answers_task),
-                    telemetry.model, telemetry.rerouted, journal.client_message_id
+                    telemetry.model, telemetry.rerouted, coalesce(journal.client_message_id,(SELECT client_id FROM person_pending WHERE task=journal.id))
              FROM journal LEFT JOIN workspace_pages ON workspace_pages.id=journal.page_id
              LEFT JOIN codex_turn_models telemetry ON telemetry.launch=journal.reply_for AND telemetry.event=journal.event_key
              WHERE core_id=?1 AND address=?2 AND created_ms=?3 AND journal.id<?4 AND {}
@@ -773,7 +790,14 @@ impl History {
                     answers_task,(SELECT substr(text,1,180) FROM journal task WHERE task.id=journal.answers_task),
                     telemetry.model,telemetry.rerouted, NULL
              FROM journal LEFT JOIN codex_turn_models telemetry ON telemetry.launch=journal.reply_for AND telemetry.event=journal.event_key
-             WHERE in_reply_to=?1 AND id<?2 AND core_id=?3 AND address=?4 AND created_ms=?5
+             WHERE id<?2 AND (
+                 (in_reply_to=?1 AND (
+                    (core_id=?3 AND address=?4 AND created_ms=?5)
+                    OR EXISTS(SELECT 1 FROM person_pending p WHERE p.task=journal.id AND p.bot_message=1)))
+                 OR id IN (
+                    SELECT l.reply_id FROM journal t JOIN person_pending p ON p.task=t.id
+                    JOIN journal_reply_links l ON l.task_id=t.id
+                    WHERE t.in_reply_to=?1 AND p.bot_message=1))
              ORDER BY id DESC LIMIT 31",
         )?;
         let mut items = statement
@@ -783,6 +807,7 @@ impl History {
             )?
             .collect::<Result<Vec<_>, _>>()?;
         populate_task_files(db, &mut items)?;
+        populate_reply_links(db, &mut items)?;
         Ok(Some(DirectThread {
             original,
             history: chronological_page(items),
@@ -1237,10 +1262,19 @@ impl History {
         head: &PersonPending,
         coalesce: bool,
     ) -> rusqlite::Result<Option<(Vec<PersonPending>, String)>> {
+        Self::claim_person_burst_for(db, head, coalesce, None)
+    }
+
+    pub(crate) fn claim_person_burst_for(
+        db: &mut Connection, head: &PersonPending, coalesce: bool,
+        binding: Option<(&str, &Terminal)>,
+    ) -> rusqlite::Result<Option<(Vec<PersonPending>, String)>> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(prompt) = tx.query_row(
             "SELECT prompt FROM person_pending
-             WHERE id=?1 AND state='pending' AND address=?2 AND created_ms=?3",
+             WHERE id=?1 AND state='pending' AND address=?2 AND created_ms=?3
+               AND NOT EXISTS (SELECT 1 FROM person_pending older WHERE older.bot=person_pending.bot
+                 AND older.id<person_pending.id AND older.state IN ('pending','delivering'))",
             params![head.id, head.address, head.created_ms],
             |row| row.get::<_, String>(0),
         ).optional()? else {
@@ -1251,7 +1285,7 @@ impl History {
         if coalesce && head.bot.is_some() {
             let mut rows = tx.prepare_cached(
                 "SELECT p.id,p.core_id,p.address,p.created_ms,p.task,p.prompt,
-                        j.text,j.in_reply_to IS NOT NULL OR EXISTS(
+                        j.text,p.bot_message OR j.in_reply_to IS NOT NULL OR EXISTS(
                             SELECT 1 FROM direct_task_files WHERE task_id=p.task)
                  FROM person_pending p JOIN journal j ON j.id=p.task
                  WHERE p.bot=?1 AND p.state='pending' AND p.id>=?2 ORDER BY p.id",
@@ -1296,6 +1330,12 @@ impl History {
                 params![item.task, head.task],
             )?;
         }
+        if let Some((core, agent)) = binding {
+            tx.execute(
+                "UPDATE journal SET core_id=?2,address=?3,created_ms=?4,agent=?5,detail=NULL WHERE id=?1",
+                params![head.task,core,agent.address,agent.created_ms,agent.display_name()],
+            )?;
+        }
         tx.commit()?;
         Ok(Some((batch, prompt)))
     }
@@ -1324,6 +1364,12 @@ impl History {
         }
         for item in batch {
             Self::release_person_pending(&tx, item.id)?;
+            tx.execute(
+                "UPDATE journal SET address=NULL,created_ms=NULL,detail='Waiting to retry delivery.'
+                 WHERE id=?1 AND state='pending' AND EXISTS (
+                   SELECT 1 FROM person_pending WHERE task=?1 AND bot_message=1 AND state='pending')",
+                [item.task],
+            )?;
             tx.execute("DELETE FROM person_turn_members WHERE task=?1", [item.task])?;
         }
         tx.commit()
@@ -1366,7 +1412,7 @@ impl History {
     /// Returns a claimed person message back to `pending` when the agent is still busy or unreachable.
     pub(crate) fn release_person_pending(db: &Connection, id: i64) -> rusqlite::Result<()> {
         db.execute(
-            "UPDATE person_pending SET state = 'pending', claimed_at_ms = NULL
+            "UPDATE person_pending SET state = 'pending', claimed_at_ms = NULL, dispatch_ms=NULL
              WHERE id = ?1 AND state = 'delivering'",
             [id],
         )?;
@@ -1392,7 +1438,7 @@ impl History {
     }
 
     fn expire_stale_person_pending_at(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
-        const EXPIRED: &str = "(state = 'pending' AND created_at_ms <= ?1)
+        const EXPIRED: &str = "(bot_message=0 AND state = 'pending' AND created_at_ms <= ?1)
             OR (state = 'delivering' AND COALESCE(claimed_at_ms, created_at_ms) <= ?2)";
         let waiting_cutoff = now_ms.saturating_sub(Self::PERSON_PENDING_TTL_MS);
         let delivery_cutoff = now_ms.saturating_sub(Self::PERSON_DELIVERING_TTL_MS);
@@ -1654,6 +1700,8 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-client-message-id.sql"),
         include_str!("migrate-retry-not-sent.sql"),
         include_str!("migrate-person-queue-triage.sql"),
+        include_str!("migrate-bot-person-messages.sql"),
+        include_str!("migrate-browser-box-handoff.sql"),
     ]
 }
 
@@ -1845,7 +1893,7 @@ pub(crate) fn migrate(
             } else {
                 db.execute_batch(script)?;
             }
-        } else if matches!(target, 139 | 140 | 148) {
+        } else if matches!(target, 139 | 140 | 148 | 149) {
             // A historical migration may be replayed and reset user_version while keeping newer columns.
             let mut sql = String::new();
             for line in script.lines() {
@@ -2314,6 +2362,7 @@ fn item(row: &Row<'_>) -> rusqlite::Result<Item> {
         codex_model: row.get(17)?,
         codex_rerouted: row.get(18)?,
         reaction: row.get(11)?,
+        thread_session: None,
         reply_to: match row.get(12)? {
             Some(id) => Some(ReplyQuote {
                 id,
@@ -2362,6 +2411,14 @@ fn populate_reply_links(db: &Connection, items: &mut [Item]) -> rusqlite::Result
         "SELECT min(reply_id) FROM journal_reply_links WHERE task_id = ?1",
     )?;
     for item in items.iter_mut() {
+        if let Some(quote) = &item.reply_to {
+            item.thread_session = db.query_row(
+                "SELECT core_id,address,created_ms FROM journal WHERE id=?1 AND kind='reply' AND address IS NOT NULL",
+                [quote.id], |r| Ok(serde_json::json!({
+                    "core":r.get::<_,String>(0)?, "address":r.get::<_,String>(1)?, "created_ms":r.get::<_,i64>(2)?
+                })),
+            ).optional()?;
+        }
         if item.kind == "reply" {
             if let Some((reply_to_id, task_text)) = reply_lookup
                 .query_row([item.id], |row| {
@@ -2512,6 +2569,51 @@ mod tests {
         let expected: Vec<usize> = (1..=versions.len()).collect();
         assert_eq!(versions, expected, "migration versions must run 1..=latest with no gap and no duplicate");
         assert_eq!(latest_version(), versions.len());
+    }
+
+    #[test]
+    fn migrations_preserve_queue_and_browser_handoff() -> rusqlite::Result<()> {
+        for start in [0, 148] {
+            let db = Connection::open_in_memory()?;
+            for script in migrations().iter().take(start) {
+                db.execute_batch(script)?;
+            }
+            let version = || db.query_row("PRAGMA user_version", [], |row| row.get::<_, usize>(0));
+            assert_eq!(version()?, start);
+            if start == 148 {
+                db.execute_batch(
+                    "INSERT INTO journal (id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                         VALUES (1,'core','t1',100,'bot','task','sent','legacy',100);
+                     INSERT INTO person_pending (bot,core_id,address,created_ms,task,prompt,created_at_ms)
+                         VALUES ('bot','core','t1',100,1,'legacy',100);
+                     INSERT INTO browser_box_cleanup (bot,daemon,active) VALUES ('bot','fixture',1);",
+                )?;
+            }
+            migrate(&db, None).unwrap();
+            assert_eq!(version()?, latest_version());
+            if start == 148 {
+                assert_eq!(db.query_row(
+                    "SELECT prompt FROM person_pending WHERE task=1 AND bot_message=0 AND client_id IS NULL",
+                    [], |row| row.get::<_, String>(0),
+                )?, "legacy");
+                db.execute_batch(
+                    "INSERT INTO legacy_message_keys VALUES ('bot','client',1);
+                     INSERT INTO browser_box_handoff (bot,since_ms,handback_seq,door_digest)
+                         SELECT bot,123,7,x'AB' FROM browser_box_cleanup WHERE active=1 AND daemon='fixture';",
+                )?;
+            }
+            migrate(&db, None).unwrap();
+            assert_eq!(version()?, latest_version());
+            let preserved: usize = db.query_row(
+                "SELECT count(*) FROM person_pending p
+                 JOIN legacy_message_keys k USING (task,bot)
+                 JOIN browser_box_handoff h USING (bot)
+                 WHERE p.prompt='legacy' AND k.client_id='client' AND h.handback_seq=7 AND h.door_digest=x'AB'",
+                [], |row| row.get(0),
+            )?;
+            assert_eq!(preserved, usize::from(start == 148));
+        }
+        Ok(())
     }
 
     /// Migrations run by the version they declare: a database at 111 goes to the newest version, opening it again

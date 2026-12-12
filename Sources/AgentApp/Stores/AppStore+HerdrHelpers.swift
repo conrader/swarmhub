@@ -496,6 +496,7 @@ extension AppStore {
         let request = needsLogin && !herdrTunnels.isOpen(serverID) ? server : nil
         if sshLoginRequests[serverID] != request { sshLoginRequests[serverID] = request }
         if let workspace {
+            botQueueCores[server] = workspace.botMessageQueue == true ? workspace.core ?? "" : nil
             let rows = AIQuota.rows(workspace.aiQuota ?? [], server: server, core: workspace.core)
             if herdrAIQuotas[server.id] != rows { herdrAIQuotas[server.id] = rows }
         }

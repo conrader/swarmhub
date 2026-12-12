@@ -94,6 +94,16 @@ extension AppStore {
                     try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString); continue
                 }
                 if record.state == .submitting || record.state == .uncertain {
+                    if record.kind == .turn, let bot = conversation as? Bot, anchor.content == record.text,
+                       anchor.metadata[TurnWaitCopy.key] == "waiting", canSubmitToWorkspace(anchor, bot: bot),
+                       !bot.messages.contains(where: { $0.metadata[TurnKey.forUser] == anchor.id.uuidString }) {
+                        // An older build may already have launched this task. Never enqueue it again.
+                        anchor.metadata[Submission.reconcileOnly] = "1"
+                        anchor.metadata[Submission.attempted] = "1"
+                        insertNextMessage(QueuedNextMessage(id: record.id, conversation: bot, bubble: anchor,
+                                                           kind: .turn, predecessor: .independent, restored: true))
+                        continue
+                    }
                     var changed = anchor.metadata[TurnWaitCopy.key] == "waiting"
                     if changed { endWait(anchor, in: conversation) }
                     if ["delivered", "server"].contains(anchor.metadata[SteerKey.steer] ?? "") {
@@ -244,6 +254,12 @@ extension AppStore {
         var kept: [QueuedNextMessage] = []
         for var next in turns.nextMessages {
             guard next.restored else { kept.append(next); continue }
+            if next.kind == .turn, let bot = next.conversation as? Bot, canSubmitToWorkspace(next.bubble, bot: bot) {
+                if next.bubble.metadata[Submission.reconnect] != nil { next.bubble.metadata[Submission.problem] = nil }
+                next.restored = false
+                kept.append(next)
+                continue
+            }
             if next.predecessor == .conversation, let reply = unconfirmedReply(in: next.conversation) {
                 giveBack(next)
                 addWarning("A queued message was not sent after the restart: the reply before it did not finish. Send the message again.",

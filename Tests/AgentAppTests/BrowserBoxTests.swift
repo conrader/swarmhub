@@ -467,6 +467,12 @@ private func closedLoopbackPort() -> Int? {
     viewer.received(["event": "connect", "control": true])
     #expect(scripts.contains { $0.contains("pasteText(\"hello from mac\")") })
 
+    viewer.setPaused(true)
+    viewer.received(["event": "clipboard", "text": "hidden"])
+    #expect(written.isEmpty)
+    #expect(!viewer.handleEditAction(.paste))
+    viewer.setPaused(false)
+
     // Remote clipboard writes to NSPasteboard once and ignores duplicates.
     viewer.received(["event": "clipboard", "text": "copied in linux chrome"])
     viewer.received(["event": "clipboard", "text": "copied in linux chrome"])
@@ -589,6 +595,8 @@ private func closedLoopbackPort() -> Int? {
     }
     let result = try #require(try await viewer.webView.evaluateJavaScript("""
     (() => {
+      // Offscreen WebKit can stay hidden even after orderFront on a headless Mac.
+      Object.defineProperty(document, 'hidden', { value: false, configurable: true });
       // Supply two in-process RFB servers to the real viewer, without listening on a port.
       const packets = [];
       let socket;
@@ -685,6 +693,9 @@ private func closedLoopbackPort() -> Int? {
       mouse(canvas, 'mousedown', 1, 50);
       window.swarmBox.pause(true);
       const pausedDrag = packets.splice(0);
+      mouse(canvas, 'mousedown', 1, 50);
+      mouse(canvas, 'mouseup', 0, 50);
+      const hiddenClick = packets.splice(0);
       window.swarmBox.pause(false);
 
       mouse(canvas, 'mousedown', 1, 50);
@@ -715,7 +726,7 @@ private func closedLoopbackPort() -> Int? {
         disconnectedCapture: rfb._mouseCaptured,
         click, nextClick, drag, beforeWatching, whileWatching, afterWatching,
         watchingCursors, controllingCursors, capturedTarget, draggingCursors,
-        outsideDrag, cancelledDrag, pausedDrag, recoveredDrag
+        outsideDrag, cancelledDrag, pausedDrag, hiddenClick, recoveredDrag
       };
     })()
     """) as? [String: Any])
@@ -732,6 +743,7 @@ private func closedLoopbackPort() -> Int? {
     #expect(result["drag"] as? [[Int]] == [[1, 60, 40], [1, 80, 40], [1, 100, 40], [0, 110, 40]])
     #expect(result["outsideDrag"] as? [[Int]] == [[1, 60, 40], [1, 398, 40], [0, 398, 40]])
     #expect(result["cancelledDrag"] as? [[Int]] == [[1, 60, 40], [1, 80, 40], [0, 80, 40]])
+    #expect(result["hiddenClick"] as? [[Int]] == [])
     #expect(result["pausedDrag"] as? [[Int]] == [[1, 60, 40], [0, 60, 40]])
     #expect(result["recoveredDrag"] as? [[Int]] == [[1, 60, 40], [0, 60, 40], [1, 70, 40], [0, 70, 40]])
     #expect(result["beforeWatching"] as? [[Int]] == [[1, 60, 40]])
@@ -921,9 +933,11 @@ private func closedLoopbackPort() -> Int? {
 
 @MainActor @Test func expandedBrowserBoxStateTransitionsAndHolderGuards() {
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
-    let server = HerdrServer(id: "srv-1", name: "Studio", kind: .local, address: "")
+    let server = store.herdrServers[0]
     let botA = UUID()
     let botB = UUID()
+    store.bots = [Bot(id: botA, name: "Jarvis", backend: .herdr), Bot(id: botB, name: "Apex", backend: .herdr)]
+    store.browserBoxBots[server.id] = .everyBot
     let reqA = BrowserBoxWindowRequest(server: server, bot: botA, botName: "Jarvis")
     let reqB = BrowserBoxWindowRequest(server: server, bot: botB, botName: "Apex")
 
@@ -1202,8 +1216,10 @@ private func closedLoopbackPort() -> Int? {
 @MainActor @Test func expandAndCollapseKeepBrowserBoxModelAttachedAndDoubleClickIntact() throws {
     _ = NSApplication.shared
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
-    let server = HerdrServer(id: "srv-1", name: "Studio", kind: .local, address: "")
+    let server = store.herdrServers[0]
     let botID = UUID()
+    store.bots = [Bot(id: botID, name: "Jarvis", backend: .herdr)]
+    store.browserBoxBots[server.id] = .everyBot
     let model = store.browserBoxSession(bot: botID, server: server)
 
     func doubleClick() throws -> NSEvent {

@@ -1,0 +1,225 @@
+use super::{CompletionLaunch, Terminal, Workspace, completion_launch, start_configured};
+use crate::{StoreError, bots, groups::Upload};
+use rusqlite::{OptionalExtension, params};
+
+pub(super) struct Request {
+    owner: String,
+    template: Option<String>,
+    model: Option<String>,
+}
+
+pub(super) enum Hold {
+    Wait(String),
+    Failed(&'static str),
+}
+
+fn hold(reason: &str) -> Hold {
+    Hold::Wait(reason.to_owned())
+}
+
+pub(super) fn wait(w: &Workspace, task: i64, reason: &str) {
+    if let Ok(db) = w.history.db() {
+        let _ = db.execute(
+            "UPDATE journal SET detail=?2 WHERE id=?1 AND state='pending' AND detail IS NOT ?2
+             AND EXISTS (SELECT 1 FROM person_pending WHERE task=?1 AND state='pending')",
+            params![task, reason],
+        );
+    }
+}
+
+pub(super) fn files(w: &Workspace, task: i64) -> Result<Vec<Upload>, StoreError> {
+    let db = w.history.reader()?;
+    let mut stmt =
+        db.prepare("SELECT name,data FROM direct_task_files WHERE task_id=?1 ORDER BY id")?;
+    Ok(stmt
+        .query_map([task], |row| {
+            Ok(Upload {
+                name: row.get(0)?,
+                data: row.get::<_, Vec<u8>>(1)?.into(),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+impl Request {
+    pub(super) fn load(w: &Workspace, task: i64) -> Result<Option<Self>, StoreError> {
+        Ok(w.history.reader()?.query_row(
+            "SELECT bot,requested_template,requested_model FROM person_pending WHERE task=?1 AND bot_message=1",
+            [task], |r| Ok(Self { owner:r.get(0)?, template:r.get(1)?, model:r.get(2)? }),
+        ).optional()?)
+    }
+
+    fn current(&self, w: &Workspace, task: i64) -> Result<bots::Bot, Hold> {
+        let db = w
+            .history
+            .reader()
+            .map_err(|_| hold("Waiting for storage."))?;
+        let mut bot = bots::one(&db, &self.owner)
+            .map_err(|_| hold("Waiting for the bot directory."))?
+            .ok_or(Hold::Failed("This bot was removed."))?;
+        if bot.sleeping {
+            return Err(hold("Waiting for the bot to wake."));
+        }
+        if bots::quota_fallback::held(&db, &bot.id)
+            || bots::quota_fallback::active(&db, &bot.id).is_some()
+        {
+            return Err(hold("Waiting for the selected model’s quota."));
+        }
+        let pending = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM person_pending WHERE bot=?1 AND task=?2 AND state='pending')",
+            params![self.owner, task], |r| r.get::<_,bool>(0),
+        ).unwrap_or(false);
+        if !pending {
+            return Err(hold("Waiting for the queue."));
+        }
+        if let Some(t) = &self.template {
+            bot.template.clone_from(t);
+        }
+        if let Some(m) = &self.model {
+            bot.model.clone_from(m);
+        }
+        Ok(bot)
+    }
+
+    fn matches(&self, w: &Workspace, agent: &Terminal) -> Result<bool, Hold> {
+        if self
+            .template
+            .as_ref()
+            .is_some_and(|t| Some(t) != agent.template.as_ref())
+        {
+            return Ok(false);
+        }
+        let Some(model) = self.model.as_deref() else {
+            return Ok(true);
+        };
+        let db = w
+            .history
+            .reader()
+            .map_err(|_| hold("Waiting for model information."))?;
+        let actual: Option<String> = db
+            .query_row(
+                // A provider default is a launch choice. Codex can report a concrete
+                // session model even when the launch had no model override.
+                "SELECT coalesce(CASE WHEN ?2 != '@provider-default' THEN codex_session_model END,
+                                 json_extract(launch_runtime,'$.model_id'))
+                 FROM journal WHERE launch_key=?1",
+                params![agent.launch_key(), model],
+                |r| r.get(0),
+            )
+            .map_err(|_| hold("Waiting for model information."))?;
+        Ok(actual.as_deref() == (model != "@provider-default").then_some(model))
+    }
+
+    pub(super) async fn resolve(
+        &self,
+        w: &Workspace,
+        core: &str,
+        task: i64,
+    ) -> Result<Terminal, Hold> {
+        let bot = self.current(w, task)?;
+        let mut agents = w
+            .core
+            .agents()
+            .await
+            .map_err(|_| hold("Waiting for Herdr Core."))?;
+        match completion_launch(w, core, &agents, &bot.id)
+            .map_err(|_| hold("Waiting for the bot session."))?
+        {
+            CompletionLaunch::Unmapped => Err(hold("Waiting for a unique bot session.")),
+            CompletionLaunch::Absent => {
+                let bot = self.current(w, task)?;
+                start_configured(w, &bot, None, true)
+                    .await
+                    .map_err(|e| hold(&format!("Waiting to start the bot. {e}")))
+            }
+            CompletionLaunch::Current(i) => {
+                let agent = agents.swap_remove(i);
+                if self.matches(w, &agent)? {
+                    return Ok(agent);
+                }
+                // Validate the replacement before retiring a usable launch. Re-read the exact
+                // incarnation under the same lock used by task delivery and /end-if-idle.
+                let templates = w
+                    .core
+                    .templates()
+                    .await
+                    .map_err(|_| hold("Waiting for model information."))?;
+                let catalog = crate::runtimes::Catalog::load(w.history.file());
+                let target = super::bot_template(&bot, &templates, &catalog)
+                    .ok_or_else(|| hold("Waiting for the selected template."))?;
+                if self.model.as_deref().is_some_and(|m| {
+                    m != "@provider-default"
+                        && !catalog.model_target(target).is_some_and(|t| t.accepts(m))
+                }) {
+                    return Err(hold("Waiting for the selected model."));
+                }
+                let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
+                let agents = w
+                    .core
+                    .agents()
+                    .await
+                    .map_err(|_| hold("Waiting for Herdr Core."))?;
+                let live = agents
+                    .iter()
+                    .find(|a| {
+                        a.address == agent.address
+                            && a.created_ms == agent.created_ms
+                            && a.launch_key() == agent.launch_key()
+                    })
+                    .ok_or_else(|| hold("Waiting for the current launch."))?;
+                let key = live
+                    .launch_key()
+                    .ok_or_else(|| hold("Waiting for the launch identity."))?;
+                if self.matches(w, live)?
+                    || !crate::rollover_idle(w, live).await
+                    || crate::check_rollover(w, core, &agents, live, key).is_err()
+                {
+                    return Err(hold(
+                        "Model switch waiting for work, helpers or approvals to finish.",
+                    ));
+                }
+                self.current(w, task)?;
+                w.core
+                    .end(live)
+                    .await
+                    .map_err(|_| hold("Waiting for the current session to end."))?;
+                w.drafts.clear_steps(key);
+                Err(hold("Starting the selected model."))
+            }
+        }
+    }
+
+    pub(super) async fn ready(
+        &self,
+        w: &Workspace,
+        _core: &str,
+        agent: &Terminal,
+        task: i64,
+    ) -> Result<(), &'static str> {
+        self.current(w, task)
+            .map_err(|_| "Waiting for the bot to be available.")?;
+        if !self.matches(w, agent).unwrap_or(false) {
+            return Err("Waiting for the selected model.");
+        }
+        if agent.require_live().is_err() {
+            return Err("Waiting for a live session.");
+        }
+        if agent
+            .launch_key()
+            .is_none_or(|key| w.approvals.waits_on(key).unwrap_or(true))
+            || agent.status.as_ref().is_some_and(|s| s.state == "blocked")
+        {
+            return Err("Waiting for approval or a terminal decision.");
+        }
+        // A runtime without status can still publish its answer. That permits
+        // another turn, but is insufficient evidence to retire the launch.
+        let answered = agent.status.is_none()
+            && agent.launch_key().is_some_and(|key| {
+                w.history.reader().is_ok_and(|db| super::latest_turn_replied(&db, key))
+            });
+        if !answered && !crate::rollover_idle(w, agent).await {
+            return Err("Waiting for the current task to finish.");
+        }
+        Ok(())
+    }
+}

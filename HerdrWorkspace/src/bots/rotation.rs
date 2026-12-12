@@ -117,7 +117,12 @@ pub(super) fn ready(agent: &Terminal) -> bool {
             .is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
 }
 
-pub(super) fn is_large_window(window: Option<i64>, template: &str, model: Option<&str>) -> bool {
+pub(super) fn is_large_window(
+    window: Option<i64>,
+    template: &str,
+    model: Option<&str>,
+    codex_session_model: Option<&str>,
+) -> bool {
     window.filter(|&tokens| tokens > 0).map_or_else(
         || {
             let template = template.to_ascii_lowercase();
@@ -130,7 +135,11 @@ pub(super) fn is_large_window(window: Option<i64>, template: &str, model: Option
                         || model.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == "1m")
                 })
         },
-        |window| window >= LARGE_WINDOW_MIN_TOKENS,
+        // Codex reports the usable 95% window. A launch override alone proves nothing.
+        |window| window >= LARGE_WINDOW_MIN_TOKENS
+            || (template == "swarmhub-codex"
+                && model.or(codex_session_model) == Some(crate::codex_agent::ASTRA_MODEL)
+                && window >= crate::codex_agent::ASTRA_CONTEXT_WINDOW * 95 / 100),
     )
 }
 
@@ -145,18 +154,19 @@ fn due(
     if !ready(agent) || set.auto_rotate_context_tokens == 0 {
         return Ok(None);
     }
-    let Some((Some(tokens), window, model)) = db
+    let Some((Some(tokens), window, model, codex_session_model)) = db
         .query_row(
             "SELECT json_extract(session_usage,'$.context_tokens'),
                     CASE WHEN json_type(session_usage,'$.window_tokens') = 'integer'
                               AND typeof(json_extract(session_usage,'$.window_tokens')) = 'integer'
                          THEN json_extract(session_usage,'$.window_tokens') END,
                     CASE WHEN json_type(session_usage,'$.model') = 'text'
-                         THEN json_extract(session_usage,'$.model') END FROM journal j
+                         THEN json_extract(session_usage,'$.model') END, codex_session_model FROM journal j
              WHERE launch_key=?1 AND core_id=?2 AND address=?3 AND created_ms=?4 AND json_valid(session_usage)
                AND NOT EXISTS(SELECT 1 FROM bot_context_rotations WHERE launch=j.id)",
             params![key, core, agent.address, agent.created_ms],
-            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?)),
+            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?)),
         )
         .optional()?
     else {
@@ -177,6 +187,7 @@ fn due(
         window,
         agent.template.as_deref().unwrap_or(&bot.template),
         model.as_deref(),
+        codex_session_model.as_deref(),
     );
     let emergency_window = window.or(large_window.then_some(LARGE_WINDOW_FALLBACK_TOKENS));
     let emergency = emergency_window.is_some_and(|window| {
@@ -897,6 +908,41 @@ mod tests {
 
         let disabled = Settings { auto_rotate_context_tokens: 0, ..settings };
         assert!(due(&db, "core", &agent, &key, &disabled, now).unwrap().is_none());
+    }
+
+    #[test]
+    fn expanded_astra_requires_confirmation_and_preserves_rotation_safety() {
+        let (_dir, history) = super::super::testing::journal(&["Infra"]);
+        let key = super::super::testing::session(&history, "Infra", "t1");
+        let db = history.db().unwrap();
+        let settings = Settings::default();
+        let now = 100_000_000;
+        db.execute("UPDATE journal SET codex_session_model='gpt-6.3-astra' WHERE launch_key=?1", [&key]).unwrap();
+        for (window, tokens, idle, state, expected) in [
+            (None, 222_000, 600, "done", true),
+            (Some(258_400), 222_000, 599, "done", false),
+            (Some(258_400), 222_000, 600, "done", true),
+            (Some(258_400), 232_560, 1, "done", true),
+            (Some(828_400), 299_999, 900, "done", false),
+            (Some(828_400), 300_000, 899, "done", false),
+            (Some(828_400), 300_000, 900, "done", true),
+            (Some(828_400), 499_999, 600, "done", false),
+            (Some(828_400), 500_000, 599, "done", false),
+            (Some(828_400), 500_000, 600, "done", true),
+            (Some(828_400), 662_719, 1, "done", false),
+            (Some(828_400), 662_720, 1, "done", true),
+            (Some(828_400), 662_720, 900, "working", false),
+        ] {
+            let agent: Terminal = serde_json::from_value(serde_json::json!({
+                "address": "t1", "created_ms": 42, "name": "infra", "template": "swarmhub-codex",
+                "state": "live", "status_ms": now - idle * 1000,
+                "status": {"state": state, "app": "codex", "msg": ""}
+            })).unwrap();
+            let usage = serde_json::json!({"context_tokens": tokens, "window_tokens": window});
+            db.execute("UPDATE journal SET session_usage=?1 WHERE launch_key=?2", params![usage.to_string(), key]).unwrap();
+            assert_eq!(due(&db, "core", &agent, &key, &settings, now).unwrap().is_some(), expected,
+                "window={window:?}, tokens={tokens}, idle={idle}, state={state}");
+        }
     }
 
     #[test]

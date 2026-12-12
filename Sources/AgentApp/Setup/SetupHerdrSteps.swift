@@ -1,16 +1,11 @@
 import AppKit
 import SwiftUI
 
-/// Where the wizard is, as a row of dots under its content: the current step is the dark one. `count` is one less
-/// once the server is known to offer nothing for the optional bots.
+/// The primary action on Main bot finishes setup. Extra screens are opt-in.
 struct SetupWizardProgress: View {
-    let current: Int
-    var count = WizardCopy.steps.count
-    /// The step's name where it is not one of the usual four.
-    var name: String? = nil
+    let flow: SetupFlow
     var body: some View {
-        Text(name ?? WizardCopy.steps[current]).font(.caption).foregroundStyle(.secondary)
-        .accessibilityElement(children: .ignore).accessibilityLabel(WizardCopy.stepLabel(current, of: count, name: name))
+        Text(WizardCopy.progress(flow)).font(.caption).foregroundStyle(.secondary)
     }
 }
 
@@ -35,8 +30,7 @@ extension HerdrServer.Kind {
 
 /// Step 1: one sentence on what the app is, and where the bots run, as two large options. This Mac is first and is
 /// selected; a server is reached over SSH (the app opens the connection). The way few people need, an address
-/// someone already forwarded, is folded under "Advanced". A ready-made server is only announced, as a quiet line
-/// under the options (`ManagedHosting.isAvailable` is false: nothing can be ordered, sent or charged). A click
+/// someone already forwarded, is folded under "Advanced". A click
 /// selects, Continue (or Return, or a double click) goes on.
 struct SetupHerdrWelcomeStep: View {
     @Binding var flow: SetupFlow
@@ -58,11 +52,13 @@ struct SetupHerdrWelcomeStep: View {
                 if saved.isEmpty {
                     place(.local, SetupCopy.herdrLocalTitle, WizardCopy.localDetail)
                     place(.ssh, SetupCopy.herdrSSHTitle, WizardCopy.sshDetail)
-                    ReadyMadeServerNote().padding(.top, 2)
                     QuietFold(title: WizardCopy.otherWays, isOpen: Binding(get: { showOther || flow.place == .address }, set: { showOther = $0 })) {
                         place(.address, SetupCopy.herdrAddressTitle, WizardCopy.addressDetail)
                     }.padding(.top, 6)
                 }
+                Label(WizardCopy.privacy, systemImage: "hand.raised")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
             }.frame(maxWidth: AppleMetrics.column + 40)
         }
     }

@@ -2171,6 +2171,9 @@ pub(crate) fn helper_budget_metrics(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct MainTurnMetrics {
+    pub(crate) input_index: Option<i64>,
+    pub(crate) input_ms: Option<i64>,
+    pub(crate) tool_running: bool,
     pub(crate) tool_calls: u32,
     pub(crate) llm_calls: u32,
     pub(crate) context_tokens: i64,
@@ -2181,12 +2184,16 @@ fn is_mid_turn_guard_steer(content: Option<&str>) -> bool {
     let Some(text) = content else {
         return false;
     };
-    text.contains(crate::bots::turn_guard::MARATHON_STEER_PREFIX)
-        || text.contains("[From SwarmHub] Your main session has been running inline tools")
-        || text.contains("[From SwarmHub] A message from the person is waiting while this background turn runs")
+    let text = text.trim_start().strip_prefix("<USER_REQUEST>").unwrap_or(text).trim_start();
+    text.starts_with(crate::bots::turn_guard::MARATHON_STEER_PREFIX)
+        || text.starts_with("[From SwarmHub] Your main session has been running inline tools")
+        || text.starts_with("[From SwarmHub] A message from the person is waiting while this background turn runs")
 }
 
 fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> MainTurnMetrics {
+    let mut input_index = None;
+    let mut input_ms = None;
+    let mut running = std::collections::HashSet::new();
     let mut tool_calls: u32 = 0;
     let mut llm_calls: u32 = 0;
     let mut turn_context_tokens: i64 = 0;
@@ -2208,6 +2215,11 @@ fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> 
             "USER_INPUT" => {
                 pending_planner_calls = 0;
                 if !is_mid_turn_guard_steer(step["content"].as_str()) {
+                    input_index = step["step_index"].as_i64();
+                    input_ms = step["created_at"].as_str()
+                        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                        .map(|at| at.timestamp_millis());
+                    running.clear();
                     tool_calls = 0;
                     llm_calls = 0;
                     turn_context_tokens = 0;
@@ -2218,6 +2230,9 @@ fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> 
                 }
             }
             "PLANNER_RESPONSE" => {
+                // A planner response is no longer an executing tool, including the final
+                // answer before the Stop hook has published it to the journal.
+                running.clear();
                 let is_model = step["source"].as_str().is_none_or(|s| s == "MODEL");
                 if is_model {
                     let counted = match step["step_index"].as_u64() {
@@ -2264,6 +2279,14 @@ fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> 
                 }
             }
             "TOOL_CALL" | "RUN_COMMAND" | "GENERIC" => {
+                // RUNNING and DONE share an index. Update liveness before deduping counts.
+                if let Some(idx) = step["step_index"].as_u64() {
+                    if step["status"] == "RUNNING" {
+                        running.insert(idx);
+                    } else {
+                        running.remove(&idx);
+                    }
+                }
                 let unseen = match step["step_index"].as_u64() {
                     Some(idx) => seen_exec_indices.insert(idx),
                     None => true,
@@ -2300,6 +2323,9 @@ fn parse_main_turn_metrics(log: &Transcript, session_usage_ctx: Option<i64>) -> 
     }
 
     MainTurnMetrics {
+        input_index,
+        input_ms,
+        tool_running: !running.is_empty(),
         tool_calls,
         llm_calls,
         context_tokens: turn_context_tokens.max(session_usage_ctx.unwrap_or(0).max(0)),
@@ -2319,10 +2345,8 @@ pub(crate) fn main_turn_metrics(
     match log {
         Some(log) => Some(parse_main_turn_metrics(&log, session_usage_ctx)),
         None => session_usage_ctx.map(|ctx| MainTurnMetrics {
-            tool_calls: 0,
-            llm_calls: 0,
             context_tokens: ctx.max(0),
-            consecutive_polls: 0,
+            ..Default::default()
         }),
     }
 }

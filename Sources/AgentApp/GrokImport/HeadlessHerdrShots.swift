@@ -39,7 +39,8 @@ import SwiftUI
     static let thisMac = ["herdr-mac-offer", "herdr-mac-offer-core-there", "herdr-mac-fetching", "herdr-mac-installing", "herdr-mac-port-busy", "herdr-mac-no-ai",
                           "herdr-mac-ai-checking", "herdr-mac-ais", "herdr-mac-removed"]
     static let inspector = ["herdr-model-tab-narrow", "herdr-routines-details", "herdr-media-details"]
-    static let names = inspector + wizard + other + skills + projects + statuses + updates + thisMac + HeadlessSkillLibraryShots.names
+    static let resume = ["herdr-w2-resume", "herdr-w2-retry-edited", "herdr-w3-mixed-ais"]
+    static let names = inspector + wizard + resume + other + skills + projects + statuses + updates + thisMac + HeadlessSkillLibraryShots.names
 
     /// What the service on a Mac says, for the shots: both AI programs found, or neither.
     static func localReport(found: Bool) -> HerdrLocalReport {
@@ -196,6 +197,19 @@ import SwiftUI
         for (name, flow) in zip(wizard, wizardFlows(server: server, thisMac: store.herdrServers[0])) {
             write(name, await png(AnyView(SetupView(preset: flow, presetTesting: name.hasSuffix("-testing"))), store, HeadlessSetup.size))
         }
+        var returning = SetupFlow(resuming: .ssh)
+        write(resume[0], await png(AnyView(SetupView(preset: returning)), store, HeadlessSetup.size))
+        returning.herdr.sshDestination = "deploy@old.example.com"
+        returning.apply(.herdrTest(.failed("Connection failed. Check the address and try again.")))
+        returning.herdr.sshDestination = "deploy@studio.example.com"
+        write(resume[1], await png(AnyView(SetupView(preset: returning)), store, HeadlessSetup.size))
+        returning.apply(.herdrTest(.connected(server: server, key: nil, offer: offer)))
+        returning.apply(.advance)
+        var mixed = aiRows()
+        mixed[0].state = .unknown(canSignIn: false)
+        mixed[1].state = .signedIn
+        returning.apply(.aiRows(mixed))
+        write(resume[2], await png(AnyView(SetupView(preset: returning)), store, HeadlessSetup.size))
         // Connect on this Mac, from nothing to ready.
         for (name, flow) in zip(thisMac, localFlows(thisMac: store.herdrServers[0])) {
             write(name, await png(AnyView(SetupView(preset: flow)), store, HeadlessSetup.size))
@@ -207,15 +221,12 @@ import SwiftUI
             let view = LocalServiceRemoval(shown: .constant(true), preset: removed).padding(.horizontal, 28).padding(.vertical, 22).frame(width: size.width, height: size.height, alignment: .topLeading).background(AppColor.panel)
             write(thisMac[thisMac.count - 1], await png(AnyView(view), store, size))
         }
-        // The chat the wizard ends in: the app has asked the new main bot to say hello, and the reply row says that it is starting.
+        // A newly created bot waits for a user-selected task in the empty chat.
         do {
             let landing = SetupPreview.makeStore(backendFactory: { _ in MockBackend() }); landing.isSetupPreview = false
-            var flow = wizardFlows(server: server, thisMac: landing.herdrServers[0])[20]; flow.mainBot.instructions = ""
-            let size = NSSize(width: 860, height: 420)
-            if let main = try? landing.commitSetupWizard(server: flow.herdrServer, key: nil, main: flow.mainBot, more: flow.moreChosen, offer: flow.herdrOffer, aiRows: flow.assignmentAIRows) {
-                landing.defaults.set(AppStore.introStarted, forKey: AppStore.herdrIntroKey(main.id))
-                let hello = ChatMessage(role: .assistant, content: "", createdAt: .now - 6, isStreaming: true, metadata: [TurnKey.agent: HerdrTurnStatus.starting(program: "Claude").code], turnState: .incomplete)
-                main.messages = [ChatMessage(role: .user, content: HerdrIntro.note(name: main.name), createdAt: .now - 6, metadata: [HerdrIntro.Key.kind: HerdrIntro.first]), hello]
+            var flow = wizardFlows(server: server, thisMac: landing.herdrServers[0])[14]; flow.mainBot.instructions = ""
+            let size = NSSize(width: 860, height: 640)
+            if let main = try? landing.commitSetupWizard(server: flow.herdrServer, key: nil, main: flow.mainBot, more: [], offer: flow.herdrOffer, aiRows: flow.assignmentAIRows) {
                 write(wizard[21], await png(AnyView(ChatView(bot: main).frame(width: size.width, height: size.height)), landing, size))
             } else { write(wizard[21], nil) }
         }
