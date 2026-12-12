@@ -1503,3 +1503,61 @@ private struct TranscriptFixtureView: View {
     await retry.value
     #expect(f.store.chats[chatBot.id]?.choiceState(for: "h20") == .answered(option: "Ship now"))
 }
+
+@MainActor @Test func botQueueLostUploadReceiptSurvivesRestartAndReconnect() async throws {
+    let f = ChatFixture()
+    f.store.bots = [chatBot]
+    f.store.burstQuiet = .seconds(30)
+    let photo = TaskAttachment(name: "snap.jpg", mime: "image/jpeg", data: Data([1, 2, 3]))
+    f.store.setDraft("photo", attachments: [photo], for: chatBot, in: f.connection)
+    let write = try #require(f.store.submit("photo", attachments: [photo], to: chatBot, in: f.connection))
+    try await f.next("/api/workspace").finish(#"{"core":"c","bot_message_queue":true,"agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1,"status":{"state":"working"}}],"templates":[]}"#)
+    let post = try await f.next("/api/bots/a/messages/with-files")
+    let id = try #require(f.store.chats["a"]?.outbox.first?.id)
+    post.loseResponse()
+    await write.value
+    let api = try #require(f.store.api)
+    let reopened = MobileStore(api: api, journalDirectory: f.directory)
+    let lost = try #require(reopened.outstandingReceipts["a"]?.first)
+    #expect(lost.id == id && lost.attachments == [photo])
+    #expect(reopened.chats["a"]?.draftAttachments == [photo])
+    let lookup = Task { await reopened.refreshReceipt(lost, for: "a", in: reopened.connectionID) }
+    try await f.next("/api/bots/a/messages/by-client/" + id).finish(#"{"queued":true,"task_id":41}"#, status: 202)
+    _ = await lookup.value
+    let accepted = MobileStore(api: api, journalDirectory: f.directory)
+    let item = try #require(accepted.outstandingReceipts["a"]?.first)
+    #expect(item.taskID == 41 && item.delivery == .queued)
+    #expect(accepted.chats["a"]?.draft == "")
+    let cancel = Task { await accepted.cancelQueuedMessage(item, for: chatBot, in: accepted.connectionID) }
+    try await f.next("/api/bots/a/messages/41/cancel").finish(#"{"cancelled":true}"#)
+    try await f.next("/api/bots/a/messages/41").finish(#"{"id":41,"kind":"task","state":"not_sent","detail":"Cancelled","text":"photo","at_ms":10}"#)
+    await cancel.value
+    #expect(accepted.outstandingReceipts.isEmpty)
+    #expect(accepted.chats["a"]?.outbox.first?.delivery == .failed("Cancelled"))
+}
+
+@MainActor @Test func botQueueAcceptsBusyFollowupOnNewModelAndDeduplicatesHistory() async throws {
+    let f = ChatFixture()
+    let api = try #require(f.store.api)
+    let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(
+        #"{"core":"c","bot_message_queue":true,"agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1,"status":{"state":"blocked"}}],"templates":[]}"#.utf8))
+    f.store.activate(api, workspace: workspace)
+    f.store.burstQuiet = .seconds(30)
+    for (offset, model) in ["one", "two"].enumerated() {
+        let bot = Bot(id: "a", name: "Alpha", agentName: "alpha", main: false, template: "codex", model: model, instructions: "")
+        let write = try #require(f.store.submit(model, to: bot, in: f.connection))
+        let post = try await f.next("/api/bots/a/messages")
+        let body = try #require(post.jsonBody())
+        #expect(body["requested_model"] as? String == model)
+        #expect(body["client_message_id"] as? String == f.store.chats["a"]?.outbox.last?.id)
+        post.finish(#"{"task_id":\#(41 + offset),"queued":true}"#, status: 202)
+        await write.value
+    }
+    let restored = MobileStore(api: api, journalDirectory: f.directory)
+    #expect(restored.outstandingReceipts["a"]?.compactMap(\.taskID) == [41, 42])
+    var chat = try #require(restored.chats["a"])
+    chat.select(SessionRef(core: "new", address: "t2", createdMs: 2))
+    chat.apply(HistoryPage(items: [.init(id: 41, kind: "task", state: "sent", text: "one", atMs: 2)], before: nil))
+    #expect(chat.lines.filter { $0.text == "one" }.count == 1)
+    #expect(chat.outbox.compactMap(\.taskID) == [42])
+}

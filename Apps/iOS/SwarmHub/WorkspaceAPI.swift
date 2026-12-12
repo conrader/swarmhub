@@ -187,6 +187,19 @@ struct WorkspaceAPI: Sendable {
         return upload
     }
 
+    func enqueue(_ bot: Bot, id: String, text: String, files: [TaskAttachment]) async throws -> MessageReceipt {
+        var payload = ["text": text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? TaskAttachment.emptyTextFallback : text,
+                       "client_message_id": id]
+        if !bot.template.isEmpty { payload["requested_template"] = bot.template }
+        if !bot.model.isEmpty { payload["requested_model"] = bot.model }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let path = "/api/bots/\(Self.segment(bot.id))/messages"
+        let req = files.isEmpty ? request(path, method: "POST", body: body, timeout: 60)
+            : multipartRequest(path + "/with-files", messageJSON: body, files: files)
+        let (data, _) = try await response(for: req, sendingTask: true)
+        return try decode(data, as: MessageReceipt.self)
+    }
+
     func message(_ agent: Agent, core: String, text: String, files: [TaskAttachment] = []) async throws -> MessageReceipt {
         let effectiveText = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !files.isEmpty
             ? TaskAttachment.emptyTextFallback
@@ -267,6 +280,7 @@ struct Workspace: Decodable, Sendable, Equatable {
     var agents: [Agent] = []
     var templates: [Template] = []
     var botMissions: Bool? = nil
+    var botMessageQueue: Bool? = nil
     /// Code jobs on the server's hosts (`?codejobs=true`), as the Mac reads them for a bot's working state.
     var codejobActivity: CodejobActivity? = nil
 

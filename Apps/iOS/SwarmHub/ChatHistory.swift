@@ -26,7 +26,7 @@ enum MessageDelivery: Codable, Equatable, Sendable {
 
     var label: String {
         switch self {
-        case .waiting: "Waiting to send"
+        case .waiting: "Draft on this iPhone · awaiting workspace confirmation"
         case .sending: "Sending…"
         case .queued: "Queued on server"
         case .accepted: "Accepted by server"
@@ -76,7 +76,8 @@ extension MobileStore {
             var reviewed = false
             var choiceLineID: String? = nil
             var tracksReceipt: Bool {
-                session != nil && taskID != nil && !delivery.isFailure
+                if session?.core == "", taskID == nil { return needsReview }
+                return session != nil && taskID != nil && !delivery.isFailure
             }
             var needsReview: Bool {
                 if case .uncertain = delivery { return !reviewed }
@@ -480,7 +481,8 @@ extension MobileStore {
                         return row.role == .person && row.delivery == nil && row.text == display?.text && row.answering == display?.answering
                     }.min()
                 }
-                if let match, item.session == session, let state = taskStates[match] {
+                // Bot-scoped receipts follow a globally unique journal ID across launches.
+                if let match, item.session == session || item.session?.core == "", let state = taskStates[match] {
                     history[match]?.localID = item.id
                     if item.delivery.isFailure && state != "sent" {
                         // A poll started before the refusal may still describe a pending row.

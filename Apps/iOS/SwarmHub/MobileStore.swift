@@ -188,6 +188,7 @@ import SwiftUI
             chat.choiceSubmissions = recovered.choiceSubmissions
             chat.choiceErrors = recovered.choiceErrors
             chat.draft = recovered.draft
+            chat.draftAttachments = recovered.draftAttachments
             chat.draftRevision = recovered.draftRevision
             chat.dismissedSendFailures = recovered.dismissedSendFailures
             chat.rebuild()
@@ -900,6 +901,21 @@ import SwiftUI
         state == "sent" || state == "not_sent"
     }
 
+    func cancelQueuedMessage(_ item: Chat.Outgoing, for bot: Bot, in connection: UUID) async {
+        guard let api = api(for: connection), item.session == SessionRef(core: "", address: bot.id, createdMs: 0),
+              let task = item.taskID, item.delivery == .queued, chats[bot.id]?.outbox.contains(item) == true else { return }
+        do {
+            struct Cancellation: Decodable { let cancelled: Bool }
+            let result: Cancellation = try await api.post("/api/bots/\(WorkspaceAPI.segment(bot.id))/messages/\(task)/cancel",
+                                                          json: [String: String]())
+            guard connectionID == connection else { return }
+            if !result.cancelled { chats[bot.id]?.problem = "The workspace could no longer cancel this message." }
+            await refreshReceipt(item, for: bot.id, in: connection)
+        } catch {
+            if connectionID == connection { chats[bot.id]?.problem = error.localizedDescription }
+        }
+    }
+
     func trackReceipts(in connection: UUID) async {
         guard connection == connectionID else { return }
         await withTaskGroup(of: Void.self) { group in
@@ -922,8 +938,33 @@ import SwiftUI
     /// Returns `true` when polling should continue, `false` when the receipt settled, was cleared, or is no longer tracked.
     @discardableResult
     func refreshReceipt(_ item: Chat.Outgoing, for botID: String, in connection: UUID) async -> Bool {
-        guard !Task.isCancelled, let api = api(for: connection), let journal, let session = item.session, let id = item.taskID, id > 0,
+        guard !Task.isCancelled, let api = api(for: connection), let journal, let session = item.session,
               chats[botID]?.outbox.contains(where: { $0.id == item.id && $0.tracksReceipt }) == true else { return false }
+        if session.core.isEmpty, session.address == botID, item.taskID == nil {
+            let path = "/api/bots/\(WorkspaceAPI.segment(botID))/messages/by-client/\(WorkspaceAPI.segment(item.id))"
+            guard let receipt: MessageReceipt = try? await api.get(path), let task = receipt.taskId else { return true }
+            guard connection == connectionID, self.journal === journal, var chat = chats[botID],
+                  let index = chat.outbox.firstIndex(where: { $0.id == item.id && $0.needsReview }) else { return false }
+            chat.outbox[index].taskID = task
+            chat.outbox[index].delivery = .queued
+            chat.clearAcknowledgedDraft(item)
+            chat.rebuild()
+            chats[botID] = chat
+            save(chat, for: botID)
+            return false
+        }
+        guard let id = item.taskID, id > 0 else { return false }
+        if session.core.isEmpty && session.createdMs == 0 && session.address == botID {
+            guard let row: HistoryPage.Item = try? await api.get("/api/bots/\(WorkspaceAPI.segment(botID))/messages/\(id)") else { return true }
+            guard connection == connectionID, self.journal === journal, var chat = chats[botID],
+                  chat.settle(item, with: row) else { return false }
+            if chats[botID] != chat {
+                chats[botID] = chat
+                syncFailedSendBots()
+                save(chat, for: botID, immediately: false)
+            }
+            return !Self.isTerminalReceiptState(row.state)
+        }
         let beforeCursor = id == Int.max ? nil : id + 1
         guard let page = try? await api.history(session, before: beforeCursor) else { return true }
         var row = page.items.first(where: { $0.id == id && $0.kind == "task" })
@@ -1108,7 +1149,7 @@ import SwiftUI
     /// edited while this one is in flight. Only the matching acknowledged draft is cleared.
     @discardableResult
     func submit(_ text: String, attachments: [TaskAttachment] = [], to bot: Bot, in connection: UUID) -> Task<Void, Never>? {
-        if burstQuiet > .zero {
+        if workspace?.botMessageQueue != true, workspace != nil || bots.isEmpty, burstQuiet > .zero {
             holdBurst(text, attachments: attachments, to: bot, in: connection)
             return nil
         }
@@ -1353,8 +1394,25 @@ import SwiftUI
         guard connectionID == connection, !Task.isCancelled,
               chats[bot.id]?.outbox.contains(where: { $0.id == item.id }) == true else { throw CancellationError() }
         try TaskAttachment.validate(attachments)
-        var workspace = try await api.workspace()
+        // The directory can publish a chat before the first workspace refresh completes.
+        // Discover the capability before entering any legacy readiness wait.
+        let roster: Workspace
+        if let cached = workspace, cached.botMessageQueue == true { roster = cached }
+        else { roster = try await api.workspace() }
         guard connection == connectionID else { throw CancellationError() }
+        if roster.botMessageQueue == true {
+            // A bot receipt follows the task even if its launch changes before dispatch.
+            let scope = SessionRef(core: "", address: bot.id, createdMs: 0)
+            try beginPost(session: scope, baseline: nil)
+            do {
+                let receipt = try await api.enqueue(bot, id: item.id, text: text, files: attachments)
+                guard let id = receipt.taskId else {
+                    return SendResult(session: scope, delivery: .uncertain("The workspace did not return a task ID."))
+                }
+                return SendResult(session: scope, taskID: id, delivery: .queued)
+            } catch { return writeFailure(error, session: scope) }
+        }
+        var workspace = roster
         if let agent = Self.liveAgent(of: bot, in: workspace) {
             // Wait for the turn it is on, like the Mac app: typing into a working agent would cut into it.
             var agent = agent

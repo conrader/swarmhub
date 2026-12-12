@@ -341,6 +341,14 @@ struct ChatView: View {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            ForEach(chat.outbox.filter { $0.session?.core == "" && $0.delivery == .queued }, id: \.id) { item in
+                Button {
+                    Task { await store.cancelQueuedMessage(item, for: bot, in: connection) }
+                } label: {
+                    Text("Cancel queued message · \(item.text.isEmpty ? item.attachments.first?.name ?? "Attachment" : item.text)")
+                        .lineLimit(1)
+                }.font(.footnote)
+            }
             if let photoProblem {
                 Label(photoProblem, systemImage: "exclamationmark.triangle")
                     .font(.footnote)
