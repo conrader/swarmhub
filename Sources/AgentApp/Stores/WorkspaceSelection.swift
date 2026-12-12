@@ -253,12 +253,26 @@ import SwiftUI
 
 /// Fine-grained observable active-state and inspector-tab holder for one pooled `NSHostingView` slot.
 @Observable @MainActor final class PooledHostActiveBox {
-    var isActive: Bool
+    var isActive: Bool {
+        didSet {
+            // A tab change and a bot change can arrive together. Keep the outgoing
+            // inspector on its existing content until the pool selects it again.
+            if !isActive, infoTab != renderedInfoTab { infoTab = renderedInfoTab }
+        }
+    }
     var infoTab: AgentInfoTab
+    @ObservationIgnored private var renderedInfoTab: AgentInfoTab
+
+    func infoTabForRendering() -> AgentInfoTab {
+        renderedInfoTab = infoTab
+        return renderedInfoTab
+    }
+
     @ObservationIgnored weak var chatViewport: ChatViewport?
     @ObservationIgnored weak var messageSelection: MessageSelection?
 
     init(isActive: Bool = true, infoTab: AgentInfoTab = .overview) {
+        self.renderedInfoTab = infoTab
         self.isActive = isActive
         self.infoTab = infoTab
     }

@@ -18,6 +18,19 @@ import Testing
     ]
     private static let moreWidth: CGFloat = 60
 
+    @Test func hidingInspectorDiscardsOnlyUnrenderedTabChanges() {
+        let slot = PooledHostActiveBox(infoTab: .overview)
+        slot.infoTab = .todos
+        slot.isActive = false
+        #expect(slot.infoTab == .overview)
+
+        slot.infoTab = .todos
+        slot.isActive = true
+        #expect(slot.infoTabForRendering() == .todos)
+        slot.isActive = false
+        #expect(slot.infoTab == .todos)
+    }
+
     @Test func plannerPacksProgressivelyAcrossInspectorWidths() {
         // Available bar width inside InfoPanel ≈ inspectorWidth - 54pt (10 leading + 6 gap + 28 close + 10 trailing)
         let plan256 = AdaptiveTabBarPlanner.plan(
