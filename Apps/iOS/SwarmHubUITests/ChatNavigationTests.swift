@@ -7,6 +7,8 @@ private final class ChatServer: @unchecked Sendable {
     private let listener: NWListener
     private let exchangeFixture: Bool
     private var revision = 0
+    private var failedPageReads = 0
+    private var pageAvailable = false
 
     init(exchangeFixture: Bool = false) throws {
         self.exchangeFixture = exchangeFixture
@@ -33,6 +35,15 @@ private final class ChatServer: @unchecked Sendable {
     func update(to value: Int) { queue.sync { revision = value } }
     func stop() { listener.cancel() }
 
+    // Initial backfill and scrolling near the top both request the older page automatically.
+    // Simulate an outage until the reader can retry from the visible paging button.
+    func restorePaging() -> Int {
+        queue.sync {
+            pageAvailable = true
+            return failedPageReads
+        }
+    }
+
     private func respond(to connection: NWConnection, prefix: Data = Data()) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, complete, error in
             guard let data, error == nil else { connection.cancel(); return }
@@ -45,7 +56,11 @@ private final class ChatServer: @unchecked Sendable {
             let parts = String(decoding: request[..<end.lowerBound], as: UTF8.self).split(separator: " ")
             let response = parts.count == 3 && parts[0] == "GET" ? self.answer(String(parts[1])) : [:]
             let body = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
-            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            let unavailable = parts.count == 3 && parts[1].hasPrefix("/api/history/") &&
+                parts[1].contains("before=") && !self.pageAvailable
+            if unavailable { self.failedPageReads += 1 }
+            let status = unavailable ? "503 Service Unavailable" : "200 OK"
+            let headers = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
             connection.send(content: Data(headers.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
         }
     }
@@ -194,6 +209,7 @@ final class ChatNavigationTests: XCTestCase {
         let first = app.staticTexts["Alpha row 21!"]
         visible(first)
         let firstY = first.frame.minY
+        XCTAssertGreaterThan(server.restorePaging(), 0, "Automatic backfill should have requested the earlier page")
         earlier.tap()
         XCTAssertTrue(earlier.waitForNonExistence(timeout: 8))
         visible(first)
