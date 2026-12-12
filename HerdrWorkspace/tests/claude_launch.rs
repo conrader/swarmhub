@@ -102,7 +102,7 @@ fn claude_manual_launch_uses_the_core_session_state_directory() {
     expect_read_only_attachments(&settings, &files);
     assert_eq!(args[0], "--mcp-config");
     assert_eq!(args[2], "--settings");
-    assert_eq!(&args[4..], ["--permission-mode", "plan"]);
+    assert_eq!(&args[4..], ["--model", "haiku", "--permission-mode", "plan"]);
     assert!(settings["permissions"].get("defaultMode").is_none());
     assert!(settings["sandbox"].get("enabled").is_none());
     assert!(settings["hooks"].get("PermissionRequest").is_some());
