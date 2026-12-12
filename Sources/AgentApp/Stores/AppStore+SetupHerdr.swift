@@ -117,7 +117,7 @@ extension AppStore {
         // A name already on the server is refused here too, so a button pressed twice never makes a second main bot.
         if kept == nil, herdrBots(on: server).contains(where: { $0.name.lowercased() == main.trimmedName.lowercased() }) { throw SetupCommitError.nothingChosen }
         let transaction = SetupTransaction(self), defaults = defaults
-        transaction.captureDefaults([HerdrServer.listKey, FirstRun.stateKey])
+        transaction.captureDefaults([HerdrServer.listKey, FirstRun.stateKey, FirstRun.routeKey])
         transaction.captureBots()
         let roles = bots.map { ($0, $0.canManageBots) }
         transaction.record { for (bot, role) in roles { bot.canManageBots = role } }

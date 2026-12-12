@@ -236,6 +236,7 @@ pub(crate) fn mark_chain_review_running(
 pub(crate) fn fallback_chain_review_wakeup(
     ctx: &Ctx<'_>,
     source_launch: i64,
+    failed_review: Option<i64>,
     skip_reason: &str,
 ) -> rusqlite::Result<bool> {
     let row: Option<(String, String, String, String, String)> = ctx
@@ -243,14 +244,27 @@ pub(crate) fn fallback_chain_review_wakeup(
         .query_row(
             "SELECT bot, base, source_name, source_summary, instruction
              FROM helper_review_chains
-             WHERE source_launch=?1 AND state IN ('pending','running')",
-            [source_launch],
+             WHERE source_launch=?1 AND ((state='pending' AND ?2 IS NULL)
+                 OR (state='running' AND review_launch=?2))",
+            params![source_launch, failed_review],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?;
     let Some((bot, base, source_name, source_summary, instruction)) = row else {
         return Ok(false);
     };
+    if let Some(review) = failed_review {
+        // Retire only the failed launch's step in the same transaction as the fallback.
+        let retired = ctx.db.execute(
+            "UPDATE helper_followups SET cancelled=1
+             WHERE task=?1 AND launch=?1 AND cancelled=0 AND outbox IS NULL
+               AND EXISTS (SELECT 1 FROM journal WHERE id=?1 AND state IN ('not_sent','start_not_observed'))",
+            [review],
+        )?;
+        if retired != 1 {
+            return Ok(false);
+        }
+    }
     ctx.db.execute(
         "UPDATE helper_review_chains SET state='skipped' WHERE source_launch=?1",
         [source_launch],
@@ -372,6 +386,7 @@ fn stage_with_live(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut staged_by_bot: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let mut wake_now = false;
     for item in ready {
         let name = &item.name;
         // 1. If this finished helper is a chained `--review` helper, deliver ONE combined wakeup
@@ -382,11 +397,25 @@ fn stage_with_live(
                 "SELECT source_launch, source_name, source_summary, base, instruction
                  FROM helper_review_chains
                  WHERE review_launch=?1 AND state='running'",
-                [item.launch],
+                [item.task],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .optional()?;
         if let Some((source_launch, source_name, source_summary, base, chain_instruction)) = running_chain {
+            // A saved reply wins over a missing start observation. An uncertain launch
+            // stays claimed until a reply or terminal closure, never a second launch.
+            if item.answer.is_none()
+                && let Some(reason) = ctx.db.query_row(
+                    "SELECT CASE state WHEN 'start_not_observed' THEN 'review start was not observed'
+                            ELSE coalesce(nullif(detail,''),'review task was not sent') END
+                     FROM journal WHERE id=?1 AND state IN ('not_sent','start_not_observed')",
+                    [item.launch],
+                    |row| row.get::<_, String>(0),
+                ).optional()?
+            {
+                wake_now |= fallback_chain_review_wakeup(ctx, source_launch, Some(item.launch), &reason)?;
+                continue;
+            }
             let effective_instruction = if item.instruction.trim().is_empty() {
                 chain_instruction.as_str()
             } else {
@@ -542,7 +571,6 @@ fn stage_with_live(
         )?;
         staged_by_bot.entry(item.bot).or_default().push(outbox);
     }
-    let mut wake_now = false;
     for (bot, outbox_ids) in staged_by_bot {
         if has_active_sibling_helpers(ctx.db, core, &bot, live)? {
             let earliest: Option<i64> = ctx.db.query_row(
@@ -1274,6 +1302,185 @@ mod tests {
     }
 
     #[test]
+    fn chained_assignment_keeps_its_reply_after_restart() {
+        let (scratch, history) = pending_assignment();
+        let repo = setup_chain_repo(
+            &scratch, "helper/sampler", "sampler", &"1".repeat(40), &"2".repeat(40), true,
+        );
+        {
+            let db = history.db().unwrap();
+            crate::helpers::worktree::remember(&db, 2, &crate::helpers::worktree::Plan {
+                repo, dir: "sampler".into(), branch: "helper/sampler".into(),
+            }).unwrap();
+            db.execute_batch(
+                "UPDATE helpers SET chain_review_base='main' WHERE launch=2;
+                 INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES(3,'core','t2',2,'helper','task','sent','also check docs',3);
+                 INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+                 VALUES('core','child-key','helper','reply','received','CODE DONE',4);"
+            ).unwrap();
+        }
+        register(&history, "parent-key", "sampler", "verify docs").unwrap();
+        super::super::write(&history, |ctx| stage(ctx, "core", "[]")).unwrap();
+        assert_eq!(pending_chain_reviews(&history.db().unwrap()).unwrap().len(), 1);
+        drop(history);
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        assert!(!has_ready(&history, "core", "[]").unwrap(), "coding reply already consumed");
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+             VALUES('core','child-key','helper','reply','received','DOCS DONE',5);"
+        ).unwrap();
+        super::super::write(&history, |ctx| stage(ctx, "core", "[]")).unwrap();
+        let text: String = history.db().unwrap().query_row(
+            "SELECT text FROM bot_outbox WHERE bot='owner'", [], |r| r.get(0),
+        ).unwrap();
+        assert!(text.contains("verify docs") && text.contains("DOCS DONE"), "{text}");
+    }
+
+    fn running_review() -> (tempfile::TempDir, History) {
+        let (scratch, history) = pending_assignment();
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms)
+             VALUES(3,'review-key','core','reviewer','task','pending','review',3);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review)
+             VALUES(3,'parent-key','reviewer','easy','code','default',1);
+             UPDATE helper_followups SET cancelled=1 WHERE task=2;
+             INSERT INTO helper_followups(task,launch,bot,instruction) VALUES(3,3,'owner','verify first');
+             INSERT INTO helper_review_chains(source_launch,source_task,bot,base,source_name,
+                 source_summary,instruction,state,created_ms,review_launch)
+             VALUES(2,2,'owner','main','sampler','DONE','verify first','running',3,3);"
+        ).unwrap();
+        (scratch, history)
+    }
+
+    fn assert_single_review_outcome(history: &History, expected: &str) {
+        let db = history.db().unwrap();
+        let texts = db.prepare("SELECT text FROM bot_outbox WHERE bot='owner'").unwrap()
+            .query_map([], |row| row.get::<_, String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        for part in ["DONE", "verify first", expected] {
+            assert_eq!(texts[0].matches(part).count(), 1, "{texts:?}");
+        }
+        assert!(pending_chain_reviews(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_reviewer_is_skipped_once_across_concurrent_and_restarted_sweeps() {
+        for state in [crate::history::State::NotSent, crate::history::State::StartNotObserved] {
+            let (scratch, history) = running_review();
+            let snapshot = pending(&history).unwrap();
+            let reason = match state {
+                crate::history::State::NotSent => {
+                    let failure = core::Failure::Rejected("spawn_failed".into(), "spawn refused".into());
+                    crate::record_failure(&history, 3, &failure).unwrap();
+                    "spawn refused"
+                }
+                _ => {
+                    history.finish(3, state, None, None).unwrap();
+                    "start was not observed"
+                }
+            };
+            // Both sweepers saw the same assignment before the failure was recorded.
+            let barrier = std::sync::Barrier::new(2);
+            let sweep = |h: &History| {
+                assert!(has_ready(h, "core", "[]").unwrap());
+                barrier.wait();
+                super::super::write(h, |ctx| stage_with_live(ctx, "core", "[]", None)).unwrap()
+            };
+            std::thread::scope(|scope| {
+                let concurrent = scope.spawn(|| sweep(&history));
+                assert_ne!(sweep(&history), concurrent.join().unwrap());
+            });
+            check(&history, "core", &[], snapshot).unwrap();
+            drop(history);
+            let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+            super::super::write(&history, |ctx| stage(ctx, "core", "[3]")).unwrap();
+            assert!(pending(&history).unwrap().is_empty());
+            assert_single_review_outcome(&history, reason);
+            let skipped: bool = history.db().unwrap().query_row(
+                "SELECT state='skipped' FROM helper_review_chains WHERE source_launch=2", [], |r| r.get(0),
+            ).unwrap();
+            assert!(skipped);
+        }
+    }
+
+    #[test]
+    fn lost_review_ack_keeps_claim_and_delivers_late_verdict_once() {
+        let (_scratch, history) = running_review();
+        crate::record_failure(&history, 3, &core::Failure::Uncertain).unwrap();
+        let live = [serde_json::from_value(serde_json::json!({
+            "address": "t3", "state": "live", "created_ms": 3,
+            "labels": {"swarmhub.launch": "review-key"},
+        })).unwrap()];
+        for _ in 0..2 {
+            check(&history, "core", &live, pending(&history).unwrap()).unwrap();
+            assert!(!super::super::write(&history, |ctx| {
+                fallback_chain_review_wakeup(ctx, 2, Some(3), "stale failure")
+            }).unwrap());
+            assert!(pending_chain_reviews(&history.db().unwrap()).unwrap().is_empty());
+            assert_eq!(pending(&history).unwrap(), vec![(3, Some("review-key".into()))]);
+        }
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+             VALUES('core','review-key','reviewer','reply','received','VERDICT',4);"
+        ).unwrap();
+        super::super::write(&history, |ctx| stage(ctx, "core", "[]")).unwrap();
+        super::super::write(&history, |ctx| stage(ctx, "core", "[3]")).unwrap();
+        assert_single_review_outcome(&history, "VERDICT");
+    }
+
+    #[test]
+    fn stale_failure_cannot_replace_a_staged_or_cancelled_review() {
+        for staged in [false, true] {
+            let (_scratch, history) = running_review();
+            if staged {
+                super::super::write(&history, |ctx| stage(ctx, "core", "[3]")).unwrap();
+                // Simulate an older writer leaving the chain running after staging.
+                history.db().unwrap().execute("UPDATE helper_review_chains SET state='running'", []).unwrap();
+            } else {
+                history.db().unwrap().execute("UPDATE helper_followups SET cancelled=1 WHERE task=3", []).unwrap();
+            }
+            history.finish(3, crate::history::State::NotSent, None, None).unwrap();
+            assert!(!super::super::write(&history, |ctx| {
+                fallback_chain_review_wakeup(ctx, 2, Some(3), "late failure")
+            }).unwrap());
+            let count: i64 = history.db().unwrap().query_row(
+                "SELECT count(*) FROM bot_outbox", [], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(count, i64::from(staged));
+        }
+    }
+
+    #[test]
+    fn stale_spawn_failure_cannot_skip_a_running_review() {
+        let (_scratch, history) = running_review();
+        let woke = super::super::write(&history, |ctx| {
+            fallback_chain_review_wakeup(ctx, 2, None, "stale sweep")
+        }).unwrap();
+        assert!(!woke);
+        let state: String = history.db().unwrap().query_row(
+            "SELECT state FROM helper_review_chains WHERE source_launch=2", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(state, "running");
+        assert_eq!(pending(&history).unwrap().len(), 1);
+        // Only a definitive failure of this specific launch can retire its saved step.
+        history.db().unwrap().execute("UPDATE journal SET state='not_sent' WHERE id=3", []).unwrap();
+        let fallback = |review| super::super::write(&history, |ctx| {
+            fallback_chain_review_wakeup(ctx, 2, Some(review), "spawn failed")
+        }).unwrap();
+        assert!(!fallback(4));
+        assert!(fallback(3));
+        assert!(!fallback(3));
+        assert!(pending(&history).unwrap().is_empty());
+        super::super::write(&history, |ctx| stage(ctx, "core", "[3]")).unwrap();
+        let count: i64 = history.db().unwrap().query_row(
+            "SELECT count(*) FROM bot_outbox WHERE bot='owner'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
     fn chain_review_spawn_failure_falls_back_to_waking_parent_with_coding_summary() {
         let scratch = tempfile::tempdir().unwrap();
         let history = History::open_at(&scratch.path().join("workspace")).unwrap();
@@ -1293,7 +1500,7 @@ mod tests {
 
         let set = crate::bots::Settings::default();
         let woke = crate::bots::testing::at(&history, 50, &set, |ctx| {
-            fallback_chain_review_wakeup(ctx, 2, "no alternate AI provider available")
+            fallback_chain_review_wakeup(ctx, 2, None, "no alternate AI provider available")
         });
         assert!(woke);
 

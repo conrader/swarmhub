@@ -245,6 +245,8 @@ import AppKit
     var personSettingsModels: [String: HerdrPersonSettings] = [:]
     /// Scoped observable state for high-churn Herdr polling data (presence, readiness, helpers, readings, quotas, rosters, SSH logins).
     let herdrPolling = HerdrPollingState()
+    // Keep capability observations scoped to the endpoint, including address changes.
+    var botQueueCores: [HerdrServer: String] = [:]
     /// Per-server short-TTL cache & in-flight coalescer for `/api/workspace` and `/api/profiles`.
     var herdrWorkspaceCaches: [String: (key: String, cache: HerdrWorkspaceCache)] = [:]
     /// In-flight `refreshHerdrAgentReading` tasks coalesced per `(bot, server, template, shared, model)`.
@@ -963,6 +965,17 @@ import AppKit
             }
             guard let revised, validateHerdrDraft(revised.request(for: UUID(), guidance: stepGuidance), attachments: attachments, bot: bot) else { return false }
         } else { revised = nil }
+        if revised == nil, canSubmitToWorkspace(user, bot: bot) {
+            do { try validateArtifactAccess(user, botID: bot.id) }
+            catch { presentError(error.localizedDescription, reason: .send, bot: bot); return false }
+            captureAttachments(user, readers: [bot.id])
+            pinSubmission(user, bot: bot)
+            bot.messages.append(user)
+            guard waitForTurn(user, in: bot, reason: "Draft on this Mac · awaiting workspace confirmation",
+                              predecessor: .independent) else { return false }
+            sendQueuedNextMessage()
+            return true
+        }
         let activeTurn = turn(in: conversation)
         if let turn = activeTurn, !user.isDraftSend, user.metadata[TurnWaitCopy.explicitQueue] != "1" {
             return steer(user, bot: bot, turn: turn)

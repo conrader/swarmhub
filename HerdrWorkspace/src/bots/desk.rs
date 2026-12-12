@@ -11,6 +11,8 @@
 //!
 //! None of it runs while no bot is registered.
 
+mod person_message;
+
 use super::{
     Ask, Bot, Who,
     Settings,
@@ -76,7 +78,8 @@ impl BusyGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(busy_key.clone());
-        free.then_some(Self(busy_key))
+        // Eager construction would drop a losing guard and release the current owner.
+        free.then(|| Self(busy_key))
     }
 }
 
@@ -984,6 +987,18 @@ pub(crate) async fn effectively_working(w: &Workspace, agent: &Terminal) -> bool
     is_effectively_working(raw_working, screen.as_deref(), has_live_draft, turn_replied)
 }
 
+/// A stale flag is insufficient to retire a launch. Require positive evidence of
+/// a completed turn and the complete idle composer, and fail closed on read errors.
+pub(crate) async fn completed_background_only(w: &Workspace, agent: &Terminal) -> bool {
+    let Some(key) = agent.launch_key() else { return false };
+    if !crate::antigravity_agent::working(agent)
+        || !w.history.reader().is_ok_and(|db| latest_turn_replied(&db,key))
+        || !w.drafts.preview(key).is_ok_and(|p| p.draft.is_none()) {
+        return false;
+    }
+    !effectively_working(w,agent).await
+}
+
 /// Follow terminals holding queued outcomes or delivered handoffs and asks. Core signals a change on subscription
 /// too, closing the gap between the status read and subscribing. The clock also polls
 /// for older Cores and lost connections. No database lock is held across a Core call.
@@ -1589,13 +1604,29 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         }
         false
     };
-    let Ok(hello) = w.core.identify().await else {
-        return false;
+    let durable = match person_message::Request::load(w, item.task) {
+        Ok(request) => request,
+        Err(_) => return false,
     };
-    if hello.core.id != item.core_id {
+    let waiting = |reason: &str| {
+        if durable.is_some() {
+            person_message::wait(w, item.task, reason);
+        }
+        false
+    };
+    let Ok(hello) = w.core.identify().await else {
+        return waiting("Waiting for Herdr Core.");
+    };
+    if !(durable.is_some() && item.core_id.is_empty()) && hello.core.id != item.core_id {
         return fail("Herdr Core changed before the queued message could be sent.");
     }
-    let agent = if let Some(ref bot_id) = item.bot
+    let agent = if let Some(request) = &durable {
+        match request.resolve(w, &hello.core.id, item.task).await {
+            Ok(agent) => agent,
+            Err(person_message::Hold::Wait(reason)) => return waiting(&reason),
+            Err(person_message::Hold::Failed(reason)) => return fail(reason),
+        }
+    } else if let Some(ref bot_id) = item.bot
         && (item.address.is_empty() || item.created_ms == 0)
     {
         match resolve_bot_agent_for_person(w, &hello.core.id, bot_id).await {
@@ -1613,30 +1644,59 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         }
     };
     let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
+    let launch = agent.launch_key().map(str::to_owned);
     let Ok(agent) = w.core.agent(&agent.address, agent.created_ms).await else {
-        return false;
+        return waiting("Waiting for the bot session.");
     };
-    if agent.require_live().is_err()
+    if let Some(request) = &durable {
+        if launch.as_deref() != agent.launch_key() {
+            return waiting("Waiting for the current bot session.");
+        }
+        if let Err(reason) = request.ready(w, &hello.core.id, &agent, item.task).await {
+            return waiting(reason);
+        }
+    } else if agent.require_live().is_err()
         || agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "blocked" | "error"))
         || effectively_working(w, &agent).await
         || agent.launch_key().is_some_and(|key| w.approvals.waits_on(key).unwrap_or(true))
     {
         return false;
     }
-    let agent = if crate::antigravity_agent::artifact_footer(&agent) {
+    let agent = if durable.is_none() && crate::antigravity_agent::artifact_footer(&agent) {
         crate::antigravity_agent::recover_footer_if_free(w, &agent).await.unwrap_or(agent)
     } else {
         agent
     };
     if crate::bot_agent_settings::delivery(w, &agent, Some(&hello.core.id), item.bot.as_deref()).is_err() {
-        return false;
+        return waiting("Waiting for the bot’s reviewed session.");
+    }
+    let staged = if let Some(request) = &durable {
+        let Ok(files) = person_message::files(w, item.task) else { return waiting("Waiting to read attachments."); };
+        if !files.is_empty() && !hello.supports("terminal.put") {
+            return waiting("Waiting for attachment support on this Core.");
+        }
+        if !files.is_empty() && request.begin_effects(w, item.task).is_err() {
+            return waiting("Waiting for the queue.");
+        }
+        match crate::stage_message(w, &agent, &hello.core.id, &item.prompt, &files).await {
+            Ok(prompt) if crate::core::validate_task(&prompt).is_ok() => Some(prompt),
+            Ok(_) => return fail("The message with its attachment paths is too long."),
+            Err(_) => return waiting("Waiting to stage attachments on the bot session."),
+        }
+    } else { None };
+    if let Some(request) = &durable {
+        let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else { return waiting("Waiting for the current launch.") };
+        if current.launch_key() != agent.launch_key() || request.ready(w, &hello.core.id, &current, item.task).await.is_err() {
+            return waiting("Waiting for the bot to be free.");
+        }
     }
     let starting = warm::starting(&w.history, &agent);
     let coalesce = !warm::Start::of(&w.history, &agent).warm;
     let (batch, prompt, active) = {
         let Ok(mut db) = w.history.db() else { return false };
         let _ = History::expire_stale_person_pending(&db);
-        let Ok(Some((batch, prompt))) = History::claim_person_burst(&mut db, item, coalesce) else {
+        let Ok(Some((batch, prompt))) = History::claim_person_burst_for(&mut db, item, coalesce && durable.is_none(),
+            durable.as_ref().map(|_| (hello.core.id.as_str(), &agent))) else {
             return false;
         };
         let active = agent.launch_key().and_then(|key| {
@@ -1651,14 +1711,16 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     if let Some(key) = agent.launch_key() {
         let _ = w.history.set_active_task_from_journal(key, item.task);
     }
-    let (prompt, riding) = with_person_riders(&w.history, &agent, prompt);
-    let wait = if starting { warm::Wait::Queued } else { warm::Wait::Held };
+    let (prompt, riding) = with_person_riders(&w.history, &agent, staged.unwrap_or(prompt));
+    let wait = if durable.is_some() { warm::Wait::BotMessage { task: item.task } } else if starting { warm::Wait::Queued } else { warm::Wait::Held };
     let sent = w.send_to_agent_waiting(&agent, prompt, None, Some(item.task), wait).await;
     let Ok(mut db) = w.history.db() else { return false };
     let (queue_state, state, detail) = match &sent {
         Ok(delivery) if delivery.started == Some(false) => ("delivered", State::StartNotObserved, None),
         Ok(_) => ("delivered", State::Sent, None),
         Err(error) if matches!(error, Failure::Unreachable)
+            || (durable.is_some() && (matches!(error, Failure::Missing)
+                || matches!(error, Failure::Rejected(kind, _) if kind == warm::NOT_READY)))
             || matches!(error, Failure::Rejected(kind, _) if matches!(kind.as_str(), "blocked" | "status_mismatch")) =>
         {
             // These failures prove that the terminal write did not happen.
@@ -2021,6 +2083,10 @@ pub(crate) fn launch_template_model<'a>(
 
 /// Starts a bot using its saved profile, registered model, instructions and projects.
 async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result<Terminal, String> {
+    start_configured(w, bot, fixture_core, false).await
+}
+
+async fn start_configured(w: &Workspace, bot: &Bot, fixture_core: Option<String>, pinned_model: bool) -> Result<Terminal, String> {
     let templates = w.core.templates().await.map_err(crate::helpers::explain)?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
     // During a quota fallback the agent starts on the fallback's template and model; the saved ones stay.
@@ -2029,7 +2095,7 @@ async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result
         let defaults = Settings::load(&db).map_err(|_| STORAGE)?.default_models;
         let (template, model) = launch_template_model(&db, bot, &templates, &catalog, &defaults)?;
         let settings = crate::bot_agent_settings::for_bot(&db, &bot.id).map_err(|_| STORAGE)?;
-        let effort = crate::fast_desk::latest_turn_effort(&db, &bot.id);
+        let effort = if pinned_model { None } else { crate::fast_desk::latest_turn_effort(&db, &bot.id) };
         let model = match (effort, catalog.model_target(template)) {
             (Some(eff), Some(crate::runtimes::ModelTarget::Builtin(agent))) => {
                 crate::fast_desk::map_model_for_effort(agent, model.as_deref(), eff).or(model)
@@ -2348,10 +2414,11 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         Ok(None) => return Outcome::Failed("it does not fit into one task.".into()),
         Err(_) => return Outcome::Later,
     };
-    if let Ok(db) = w.history.db()
-        && let Ok(playbook) = super::playbooks::for_outbox(&db, &bot.id, item.id)
-        && !playbook.is_empty()
-    {
+    // Both compose and warm::task_fits can lock History again. Keep only the owned
+    // playbook text here, never the connection guard across prompt preparation.
+    let playbook = w.history.db().ok()
+        .and_then(|db| super::playbooks::for_outbox(&db, &bot.id, item.id).ok());
+    if let Some(playbook) = playbook.filter(|text| !text.is_empty()) {
         let mut matched = request.clone();
         let start = matched.split_once('\n').filter(|(line, _)| line.starts_with("FIRST run: "))
             .map_or(0, |(line, _)| line.len() + 1);
@@ -3158,6 +3225,17 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_acquisition_does_not_release_the_busy_bot() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = (dir.path().to_owned(), "busy".to_owned());
+        let owner = super::BusyGuard::acquire(key.clone()).unwrap();
+        assert!(super::BusyGuard::acquire(key.clone()).is_none());
+        assert!(super::BusyGuard::acquire(key.clone()).is_none());
+        drop(owner);
+        assert!(super::BusyGuard::acquire(key).is_some());
+    }
+
     use super::*;
     use crate::bots::{Settings, plans::When, testing};
 
@@ -4742,7 +4820,11 @@ Started the background server.\n\
                                 {"name": "antigravity", "description": "test"},
                                 {"name": "codex", "description": "test"}
                             ]}),
-                            "terminal.read" => serde_json::json!({"text": ">\n", "complete": true}),
+                            "terminal.read" => {
+                                let list = terminals.lock().unwrap();
+                                let text = list.first().and_then(|t|t["test_screen"].as_str()).unwrap_or(">\n");
+                                serde_json::json!({"text": text, "complete": true})
+                            }
                             "terminal.send" => {
                                 let refused = terminals.lock().unwrap().iter().any(|t| t["test_refuse_send"] == true);
                                 if refused {
@@ -4784,6 +4866,69 @@ Started the background server.\n\
             port: 0,
             token: "test-token".into(),
         }
+    }
+
+    #[test]
+    fn matched_playbook_does_not_relock_history_during_delivery() {
+        // An async timeout on this runtime cannot fire when the mutex blocks its executor.
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+                .block_on(async {
+                    use std::sync::{Arc, Mutex};
+                    for warm_launch in [false, true] {
+                        let (scratch, history) = testing::journal(&["Main", "Operator"]);
+                        let sender = testing::bot(&history, "Main");
+                        let bot = testing::bot(&history, "Operator");
+                        let (launch, key) = if warm_launch {
+                            let (id, key) = warm::start(&history, "core", &bot.agent_name,
+                                None, "{}", "Test instructions", &[]).unwrap().unwrap();
+                            (Some(id), key)
+                        } else {
+                            let key = testing::session(&history, "Operator", "t1");
+                            super::super::noted(&history, &bot.id, &key).unwrap();
+                            (None, key)
+                        };
+                        let agent = serde_json::json!({
+                            "address":"t1", "created_ms":42, "name":bot.agent_name,
+                            "state":"live", "template":"codex", "status":{"state":"idle"},
+                            "turn":1, "labels":{"swarmhub.workspace":"agent", "swarmhub.launch":key}
+                        });
+                        if let Some(id) = launch {
+                            let terminal: Terminal = serde_json::from_value(agent.clone()).unwrap();
+                            history.finish(id, crate::history::State::Sent, None, Some(&terminal)).unwrap();
+                        }
+                        let socket = scratch.path().join("playbook.sock");
+                        let calls = Arc::new(Mutex::new(Vec::new()));
+                        let server = spawn_mock_error_core(socket.clone(), Arc::new(Mutex::new(vec![agent])),
+                            Arc::new(Mutex::new(Vec::new())), calls.clone());
+                        let w = test_workspace(&history, socket);
+                        super::super::write(&history, |ctx| {
+                            use super::super::playbooks;
+                            playbooks::command(ctx, Some(&sender), "*", playbooks::Command::Seed)?.unwrap();
+                            rules::send(ctx, &sender, None, rules::Kind::Handoff, "Operator",
+                                "Check Browser Box sign-in.", "command")?.unwrap();
+                            Ok(())
+                        }).unwrap();
+                        let waiting = ready_outbox(&history.db().unwrap());
+                        assert_eq!(waiting.len(), 1);
+                        assert!(matches!(deliver(&w, &waiting[0]).await, Outcome::Typed));
+                        assert!(ready_outbox(&history.db().unwrap()).is_empty());
+                        let sends = calls.lock().unwrap();
+                        assert_eq!(sends.len(), 1);
+                        let text = sends[0]["text"].as_str().unwrap();
+                        assert!(text.contains("Matched Playbook: operator-browser-box-auth"), "{text}");
+                        assert!(text.contains("Check Browser Box sign-in."));
+                        server.abort();
+                    }
+                });
+            done.send(()).unwrap();
+        });
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            result.recv_timeout(std::time::Duration::from_secs(15)) {
+            panic!("playbook delivery timed out while accessing history");
+        }
+        worker.join().unwrap();
     }
 
     #[tokio::test]
@@ -5155,6 +5300,81 @@ Started the background server.\n\
             "aborted recovery must not consume recovery budget"
         );
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bot_messages_keep_fifo_during_long_work_and_switch_only_after_completed_reply() {
+        use std::sync::{Arc, Mutex};
+        use crate::history::History;
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let key = testing::session(&history,"Alpha","t1");
+        let bot = testing::bot(&history,"Alpha");
+        let terminal = serde_json::json!({
+            "address":"t1","created_ms":42,"name":bot.agent_name,"state":"live","template":"antigravity",
+            "status":{"app":"antigravity","state":"working"},
+            "labels":{"swarmhub.workspace":"agent","swarmhub.launch":key},
+            "test_screen":"⠋ Thinking...\n──────────────────────────────\n>\n──────────────────────────────\n● [18:29:09] scan ... running\n  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n"
+        });
+        let terminals = Arc::new(Mutex::new(vec![terminal]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("busy-switch.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed.clone(), sends.clone());
+        history.db().unwrap().execute(
+            "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+             VALUES(?1,'outcome','routine follow-up','pending',1000,?2)",params![bot.id,now()+600_000]).unwrap();
+        // Admission does no Core I/O and survives both the originating client's exit and a restart.
+        let submit = |id:&str| crate::bot_messages::admit(&history,&bot.id,serde_json::from_value(
+            serde_json::json!({"text":id,"client_message_id":id,"requested_template":"codex","requested_model":"@provider-default"})).unwrap(),&[]).unwrap();
+        let first = submit("first");
+        let second = submit("second");
+        assert_eq!(first,submit("first"));
+        assert!(ready_outbox(&history.db().unwrap()).is_empty());
+        drop(history);
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let w = test_workspace(&history,socket);
+        let head = || History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+        let original = head();
+        assert_eq!(original.task,first);
+        assert!(!deliver_person(&w,&original).await);
+        assert!(sends.lock().unwrap().is_empty() && killed.lock().unwrap().is_empty());
+        // The footer alone is insufficient proof even after a long wait.
+        terminals.lock().unwrap()[0]["test_screen"] = serde_json::json!(
+            "Finished.\n────────────────────────────────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────────────────────────────────\n● [18:29:09] npm run dev ... running\n  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n");
+        assert!(!deliver_person(&w,&original).await);
+        assert!(killed.lock().unwrap().is_empty());
+        crate::history::publish_reply_on(&history.db().unwrap(),&key,"test","Finished.",None).unwrap();
+        assert!(!deliver_person(&w,&original).await);
+        assert_eq!(*killed.lock().unwrap(),vec!["t1"]);
+        // The replacement is still pending, but retiring t1 already committed the switch.
+        assert!(!crate::bot_messages::cancel_pending(&history, &bot.id, first).unwrap());
+        let replacement = testing::session(&history,"Alpha","t2");
+        terminals.lock().unwrap().push(serde_json::json!({
+            "address":"t2","created_ms":42,"name":bot.agent_name,"state":"live","template":"codex",
+            "status":{"state":"blocked"},"labels":{"swarmhub.workspace":"agent","swarmhub.launch":replacement}
+        }));
+        assert!(!deliver_person(&w,&original).await);
+        assert!(sends.lock().unwrap().is_empty());
+        terminals.lock().unwrap()[0]["status"]["state"] = serde_json::json!("idle");
+        terminals.lock().unwrap()[0]["test_refuse_send"] = serde_json::json!(true);
+        assert!(!deliver_person(&w,&original).await);
+        assert_eq!(head().task,first);
+        terminals.lock().unwrap()[0]["test_refuse_send"] = serde_json::json!(false);
+        for job in drain(&w) { job.await.unwrap(); }
+        assert_eq!(head().task,second);
+        assert!(!deliver_person(&w,&original).await);
+        assert_eq!(sends.lock().unwrap().len(),1);
+        assert!(sends.lock().unwrap()[0]["text"].as_str().unwrap().contains("first"));
+        assert!(ready_outbox(&history.db().unwrap()).is_empty());
+        terminals.lock().unwrap()[0]["status"] = serde_json::Value::Null;
+        assert!(!deliver_person(&w, &head()).await);
+        crate::history::publish_reply_on(&history.db().unwrap(), &replacement, "test", "First done.", None).unwrap();
+        history.db().unwrap().execute(
+            "UPDATE journal SET codex_session_model='gpt-5' WHERE launch_key=?1", [&replacement]).unwrap();
+        assert!(deliver_person(&w, &head()).await);
+        assert_eq!(*killed.lock().unwrap(), vec!["t1"]);
+        assert_eq!(sends.lock().unwrap().len(), 2);
         server.abort();
     }
 

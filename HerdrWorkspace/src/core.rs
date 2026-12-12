@@ -952,7 +952,7 @@ impl Core {
         self.rpc("terminal.send", params, 15, true).await
     }
 
-    async fn send_terminal(
+    pub(crate) async fn send_terminal(
         &self,
         agent: &Terminal,
         task: &str,

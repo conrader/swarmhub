@@ -43,7 +43,7 @@ use tokio::{
 const UNAVAILABLE: ApiError =
     ApiError::Conflict("This session has no available graphical desktop.");
 const TICKET_AGE: Duration = Duration::from_secs(20);
-/// The ticket request prepares the box. Connecting verifies it and can recover a lost box.
+/// The ticket request prepares the box. Connecting verifies that exact box.
 const BOX_WAIT: Duration = Duration::from_secs(10);
 const LIMIT: usize = 64 * 1024;
 pub(crate) const BOX_HANDBACK_NOTICE: &str =
@@ -106,6 +106,8 @@ pub(crate) enum Target {
     },
     Box {
         bot: String,
+        door: Vec<u8>,
+        handback: u64,
     },
 }
 
@@ -145,8 +147,10 @@ fn record_handback(key: &str) {
 /// A bot ends the person's take-over: their control connection closes (the app goes back to watching) and
 /// `note` is kept for the app to show. False when nobody had control.
 pub(crate) fn take_back(key: &str, note: String) -> bool {
-    let Some(held) = CONTROLLERS.lock().ok().and_then(|mut held| held.remove(key)) else { return false };
+    let Ok(mut controllers) = CONTROLLERS.lock() else { return false };
+    let Some(held) = controllers.remove(key) else { return false };
     record_handback(key);
+    drop(controllers);
     if let Ok(mut notes) = NOTES.lock() {
         notes.insert(key.to_string(), note);
     }
@@ -179,6 +183,7 @@ pub(crate) fn set_controlled_for_test(key: &str, held: bool) {
 /// Held by the one person in control of a screen; dropping it lets go.
 pub(crate) struct Control {
     key: String,
+    handback_on_drop: bool,
     generation: u64,
     release: std::sync::Arc<tokio::sync::Notify>,
 }
@@ -196,8 +201,12 @@ impl Control {
 
 /// Takes control of the screen with this key, or answers 409 when someone already has it.
 pub(crate) fn acquire(key: String) -> Result<Control, StatusCode> {
+    acquire_current(key, None)
+}
+
+fn acquire_current(key: String, expected: Option<u64>) -> Result<Control, StatusCode> {
     let mut held = CONTROLLERS.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if held.contains_key(&key) {
+    if held.contains_key(&key) || expected.is_some_and(|seq| seq != handback_seq(&key)) {
         return Err(StatusCode::CONFLICT);
     }
     let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -211,20 +220,19 @@ pub(crate) fn acquire(key: String) -> Result<Control, StatusCode> {
     if let Ok(mut notes) = NOTES.lock() {
         notes.remove(&key);
     }
-    Ok(Control { key, generation, release })
+    Ok(Control { key, generation, release, handback_on_drop: true })
 }
 
 impl Drop for Control {
     fn drop(&mut self) {
-        let removed = if let Ok(mut held) = CONTROLLERS.lock()
+        if let Ok(mut held) = CONTROLLERS.lock()
             && held.get(&self.key).is_some_and(|h| h.generation == self.generation)
         {
-            held.remove(&self.key).is_some()
-        } else {
-            false
-        };
-        if removed {
-            record_handback(&self.key);
+            held.remove(&self.key);
+            // Publish release before a delayed ticket can acquire the vacant slot.
+            if self.handback_on_drop {
+                record_handback(&self.key);
+            }
         }
     }
 }
@@ -384,7 +392,7 @@ async fn upgrade(
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     let (core, id, created) = match grant.screen {
-        Target::Box { bot } => return open_box(w, bot, grant.control, viewer, websocket).await,
+        Target::Box { bot, door, handback } => return open_box(w, door, handback, bot, grant.control, viewer, websocket).await,
         Target::Agent { core, id, created } => (core, id, created),
     };
     let Ok(Ok(path)) = timeout(
@@ -418,6 +426,8 @@ async fn upgrade(
 /// The box's screen through its door, while the bot still exists; held as a watcher for the socket's life.
 async fn open_box(
     w: Workspace,
+    door: Vec<u8>,
+    handback: u64,
     bot: String,
     control: bool,
     viewer: SemaphorePermit<'static>,
@@ -428,19 +438,21 @@ async fn open_box(
     }
     let key = Screen::Box { bot: bot.clone() }.key();
     let control = if control {
-        match acquire(key.clone()) {
-            Ok(control) => Some(control),
+        match acquire_current(key.clone(), Some(handback)) {
+            Ok(mut control) => {
+                // A failed door connection or websocket upgrade is not a handback.
+                control.handback_on_drop = false;
+                Some(control)
+            }
             Err(status) => return status.into_response(),
         }
     } else {
         None
     };
     let service = if control.is_some() { Service::Control } else { Service::View };
-    let Ok(Ok(stream)) = timeout(BOX_WAIT, browser_box::connect(&w, &bot, service)).await else {
+    let Ok(Ok((stream, watching))) = timeout(BOX_WAIT, browser_box::connect_screen(&w, &bot, service, &door)).await else {
         return StatusCode::CONFLICT.into_response();
     };
-    // Counted only now: a guard taken with no box running never counts.
-    let watching = w.browser_boxes.viewer(&bot);
     websocket
         .max_message_size(LIMIT)
         .max_frame_size(LIMIT)
@@ -460,7 +472,8 @@ async fn run_box_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 ) {
     match control {
         // A bot taking the browser back closes the person's control connection.
-        Some(control) => {
+        Some(mut control) => {
+            control.handback_on_drop = true;
             let person_handed_back = tokio::select! {
                 biased;
                 _ = control.released() => false,
@@ -469,7 +482,11 @@ async fn run_box_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             // Release control before notifying so the bot's very next browser call never hits PAUSED.
             drop(control);
             if person_handed_back {
+                w.browser_boxes.touch(&bot);
                 w.browser_boxes.cancel_page_watch(&bot);
+                if let Err(why) = browser_box::handed_back(browser_box::data(&w), &bot, handback_seq(&key)) {
+                    eprintln!("Could not record Browser Box handback for {bot}: {why}");
+                }
                 let w_notify = w.clone();
                 let bot_notify = bot.clone();
                 let key_notify = key.clone();
@@ -564,6 +581,17 @@ mod tests {
     }
 
     #[test]
+    fn failed_control_connection_does_not_count_as_handback() {
+        let key = Screen::Box { bot: "failed-control".into() }.key();
+        let before = handback_seq(&key);
+        let mut pending = acquire(key.clone()).unwrap();
+        pending.handback_on_drop = false;
+        drop(pending);
+        assert!(!controlled(&key));
+        assert_eq!(handback_seq(&key), before);
+    }
+
+    #[test]
     fn controller_keys_are_per_screen() {
         let ana = Screen::Box { bot: "ana".into() }.key();
         assert_eq!(ana, "box:ana");
@@ -620,11 +648,11 @@ mod tests {
 
     #[test]
     fn a_box_ticket_is_consumed_once() {
-        let path = issue(Target::Box { bot: "ana".into() }, true).unwrap();
+        let path = issue(Target::Box { bot: "ana".into(), door: vec![1], handback: 0 }, true).unwrap();
         let ticket = path.strip_prefix("/desktop/session/").unwrap();
         let grant = consume_ticket(ticket).unwrap();
         assert!(grant.control);
-        assert!(matches!(grant.screen, Target::Box { ref bot } if bot == "ana"));
+        assert!(matches!(grant.screen, Target::Box { ref bot, .. } if bot == "ana"));
         assert!(consume_ticket(ticket).is_none());
     }
 

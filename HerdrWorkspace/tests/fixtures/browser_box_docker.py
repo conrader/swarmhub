@@ -119,6 +119,7 @@ if name:
         obj = {"Name": "/" + name, "Id": identifier, "Config": {"Labels": labels()},
                "State": {"Running": False}}
         if labels().get("io.swarmhub.browser.role") == "door":
+            obj["Config"]["Env"] = [key + "=" + os.environ[key] for key in values("-e") if key in os.environ]
             with (root / "envlog").open("a") as out:
                 print(*(os.environ.get("SWARMHUB_SECRET_" + role, "")
                         for role in ("VIEW", "CONTROL", "TOOL")), file=out)

@@ -536,10 +536,18 @@ import SwiftUI
         selectionCancellable = store.workspaceSelection.didChangePublisher.sink { [weak self, weak store] in
             guard let self, let store, let env = self.selectionEnv else { return }
             let sel = store.workspaceSelection
-            if self.drivesChatFromSelection {
+            if self.drivesChatFromSelection, !self.isChatSynchronized(with: sel.untrackedDirectBot, env: env) {
                 self.showChat(bot: sel.untrackedDirectBot, store: store, env: env)
             }
             if self.drivesInspectorFromSelection {
+                // A tab change may immediately precede a bot switch. Coalesce changes to
+                // the current inspector, but still reveal a different bot synchronously.
+                if let id = self.activeInspectorBotID, id == sel.untrackedSelectedBot?.id,
+                   sel.untrackedIsBotInspectorActive, self.inspectorSlots[id]?.activeBox.infoTab != sel.untrackedInfoTab {
+                    self.driveInspectorFromSelection(detailsVisible: self.selectionDetailsVisible, store: store,
+                                                     env: env, deferObservableMutations: true)
+                    return
+                }
                 self.showInspector(
                     bot: sel.untrackedSelectedBot,
                     infoTab: sel.untrackedInfoTab,

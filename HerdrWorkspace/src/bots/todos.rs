@@ -1279,47 +1279,43 @@ pub(crate) fn on_helper_cancelled(
     Ok(changed > 0)
 }
 
-/// Reconciles `in_progress` helper todos whose terminal disappeared from Herdr Core (e.g. after Core restart)
-/// without going through `ended_unanswered` or `overdue`.
-pub(crate) fn reconcile_gone_helpers(
+/// Capture eligible helpers before asking Core for its terminal list. A newly acknowledged
+/// launch may be absent from that list even while running. After a lost receipt or restart,
+/// an unconfirmed launch can have only its launch key for identification.
+pub(crate) fn helper_todo_candidates(
     db: &Connection,
     core_id: &str,
+) -> rusqlite::Result<Vec<(i64, String)>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT t.helper_launch, j.launch_key
+         FROM bot_todos t JOIN journal j ON j.id=t.helper_launch
+         WHERE t.source='helper' AND t.status='in_progress' AND j.core_id=?1
+           AND (j.state='unconfirmed' OR (j.address IS NOT NULL AND j.created_ms IS NOT NULL))",
+    )?;
+    stmt.query_map([core_id], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+}
+
+/// Reconcile helper todos whose terminal disappeared without going through the normal stop paths.
+pub(crate) fn reconcile_gone_helpers(
+    db: &Connection,
+    candidates: Vec<(i64, String)>,
     agents: &[Terminal],
     now_ms: i64,
 ) -> rusqlite::Result<usize> {
     let present: HashSet<&str> = agents.iter().filter_map(Terminal::launch_key).collect();
-    let mut stmt = db.prepare_cached(
-        "SELECT t.helper_launch, j.launch_key, j.address, j.created_ms
-         FROM bot_todos t
-         JOIN journal j ON j.id = t.helper_launch
-         WHERE t.source = 'helper'
-           AND t.status = 'in_progress'
-           AND j.core_id = ?1
-           AND j.address IS NOT NULL
-           AND j.created_ms IS NOT NULL",
-    )?;
-    let candidates: Vec<(i64, String, String, u64)> = stmt
-        .query_map([core_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    drop(stmt);
-
     let mut reconciled = 0usize;
-    for (launch, key, address, created_ms) in candidates {
+    for (launch, key) in candidates {
         if present.contains(key.as_str()) {
             continue;
         }
-        let latest_task: i64 = db
-            .query_row(
-                "SELECT id FROM journal
-                 WHERE kind = 'task' AND (id = ?1 OR (core_id = ?2 AND address = ?3 AND created_ms = ?4))
-                 ORDER BY id DESC LIMIT 1",
-                params![launch, core_id, address, created_ms],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(launch);
+        let latest_task: i64 = db.query_row(
+            "SELECT coalesce(max(t.id), ?1)
+             FROM journal j JOIN journal t ON t.core_id=j.core_id
+                 AND t.address=j.address AND t.created_ms=j.created_ms
+             WHERE j.id=?1 AND t.kind='task' AND t.id>=j.id",
+            [launch],
+            |row| row.get(0),
+        )?;
         let reply_row: Option<(Option<String>, String)> = db
             .query_row(
                 "SELECT detail, text FROM journal
@@ -1828,6 +1824,38 @@ mod tests {
         // Newest 50 kept (Task 54 down to Task 5).
         assert_eq!(fleet[0].title, "Task 54");
         assert_eq!(fleet[49].title, "Task 5");
+    }
+
+    #[test]
+    fn helper_todos_only_reconcile_launches_visible_before_the_terminal_snapshot() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES
+                (10,'parent-key','core','alpha-1','task','sent','parent',1),
+                (11,'lost-key','core','lost','task','unconfirmed','lost',2),
+                (12,'new-key','core','new','task','pending','new',3),
+                (13,'live-key','core','live','task','unconfirmed','live',4);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES
+                (11,'parent-key','lost','easy','code','small'),
+                (12,'parent-key','new','easy','code','small'),
+                (13,'parent-key','live','easy','code','small');"
+        ).unwrap();
+        for (launch, name) in [(11, "lost"), (12, "new"), (13, "live")] {
+            on_helper_started(&db, "parent-key", launch, name, name, 5).unwrap().unwrap();
+        }
+        let agents = [serde_json::from_value(serde_json::json!({
+            "address":"t3", "created_ms":3, "state":"live", "labels":{"swarmhub.launch":"live-key"}
+        })).unwrap()];
+        let candidates = helper_todo_candidates(&db, "core").unwrap();
+        // The second helper gets its receipt after Core snapshots its list.
+        db.execute("UPDATE journal SET address='t2',created_ms=2,state='sent' WHERE id=12", []).unwrap();
+        reconcile_gone_helpers(&db, candidates, &agents, 10).unwrap();
+        let status = |id: i64| db.query_row(
+            "SELECT status FROM bot_todos WHERE helper_launch=?1", [id], |r| r.get::<_, String>(0),
+        ).unwrap();
+        assert_eq!((status(11), status(12), status(13)),
+                   ("failed".into(), "in_progress".into(), "in_progress".into()));
     }
 
     #[test]

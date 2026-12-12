@@ -1,0 +1,706 @@
+//! Admission for person messages addressed to a stable bot. The desk resolves the launch later.
+use crate::{
+    ApiError, Failure, History, Message, StoreError, Workspace, bots, core, groups::Upload,
+    history, task_files,
+};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Deserialize;
+use serde_json::json;
+
+pub(crate) fn routes() -> Router<Workspace> {
+    Router::new()
+        .route("/api/bots/{id}/messages", post(send))
+        .route("/api/bots/{id}/messages/with-files", post(with_files))
+        .layer(DefaultBodyLimit::max(task_files::UPLOAD_LIMIT))
+        .route("/api/bots/{id}/messages/by-client/{client}", get(receipt))
+        .route("/api/bots/{id}/messages/{task}", get(status))
+        .route("/api/bots/{id}/messages/{task}/cancel", post(cancel))
+}
+
+pub(crate) fn accepted(task: i64) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"queued":true,"priority":"person","task_id":task,"accepted_async":true})),
+    )
+        .into_response()
+}
+
+async fn send(
+    State(w): State<Workspace>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, Response> {
+    if req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|s| {
+            s.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("multipart/form-data"))
+        })
+    {
+        let multipart = Multipart::from_request(req, &w)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        return with_files(State(w), Path(id), multipart).await;
+    }
+    let Json(body) = Json::<Message>::from_request(req, &w)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    admit(&w.history, &id, body, &[])
+        .map(accepted)
+        .map_err(ApiError::task_response)
+}
+
+async fn with_files(
+    State(w): State<Workspace>,
+    Path(id): Path<String>,
+    multipart: Multipart,
+) -> Result<Response, Response> {
+    let (body, files) = task_files::read(multipart)
+        .await
+        .map_err(ApiError::task_response)?;
+    admit(&w.history, &id, body, &files)
+        .map(accepted)
+        .map_err(ApiError::task_response)
+}
+
+// A legacy task belongs to the bot through its saved queue owner or a unique,
+// non-helper launch at the exact Core and terminal incarnation.
+fn legacy_task(db: &Connection, bot: &bots::Bot, key: &str) -> Result<Option<i64>, ApiError> {
+    let mut stmt = db
+        .prepare(
+            "SELECT j.id FROM journal j LEFT JOIN person_pending p ON p.task=j.id
+         WHERE j.kind='task' AND j.state!='not_sent' AND j.client_message_id=?1
+           AND (p.bot=?2 OR (p.bot IS NULL AND
+             (SELECT count(*) FROM journal l WHERE l.launch_key IS NOT NULL AND l.core_id=j.core_id
+                 AND l.address=j.address AND l.created_ms=j.created_ms)=1 AND EXISTS (
+             SELECT 1 FROM journal l WHERE l.launch_key IS NOT NULL AND l.core_id=j.core_id
+               AND l.address=j.address AND l.created_ms=j.created_ms
+               AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch=l.id)
+               AND (l.parent_bot_id=?2 OR (l.parent_bot_id IS NULL AND l.agent=?3 AND
+                   (SELECT count(*) FROM bots WHERE agent_name=l.agent)=1))))) LIMIT 2",
+        )
+        .map_err(StoreError::from)?;
+    let mut rows = stmt
+        .query(params![key, bot.id, bot.agent_name])
+        .map_err(StoreError::from)?;
+    let id = rows
+        .next()
+        .map_err(StoreError::from)?
+        .map(|r| r.get(0))
+        .transpose()
+        .map_err(StoreError::from)?;
+    if rows.next().map_err(StoreError::from)?.is_some() {
+        return Err(ApiError::Conflict(
+            "Multiple earlier tasks used that message ID for this bot.",
+        ));
+    }
+    Ok(id)
+}
+
+pub(crate) fn admit(
+    history: &History,
+    id: &str,
+    body: Message,
+    files: &[Upload],
+) -> Result<i64, ApiError> {
+    let key = body.client_message_id.as_deref().map(str::trim);
+    if key.is_some_and(|k| k.is_empty() || k.chars().count() > 128) {
+        return Err(Failure::Input("client_message_id must contain 1 to 128 characters.").into());
+    }
+    if key.is_none() {
+        return Err(Failure::Input("A stable client_message_id is required.").into());
+    }
+    let mut db = history.db()?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StoreError::from)?;
+    let bot = bots::one(&tx, &id.to_ascii_lowercase())
+        .map_err(StoreError::from)?
+        .ok_or(ApiError::NotFound)?;
+    if let Some(key) = key {
+        if let Some(task) = tx
+            .query_row(
+                "SELECT task FROM person_pending WHERE bot=?1 AND client_id=?2",
+                params![bot.id, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)?
+        {
+            return Ok(task);
+        }
+        if let Some(task) = tx
+            .query_row(
+                "SELECT task FROM legacy_message_keys WHERE bot=?1 AND client_id=?2",
+                params![bot.id, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)?
+        {
+            return Ok(task);
+        }
+        let mut matched = legacy_task(&tx, &bot, key)?;
+        if matched.is_none() && (body.legacy_task_id.is_some() || body.legacy_created_ms.is_some())
+        {
+            // A legacy launch had no client ID. A suffix inside the history excerpt
+            // isn't evidence. Only a scoped task ID may settle such a submission.
+            let masked = crate::secret_mask::mask(&body.text);
+            let mut query = tx
+                .prepare(
+                    "SELECT j.id,j.text FROM journal j WHERE j.kind='task' AND j.state!='not_sent'
+                   AND j.launch_key IS NOT NULL AND j.client_message_id IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch=j.id)
+                   AND (j.parent_bot_id=?1 OR (j.parent_bot_id IS NULL AND j.agent=?2
+                       AND (SELECT count(*) FROM bots WHERE agent_name=j.agent)=1))
+                   AND (j.id=?3 OR (?3 IS NULL AND j.at_ms>=?4))",
+                )
+                .map_err(StoreError::from)?;
+            let mut rows = query
+                .query(params![
+                    bot.id,
+                    bot.agent_name,
+                    body.legacy_task_id,
+                    body.legacy_created_ms
+                ])
+                .map_err(StoreError::from)?;
+            while let Some(row) = rows.next().map_err(StoreError::from)? {
+                let text: String = row.get(1).map_err(StoreError::from)?;
+                if text == masked
+                    || ["\n\nCurrent user message:\n", "\n\nMy first message:\n"]
+                        .iter()
+                        .any(|separator| {
+                            text.strip_suffix(&masked)
+                                .is_some_and(|prefix| prefix.ends_with(separator))
+                        })
+                {
+                    if body.legacy_task_id.is_none() {
+                        return Err(ApiError::Conflict(
+                            "A launch may already contain this draft. Check its reply before sending again.",
+                        ));
+                    }
+                    matched = Some(row.get(0).map_err(StoreError::from)?);
+                    break;
+                }
+            }
+            if body.legacy_task_id.is_some() && matched.is_none() {
+                return Err(ApiError::Conflict(
+                    "The previous task could not be verified.",
+                ));
+            }
+        }
+        if let Some(task) = matched {
+            let inserted = tx.execute(
+                "INSERT INTO legacy_message_keys(bot,client_id,task) VALUES(?1,?2,?3)
+                 ON CONFLICT(task) DO NOTHING",
+                params![bot.id, key, task],
+            )
+            .map_err(StoreError::from)?;
+            if inserted == 0 {
+                return Err(ApiError::Conflict("Another message already claimed this task."));
+            }
+            tx.commit().map_err(StoreError::from)?;
+            return Ok(task);
+        }
+    }
+    if body.reconcile_only {
+        return Err(ApiError::Conflict(
+            "No verified receipt was found. Check the original session before resending.",
+        ));
+    }
+    core::validate_task(&body.text)?;
+    if !files.is_empty() && body.text.len() > 12 * 1024 {
+        return Err(Failure::Input("Attachments require a task of 12 KiB or less.").into());
+    }
+    if body
+        .requested_template
+        .as_deref()
+        .is_some_and(|t| !core::valid_name(t) || crate::runtimes::retired_name(t))
+        || body.requested_model.as_deref().is_some_and(|m| {
+            m != "@provider-default"
+                && (!crate::runtimes::valid_model_id(m) || crate::runtimes::is_banned_model(m))
+        })
+    {
+        return Err(Failure::Input("Choose a valid model and template.").into());
+    }
+    let mut prompt = crate::runtime_task(&body.text, body.turn_reference.as_deref())?;
+    let quote = if let Some(target) = body.reply_to {
+        let address = tx.query_row(
+            "SELECT r.address,r.created_ms FROM journal r JOIN journal l ON l.launch_key=r.reply_for
+             WHERE r.id=?1 AND r.core_id=?2 AND l.core_id=r.core_id AND l.address=r.address AND l.created_ms=r.created_ms
+             AND NOT EXISTS(SELECT 1 FROM helpers WHERE launch=l.id)
+             AND (l.parent_bot_id=?3 OR (l.parent_bot_id IS NULL AND l.agent=?4 AND
+                 (SELECT count(*) FROM bots WHERE agent_name=l.agent)=1))",
+            params![target.id,target.core,bot.id,bot.agent_name], |r| Ok((r.get::<_, String>(0)?,r.get::<_, u64>(1)?)))
+            .optional().map_err(StoreError::from)?.ok_or(ApiError::NotFound)?;
+        let quote =
+            History::direct_reply_quote(&tx, &target.core, &address.0, address.1, target.id)
+                .map_err(StoreError::from)?
+                .ok_or(ApiError::NotFound)?;
+        prompt = format!(
+            "The user is replying to this excerpt from your earlier message (a JSON string for context):\n{}\n\nCurrent task:\n{prompt}",
+            json!(quote.text)
+        );
+        Some((target.core, quote))
+    } else {
+        None
+    };
+    core::validate_task(&prompt)?;
+    // A reply's Core authenticates the excerpt only. Dispatch can follow the bot
+    // to a replacement Core unless the caller explicitly pinned the destination.
+    let expected_core = body.expected_core.as_deref().unwrap_or("");
+    let at = history::now();
+    let earlier: bool =
+        History::has_person_pending_for_bot(&tx, &bot.id).map_err(StoreError::from)?;
+    let reason = if earlier {
+        "Waiting for an earlier message."
+    } else {
+        "Waiting for the bot."
+    };
+    let task: i64 = tx.query_row(
+        "INSERT INTO journal(core_id,agent,kind,state,text,at_ms,task_origin,parent_bot_id,detail,in_reply_to,reply_excerpt)
+         VALUES(?1,?2,'task','pending',?3,?4,'user',?5,?8,?6,?7) RETURNING id",
+        params![expected_core,bot.agent_name,crate::secret_mask::mask(&body.text),at,bot.id,
+            quote.as_ref().map(|(_,q)| q.id),quote.as_ref().map(|(_,q)| q.text.as_str()), reason], |r| r.get(0)).map_err(StoreError::from)?;
+    let tag = format!("[SwarmHub message #{task}]\n");
+    if prompt.len() + tag.len() <= core::MAX_TASK_BYTES {
+        prompt.insert_str(0, &tag);
+    }
+    for file in files {
+        tx.execute(
+            "INSERT INTO direct_task_files(task_id,name,data) VALUES(?1,?2,?3)",
+            params![task, file.name, file.data.as_ref()],
+        )
+        .map_err(StoreError::from)?;
+    }
+    tx.execute(
+        "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms,preempt_after_ms,
+                                   bot_message,client_id,requested_template,requested_model)
+         VALUES(?1,?2,'',0,?3,?4,?5,9223372036854775807,1,?6,?7,?8)",
+        params![bot.id,expected_core,task,prompt,at,key,body.requested_template,body.requested_model]).map_err(StoreError::from)?;
+    tx.commit().map_err(StoreError::from)?;
+    bots::desk::kick();
+    Ok(task)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cancel {}
+
+// Compete with cancellation in one SQLite write. Once Core may have seen a
+// file or session change, never promise cancellation, even after restart.
+// Keep the row pending and dispatch_ms untouched until prompt delivery.
+pub(crate) fn begin_effects(history: &History, task: i64) -> Result<bool, StoreError> {
+    Ok(history.db()?.execute(
+        "UPDATE person_pending SET effects_started=1
+         WHERE task=?1 AND bot_message=1 AND state='pending'",
+        [task],
+    )? == 1)
+}
+
+pub(crate) fn cancel_pending(history: &History, bot: &str, task: i64) -> Result<bool, StoreError> {
+    let mut db = history.db()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE person_pending SET state='cancelled',finished_ms=?3,prompt='',
+             client_id=coalesce(client_id,(SELECT client_message_id FROM journal WHERE id=?2))
+         WHERE bot=?1 AND task=?2 AND state='pending' AND effects_started=0",
+        params![bot.to_ascii_lowercase(), task, history::now()],
+    )?;
+    if changed == 1 {
+        tx.execute(
+            "UPDATE journal SET state='not_sent',detail='Cancelled before delivery.' WHERE id=?1",
+            [task],
+        )?;
+    }
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
+async fn cancel(
+    State(w): State<Workspace>,
+    Path((bot, task)): Path<(String, i64)>,
+    Json(_): Json<Cancel>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cancelled = cancel_pending(&w.history, &bot, task)?;
+    if cancelled {
+        bots::desk::kick();
+    }
+    Ok(Json(json!({"cancelled":cancelled})))
+}
+
+/// A read-only recovery path for clients which lost the response or the local upload.
+async fn receipt(
+    State(w): State<Workspace>,
+    Path((owner, client)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let owner = owner.to_ascii_lowercase();
+    let db = w.history.reader().map_err(StoreError::from)?;
+    let task: Option<i64> = db
+        .query_row(
+            "SELECT task FROM person_pending WHERE bot=?1 AND client_id=?2
+         UNION ALL SELECT task FROM legacy_message_keys WHERE bot=?1 AND client_id=?2 LIMIT 1",
+            params![owner, client],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)?;
+    Ok(accepted(task.ok_or(ApiError::NotFound)?))
+}
+
+async fn status(
+    State(w): State<Workspace>,
+    Path((bot, task)): Path<(String, i64)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = w.history.reader().map_err(StoreError::from)?;
+    status_row(&db, &bot, task).map(Json)
+}
+
+fn status_row(db: &Connection, bot: &str, task: i64) -> Result<serde_json::Value, ApiError> {
+    let row = db.query_row(
+        "SELECT j.core_id,coalesce(j.address,''),coalesce(j.created_ms,0),j.state,j.detail,j.text,j.at_ms,
+                p.dispatch_ms-p.created_at_ms,
+                (SELECT min(r.at_ms)-p.created_at_ms FROM journal_reply_links l JOIN journal r ON r.id=l.reply_id
+                 WHERE l.task_id=j.id AND r.kind='reply' AND r.detail IS NOT 'fast_desk' AND r.text!='')
+           FROM journal j LEFT JOIN person_pending p ON p.task=j.id
+          WHERE j.id=?1 AND j.kind='task' AND (p.bot=?2 OR EXISTS (SELECT 1 FROM legacy_message_keys k WHERE k.bot=?2 AND k.task=j.id))",
+        params![task,bot.to_ascii_lowercase()], |r| Ok(json!({
+            "id":task,"kind":"task","core":r.get::<_,String>(0)?,"address":r.get::<_,String>(1)?,
+            "created_ms":r.get::<_,i64>(2)?,"state":r.get::<_,String>(3)?,"detail":r.get::<_,Option<String>>(4)?,
+            "text":r.get::<_,String>(5)?,"at_ms":r.get::<_,i64>(6)?,
+            "queue_to_dispatch_ms":r.get::<_,Option<i64>>(7)?,"first_reply_ms":r.get::<_,Option<i64>>(8)?
+        }))).optional().map_err(StoreError::from)?.ok_or(ApiError::NotFound)?;
+    Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bots::testing::journal;
+
+    fn body(key: &str) -> Message {
+        serde_json::from_value(json!({"text":"fixture", "client_message_id":key,
+            "requested_template":"fixture","requested_model":"gpt-6.1-sol"}))
+        .unwrap()
+    }
+
+    #[test]
+    fn lost_ack_reconnect_restart_preserves_files_fifo_and_cancellation() {
+        let (dir, history) = journal(&["Alpha"]);
+        let files = [Upload {
+            name: "fixture.txt".into(),
+            data: b"content".as_slice().into(),
+        }];
+        let first = admit(&history, "alpha-id", body("a"), &files).unwrap();
+        let second = admit(&history, "alpha-id", body("b"), &[]).unwrap();
+        drop(history);
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        assert_eq!(
+            first,
+            admit(&history, "alpha-id", body("a"), &files).unwrap()
+        );
+        let head = {
+            let db = history.db().unwrap();
+            let rows = History::pending_person_messages(&db).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].task, first);
+            let bytes: Vec<u8> = db
+                .query_row(
+                    "SELECT data FROM direct_task_files WHERE task_id=?1",
+                    [first],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(bytes, b"content");
+            rows[0].clone()
+        };
+        assert!(cancel_pending(&history, "alpha-id", first).unwrap());
+        assert_eq!(
+            first,
+            admit(&history, "alpha-id", body("a"), &files).unwrap()
+        );
+        let mut db = history.db().unwrap();
+        assert!(
+            History::claim_person_burst(&mut db, &head, false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            History::pending_person_messages(&db).unwrap()[0].task,
+            second
+        );
+    }
+
+    #[test]
+    fn long_busy_periods_do_not_expire_bot_tasks_or_delay_admission() {
+        let (dir, history) = journal(&["Alpha"]);
+        let first = admit(&history, "alpha-id", body("first"), &[]).unwrap();
+        let second = admit(&history, "alpha-id", body("second"), &[]).unwrap();
+        {
+            let db = history.db().unwrap();
+            // Reproduce 40 minutes and 3m36s of prior work without sleeping.
+            db.execute(
+                "UPDATE person_pending SET created_at_ms=?1-CASE WHEN task=?2 THEN 2400000 ELSE 216000 END",
+                params![history::now(), first],
+            ).unwrap();
+        }
+        drop(history);
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let start = std::time::Instant::now();
+        let third = admit(&history, "alpha-id", body("third"), &[]).unwrap();
+        let elapsed = start.elapsed();
+        eprintln!("admission behind 40m and 3m36s backlog: {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(2));
+        for task in [first, second, third] {
+            {
+                let db = history.db().unwrap();
+                assert_eq!(History::expire_stale_person_pending(&db).unwrap(), 0);
+                assert_eq!(History::pending_person_messages(&db).unwrap()[0].task, task);
+                assert_eq!(status_row(&db, "alpha-id", task).unwrap()["state"], "pending");
+            }
+            assert!(cancel_pending(&history, "alpha-id", task).unwrap());
+        }
+    }
+
+    #[test]
+    fn cancellation_and_pre_write_effects_exclude_each_other_across_restart() {
+        let (dir, history) = journal(&["Alpha"]);
+        let first = admit(&history, "alpha-id", body("cancel"), &[]).unwrap();
+        assert!(cancel_pending(&history, "alpha-id", first).unwrap());
+        assert!(!begin_effects(&history, first).unwrap());
+
+        let task = admit(&history, "alpha-id", body("stage"), &[]).unwrap();
+        assert!(begin_effects(&history, task).unwrap());
+        assert!(!cancel_pending(&history, "alpha-id", task).unwrap());
+        drop(history);
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        assert!(!cancel_pending(&history, "alpha-id", task).unwrap());
+        assert!(begin_effects(&history, task).unwrap());
+        let mut db = history.db().unwrap();
+        let head = History::pending_person_messages(&db).unwrap().remove(0);
+        assert_eq!(head.task, task);
+        assert!(History::claim_person_burst(&mut db, &head, false).unwrap().is_some());
+    }
+
+    #[test]
+    fn concurrent_clients_claim_once_and_never_replay_interrupted_write() {
+        let (dir, history) = journal(&["Alpha"]);
+        let (a, b) = std::thread::scope(|s| {
+            let send = || admit(&history, "alpha-id", body("a"), &[]).unwrap();
+            let other = s.spawn(send);
+            (send(), other.join().unwrap())
+        });
+        assert_eq!(a, b);
+        {
+            let mut db = history.db().unwrap();
+            let head = History::pending_person_messages(&db).unwrap().remove(0);
+            let (batch, _) = History::claim_person_burst(&mut db, &head, false)
+                .unwrap()
+                .unwrap();
+            assert!(
+                History::claim_person_burst(&mut db, &head, false)
+                    .unwrap()
+                    .is_none()
+            );
+            History::release_person_burst(&mut db, &batch, None, None).unwrap();
+            assert!(
+                History::claim_person_burst(&mut db, &head, false)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert!(!cancel_pending(&history, "alpha-id", a).unwrap());
+        drop(history);
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        assert_eq!(admit(&history, "alpha-id", body("a"), &[]).unwrap(), a);
+        {
+            let mut db = history.db().unwrap();
+            let head = History::pending_person_messages(&db).unwrap().remove(0);
+            assert_eq!(head.task, a);
+            assert!(
+                History::claim_person_burst(&mut db, &head, false)
+                    .unwrap()
+                    .is_some()
+            );
+            db.execute("UPDATE person_pending SET dispatch_ms=1 WHERE task=?1", [a])
+                .unwrap();
+        }
+        drop(history);
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        assert_eq!(admit(&history, "alpha-id", body("a"), &[]).unwrap(), a);
+        let db = history.db().unwrap();
+        assert!(History::pending_person_messages(&db).unwrap().is_empty());
+        assert_eq!(
+            db.query_row("SELECT state FROM journal WHERE id=?1", [a], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "unconfirmed"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_handoff_requires_identity_and_never_resends_the_wrapped_prompt() {
+    let (_dir, history) = bots::testing::journal(&["Alpha"]);
+    let key = bots::testing::session(&history, "Alpha", "t2");
+    let task: i64 = history.db().unwrap().query_row(
+        "UPDATE journal SET text=?1 WHERE launch_key=?2 RETURNING id",
+        params!["Standing instructions for this whole conversation:\nfixture\n\nMy first message:\nHandoff\n\nCurrent user message:\nhello", key],
+        |r|r.get(0)).unwrap();
+    let message = |id: Option<i64>| {
+        serde_json::from_value(json!({
+        "text":"hello","client_message_id":"durable-id","legacy_created_ms":1,"legacy_task_id":id
+    })).unwrap()
+    };
+    assert!(matches!(
+        admit(&history, "alpha-id", message(None), &[]),
+        Err(ApiError::Conflict(_))
+    ));
+    assert_eq!(
+        admit(&history, "alpha-id", message(Some(task)), &[]).unwrap(),
+        task
+    );
+    let mut second: Message = message(Some(task));
+    second.client_message_id = Some("different-id".into());
+    assert!(matches!(
+        admit(&history, "alpha-id", second, &[]),
+        Err(ApiError::Conflict(_))
+    ));
+    assert_eq!(
+        admit(&history, "alpha-id", message(None), &[]).unwrap(),
+        task
+    );
+    assert!(
+        History::pending_person_messages(&history.db().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn separates_dispatch_and_first_actual_reply_and_refuses_ambiguous_migration() {
+    let (_dir, history) = bots::testing::journal(&["Alpha"]);
+    let key = bots::testing::session(&history, "Alpha", "t1");
+    let message = |only: bool| {
+        serde_json::from_value(json!({
+            "text":"hello","client_message_id":"fixture-id","reconcile_only":only
+        }))
+        .unwrap()
+    };
+    assert!(matches!(
+        admit(&history, "alpha-id", message(true), &[]),
+        Err(ApiError::Conflict(_))
+    ));
+    let task = admit(&history, "alpha-id", message(false), &[]).unwrap();
+    let db = history.db().unwrap();
+    db.execute(
+        "UPDATE person_pending SET created_at_ms=1000, dispatch_ms=1050 WHERE task=?1",
+        [task],
+    )
+    .unwrap();
+    let reply = |source: &str, at: i64| {
+        let id:i64 = db.query_row(
+            "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,detail,at_ms)
+             SELECT launch_key,core_id,address,created_ms,agent,'reply','saved','test',?2,?3 FROM journal
+             WHERE launch_key=?1 RETURNING id",params![key,source,at],|r|r.get(0)).unwrap();
+        db.execute(
+            "INSERT INTO journal_reply_links(reply_id,task_id) VALUES(?1,?2)",
+            params![id, task],
+        )
+        .unwrap();
+    };
+    reply("fast_desk", 1020);
+    assert!(status_row(&db, "alpha-id", task).unwrap()["first_reply_ms"].is_null());
+    reply("agent", 2400);
+    let status = status_row(&db, "alpha-id", task).unwrap();
+    assert_eq!(status["queue_to_dispatch_ms"], 50);
+    assert_eq!(status["first_reply_ms"], 1400);
+    assert!(status_row(&db, "another-bot", task).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn bot_thread_follows_replacement_without_pinning_the_quoted_core() {
+    let (_dir, history) = bots::testing::journal(&["Alpha", "Beta"]);
+    let key = bots::testing::session(&history, "Alpha", "t1");
+    let root: i64 = {
+        let db = history.db().unwrap();
+        history::publish_reply_on(&db, &key, "agent", "original", None).unwrap();
+        db.query_row("SELECT id FROM journal WHERE reply_for=?1", [&key], |r| r.get(0)).unwrap()
+    };
+    let message = || serde_json::from_value(json!({
+        "text":"follow up","client_message_id":"thread-fixture","reply_to":{"core":"core","id":root}
+    })).unwrap();
+    assert!(matches!(admit(&history, "beta-id", message(), &[]), Err(ApiError::NotFound)));
+    let task = admit(&history, "alpha-id", message(), &[]).unwrap();
+    let replacement = bots::testing::session(&history, "Alpha", "t2");
+    let db = history.db().unwrap();
+    let head = History::pending_person_messages(&db).unwrap().remove(0);
+    assert!(head.core_id.is_empty() && head.prompt.contains("original"));
+    db.execute("UPDATE journal SET address='t2',core_id='core',created_ms=42,state='sent' WHERE id=?1", [task]).unwrap();
+    history::publish_reply_on(&db, &replacement, "agent", &format!("[reply-to:{task}] answer"), None).unwrap();
+    let thread = History::direct_thread(&db, "core", "t1", 42, root, None).unwrap().unwrap();
+    let page = json!(thread);
+    assert_eq!(page["items"][0]["id"], task);
+    assert_eq!(page["items"][0]["thread_session"]["address"], "t1");
+    assert_eq!(page["items"][1]["reply_to_id"], task);
+    drop(db);
+    let pinned = |source| serde_json::from_value(json!({
+        "text":"pinned","client_message_id":"cross-core","expected_core":"replacement",
+        "reply_to":{"core":source,"id":root}
+    })).unwrap();
+    assert!(matches!(admit(&history, "alpha-id", pinned("replacement"), &[]), Err(ApiError::NotFound)));
+    let second = admit(&history, "alpha-id", pinned("core"), &[]).unwrap();
+    let destination: String = history.db().unwrap().query_row(
+        "SELECT core_id FROM person_pending WHERE task=?1", [second], |r| r.get(0)).unwrap();
+    assert_eq!(destination, "replacement");
+}
+
+/// Only the roster and Core are simulated. The browser uploads to the actual HTTP
+/// handlers, then quits before the desk runs. No agent or external account is used.
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires Node and Playwright Chromium"]
+async fn bot_messages_browser() {
+    let (dir, history) = bots::testing::journal(&["Alpha"]);
+    let launch = bots::testing::session(&history, "Alpha", "t1");
+    let root: i64 = {
+        let db = history.db().unwrap();
+        history::publish_reply_on(&db, &launch, "agent", "original", None).unwrap();
+        db.query_row("SELECT id FROM journal WHERE reply_for=?1", [&launch], |r| r.get(0)).unwrap()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut workspace = crate::steer_turn_tests::test_workspace(dir.path().join("unused.sock"), history.clone());
+    workspace.port = address.port();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, crate::workspace_router(workspace)).await.unwrap();
+    });
+    let result = tokio::process::Command::new("node")
+        .arg("tests/bot-queue-browser.mjs")
+        .arg(format!("http://{address}"))
+        .arg(root.to_string())
+        .kill_on_drop(true)
+        .status().await.unwrap();
+    server.abort();
+    assert!(result.success());
+    let db = history.db().unwrap();
+    let states = db.prepare("SELECT state, requested_model FROM person_pending ORDER BY task").unwrap()
+        .query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))).unwrap()
+        .collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(states, [("cancelled".into(),"model1".into()), ("pending".into(),"model2".into()), ("pending".into(),"model3".into())]);
+    let data: Vec<u8> = db.query_row("SELECT data FROM direct_task_files", [], |r| r.get(0)).unwrap();
+    assert_eq!(data, b"fixture bytes");
+}

@@ -97,7 +97,7 @@ fn take_back_tool() -> Value {
 fn hand_to_person_tool() -> Value {
     json!({
         "name": HAND_TO_PERSON,
-        "description": "Hold the Browser Box for the person while waiting for them to act (for example phone 2FA, push approval, 3DS, CAPTCHA, or login), preventing other tasks from switching tabs or mutating the browser before they click Take Control. By default (watch_for_change: true), also arms an automatic page-change watcher so if the person approves on their phone without clicking Take Control, Browser Box clears the hold and wakes you automatically once the page transitions. If they click Take Control, auto-wake pauses until they hand back.",
+        "description": "Hold the Browser Box for the person while waiting for them to act (for example phone 2FA, push approval, 3DS, CAPTCHA, or login), preventing other tasks from switching tabs or mutating the browser before they click Take Control. By default (watch_for_change: true), also arms an automatic page-change watcher so if the person approves on their phone without clicking Take Control, Browser Box wakes you on a page transition. The hold stays until the person replies or hands back. If they click Take Control, auto-wake pauses until they hand back.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1326,8 +1326,22 @@ pub(super) struct Opening {
     tools: Option<Value>,
 }
 
+/// Playwright may include headings or a code block around the tab rows.
+fn only_blank_tab(reply: &Value) -> bool {
+    let mut rows = reply["result"]["content"].as_array().into_iter().flatten()
+        .filter_map(|item| item["text"].as_str())
+        .flat_map(str::lines)
+        .filter_map(|line| {
+            let (index, tab) = line.trim().strip_prefix("- ")?.split_once(':')?;
+            index.parse::<u64>().ok()?;
+            Some(tab.trim())
+        });
+    rows.next().is_some_and(|tab| tab.ends_with("(about:blank)")) && rows.next().is_none()
+}
+
 /// A request sent to the box and not yet answered.
 struct Pending {
+    held_tabs: bool,
     id: Value,
     method: String,
 }
@@ -1554,6 +1568,11 @@ impl Relay {
                     if let Some(up) = self.upstream.as_mut() {
                         up.last_call = Instant::now();
                     }
+                    if request.held_tabs && only_blank_tab(&reply) {
+                        return self.to_client(&tool_error(id,
+                            "The held Browser Box now shows only about:blank. Chrome may have restarted or the tabs were closed. Ask the person to check Desktop before continuing."
+                        )).await;
+                    }
                     if request.method == "tools/list"
                         && let Some(tools) = reply.get("result")
                     {
@@ -1598,65 +1617,70 @@ impl Relay {
         self.drop_upstream(PAUSED, None).await
     }
 
-    /// Evaluates the soft waiting-for-person lock for this bot:
-    /// - `None`: no soft lock is set.
-    /// - `Some(Ok(()))`: a soft lock was set and just auto-cleared (person replied or completed Take Control -> hand back).
-    /// - `Some(Err(wait))`: a soft lock is still active.
-    fn check_waiting_for_person(&self) -> Option<Result<(), super::WaitingForPerson>> {
-        let wait = self.boxes.waiting_for_person(&self.bot)?;
-        let (_, asked) = self.boxes.asked(&self.bot, wait.since_ms);
-        let handed_back = crate::desktop::handback_seq(&self.key) > wait.handback_seq;
-        if asked || handed_back {
-            self.boxes
-                .clear_waiting_for_person_if(&self.bot, wait.since_ms, wait.handback_seq);
-            return Some(Ok(()));
-        }
-        Some(Err(wait))
-    }
-
     /// While the person has taken over or Browser Box is waiting on the person: `None` lets the call go on,
     /// else the answer to give instead.
     /// Take Control always takes precedence (no tool works meanwhile, not even a screenshot, and CDP detaches).
     /// When Take Control is not active and a soft waiting-for-person lock is held, mutating and focus-changing
     /// tools (and premature `browser_take_back`) are refused until the person replies or completes Take Control ->
     /// hand back, while read-only `browser_tabs(action="list")` and `browser_hand_to_person` remain allowed.
-    fn take_over(&self, tool: &str, message: &Value) -> Option<Answer> {
-        let (answer, refuse) = (answer_with, refuse_with);
-        if let Some(since) = crate::desktop::controlled_since(&self.key) {
-            // Acting, or taking the browser back, only once the person has asked the bot for something since.
+    async fn take_over(
+        &self,
+        tool: &str,
+        message: &Value,
+        wait: &mut Option<super::WaitingForPerson>,
+    ) -> Option<Answer> {
+        // Serialize release and the idle timestamp update with the sweep's final check.
+        let _held = if wait.is_some() {
+            Some(self.boxes.start_lock(&self.bot).lock_owned().await)
+        } else {
+            None
+        };
+        let controller = if let Some(since) = crate::desktop::controlled_since(&self.key) {
+            // A notification must never disconnect the person.
+            if message["id"].is_null() {
+                return refuse_with(PAUSED);
+            }
             let (name, asked) = self.boxes.asked(&self.bot, since);
             if !asked {
-                return refuse(PAUSED);
+                return refuse_with(PAUSED);
             }
-            crate::desktop::take_back(&self.key, format!("{} took the browser back.", crate::bots::notes::line(&name)));
-            self.boxes.cancel_page_watch(&self.bot);
-            self.boxes.clear_waiting_for_person(&self.bot);
-            return if tool == TAKE_BACK { answer(TOOK_BACK) } else { None };
+            Some(name)
+        } else {
+            None
+        };
+        let mut released = false;
+        if let Some(hold) = wait.as_ref() {
+            let handed_back = crate::desktop::handback_seq(&self.key) > hold.handback_seq;
+            if !handed_back && !self.boxes.asked(&self.bot, hold.since_ms).1 {
+                return if controller.is_some() {
+                    refuse_with(PAUSED)
+                } else if allowed_while_waiting_for_person(tool, message) {
+                    None
+                } else {
+                    refuse_owned(waiting_for_person_error(hold))
+                };
+            }
+            match super::cleanup::release(&self.data, &self.bot, hold) {
+                Ok(true) => {
+                    *wait = None;
+                    released = true;
+                }
+                Ok(false) => return refuse_owned("Browser handoff changed. Retry the request.".into()),
+                Err(why) => return refuse_owned(why),
+            }
         }
-        match self.check_waiting_for_person() {
-            Some(Err(wait)) => {
-                if allowed_while_waiting_for_person(tool, message) {
-                    None
-                } else {
-                    refuse_owned(waiting_for_person_error(&wait))
-                }
-            }
-            Some(Ok(())) => {
-                self.boxes.cancel_page_watch(&self.bot);
-                if tool == TAKE_BACK {
-                    answer(WAITING_CLEARED)
-                } else {
-                    None
-                }
-            }
-            None => {
-                if tool == TAKE_BACK {
-                    self.boxes.cancel_page_watch(&self.bot);
-                    answer(NOT_TAKEN)
-                } else {
-                    None
-                }
-            }
+        // Only disconnect the person once every gate, including durable release, succeeded.
+        if let Some(name) = &controller {
+            crate::desktop::take_back(&self.key, format!("{} took the browser back.", crate::bots::notes::line(name)));
+        }
+        if released || controller.is_some() || tool == TAKE_BACK {
+            self.boxes.touch(&self.bot);
+            self.boxes.cancel_page_watch(&self.bot);
+        }
+        if tool == TAKE_BACK {
+            answer_with(if controller.is_some() { TOOK_BACK } else if released { WAITING_CLEARED } else { NOT_TAKEN })
+        } else {
+            None
         }
     }
 
@@ -1718,17 +1742,38 @@ impl Relay {
                 );
             }
         };
+        // Acknowledge only a live generation. Serialize with the final idle/cleanup check,
+        // and never publish a hold against a replacement that won the race.
+        let (_, secrets) = match self.boxes.running(&self.bot) {
+            Some(pair) => pair,
+            None if self.upstream.is_some() => return tool_error(id, super::HELD_UNAVAILABLE),
+            None => match self.boxes.ensure(&self.data, &self.bot).await {
+                Ok(pair) => pair,
+                Err(why) => return tool_error(id, &why),
+            },
+        };
+        let guards = match self.boxes.lock_lifecycle_and_bot(&self.data, &self.bot).await {
+            Ok(guard) => guard,
+            Err(why) => return tool_error(id, &why),
+        };
+        if !super::enabled(&self.data) || self.boxes.running(&self.bot).is_none_or(|(_, s)| s.tool != secrets.tool) {
+            return tool_error(id, super::HELD_UNAVAILABLE);
+        }
         let since_ms = crate::history::now();
         let handback_seq = crate::desktop::handback_seq(&self.key);
-        self.boxes.set_waiting_for_person(
-            &self.bot,
-            super::WaitingForPerson {
-                since_ms,
-                handback_seq,
-                reason: reason.clone(),
-                tab_index,
-            },
-        );
+        let wait = super::WaitingForPerson {
+            since_ms,
+            handback_seq,
+            reason: reason.as_ref().map(|text| super::watch::redact_notice_text(
+                &self.data, &self.bot, super::watch::clean_inline(text, 256), "(redacted)",
+            )),
+            tab_index,
+            door_digest: secrets.digest(),
+        };
+        if let Err(why) = super::cleanup::hold(&self.data, &self.bot, &wait) {
+            return tool_error(id, &why);
+        }
+        drop(guards);
         self.boxes.touch(&self.bot);
         // Replace or clear any prior watch cleanly.
         self.boxes.cancel_page_watch(&self.bot);
@@ -1743,7 +1788,6 @@ impl Relay {
                 timeout: Duration::from_secs(super::watch::DEFAULT_TIMEOUT_SECS),
                 notify_on_timeout: false,
                 tab_index,
-                clear_waiting: Some((since_ms, handback_seq)),
             };
             self.boxes.arm_page_watch(&self.data, &self.bot, spec).await.ok()
         } else {
@@ -1759,7 +1803,7 @@ impl Relay {
         }
         summary.push_str(". Other mutating or focus-changing browser tasks will be deferred until the person replies or completes Take Control and hands it back.");
         if armed.is_some() {
-            summary.push_str(" Auto-watch is armed: if the page transitions (e.g. after phone 2FA approval) while the person is not in Take Control, Browser Box will clear the hold and wake you automatically.");
+            summary.push_str(" Auto-watch is armed: if the page transitions (e.g. after phone 2FA approval) while the person is not in Take Control, Browser Box will wake you automatically and keep the hold.");
         }
         let body = json!({
             "waiting_for_person": true,
@@ -1882,10 +1926,6 @@ impl Relay {
                 );
             }
         };
-        let clear_waiting = self
-            .boxes
-            .waiting_for_person(&self.bot)
-            .map(|w| (w.since_ms, w.handback_seq));
         let spec = super::watch::WatchSpec {
             reason: reason.clone(),
             url_contains,
@@ -1896,7 +1936,6 @@ impl Relay {
             timeout: Duration::from_secs(timeout_seconds),
             notify_on_timeout,
             tab_index,
-            clear_waiting,
         };
         match self.boxes.arm_page_watch(&self.data, &self.bot, spec).await {
             Ok(armed) => {
@@ -2164,6 +2203,29 @@ impl Relay {
         } else {
             None
         };
+        // Read the durable hold before dispatch, including on the first call of a new mission.
+        // Reattach before a reply can release it, or a cold start would replace the held box.
+        let mut wait = if mode == Some(Mode::Box) {
+            drop(self.boxes.startup.read().await);
+            match super::cleanup::handoff(&self.data, &self.bot) {
+                Ok(wait) => wait,
+                Err(why) => return match &id {
+                    Some(id) => self.to_client(&tool_error(id, &why)).await,
+                    None => true,
+                },
+            }
+        } else {
+            None
+        };
+        if wait.is_some() && !crate::desktop::controlled(&self.key)
+            && self.boxes.running(&self.bot).is_none()
+            && let Err(why) = self.boxes.ensure(&self.data, &self.bot).await
+        {
+            return match &id {
+                Some(id) => self.to_client(&tool_error(id, &why)).await,
+                None => true,
+            };
+        }
         if let Some(mode) = mode
             && let Some(id) = &id
         {
@@ -2177,7 +2239,7 @@ impl Relay {
             let tool = message["params"]["name"].as_str().unwrap_or_default().to_string();
             let answer = match mode {
                 Mode::Chrome => self.chrome_gate(&tool),
-                Mode::Box => self.take_over(&tool, &message),
+                Mode::Box => self.take_over(&tool, &message, &mut wait).await,
             };
             if let Some(answer) = answer {
                 return self.to_client(&answer(id)).await;
@@ -2250,25 +2312,25 @@ impl Relay {
             && id.is_none()
         {
             let tool = message["params"]["name"].as_str().unwrap_or_default();
-            let held = match mode {
-                Mode::Chrome => {
-                    let status = self.boxes.chrome.status();
-                    !status.connected || status.paused
-                }
-                Mode::Box => {
-                    crate::desktop::controlled(&self.key)
-                        || (matches!(self.check_waiting_for_person(), Some(Err(_)))
-                            && !allowed_while_waiting_for_person(tool, &message))
-                }
-            };
-            if held || self.upstream.as_ref().is_some_and(|up| up.mode != mode) {
-                return true; // Nobody would hear why it was refused: dropped.
-            }
             if matches!(
                 tool,
                 STAGE_FILE | HAND_TO_PERSON | TAKE_BACK | TOTP_CODE | PASSKEYS_LIST | WATCH_PAGE | WATCH_CANCEL
             ) {
                 return true;
+            }
+            // Only a live connection in the current mode can accept a notification.
+            if self.upstream.as_ref().is_none_or(|up| up.mode != mode) {
+                return true;
+            }
+            let held = match mode {
+                Mode::Chrome => {
+                    let status = self.boxes.chrome.status();
+                    !status.connected || status.paused
+                }
+                Mode::Box => self.take_over(tool, &message, &mut wait).await.is_some(),
+            };
+            if held {
+                return true; // Nobody would hear why it was refused: dropped.
             }
             if mode == Mode::Box && !is_tabs_list_call(tool, &message) {
                 self.boxes.cancel_page_watch(&self.bot);
@@ -2328,6 +2390,8 @@ impl Relay {
             }
             return true;
         };
+        let held_tabs = wait.is_some()
+            && is_tabs_list_call(message["params"]["name"].as_str().unwrap_or_default(), &message);
         let mut why = String::new();
         // A write that fails finds a box that went away: one fresh connection is tried.
         for _ in 0..2 {
@@ -2340,7 +2404,7 @@ impl Relay {
             let Some(up) = self.upstream.as_mut() else { break };
             if send(&mut up.write, &message).await.is_ok() {
                 up.last_call = Instant::now();
-                self.pending.insert(id.to_string(), Pending { id: id.clone(), method: method.clone() });
+                self.pending.insert(id.to_string(), Pending { held_tabs, id: id.clone(), method: method.clone() });
                 if method == "tools/call" {
                     self.boxes.touch(&self.bot);
                 }

@@ -9,7 +9,7 @@ import Testing
 
     PanelWidth.sidebar.saveDrag(width: 301, available: 600, in: defaults)
     PanelWidth.inspector.saveDrag(width: 420, available: 600, in: defaults)
-    let reopened = try #require(UserDefaults(suiteName: defaults.domainName))
+    let reopened = try #require(defaults.reopen())
     #expect(PanelWidth.sidebar.restoredWidth(in: reopened, available: 800) == 301)
     #expect(PanelWidth.inspector.restoredWidth(in: reopened, available: 800) == 420)
 }

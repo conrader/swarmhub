@@ -41,6 +41,25 @@ struct Stop {
     last_assistant_message: Option<String>,
 }
 
+pub(crate) const ASTRA_MODEL: &str = "gpt-6.3-astra";
+pub(crate) const ASTRA_CONTEXT_WINDOW: i64 = 872_000;
+
+fn bot_context_config(
+    journal: &Path,
+    key: &str,
+    role: LaunchRole,
+    args: &[std::ffi::OsString],
+) -> Option<String> {
+    if role != LaunchRole::NotHelper
+        || !matches!(args, [flag, model] if flag == "--model" && model == ASTRA_MODEL)
+    {
+        return None;
+    }
+    let db = history::connection(journal).ok()?;
+    matches!(crate::bots::of_launch(&db, key), Ok(crate::bots::Who::Bot(_)))
+        .then(|| format!("model_context_window={ASTRA_CONTEXT_WINDOW}"))
+}
+
 pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let (journal, key) = session()?;
     let path = env::current_exe()?;
@@ -85,6 +104,10 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     }
     if plain && let Some(effort) = crate::runtimes::ModelAgent::env_effort() {
         remote_configs.push(format!("model_reasoning_effort=\"{}\"", effort.as_str()));
+    }
+    // Shared by the app server and the direct CLI fallback. Never edit user config.
+    if plain && let Some(config) = bot_context_config(&journal, &key, role, &args) {
+        remote_configs.push(config);
     }
     let mut server_configs = hooks;
     server_configs.extend(remote_configs.iter().cloned());
@@ -438,6 +461,25 @@ mod tests {
         assert!(server_only[0].starts_with("sandbox_workspace_write.writable_roots=["));
         assert!(server_only[0].contains(spool.to_str().unwrap()));
         assert!(server_only[0].contains(results.to_str().unwrap()));
+    }
+
+    #[test]
+    fn astra_window_override_requires_an_explicit_model_and_registered_bot() {
+        let (_dir, history) = crate::bots::testing::journal(&["Parent"]);
+        let key = crate::bots::testing::session(&history, "Parent", "fixture");
+        let (_, other) = history.start_launch("core", "unowned", "Task", None, "{}", "")
+            .unwrap().unwrap();
+        let args = ["--model".into(), "gpt-6.3-astra".into()];
+        let config = |key: &str, role, args: &[std::ffi::OsString]| {
+            super::bot_context_config(history.file(), key, role, args)
+        };
+        assert_eq!(config(&key, LaunchRole::NotHelper, &args).as_deref(), Some("model_context_window=872000"));
+        for role in [LaunchRole::CodingHelper, LaunchRole::ReviewHelper, LaunchRole::Unresolved] {
+            assert_eq!(config(&key, role, &args), None);
+        }
+        assert_eq!(config(&other, LaunchRole::NotHelper, &args), None);
+        assert_eq!(config(&key, LaunchRole::NotHelper, &[]), None);
+        assert_eq!(config(&key, LaunchRole::NotHelper, &["--model".into(), "other".into()]), None);
     }
 
     #[test]

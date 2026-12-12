@@ -37,7 +37,12 @@ import Testing
     let store = deliveryStore(backend: backend)
     store.bots = [bot]; store.selectedBot = bot
     store.sendRetryDelays = [.milliseconds(1)]
-    #expect(store.send(text: "one task"))
+    bot.offersReleaseNotesExample = true
+    store.draftFirstTask(.checklist, for: bot)
+    let draft = store.drafts.text(for: bot.id)
+    #expect(draft == FirstTask.checklist.prompt && bot.messages.isEmpty)
+    #expect(MockHTTPProtocol.recorded(host).isEmpty)
+    #expect(store.send(text: draft))
     try await waitUntil { store.runningTurns.isEmpty }
     #expect(readFailed.current)
     #expect(bot.messages.last?.content == "One delivered answer")

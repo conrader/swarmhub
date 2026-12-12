@@ -167,6 +167,7 @@ final class BrowserBoxWebView: WKWebView {
     func opening(control: Bool) -> UUID {
         let request = UUID()
         openRequest = request
+        streamID = nil // Ignore late events from the superseded socket even during the ticket fetch.
         pending = nil
         link = .opening(control: control)
         return request
@@ -254,7 +255,7 @@ final class BrowserBoxWebView: WKWebView {
     }
 
     func handleCommandShortcut(_ event: NSEvent) -> Bool {
-        guard link == .controlling, event.type == .keyDown else { return false }
+        guard !paused, link == .controlling, event.type == .keyDown else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
         guard flags == .command,
               let key = event.charactersIgnoringModifiers?.lowercased(),
@@ -264,7 +265,7 @@ final class BrowserBoxWebView: WKWebView {
 
     @discardableResult
     func handleEditAction(_ action: EditAction) -> Bool {
-        guard link == .controlling else { return false }
+        guard !paused, link == .controlling else { return false }
         switch action {
         case .paste: pasteFromMacClipboard()
         case .copy, .cut, .selectAll: sendRemoteShortcut(action.rawValue)
@@ -273,7 +274,7 @@ final class BrowserBoxWebView: WKWebView {
     }
 
     func syncClipboardToRemote(force: Bool = false) {
-        guard ready, link == .controlling else { return }
+        guard ready, !paused, link == .controlling else { return }
         let (raw, changeCount) = readPasteboard()
         if !force, changeCount == lastMacChangeCount { return }
         lastMacChangeCount = changeCount
@@ -289,7 +290,7 @@ final class BrowserBoxWebView: WKWebView {
     }
 
     func pasteFromMacClipboard() {
-        guard ready, link == .controlling else { return }
+        guard ready, !paused, link == .controlling else { return }
         let (raw, changeCount) = readPasteboard()
         if let raw, !raw.isEmpty {
             let capped = Self.capClipboard(raw)
@@ -306,7 +307,7 @@ final class BrowserBoxWebView: WKWebView {
     }
 
     func sendRemoteShortcut(_ letter: String) {
-        guard ready, link == .controlling, let literal = Self.jsonStringLiteral(letter) else { return }
+        guard ready, !paused, link == .controlling, let literal = Self.jsonStringLiteral(letter) else { return }
         runJS("window.swarmBox && window.swarmBox.sendCtrlShortcut && window.swarmBox.sendCtrlShortcut(\(literal))")
     }
 
@@ -323,7 +324,10 @@ final class BrowserBoxWebView: WKWebView {
 
     func received(_ body: Any) {
         guard let message = body as? [String: Any], let event = message["event"] as? String else { return }
-        if let attempt = message["attempt"] as? String, attempt != streamID { return }
+        if let attempt = message["attempt"] as? String {
+            guard attempt == streamID else { return }
+            if event == "disconnect" || event == "error" { streamID = nil }
+        }
         switch event {
         case "ready": ready = true; applyPause(); flush()
         case "connect":
@@ -334,7 +338,7 @@ final class BrowserBoxWebView: WKWebView {
                 if webView.window?.isKeyWindow == true { webView.window?.makeFirstResponder(webView) }
             }
         case "clipboard":
-            guard link == .controlling, let raw = message["text"] as? String, !raw.isEmpty else { return }
+            guard !paused, link == .controlling, let raw = message["text"] as? String, !raw.isEmpty else { return }
             let capped = Self.capClipboard(raw)
             guard capped != lastSyncedClipboardText else { return }
             lastSyncedClipboardText = capped
@@ -618,8 +622,10 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
     @Published private(set) var screenReachable = true
     let viewer = BrowserBoxViewer()
     let bot: UUID
-    let serverID: String
-    let serverAddress: String
+    let endpoint: HerdrServer?
+    var serverID: String { endpoint?.id ?? "" }
+    private var canResume = false
+    private var retired = false
     /// The store's client for the box's server.
     var client: @MainActor () throws -> HerdrClient = { throw HerdrClient.Failure.invalidURL }
     /// Whether the screen can open on a connection (`BrowserBox.screenReachable`); a test sets its own.
@@ -666,8 +672,8 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
     /// This bot holds the browser (the Chrome status names it): only its Desktop tab shows `BrowserChromeSection`.
     var holdsBrowser: Bool { chrome.status?.bot.flatMap { UUID(uuidString: $0) } == bot }
 
-    init(bot: UUID, serverID: String = "", serverAddress: String = "") {
-        self.bot = bot; self.serverID = serverID; self.serverAddress = serverAddress
+    init(bot: UUID, endpoint: HerdrServer? = nil) {
+        self.bot = bot; self.endpoint = endpoint
         hiddenSince = .now
         // The box's client, read at each call: the store sets it after init.
         chrome.client = { [weak self] in
@@ -696,6 +702,8 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
         guard attached == 0 else { return }
         let since = Date.now
         hiddenSince = since
+        // Never complete a pending takeover for a view that has gone away.
+        if viewer.link == .opening(control: true) { viewer.disconnect() }
         viewer.setPaused(true)
         idleClose?.cancel()
         idleClose = Task { [weak self] in
@@ -713,8 +721,9 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
         return true
     }
 
-    /// Ends the screen connection; the next view to show the box opens a new one.
+    /// Retire this model so a late poll cannot reopen a discarded workspace.
     func close() {
+        retired = true
         idleClose?.cancel(); idleClose = nil
         viewer.disconnect()
         watchedOnce = false
@@ -746,9 +755,11 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
             let client = try client()
             screenReachable = reachable(client.baseURL)
             async let chromeRead: Void = readChrome(readingChrome)
-            let (next, said) = try await client.browserBoxStatus(bot: bot)
+            let (next, said, supportsResume) = try await client.browserBoxStatus(bot: bot)
             // The mode decides whether the screen opens: both reads are in.
             await chromeRead
+            guard !retired, !Task.isCancelled, busy == nil else { return }
+            canResume = supportsResume
             state = next
             problem = nil
             if let said, said != note {
@@ -759,6 +770,11 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
             if chromeMode {
                 if viewer.link != .idle { viewer.disconnect() }
             } else {
+                // A dropped visible stream recovers on the next successful poll, always as a spectator.
+                if case .ended = viewer.link, !hidden, next == .running, screenReachable {
+                    viewer.disconnect()
+                    watchedOnce = false
+                }
                 if next == .running, !watchedOnce, viewer.link == .idle, screenReachable { await open(control: false) }
                 if next != .running, next != .starting, [.watching, .controlling].contains(viewer.link) { viewer.disconnect() }
             }
@@ -781,13 +797,16 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
     /// Watching (`control` false) or taking over: a fresh single-use ticket, then the page reconnects with it. Asking for
     /// a ticket starts a stopped box.
     func open(control: Bool) async {
+        guard !retired, busy == nil, !control || !hidden else { return }
+        // Hand back even when fetching a replacement watch ticket fails.
+        if !control, viewer.link == .controlling || viewer.link == .opening(control: true) { viewer.disconnect() }
         watchedOnce = true
         problem = nil
         if control { note = nil }
         let request = viewer.opening(control: control)
         do {
             let client = try client()
-            let path = try await client.browserBoxTicket(bot: bot, control: control)
+            let path = try await client.browserBoxTicket(bot: bot, control: control, existingOnly: canResume && state == .running)
             guard viewer.openRequest == request else { return }
             guard reachable(client.baseURL) else {
                 viewer.failed("The screen is shown only when this server is on this Mac or reached over SSH.")
@@ -800,10 +819,14 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
             guard viewer.openRequest == request else { return }
             viewer.failed(error.localizedDescription)
         }
-        await refreshQuietly()
+        if let next = try? await client().browserBoxStatus(bot: bot), viewer.openRequest == request {
+            state = next.state
+            canResume = next.canResume
+        }
     }
 
     func stop() async {
+        watchedOnce = true
         viewer.disconnect()
         busy = "Stopping…"
         defer { busy = nil }
@@ -980,7 +1003,7 @@ private struct BrowserBoxPanelBody: View {
                 compact: true,
                 toggleExpand: { store.toggleExpandedBrowserBox(request) }
             ) {
-                store.collapseBrowserBox()
+                store.collapseBrowserBox(ifShowing: request)
                 store.browserBoxWindows.insert(bot.id)
                 session.setInWindow(true)
                 openWindow(value: request)
@@ -1015,8 +1038,9 @@ struct BrowserBoxWindow: View {
 
     var body: some View {
         Group {
-            if Self.showsControls(for: request.bot, in: store) {
-                let server = store.bots.first(where: { $0.id == request.bot }).map { store.herdrServer(for: $0) } ?? request.server
+            if Self.showsControls(for: request.bot, in: store),
+               let server = store.bots.first(where: { $0.id == request.bot }).map({ store.herdrServer(for: $0) }),
+               server == request.server {
                 BrowserBoxContent(model: store.browserBoxSession(bot: request.bot, server: server), botName: request.botName,
                                   server: server, compact: false, floating: $floating, openWindow: nil)
                     .onAppear { store.browserBoxWindows.insert(request.bot) }
@@ -1045,9 +1069,24 @@ struct BrowserBoxExpandedOverlay: View {
     @EnvironmentObject private var store: AppStore
 
     var body: some View {
-        let server = store.bots.first(where: { $0.id == request.bot }).map { store.herdrServer(for: $0) } ?? request.server
-        let session = store.browserBoxSession(bot: request.bot, server: server)
-        BrowserBoxExpandedOverlayBody(store: store, request: request, server: server, model: session)
+        if let bot = store.bots.first(where: { $0.id == request.bot }) {
+            BotStoreAware(bot: bot) { _ in
+                if store.canExpandBrowserBox(request) {
+                    let session = store.browserBoxSession(bot: request.bot, server: request.server)
+                    BrowserBoxExpandedOverlayBody(store: store, request: request, server: request.server, model: session)
+                        .id(ObjectIdentifier(session))
+                } else {
+                    invalidOverlay
+                }
+            }
+        } else {
+            invalidOverlay
+        }
+    }
+
+    private var invalidOverlay: some View {
+        Color.clear.allowsHitTesting(false)
+            .task { store.dismissInvalidBrowserBoxOverlay() }
     }
 }
 
@@ -1100,7 +1139,7 @@ private struct BrowserBoxExpandedOverlayBody: View {
                     .padding(.bottom, 10)
             }
         }
-        .background(BrowserBoxExpandEscapeHost(onEscape: { store.collapseBrowserBox() }))
+        .background(BrowserBoxExpandEscapeHost(onEscape: { store.collapseBrowserBox(ifShowing: request) }))
         .onAppear {
             model.attach()
         }
@@ -1109,24 +1148,24 @@ private struct BrowserBoxExpandedOverlayBody: View {
         }
         .task { await model.follow() }
         .onChange(of: store.browserBoxWindows.contains(request.bot), initial: true) { _, inWindow in
-            if inWindow { store.collapseBrowserBox() }
+            if inWindow { store.collapseBrowserBox(ifShowing: request) }
         }
         .onChange(of: model.chromeMode) { _, chromeMode in
-            if chromeMode { store.collapseBrowserBox() }
+            if chromeMode { store.collapseBrowserBox(ifShowing: request) }
         }
         .onChange(of: model.state) { _, state in
             if state == .off || state == .unavailable || state == .unknownBot {
-                store.collapseBrowserBox()
+                store.collapseBrowserBox(ifShowing: request)
             }
         }
         .onChange(of: store.showingCommandPalette) { _, shown in
-            if shown { store.collapseBrowserBox() }
+            if shown { store.collapseBrowserBox(ifShowing: request) }
         }
         .onChange(of: store.workspaceSelection.selectedBot?.id) { _, botID in
-            if botID != request.bot { store.collapseBrowserBox() }
+            if botID != request.bot { store.collapseBrowserBox(ifShowing: request) }
         }
         .onChange(of: store.workspaceSelection.selectedGroup?.id) { _, groupID in
-            if groupID != nil { store.collapseBrowserBox() }
+            if groupID != nil { store.collapseBrowserBox(ifShowing: request) }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Expanded Browser Box")
@@ -1203,7 +1242,7 @@ private struct BrowserBoxExpandedOverlayBody: View {
             }
 
             Button {
-                store.collapseBrowserBox()
+                store.collapseBrowserBox(ifShowing: request)
                 store.browserBoxWindows.insert(request.bot)
                 model.setInWindow(true)
                 openWindow(value: request)
@@ -1217,7 +1256,7 @@ private struct BrowserBoxExpandedOverlayBody: View {
             .accessibilityLabel("Open Browser Box in floating window")
 
             Button {
-                store.collapseBrowserBox()
+                store.collapseBrowserBox(ifShowing: request)
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.down.right.and.arrow.up.left")
@@ -1240,7 +1279,7 @@ private struct BrowserBoxExpandedOverlayBody: View {
         .padding(.trailing, 14)
         .frame(height: 46)
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { store.collapseBrowserBox() }
+        .onTapGesture(count: 2) { store.collapseBrowserBox(ifShowing: request) }
     }
 
     private func stage(link: BrowserBoxViewer.Link) -> some View {
@@ -1333,6 +1372,7 @@ struct BrowserBoxContent: View {
                 toggleExpand: toggleExpand,
                 openWindow: openWindow
             )
+            .id(ObjectIdentifier(model))
         }
     }
 
@@ -1370,7 +1410,7 @@ private struct BrowserBoxContentBody: View {
     @ObservedObject private var chrome: BrowserChromeModel
     private var bot: UUID { model.bot }
     private var shownInWindow: Bool { compact && model.inWindow }
-    private var shownExpanded: Bool { compact && store.expandedBrowserBox?.bot == bot }
+    private var shownExpanded: Bool { compact && store.expandedBrowserBox?.bot == bot && store.expandedBrowserBox?.server == server }
     private var canExpandInline: Bool {
         compact && !chromeMode && !shownInWindow && model.screenReachable && toggleExpand != nil
             && (model.state == .running || model.state == .starting)

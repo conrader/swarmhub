@@ -34,7 +34,7 @@ const MAX_REASON_CHARS: usize = 300;
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_URL_FALLBACK_CHARS: usize = 200;
 
-const SAFE_FALLBACK_WAKE: &str = "[From SwarmHub] Browser Box page change detected. Browser Box is ready — inspect the page (browser_snapshot or browser_take_screenshot) and continue.";
+const SAFE_FALLBACK_WAKE: &str = "[From SwarmHub] Browser Box page change detected. If held for the person, wait for their reply or handback. Otherwise inspect the page before continuing.";
 const SAFE_FALLBACK_TIMEOUT: &str = "[From SwarmHub] Browser Box page watch timed out without detecting the expected change. Check in with the person or inspect the page (browser_snapshot) before proceeding.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,8 +65,6 @@ pub(crate) struct WatchSpec {
     pub(crate) timeout: Duration,
     pub(crate) notify_on_timeout: bool,
     pub(crate) tab_index: Option<u64>,
-    /// If set, clear this specific `waiting_for_person` hold (`(since_ms, handback_seq)`) when triggered.
-    pub(crate) clear_waiting: Option<(i64, u64)>,
 }
 
 impl WatchSpec {
@@ -513,7 +511,7 @@ pub(crate) fn format_wake_notice(
             text.push('.');
         }
     }
-    text.push_str(" Browser Box is ready — inspect the page (browser_snapshot or browser_take_screenshot) and continue.");
+    text.push_str(" If held for the person, wait for their reply or handback. Otherwise inspect the page before continuing.");
     redact_notice_text(data, bot, text, SAFE_FALLBACK_WAKE)
 }
 
@@ -663,9 +661,7 @@ pub(crate) fn spawn_watch(
                     {
                         return;
                     }
-                    if let Some((since_ms, seq)) = evaluator.spec().clear_waiting {
-                        boxes.clear_waiting_for_person_if(&bot, since_ms, seq);
-                    }
+                    // A reload or a lost CDP target (including a Chrome crash) is not a handback.
                     let notice = format_wake_notice(
                         &data,
                         &bot,

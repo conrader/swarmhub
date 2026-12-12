@@ -42,8 +42,11 @@ actor HerdrDeliveryHistory {
             if before == nil { after = page.items.map(\.id).max() ?? 0 }
             let pageTasks = page.items.filter { $0.kind == "task" }
             if let boundary, page.items.contains(where: { $0.id == boundary }) {
-                tasks.append(contentsOf: pageTasks.filter { $0.id >= boundary })
-                tasks.append(contentsOf: previous?.tasks.filter { $0.id < boundary } ?? [])
+                // The bridge may correct a previously sent task to not_sent. Prefer every
+                // row on the refreshed page, even those before the cached watermark.
+                let oldest = page.items.map(\.id).min() ?? boundary
+                tasks.append(contentsOf: pageTasks)
+                tasks.append(contentsOf: previous?.tasks.filter { $0.id < oldest } ?? [])
                 break
             }
             tasks.append(contentsOf: pageTasks)

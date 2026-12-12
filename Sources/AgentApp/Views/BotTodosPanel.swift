@@ -397,7 +397,7 @@ private struct InspectorTodosContent: View {
 
     var body: some View {
         let buckets = buildTodoBuckets()
-        VStack(alignment: .leading, spacing: 10) {
+        LazyVStack(alignment: .leading, spacing: 10) {
             header(buckets: buckets)
             scopePicker
 

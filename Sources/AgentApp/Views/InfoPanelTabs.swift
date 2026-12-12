@@ -103,19 +103,18 @@ extension AppStore {
     /// other chats (`BrowserBoxModel.detach`).
     func browserBoxSession(bot: UUID, server: HerdrServer) -> BrowserBoxModel {
         let key = "\(server.id)/\(bot.uuidString)"
-        if let session = browserBoxSessions[key], session.serverAddress == server.address { return session }
+        if let session = browserBoxSessions[key], session.endpoint == server { return session }
         // The server's address changed: the old connection ends after this view update, not during it.
         if let old = browserBoxSessions[key] { Task { @MainActor in old.close() } }
-        let session = BrowserBoxModel(bot: bot, serverID: server.id, serverAddress: server.address)
+        let session = BrowserBoxModel(bot: bot, endpoint: server)
         session.client = { [weak self, server] in
             guard let self else { throw HerdrClient.Failure.invalidURL }
             return try self.herdrClient(for: server)
         }
         session.onToggleExpand = { [weak self, server] in
             guard let self else { return }
-            let resolvedServer = self.bots.first(where: { $0.id == bot }).map { self.herdrServer(for: $0) } ?? server
-            let botName = self.bots.first(where: { $0.id == bot })?.name ?? "Agent"
-            self.toggleExpandedBrowserBox(BrowserBoxWindowRequest(server: resolvedServer, bot: bot, botName: botName))
+            guard let current = self.bots.first(where: { $0.id == bot }) else { return }
+            self.toggleExpandedBrowserBox(BrowserBoxWindowRequest(server: server, bot: bot, botName: current.name))
         }
         session.onClosed = { [weak self, weak session] in
             guard let self, let session, self.browserBoxSessions[key] === session else { return }
@@ -125,36 +124,44 @@ extension AppStore {
         return session
     }
 
-    /// Expands a bot's Browser Box into the full-window overlay (ignored while its floating window is open).
-    func expandBrowserBox(_ request: BrowserBoxWindowRequest) {
-        guard !browserBoxWindows.contains(request.bot) else { return }
-        if expandedBrowserBox != request { expandedBrowserBox = request }
+    func canExpandBrowserBox(_ request: BrowserBoxWindowRequest) -> Bool {
+        guard !browserBoxWindows.contains(request.bot),
+              let bot = bots.first(where: { $0.id == request.bot }),
+              herdrServer(for: bot) == request.server else { return false }
+        return infoTabs(for: bot).contains(.desktop)
     }
 
-    /// Collapses the full-window Browser Box overlay back into the Details panel.
-    func collapseBrowserBox() {
+    /// Window identity deliberately ignores endpoint edits. An overlay belongs to the exact endpoint it opened.
+    func isExpandedBrowserBox(_ request: BrowserBoxWindowRequest) -> Bool {
+        expandedBrowserBox?.bot == request.bot && expandedBrowserBox?.server == request.server
+    }
+
+    func expandBrowserBox(_ request: BrowserBoxWindowRequest) {
+        guard canExpandBrowserBox(request), !isExpandedBrowserBox(request) else { return }
+        expandedBrowserBox = request
+    }
+
+    func collapseBrowserBox(ifShowing request: BrowserBoxWindowRequest? = nil) {
+        if let request, !isExpandedBrowserBox(request) { return }
         if expandedBrowserBox != nil { expandedBrowserBox = nil }
     }
 
-    /// Toggles the full-window Browser Box overlay for `request`.
     func toggleExpandedBrowserBox(_ request: BrowserBoxWindowRequest) {
-        if expandedBrowserBox == request {
-            expandedBrowserBox = nil
+        if isExpandedBrowserBox(request) {
+            collapseBrowserBox()
         } else {
             expandBrowserBox(request)
         }
     }
 
+    /// Recheck the current request when a discarded overlay's deferred cleanup runs.
+    func dismissInvalidBrowserBoxOverlay() {
+        if let expanded = expandedBrowserBox, !canExpandBrowserBox(expanded) { collapseBrowserBox() }
+    }
+
     /// Closes the connections of bots that no longer hold their server's browser, and those hidden too long.
     func dropBrowserBoxSessions(now: Date = .now) {
-        if let expanded = expandedBrowserBox {
-            let holder = browserBoxBots[expanded.server.id]
-            let stillHolds = switch holder {
-            case .bot(let id): id == expanded.bot.uuidString.lowercased()
-            case .everyBot, nil: true
-            }
-            if !stillHolds { expandedBrowserBox = nil }
-        }
+        dismissInvalidBrowserBoxOverlay()
         for (key, session) in browserBoxSessions {
             let holder = browserBoxBots[session.serverID]
             let stillHolds = switch holder {
@@ -302,6 +309,14 @@ private struct AdaptiveTabBarLayout: Layout {
         let compact = child.sizeThatFits(ProposedViewSize(width: Self.compactIdealWidth, height: Self.barHeight))
         return CGSize(width: min(compact.width, Self.compactIdealWidth), height: Self.barHeight)
     }
+
+    // The bar exports no alignment guides. The default implementation places
+    // ViewThatFits to discover them, remeasuring overflow candidates on chat updates.
+    func explicitAlignment(of guide: VerticalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
+                           subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
+
+    func explicitAlignment(of guide: HorizontalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
+                           subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         guard let child = subviews.first else { return }

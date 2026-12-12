@@ -496,6 +496,12 @@ extension AppStore {
         let request = needsLogin && !herdrTunnels.isOpen(serverID) ? server : nil
         if sshLoginRequests[serverID] != request { sshLoginRequests[serverID] = request }
         if let workspace {
+            let gainedQueue = botQueueCores[server] == nil && workspace.botMessageQueue == true
+            botQueueCores[server] = workspace.botMessageQueue == true ? workspace.core ?? "" : nil
+            // A bridge can come back or upgrade without a Mac network path change.
+            if workspace.botMessageQueue == true, gainedQueue || herdrHelperFailures[serverID, default: 0] > 0 {
+                reconcileSubmissions(on: server)
+            }
             let rows = AIQuota.rows(workspace.aiQuota ?? [], server: server, core: workspace.core)
             if herdrAIQuotas[server.id] != rows { herdrAIQuotas[server.id] = rows }
         }

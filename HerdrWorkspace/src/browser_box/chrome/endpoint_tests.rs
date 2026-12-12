@@ -246,7 +246,10 @@ async fn a_wrong_or_missing_secret_is_not_found() {
     let secret = mint(&link);
     assert_eq!(secret.len(), 64);
     assert!(secret.chars().all(|c| c.is_ascii_hexdigit()));
-    let near = format!("{}0", &secret[..63]);
+    // Always change the last digit, including when mint returned a trailing zero.
+    let other = if secret.ends_with('0') { '1' } else { '0' };
+    let near = format!("{}{other}", &secret[..63]);
+    let wrong = if wrong == secret { "1".repeat(64) } else { wrong };
     for path in [
         "/json/version".to_owned(),
         "/json/list".to_owned(),

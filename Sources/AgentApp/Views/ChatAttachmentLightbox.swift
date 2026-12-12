@@ -217,7 +217,7 @@ struct ChatAttachmentActions: View {
             }
             if let saved {
                 Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([saved])
+                    ExternalLink.revealInFinder(saved)
                 } label: {
                     Label("Saved", systemImage: "checkmark").font(.caption2.weight(.medium))
                 }

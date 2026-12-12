@@ -1,6 +1,5 @@
 use super::*;
 use crate::browser_box::{
-    WaitingForPerson,
     keys::{PageProbeOutcome, PageTabSnapshot, StoredPasskey, TotpAlgorithm, TotpDraft},
     secrets,
 };
@@ -28,7 +27,6 @@ fn default_spec(reason: Option<&str>) -> WatchSpec {
         timeout: Duration::from_secs(60),
         notify_on_timeout: false,
         tab_index: None,
-        clear_waiting: None,
     }
 }
 
@@ -215,7 +213,6 @@ fn evaluator_explicit_predicates_and_semantics() {
         timeout: Duration::from_secs(60),
         notify_on_timeout: false,
         tab_index: None,
-        clear_waiting: None,
     };
     let mut ev = WatchEvaluator::new(spec, base, timings);
     let now = Instant::now();
@@ -351,7 +348,7 @@ fn url_sanitization_and_secret_redaction_never_leak_tokens_or_passwords() {
 }
 
 #[tokio::test]
-async fn watch_fires_once_clears_waiting_lock_and_cleans_up() {
+async fn watch_fires_once_and_cleans_up() {
     let dir = tempfile::tempdir().unwrap();
     let boxes = Arc::new(Boxes::default());
     let _ = boxes.watch_timings.set(fast_timings());
@@ -378,18 +375,7 @@ async fn watch_fires_once_clears_waiting_lock_and_cleans_up() {
     }
 
     assert!(!boxes.has_page_watch("watch-oneshot"));
-    boxes.set_waiting_for_person(
-        "watch-oneshot",
-        WaitingForPerson {
-            since_ms: 100,
-            handback_seq: 0,
-            reason: Some("phone 2FA".into()),
-            tab_index: Some(0),
-        },
-    );
-
-    let mut spec = default_spec(Some("phone 2FA — finish checkout"));
-    spec.clear_waiting = Some((100, 0));
+    let spec = default_spec(Some("phone 2FA — finish checkout"));
     let armed = boxes
         .arm_page_watch(dir.path(), "watch-oneshot", spec)
         .await
@@ -429,7 +415,6 @@ async fn watch_fires_once_clears_waiting_lock_and_cleans_up() {
     assert!(!got[0].1.contains("hidden123"), "{got:?}");
     assert!(got[0].1.contains("phone 2FA — finish checkout"), "{got:?}");
     assert!(!boxes.has_page_watch("watch-oneshot"));
-    assert!(boxes.waiting_for_person("watch-oneshot").is_none());
 }
 
 #[tokio::test]
@@ -525,18 +510,19 @@ async fn watch_timeout_silent_by_default_and_notifies_when_requested() {
     }
 
     // Silent timeout (notify_on_timeout: false) keeps waiting_for_person intact and sends no notice.
-    boxes.set_waiting_for_person(
-        "watch-timeout",
-        WaitingForPerson {
-            since_ms: 42,
-            handback_seq: 0,
-            reason: Some("phone".into()),
-            tab_index: None,
-        },
-    );
+    use crate::browser_box::{WaitingForPerson, cleanup, lifecycle_tests};
+    lifecycle_tests::fake_cleanup_db(dir.path());
+    cleanup::begin(dir.path(), "watch-timeout", "fixture", false, false).unwrap();
+    cleanup::started(dir.path(), "watch-timeout").unwrap();
+    cleanup::hold(dir.path(), "watch-timeout", &WaitingForPerson {
+        since_ms: 42,
+        handback_seq: 0,
+        reason: Some("phone".into()),
+        tab_index: None,
+        door_digest: vec![0; 32],
+    }).unwrap();
     let mut silent_spec = default_spec(Some("phone"));
     silent_spec.timeout = Duration::from_millis(80);
-    silent_spec.clear_waiting = Some((42, 0));
     boxes
         .arm_page_watch(dir.path(), "watch-timeout", silent_spec)
         .await
@@ -549,7 +535,7 @@ async fn watch_timeout_silent_by_default_and_notifies_when_requested() {
     }
     assert!(notices.lock().unwrap().is_empty());
     assert!(
-        boxes.waiting_for_person("watch-timeout").is_some(),
+        cleanup::handoff(dir.path(), "watch-timeout").unwrap().is_some(),
         "timeout must not silently clear waiting_for_person"
     );
 

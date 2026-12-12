@@ -162,6 +162,7 @@ pub(super) async fn request_claude_stop(
     if claimed == 1 {
         let message = crate::Message {
             text: crate::agent::claude_control::message(&thread, &request.turn),
+            requested_model: None, requested_template: None, legacy_task_id: None, legacy_created_ms: None, reconcile_only: false,
             expected_core: Some(core), client_message_id: None, turn_reference: None, reply_to: None, queue_if_busy: false, async_accept: false,
         };
         if let Err(error) = crate::send_message(w.clone(), address, created, message, vec![]).await {

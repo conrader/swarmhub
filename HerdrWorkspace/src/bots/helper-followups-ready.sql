@@ -7,20 +7,26 @@ WITH RECURSIVE pending AS (
   SELECT f.task,f.instruction,f.bot,f.launch,h.name,j.state,j.launch_key
   FROM helper_followups f JOIN helpers h ON h.launch=f.launch JOIN journal j ON j.id=f.launch
   WHERE f.cancelled=0 AND f.outbox IS NULL AND j.core_id=?1
-), chain(launch,key,task,reply,shared) AS (
-  SELECT f.launch,j.launch_key,f.task,
+), assignments AS (
+  -- Handing a reply to automatic review suppresses its direct wake (cancelled=1), but it still
+  -- consumed that reply. Keep it in the ordering even after the review completes or is skipped.
+  SELECT f.launch,f.task,row_number() OVER (PARTITION BY f.launch ORDER BY f.task) AS ordinal
+  FROM helper_followups f
+  WHERE f.launch IN (SELECT launch FROM pending)
+    AND (f.cancelled=0 OR EXISTS (SELECT 1 FROM helper_review_chains h
+                                 WHERE h.source_launch=f.launch AND h.source_task=f.task))
+), chain(launch,key,task,ordinal,reply,shared) AS (
+  SELECT f.launch,j.launch_key,f.task,f.ordinal,
          (SELECT min(r.id) FROM journal r WHERE r.reply_for=j.launch_key AND r.kind='reply'
             AND trim(r.text)!='' AND r.id>f.task),0
-  FROM helper_followups f JOIN journal j ON j.id=f.launch
-  WHERE f.cancelled=0 AND f.launch IN (SELECT launch FROM pending)
-    AND NOT EXISTS (SELECT 1 FROM helper_followups e WHERE e.launch=f.launch AND e.cancelled=0 AND e.task<f.task)
+  FROM assignments f JOIN journal j ON j.id=f.launch
+  WHERE f.ordinal=1
   UNION ALL
-  SELECT c.launch,c.key,n.task,
+  SELECT c.launch,c.key,n.task,n.ordinal,
          CASE WHEN c.reply IS NOT NULL THEN (SELECT min(r.id) FROM journal r WHERE r.reply_for=c.key
             AND r.kind='reply' AND trim(r.text)!='' AND r.id>max(n.task,c.reply)) END,
          coalesce(c.reply>n.task,0)
-  FROM chain c JOIN helper_followups n ON n.launch=c.launch AND n.cancelled=0
-   AND n.task=(SELECT min(task) FROM helper_followups WHERE launch=c.launch AND cancelled=0 AND task>c.task)
+  FROM chain c JOIN assignments n ON n.launch=c.launch AND n.ordinal=c.ordinal+1
 ) SELECT p.task,p.instruction,p.bot,p.name,substr(r.text,1,2000),r.id,r.detail,p.launch,c.shared
   FROM pending p JOIN chain c ON c.task=p.task LEFT JOIN journal r ON r.id=c.reply
   WHERE r.id IS NOT NULL OR p.state IN ('not_sent','start_not_observed')

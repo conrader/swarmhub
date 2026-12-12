@@ -18,6 +18,7 @@ mod project_command_rules;
 mod approvals;
 mod attention;
 mod bot_agent_settings;
+mod bot_messages;
 mod bots;
 mod browser_box;
 mod codex_agent;
@@ -197,7 +198,7 @@ impl Workspace {
         }
         let person_profile::Prompt { text: prompt, shown } =
             person_profile::prompt(&self.history, current.display_name(), prompt)?;
-        wait.check_delivery(&self.history, &current)?;
+        wait.before_write(self, &current)?;
         let sent = match group {
             Some(binding) => {
                 opencode_agent::follow_up::send_group(
@@ -515,6 +516,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .route("/api/agents/{id}/{created}/output", get(output))
         .route("/api/agents/{id}/{created}/steer", post(steer))
         .route("/api/agents/{id}/{created}/steer/with-files", post(steer_files).layer(DefaultBodyLimit::max(task_files::UPLOAD_LIMIT)))
+        .merge(bot_messages::routes())
         .route("/api/agents/{id}/{created}/messages", post(send))
         .route("/api/agents/{id}/{created}/message", post(send))
         .route(
@@ -1423,23 +1425,27 @@ fn workspace_roster(
         .filter(|(terminal, helper)| helper.is_none() || terminal.state == "live")
         .map(|(terminal, helper)| AgentView::new(w, &hello, terminal, helper.cloned().flatten()))
         .collect();
-    let (timezone, remote_hosts, ai_quota) = {
+    let (timezone, remote_hosts, ai_quota, bot_targets) = {
         let db = w.history.reader().map_err(StoreError::from)?;
         (
             person_profile::effective_timezone(&db).map_err(StoreError::from)?,
             effective_remote_hosts_with_db(&db),
             ai_quota::readings(&db, &hello.core.id).map_err(StoreError::from)?,
+            bots::all(&db).map_err(StoreError::from)?.into_iter().map(|bot| json!({
+                "id":bot.id, "agent_name":bot.agent_name, "template":bot.template, "model":bot.model
+            })).collect::<Vec<_>>(),
         )
     };
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
-               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"message_idempotency":true,"async_message_ingest":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
+               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"message_idempotency":true,"bot_message_queue":true,"async_message_ingest":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
                "remote_hosts":remote_hosts,
                "reviewed_roles_v1":hello.supports_reviewed_role(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
     roster["ai_quota"] = json!(ai_quota);
+    roster["bot_targets"] = json!(bot_targets);
     roster["helper_parents_query"] = json!(true);
     if let Some((session_parents, archived_helper_parents)) = session_parents {
         roster["helper_session_parents"] = json!(session_parents);
@@ -2061,6 +2067,12 @@ async fn output(
 #[serde(deny_unknown_fields)]
 struct Message {
     text: String,
+    requested_model: Option<String>,
+    requested_template: Option<String>,
+    legacy_task_id: Option<i64>,
+    legacy_created_ms: Option<i64>,
+    #[serde(default)]
+    reconcile_only: bool,
     client_message_id: Option<String>,
     turn_reference: Option<String>,
     reply_to: Option<ReplyTarget>,
@@ -2601,6 +2613,9 @@ async fn send_message(
     mut body: Message,
     files: Vec<groups::Upload>,
 ) -> Result<Response, ApiError> {
+    if body.requested_model.is_some() || body.requested_template.is_some() || body.legacy_task_id.is_some() || body.legacy_created_ms.is_some() || body.reconcile_only {
+        return Err(Failure::Input("Send model selections to the bot message endpoint.").into());
+    }
     let Some(key) = body.client_message_id.as_deref() else {
         return send_message_inner(w, id, created, body, files).await;
     };
@@ -2818,13 +2833,7 @@ async fn send_message_inner(
             }
             bots::desk::kick();
             if body.async_accept {
-                let payload = json!({
-                    "queued": true,
-                    "priority": "person",
-                    "task_id": record,
-                    "accepted_async": true,
-                });
-                return Ok((StatusCode::ACCEPTED, Json(payload)).into_response());
+                return Ok(bot_messages::accepted(record));
             }
             let payload = json!({"task_id": record, "queued": true, "priority": "person"});
             return Ok((StatusCode::ACCEPTED, Json(payload)).into_response());
@@ -3340,11 +3349,7 @@ async fn end_if_idle(
     agent.require_live()?;
     let key = agent.launch_key().ok_or(ApiError::Conflict("Unknown launch."))?;
     let unused = warm::Start::of(&w.history, agent).warm;
-    let idle = match agent.status.as_ref().map(|s| s.state.as_str()) {
-        Some("idle" | "done") => true,
-        None => unused,
-        _ => false,
-    };
+    let idle = rollover_idle(&w, agent).await;
     if !idle || (request.unused_only && !unused) {
         return Err(ApiError::Conflict("The existing session is busy or waiting for a decision."));
     }
@@ -3352,6 +3357,16 @@ async fn end_if_idle(
     let ended = w.core.end(agent).await?;
     w.drafts.clear_steps(key);
     Ok(Json(ended))
+}
+
+async fn rollover_idle(w: &Workspace, agent: &core::Terminal) -> bool {
+    if agent.require_live().is_err() { return false; }
+    match agent.status.as_ref().map(|s| s.state.as_str()) {
+        Some("idle" | "done") => true,
+        None => warm::Start::of(&w.history, agent).warm,
+        Some("working" | "running") => bots::desk::completed_background_only(w, agent).await,
+        _ => false,
+    }
 }
 
 fn check_rollover(w: &Workspace, core: &str, agents: &[core::Terminal], agent: &core::Terminal, key: &str) -> Result<(), ApiError> {

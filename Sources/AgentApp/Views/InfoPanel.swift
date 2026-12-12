@@ -23,7 +23,7 @@ struct PooledInfoPanel: View {
     private var store: AppStore { relay.store }
     private var selectedTab: AgentInfoTab {
         if let activeBox {
-            return store.visibleInfoTab(for: bot, requested: activeBox.infoTab)
+            return store.visibleInfoTab(for: bot, requested: activeBox.infoTabForRendering())
         }
         return store.visibleInfoTab(for: bot)
     }
