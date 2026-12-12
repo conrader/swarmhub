@@ -66,8 +66,33 @@ extension Dictionary where Key == HerdrHelperParent {
 /// A successful read can contain zero helpers. A missing entry means the first read is pending.
 enum HerdrHelperRead { case polled, streamed, unavailable }
 
+/// Count workspace sessions once, including group sessions and nested helpers outside the selected chat.
+struct ServerActivity: Equatable {
+    let server: HerdrServer
+    let agents: Int
+    let helpers: Int
+
+    init(server: HerdrServer, sessions: [HerdrClient.Agent]) {
+        self.server = server
+        var working = Set<HerdrClient.AgentRef>()
+        var children = Set<HerdrClient.AgentRef>()
+        for session in sessions where session.isLive && session.status?.state == "working"
+            && session.warm != true && session.ready != false && session.firstMessage?.sent != false {
+            working.insert(session.ref)
+            if session.parent != nil { children.insert(session.ref) }
+        }
+        agents = working.count - children.count
+        helpers = children.count
+    }
+}
+
 enum HerdrHelperRoster: Equatable {
-    case available(unattributed: Int), unavailable
+    case available(unattributed: Int, activity: ServerActivity? = nil), unavailable
+
+    func activity(for server: HerdrServer) -> ServerActivity? {
+        guard case .available(_, let activity) = self, activity?.server == server else { return nil }
+        return activity
+    }
 }
 
 struct HerdrHelperOverview {
@@ -360,7 +385,7 @@ extension AppStore {
         }
         for server in servers where included.contains(server.id) {
             switch helperRosters[server.id] {
-            case .available(let count):
+            case .available(let count, _):
                 if count > 0 { result.unattributed.append((server, count)) }
             case .unavailable: unavailable.insert(server.id)
             case nil: checking.insert(server.id)
@@ -677,7 +702,7 @@ extension AppStore {
         if let workspace {
             let known = Set(targets.compactMap { $0.1?.ref })
             let count = workspace.agents.filter { $0.isLive && $0.parent.map { !known.contains($0) } == true }.count
-            roster = .available(unattributed: count)
+            roster = .available(unattributed: count, activity: ServerActivity(server: server, sessions: workspace.agents))
         } else { roster = .unavailable }
         recordHerdrHelperRoster(roster, on: serverID, started: started)
 
