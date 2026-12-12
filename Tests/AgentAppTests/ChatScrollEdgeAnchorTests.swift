@@ -212,7 +212,7 @@ struct ChatScrollEdgeAnchorTests {
 
         // Place at bottom and settle.
         viewport.scrollGeometryChanged(source: .layout)
-        for _ in 0..<4 { await Task.yield() }
+        try await waitUntil(timeout: .seconds(2)) { viewport.settled }
         #expect(viewport.settled)
 
         // Scroll up near the top of mountedRange (within prefetchMargin) and sync geometry via `.settle`
