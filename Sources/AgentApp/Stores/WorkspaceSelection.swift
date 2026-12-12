@@ -114,7 +114,7 @@ import SwiftUI
         if hasInspector != nextHasInspector { hasInspector = nextHasInspector }
         let nextHasShowingTerminal = inspectorTerminal != nil
         if hasShowingTerminal != nextHasShowingTerminal { hasShowingTerminal = nextHasShowingTerminal }
-        let nextIsBotInspectorActive = !showOnlyAttention && inspectorTerminal == nil && selectedGroup == nil && selectedBot != nil
+        let nextIsBotInspectorActive = inspectorTerminal == nil && selectedGroup == nil && selectedBot != nil
         untrackedIsBotInspectorActive = nextIsBotInspectorActive
         if isBotInspectorActive != nextIsBotInspectorActive { isBotInspectorActive = nextIsBotInspectorActive }
 

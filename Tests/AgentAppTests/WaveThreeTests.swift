@@ -99,6 +99,7 @@ import Testing
             #expect(!missing.contains("Routines unavailable") && !missing.contains("load triggers"))
             fixture.store.setHerdrToken(UUID().uuidString, for: fixture.server)
             try await press("Retry all", in: host)
+            try await press("Triggers", in: host)
             let independent = try await mountedText(host)
             #expect(independent.contains("Routines unavailable") && independent.contains("load triggers"))
             #expect(!independent.contains("Retry all"))

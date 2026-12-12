@@ -16,8 +16,12 @@ import SwiftUI
     }
 
     static func revealInFinder(_ url: URL) {
-        if TestRunGuard.refuses("reveal \(url.path)") { return }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+        revealInFinder([url])
+    }
+
+    static func revealInFinder(_ urls: [URL]) {
+        guard let first = urls.first, !TestRunGuard.refuses("reveal \(first.path)") else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
     static func openApplication(at url: URL, probe: String? = nil) {
