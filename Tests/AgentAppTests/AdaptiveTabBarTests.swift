@@ -144,6 +144,11 @@ import Testing
             return (foundTabs, moreElement != nil, moreElement?.accessibilityHelp?())
         }
 
+        let narrow = try await visibleTabIDs(at: 120, selection: .desktop)
+        #expect(narrow.tabs.isEmpty)
+        #expect(narrow.hasMore)
+        #expect(narrow.moreHelp?.contains("Desktop") == true)
+
         let at256 = try await visibleTabIDs(at: 218, selection: .overview)
         #expect(at256.tabs.count >= 2 && at256.tabs.count <= 3)
         #expect(at256.hasMore)

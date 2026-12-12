@@ -310,6 +310,14 @@ private struct AdaptiveTabBarLayout: Layout {
         return CGSize(width: min(compact.width, Self.compactIdealWidth), height: Self.barHeight)
     }
 
+    // The bar exports no alignment guides. The default implementation places
+    // ViewThatFits to discover them, remeasuring overflow candidates on chat updates.
+    func explicitAlignment(of guide: VerticalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
+                           subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
+
+    func explicitAlignment(of guide: HorizontalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
+                           subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
+
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         guard let child = subviews.first else { return }
         child.place(
