@@ -2411,10 +2411,11 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         Ok(None) => return Outcome::Failed("it does not fit into one task.".into()),
         Err(_) => return Outcome::Later,
     };
-    if let Ok(db) = w.history.db()
-        && let Ok(playbook) = super::playbooks::for_outbox(&db, &bot.id, item.id)
-        && !playbook.is_empty()
-    {
+    // Both compose and warm::task_fits can lock History again. Keep only the owned
+    // playbook text here, never the connection guard across prompt preparation.
+    let playbook = w.history.db().ok()
+        .and_then(|db| super::playbooks::for_outbox(&db, &bot.id, item.id).ok());
+    if let Some(playbook) = playbook.filter(|text| !text.is_empty()) {
         let mut matched = request.clone();
         let start = matched.split_once('\n').filter(|(line, _)| line.starts_with("FIRST run: "))
             .map_or(0, |(line, _)| line.len() + 1);
@@ -4862,6 +4863,69 @@ Started the background server.\n\
             port: 0,
             token: "test-token".into(),
         }
+    }
+
+    #[test]
+    fn matched_playbook_does_not_relock_history_during_delivery() {
+        // An async timeout on this runtime cannot fire when the mutex blocks its executor.
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+                .block_on(async {
+                    use std::sync::{Arc, Mutex};
+                    for warm_launch in [false, true] {
+                        let (scratch, history) = testing::journal(&["Main", "Operator"]);
+                        let sender = testing::bot(&history, "Main");
+                        let bot = testing::bot(&history, "Operator");
+                        let (launch, key) = if warm_launch {
+                            let (id, key) = warm::start(&history, "core", &bot.agent_name,
+                                None, "{}", "Test instructions", &[]).unwrap().unwrap();
+                            (Some(id), key)
+                        } else {
+                            let key = testing::session(&history, "Operator", "t1");
+                            super::super::noted(&history, &bot.id, &key).unwrap();
+                            (None, key)
+                        };
+                        let agent = serde_json::json!({
+                            "address":"t1", "created_ms":42, "name":bot.agent_name,
+                            "state":"live", "template":"codex", "status":{"state":"idle"},
+                            "turn":1, "labels":{"swarmhub.workspace":"agent", "swarmhub.launch":key}
+                        });
+                        if let Some(id) = launch {
+                            let terminal: Terminal = serde_json::from_value(agent.clone()).unwrap();
+                            history.finish(id, crate::history::State::Sent, None, Some(&terminal)).unwrap();
+                        }
+                        let socket = scratch.path().join("playbook.sock");
+                        let calls = Arc::new(Mutex::new(Vec::new()));
+                        let server = spawn_mock_error_core(socket.clone(), Arc::new(Mutex::new(vec![agent])),
+                            Arc::new(Mutex::new(Vec::new())), calls.clone());
+                        let w = test_workspace(&history, socket);
+                        super::super::write(&history, |ctx| {
+                            use super::super::playbooks;
+                            playbooks::command(ctx, Some(&sender), "*", playbooks::Command::Seed)?.unwrap();
+                            rules::send(ctx, &sender, None, rules::Kind::Handoff, "Operator",
+                                "Check Browser Box sign-in.", "command")?.unwrap();
+                            Ok(())
+                        }).unwrap();
+                        let waiting = ready_outbox(&history.db().unwrap());
+                        assert_eq!(waiting.len(), 1);
+                        assert!(matches!(deliver(&w, &waiting[0]).await, Outcome::Typed));
+                        assert!(ready_outbox(&history.db().unwrap()).is_empty());
+                        let sends = calls.lock().unwrap();
+                        assert_eq!(sends.len(), 1);
+                        let text = sends[0]["text"].as_str().unwrap();
+                        assert!(text.contains("Matched Playbook: operator-browser-box-auth"), "{text}");
+                        assert!(text.contains("Check Browser Box sign-in."));
+                        server.abort();
+                    }
+                });
+            done.send(()).unwrap();
+        });
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            result.recv_timeout(std::time::Duration::from_secs(15)) {
+            panic!("playbook delivery timed out while accessing history");
+        }
+        worker.join().unwrap();
     }
 
     #[tokio::test]
