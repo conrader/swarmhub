@@ -56,7 +56,7 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
   let paintedFrame = null;
 
   // Keep the first paint immediate and coalesce later dirty rectangles into one canvas blit.
-  function optimizeDisplay(display, onPaint) {
+  function optimizeDisplay(display, interactive, onPaint) {
     const originalFlip = display.flip.bind(display);
     let disposed = false;
     let flipRaf = null;
@@ -71,7 +71,9 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
       if (disposed) return;
       if (display.pending() && !fromQueue) {
         display._renderQPush({ type: "flip" });
-      } else if (!hasFlipped) {
+      } else if (interactive || !hasFlipped) {
+        // An RFB update already groups rectangles. Submit control frames
+        // immediately so a busy animation callback cannot defer the blit.
         hasFlipped = true;
         paint();
       } else if (flipRaf === null) {
@@ -104,7 +106,11 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
     }
     presentation?.dispose();
     presentation = null;
-    if (closeSocket) old?.disconnect();
+    if (closeSocket && old) {
+      old._cancelMouseCapture?.();
+      old._keyboard?._allKeysUp();
+      old.disconnect();
+    }
     paintedFrame = null;
     screen.replaceChildren();
   }
@@ -135,12 +141,13 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
       screen.append(previousFrame);
       paintedFrame = previousFrame;
     }
-    presentation = optimizeDisplay(current._display, () => {
+    presentation = optimizeDisplay(current._display, control, () => {
       if (rfb !== current || current._rfbConnectionState !== "connected") return;
       previousFrame?.remove();
       paintedFrame = current._canvas;
     });
-    current.viewOnly = !control;
+    current.viewOnly = !control || isPaused || document.hidden;
+    current.swarmControl = !!control;
     current.scaleViewport = true;
     current.resizeSession = false;
     current.focusOnClick = !!control;
@@ -168,7 +175,13 @@ html, body { margin: 0; height: 100%; background: #141416; overflow: hidden; }
 
   function updateVisibility() {
     const paused = isPaused || document.hidden;
+    if (paused) {
+      clearTimeout(pasteTimer);
+      pasteTimer = null;
+      rfb?._keyboard?._allKeysUp();
+    }
     rfb?.setUpdatesPaused(paused);
+    if (rfb?.swarmControl && rfb.viewOnly !== paused) rfb.viewOnly = paused;
     if (!paused) refit();
   }
 

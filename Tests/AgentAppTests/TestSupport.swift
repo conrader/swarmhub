@@ -226,6 +226,7 @@ final class IsolatedDefaults: UserDefaults, @unchecked Sendable {
         super.init(suiteName: name)!
     }
     override init?(suiteName: String?) { fatalError("use isolatedDefaults()") }
+    func reopen() -> UserDefaults? { UserDefaults(suiteName: domainName) }
     deinit { removePersistentDomain(forName: domainName) }
 }
 

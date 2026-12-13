@@ -155,7 +155,7 @@ pub(crate) fn holder(db: &rusqlite::Connection, data: &Path) -> rusqlite::Result
 }
 
 /// Gives the browser to `bot` (`None`: back to the main bot), recording `by` (who changed it) and when. The previous
-/// holder's calls are refused from now on and its box stops at the next sweep (its profile stays).
+/// holder's calls are refused and its box stops at the next sweep unless held for the person.
 pub(crate) fn set_holder(data: &Path, bot: Option<&str>, by: &str) -> io::Result<()> {
     update_holder(data, bot, by, None)
 }
@@ -287,7 +287,19 @@ impl std::fmt::Debug for Secrets {
     }
 }
 
+const HELD_UNAVAILABLE: &str = "Browser Box is held for the person, but the original session is unavailable. Retry the connection or ask the person to check Desktop and explicitly stop the box if recovery is needed.";
+
 impl Secrets {
+    fn digest(&self) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        Sha256::new()
+            .chain_update(self.tool.as_bytes())
+            .chain_update(self.view.as_bytes())
+            .chain_update(self.control.as_bytes())
+            .finalize()
+            .to_vec()
+    }
+
     /// Three fresh secrets, 64 hex characters each.
     pub(crate) fn generate() -> Result<Self, String> {
         let random = SystemRandom::new();
@@ -330,6 +342,7 @@ pub(crate) struct WaitingForPerson {
     pub(crate) handback_seq: u64,
     pub(crate) reason: Option<String>,
     pub(crate) tab_index: Option<u64>,
+    door_digest: Vec<u8>,
 }
 
 struct Running {
@@ -337,6 +350,8 @@ struct Running {
     secrets: Secrets,
     last_use: Instant,
     viewers: usize,
+    // A desktop the person opened lives until Stop, removal, disable or holder change.
+    viewed: bool,
     tools: usize,
     /// Which start this record is, so a guard from an earlier box cannot count down a newer one.
     generation: u64,
@@ -410,8 +425,6 @@ pub(crate) struct Boxes {
     mcp_tools_listed: Mutex<std::collections::HashSet<String>>,
     /// Live CDP WebAuthn authenticator supervisors per running Browser Box (`bot` -> handle).
     webauthn: Mutex<HashMap<String, keys::AuthenticatorHandle>>,
-    /// Soft 'waiting for person' locks per Browser Box (`bot` -> state).
-    waiting_for_person: Mutex<HashMap<String, WaitingForPerson>>,
     /// On-demand 2FA / page-change watchers per Browser Box (`bot` -> handle). Empty when idle.
     page_watches: Mutex<HashMap<String, watch::WatchHandle>>,
     watch_ids: AtomicU64,
@@ -450,7 +463,6 @@ impl Default for Boxes {
             chrome_tools: Mutex::default(),
             mcp_tools_listed: Mutex::default(),
             webauthn: Mutex::default(),
-            waiting_for_person: Mutex::default(),
             page_watches: Mutex::default(),
             watch_ids: AtomicU64::new(0),
             #[cfg(test)]
@@ -768,6 +780,17 @@ impl Boxes {
         self.starts.lock().unwrap().entry(bot.to_string()).or_default().clone()
     }
 
+    /// Always take the workspace lifecycle guard before the per-bot start lock.
+    async fn lock_lifecycle_and_bot(
+        &self,
+        data: &Path,
+        bot: &str,
+    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, std::fs::File), String> {
+        let setup = setup::lifecycle_guard(data, false).await?;
+        let held = self.start_lock(bot).lock_owned().await;
+        Ok((held, setup))
+    }
+
     fn running(&self, bot: &str) -> Option<(u16, Secrets)> {
         let mut running = self.running.lock().unwrap();
         let record = running.get_mut(bot)?;
@@ -844,7 +867,7 @@ impl Boxes {
         // A session opened before the bot was removed may still call: it gets no box back.
         self.check_present(bot)?;
         drop(self.startup.read().await);
-        let starting = self.start_lock(bot).lock_owned().await;
+        let starting = self.lock_lifecycle_and_bot(data, bot).await?;
         let (this, data, bot) = (self.clone(), data.to_path_buf(), bot.to_string());
         tokio::spawn(async move {
             let _starting = starting;
@@ -856,7 +879,6 @@ impl Boxes {
 
     /// The start itself; the caller holds the bot's lock.
     async fn start_locked(&self, data: &Path, bot: &str) -> Result<(u16, Secrets), String> {
-        let _setup = setup::lifecycle_guard(data, false).await?;
         let set = read_settings(data).map_err(|why| why.to_string())?;
         if !set.enabled {
             return Err(OFF.into());
@@ -873,32 +895,50 @@ impl Boxes {
         {
             return Err("Reconnect the original Docker daemon to clean up this bot's browser resources.".into());
         }
-        if prior.is_some_and(|r| r.pending) {
-            self.reconcile(data, bot, &runtime, true).await?;
-        } else if let Some(pair) = self.running(bot) {
-            return Ok(pair);
-        }
-        self.image_ready(&runtime).await?;
-        let existing_profile = runtime.volume_exists(&owner).await.map_err(could_not_start)?;
-        let daemon = runtime.daemon.as_deref().ok_or(runtime::DAEMON_HINT)?;
-        cleanup::begin(data, bot, daemon, true, !existing_profile)?;
-        let started = async {
-            self.check_present(bot)?;
-            let result = self.start(&runtime, &owner).await?;
-            cleanup::started(data, bot)?;
-            Ok::<_, String>(result)
-        }
-        .await;
-        let (port, secrets) = match started {
-            Ok(pair) => pair,
-            Err(why) => {
-                if why.contains("command timed out") {
-                    cleanup::delayed(data, bot)?;
+        let (port, secrets) = if let Some(wait) = cleanup::handoff(data, bot)? {
+            // A held session may outlive the bridge. Never fall through to start(), which
+            // removes prior containers, even when Docker or the authenticated door is down.
+            if prior.is_none_or(|r| r.pending || r.deleted) {
+                return Err(HELD_UNAVAILABLE.into());
+            }
+            if let Some(pair) = self.running(bot) {
+                return if pair.1.digest() == wait.door_digest { Ok(pair) } else { Err(HELD_UNAVAILABLE.into()) };
+            }
+            let secrets = runtime.held_secrets(&owner).await?;
+            if secrets.digest() != wait.door_digest {
+                return Err(HELD_UNAVAILABLE.into());
+            }
+            let port = parse_port(&runtime.exec(runtime.port_of_door(&owner)).await?).ok_or(HELD_UNAVAILABLE)?;
+            knock(port, &secrets.tool).await.map_err(|_| HELD_UNAVAILABLE)?;
+            (port, secrets)
+        } else {
+            if prior.is_some_and(|r| r.pending) {
+                self.reconcile(data, bot, &runtime, true).await?;
+            } else if let Some(pair) = self.running(bot) {
+                return Ok(pair);
+            }
+            self.image_ready(&runtime).await?;
+            let existing_profile = runtime.volume_exists(&owner).await.map_err(could_not_start)?;
+            let daemon = runtime.daemon.as_deref().ok_or(runtime::DAEMON_HINT)?;
+            cleanup::begin(data, bot, daemon, true, !existing_profile)?;
+            let started = async {
+                self.check_present(bot)?;
+                let result = self.start(&runtime, &owner).await?;
+                cleanup::started(data, bot)?;
+                Ok::<_, String>(result)
+            }
+            .await;
+            match started {
+                Ok(pair) => pair,
+                Err(why) => {
+                    if why.contains("command timed out") {
+                        cleanup::delayed(data, bot)?;
+                    }
+                    if let Err(cleanup) = self.reconcile(data, bot, &runtime, true).await {
+                        return Err(format!("{why} Cleanup pending: {cleanup}"));
+                    }
+                    return Err(why);
                 }
-                if let Err(cleanup) = self.reconcile(data, bot, &runtime, true).await {
-                    return Err(format!("{why} Cleanup pending: {cleanup}"));
-                }
-                return Err(why);
             }
         };
         self.start_webauthn(data, bot, &runtime, &owner).await;
@@ -910,6 +950,7 @@ impl Boxes {
                 secrets: secrets.clone(),
                 last_use: Instant::now(),
                 viewers: 0,
+                viewed: false,
                 tools: 0,
                 generation,
             },
@@ -947,45 +988,6 @@ impl Boxes {
 
     pub(crate) fn stop_webauthn(&self, bot: &str) {
         self.webauthn.lock().unwrap().remove(bot);
-    }
-
-    pub(crate) fn set_waiting_for_person(&self, bot: &str, state: WaitingForPerson) {
-        self.waiting_for_person
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(bot.to_string(), state);
-    }
-
-    pub(crate) fn waiting_for_person(&self, bot: &str) -> Option<WaitingForPerson> {
-        self.waiting_for_person
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(bot)
-            .cloned()
-    }
-
-    pub(crate) fn clear_waiting_for_person(&self, bot: &str) -> bool {
-        self.waiting_for_person
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(bot)
-            .is_some()
-    }
-
-    pub(crate) fn clear_waiting_for_person_if(&self, bot: &str, since_ms: i64, handback_seq: u64) -> bool {
-        let mut map = self
-            .waiting_for_person
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if map
-            .get(bot)
-            .is_some_and(|w| w.since_ms == since_ms && w.handback_seq == handback_seq)
-        {
-            map.remove(bot);
-            true
-        } else {
-            false
-        }
     }
 
     pub(crate) fn remove_live_passkey(&self, bot: &str, cred_id: &str) {
@@ -1227,8 +1229,7 @@ impl Boxes {
 
     /// Reconcile the failed connection's pair without disturbing a concurrent replacement.
     async fn stop_if_current(&self, data: &Path, bot: &str, secrets: &Secrets) -> Result<(), String> {
-        let lock = self.start_lock(bot);
-        let _stopping = lock.lock().await;
+        let _stopping = self.lock_lifecycle_and_bot(data, bot).await?;
         let current = self
             .running
             .lock()
@@ -1236,7 +1237,10 @@ impl Boxes {
             .get(bot)
             .is_some_and(|r| r.secrets.tool == secrets.tool);
         if current {
-            self.stop_locked(data, bot, false).await?;
+            if cleanup::handoff(data, bot)?.is_some() {
+                return Err(HELD_UNAVAILABLE.into());
+            }
+            self.stop_on_binding(data, bot, false, false).await?;
         }
         Ok(())
     }
@@ -1252,6 +1256,7 @@ impl Boxes {
     fn count_up(&self, bot: &str, viewer: bool) -> Option<u64> {
         let mut running = self.running.lock().unwrap();
         let record = running.get_mut(bot)?;
+        record.viewed |= viewer;
         *(if viewer { &mut record.viewers } else { &mut record.tools }) += 1;
         record.last_use = Instant::now();
         Some(record.generation)
@@ -1306,7 +1311,7 @@ impl Boxes {
         }
         self.check_present(bot)?;
         drop(self.startup.read().await);
-        let starting = self.start_lock(bot).lock_owned().await;
+        let starting = self.lock_lifecycle_and_bot(data, bot).await?;
         // In its own task, like `ensure`: a caller that goes away mid-start drops a whole `ChromeTool`, whose
         // `Drop` removes the container, never an untracked one.
         let (this, data, bot) = (self.clone(), data.to_path_buf(), bot.to_string());
@@ -1329,7 +1334,6 @@ impl Boxes {
             Some(spawn) => spawn(&chrome::endpoint::socket_path(data))
                 .map_err(|e| could_not_start(e.to_string()))?.into(),
             None => {
-                let _setup = setup::lifecycle_guard(data, false).await?;
                 let set = read_settings(data).map_err(|why| why.to_string())?;
                 if !set.enabled {
                     return Err(OFF.into());
@@ -1411,13 +1415,14 @@ impl Boxes {
         let input = serde_json::to_vec(&serde_json::json!({ "logins": logins })).map_err(|e| e.to_string())?;
         for first in [true, false] {
             {
-                let lock = self.start_lock(bot);
-                let _held = lock.lock().await;
-                let _setup = setup::lifecycle_guard(data, false).await?;
+                let _held = self.lock_lifecycle_and_bot(data, bot).await?;
                 if !enabled(data) {
                     return Err(OFF.into());
                 }
                 self.check_present(bot)?;
+                if cleanup::handoff(data, bot)?.is_some() {
+                    return Err("Hand Browser Box back before importing passwords. The import stops Chrome.".into());
+                }
                 self.stop_on_binding(data, bot, false, false).await?;
                 let runtime = configured_runtime(&self.folders(), &settings(data)).await?;
                 let owner = runtime::Owner::existing(data, bot)?;
@@ -1602,24 +1607,20 @@ impl Boxes {
 
     pub(crate) async fn stop(&self, data: &Path, bot: &str, remove_volume: bool) -> Result<(), String> {
         runtime::valid_bot(bot)?;
-        let lock = self.start_lock(bot);
-        let _stopping = lock.lock().await;
-        self.stop_locked(data, bot, remove_volume).await
-    }
-
-    async fn stop_locked(&self, data: &Path, bot: &str, remove_volume: bool) -> Result<(), String> {
-        let _setup = setup::lifecycle_guard(data, false).await?;
+        let _stopping = self.lock_lifecycle_and_bot(data, bot).await?;
         self.stop_on_binding(data, bot, remove_volume, false).await
     }
 
-    async fn stop_automatically(&self, data: &Path, bot: &str) -> Result<(), String> {
-        let _setup = setup::lifecycle_guard(data, false).await?;
-        self.stop_on_binding(data, bot, false, true).await
-    }
-
     async fn stop_on_binding(&self, data: &Path, bot: &str, remove_volume: bool, automatic: bool) -> Result<(), String> {
+        // The per-bot start lock serializes this final check with handoff publication,
+        // including idle, holder changes and pending cleanup retries.
+        if let Some(wait) = cleanup::handoff(data, bot)? {
+            if automatic {
+                return Ok(());
+            }
+            cleanup::release(data, bot, &wait)?;
+        }
         self.cancel_page_watch(bot);
-        self.clear_waiting_for_person(bot);
         let row = cleanup::record(data, bot)?;
         let set = read_settings(data).map_err(|why| why.to_string())?;
         if row.is_none() && !setup::has_binding(&set) {
@@ -1650,7 +1651,6 @@ impl Boxes {
     async fn reconcile(&self, data: &Path, bot: &str, runtime: &Runtime, force: bool) -> Result<(), String> {
         self.cancel_page_watch(bot);
         self.stop_webauthn(bot);
-        self.clear_waiting_for_person(bot);
         if cleanup::reconcile(data, bot, runtime, force).await?.is_some() {
             self.running.lock().unwrap().remove(bot);
         }
@@ -1669,12 +1669,17 @@ impl Boxes {
             }
         };
         for bot in bots {
-            let lock = self.start_lock(&bot);
-            let _guard = lock.lock().await;
+            let _guard = match self.lock_lifecycle_and_bot(data, &bot).await {
+                Ok(guard) => guard,
+                Err(why) => {
+                    eprintln!("Browser box cleanup for {bot} is pending: {why}");
+                    break;
+                }
+            };
             if !matches!(cleanup::record(data, &bot), Ok(Some(r)) if r.pending) {
                 continue;
             }
-            match self.stop_automatically(data, &bot).await {
+            match self.stop_on_binding(data, &bot, false, true).await {
                 Err(error) if error == CLEANUP_DEFERRED => break,
                 Err(error) => eprintln!("Browser box cleanup for {bot} is pending: {error}"),
                 Ok(()) => {}
@@ -1694,15 +1699,13 @@ impl Boxes {
             }
         };
         for job in jobs.into_iter().filter(|job| only_bot.is_none_or(|bot| bot == job.bot.as_str())) {
-            let lock = self.start_lock(&job.bot);
-            let _guard = lock.lock().await;
-            if self.chrome_tools.lock().unwrap().get(&job.bot)
-                .is_some_and(|(_, session)| session.as_ref() == Some(&job.session))
-            {
-                continue;
-            }
             let result = async {
-                let _setup = setup::lifecycle_guard(data, false).await?;
+                let _guard = self.lock_lifecycle_and_bot(data, &job.bot).await?;
+                if self.chrome_tools.lock().unwrap().get(&job.bot)
+                    .is_some_and(|(_, session)| session.as_ref() == Some(&job.session))
+                {
+                    return Ok(None);
+                }
                 let runtime = self.cleanup_probe(data, only_bot.is_none()).await?.ok_or(runtime::DAEMON_HINT)?;
                 cleanup::reconcile_chrome(data, &runtime, &job).await
             }.await;
@@ -1726,10 +1729,8 @@ impl Boxes {
             (runtime, bots)
         };
         for bot in bots {
-            let lock = self.start_lock(&bot);
-            let _guard = lock.lock().await;
             let result = async {
-                let _setup = setup::lifecycle_guard(data, false).await?;
+                let _guard = self.lock_lifecycle_and_bot(data, &bot).await?;
                 let set = read_settings(data).map_err(|why| why.to_string())?;
                 if set.daemon != runtime.daemon
                     || cleanup::record(data, &bot)?.is_some_and(|row| Some(row.daemon.as_str()) != runtime.daemon.as_deref())
@@ -1749,7 +1750,7 @@ impl Boxes {
     }
 
     pub(crate) async fn adopt_or_stop(&self, data: &Path) {
-        if let Err(e) = cleanup::recover_active(data) {
+        if let Err(e) = cleanup::recover_bridge(data) {
             eprintln!("Browser box recovery: {e}");
         }
         self.retry_pending(data).await;
@@ -1759,9 +1760,7 @@ impl Boxes {
                 return Ok(());
             };
             for bot in runtime.owned_bots(data).await? {
-                let lock = self.start_lock(&bot);
-                let _guard = lock.lock().await;
-                let _setup = setup::lifecycle_guard(data, false).await?;
+                let _guard = self.lock_lifecycle_and_bot(data, &bot).await?;
                 let set = read_settings(data).map_err(|why| why.to_string())?;
                 if set.daemon != runtime.daemon
                     || cleanup::record(data, &bot)?.is_some_and(|row| Some(row.daemon.as_str()) != runtime.daemon.as_deref())
@@ -1779,6 +1778,9 @@ impl Boxes {
                     eprintln!("Browser box startup cleanup for {bot}: {why}");
                 }
                 let result = async {
+                    if cleanup::handoff(data, &bot)?.is_some() {
+                        return Ok::<_, String>(());
+                    }
                     let gone = self.check_present(&bot).is_err_and(|e| e == REMOVED);
                     cleanup::begin(
                         data,
@@ -1812,7 +1814,7 @@ impl Boxes {
         }
     }
 
-    /// Stops every box nobody watches that has not been used for 15 minutes.
+    /// Stops unheld boxes nobody watches after 15 minutes without use.
     pub(crate) async fn sweep(&self, data: &Path) {
         // Turned off elsewhere: every record goes, whatever its viewers (the containers were stopped).
         self.retry_pending(data).await;
@@ -1822,7 +1824,7 @@ impl Boxes {
         }
         let off = !enabled(data);
         let quiet = |bot: &str, r: &Running| {
-            off || (r.viewers == 0
+            off || (!r.viewed && r.viewers == 0
                 && !self.has_page_watch(bot)
                 && Instant::now().duration_since(r.last_use) > IDLE)
         };
@@ -1845,12 +1847,17 @@ impl Boxes {
             chrome::endpoint::revoke_all(&self.chrome);
         }
         for bot in candidates {
-            let lock = self.start_lock(&bot);
-            let _stopping = lock.lock().await;
+            let _guard = match self.lock_lifecycle_and_bot(data, &bot).await {
+                Ok(guard) => guard,
+                Err(why) => {
+                    eprintln!("Browser box cleanup for {bot} is pending: {why}");
+                    break;
+                }
+            };
             // Earlier stops took time: a box that got a viewer or a use meanwhile stays.
             let still = self.running.lock().unwrap().get(&bot).map(|r| quiet(&bot, r));
             if (still == Some(true) || (still.is_some() && lost(&bot)))
-                && let Err(e) = self.stop_automatically(data, &bot).await
+                && let Err(e) = self.stop_on_binding(data, &bot, false, true).await
                 && e != CLEANUP_DEFERRED
             {
                 eprintln!("Browser box stop for {bot} is pending: {e}");
@@ -1895,6 +1902,7 @@ impl Boxes {
                 secrets,
                 last_use: Instant::now(),
                 viewers: 0,
+                viewed: false,
                 tools: 0,
                 generation: self.generations.fetch_add(1, Ordering::Relaxed) + 1,
             },
@@ -2127,22 +2135,50 @@ pub(crate) fn notify_holder(
     }
 }
 
-async fn prepare_screen(w: &Workspace, bot: &str) -> Result<(), String> {
+async fn prepare_screen(w: &Workspace, bot: &str, existing_only: bool) -> Result<Vec<u8>, String> {
     let data = data(w);
-    // Warm tickets need no Docker probe. The upgrade rechecks the runtime and
-    // cleanup journal in connect before using the door.
-    if w.browser_boxes.running.lock().unwrap().contains_key(bot) {
-        if !enabled(data) {
-            return Err(OFF.into());
-        }
-        w.browser_boxes.touch(bot);
-        return Ok(());
+    if !enabled(data) {
+        return Err(OFF.into());
     }
-    w.browser_boxes.ensure(data, bot).await.map(|_| ())
+    let boxes = &w.browser_boxes;
+    boxes.check_present(bot)?;
+    if let Some((_, secrets)) = boxes.running(bot) {
+        return Ok(secrets.digest());
+    }
+    if existing_only {
+        return Err("The browser session has ended.".into());
+    }
+    boxes.ensure(data, bot).await.map(|(_, secrets)| secrets.digest())
 }
 
-pub(crate) async fn connect(w: &Workspace, bot: &str, service: Service) -> Result<TcpStream, String> {
-    w.browser_boxes.connect(data(w), bot, service).await
+/// Never run the tool connection's stop-and-recreate recovery for a screen.
+/// Bind the single-use grant to the exact workspace door prepared at issue time.
+pub(crate) async fn connect_screen(
+    w: &Workspace, bot: &str, service: Service, door: &[u8],
+) -> Result<(TcpStream, ViewerHeld), String> {
+    let boxes = &w.browser_boxes;
+    let data = data(w);
+    let _guard = boxes.lock_lifecycle_and_bot(data, bot).await?;
+    boxes.check_present(bot)?;
+    let set = read_settings(data).map_err(|why| why.to_string())?;
+    if !set.enabled {
+        return Err(OFF.into());
+    }
+    let ended = "The browser session has ended.";
+    let (port, secrets) = boxes.running(bot).ok_or(ended)?;
+    if secrets.digest() != door {
+        return Err(ended.into());
+    }
+    let runtime = configured_runtime(&boxes.folders(), &set).await?;
+    let row = cleanup::record(data, bot)?.ok_or(ended)?;
+    if row.pending || row.deleted || runtime.daemon.as_ref() != Some(&row.daemon) {
+        return Err(ended.into());
+    }
+    if cleanup::handoff(data, bot)?.is_some_and(|wait| wait.door_digest != door) {
+        return Err(HELD_UNAVAILABLE.into());
+    }
+    let stream = knock(port, secrets.of(service)).await?;
+    Ok((stream, boxes.viewer(bot)))
 }
 
 pub(crate) async fn import_logins(w: &Workspace, bot: &str, logins: &[Login]) -> Result<Imported, String> {
@@ -2170,6 +2206,16 @@ pub(crate) async fn delete_file(w: &Workspace, bot: &str, name: &str) -> Result<
     w.browser_boxes.delete_file(data(w), bot, name).await
 }
 
+/// Persist manual handback even if the bridge exits before another tool call.
+pub(crate) fn handed_back(data: &Path, bot: &str, seq: u64) -> Result<(), String> {
+    if let Some(wait) = cleanup::handoff(data, bot)?
+        && seq > wait.handback_seq
+    {
+        cleanup::release(data, bot, &wait)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn stop(w: &Workspace, bot: &str, remove_volume: bool) -> Result<(), String> {
     w.browser_boxes.stop(data(w), bot, remove_volume).await
 }
@@ -2178,17 +2224,24 @@ pub(crate) async fn stop(w: &Workspace, bot: &str, remove_volume: bool) -> Resul
 pub(crate) fn finish_bot_removal(w: Workspace, bot: String) {
     tokio::spawn(async move {
         let boxes = &w.browser_boxes;
+        let data = data(&w);
+        let setup = setup::lifecycle_guard(data, false).await;
         let lock = boxes.start_lock(&bot);
         let _guard = lock.lock().await;
-        let data = data(&w);
         secrets::forget(data, &bot);
         keys::forget(data, &bot);
         boxes.cancel_page_watch(&bot);
         boxes.stop_webauthn(&bot);
-        boxes.clear_waiting_for_person(&bot);
+        let _setup = match setup {
+            Ok(guard) => guard,
+            Err(why) => {
+                eprintln!("Browser profile cleanup for {bot} is pending: {why}");
+                return;
+            }
+        };
         // A re-registered bot may already have drained this exact obligation and started afresh.
         if matches!(cleanup::record(data, &bot), Ok(Some(r)) if r.pending && r.deleted)
-            && let Err(why) = boxes.stop_locked(data, &bot, true).await
+            && let Err(why) = boxes.stop_on_binding(data, &bot, true, false).await
         {
             eprintln!("Browser profile cleanup for {bot} is pending: {why}");
         }
@@ -2252,7 +2305,7 @@ pub(crate) fn mode_of(history: crate::history::History) -> chrome::ModeOf {
     })
 }
 
-/// Opens the agents' browser socket and Chrome's CDP endpoint (`cdp.sock`), stops boxes left by an earlier
+/// Opens the agents' browser socket and Chrome's CDP endpoint (`cdp.sock`), stops unheld boxes left by an earlier
 /// run (starts wait for that), then stops idle boxes every minute.
 pub(crate) fn start_serving(w: Workspace) {
     w.browser_boxes.set_present(present(w.history.clone(), data(&w).to_path_buf()));
@@ -2581,6 +2634,8 @@ exec python3 -S '{fixture}' "$@"
         conn.execute_batch(include_str!("migrate-browser-box-cleanup.sql"))
             .unwrap();
         conn.execute_batch(include_str!("migrate-browser-chrome-cleanup.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("migrate-browser-box-handoff.sql"))
             .unwrap();
     }
 
@@ -3267,6 +3322,14 @@ exec python3 -S '{fixture}' "$@"
         assert_eq!(f.boxes.state(&f.data(), "ana"), "stopped");
         assert_eq!(f.boxes.state(&f.data(), "bea"), "running");
         drop(watching);
+        let original = f.boxes.running("bea").unwrap().1.digest();
+        tokio::time::pause();
+        tokio::time::advance(IDLE * 8).await;
+        tokio::time::resume();
+        f.boxes.sweep(&f.data()).await;
+        assert_eq!(f.boxes.running("bea").unwrap().1.digest(), original);
+        f.boxes.stop(&f.data(), "bea", false).await.unwrap();
+        assert_eq!(f.boxes.state(&f.data(), "bea"), "stopped");
     }
 
     #[tokio::test]
@@ -3348,6 +3411,111 @@ exec python3 -S '{fixture}' "$@"
             "{:#?}",
             f.log()
         );
+    }
+
+    #[test]
+    fn deleting_cleanup_without_foreign_keys_removes_only_the_matching_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        fake_cleanup_db(dir.path());
+        let db = rusqlite::Connection::open(dir.path().join("workspace.sqlite3")).unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO browser_box_cleanup(bot, daemon, active) VALUES ('ana','fixture',1),('bea','fixture',1);
+             INSERT INTO browser_box_handoff(bot, since_ms, handback_seq, door_digest)
+                 SELECT bot, 123, 0, zeroblob(32) FROM browser_box_cleanup;
+             DELETE FROM browser_box_cleanup WHERE bot='ana';",
+        ).unwrap();
+        assert!(cleanup::handoff(dir.path(), "ana").unwrap().is_none());
+        assert!(cleanup::handoff(dir.path(), "bea").unwrap().is_some());
+    }
+
+    #[test]
+    fn only_a_new_handback_or_explicit_shutdown_releases_the_durable_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        fake_cleanup_db(data);
+        cleanup::begin(data, "operator", "fixture", false, false).unwrap();
+        cleanup::started(data, "operator").unwrap();
+        let wait = WaitingForPerson {
+            since_ms: 123,
+            handback_seq: 42,
+            reason: None,
+            tab_index: Some(2),
+            door_digest: Secrets::generate().unwrap().digest(),
+        };
+        cleanup::hold(data, "operator", &wait).unwrap();
+        handed_back(data, "operator", 42).unwrap();
+        assert_eq!(cleanup::handoff(data, "operator").unwrap().as_ref(), Some(&wait));
+        handed_back(data, "operator", 43).unwrap();
+        assert!(cleanup::handoff(data, "operator").unwrap().is_none());
+
+        cleanup::hold(data, "operator", &wait).unwrap();
+        cleanup::recover_active(data).unwrap();
+        assert!(cleanup::handoff(data, "operator").unwrap().is_none());
+        assert!(cleanup::record(data, "operator").unwrap().unwrap().pending);
+        assert!(cleanup::hold(data, "operator", &wait).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_held_pair_survives_bridge_recovery_failed_knocks_and_pending_cleanup() {
+        let f = fake(true, "").await;
+        let data = f.data();
+        let bot = "operator";
+        let owner = f.owner(bot);
+        let (port, secrets) = f.boxes.ensure(&data, bot).await.unwrap();
+        cleanup::hold(&data, bot, &WaitingForPerson {
+            since_ms: 123,
+            handback_seq: 42,
+            reason: Some("App Store Connect".into()),
+            tab_index: Some(2),
+            door_digest: secrets.digest(),
+        }).unwrap();
+        let restarted = Arc::new(Boxes::with_folders(f.boxes.folders()));
+        restarted.adopt_or_stop(&data).await;
+        let held = cleanup::handoff(&data, bot).unwrap().unwrap();
+        assert_eq!(held.handback_seq, 0);
+        assert_eq!(held.tab_index, Some(2));
+        assert!(!cleanup::record(&data, bot).unwrap().unwrap().pending);
+        let (same_port, same) = restarted.ensure(&data, bot).await.unwrap();
+        assert_eq!(same_port, port);
+        assert_eq!(same.digest(), secrets.digest());
+        assert_eq!(f.env_log().lines().count(), 1);
+        assert_eq!(restarted.stop_if_current(&data, bot, &same).await.unwrap_err(), HELD_UNAVAILABLE);
+        assert!(restarted.import_logins(&data, bot, &[]).await.is_err());
+
+        let daemon = cleanup::record(&data, bot).unwrap().unwrap().daemon;
+        cleanup::begin(&data, bot, &daemon, false, false).unwrap();
+        restarted.sweep(&data).await;
+        assert!(f.present("container", &owner.box_name()));
+        assert!(f.present("container", &owner.door_name()));
+        assert_eq!(cleanup::handoff(&data, bot).unwrap(), Some(held));
+        assert_eq!(restarted.ensure(&data, bot).await.unwrap_err(), HELD_UNAVAILABLE);
+        restarted.stop(&data, bot, false).await.unwrap();
+        assert!(cleanup::handoff(&data, bot).unwrap().is_none());
+        assert!(!f.present("container", &owner.box_name()));
+    }
+
+    #[tokio::test]
+    async fn a_missing_held_container_is_not_silently_replaced() {
+        let f = fake(true, "").await;
+        let data = f.data();
+        let bot = "operator";
+        let (_, secrets) = f.boxes.ensure(&data, bot).await.unwrap();
+        cleanup::hold(&data, bot, &WaitingForPerson {
+            since_ms: 123,
+            handback_seq: 0,
+            reason: None,
+            tab_index: Some(2),
+            door_digest: secrets.digest(),
+        }).unwrap();
+        let owner = f.owner(bot);
+        fs::remove_file(f.dir.path().join(format!("fake-docker/container-{}.json", owner.box_name()))).unwrap();
+        let restarted = Arc::new(Boxes::with_folders(f.boxes.folders()));
+        restarted.adopt_or_stop(&data).await;
+        assert_eq!(restarted.ensure(&data, bot).await.unwrap_err(), HELD_UNAVAILABLE);
+        assert!(cleanup::handoff(&data, bot).unwrap().is_some());
+        assert!(f.present("container", &owner.door_name()));
+        assert_eq!(f.env_log().lines().count(), 1);
     }
 
     #[tokio::test]

@@ -43,9 +43,9 @@ SOFTWARE.
 ## noVNC
 
 - Source: https://github.com/novnc/noVNC/tree/v1.6.0
-- Version: 1.6.0, the browser module `core/rfb.js` bundled with esbuild 0.25.12 (`--bundle --format=esm`); no upstream source files are modified. The same file as `HerdrWorkspace/web/vendor/novnc.js` (SHA-256 `7c22c71c1dbe9166b66e60fd243e3917200a7cd83926dd18ec58cf3d0691a600`).
+- Version: 1.6.0, the browser module `core/rfb.js` bundled with esbuild 0.25.12 (`--bundle --format=esm`). The bundle includes local changes to rendering, update handling and pointer input. It matches `HerdrWorkspace/web/vendor/novnc.js` (SHA-256 `e5a7f5a2b3a900bd69a1b911c2a2943d7d24c0d175f25b365751bae706e76b07`).
 - Used by the Mac app's Browser Box viewer, bundled at `Contents/Resources/BrowserBox/novnc.js`.
-- Copyright (C) 2022 The noVNC authors. The noVNC core is under the Mozilla Public License 2.0; bundled dependencies (including pako) keep their own terms. The full licences and the list of authors are included in the installed app at `Contents/Resources/BrowserBox/novnc/` (`LICENSE.txt`, `LICENSE.MPL-2.0`, `LICENSE.BSD-2-Clause`, `LICENSE.BSD-3-Clause`, `LICENSE.OFL-1.1`, `LICENSE.pako`, `AUTHORS`). The MPL 2.0 source form of the covered files is available at the source link above.
+- Copyright (C) 2022 The noVNC authors. The noVNC core is under the Mozilla Public License 2.0; bundled dependencies (including pako) keep their own terms. The full licences and the list of authors are included in the installed app at `Contents/Resources/BrowserBox/novnc/` (`LICENSE.txt`, `LICENSE.MPL-2.0`, `LICENSE.BSD-2-Clause`, `LICENSE.BSD-3-Clause`, `LICENSE.OFL-1.1`, `LICENSE.pako`, `AUTHORS`). The source link above provides the upstream files. The installed `novnc.js` includes the local changes in unminified form.
 
 ## Playwright MCP Bridge relay
 

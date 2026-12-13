@@ -28,7 +28,6 @@ private struct IntegrationsHubContent: View {
 
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
     @State private var selected: IntegrationProvider?
     @State private var listings: [IntegrationProvider: IntegrationListing] = [:]
     @State private var loadIssues: [IntegrationProvider: String] = [:]
@@ -538,8 +537,7 @@ private struct IntegrationsHubContent: View {
                     }
                     let attempt = ConnectFlow.google(provider, goal: goal, attemptID: UUID())
                     flow = attempt
-                    openURL(url) { accepted in
-                        guard !accepted, flow == attempt else { return }
+                    if !ExternalLink.open(url), flow == attempt {
                         flow = nil
                         notices[provider] = "Couldn’t open your browser. Try Connect again."
                     }

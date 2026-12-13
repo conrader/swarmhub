@@ -90,6 +90,7 @@ final class StoreWriter: @unchecked Sendable {
     var digest: Data? { lock.withLock { lastDigest } }
     /// Commit passes that actually wrote at least one file (unchanged and refused saves are not counted).
     var writeCount: Int { lock.withLock { writes } }
+    var pendingWriteCount: Int { lock.withLock { queued?.completions.count ?? 0 } }
     /// Number of individual per-bot `bots/<id>.json` files written (tests use this to assert dirty-tracking).
     var botWriteCount: Int { lock.withLock { botFileWrites } }
     /// Whether the most recent write attempt failed (cleared by a later successful write or `adopt`).

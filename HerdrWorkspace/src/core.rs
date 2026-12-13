@@ -838,7 +838,14 @@ impl Core {
             Some(_) => return Err(Failure::Input("Fixture launches are disabled.")),
             None => "terminal.run",
         }};
-        let mut terminal: Terminal = self.rpc(method, params, 85, true).await?;
+        let mut terminal: Terminal = {
+            let _capacity = if matches!(method, "terminal.run" | REVIEWED_RUN) {
+                crate::launch_capacity::reserve(self).await?
+            } else {
+                None
+            };
+            self.rpc(method, params, 85, true).await?
+        };
         terminal.hydrate_template();
         if let Some(role) = &reviewed
             && (terminal.launch_key() != Some(env.key)
@@ -952,7 +959,7 @@ impl Core {
         self.rpc("terminal.send", params, 15, true).await
     }
 
-    async fn send_terminal(
+    pub(crate) async fn send_terminal(
         &self,
         agent: &Terminal,
         task: &str,

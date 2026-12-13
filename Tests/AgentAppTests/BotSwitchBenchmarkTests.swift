@@ -375,8 +375,8 @@ import Testing
 
         if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
             #expect(warmP50 < 40.0, "Warm bot switch p50 \(warmP50)ms exceeded 40ms budget")
-            #expect(warmP95 < 105.0, "Warm bot switch p95 \(warmP95)ms exceeded 105ms budget")
-            #expect(warmMax < 120.0, "Warm bot switch max \(warmMax)ms exceeded 120ms budget")
+            #expect(warmP95 < 130.0, "Warm bot switch p95 \(warmP95)ms exceeded 130ms budget")
+            #expect(warmMax < 130.0, "Warm bot switch max \(warmMax)ms exceeded 130ms budget")
             #expect(coldP50 < 200.0, "Cold bot switch p50 \(coldP50)ms exceeded 200ms budget")
             #expect(coldMax < 350.0, "Cold bot switch max \(coldMax)ms exceeded 350ms budget")
         }

@@ -120,6 +120,14 @@ struct SetupFlow: Equatable {
 
     init() {}
 
+    /// Consume the hint at test start, even if a draft edit makes the result stale.
+    var showsResumeHint = false
+
+    init(resuming route: HerdrServer.Kind) {
+        apply(.pickHerdr(route))
+        showsResumeHint = true
+    }
+
     mutating func connectToSaved(_ server: HerdrServer) {
         apply(.pickHerdr(server.kind))
         herdr = HerdrServerDraft(server: server)
@@ -241,6 +249,7 @@ struct SetupFlow: Equatable {
             localSetup = nil; localReport = nil; resetAISession(); localMovedFrom = nil
             go(.herdr)
         case .herdrTest(let outcome, let bots):
+            showsResumeHint = false
             if case .connected(let server, _, let offer) = outcome {
                 let rootChanged = aiSessionWorkspaceRoot != nil && offer.workspaceRoot != nil
                     && aiSessionWorkspaceRoot != offer.workspaceRoot
@@ -275,7 +284,7 @@ struct SetupFlow: Equatable {
             guard canGoBack, let previous = history.popLast() else { return }
             step = previous
             // Back to where bots run undoes Connect's Test.
-            if previous == .welcome { herdrOutcome = nil; herdrTested = nil; localSetup = nil; localReport = nil; resetAISession() }
+            if previous == .welcome { showsResumeHint = false; herdrOutcome = nil; herdrTested = nil; localSetup = nil; localReport = nil; resetAISession() }
         case .localSetup(let phase): localSetup = phase
         case .localReport(var report):
             if report?.port == localReport?.port {

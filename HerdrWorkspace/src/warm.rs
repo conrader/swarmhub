@@ -53,11 +53,34 @@ pub(crate) enum Wait {
     Held,
     /// Nobody: the caller was told that the task is queued.
     Queued,
+    BotMessage { task: i64 },
     Background { queued: bool },
     Outbox { id: i64, task: i64 },
 }
 impl Wait {
+    pub(crate) fn before_write(self, w: &Workspace, agent: &Terminal) -> Result<(), Failure> {
+        self.check_delivery(&w.history, agent)?;
+        if let Self::BotMessage { task } = self {
+            if agent.launch_key().is_none_or(|key| w.approvals.waits_on(key).unwrap_or(true)) {
+                return Err(not_ready());
+            }
+            let db = w.history.db().map_err(|_| not_ready())?;
+            if db.execute("UPDATE person_pending SET dispatch_ms=?2 WHERE task=?1 AND state='delivering'",
+                rusqlite::params![task,crate::history::now()]).ok() != Some(1) { return Err(not_ready()); }
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_delivery(self, history: &History, agent: &Terminal) -> Result<(), Failure> {
+        if let Self::BotMessage { task } = self {
+            let current = history.reader().and_then(|db| db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM person_pending p JOIN bots b ON b.id=p.bot
+                 JOIN journal j ON j.id=p.task WHERE p.task=?1 AND p.state='delivering'
+                   AND b.removed_ms IS NULL AND NOT b.sleeping AND j.state='pending'
+                   AND j.address=?2 AND j.created_ms=?3)",
+                rusqlite::params![task,agent.address,agent.created_ms], |r| r.get::<_,bool>(0)));
+            if !current.unwrap_or(false) { return Err(not_ready()); }
+        }
         if matches!(self, Self::Background { .. }) {
             let db = history.db().map_err(|_| Failure::Input("Could not read the bot state."))?;
             let sleeping = db.query_row("SELECT b.sleeping FROM journal j JOIN bots b ON b.id=j.parent_bot_id
@@ -127,7 +150,7 @@ fn start_wait(asked: Option<&str>, wait: Wait) -> Duration {
             seconds.clamp(*START_WAIT_BOUNDS.start(), *START_WAIT_BOUNDS.end())
         });
     match wait {
-        Wait::Queued | Wait::Outbox { .. } | Wait::Background { queued: true } => Duration::from_secs(seconds),
+        Wait::Queued | Wait::BotMessage { .. } | Wait::Outbox { .. } | Wait::Background { queued: true } => Duration::from_secs(seconds),
         Wait::Held | Wait::Background { queued: false } => HELD_WAIT.min(Duration::from_secs(seconds)),
     }
 }
@@ -562,6 +585,7 @@ fn allow_recovery_write(
     has_probe: bool,
     observed: bool,
 ) -> bool {
+    if matches!(wait, Wait::BotMessage { .. }) { return false; }
     if !delivery_ok {
         return false;
     }
@@ -583,12 +607,14 @@ async fn send_prompt(
     record: Option<i64>,
     wait: Wait,
 ) -> Result<Delivery, Failure> {
+    let guard_state = if matches!(wait, Wait::BotMessage { .. })
+        && agent.status.as_ref().is_some_and(|s| s.state == "idle") { Some("idle") } else { None };
     let prompt = crate::bots::with_live_todos(&w.history, agent.display_name(), prompt);
     if let Some(role) = crate::bot_agent_settings::delivery(w, agent, None, None)? {
         let crate::person_profile::Prompt { text, shown } =
             crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
-        wait.check_delivery(&w.history, agent)?;
-        let delivery = w.core.send_reviewed(&role, agent, &text, None).await?;
+        wait.before_write(w, agent)?;
+        let delivery = w.core.send_reviewed(&role, agent, &text, guard_state).await?;
         if let Some(launch) = warm_launch
             && delivery.started != Some(false)
         {
@@ -611,9 +637,9 @@ async fn send_prompt(
         crate::person_profile::prompt(&w.history, agent.display_name(), prompt.clone())?;
     let settling_until = warm_launch.map(|_| Instant::now() + Duration::from_secs(10));
     loop {
-        wait.check_delivery(&w.history, agent)?;
+        wait.before_write(w, agent)?;
         let probe = crate::antigravity_agent::Dispatch::begin(&w.history, agent, record, &typed);
-        match w.core.send(agent, &typed).await {
+        match w.core.send_terminal(agent, &typed, guard_state).await {
             Ok(sent) => {
                 let observed = || probe.as_ref().is_some_and(|p| p.observed(&w.history));
                 let mut outcome = w.core.recover_send(agent, &typed, &prompt, sent, observed, |has_input| {

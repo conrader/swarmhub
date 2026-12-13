@@ -74,6 +74,8 @@ To skip the manual setup, `swarmhub-herdr service run` (an installed bridge, `~/
 
 Set `SWARMHUB_AGENT_CWD` to an existing absolute directory to start every new agent there. Without it, agents start in Core's own working directory, which is often the home directory. Open each agent program once in that folder first: Claude Code asks whether to trust a new folder, and its default answer exits.
 
+Set `SWARMHUB_MAX_LIVE_AGENTS` to a positive whole number in the bridge service's environment to limit live SwarmHub sessions on this Core. Idle agents, warm starts and helpers use slots until their processes end. With a limit configured, the bridge admits one launch at a time. On Linux it also checks available host memory and any cgroup v2 memory limits that apply to the bridge. A refused message stays unsent and can be retried. Existing sessions can still receive messages. Set this on the bridge service and leave it unset for unlimited launches.
+
 Open `http://127.0.0.1:8787` and enter the token. Use `SWARMHUB_PORT` to choose another loopback port. On a remote development machine, access that loopback port through your existing secure tunnel. The service does not start the Core, accept a public listener address, or expose a general JSON-RPC proxy. The token authorizes the browser to act on your behalf in this development workspace. Give it only to users you trust to run work on the Core account.
 
 Only agents launched here appear in the roster. Core keeps live processes running when you close the tab or restart the Rust service. The live screen can overwrite earlier output as it changes; saved snapshots preserve exactly the text captured at that moment. The conversation records submitted tasks, recorded replies from opted-in agents, and manual snapshots. Agents that do not publish program status appear as running, with no status reported.
@@ -666,7 +668,18 @@ Every route needs the access token, and a `POST` the `Origin` header, as everywh
 | 422 | `invalid` | The body is not the expected one, or a value is out of bounds; `error` says what. |
 | 429 | `busy` | Sixteen event streams are open already. |
 
-#### Register the bots
+#### Direct messages to a registered bot
+
+A workspace advertising `bot_message_queue` accepts `POST /api/bots/{id}/messages` with `text`, a stable `client_message_id`, and optional `requested_model` and `requested_template`. Use `/messages/with-files` with a multipart `message` JSON field and repeated `file` fields for attachments. The workspace commits the journal task, attachment bytes and queue entry together before returning HTTP 202 and `task_id`. The client can disconnect at that point. Pending human messages go before routine follow-ups and wait for active work and approvals.
+
+* The web composer and direct threads use the live agent’s `bot` ID or match the saved profile’s runtime name to a unique `bot_targets` entry in `/api/workspace`. Each target includes the registered ID, agent name, template and model. Standalone agents continue to use their session endpoint.
+* A quoted reply carries `reply_to: {core, id}` for the original journal entry. The workspace verifies that it belongs to the same bot. A replacement launch can answer it on a different Core. Set `expected_core` only to require a specific destination Core.
+* Keep the same ID across uploads and app restarts. After losing a response, check `GET /api/bots/{id}/messages/by-client/{client_message_id}`. Repeating a submission with that ID returns the original task even after cancellation. A new intentional message needs a new ID.
+* Read `GET /api/bots/{id}/messages/{task}` for journal state, wait detail and the eventual Core and session. The optional `queue_to_dispatch_ms` measures acceptance to the dispatch attempt. The optional `first_reply_ms` measures acceptance to the first linked reply excluding Fast Front Desk acknowledgements. Neither a pending receipt nor elapsed time proves delivery.
+* Send `{}` to `POST /api/bots/{id}/messages/{task}/cancel`. Only `cancelled: true` confirms cancellation. A claim already in progress cannot be cancelled. A restart restores a claim interrupted before the write boundary. A possible write without proof of delivery stays unconfirmed.
+* For older local claims, `reconcile_only: true` prevents creation of a new task. Supply `legacy_task_id` for a known launch or `legacy_created_ms` to check for possible wrapped prompts. Text alone cannot confirm a launch. An ambiguous match returns HTTP 409.
+
+#### Bot registration
 
 `POST /api/bots` takes the client's bots and answers with the directory.
 

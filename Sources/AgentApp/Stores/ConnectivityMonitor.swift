@@ -80,6 +80,7 @@ extension AppStore {
         case .pathDown: turns.pathDown = true
         case .didWake, .pathUp, .pathChanged:
             turns.pathDown = false; clearConnectionNotice()
+            reconcileSubmissions()
         }
     }
 

@@ -32,15 +32,26 @@ enum WizardCopy {
     static let projectsStep = "Projects"
     /// `name`: the step's own name where it is not one of the four (the projects, which come last wherever they are offered).
     static func stepLabel(_ index: Int, of count: Int = steps.count, name: String? = nil) -> String { "Step \(index + 1) of \(count): \(name ?? steps[min(max(index, 0), steps.count - 1)])" }
+    static func progress(_ flow: SetupFlow) -> String {
+        switch flow.step {
+        case .moreBots: "Optional · More bots"
+        case .projects: "Optional · Projects"
+        default: stepLabel(flow.stepIndex, of: 4)
+        }
+    }
+
     static let next = "Continue"
     static let allowHelpers = "Give this bot instructions for starting helpers"
 
     // 1 Where bots run. The four places keep the titles Settings uses for them (`SetupCopy.herdrLocalTitle` and the rest).
     static var welcomeTitle: String { "Welcome to \(AppConstants.name)" }
-    static let welcomeIntro = "Chat with your own team of AI bots. They work for you on a computer you choose."
+    static let welcomeIntro = "Connect an AI you use, create a bot, then try a short task in chat."
+    static let privacy = "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply."
+    static let resumeTitle = "Resume setup"
+    static let resume = "Test again to resume setup. Only your choice of computer was remembered."
     static let whereTitle = "Where should your bots run?"
-    static let localDetail = "Your bots work on this computer."
-    static var sshDetail: String { "\(AppConstants.name) connects with your SSH login." }
+    static let localDetail = "Run here while your Mac is awake. Start here if you’re unsure."
+    static var sshDetail: String { "Run on another computer over SSH. Your messages go to that server." }
     static let addressDetail = "For a server whose port you already forwarded to this Mac."
     /// The fold on the first step that holds the way few people need.
     static let otherWays = "Advanced"
@@ -49,7 +60,7 @@ enum WizardCopy {
     static let localHeader = "This Mac"
     static let sshHeader = "Your server"
     static let addressHeader = "Your server"
-    static let localIntro = "Checking that this Mac is ready to run your bots."
+    static let localIntro = "Test the connection to the workspace on this Mac."
     static let localSetupIntro = "Set it up once, and your bots work right here."
     static let sshIntro = "Enter your SSH host or user@host. For a custom SSH port, use user@host:2222."
     static let addressIntro = "Give its address and access key."
@@ -94,13 +105,17 @@ enum WizardCopy {
 
     // 3 Your AIs: each AI the server knows, installed and signed in from here.
     static let aiTitle = "Your AIs"
-    static func aiIntro(_ server: String) -> String { "Your bots work with these AIs on \(server). Install and sign in to at least one." }
+    static func aiIntro(_ server: String) -> String { "We check for existing sign-ins on \(server). You only need one AI." }
     static let aiChecking = "Checking your AIs…"
     static let aiAgain = "Check Again"
     static let aiInstall = "Install"
     static let aiAdd = "Add"
     static let aiRetryPreparation = "Retry preparation"
     static let aiSignIn = "Sign in"
+    static func aiDetected(_ name: String) -> String { "\(name) is signed in. Continue to choose your bot’s AI." }
+    static let aiUnverified = "Sign-in couldn’t be verified. You can continue, but your first message may require sign-in."
+    static let aiRefreshFailed = "Couldn’t confirm the connection. Check again before continuing."
+    static let aiMissing = "Choose an AI to install, add or sign in. If you already did, choose Check Again."
     static let aiReadyNote = "You can add or sign in to more AIs later."
     static let aiNeedOne = "Sign in to one AI to continue."
     static let noAIsTitle = "This server lists no AIs"

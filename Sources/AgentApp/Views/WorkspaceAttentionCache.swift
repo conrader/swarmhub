@@ -83,7 +83,7 @@ struct WorkspaceAttentionSnapshot {
 
     /// Metadata a streaming reply rewrites on every tool or status event; the snapshot never reads it
     /// (a Working row reads its line live, `LiveWorkingLine`).
-    nonisolated static let liveMetadata: Set<String> = ["status", TurnKey.agent, TurnKey.reconnecting]
+    nonisolated static let liveMetadata: Set<String> = ["status", TurnKey.agent, TurnKey.reconnecting, TurnKey.acceptedAt]
 
     init(store: AppStore) {
         self.store = store

@@ -41,10 +41,57 @@ pub(super) fn record(data: &Path, bot: &str) -> Result<Option<Record>, String> {
         .map_err(error)
 }
 
+/// Bridge startup leaves held pairs alone. Desktop handback counters are process-local.
+pub(super) fn recover_bridge(data: &Path) -> Result<(), String> {
+    db(data)?.execute_batch(
+        "BEGIN IMMEDIATE;
+         UPDATE browser_box_handoff SET handback_seq=0;
+         UPDATE browser_box_cleanup SET pending=1 WHERE active=1
+            AND NOT EXISTS (SELECT 1 FROM browser_box_handoff h WHERE h.bot=browser_box_cleanup.bot);
+         COMMIT;",
+    ).map_err(error)
+}
+
+pub(super) fn handoff(data: &Path, bot: &str) -> Result<Option<super::WaitingForPerson>, String> {
+    db(data)?.query_row(
+        "SELECT since_ms,handback_seq,reason,tab_index,door_digest FROM browser_box_handoff WHERE bot=?1",
+        [bot], |r| Ok(super::WaitingForPerson {
+            since_ms: r.get(0)?,
+            handback_seq: r.get(1)?,
+            reason: r.get(2)?,
+            tab_index: r.get(3)?,
+            door_digest: r.get(4)?,
+        }),
+    ).optional().map_err(error)
+}
+
+pub(super) fn hold(data: &Path, bot: &str, wait: &super::WaitingForPerson) -> Result<(), String> {
+    let changed = db(data)?.execute(
+        "INSERT OR REPLACE INTO browser_box_handoff(bot,since_ms,handback_seq,reason,tab_index,door_digest)
+         SELECT bot,?2,?3,?4,?5,?6 FROM browser_box_cleanup
+         WHERE bot=?1 AND active=1 AND pending=0 AND deleted=0",
+        params![bot, wait.since_ms, wait.handback_seq, wait.reason, wait.tab_index, wait.door_digest],
+    ).map_err(error)?;
+    if changed == 0 {
+        return Err(super::HELD_UNAVAILABLE.into());
+    }
+    Ok(())
+}
+
+pub(super) fn release(data: &Path, bot: &str, wait: &super::WaitingForPerson) -> Result<bool, String> {
+    let changed = db(data)?.execute(
+        "DELETE FROM browser_box_handoff WHERE bot=?1 AND since_ms=?2 AND handback_seq=?3 AND door_digest=?4",
+        params![bot, wait.since_ms, wait.handback_seq, wait.door_digest],
+    ).map_err(error)?;
+    Ok(changed != 0)
+}
+
+/// Explicit disable/service removal ends holds even if Docker is offline. Keep the
+/// pending stop durable for retry. This also works with a pre-handoff CLI database.
 pub(super) fn recover_active(data: &Path) -> Result<(), String> {
     db(data)?
         .execute(
-            "UPDATE browser_box_cleanup SET pending=1 WHERE active=1",
+            "UPDATE browser_box_cleanup SET active=0,pending=1 WHERE active=1",
             [],
         )
         .map_err(error)?;

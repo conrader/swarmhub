@@ -24,7 +24,7 @@ import Testing
         store.recordInboxDecision(for: bot, server: store.herdrServer(for: bot), subject: subject, outcome: "Allowed")
     }
 
-    func savedFile() throws -> StoreFile { try StoreFile.decode(Data(contentsOf: url)) }
+    func savedFile() throws -> StoreFile { try StoreFile.load(from: url) }
 }
 
 @Test @MainActor func recentReceiptRoundTripsUntilExpiry() throws {

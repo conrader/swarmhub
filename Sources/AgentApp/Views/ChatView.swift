@@ -537,7 +537,10 @@ private struct ChatTranscriptRows: View {
                     .id(viewport.archivePage == nil ? 0 : viewport.revision)
             }
             if bot.messages.isEmpty && bot.grokHistoryCount == 0 { ChatWelcome(bot: bot) }
-            if bot.showsReleaseNotesExample {
+            if bot.showsReleaseNotesExample && !bot.isDemo && bot.backend == .herdr {
+                FirstTaskChoices(entry: store.drafts.entry(for: bot.id), intake: store.attachmentIntake(for: bot.id),
+                                 server: store.herdrServer(for: bot)) { store.draftFirstTask($0, for: bot) }
+            } else if bot.showsReleaseNotesExample {
                 ReleaseNotesExampleButton(entry: store.drafts.entry(for: bot.id)) {
                     store.drafts.set(ReleaseNotesExample.prompt, for: bot.id)
                     store.composerFocus = bot.id

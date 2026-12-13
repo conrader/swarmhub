@@ -1073,7 +1073,7 @@ private final class ChatScrollFlippedView: NSView {
             "Vertically scrollable nested NSScrollViews must still be excluded from outer transcript wheel capture")
 }
 
-@MainActor @Test func chatViewportLiveUpwardBoundsScrollMarksPersonScrolledUpAndPreventsSnapBack() async {
+@MainActor @Test func chatViewportLiveUpwardBoundsScrollMarksPersonScrolledUpAndPreventsSnapBack() async throws {
     _ = NSApplication.shared
     let model = ChatScrollModel()
     let viewport = ChatViewport()
@@ -1114,7 +1114,7 @@ private final class ChatScrollFlippedView: NSView {
 
     // Place at .latest and let it settle at the bottom.
     viewport.scrollGeometryChanged(source: .layout)
-    for _ in 0..<4 { await Task.yield() }
+    try await waitUntil(timeout: .seconds(2)) { viewport.settled }
     #expect(viewport.settled)
     #expect(abs(scroll.contentView.bounds.minY - 2000) <= 1)
     #expect(!model.scrolledUp(bot))
@@ -1134,7 +1134,7 @@ private final class ChatScrollFlippedView: NSView {
     viewport.liveScrollEnded()
 }
 
-@MainActor @Test func chatViewportPlaceInLayoutSettlesLatestAndPoolRevealSettlesPlacedRevision() async {
+@MainActor @Test func chatViewportPlaceInLayoutSettlesLatestAndPoolRevealSettlesPlacedRevision() async throws {
     _ = NSApplication.shared
     let model = ChatScrollModel()
     let viewport = ChatViewport()
@@ -1167,7 +1167,7 @@ private final class ChatScrollFlippedView: NSView {
     viewport.show(botA, order: rowsA.map(\.id), model: model, rows: rowsA)
     #expect(!viewport.settled)
     viewport.scrollGeometryChanged(source: .layout)
-    for _ in 0..<4 { await Task.yield() }
+    try await waitUntil(timeout: .seconds(2)) { viewport.settled }
     #expect(viewport.settled, "placeInLayoutFromRegistry must settle .latest without requiring waitingForRow != nil")
     #expect(abs(scroll.contentView.bounds.minY - 1600) <= 1)
 
@@ -1188,7 +1188,7 @@ private final class ChatScrollFlippedView: NSView {
     }
 }
 
-@MainActor @Test func chatViewportNonLiveUpwardBoundsScrollUnpinsAndBlocksStreamingSnapBack() async {
+@MainActor @Test func chatViewportNonLiveUpwardBoundsScrollUnpinsAndBlocksStreamingSnapBack() async throws {
     _ = NSApplication.shared
     let model = ChatScrollModel()
     let viewport = ChatViewport()
@@ -1231,7 +1231,7 @@ private final class ChatScrollFlippedView: NSView {
 
     // Place at .latest and let it settle at the bottom.
     viewport.scrollGeometryChanged(source: .layout)
-    for _ in 0..<4 { await Task.yield() }
+    try await waitUntil(timeout: .seconds(2)) { viewport.settled }
     #expect(viewport.settled)
     #expect(!viewport.inLiveScroll)
     #expect(abs(scroll.contentView.bounds.minY - 2000) <= 1)

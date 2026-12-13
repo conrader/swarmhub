@@ -249,7 +249,12 @@ impl Drafts {
     /// As if a hook had reported this tool call on the live socket.
     #[cfg(test)]
     pub(crate) fn apply_tool(&self, frame: crate::tool_activity::Frame) {
-        self.lock().unwrap().tools.apply(frame, crate::history::now().max(0) as u64);
+        self.apply_tool_at(frame, crate::history::now());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_tool_at(&self, frame: crate::tool_activity::Frame, at_ms: i64) {
+        self.lock().unwrap().tools.apply(frame, at_ms.max(0) as u64);
     }
 
     pub(crate) fn codex_health(&self, key: &str) -> Vec<Health> {

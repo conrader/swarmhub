@@ -568,30 +568,38 @@ fn approved_edit_archives_history_and_publishes_only_the_new_head() {
 
 #[test]
 fn supersession_migration_backfills_only_unarchived_history() {
-    let p = Notes::new();
-    let note = p.draft("legacy-one", "Legacy handbook", None);
-    p.approve_at(1, note, 1000).unwrap();
-    let edit = p.draft("legacy-two", "Current handbook", Some((note, 1)));
-    p.approve_at(1, edit, 2000).unwrap();
-    let archived_note = p.draft("archived", "Archived handbook", None);
-    p.approve_at(1, archived_note, 1000).unwrap();
-    let db = p.history.db().unwrap();
-    archive_note(&db, 1, archived_note, true, 3000).unwrap();
-    db.execute("UPDATE note_revisions SET archived_ms=NULL WHERE proposal=?1", [note]).unwrap();
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    // Start immediately before supersession, without any later queue schema.
+    for script in crate::history::migrations().iter().take(142) {
+        db.execute_batch(script).unwrap();
+    }
+    assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 142);
+    let note = 1;
+    let archived_note = 3;
     db.execute_batch(
-        "DROP INDEX journal_client_message_id;
-         ALTER TABLE journal DROP COLUMN client_message_warm_queued;
-         ALTER TABLE journal DROP COLUMN client_message_id;
-         DROP TABLE bot_todo_deps;
-         DROP INDEX bot_todos_by_parent;
-         ALTER TABLE bot_todos DROP COLUMN parent_id;
-         ALTER TABLE bot_todos DROP COLUMN sort_order;
-         ALTER TABLE person_pending DROP COLUMN claimed_at_ms;
-         PRAGMA user_version=142;",
+        "INSERT INTO projects(id,name,machine,folder,created_ms) VALUES(1,'One','local','/one',0);
+         INSERT INTO note_proposals(id,project,note,base,author,author_name,launch,request_key,
+                                    title,body,source,proposed_ms,state) VALUES
+           (1,1,NULL,NULL,'writer','Writer',1,'legacy-one','Legacy handbook','body','source',1,'approved'),
+           (2,1,1,1,'writer','Writer',1,'legacy-two','Current handbook','body','source',2,'approved'),
+           (3,1,NULL,NULL,'writer','Writer',1,'archived','Archived handbook','body','source',1,'approved');
+         INSERT INTO note_revisions(proposal,project,note,revision,title,body,source,author,author_name,
+                                    proposed_ms,approved_by,approved_ms,archived_ms)
+         SELECT id,project,coalesce(note,id),coalesce(base,0)+1,title,body,source,author,author_name,
+                proposed_ms,'reviewer',proposed_ms*1000,CASE WHEN id=3 THEN 3000 END
+         FROM note_proposals ORDER BY id;",
     ).unwrap();
 
-    crate::history::migrate(&db, None).unwrap();
-    crate::history::migrate(&db, None).unwrap();
+    for _ in 0..2 {
+        crate::history::migrate(&db, None).unwrap();
+        let indexes: usize = db.query_row(
+            "SELECT count(*) FROM pragma_index_list('journal') WHERE partial=1 AND
+             ((name='journal_client_message_id' AND [unique]=1) OR
+              (name='journal_legacy_client' AND [unique]=0))",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(indexes, 2);
+    }
 
     assert_eq!(get(&db, 1, note, Some(1), true).unwrap().unwrap()["archived_ms"], 2000);
     assert_eq!(get(&db, 1, note, Some(2), true).unwrap().unwrap()["archived_ms"], Value::Null);

@@ -32,6 +32,9 @@ import Testing
     let multiline = try await bubble(String(repeating: "Sprawdź teraz te zmiany. ", count: 6), width: 420)
     #expect(compact.width < 110 && abs(compact.width - wide.width) <= 2)
     #expect(abs((wide.maxX - compact.maxX) - 280) <= 2)
+    // Keep the 28pt outer inset and the 110pt leading gutter even when wrapping.
+    #expect(abs(compact.maxX - (420 - 28)) <= 3)
+    #expect(multiline.minX >= 28 + 110 - 2)
     #expect(multiline.width > compact.width && multiline.height > compact.height * 2)
     #expect(abs(multiline.maxX - compact.maxX) <= 2)
 }

@@ -99,6 +99,7 @@ import Testing
             #expect(!missing.contains("Routines unavailable") && !missing.contains("load triggers"))
             fixture.store.setHerdrToken(UUID().uuidString, for: fixture.server)
             try await press("Retry all", in: host)
+            try await press("Triggers", in: host)
             let independent = try await mountedText(host)
             #expect(independent.contains("Routines unavailable") && independent.contains("load triggers"))
             #expect(!independent.contains("Retry all"))
@@ -289,7 +290,8 @@ import Testing
         let loaded = HerdrHelperPolicySection.Loaded(settings: .init(policy: policy), templates: [template], models: ["fixture": []])
         try await withAccessibleBlock(HerdrHelperPolicySection(server: fixture.server, preset: loaded), fixture: fixture) { host in
             let initial = try await mountedText(host)
-            #expect(initial.contains("No models listed"))
+            let emptyMessage = forReviewer ? "No reviewer models listed for this program." : "No models listed for this program."
+            #expect(initial.contains(emptyMessage))
             #expect(initial.contains("Reviewer after helper") == forReviewer)
             try await press("Retry models for fixture", in: host)
             #expect(try await mountedText(host).contains("load models"))

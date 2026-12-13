@@ -8,13 +8,14 @@ struct HerdrSleepRequestCard: View {
 
     var body: some View {
         BotStoreAware(bot: manager) { relay in
-            HerdrSleepRequestCardBody(store: relay.store, manager: manager, inInbox: inInbox, proposals: proposals, showsRecords: showsRecords)
+            HerdrSleepRequestCardBody(relay: relay, manager: manager, inInbox: inInbox, proposals: proposals, showsRecords: showsRecords)
         }
     }
 }
 
 private struct HerdrSleepRequestCardBody: View {
-    let store: AppStore
+    @ObservedObject var relay: StoreRelay
+    private var store: AppStore { relay.store }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let manager: Bot
     var inInbox = false

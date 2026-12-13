@@ -238,27 +238,29 @@ extension HerdrClient {
         return try decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
     }
 
-    private struct BoxState: Decodable { let state: String?; let note: String? }
+    private struct BoxState: Decodable { let state: String?; let note: String?; let canResume: Bool? }
     private struct BoxProblem: Decodable { let error: String }
 
     func browserBoxState(bot: UUID) async throws -> BrowserBoxState { try await browserBoxStatus(bot: bot).state }
 
     /// The box's state, and the server's note when a bot ended the person's take-over ("Jarvis took the browser back.").
-    func browserBoxStatus(bot: UUID) async throws -> (state: BrowserBoxState, note: String?) {
+    func browserBoxStatus(bot: UUID) async throws -> (state: BrowserBoxState, note: String?, canResume: Bool) {
         do {
             let answer: BoxState = try await boxCall(request(boxPath(bot), method: "GET", body: nil), missing: .notOnServer)
-            return (BrowserBoxState(server: answer.state ?? ""), answer.note)
+            return (BrowserBoxState(server: answer.state ?? ""), answer.note, answer.canResume == true)
         } catch BrowserBox.Failure.notOnServer {
-            return (.unavailable, nil)
+            return (.unavailable, nil, false)
         } catch BrowserBox.Failure.unknownBot {
-            return (.unknownBot, nil)
+            return (.unknownBot, nil, false)
         }
     }
 
     /// A single-use ticket for the box's screen (view-only, or with keyboard and mouse). Starts a stopped box first.
-    func browserBoxTicket(bot: UUID, control: Bool) async throws -> String {
+    func browserBoxTicket(bot: UUID, control: Bool, existingOnly: Bool = false) async throws -> String {
         struct Ticket: Decodable { let path: String? }
-        let body = try JSONSerialization.data(withJSONObject: ["control": control])
+        var options = ["control": control]
+        if existingOnly { options["existing_only"] = true }
+        let body = try JSONSerialization.data(withJSONObject: options)
         let answer: Ticket = try await boxCall(request(boxPath(bot), method: "POST", body: body, timeout: BrowserBox.startSeconds),
                                                missing: .notOnServer)
         guard let path = answer.path, BrowserBox.validTicketPath(path) else { throw BrowserBox.Failure.invalidTicket }

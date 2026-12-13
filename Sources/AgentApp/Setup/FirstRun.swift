@@ -32,7 +32,21 @@ enum FirstRun {
         return false
     }
 
-    static func record(_ value: State, in defaults: UserDefaults) { defaults.set(value.rawValue, forKey: stateKey) }
+    // Only the route survives an interrupted setup. Never persist a draft, credentials,
+    // successful checks or permission choices. Resume requires an explicit connection test.
+    static let routeKey = "setup.pendingPlace"
+
+    static func resume(in defaults: UserDefaults) -> SetupFlow {
+        if let route = defaults.string(forKey: routeKey).flatMap(HerdrServer.Kind.init(rawValue:)) {
+            return SetupFlow(resuming: route)
+        }
+        return SetupFlow()
+    }
+
+    static func record(_ value: State, in defaults: UserDefaults) {
+        defaults.set(value.rawValue, forKey: stateKey)
+        if value == .done { defaults.removeObject(forKey: routeKey) }
+    }
 
     /// Closing the window without finishing counts as "skipped" so it never nags: on a first run, and whenever there
     /// is still no bot (the wizard would otherwise open again at the next launch). A finished setup stays done.

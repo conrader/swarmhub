@@ -254,7 +254,7 @@ import Foundation
     func revealLogInFinder() {
         flush()
         let url = ensureLogFileExists()
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+        ExternalLink.revealInFinder(url)
     }
 
     // MARK: - Discrete Event Recording

@@ -11,7 +11,7 @@ function canvas() {
   };
 }
 
-async function loadBundle() {
+async function loadBundle(clock = {}) {
   const source = await readFile(new URL("../web/vendor/novnc.js", import.meta.url), "utf8");
   const mac = await readFile(new URL("../../Resources/BrowserBox/novnc.js", import.meta.url), "utf8");
   assert.equal(mac, source);
@@ -24,7 +24,7 @@ async function loadBundle() {
   return vm.runInNewContext(`(async () => {
     ${source.replace(/export\s*\{\s*RFB as default\s*\};\s*$/, "")}
     return {Display, RFB};
-  })()`, {window, document, navigator: {}, Blob, URL, EventTarget, console, CustomEvent, WebSocket, MutationObserver: class {}});
+  })()`, {window, document, navigator: {}, Blob, URL, EventTarget, console, CustomEvent, WebSocket, MutationObserver: class {}, setTimeout, clearTimeout, ...clock});
 }
 
 test("a failed decode behind another image drains ordered framebuffer updates", async () => {
@@ -69,6 +69,31 @@ test("replacing a display releases queued images after decoding", async () => {
   assert.equal(display.pending(), false);
 });
 
+test("drag moves use 8 ms and pausing discards pending hover and wheel input", async () => {
+  const timers = new Map();
+  const {RFB} = await loadBundle({
+    Date: {now: () => 108},
+    setTimeout(callback, delay) { timers.set(callback, delay); return callback; },
+    clearTimeout(callback) { timers.delete(callback); }
+  });
+  const sent = [];
+  const viewer = Object.assign(Object.create(RFB.prototype), {
+    _mouseLastMoveTime: 100, _mouseButtonMask: 1,
+    _accumulatedWheelDeltaX: 3, _accumulatedWheelDeltaY: -4,
+    _sendMouse: (...args) => sent.push(args)
+  });
+  viewer._handleMouseMove(5, 6);
+  assert.deepEqual(sent, [[5, 6, 1]]);
+  viewer._mouseButtonMask = 0;
+  viewer._handleMouseMove(7, 8);
+  assert.equal(timers.get(viewer._mouseMoveTimer), 17);
+  viewer.setUpdatesPaused(true);
+  assert.equal(timers.size, 0);
+  assert.equal(viewer._mouseMoveTimer, null);
+  assert.equal(viewer._accumulatedWheelDeltaX, 0);
+  assert.equal(viewer._accumulatedWheelDeltaY, 0);
+});
+
 test("resume requests a full frame and ignores a delayed continuous-update acknowledgement", async () => {
   const {RFB} = await loadBundle();
   const messages = [];
@@ -81,7 +106,13 @@ test("resume requests a full frame and ignores a delayed continuous-update ackno
   });
   const refits = [];
   viewer.refit = () => refits.push(true);
+  viewer._mouseMoveTimer = setTimeout(() => assert.fail("stale pointer input after pause"), 0);
+  viewer._accumulatedWheelDeltaX = 3;
+  viewer._accumulatedWheelDeltaY = -2;
   viewer.setUpdatesPaused(true);
+  assert.equal(viewer._mouseMoveTimer, null);
+  assert.equal(viewer._accumulatedWheelDeltaX, 0);
+  assert.equal(viewer._accumulatedWheelDeltaY, 0);
   viewer.setUpdatesPaused(false);
   assert.equal(viewer._normalMsg(), true);
   assert.equal(viewer._enabledContinuousUpdates, true);

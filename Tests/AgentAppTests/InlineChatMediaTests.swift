@@ -9,11 +9,11 @@ import Testing
     let clip = try Data(contentsOf: source)
     let renderer = ImageRenderer(content: Text("Moonrise preview").font(.title.bold()).foregroundStyle(.black).padding().background(.white))
     let png = try #require(renderer.cgImage.flatMap { NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:]) })
-    let http = MockHTTPProtocol.serve { request in
+    let http = RangeMockURLProtocol.serve { request in
         switch request.url?.path {
-        case "/api/library/files/51/download": (200, png)
-        case "/api/library/files/52/download": (200, clip)
-        default: (404, [:])
+        case "/api/library/files/51/download": .init(status: 200, headers: ["Content-Type": "image/png"], body: png)
+        case "/api/library/files/52/download": .init(status: 200, headers: ["Content-Type": "video/mp4", "Content-Length": String(clip.count)], body: clip)
+        default: .init(status: 404, headers: [:], body: Data())
         }
     }
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
@@ -33,7 +33,11 @@ import Testing
     sent.attachments = [upload]
     #expect(MediaExtractor.items(in: [sent]).first?.kind == .video)
 
-    _ = NSApplication.shared
+    let app = NSApplication.shared
+    let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+    let previous = app.accessibilityAttributeValue(enhanced)
+    app.accessibilitySetValue(true, forAttribute: enhanced)
+    defer { app.accessibilitySetValue(previous ?? false, forAttribute: enhanced) }
     let size = NSSize(width: 700, height: 840)
     let host = NSHostingView(rootView: VStack {
         MessageView(message: sent)
@@ -42,25 +46,38 @@ import Testing
     let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: true)
     window.isReleasedWhenClosed = false
     window.contentView = host
+    window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+    window.orderFrontRegardless()
     defer { window.contentView = nil; window.close() }
 
     func players(in view: NSView) -> [AVPlayer] {
         if let player = (view as? AVPlayerView)?.player { return [player] }
         return view.subviews.flatMap { players(in: $0) }
     }
+    // Sent clips have a paused player. Published clips show a poster until Play.
+    try await waitUntil {
+        host.layoutSubtreeIfNeeded()
+        return players(in: host).first?.currentItem?.status == .readyToPlay
+            && element("Play scene.mp4", in: host) != nil
+    }
+    let sentPlayer = try #require(players(in: host).first)
+    #expect(players(in: host).count == 1 && sentPlayer.rate == 0)
+    #expect(!RangeMockURLProtocol.recorded(http.host).contains { $0.url?.path == "/api/library/files/52/download" && $0.httpMethod == "GET" })
+    let shown = try await mountedText(host)
+    #expect(shown.contains("Moonrise preview"), "The reply actually renders the pixels of the published image.")
+    try await press("Play scene.mp4", in: host)
     try await waitUntil {
         host.layoutSubtreeIfNeeded()
         let media = players(in: host)
         return media.count == 2 && media.allSatisfy { $0.currentItem?.status == .readyToPlay }
     }
-    let shown = try await mountedText(host)
-    #expect(shown.contains("Moonrise preview"), "The reply actually renders the pixels of the published image.")
-    for player in players(in: host) {
-        #expect(player.rate == 0)
-        player.play()
-        try await waitUntil { player.currentTime().seconds > 0 }
-        player.pause()
-    }
+    let published = try #require(players(in: host).first { $0 !== sentPlayer })
+    try await waitUntil { published.currentTime().seconds > 0 }
+    published.pause()
+    #expect(sentPlayer.rate == 0)
+    sentPlayer.play()
+    try await waitUntil { sentPlayer.currentTime().seconds > 0 }
+    sentPlayer.pause()
 }
 
 @Test func publishedMediaReopensFromDiskOnlyForTheOriginalWorkspaceAndAccount() async throws {

@@ -363,8 +363,14 @@ pub(crate) async fn stop_answered(w: &Workspace) {
     if !record::any(&w.history).unwrap_or(false) {
         return;
     }
+    let Ok(hello) = w.core.identify().await else {
+        return;
+    };
     let followups = crate::bots::helper_followups::pending(&w.history).unwrap_or_default();
-    let (Ok(hello), Ok(agents)) = (w.core.identify().await, w.core.agents().await) else {
+    let todos = w.history.db().ok()
+        .and_then(|db| crate::bots::todos::helper_todo_candidates(&db, &hello.core.id).ok())
+        .unwrap_or_default();
+    let Ok(agents) = w.core.agents().await else {
         return;
     };
     let answered = Policy::delays(w.history.file()).0;
@@ -386,7 +392,7 @@ pub(crate) async fn stop_answered(w: &Workspace) {
     if let Ok(db) = w.history.db() {
         let _ = crate::bots::todos::reconcile_gone_helpers(
             &db,
-            &hello.core.id,
+            todos,
             &agents,
             crate::history::now(),
         );
@@ -2428,7 +2434,7 @@ async fn start(
             && let Err(reason) = file.write()
         {
             file.remove();
-            if let Ok(db) = w.history.db() {
+            if !defer && let Ok(db) = w.history.db() {
                 let _ = crate::bots::helper_followups::cancel_for_launch(&db, record);
             }
             let _ = w.history.finish(record, DeliveryState::NotSent, Some(&reason), None);
@@ -2496,13 +2502,23 @@ async fn start(
                 Ok::<_, String>((terminal.address, undelivered))
             }
             Err(error) => {
+                // A lost receipt can leave a live helper. Keep its input, todo and saved
+                // step until the normal sweep observes a reply or the terminal closes.
+                if matches!(crate::delivery_failure(&error).0, DeliveryState::Unconfirmed) {
+                    let _ = crate::record_failure(&w.history, record, &error);
+                    return Err(explain(error));
+                }
                 if let Some(file) = &review_file {
                     file.remove();
+                }
+                // A deferred command already acknowledged the follow-up. Its caller
+                // cannot see this error, so let the sweep deliver the failure.
+                if !defer && let Ok(db) = w.history.db() {
+                    let _ = crate::bots::helper_followups::cancel_for_launch(&db, record);
                 }
                 let _ = crate::record_failure(&w.history, record, &error);
                 let why = explain(error);
                 if let Ok(db) = w.history.db() {
-                    let _ = crate::bots::helper_followups::cancel_for_launch(&db, record);
                     let _ = crate::bots::todos::on_helper_failed(
                         &db,
                         record,
@@ -2619,6 +2635,7 @@ pub(crate) async fn spawn_chained_reviews(w: &Workspace, core_id: &str, agents: 
                 crate::bots::helper_followups::fallback_chain_review_wakeup(
                     ctx,
                     chain.source_launch,
+                    None,
                     &why,
                 )
             })
@@ -2781,6 +2798,11 @@ async fn spawn_one_chained_review(
         .filter_map(Terminal::launch_key)
         .filter(|k| *k != source_key.as_str())
         .collect();
+    let journal = w
+        .history
+        .file()
+        .to_str()
+        .ok_or("The workspace data directory must have a UTF-8 path.")?;
     let admitted = stored(record::admit_with_options(
         &mut *stored(w.history.db())?,
         &policy,
@@ -2808,40 +2830,24 @@ async fn spawn_one_chained_review(
         terminal: terminal_name,
     } = admitted;
 
-    let wired = stored(w.history.db()).and_then(|db| {
+    // A restart must see either an unclaimed chain or its reviewer and saved step together.
+    let wired = crate::bots::write(&w.history, |ctx| {
+        if !crate::bots::helper_followups::mark_chain_review_running(
+            ctx.db, chain.source_launch, record, &review_name,
+        )? {
+            return Ok(false);
+        }
         crate::bots::helper_followups::insert_for_launch(
-            &db,
-            record,
-            record,
-            &chain.bot,
-            &chain.instruction,
-        )
-        .map_err(|_| STORAGE.to_owned())?;
-        let marked = crate::bots::helper_followups::mark_chain_review_running(
-            &db,
-            chain.source_launch,
-            record,
-            &review_name,
-        )
-        .map_err(|_| STORAGE.to_owned())?;
-        if !marked {
-            return Err("chained review state changed before launch".into());
-        }
-        Ok(())
+            ctx.db, record, record, &chain.bot, &chain.instruction,
+        )?;
+        Ok(true)
     });
-    if let Err(why) = wired {
-        if let Ok(db) = w.history.db() {
-            let _ = crate::bots::helper_followups::cancel_for_launch(&db, record);
-        }
-        let _ = w.history.finish(record, DeliveryState::NotSent, Some(&why), None);
-        return Err(why);
+    if !matches!(wired, Ok(true)) {
+        let why = if wired.is_err() { STORAGE } else { "chained review state changed before launch" };
+        let _ = w.history.finish(record, DeliveryState::NotSent, Some(why), None);
+        return Err(why.to_owned());
     }
 
-    let journal = w
-        .history
-        .file()
-        .to_str()
-        .ok_or("The workspace data directory must have a UTF-8 path.")?;
     let approval_socket = crate::approvals::socket_path(&w.history);
     let launched = w
         .core
@@ -2867,24 +2873,23 @@ async fn spawn_one_chained_review(
             },
         )
         .await;
-    match launched {
+    // Once claimed, only the follow-up sweep can post an outcome. Persist the receipt
+    // first so a racing sweep or a restart makes the same decision without replaying Core.
+    let saved = match launched {
         Ok(terminal) => {
             let (state, detail) = match &terminal.first_message {
                 Some(core::FirstMessage { sent: true, .. }) => (DeliveryState::Sent, None),
                 Some(first) => (DeliveryState::NotSent, first.reason.as_deref()),
                 None => (DeliveryState::Unconfirmed, None),
             };
-            let _ = w.history.finish(record, state, detail, Some(&terminal));
-            Ok(record)
+            w.history.finish(record, state, detail, Some(&terminal))
         }
-        Err(error) => {
-            let _ = crate::record_failure(&w.history, record, &error);
-            if let Ok(db) = w.history.db() {
-                let _ = crate::bots::helper_followups::cancel_for_launch(&db, record);
-            }
-            Err(explain(error))
-        }
+        Err(error) => crate::record_failure(&w.history, record, &error),
+    };
+    if let Err(error) = saved {
+        eprintln!("Could not save chained review launch {record}: {error:?}");
     }
+    Ok(record)
 }
 
 pub fn routes() -> Router<Workspace> {
@@ -3420,9 +3425,10 @@ mod tests {
             .unwrap();
             admitted
         };
+        let todos = crate::bots::todos::helper_todo_candidates(&history.db().unwrap(), "core").unwrap();
         let reconciled = crate::bots::todos::reconcile_gone_helpers(
             &history.db().unwrap(),
-            "core",
+            todos,
             &[],
             crate::history::now(),
         )
@@ -4547,6 +4553,11 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn disconnected_deferred_helper_keeps_saved_step_across_restart() {
+        check_review_fixture("claude", "haiku", None, None, None).await;
+    }
+
     async fn check_explicit_and_chained_review_selection(
         author_template: &str,
         author_model: &str,
@@ -4555,6 +4566,19 @@ mod tests {
         expected_template: &str,
         expected_model: &str,
     ) {
+        check_review_fixture(
+            author_template, author_model, bot_pin, server_pin, Some((expected_template, expected_model)),
+        ).await;
+    }
+
+    async fn check_review_fixture(
+        author_template: &str,
+        author_model: &str,
+        bot_pin: Option<&str>,
+        server_pin: Option<&str>,
+        expected: Option<(&str, &str)>,
+    ) {
+        let disconnect = expected.is_none();
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
         use tokio::{
@@ -4765,6 +4789,9 @@ mod tests {
                             }),
                             "terminal.run" => {
                                 launches.lock().unwrap().push(req["params"].clone());
+                                if disconnect {
+                                    return; // Core took the request but disconnected before its receipt.
+                                }
                                 serde_json::json!({
                                     "address": "t3",
                                     "created_ms": 99,
@@ -4802,6 +4829,51 @@ mod tests {
             browser_boxes: Default::default(),
             port: 0,
             token: "test-token".into(),
+        };
+
+        let Some((expected_template, expected_model)) = expected else {
+            let (_, deferred) = start(
+                &w, parent_key, ("medium", Some("audit".into()), "check docs".into(), None,
+                    None, Some("verify docs".into()), None), None, true, None,
+            ).await.unwrap();
+            let deferred = deferred.unwrap();
+            let record = deferred.record;
+            deferred.launch.await;
+            server.abort();
+            let key: String = history.db().unwrap().query_row(
+                "SELECT launch_key FROM journal WHERE id=?1 AND state='unconfirmed'",
+                [record], |r| r.get(0),
+            ).unwrap();
+            drop(w);
+            drop(history);
+            let history = crate::history::History::open_at(&scratch.path().join("workspace")).unwrap();
+            let terminal = serde_json::from_value(serde_json::json!({
+                "address":"t3", "created_ms":99, "state":"live", "labels":{"swarmhub.launch":key}
+            })).unwrap();
+            history.recover_launch("core", &terminal).unwrap();
+            use crate::bots::helper_followups::{check, pending};
+            let snapshot = pending(&history).unwrap();
+            assert_eq!(snapshot.len(), 1);
+            check(&history, "core", &[terminal], snapshot.clone()).unwrap();
+            assert_eq!(pending(&history).unwrap(), snapshot);
+            for _ in 0..2 {
+                assert!(crate::history::publish_reply(
+                    history.file(), &key, "Codex", "DOCS DONE", Some("event-1"),
+                ).unwrap());
+            }
+            let status: String = history.db().unwrap().query_row(
+                "SELECT status FROM bot_todos WHERE helper_launch=?1", [record], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(status, "done");
+            check(&history, "core", &[], snapshot.clone()).unwrap();
+            check(&history, "core", &[], snapshot).unwrap();
+            let (count, text): (i64, String) = history.db().unwrap().query_row(
+                "SELECT count(*),max(text) FROM bot_outbox WHERE bot=?1", [&bot.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(count, 1);
+            assert!(text.contains("verify docs") && text.contains("DOCS DONE"), "{text}");
+            return;
         };
 
         async fn explicit_selection(

@@ -23,7 +23,7 @@ struct PooledInfoPanel: View {
     private var store: AppStore { relay.store }
     private var selectedTab: AgentInfoTab {
         if let activeBox {
-            return store.visibleInfoTab(for: bot, requested: activeBox.infoTab)
+            return store.visibleInfoTab(for: bot, requested: activeBox.infoTabForRendering())
         }
         return store.visibleInfoTab(for: bot)
     }
@@ -68,7 +68,8 @@ struct PooledInfoPanel: View {
         case .overview: overview.id(bot.id)
         case .todos:
             let server = store.herdrServer(for: bot)
-            VStack(alignment: .leading, spacing: 14) {
+            // Keep the schedule panels below a long todo list out of the first switch layout.
+            LazyVStack(alignment: .leading, spacing: 14) {
                 BotTodosPanel(bot: bot).id(bot.id)
                 Divider()
                 ScheduleSections(bot: bot, server: server).id(server.id + bot.id.uuidString)

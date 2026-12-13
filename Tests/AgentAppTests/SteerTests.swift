@@ -235,8 +235,9 @@ import Testing
     #expect(store.defaults.object(forKey: HerdrBackend.botSteerKey(bot.id)) != nil)
     let question = "Which fixture folders?"
     let source = ChatMessage(role: .assistant, content: "```choices-multiple\n\(question)\n- A\n- B\n```")
-    bot.messages = [source]
     try await startSteerableTurn(store, backend, running: true)
+    // The question must follow "go", which would otherwise answer it in chat.
+    bot.messages.append(source)
     store.markAutoSwitch(bot)
     store.herdrTurnStatus(.blocked(program: "Codex"), for: bot)
     let block = try #require(ChatCardParser.parse(source.content).first)

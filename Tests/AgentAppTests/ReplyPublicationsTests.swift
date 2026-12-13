@@ -140,7 +140,7 @@ private func sessionJSON() -> [[String: Any]] {
 @MainActor @Test func aTeamHistoryReplyShowsTheFilesItsTurnPublished() async throws {
     let bot = Bot(name: "Sample", backend: .herdr)
     let name = HerdrBackend.agentName(botName: bot.name, botID: bot.id)
-    let renderer = ImageRenderer(content: Text("Sample Report").font(.title.bold()).foregroundStyle(.black).padding().background(.white))
+    let renderer = ImageRenderer(content: Text("Sample Report").font(.title.bold()).foregroundStyle(.black).frame(width: 240, height: 180).background(.white))
     let png = try #require(renderer.cgImage.flatMap { NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:]) })
     let http = MockHTTPProtocol.serve { request in
         switch request.url?.path {
@@ -178,7 +178,10 @@ private func sessionJSON() -> [[String: Any]] {
     #expect(URL(string: sampleRoot + "report-preview.html").flatMap { reply.publishedResults?.publication(forLink: $0) }?.id == 106)
     try await waitUntil {
         host.layoutSubtreeIfNeeded()
-        return MockHTTPProtocol.recorded(http.host).filter { $0.url?.path.hasSuffix("/download") == true }.count == 3
+        let downloads = MockHTTPProtocol.recorded(http.host).filter {
+            $0.httpMethod == "GET" && $0.url?.path.hasSuffix("/download") == true
+        }
+        return downloads.compactMap { $0.url?.path }.sorted() == [103, 104, 105].map { "/api/library/files/\($0)/download" }
     }
     let shown = try await mountedText(host)
     #expect(shown.contains("Sample Report"), "the published screenshots render inline")

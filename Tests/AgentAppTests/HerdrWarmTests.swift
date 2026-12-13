@@ -201,7 +201,7 @@ private final class WarmBridge: @unchecked Sendable {
     let instructions = "Be brief.\n\n" + HerdrBotMessage.note, once = [(marker: HerdrBotMessage.marker, note: HerdrBotMessage.note)]
     let heard = LockedTrace()
     let first = try await client.deliver("hi", name: "ada-abc123", template: nil, instructions: instructions, once: once, status: { heard.add($0.code) })
-    #expect(!first.launched && first.program == "Agent One" && first.after == 0 && bridge.launches.count == 1 && heard.read().isEmpty, "the message finds the agent running and ready")
+    #expect(!first.launched && first.program == "Agent One" && first.after == 0 && bridge.launches.count == 1 && heard.read() == [HerdrTurnStatus.connecting.code, HerdrTurnStatus.sending.code], "the message finds the agent running and ready")
     #expect(bridge.texts == [HerdrClient.firstTask("hi", instructions: instructions)] && bridge.texts[0].hasPrefix("Standing instructions for this whole conversation:\nBe brief.") && bridge.texts[0].hasSuffix("My first message:\nhi"))
     _ = try await client.deliver("more", name: "ada-abc123", template: nil, instructions: instructions, once: once)
     #expect(bridge.texts.last == "more", "the second message carries none of it")

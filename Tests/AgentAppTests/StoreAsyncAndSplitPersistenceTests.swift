@@ -23,6 +23,8 @@ import Testing
         let bot = Bot(name: "v0", backend: .herdr)
 
         writer.pause()
+        var paused = true
+        defer { if paused { writer.resume() } }
         bot.name = "v1"
         let snap1 = StoreSnapshot(StoreFile(bots: [bot], groups: []))
         bot.name = "v2"
@@ -31,14 +33,16 @@ import Testing
         let snap3 = StoreSnapshot(StoreFile(bots: [bot], groups: []))
 
         let t1 = Task { try await writer.writeAsync(snap1) }
+        // Task creation order does not determine the order in which the writer sees them.
+        try await waitUntil { writer.pendingWriteCount == 1 }
         let t2 = Task { try await writer.writeAsync(snap2) }
+        try await waitUntil { writer.pendingWriteCount == 2 }
         let t3 = Task { try await writer.writeAsync(snap3) }
-
-        // Give the tasks a moment to enqueue while the serial queue is paused, verifying MainActor is NOT blocked.
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitUntil { writer.pendingWriteCount == 3 }
         #expect(writer.writeCount == 0)
 
         writer.resume()
+        paused = false
         try await t1.value
         try await t2.value
         try await t3.value

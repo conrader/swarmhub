@@ -5,7 +5,7 @@ import Testing
 @testable import AgentApp
 
 /// Minimal HTTP/1.1 mock protocol supporting custom response headers (206 Partial Content, Content-Range, Accept-Ranges).
-private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
+final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
     struct Reply: Sendable {
         let status: Int
         let headers: [String: String]

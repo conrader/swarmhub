@@ -185,8 +185,9 @@ struct MessageRowView: View, @MainActor Equatable {
         let knownConversation: (any Conversation)? = mightHaveLiveUserStatus
             ? (actionTarget.flatMap { storeRef?.store.actionConversation($0)?.1 } ?? reviewBot)
             : nil
-        return HStack(alignment: .top, spacing: 0) {
-            if mine { Spacer(minLength: 110) }
+        // Reserve the opposite gutter directly. Negotiating with a Spacer makes
+        // HStack probe every rich-text row at both minimum and maximum widths.
+        return Group {
             VStack(alignment: mine ? .trailing : .leading, spacing: 8) {
                 let fallbackExcerpt = message.role == .assistant ? message.metadata[AppStore.herdrReplyToExcerptKey] : nil
                 if let quote = message.displayedChoiceQuote ?? repliedMessage.map(SidebarFragment.preview) ?? fallbackExcerpt {
@@ -214,7 +215,22 @@ struct MessageRowView: View, @MainActor Equatable {
                 if let automatic = ChoiceReply.automaticCaption(message) {
                     Label(automatic, systemImage: "clock.arrow.circlepath").font(.caption2).foregroundStyle(.secondary)
                 }
+                if let problem = message.metadata[AppStore.Submission.problem] {
+                    Text("Draft on this Mac · workspace acceptance unconfirmed. " + problem)
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Check or retry") { storeRef?.store.retrySubmission(message) }
+                    if message.metadata[AppStore.Submission.attempted] != nil {
+                        Text("This may already have run. Sending again could duplicate it.").font(.caption)
+                        Button("Stop checking and continue queue") { storeRef?.store.abandonSubmission(message) }
+                    }
+                }
                 if let delivery = HerdrMessageDelivery(message) {
+                    if delivery == .queued, message.metadata[AppStore.Submission.server] != nil {
+                        if let reason = message.metadata[AppStore.Submission.reason] {
+                            Text(reason).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Button("Cancel queued message") { storeRef?.store.cancelSubmission(message) }
+                    }
                     Text(delivery.queuedTranscriptLine ?? delivery.line).font(.caption2).foregroundStyle(.secondary)
                         .accessibilityIdentifier("chat.message.deliveryStatus")
                 }
@@ -317,8 +333,9 @@ struct MessageRowView: View, @MainActor Equatable {
                 if TurnStateFooter.isShown(for: message) { TurnStateFooter(message: message) }
                 if !showsHeading && offersActions && !showsQueue && !message.isHeldForBurst { actions }
             }
-            if !mine { Spacer(minLength: 30) }
-        }.padding(.horizontal, 28)
+        }.frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
+            .padding(mine ? .leading : .trailing, mine ? 110 : 30)
+            .padding(.horizontal, 28)
             .padding(.top, showsQueue ? 3 : mine ? 14 : 9)
             .padding(.bottom, showsQueue ? 3 : 8)
             .background {

@@ -115,11 +115,10 @@ private struct ChatModelButtonBody: View {
                 } else {
                     Text(reading?.headerModel ?? "Model settings")
                 }
-                if reading?.pendingTarget != nil {
-                    Circle()
-                        .fill(Color.accentColor)
-                        .frame(width: 5, height: 5)
-                        .accessibilityHidden(true)
+                if let target = reading?.pendingTarget {
+                    Text("→ \(target)")
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Next direct turn · \(target)")
                 } else if let percent = usage?.contextPercent {
                     Text("\(percent)%")
                         .font(.system(size: 10.5, weight: .medium).monospacedDigit())

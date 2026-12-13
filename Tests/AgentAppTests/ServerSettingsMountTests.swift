@@ -189,10 +189,10 @@ import Vision
         case "/api/alerts": (200, ["address": "https://alerts.example.test"])
         case "/api/workspace": (200, ["templates": [["name": "Fixture model"]], "agents": []] as [String: Any])
         case "/api/ais": (200, [
-            "can_add_ai": true,
+            "can_add_ai": true, "verified_install": true,
             "programs": [
                 ["id": "fixture", "name": "Fixture program", "installed": true, "template_written": false, "how": ""],
-                ["id": "missing", "name": "Missing program", "installed": false, "can_install": true, "how": "Install this program on Fixture."],
+                ["id": "missing", "name": "Missing program", "installed": false, "can_install": false, "how": "Install this program on Fixture."],
             ],
         ] as [String: Any])
         default: (404, [:] as [String: String])
@@ -208,7 +208,8 @@ import Vision
         let text = try await mountedText(host)
         #expect(text.contains("Alerts when SwarmHub is closed"))
         #expect(text.contains("All bots on Fixture"))
-        #expect(text.contains("AIs on Fixture") && text.contains("Fixture program") && text.contains("Scan again"))
+        // Vision can read a capital I as lowercase l and vary punctuation in the rendered labels.
+        #expect(text.contains(/A[Il]s on Fixture/) && text.contains("Fixture program") && text.contains("Scan again"))
         #expect(text.contains("Not installed") && text.contains("Install this program on Fixture."))
         #expect(text.contains("Check installation"))
     }
@@ -361,7 +362,7 @@ import Vision
             return text?.contains("Retry scan") == true && text?.contains("Preparing AI") == false
         }
         try clickMountedButton("Retry scan", in: host)
-        try await waitUntil { (try? await mountedText(host))?.contains("reported no supported AI programs") == true }
+        try await waitUntil { (try? await mountedText(host))?.contains(/reported no supported A[Il] programs/) == true }
         try clickMountedButton("Scan again", in: host)
         try await waitUntil {
             let text = try? await mountedText(host)
@@ -404,7 +405,7 @@ import Vision
         let text = try await mountedText(host)
         #expect(text.contains("Signed out"))
         #expect(text.contains("Sign In"))
-        #expect(text.contains("Signed in · Subscription · Max"))
+        #expect(text.contains(/Signed in [·•-] Subscription [·•-] Max/))
         try clickMountedButton("Sign In", in: host)
         try await waitUntil { fixture.paths.contains("/api/runtime-account/swarmhub-antigravity/sign-in") }
         try await waitUntil { (try? await mountedText(host))?.contains("fixture-sign-in-requested") == true }
@@ -432,7 +433,7 @@ import Vision
     try await withMountedBlock(HerdrServerAIsBlock(server: fixture.server), fixture: fixture, size: CGSize(width: 640, height: 500)) { host in
         try await waitUntil { (try? await mountedText(host))?.contains("Check installation") == true }
         try clickMountedButton("Check installation", in: host)
-        try await waitUntil { (try? await mountedText(host))?.contains("was not found on Fixture’s workspace PATH yet.") == true }
+        try await waitUntil { (try? await mountedText(host))?.contains(/was not found on Fixture[’']s workspace PATH yet\./) == true }
         try clickMountedButton("Check installation", in: host)
         try await waitUntil { (try? await mountedText(host))?.contains("OpenCode was detected on Fixture.") == true }
     }

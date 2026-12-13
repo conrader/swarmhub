@@ -272,6 +272,7 @@ extension AppStore {
                     chatChanged()
                 }
             case .accepted(let receipt):
+                assistant.metadata[Submission.journalCore] = receipt.core
                 assistant.metadata[TurnKey.deliveryRetryTarget] = nil
                 let acceptedConversation: any Conversation = group as (any Conversation)? ?? bot
                 if let user = trigger(of: assistant, in: acceptedConversation),

@@ -18,6 +18,8 @@ use serde_json::json;
 #[serde(deny_unknown_fields)]
 struct Open {
     control: bool,
+    #[serde(default)]
+    existing_only: bool,
 }
 
 pub(crate) fn routes() -> Router<Workspace> {
@@ -175,6 +177,7 @@ async fn status(State(w): State<Workspace>, Path(bot): Path<String>) -> Result<i
     let bot = known(&w, &bot)?;
     let runtime = settings(super::data(&w)).runtime.map(runtime_name);
     let mut answer = json!({"state":super::state(&w, &bot),"runtime":runtime});
+    if answer["state"] == "running" { answer["can_resume"] = json!(true); }
     // "Jarvis took the browser back.": the bot ended the person's take-over (`desktop::take_back`).
     if let Some(note) = desktop::note(&desktop::Screen::Box { bot }.key()) {
         answer["note"] = json!(note);
@@ -189,10 +192,12 @@ async fn ticket(
     Json(open): Json<Open>,
 ) -> Result<Response, ApiError> {
     let bot = known(&w, &bot)?;
-    if let Err(why) = super::prepare_screen(&w, &bot).await {
-        return Ok((StatusCode::CONFLICT, Json(json!({"error":why}))).into_response());
-    }
-    let path = desktop::issue(desktop::Target::Box { bot }, open.control)?;
+    let handback = desktop::handback_seq(&desktop::Screen::Box { bot: bot.clone() }.key());
+    let door = match super::prepare_screen(&w, &bot, open.existing_only).await {
+        Ok(door) => door,
+        Err(why) => return Ok((StatusCode::CONFLICT, Json(json!({"error":why}))).into_response()),
+    };
+    let path = desktop::issue(desktop::Target::Box { bot, door, handback }, open.control)?;
     Ok(Json(json!({"path":path})).into_response())
 }
 

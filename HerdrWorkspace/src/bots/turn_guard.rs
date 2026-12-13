@@ -1,9 +1,9 @@
 //! Harness-level main-turn auto-steer watchdog and marathon-turn guardrails.
 //!
 //! Tracks active bot main-chat working turns and emits rate-limited mid-turn steers when:
-//! 1. Any bot's main-chat turn hits the marathon ceiling (>=20 tool calls, >=220k context tokens,
+//! 1. Any bot's main-chat turn hits the marathon ceiling (>=28 tool calls, >=220k context tokens,
 //!    or >=12 consecutive pure-poll calls) — sends an urgent wrap-up steer without killing the
-//!    interactive session and records quiet `marathon_turn` telemetry in `bot_history`;
+//!    interactive session or posting in chat;
 //! 2. Any bot's main-chat turn hits the marathon soft threshold (>=8 tool calls, >=3 calls after 45 seconds,
 //!    >=180k context tokens, or >=6 consecutive pure-poll calls) — sends a soft nudge to wrap up & offload to a
 //!    `--worktree` helper;
@@ -32,9 +32,9 @@ const LARGE_WINDOW_SOFT_CONTEXT_TOKENS: i64 = 400_000;
 /// Soft consecutive pure-poll tool-call limit in a main-chat turn.
 pub(crate) const MAIN_SOFT_CONSECUTIVE_POLLS: u32 = 6;
 
-/// Ceiling main-chat turn tool-call limit before escalating with an urgent wrap-up steer + telemetry.
-pub(crate) const MAIN_CEILING_TOOL_CALLS: u32 = 20;
-/// Ceiling main-chat context threshold (tokens) before escalating with an urgent wrap-up steer + telemetry.
+/// Ceiling main-chat turn tool-call limit before escalating with an urgent wrap-up steer.
+pub(crate) const MAIN_CEILING_TOOL_CALLS: u32 = 28;
+/// Ceiling main-chat context threshold (tokens) before escalating with an urgent wrap-up steer.
 pub(crate) const MAIN_CEILING_CONTEXT_TOKENS: i64 = 220_000;
 /// Ceiling consecutive pure-poll tool-call limit in a main-chat turn.
 pub(crate) const MAIN_CEILING_CONSECUTIVE_POLLS: u32 = 12;
@@ -42,12 +42,9 @@ pub(crate) const MAIN_CEILING_CONSECUTIVE_POLLS: u32 = 12;
 /// Prefix shared by marathon-turn steers so Antigravity transcript inspection does not reset
 /// current-turn counters when a guardrail steer is injected mid-turn.
 pub(crate) const MARATHON_STEER_PREFIX: &str = "[From SwarmHub] Main-turn guardrail";
-/// `bot_history.code` recorded quietly when a main-chat turn hits the marathon ceiling.
-pub(crate) const MARATHON_NOTICE_CODE: &str = "marathon_turn";
-
 pub(crate) const HEAVY_INLINE_NUDGE: &str = "[From SwarmHub] Your main session has been running inline tools for over 45s with no active helper. Offload heavy or multi-step work via `swarmhub-herdr helper start --difficulty easy|medium|hard --worktree --after \"NEXT STEP\" \"TASK\"` (or MCP `helper_start` with `after`), then finish this turn so main chat stays responsive.";
 
-pub(crate) const PERSON_WAITING_NUDGE: &str = "[From SwarmHub] A message from the person is waiting while this background turn runs (>15s). Offload remaining work via `helper start --after \"NEXT STEP\"` (or save state) and finish this turn promptly so the person gets an answer.";
+pub(crate) const PERSON_WAITING_NUDGE: &str = "[From SwarmHub] A message from the person is waiting while this background turn runs (>15s). Save state and finish this turn promptly so the person gets an answer.";
 
 pub(crate) const HUMAN_PREEMPT_HELPER_STEER: &str = "[From SwarmHub] URGENT — A human message just arrived while you are handling a background helper wakeup. Pause and wrap up this background housekeeping immediately and finish this turn now so the human's message can be delivered and answered directly. Nothing is lost: the helper result stays readable via `swarmhub-herdr helper read`.";
 
@@ -178,7 +175,7 @@ fn format_marathon_soft_nudge(reasons: &str) -> String {
 
 fn format_marathon_ceiling_nudge(reasons: &str) -> String {
     format!(
-        "{MARATHON_STEER_PREFIX} ceiling reached: {reasons}. Stop starting new tool calls now, save or commit any progress, offload remaining steps via `swarmhub-herdr helper start --worktree --after \"NEXT STEP\" \"TASK\"`, and send your concise answer immediately so this session can rotate cleanly."
+        "{MARATHON_STEER_PREFIX} ceiling reached: {reasons}. Stop starting new tool calls now, save or commit any progress, and send your concise answer immediately so this session can rotate cleanly."
     )
 }
 
@@ -199,10 +196,8 @@ pub(crate) fn is_heavy_inline_tool(label: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Observation {
     pub bot_id: String,
-    pub bot_name: String,
     pub is_main_bot: bool,
     pub launch_key: String,
-    pub launch_id: Option<i64>,
     /// Stable identifier for the current turn (for example, the latest journal task ID).
     pub turn_id: i64,
     /// Epoch milliseconds when this turn began (if `<= 0`, falls back to the tick's `now_ms`).
@@ -219,6 +214,11 @@ pub(crate) struct Observation {
     pub person_waiting: bool,
     /// Number of active (live or pending) helpers owned by this launch.
     pub active_helpers: usize,
+    /// Includes helpers that already finished between watchdog ticks.
+    pub delegated: bool,
+    pub helpers_enabled: bool,
+    /// Antigravity has its own transcript. Other providers use live tool hooks.
+    pub transcript_running: Option<bool>,
     /// Current-turn tool calls observed from the provider's transcript (e.g. Antigravity), if any.
     pub turn_tool_calls: u32,
     /// Latest context size in tokens (max of current turn transcript and `session_usage`).
@@ -228,6 +228,27 @@ pub(crate) struct Observation {
     pub active_native_children: bool,
     /// Trailing consecutive pure-poll tool calls in the current turn.
     pub consecutive_polls: u32,
+}
+
+impl Observation {
+    fn context_thresholds(&self) -> (i64, i64) {
+        if self.large_window {
+            (LARGE_WINDOW_SOFT_CONTEXT_TOKENS, LARGE_WINDOW_CONTEXT_TOKENS)
+        } else {
+            (MAIN_SOFT_CONTEXT_TOKENS, MAIN_CEILING_CONTEXT_TOKENS)
+        }
+    }
+
+    fn tool_running(&self, drafts: &Drafts) -> bool {
+        self.transcript_running.unwrap_or_else(|| {
+            drafts.helper_activity(&self.launch_key, self.started_ms)
+                .ok().flatten().is_some_and(|activity| activity.running)
+        })
+    }
+
+    fn can_offload(&self) -> bool {
+        self.helpers_enabled && !self.delegated && self.active_helpers == 0 && !self.active_native_children
+    }
 }
 
 /// Why the watchdog decided to steer a bot's active main-chat turn.
@@ -240,17 +261,32 @@ pub(crate) enum NudgeReason {
     MarathonCeiling,
 }
 
-/// A rate-limited mid-turn steer emitted by `TurnGuard::tick`.
+/// A rate-limited mid-turn steer proposed by `TurnGuard::candidates`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Steer {
     pub bot_id: String,
-    pub bot_name: String,
     pub launch_key: String,
     pub turn_id: i64,
-    pub journal_id: Option<i64>,
+    pub started_ms: i64,
     pub reason: NudgeReason,
     pub reasons_summary: Option<String>,
     pub message: String,
+}
+
+impl Steer {
+    fn still_applicable(&self, obs: &Observation, drafts: &Drafts) -> bool {
+        obs.working && obs.launch_key == self.launch_key && obs.turn_id == self.turn_id
+            && obs.started_ms == self.started_ms
+            && match self.reason {
+                NudgeReason::BackgroundPersonWaiting | NudgeReason::HumanPreemptBackground => {
+                    obs.background_outbox && obs.person_waiting
+                }
+                NudgeReason::MarathonCeiling => obs.tool_running(drafts),
+                NudgeReason::HeavyInlineTools | NudgeReason::MarathonSoftWarn => {
+                    obs.tool_running(drafts) && obs.can_offload()
+                }
+            }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -335,12 +371,12 @@ impl TurnGuard {
     /// Evaluates active bot turns against marathon thresholds (tool calls, context tokens,
     /// consecutive polls), `drafts.helper_activity`, and turn age, returning any newly triggered
     /// steers (at most one steer per tick per bot, rate-limited per tier per turn).
-    pub(crate) fn tick(
+    fn candidates<'a>(
         &mut self,
-        observations: &[Observation],
+        observations: &'a [Observation],
         drafts: &Drafts,
         now_ms: i64,
-    ) -> Vec<Steer> {
+    ) -> Vec<(&'a Observation, Steer)> {
         let seen_bots: HashSet<&str> = observations
             .iter()
             .filter(|obs| obs.working)
@@ -378,7 +414,10 @@ impl TurnGuard {
                 .turns
                 .entry(obs.bot_id.clone())
                 .or_insert_with(new_turn);
-            if entry.launch_key != obs.launch_key || entry.turn_id != obs.turn_id {
+            if entry.launch_key != obs.launch_key
+                || entry.turn_id != obs.turn_id
+                || (obs.started_ms > 0 && entry.first_seen_ms != started)
+            {
                 *entry = new_turn();
             }
 
@@ -388,8 +427,12 @@ impl TurnGuard {
             let draft_turn_calls = total_tools
                 .saturating_sub(entry.baseline_tool_calls)
                 .min(u32::MAX as u64) as u32;
-            let turn_tool_calls = obs.turn_tool_calls.max(draft_turn_calls);
-            let journal_id = (obs.turn_id > 0).then_some(obs.turn_id).or(obs.launch_id);
+            let turn_tool_calls = if obs.transcript_running.is_some() {
+                obs.turn_tool_calls
+            } else {
+                draft_turn_calls
+            };
+            let started_ms = obs.started_ms;
 
             if obs.turn_kind.is_background_outbox()
                 && obs.person_waiting
@@ -397,32 +440,46 @@ impl TurnGuard {
                 && !entry.background_preempted
             {
                 if let Some(message) = preemption_steer_message(obs.turn_kind) {
-                    entry.background_preempted = true;
-                    entry.inline_or_waiting_nudged = true;
-                    steers.push(Steer {
+                    steers.push((obs, Steer {
                         bot_id: obs.bot_id.clone(),
-                        bot_name: obs.bot_name.clone(),
                         launch_key: obs.launch_key.clone(),
                         turn_id: obs.turn_id,
-                        journal_id,
+                        started_ms,
                         reason: NudgeReason::HumanPreemptBackground,
                         reasons_summary: None,
                         message: message.to_owned(),
-                    });
+                    }));
                     continue;
                 }
             }
 
-            let (context_soft, context_ceiling) = if obs.large_window {
-                (LARGE_WINDOW_SOFT_CONTEXT_TOKENS, LARGE_WINDOW_CONTEXT_TOKENS)
-            } else {
-                (MAIN_SOFT_CONTEXT_TOKENS, MAIN_CEILING_CONTEXT_TOKENS)
-            };
+            let age_ms = now_ms.saturating_sub(entry.first_seen_ms);
+            if obs.is_main_bot && !entry.inline_or_waiting_nudged && obs.background_outbox
+                && obs.person_waiting
+                && age_ms >= BACKGROUND_PERSON_WAITING_MS
+            {
+                steers.push((obs, Steer {
+                    bot_id: obs.bot_id.clone(),
+                    launch_key: obs.launch_key.clone(),
+                    turn_id: obs.turn_id,
+                    started_ms,
+                    reason: NudgeReason::BackgroundPersonWaiting,
+                    reasons_summary: None,
+                    message: PERSON_WAITING_NUDGE.to_owned(),
+                }));
+                continue;
+            }
+            // Human preemption above is independent of tool use. Never wake a bot
+            // just because its last completed tool or session usage crossed a threshold.
+            if !obs.tool_running(drafts) {
+                continue;
+            }
+
+            let (context_soft, context_ceiling) = obs.context_thresholds();
             let context_only_ceiling = obs.context_tokens >= context_ceiling
                 && turn_tool_calls < MAIN_CEILING_TOOL_CALLS
                 && obs.consecutive_polls < MAIN_CEILING_CONSECUTIVE_POLLS;
-            let suppress_context = obs.large_window
-                && context_only_ceiling
+            let suppress_context = context_only_ceiling
                 && (obs.active_helpers > 0
                     || obs.active_native_children
                     || self.context_ceiling_launches.get(&obs.bot_id) == Some(&obs.launch_key));
@@ -438,26 +495,24 @@ impl TurnGuard {
                 );
                 if !reasons.is_empty() {
                     let summary = reasons.join(", ");
-                    if obs.large_window && context_tokens >= context_ceiling {
-                        self.context_ceiling_launches
-                            .insert(obs.bot_id.clone(), obs.launch_key.clone());
-                    }
-                    entry.marathon_ceiling_hit = true;
-                    entry.marathon_soft_warned = true;
-                    steers.push(Steer {
+                    steers.push((obs, Steer {
                         bot_id: obs.bot_id.clone(),
-                        bot_name: obs.bot_name.clone(),
                         launch_key: obs.launch_key.clone(),
                         turn_id: obs.turn_id,
-                        journal_id,
+                        started_ms,
                         reason: NudgeReason::MarathonCeiling,
                         message: format_marathon_ceiling_nudge(&summary),
                         reasons_summary: Some(summary),
-                    });
+                    }));
                     continue;
                 }
             }
 
+            // Hard runaway protection only asks the bot to stop. Soft nudges
+            // request delegation, so skip them once work has been handed off.
+            if !obs.can_offload() {
+                continue;
+            }
             if !entry.marathon_soft_warned {
                 let mut reasons = soft_reasons(
                     turn_tool_calls,
@@ -466,22 +521,20 @@ impl TurnGuard {
                     context_soft,
                     context_ceiling,
                 );
-                if turn_tool_calls >= 3 && now_ms.saturating_sub(entry.first_seen_ms) >= 45_000 {
+                if turn_tool_calls >= 3 && age_ms >= HEAVY_INLINE_MS {
                     reasons.push(format!("{turn_tool_calls} tool calls after 45 seconds"));
                 }
                 if !reasons.is_empty() {
                     let summary = reasons.join(", ");
-                    entry.marathon_soft_warned = true;
-                    steers.push(Steer {
+                    steers.push((obs, Steer {
                         bot_id: obs.bot_id.clone(),
-                        bot_name: obs.bot_name.clone(),
                         launch_key: obs.launch_key.clone(),
                         turn_id: obs.turn_id,
-                        journal_id,
+                        started_ms,
                         reason: NudgeReason::MarathonSoftWarn,
                         message: format_marathon_soft_nudge(&summary),
                         reasons_summary: Some(summary),
-                    });
+                    }));
                     continue;
                 }
             }
@@ -489,50 +542,65 @@ impl TurnGuard {
             if !obs.is_main_bot || entry.inline_or_waiting_nudged {
                 continue;
             }
-            let age_ms = now_ms.saturating_sub(entry.first_seen_ms);
-            if obs.background_outbox
-                && obs.person_waiting
-                && age_ms >= BACKGROUND_PERSON_WAITING_MS
-            {
-                entry.inline_or_waiting_nudged = true;
-                steers.push(Steer {
-                    bot_id: obs.bot_id.clone(),
-                    bot_name: obs.bot_name.clone(),
-                    launch_key: obs.launch_key.clone(),
-                    turn_id: obs.turn_id,
-                    journal_id,
-                    reason: NudgeReason::BackgroundPersonWaiting,
-                    reasons_summary: None,
-                    message: PERSON_WAITING_NUDGE.to_owned(),
-                });
-                continue;
-            }
-            if !entry.marathon_soft_warned
-                && !entry.marathon_ceiling_hit
-                && obs.active_helpers == 0
-                && age_ms >= HEAVY_INLINE_MS
+            if !entry.marathon_soft_warned && age_ms >= HEAVY_INLINE_MS
             {
                 let heavy = drafts
                     .helper_activity(&obs.launch_key, entry.first_seen_ms)
                     .ok()
                     .flatten()
-                    .is_some_and(|activity| is_heavy_inline_tool(&activity.label));
+                    .is_some_and(|activity| activity.running && is_heavy_inline_tool(&activity.label));
                 if heavy {
-                    entry.inline_or_waiting_nudged = true;
-                    steers.push(Steer {
+                    steers.push((obs, Steer {
                         bot_id: obs.bot_id.clone(),
-                        bot_name: obs.bot_name.clone(),
                         launch_key: obs.launch_key.clone(),
                         turn_id: obs.turn_id,
-                        journal_id,
+                        started_ms,
                         reason: NudgeReason::HeavyInlineTools,
                         reasons_summary: None,
                         message: HEAVY_INLINE_NUDGE.to_owned(),
-                    });
+                    }));
                 }
             }
         }
         steers
+    }
+
+    // A skipped or rejected send must leave both turn and launch limits available.
+    fn delivered(&mut self, obs: &Observation, reason: NudgeReason) {
+        let entry = self.turns.get_mut(&obs.bot_id).expect("tracked candidate");
+        match reason {
+            NudgeReason::HumanPreemptBackground => {
+                entry.background_preempted = true;
+                entry.inline_or_waiting_nudged = true;
+            }
+            NudgeReason::BackgroundPersonWaiting => entry.inline_or_waiting_nudged = true,
+            NudgeReason::HeavyInlineTools => {
+                entry.inline_or_waiting_nudged = true;
+                entry.marathon_soft_warned = true;
+            }
+            NudgeReason::MarathonSoftWarn => entry.marathon_soft_warned = true,
+            NudgeReason::MarathonCeiling => {
+                entry.marathon_ceiling_hit = true;
+                entry.marathon_soft_warned = true;
+                let (_, context_ceiling) = obs.context_thresholds();
+                if obs.context_tokens >= context_ceiling {
+                    self.context_ceiling_launches
+                        .insert(obs.bot_id.clone(), obs.launch_key.clone());
+                }
+            }
+        }
+    }
+
+    /// Simulate a tick with successful delivery of every candidate.
+    #[cfg(test)]
+    fn tick(&mut self, observations: &[Observation], drafts: &Drafts, now_ms: i64) -> Vec<Steer> {
+        self.candidates(observations, drafts, now_ms)
+            .into_iter()
+            .map(|(obs, steer)| {
+                self.delivered(obs, steer.reason);
+                steer
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -555,6 +623,12 @@ fn observe_bots(
     person_waiting_bots: &HashSet<String>,
     home: Option<&Path>,
 ) -> rusqlite::Result<Vec<Observation>> {
+    use crate::helpers::policy::{Policy, Unusable};
+    let helpers_enabled = match db.path().map(|path| Policy::load(Path::new(path))) {
+        Some(Ok(policy)) => policy.max_running > 0,
+        Some(Err(Unusable::Invalid)) => false,
+        _ => true, // Missing policy uses the on-demand default.
+    };
     let live_keys: HashSet<&str> = agents
         .iter()
         .filter(|agent| agent.state == "live")
@@ -572,6 +646,7 @@ fn observe_bots(
                      THEN json_extract(j.session_usage, '$.window_tokens') END,
                 CASE WHEN json_type(CASE WHEN json_valid(j.session_usage) THEN j.session_usage END, '$.model') = 'text'
                      THEN json_extract(j.session_usage, '$.model') END,
+                j.codex_session_model,
                 EXISTS(SELECT 1 FROM native_children n WHERE n.launch=j.id
                        AND json_extract(n.summary,'$.state') IN ('working','running','blocked','starting'))
          FROM journal j
@@ -579,7 +654,7 @@ fn observe_bots(
          WHERE j.launch_key=?1 AND j.core_id=?2",
     )?;
     let mut helpers_stmt = db.prepare_cached(
-        "SELECT j.launch_key, j.state FROM helpers h JOIN journal j ON j.id=h.launch WHERE h.parent_key=?1",
+        "SELECT j.launch_key, j.state, j.at_ms FROM helpers h JOIN journal j ON j.id=h.launch WHERE h.parent_key=?1",
     )?;
 
     let mut out = Vec::new();
@@ -608,7 +683,8 @@ fn observe_bots(
                     row.get::<_, Option<i64>>(4)?,
                     row.get::<_, Option<i64>>(5)?,
                     row.get::<_, Option<String>>(6)?,
-                    row.get::<_, bool>(7)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, bool>(8)?,
                 ))
             })
             .optional()?;
@@ -619,18 +695,20 @@ fn observe_bots(
             session_usage_ctx,
             window,
             model,
+            codex_session_model,
             active_native_children,
         ) = match launch_row {
             Some((_, true, ..)) => continue,
-            Some((id, false, agy, conv, ctx, window, model, children)) => {
-                (Some(id), agy, conv, ctx, window, model, children)
+            Some((id, false, agy, conv, ctx, window, model, codex_model, children)) => {
+                (Some(id), agy, conv, ctx, window, model, codex_model, children)
             }
-            None => (None, false, None, None, None, None, false),
+            None => (None, false, None, None, None, None, None, false),
         };
         let large_window = is_large_window(
             window,
             terminal.template.as_deref().unwrap_or(&bot.template),
             model.as_deref(),
+            codex_session_model.as_deref(),
         );
         let working = terminal
             .status
@@ -644,15 +722,36 @@ fn observe_bots(
             terminal.created_ms,
             Some(launch_key),
         )?;
+        // A queued task can predate the previous answer. Use dispatch time, not
+        // enqueue time, for both tool attribution and elapsed time.
+        let (started_ms, after_step): (i64, Option<i64>) = db.query_row(
+            "SELECT coalesce(d.dispatched_ms, a.dispatched_ms, w.first_task_ms, t.at_ms),
+                    CASE WHEN d.conversation=?3 THEN d.after_step END
+             FROM journal t
+             LEFT JOIN session_active_task a ON a.launch_key=?1 AND a.task_id=t.id
+             LEFT JOIN warm_launches w ON w.launch=t.id
+             LEFT JOIN antigravity_dispatches d ON d.task=t.id AND d.launch=?1
+             WHERE t.id=?2",
+            params![launch_key, turn_id, conversation_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?.unwrap_or((started_ms, None));
+        let working = working && turn_id > 0 && started_ms > 0 && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply'
+                 AND detail IS NOT 'fast_desk' AND id>?2 AND (at_ms>?3 OR reply_to_id=?2))",
+            params![launch_key, turn_id, started_ms],
+            |r| r.get::<_, bool>(0),
+        )?;
         let background_outbox = turn_kind.is_background_outbox();
         let already_preempted = is_turn_already_preempted(db, turn_id);
 
         let helper_rows = helpers_stmt.query_map([launch_key], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
         })?;
         let mut active_helpers = 0usize;
+        let mut delegated = false;
         for row in helper_rows {
-            let (helper_key, state) = row?;
+            let (helper_key, state, at_ms) = row?;
+            delegated |= at_ms >= started_ms && state != "not_sent";
             if state == "pending" || live_keys.contains(helper_key.as_str()) {
                 active_helpers += 1;
             }
@@ -667,6 +766,7 @@ fn observe_bots(
                 .template
                 .as_deref()
                 .is_some_and(|t| t.to_ascii_lowercase().contains("antigravity"));
+        let mut transcript_running = is_antigravity.then_some(false);
         let (turn_tool_calls, context_tokens, consecutive_polls) = if working {
             let metrics = if is_antigravity {
                 match (home, conversation_id.as_deref()) {
@@ -682,8 +782,21 @@ fn observe_bots(
             } else {
                 None
             };
-            match metrics {
-                Some(m) => (m.tool_calls, m.context_tokens, m.consecutive_polls),
+            // The transcript can still end in the previous turn while a new
+            // dispatch is being accepted. Prefer its exact pre-send step boundary.
+            match metrics.filter(|m| match after_step {
+                Some(step) => m.input_index.is_some_and(|index| index > step),
+                // The first input has no preceding step. Provider timestamps
+                // have second precision, so allow rounding on a fresh launch.
+                None if launch_id == Some(turn_id) => m.input_ms
+                    .is_some_and(|at| at >= started_ms - 999),
+                // Follow-ups without a step boundary can also be rounded to seconds.
+                None => m.input_ms.is_some_and(|at| at >= started_ms - started_ms % 1000),
+            }) {
+                Some(m) => {
+                    transcript_running = Some(m.tool_running);
+                    (m.tool_calls, m.context_tokens, m.consecutive_polls)
+                }
                 None => (0, session_usage_ctx.unwrap_or(0).max(0), 0),
             }
         } else {
@@ -692,10 +805,8 @@ fn observe_bots(
 
         out.push(Observation {
             bot_id: bot.id.clone(),
-            bot_name: bot.name.clone(),
             is_main_bot: bot.main,
             launch_key: launch_key.to_owned(),
-            launch_id,
             turn_id,
             started_ms,
             working,
@@ -704,6 +815,9 @@ fn observe_bots(
             already_preempted,
             person_waiting: person_waiting_bots.contains(&bot.id),
             active_helpers,
+            delegated,
+            helpers_enabled,
+            transcript_running,
             turn_tool_calls,
             context_tokens,
             large_window,
@@ -741,49 +855,6 @@ pub(crate) fn observe_main_bot(
     Ok(rows.pop())
 }
 
-/// Records a quiet, deduplicated `bot_history` telemetry notice when a main-chat turn hits the
-/// marathon ceiling. Returns `true` if a new notice row was inserted.
-pub(crate) fn record_marathon_ceiling_notice(
-    history: &History,
-    steer: &Steer,
-) -> Result<bool, crate::StoreError> {
-    let name = super::notes::line(&steer.bot_name);
-    let summary = steer
-        .reasons_summary
-        .as_deref()
-        .unwrap_or("turn ceiling reached");
-    let text = format!(
-        "Main-turn guardrail ceiling reached ({summary}); asked {name} to wrap up and offload remaining work to a helper."
-    );
-    super::write(history, |ctx| {
-        let already_recorded: bool = match steer.journal_id {
-            Some(jid) => ctx.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM bot_history WHERE bot=?1 AND code=?2 AND journal=?3)",
-                params![steer.bot_id, MARATHON_NOTICE_CODE, jid],
-                |row| row.get(0),
-            )?,
-            None => false,
-        };
-        if already_recorded {
-            return Ok(false);
-        }
-        super::rules::entry(
-            ctx,
-            &steer.bot_id,
-            "notice",
-            &text,
-            super::rules::About {
-                code: Some(MARATHON_NOTICE_CODE),
-                journal: steer.journal_id,
-                ..Default::default()
-            },
-            false,
-            false,
-        )?;
-        Ok(true)
-    })
-}
-
 /// Runs one watchdog tick for all live bot main-chat sessions and sends any triggered mid-turn
 /// steer via `core.send_if_working`.
 pub(crate) async fn tick_and_steer(
@@ -804,7 +875,7 @@ pub(crate) async fn tick_and_steer(
         .unwrap_or_default();
     let mut agy_preemptions = HashSet::new();
     for obs in &observations {
-        if obs.person_waiting
+        if obs.working && obs.person_waiting
             && obs.turn_kind.is_background_outbox()
             && let Some(agent) = agents.iter().find(|agent| {
                 agent.launch_key() == Some(obs.launch_key.as_str())
@@ -815,25 +886,45 @@ pub(crate) async fn tick_and_steer(
             preempt_antigravity_background_turn(w, core_id, &obs.bot_id, agent).await;
         }
     }
-    let mut steers = guard.tick(&observations, &w.drafts, crate::history::now());
-    steers.retain(|steer| !agy_preemptions.contains(steer.launch_key.as_str()));
-    for steer in &steers {
+    let mut steers = Vec::new();
+    for (obs, steer) in guard.candidates(&observations, &w.drafts, crate::history::now()) {
+        if agy_preemptions.contains(steer.launch_key.as_str()) {
+            continue;
+        }
         if let Some(terminal) = agents
             .iter()
             .find(|agent| agent.state == "live" && agent.launch_key() == Some(steer.launch_key.as_str()))
         {
             if steer.reason == NudgeReason::HumanPreemptBackground {
-                let _ = preempt_background_turn(w, core_id, terminal, Some(steer.turn_id)).await;
+                if preempt_background_turn(w, core_id, terminal, Some(steer.turn_id)).await {
+                    guard.delivered(obs, steer.reason);
+                    steers.push(steer);
+                }
                 continue;
             }
-            if w.core
-                .send_if_working(terminal, &steer.message)
-                .await
-                .is_ok()
+            // Serialise with dispatch, then re-read Core and the journal. A quick
+            // reply or a new turn may have landed while handling another bot.
+            let _gate = crate::task_turn(w, &terminal.address, terminal.created_ms).await;
+            let Ok(live) = w.core.agents().await else { continue };
+            let Some(current) = live.iter().find(|agent| {
+                agent.address == terminal.address && agent.created_ms == terminal.created_ms
+                    && agent.launch_key() == terminal.launch_key() && agent.turn() == terminal.turn()
+            }) else { continue };
+            if !super::desk::effectively_working(w, current).await {
+                continue;
+            }
+            let fresh = w.history.db().ok().and_then(|db| {
+                let bot = super::one(&db, &steer.bot_id).ok()??;
+                observe_bots(&db, core_id, &[bot], &live, person_waiting_bots, home.as_deref())
+                    .ok()?.pop()
+            });
+            // Internal only. Even a read, non-notifying bot_history notice appears in chat.
+            if fresh.is_some_and(|current_obs| steer.still_applicable(&current_obs, &w.drafts))
+                && w.core.send_if_working(current, &steer.message).await
+                    .is_ok_and(|sent| sent.delivery.started != Some(false))
             {
-                if steer.reason == NudgeReason::MarathonCeiling {
-                    let _ = record_marathon_ceiling_notice(&w.history, steer);
-                }
+                guard.delivered(obs, steer.reason);
+                steers.push(steer);
             }
         }
     }
@@ -1044,7 +1135,9 @@ async fn preempt_background_turn(
     let Some(message) = preemption_steer_message(turn_kind) else {
         return false;
     };
-    if w.core.send_if_working(agent, message).await.is_ok() {
+    if w.core.send_if_working(agent, message).await
+        .is_ok_and(|sent| sent.delivery.started != Some(false))
+    {
         if let Ok(db) = w.history.db() {
             mark_turn_preempted(&db, turn_id);
         }
@@ -1078,10 +1171,8 @@ mod tests {
     fn base_obs(started_ms: i64) -> Observation {
         Observation {
             bot_id: "main-bot".into(),
-            bot_name: "Jarvis".into(),
             is_main_bot: true,
             launch_key: MAIN_KEY.into(),
-            launch_id: Some(1),
             turn_id: 10,
             started_ms,
             working: true,
@@ -1090,6 +1181,9 @@ mod tests {
             already_preempted: false,
             person_waiting: false,
             active_helpers: 0,
+            delegated: false,
+            helpers_enabled: true,
+            transcript_running: Some(true),
             turn_tool_calls: 0,
             context_tokens: 0,
             large_window: false,
@@ -1175,6 +1269,26 @@ mod tests {
     }
 
     #[test]
+    fn waiting_person_still_needs_a_steer_without_tools_or_offload_capacity() {
+        let drafts = Drafts::default();
+        let mut bg = base_obs(1000);
+        bg.turn_kind = ActiveTurnKind::Checkin;
+        bg.already_preempted = true;
+        bg.background_outbox = true;
+        bg.person_waiting = true;
+        bg.transcript_running = Some(false);
+        bg.helpers_enabled = false;
+        let steers = TurnGuard::new().tick(&[bg.clone()], &drafts, 16_000);
+        assert_eq!(steers[0].reason, NudgeReason::BackgroundPersonWaiting);
+        assert!(steers[0].still_applicable(&bg, &drafts));
+        bg.person_waiting = false;
+        assert!(!steers[0].still_applicable(&bg, &drafts));
+        bg.person_waiting = true;
+        bg.background_outbox = false;
+        assert!(!steers[0].still_applicable(&bg, &drafts));
+    }
+
+    #[test]
     fn person_waiting_nudge_requires_both_background_outbox_and_person_waiting() {
         let mut guard = TurnGuard::new();
         let drafts = Drafts::default();
@@ -1218,7 +1332,6 @@ mod tests {
         // Specialist bot (Infra): just below every soft threshold -> no steer.
         let mut specialist = base_obs(now);
         specialist.bot_id = "infra-bot".into();
-        specialist.bot_name = "Infra".into();
         specialist.is_main_bot = false;
         specialist.turn_tool_calls = MAIN_SOFT_TOOL_CALLS - 1;
         specialist.context_tokens = MAIN_SOFT_CONTEXT_TOKENS - 1;
@@ -1254,7 +1367,7 @@ mod tests {
         assert_eq!(ceiling.len(), 1);
         assert_eq!(ceiling[0].reason, NudgeReason::MarathonCeiling);
         assert!(ceiling[0].message.starts_with(MARATHON_STEER_PREFIX));
-        assert!(ceiling[0].message.contains("20/20 tool calls in this turn"));
+        assert!(ceiling[0].message.contains("28/28 tool calls in this turn"));
         assert!(ceiling[0].message.contains("220k/220k context tokens"));
         assert!(ceiling[0].message.contains("12/12 consecutive poll calls"));
 
@@ -1312,6 +1425,65 @@ mod tests {
     }
 
     #[test]
+    fn astra_guard_uses_only_confirmed_expanded_codex_windows() {
+        let (_dir, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let key = crate::bots::testing::session(&history, "Jarvis", "t1");
+        let main = crate::bots::testing::bot(&history, "Jarvis");
+        let db = history.db().unwrap();
+        let terminal: Terminal = serde_json::from_value(json!({
+            "address": "t1", "created_ms": 42, "name": main.agent_name,
+            "state": "live", "template": "swarmhub-codex",
+            "status": {"state": "working", "msg": "running"},
+            "labels": {"swarmhub.launch": key}
+        })).unwrap();
+        for (window, model, expected) in [
+            (None, Some("gpt-6.3-astra"), false),
+            (Some(258_400), Some("gpt-6.3-astra"), false),
+            (Some(828_399), Some("gpt-6.3-astra"), false),
+            (Some(828_400), None, false),
+            (Some(828_400), Some("other"), false),
+            (Some(828_400), Some("gpt-6.3-astra"), true),
+            (Some(872_000), Some("gpt-6.3-astra"), true),
+        ] {
+            let usage = json!({"window_tokens": window, "context_tokens": 222_000});
+            db.execute("UPDATE journal SET session_usage=?1, codex_session_model=?2 WHERE launch_key=?3",
+                params![usage.to_string(), model, key]).unwrap();
+            let obs = observe_main_bot(&db, "core", std::slice::from_ref(&terminal), &HashSet::new())
+                .unwrap().unwrap();
+            assert_eq!(obs.large_window, expected, "window={window:?}, model={model:?}");
+            assert_eq!(obs.context_thresholds(), if expected { (400_000, 500_000) } else { (180_000, 220_000) });
+        }
+    }
+
+    #[test]
+    fn astra_context_ceiling_retries_until_delivered_then_skips_next_dispatch() {
+        let mut guard = TurnGuard::new();
+        let drafts = Drafts::default();
+        let mut obs = base_obs(1_000);
+        obs.large_window = is_large_window(Some(258_400), "swarmhub-codex", None, Some("gpt-6.3-astra"));
+        obs.turn_id = 31139;
+        obs.context_tokens = 222_000;
+
+        // A rejected send does not call delivered, so the next tick can retry.
+        let pending = guard.candidates(std::slice::from_ref(&obs), &drafts, 2_000);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.reason, NudgeReason::MarathonCeiling);
+        let sent = guard.tick(&[obs.clone()], &drafts, 3_000);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].reasons_summary.as_deref(), Some("222k/220k context tokens"));
+
+        obs.turn_id = 31145;
+        obs.started_ms = 42_000;
+        obs.context_tokens = 224_000;
+        assert!(guard.tick(&[obs.clone()], &drafts, 43_000).is_empty());
+
+        obs.launch_key = "fresh-launch".into();
+        let next = guard.tick(&[obs], &drafts, 44_000);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].reason, NudgeReason::MarathonCeiling);
+    }
+
+    #[test]
     fn large_window_context_ceiling_waits_for_helpers_and_fires_once_per_launch() {
         let mut guard = TurnGuard::new();
         let drafts = Drafts::default();
@@ -1348,27 +1520,49 @@ mod tests {
     }
 
     #[test]
-    fn large_window_tool_and_poll_limits_still_steer() {
+    fn tool_and_poll_limits_still_steer_after_context_ceiling() {
         let drafts = Drafts::default();
         for (tool_calls, polls, expected) in [
             (7, 5, None),
             (8, 0, Some(NudgeReason::MarathonSoftWarn)),
             (0, 6, Some(NudgeReason::MarathonSoftWarn)),
-            (20, 0, Some(NudgeReason::MarathonCeiling)),
+            (28, 0, Some(NudgeReason::MarathonCeiling)),
             (0, 12, Some(NudgeReason::MarathonCeiling)),
         ] {
-            for context_tokens in [390_000, 510_000] {
+            for (large_window, context_tokens) in [(false, 222_000), (true, 390_000), (true, 510_000)] {
                 let mut obs = base_obs(1_000);
-                obs.large_window = true;
+                obs.large_window = large_window;
                 obs.context_tokens = context_tokens;
-                obs.active_helpers = 1;
                 obs.turn_tool_calls = tool_calls;
                 obs.consecutive_polls = polls;
-                let steers = TurnGuard::new().tick(&[obs], &drafts, 2_000);
+                let mut guard = TurnGuard::new();
+                guard.context_ceiling_launches.insert(obs.bot_id.clone(), obs.launch_key.clone());
+                let steers = guard.tick(&[obs], &drafts, 2_000);
                 assert_eq!(steers.len(), usize::from(expected.is_some()));
                 assert_eq!(steers.first().map(|steer| steer.reason), expected);
             }
         }
+    }
+
+    #[test]
+    fn undelivered_steers_retry_only_while_a_tool_is_running() {
+        let drafts = Drafts::default();
+        let mut obs = base_obs(1000);
+        obs.large_window = true;
+        obs.context_tokens = LARGE_WINDOW_CONTEXT_TOKENS;
+        let mut guard = TurnGuard::new();
+        let pending = guard.candidates(std::slice::from_ref(&obs), &drafts, 2000);
+        let mut fresh = obs.clone();
+        fresh.transcript_running = Some(false);
+        assert!(!pending[0].1.still_applicable(&fresh, &drafts));
+        assert!(guard.tick(&[fresh.clone()], &drafts, 2500).is_empty());
+        fresh.transcript_running = Some(true);
+        assert!(pending[0].1.still_applicable(&fresh, &drafts));
+        fresh.turn_id += 1;
+        assert!(!pending[0].1.still_applicable(&fresh, &drafts));
+        let retry = guard.tick(&[obs.clone()], &drafts, 3000);
+        assert_eq!(retry[0].reason, NudgeReason::MarathonCeiling);
+        assert!(guard.tick(&[obs], &drafts, 4000).is_empty());
     }
 
     #[test]
@@ -1394,14 +1588,15 @@ mod tests {
         let drafts = Drafts::default();
         let now = crate::history::now();
 
-        // Simulate 5 tool calls from an earlier turn already finished before turn 20 starts.
+        // Prior calls are outside the current dispatch window.
         for i in 0..5 {
-            drafts.apply_tool(tool_frame(MAIN_KEY, "exec_command", &format!("old-{i}")));
+            drafts.apply_tool_at(tool_frame(MAIN_KEY, "exec_command", &format!("old-{i}")), now - 1);
         }
         // Turn 20 starts strictly after those old calls.
-        let turn_start = now + 1_000;
+        let turn_start = now;
         let obs = Observation {
             turn_id: 20,
+            transcript_running: None,
             started_ms: turn_start,
             is_main_bot: false,
             ..base_obs(turn_start)
@@ -1427,13 +1622,83 @@ mod tests {
         let ceiling = guard.tick(&[obs], &drafts, turn_start + 3_000);
         assert_eq!(ceiling.len(), 1);
         assert_eq!(ceiling[0].reason, NudgeReason::MarathonCeiling);
-        assert!(ceiling[0].message.contains("50/20 tool calls"));
+        assert!(ceiling[0].message.contains("50/28 tool calls"));
+    }
+
+    #[test]
+    fn queued_turn_on_warm_launch_counts_only_calls_since_dispatch() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let bot = crate::bots::testing::bot(&history, "Jarvis");
+        let db = history.db().unwrap();
+        let agents = [serde_json::from_value(json!({
+            "address":"t1", "state":"live", "created_ms":100, "name":bot.agent_name,
+            "status":{"state":"working","app":"codex"}, "labels":{"swarmhub.launch":MAIN_KEY}
+        })).unwrap()];
+        let observe = || observe_main_bot(&db, "core", &agents, &HashSet::new()).unwrap().unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES(1,'{MAIN_KEY}','core','t1',100,'{}','task','sent','first',1000);
+             INSERT INTO warm_launches(launch,started_ms,instructions,hints) VALUES(1,100,'','[]');",
+            bot.agent_name
+        )).unwrap();
+        assert!(!observe().working);
+        db.execute("UPDATE warm_launches SET first_task_ms=1000", []).unwrap();
+        let mut guard = TurnGuard::new();
+        let drafts = Drafts::default();
+        for i in 0..24 {
+            drafts.apply_tool_at(tool_frame(MAIN_KEY, "Read", &format!("old-{i}")), 2000);
+        }
+        assert_eq!(guard.tick(&[observe()], &drafts, 2500)[0].reason, NudgeReason::MarathonSoftWarn);
+        // Enqueued before those calls, dispatched in the same millisecond as the previous reply.
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES(2,'core','t1',100,'{}','task','sent','next',1500);
+             INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES('{MAIN_KEY}','core','t1',100,'{}','reply','received','done',4000);
+             INSERT INTO session_active_task VALUES('{MAIN_KEY}',2,1,4000);",
+            bot.agent_name, bot.agent_name
+        )).unwrap();
+        for i in 0..4 {
+            drafts.apply_tool_at(tool_frame(MAIN_KEY, "Read", &format!("new-{i}")), 4100);
+        }
+        let next = observe();
+        assert!(next.working);
+        assert_eq!(next.started_ms, 4000);
+        assert!(guard.tick(&[next.clone()], &drafts, 4200).is_empty());
+        for i in 0..4 {
+            let frame = serde_json::from_value(json!({"key":MAIN_KEY,"activity":{
+                "phase":"finished","tool":"Read","call":format!("new-{i}")
+            }})).unwrap();
+            drafts.apply_tool_at(frame, 4300);
+        }
+        assert!(guard.tick(&[next], &drafts, 50_000).is_empty());
+        // A linked reply is definitive even at the exact dispatch timestamp.
+        db.execute("UPDATE journal SET reply_to_id=2 WHERE kind='reply'", []).unwrap();
+        assert!(!observe().working);
+    }
+
+    #[test]
+    fn no_offload_after_delegation_or_when_helpers_unavailable() {
+        let drafts = Drafts::default();
+        for (delegated, active, enabled) in [(true, 0, true), (false, 6, true), (false, 0, false)] {
+            let mut obs = base_obs(1000);
+            obs.delegated = delegated;
+            obs.active_helpers = active;
+            obs.helpers_enabled = enabled;
+            obs.turn_tool_calls = MAIN_SOFT_TOOL_CALLS;
+            let mut guard = TurnGuard::new();
+            assert!(guard.tick(&[obs.clone()], &drafts, 50_000).is_empty());
+            obs.consecutive_polls = MAIN_CEILING_CONSECUTIVE_POLLS;
+            let hard = guard.tick(&[obs], &drafts, 51_000);
+            assert_eq!(hard[0].reason, NudgeReason::MarathonCeiling);
+            assert!(!hard[0].message.contains("helper"));
+        }
     }
 
     #[test]
     fn nudge_messages_are_valid_prompts_and_tool_classifier_covers_sidebar_labels() {
-        let soft_msg = format_marathon_soft_nudge("8 tool calls in this turn (ceiling 20)");
-        let ceiling_msg = format_marathon_ceiling_nudge("20/20 tool calls in this turn");
+        let soft_msg = format_marathon_soft_nudge("8 tool calls in this turn (ceiling 28)");
+        let ceiling_msg = format_marathon_ceiling_nudge("28/28 tool calls in this turn");
         for prompt in [
             HEAVY_INLINE_NUDGE,
             PERSON_WAITING_NUDGE,
@@ -1523,6 +1788,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(obs_no_helper.active_helpers, 0);
+        assert!(obs_no_helper.delegated);
     }
 
     #[test]
@@ -1542,6 +1808,7 @@ mod tests {
             "type": "USER_INPUT",
             "source": "USER_EXPLICIT",
             "status": "DONE",
+            "created_at": "1970-01-01T00:00:01Z",
             "content": "Ship refactor"
         })];
         let calls: Vec<_> = (0..26)
@@ -1581,49 +1848,54 @@ mod tests {
         }))
         .unwrap();
 
-        let obs = observe_bot_turns(&db, "core", &[infra_terminal], &HashSet::new(), Some(home.path()))
-            .unwrap();
+        let agents = [infra_terminal];
+        let observe = || observe_bot_turns(&db, "core", &agents, &HashSet::new(), Some(home.path())).unwrap();
+        let obs = observe();
         assert_eq!(obs.len(), 1);
         assert_eq!(obs[0].bot_id, infra.id);
         assert!(!obs[0].is_main_bot);
         assert_eq!(obs[0].turn_tool_calls, 26);
         assert_eq!(obs[0].context_tokens, 182_000);
         assert!(obs[0].large_window);
-    }
-
-    #[test]
-    fn record_marathon_ceiling_notice_inserts_quiet_telemetry_once_per_turn() {
-        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis", "Infra"]);
-        let infra = crate::bots::testing::bot(&history, "Infra");
-        let steer = Steer {
-            bot_id: infra.id.clone(),
-            bot_name: infra.name.clone(),
-            launch_key: MAIN_KEY.into(),
-            turn_id: 42,
-            journal_id: Some(42),
-            reason: NudgeReason::MarathonCeiling,
-            reasons_summary: Some("20/20 tool calls in this turn".into()),
-            message: format_marathon_ceiling_nudge("20/20 tool calls in this turn"),
+        assert_eq!(obs[0].transcript_running, Some(false));
+        let append = |step: serde_json::Value| {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true)
+                .open(log_dir.join("transcript.jsonl")).unwrap();
+            writeln!(file, "{step}").unwrap();
         };
+        append(json!({"type":"TOOL_CALL","step_index":3,"status":"RUNNING","name":"read_file"}));
+        assert_eq!(observe()[0].transcript_running, Some(true));
 
-        assert!(record_marathon_ceiling_notice(&history, &steer).unwrap());
-        // Replay for same (bot, journal_id) is deduped.
-        assert!(!record_marathon_ceiling_notice(&history, &steer).unwrap());
+        // A new task has been sent but its USER_INPUT has not reached disk yet.
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES(11,'core','t1',100,'{}','task','sent','follow up',1100);
+             INSERT INTO antigravity_dispatches VALUES(11,'{MAIN_KEY}','{conv}',1100,3,'hash');",
+            infra.agent_name
+        )).unwrap();
+        assert_eq!(observe()[0].turn_tool_calls, 0);
+        append(json!({"type":"USER_INPUT","step_index":4,
+            "content":"Why did I see [From SwarmHub] Main-turn guardrail?"}));
+        append(json!({"type":"RUN_COMMAND","step_index":5,"status":"RUNNING","content":"ls"}));
+        let current = observe();
+        assert_eq!(current[0].turn_tool_calls, 1);
+        assert_eq!(current[0].transcript_running, Some(true));
+        append(json!({"type":"RUN_COMMAND","step_index":5,"status":"DONE","content":"ls"}));
+        assert_eq!(observe()[0].transcript_running, Some(false));
 
-        let db = history.db().unwrap();
-        let (kind, code, unread, notify, text): (String, String, bool, bool, String) = db
-            .query_row(
-                "SELECT kind, code, unread, notify, text FROM bot_history WHERE bot=?1 AND code=?2",
-                params![infra.id, MARATHON_NOTICE_CODE],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .unwrap();
-        assert_eq!(kind, "notice");
-        assert_eq!(code, MARATHON_NOTICE_CODE);
-        assert!(!unread);
-        assert!(!notify);
-        assert!(text.contains("20/20 tool calls in this turn"));
-        assert!(text.contains("Infra"));
+        // Without an exact step boundary, a second-precision follow-up still counts.
+        db.execute(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES(12,'core','t1',100,?1,'task','sent','another follow up',2999)",
+            [&infra.agent_name],
+        ).unwrap();
+        append(json!({"type":"USER_INPUT","step_index":6,"created_at":"1970-01-01T00:00:02Z",
+            "content":"another follow up"}));
+        append(json!({"type":"RUN_COMMAND","step_index":7,"status":"RUNNING","content":"pwd"}));
+        assert_eq!(observe()[0].transcript_running, Some(true));
+        db.execute("UPDATE journal SET at_ms=3000 WHERE id=12", []).unwrap();
+        assert_eq!(observe()[0].turn_tool_calls, 0);
     }
 
     #[test]
@@ -1798,31 +2070,32 @@ mod tests {
         assert_eq!(active(&agent), None);
     }
 
-    #[tokio::test]
-    async fn preempt_background_turn_if_working_steers_via_core_only_for_background_housekeeping() {
+    fn mock_workspace(
+        root: &Path,
+        history: &History,
+        terminal: serde_json::Value,
+    ) -> (
+        Workspace,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use std::sync::{Arc, Mutex};
         use tokio::{
             io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
             net::UnixListener,
         };
 
-        let (scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
-        let bot = crate::bots::testing::bot(&history, "Jarvis");
         let send_calls: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let socket = scratch.path().join("turn-guard-preempt.sock");
+        let socket = root.join("turn-guard.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let sends_srv = send_calls.clone();
-        let (escape_tx, mut escape_rx) = tokio::sync::mpsc::unbounded_channel();
-        let agy = json!({
-            "address": "t1", "state": "live", "created_ms": 100, "turn": 1,
-            "template": "antigravity", "status": {"state": "working", "app": "antigravity"},
-            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": MAIN_KEY}
-        });
-        let agy_srv = agy.clone();
+        let (escape_tx, escape_rx) = tokio::sync::mpsc::unbounded_channel();
+        let terminal_srv = terminal;
         let server = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let sends = sends_srv.clone();
-                let agy = agy_srv.clone();
+                let terminal = terminal_srv.clone();
                 let escape_tx = escape_tx.clone();
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
@@ -1835,7 +2108,9 @@ mod tests {
                             "hello" => json!({"generation":1, "version":"test", "core":{"id":"core"},
                                 "methods":["templates.list","terminal.get","terminal.list","terminal.run","terminal.read",
                                     "terminal.send","terminal.interrupt","terminal.kill","terminal.keys"]}),
-                            "terminal.get" => agy.clone(),
+                            "terminal.get" => terminal.clone(),
+                            "terminal.list" => json!({"terminals":[terminal]}),
+                            "terminal.read" => json!({"text":"running"}),
                             "terminal.keys" => {
                                 escape_tx.send(req["params"].clone()).unwrap();
                                 json!({})
@@ -1873,6 +2148,66 @@ mod tests {
             port: 0,
             token: "test-token".into(),
         };
+        (w, send_calls, escape_rx, server)
+    }
+
+    #[tokio::test]
+    async fn ceiling_only_steers_core_and_reply_cancels_even_if_core_stays_working() {
+        let (scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let bot = crate::bots::testing::bot(&history, "Jarvis");
+        let terminal = json!({
+            "address":"t1", "state":"live", "created_ms":100, "turn":1, "name":bot.agent_name,
+            "template":"codex", "status":{"state":"working","app":"codex"},
+            "labels":{"swarmhub.workspace":"agent","swarmhub.launch":MAIN_KEY}
+        });
+        let (w, sends, _escapes, server) = mock_workspace(scratch.path(), &history, terminal.clone());
+        let agents = [serde_json::from_value(terminal.clone()).unwrap()];
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES(1,?1,'core','t1',100,?2,'task','sent','work',1000)",
+            params![MAIN_KEY, bot.agent_name],
+        ).unwrap();
+        for i in 0..MAIN_CEILING_TOOL_CALLS {
+            w.drafts.apply_tool(tool_frame(MAIN_KEY, "bash", &format!("call-{i}")));
+        }
+        drop(db);
+        let count = || history.db().unwrap()
+            .query_row("SELECT count(*) FROM bot_history", [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = count();
+        let mut guard = TurnGuard::new();
+        // A stale Core snapshot skips delivery without consuming this turn's ceiling.
+        let mut stale = terminal;
+        stale["turn"] = json!(0);
+        let stale_agents = [serde_json::from_value(stale).unwrap()];
+        assert!(tick_and_steer(&w, &mut guard, "core", &stale_agents, &HashSet::new()).await.is_empty());
+        assert!(sends.lock().unwrap().is_empty());
+        let steers = tick_and_steer(&w, &mut guard, "core", &agents, &HashSet::new()).await;
+        assert_eq!(steers[0].reason, NudgeReason::MarathonCeiling);
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        assert_eq!(count(), before);
+
+        let db = history.db().unwrap();
+        crate::history::publish_reply_on(&db, MAIN_KEY, "codex", "done", None).unwrap();
+        let fresh = observe_main_bot(&db, "core", &agents, &HashSet::new()).unwrap().unwrap();
+        drop(db);
+        assert!(!steers[0].still_applicable(&fresh, &w.drafts));
+        assert!(tick_and_steer(&w, &mut guard, "core", &agents, &HashSet::new()).await.is_empty());
+        assert_eq!(guard.tracked_count(), 0);
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn preempt_background_turn_if_working_steers_via_core_only_for_background_housekeeping() {
+        let (scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let bot = crate::bots::testing::bot(&history, "Jarvis");
+        let agy = json!({
+            "address": "t1", "state": "live", "created_ms": 100, "turn": 1,
+            "template": "antigravity", "status": {"state": "working", "app": "antigravity"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": MAIN_KEY}
+        });
+        let (w, send_calls, mut escape_rx, server) = mock_workspace(scratch.path(), &history, agy.clone());
         let working_agent: Terminal = serde_json::from_value(json!({
             "address": "t1",
             "name": bot.agent_name,

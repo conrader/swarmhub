@@ -249,3 +249,146 @@ private func id(_ bot: Bot) -> String { bot.id.uuidString.lowercased() }
     window.removeFromSuperview()
     #expect(screen.superview === tab)
 }
+
+@Test @MainActor func relaunchAndLostControlOnlyRequestExistingWatchTickets() async throws {
+    _ = NSApplication.shared
+    let bot = UUID()
+    let (c, host) = client { request -> (Int, Any) in
+        if request.httpMethod == "POST" {
+            return (200, ["path": "/desktop/session/" + String(repeating: "a", count: 43)])
+        }
+        return (200, ["state": "running", "can_resume": true])
+    }
+    for _ in 0..<2 {
+        let session = BrowserBoxModel(bot: bot)
+        session.client = { c }
+        session.reachable = { _ in true }
+        session.attach()
+        await session.refresh()
+        session.viewer.readPasteboard = { (nil, 0) }
+        session.viewer.received(["event": "connect", "control": true])
+        session.viewer.received(["event": "disconnect"])
+        await session.refresh()
+        session.close()
+        await session.refresh()
+    }
+    let tickets = MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "POST" }
+    #expect(tickets.count == 4)
+    for ticket in tickets {
+        let data = try #require(ticket.bodyData)
+        #expect(try JSONDecoder().decode([String: Bool].self, from: data) == ["control": false, "existing_only": true])
+    }
+}
+
+@Test @MainActor func sameLoopbackPortOnDifferentSSHHostsCannotReuseAViewer() {
+    let (store, bot, _) = twoBots()
+    var server = store.herdrServer(for: bot)
+    server.kind = .ssh
+    server.sshHost = "one.invalid"
+    let original = store.browserBoxSession(bot: bot.id, server: server)
+    server.sshHost = "two.invalid"
+    #expect(store.browserBoxSession(bot: bot.id, server: server) !== original)
+}
+
+@Test @MainActor func switchDuringTakeoverDiscardsLateTicketAndReattachesAsWatcher() async throws {
+    _ = NSApplication.shared
+    let (c, host) = client { request -> (Int, Any) in
+        if request.httpMethod == "POST" {
+            return (200, MockHTTPProtocol.Delayed(after: .milliseconds(150), status: 200,
+                body: ["path": "/desktop/session/" + String(repeating: "b", count: 43)]))
+        }
+        return (200, ["state": "running", "can_resume": true])
+    }
+    let model = BrowserBoxModel(bot: UUID())
+    model.client = { c }
+    model.reachable = { _ in true }
+    model.attach()
+    let takeover = Task { await model.open(control: true) }
+    try await MockHTTPProtocol.log(host).wait { !$0.isEmpty }
+    model.detach()
+    #expect(model.viewer.openRequest == nil)
+    model.attach()
+    await model.refresh()
+    await takeover.value
+    #expect(model.viewer.link == .opening(control: false))
+    let posts = MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "POST" }
+    #expect(posts.count == 2)
+    let last = try #require(posts.last?.bodyData)
+    #expect(try JSONDecoder().decode([String: Bool].self, from: last)["control"] == false)
+    model.close()
+}
+
+@Test @MainActor func handbackImmediatelyClosesControllerEvenIfWatchFails() async throws {
+    _ = NSApplication.shared
+    let (c, _) = client { _ in (409, ["error": "offline"]) }
+    let model = BrowserBoxModel(bot: UUID())
+    model.client = { c }
+    model.attach()
+    var scripts: [String] = []
+    model.viewer.evaluateJS = { scripts.append($0) }
+    model.viewer.readPasteboard = { (nil, 0) }
+    model.viewer.received(["event": "ready"])
+    model.viewer.received(["event": "connect", "control": true])
+    await model.open(control: false)
+    #expect(scripts.contains { $0.contains("swarmBox.disconnect()") })
+    #expect(model.viewer.link != .controlling)
+    model.close()
+}
+
+@Test @MainActor func expandedBrowserBoxDropsStaleRequests() {
+    let (store, bot, _) = twoBots()
+    var server = store.herdrServer(for: bot)
+    let original = BrowserBoxWindowRequest(server: server, bot: bot.id, botName: bot.name)
+    store.expandBrowserBox(original)
+    #expect(store.expandedBrowserBox != nil)
+
+    server.kind = .ssh
+    server.sshHost = "replacement.invalid"
+    store.saveHerdrServers([server])
+    store.dropBrowserBoxSessions()
+    #expect(store.expandedBrowserBox == nil)
+
+    let replacement = BrowserBoxWindowRequest(server: server, bot: bot.id, botName: bot.name)
+    store.expandBrowserBox(replacement)
+    #expect(store.expandedBrowserBox?.server == server)
+    bot.canManageBots = false
+    store.dropBrowserBoxSessions()
+    #expect(store.expandedBrowserBox == nil)
+
+    store.browserBoxBots[server.id] = .everyBot
+    store.expandBrowserBox(replacement)
+    #expect(store.expandedBrowserBox != nil)
+    store.bots.removeAll()
+    store.dropBrowserBoxSessions()
+    #expect(store.expandedBrowserBox == nil)
+}
+
+@Test @MainActor func staleOverlayCallbacksPreserveANewerBrowserBoxOnTheSameServerID() {
+    let (store, bot, other) = twoBots()
+    var server = store.herdrServer(for: bot)
+    store.browserBoxBots[server.id] = .everyBot
+    let old = BrowserBoxWindowRequest(server: server, bot: bot.id, botName: bot.name)
+    store.expandBrowserBox(old)
+
+    server.kind = .ssh
+    server.sshHost = "replacement.invalid"
+    store.saveHerdrServers([server])
+    let current = BrowserBoxWindowRequest(server: server, bot: bot.id, botName: bot.name)
+    #expect(old == current) // Floating windows share identity across endpoint edits.
+    store.toggleExpandedBrowserBox(current)
+    #expect(store.expandedBrowserBox?.server == server)
+    store.dismissInvalidBrowserBoxOverlay()
+    store.collapseBrowserBox(ifShowing: old)
+    store.toggleExpandedBrowserBox(old)
+    #expect(store.expandedBrowserBox?.server == server)
+
+    let next = BrowserBoxWindowRequest(server: server, bot: other.id, botName: other.name)
+    store.expandBrowserBox(next)
+    store.collapseBrowserBox(ifShowing: current)
+    #expect(store.expandedBrowserBox?.bot == other.id)
+    other.backend = .mock
+    store.dismissInvalidBrowserBoxOverlay()
+    #expect(store.expandedBrowserBox == nil)
+    store.expandBrowserBox(next)
+    #expect(store.expandedBrowserBox == nil)
+}

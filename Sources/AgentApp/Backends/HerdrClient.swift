@@ -175,6 +175,7 @@ struct HerdrClient: Sendable {
         var bridge: HerdrBridgeInfo? = nil
         var attachments: Bool? = nil
         var botSleep: Bool? = nil
+        var botMessageQueue: Bool? = nil
         var botWorkspaces: Bool? = nil
         var reviewedRolesV1: Bool? = nil
         var routineTransfers: Bool? = nil
@@ -842,6 +843,27 @@ struct HerdrClient: Sendable {
             before = next
         }
         return nil
+    }
+
+    struct CancelResult: Decodable { let cancelled: Bool }
+    struct QueueStatus: Decodable {
+        let core, address, state: String
+        let createdMs: UInt64
+        let detail: String?
+    }
+
+    func enqueue(bot: UUID, id: UUID, text: String, files: [TaskFile], template: String?, model: String?,
+                 replyTo: (id: Int, core: String)? = nil, legacyTaskID: Int? = nil, legacyCreatedMs: Int64? = nil, reconcileOnly: Bool = false) async throws -> MessageDelivery {
+        let path = "/api/bots/\(bot.uuidString.lowercased())/messages"
+        var body: [String: Any] = ["text": text, "client_message_id": id.uuidString]
+        if let replyTo { body["reply_to"] = ["id": replyTo.id, "core": replyTo.core] }
+        if reconcileOnly { body["reconcile_only"] = true }
+        body["legacy_task_id"] = legacyTaskID
+        body["legacy_created_ms"] = legacyCreatedMs
+        if let template, !template.isEmpty { body["requested_template"] = template }
+        if let model, !model.isEmpty { body["requested_model"] = model }
+        if files.isEmpty { return try await post(path, body, sendingTask: true) }
+        return try await postFileTask(path + "/with-files", body, files: files, sendingTask: true)
     }
 
     struct MessageDelivery: Decodable, Sendable {

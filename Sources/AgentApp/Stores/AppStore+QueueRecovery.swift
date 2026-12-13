@@ -41,11 +41,11 @@ extension AppStore {
     /// Writes one entry's state; false (and the reason shown) when the ledger refused it. A window that does not save keeps
     /// the queue in memory only.
     @discardableResult func recordNextMessage(_ next: QueuedNextMessage, _ state: NextMessageRecord.State,
-                                              foldedBaseText: String? = nil, foldedHeldIDs: [UUID]? = nil) -> Bool {
+                                              foldedBaseText: String? = nil, foldedHeldIDs: [UUID]? = nil, returnWarning: String? = nil) -> Bool {
         guard persistenceEnabled else { return true }
         do {
             try journal().put(NextMessageRecord(id: next.id, anchorID: next.anchorID, kind: next.kind,
-                                                text: next.bubble.content, state: state, predecessor: next.predecessor,
+                                                text: next.bubble.content, state: state, predecessor: next.predecessor, returnWarning: returnWarning,
                                                 foldedBaseText: foldedBaseText, foldedHeldIDs: foldedHeldIDs),
                               kind: Self.nextMessageKind, id: next.id.uuidString)
             return true
@@ -94,6 +94,16 @@ extension AppStore {
                     try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString); continue
                 }
                 if record.state == .submitting || record.state == .uncertain {
+                    if record.kind == .turn, let bot = conversation as? Bot, anchor.content == record.text,
+                       anchor.metadata[TurnWaitCopy.key] == "waiting", canSubmitToWorkspace(anchor, bot: bot),
+                       !bot.messages.contains(where: { $0.metadata[TurnKey.forUser] == anchor.id.uuidString }) {
+                        // An older build may already have launched this task. Never enqueue it again.
+                        anchor.metadata[Submission.reconcileOnly] = "1"
+                        anchor.metadata[Submission.attempted] = "1"
+                        insertNextMessage(QueuedNextMessage(id: record.id, conversation: bot, bubble: anchor,
+                                                           kind: .turn, predecessor: .independent, restored: true))
+                        continue
+                    }
                     var changed = anchor.metadata[TurnWaitCopy.key] == "waiting"
                     if changed { endWait(anchor, in: conversation) }
                     if ["delivered", "server"].contains(anchor.metadata[SteerKey.steer] ?? "") {
@@ -244,6 +254,12 @@ extension AppStore {
         var kept: [QueuedNextMessage] = []
         for var next in turns.nextMessages {
             guard next.restored else { kept.append(next); continue }
+            if next.kind == .turn, let bot = next.conversation as? Bot, canSubmitToWorkspace(next.bubble, bot: bot) {
+                if next.bubble.metadata[Submission.reconnect] != nil { next.bubble.metadata[Submission.problem] = nil }
+                next.restored = false
+                kept.append(next)
+                continue
+            }
             if next.predecessor == .conversation, let reply = unconfirmedReply(in: next.conversation) {
                 giveBack(next)
                 addWarning("A queued message was not sent after the restart: the reply before it did not finish. Send the message again.",
@@ -337,7 +353,11 @@ extension AppStore {
             // in endWait. Submitting/uncertain recovery never returns an approval, and a
             // post-dispatch wait or a stale cancel cannot unlock a later approval of the card.
             let bubble = next.bubble
-            if bubble.isDraftSend, bubble.metadata[TurnWaitCopy.initialDraftClaim] == next.id.uuidString,
+            if warning == Submission.abandoned {
+                bubble.metadata[Submission.problem] = nil
+                bubble.metadata[Submission.reconnect] = nil
+                bubble.metadata[SteerKey.steer] = "draftReturned"
+            } else if bubble.isDraftSend, bubble.metadata[TurnWaitCopy.initialDraftClaim] == next.id.uuidString,
                !turns.inFlightSteers.contains(bubble.id),
                !next.conversation.messages.contains(where: { $0.role == .assistant && $0.metadata[TurnKey.forUser] == bubble.id.uuidString }),
                let key = bubble.metadata[ChoiceReply.cardKey],

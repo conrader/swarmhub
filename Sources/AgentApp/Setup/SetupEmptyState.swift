@@ -17,10 +17,24 @@ struct SetupEmptyState: View {
                 SetupAppMark(size: 84).accessibilityHidden(true).padding(.bottom, 6)
                 Text(SimpleCopy.emptyTitle).font(.system(size: 26, weight: .bold)).accessibilityAddTraits(.isHeader)
                 Text(SimpleCopy.herdrEmptyDetail).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button(SimpleCopy.emptySetUp) { store.openSetup(openWindow: openWindow) }.buttonStyle(.appleProminent).controlSize(.large).padding(.top, 10)
+                SetupStartButton(configured: store.herdrConfigured) { store.openSetup(openWindow: openWindow) }
+                    .defaultAppStorage(store.defaults)
+                    .padding(.top, 10)
                 Button("Bring my Grok bot") { store.openSetup(openWindow: openWindow, forGrok: true) }
                 Button(SetupCopy.sampleLink) { store.loadSamples() }.buttonStyle(.plain).foregroundStyle(.tint)
             }.padding(40).frame(maxWidth: .infinity, maxHeight: .infinity).background(AppColor.chat)
         }
+    }
+}
+
+/// The main window stays mounted while the setup window chooses or clears a route.
+struct SetupStartButton: View {
+    @AppStorage(FirstRun.routeKey) private var route: HerdrServer.Kind?
+    let configured: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(!configured && route != nil ? WizardCopy.resumeTitle : SimpleCopy.emptySetUp, action: action)
+            .buttonStyle(.appleProminent).controlSize(.large)
     }
 }

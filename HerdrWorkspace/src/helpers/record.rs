@@ -664,6 +664,16 @@ pub(super) fn any(history: &History) -> Result<bool, StoreError> {
         .query_row("SELECT EXISTS(SELECT 1 FROM helpers)", [], |row| row.get(0))?)
 }
 
+// Find the launch row by its primary key and the latest session task using the session index. An OR with
+// ORDER BY id DESC makes SQLite walk every newer task by kind while the bridge holds the journal lock.
+const LATEST_TASK: &str = "SELECT id,at_ms FROM journal WHERE id=(
+    SELECT max(id) FROM (
+        SELECT id FROM journal WHERE id=?1 AND kind='task'
+        UNION ALL
+        SELECT max(id) FROM journal WHERE core_id=?2 AND address=?3 AND created_ms=?4 AND kind='task'
+    )
+)";
+
 /// Ended helpers in `agents` whose latest task has no saved reply after it, with that task's id.
 pub(super) fn ended_unanswered<'a>(
     history: &History,
@@ -675,11 +685,7 @@ pub(super) fn ended_unanswered<'a>(
         "SELECT j.id FROM helpers h JOIN journal j ON j.id=h.launch
          WHERE j.launch_key=?1 AND j.core_id=?2",
     )?;
-    let mut latest_task = db.prepare_cached(
-        "SELECT id FROM journal
-         WHERE kind='task' AND (id=?1 OR (core_id=?2 AND address=?3 AND created_ms=?4))
-         ORDER BY id DESC LIMIT 1",
-    )?;
+    let mut latest_task = db.prepare_cached(LATEST_TASK)?;
     let mut answered = db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2)",
     )?;
@@ -751,11 +757,7 @@ pub(super) fn overdue<'a>(
          FROM helpers h JOIN journal j ON j.id=h.launch
          WHERE j.launch_key=?1 AND j.core_id=?2",
     )?;
-    let mut latest_task = db.prepare_cached(
-        "SELECT id,at_ms FROM journal
-         WHERE kind='task' AND (id=?1 OR (core_id=?2 AND address=?3 AND created_ms=?4))
-         ORDER BY id DESC LIMIT 1",
-    )?;
+    let mut latest_task = db.prepare_cached(LATEST_TASK)?;
     let mut answer = db.prepare_cached(
         "SELECT at_ms FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2
          ORDER BY id DESC LIMIT 1",
@@ -854,11 +856,7 @@ pub(super) fn live_unanswered_antigravity<'a>(
          LEFT JOIN antigravity_sessions s ON s.launch=j.id
          WHERE j.launch_key=?1 AND j.core_id=?2",
     )?;
-    let mut latest_task = db.prepare_cached(
-        "SELECT id FROM journal
-         WHERE kind='task' AND (id=?1 OR (core_id=?2 AND address=?3 AND created_ms=?4))
-         ORDER BY id DESC LIMIT 1",
-    )?;
+    let mut latest_task = db.prepare_cached(LATEST_TASK)?;
     let mut has_reply = db.prepare_cached(
         "SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 LIMIT 1",
     )?;
@@ -1431,6 +1429,21 @@ mod tests {
         // "done" just after a follow-up was sent is the previous turn's word.
         assert!(!settled(true, Some("done"), false, true, 1_000));
         assert!(settled(true, Some("done"), false, true, QUIET_MS + 1));
+    }
+
+    #[test]
+    fn latest_helper_task_uses_the_session_index() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let db = history.db().unwrap();
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {LATEST_TASK}")).unwrap();
+        let steps = plan
+            .query_map(params![1, "core", "t1", 42], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(steps.iter().any(|step| step.contains("by_session")), "{steps:?}");
+        assert!(!steps.iter().any(|step| step.contains("by_kind")), "{steps:?}");
     }
 
     #[test]

@@ -11300,7 +11300,10 @@ var H264Decoder = class {
 // noVNC-1.6.0/core/rfb.js
 var DISCONNECT_TIMEOUT = 3;
 var DEFAULT_BACKGROUND = "rgb(40, 40, 40)";
+// Keep hover traffic bounded. During a drag, avoid adding a 60 Hz timer
+// to movement already sampled by WebKit.
 var MOUSE_MOVE_DELAY = 17;
+var DRAG_MOVE_DELAY = 8;
 var WHEEL_STEP = 50;
 var WHEEL_LINE_HEIGHT = 19;
 var GESTURE_ZOOMSENS = 75;
@@ -11855,7 +11858,12 @@ var RFB = class _RFB extends EventTargetMixin {
     _RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
   }
   setUpdatesPaused(paused) {
-    if (paused) this._cancelMouseCapture();
+    if (paused) {
+      this._cancelMouseCapture();
+      clearTimeout(this._mouseMoveTimer);
+      this._mouseMoveTimer = null;
+      this._accumulatedWheelDeltaX = this._accumulatedWheelDeltaY = 0;
+    }
     if (this._updatesPaused === paused) return;
     this._updatesPaused = paused;
     if (this._rfbConnectionState !== "connected") return;
@@ -12250,13 +12258,14 @@ var RFB = class _RFB extends EventTargetMixin {
     this._mousePos = { "x": x, "y": y };
     if (this._mouseMoveTimer == null) {
       const timeSinceLastMove = Date.now() - this._mouseLastMoveTime;
-      if (timeSinceLastMove > MOUSE_MOVE_DELAY) {
+      const delay = this._mouseButtonMask ? DRAG_MOVE_DELAY : MOUSE_MOVE_DELAY;
+      if (timeSinceLastMove >= delay) {
         this._sendMouse(x, y, this._mouseButtonMask);
         this._mouseLastMoveTime = Date.now();
       } else {
         this._mouseMoveTimer = setTimeout(() => {
           this._handleDelayedMouseMove();
-        }, MOUSE_MOVE_DELAY - timeSinceLastMove);
+        }, delay - timeSinceLastMove);
       }
     }
   }

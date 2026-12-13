@@ -800,7 +800,7 @@ struct QuickVoiceMemoStatusBanner: View {
                     .lineLimit(3)
                 Spacer(minLength: 4)
                 Button("Reveal in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting(failure.result.audioURLs)
+                    ExternalLink.revealInFinder(failure.result.audioURLs)
                 }
                 .buttonStyle(.appleSecondary)
                 .controlSize(.mini)

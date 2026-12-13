@@ -4,7 +4,7 @@ extension AppStore {
     /// An explicit Queue action may hand its existing local claim to the workspace while the prior answer is active.
     /// The local claim remains responsible for older bridges and for submissions still awaiting a receipt.
     func submitDirectFollowUps(in bot: Bot) {
-        guard storeRestoreOffer == nil, !turns.saveFailing, !herdrMovingWork.contains(bot.id),
+        guard !usesWorkspaceQueue(bot), storeRestoreOffer == nil, !turns.saveFailing, !herdrMovingWork.contains(bot.id),
               !modelSwitchPending(bot), !autoSwitchPending(bot),
               let active = turn(in: bot), !active.stopping, active.goalAttempt == nil,
               let receipt = active.assistant?.deliveryReceipt, receipt.taskID != nil,

@@ -26,7 +26,7 @@ extension AppStore {
     /// Only plain composer sends to a Herdr bot's direct chat are held. Goal steps, approvals, bot relays and the
     /// sample or mock bots go out as they always did.
     func burstEligible(_ bot: Bot, replyToID: UUID?) -> Bool {
-        guard burstQuiet > .zero, bot.backend == .herdr, bot.sampleProfile == nil, bots.contains(where: { $0 === bot }),
+        guard !usesWorkspaceQueue(bot), burstQuiet > .zero, bot.backend == .herdr, bot.sampleProfile == nil, bots.contains(where: { $0 === bot }),
               !bot.isReadOnlyArchive, storeRestoreOffer == nil else { return false }
         if let goal = bot.goal, goal.serverGoal == nil, goal.state.active { return false }
         return true

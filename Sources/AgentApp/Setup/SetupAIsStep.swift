@@ -6,6 +6,17 @@ import SwiftUI
 /// one AI that bots can run on.
 struct SetupAIsStep: View {
     @Binding var flow: SetupFlow
+    var reading = false
+
+    static func guidance(for flow: SetupFlow, reading: Bool) -> String {
+        if reading { return WizardCopy.aiChecking }
+        if flow.aiOfferNeedsRefresh { return WizardCopy.aiRefreshFailed }
+        if flow.aiMutationWorking { return WizardCopy.aiState(.working) }
+        let rows = flow.assignmentAIRows
+        if let signedIn = rows.first(where: { $0.state == .signedIn }) { return WizardCopy.aiDetected(signedIn.name) }
+        return rows.isEmpty ? WizardCopy.aiMissing : WizardCopy.aiUnverified
+    }
+
     /// What the buttons do (`SetupView`): install, add and sign in one AI, and read them all again.
     let install: (HerdrAIRow) -> Void
     let add: (HerdrAIRow) -> Void
@@ -20,6 +31,12 @@ struct SetupAIsStep: View {
             }
             VStack(alignment: .leading, spacing: 8) {
                 if let rows = flow.aiRows?.map({ $0.blocking(unavailableMutations) }) {
+                    if !rows.isEmpty {
+                        let guidance = Self.guidance(for: flow, reading: reading)
+                        Text(guidance).font(.callout.weight(.medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .onChange(of: guidance, initial: true) { _, value in AccessibilityNotification.Announcement(value).post() }
+                    }
                     if rows.isEmpty { StatusCard(kind: .warning, title: WizardCopy.noAIsTitle, detail: WizardCopy.noAIsDetail) }
                     if rows.isEmpty || !unavailableMutations.isEmpty || rows.contains(where: \.needsWorkspaceUpdate) {
                         if !rows.isEmpty {
@@ -32,8 +49,6 @@ struct SetupAIsStep: View {
                             .disabled(flow.aiOfferNeedsRefresh || flow.aiMutationWorking)
                     }
                     HStack {
-                        Text(flow.aisReady ? WizardCopy.aiReadyNote : WizardCopy.aiNeedOne).font(.callout).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
                         Spacer()
                         Button(WizardCopy.aiAgain, action: again).controlSize(.small)
                             .disabled(rows.contains { $0.state == .working || $0.state == .checking })
@@ -105,9 +120,7 @@ struct SetupAIRowView: View {
         case .notAdded where row.canAdd:
             let title = row.needsPreparationRetry ? WizardCopy.aiRetryPreparation : WizardCopy.aiAdd
             Button(title) { add(row) }.accessibilityLabel(title + " " + row.name)
-        case .signedOut(canSignIn: true):
-            Button(WizardCopy.aiSignIn) { signIn(row) }.buttonStyle(.appleProminent).accessibilityLabel(WizardCopy.aiSignIn + " " + row.name)
-        case .unknown(canSignIn: true):
+        case .signedOut(canSignIn: true), .unknown(canSignIn: true):
             Button(WizardCopy.aiSignIn) { signIn(row) }.accessibilityLabel(WizardCopy.aiSignIn + " " + row.name)
         default: EmptyView()
         }

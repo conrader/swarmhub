@@ -69,6 +69,7 @@ const GOOGLE: &[&str] = &[
     "exceeded your current quota",
     "quota exhausted",
     "quota has been exhausted",
+    "individual quota reached",
     "exhausted your capacity",
     "quota will reset",
     "rate limit exceeded",
@@ -875,6 +876,15 @@ mod tests {
         let capacity = "You have exhausted your capacity on this model. Your quota will reset after 2h13m.";
         assert_eq!(event("swarmhub-gemini", capacity).until_ms, NOW + (2 * 60 + 13) * MINUTE_MS);
         assert_eq!(event("antigravity", "429 Too Many Requests").provider, "Antigravity");
+    }
+
+    #[test]
+    fn antigravity_individual_quota_uses_quota_recovery() {
+        let message = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 95h11m7s.";
+        assert_eq!(
+            event("swarmhub-antigravity", message),
+            QuotaEvent { provider: "Antigravity".into(), until_ms: NOW + MAX_MS, stated: true }
+        );
     }
 
     #[test]
