@@ -5,7 +5,9 @@ use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
 
 #[derive(Serialize, Deserialize)]
-struct Pending {
+pub(super) struct Pending {
+    #[serde(default)]
+    captured_at: Option<SystemTime>,
     launch: String,
     event: String,
     text: String,
@@ -30,7 +32,13 @@ pub(super) fn exists(path: &Path, launch: &str, event: &str) -> bool {
     file(path, launch, event).is_file()
 }
 
-pub(super) fn save(path: &Path, launch: &str, event: &str, text: &str) -> Result<bool, StoreError> {
+pub(super) fn capture(
+    path: &Path,
+    launch: &str,
+    event: &str,
+    text: &str,
+) -> Result<Option<Pending>, StoreError> {
+    let captured_at = Some(SystemTime::now());
     let mut reader = open_reader(path)?;
     let db = reader.transaction()?;
     let session = db
@@ -47,7 +55,7 @@ pub(super) fn save(path: &Path, launch: &str, event: &str, text: &str) -> Result
         )
         .optional()?;
     let Some((core, addr, created)) = session else {
-        return Ok(false);
+        return Ok(None);
     };
     let after = db.query_row("SELECT max(id) FROM journal", [], |row| row.get(0))?;
     let (ids, _) = parse_reply_to_tag(text);
@@ -59,14 +67,18 @@ pub(super) fn save(path: &Path, launch: &str, event: &str, text: &str) -> Result
         None
     };
     db.commit()?;
-    let data = Pending {
+    Ok(Some(Pending {
+        captured_at,
         launch: launch.into(),
         event: event.into(),
         text: text.into(),
         target,
         explicit,
         after: Some(after),
-    };
+    }))
+}
+
+pub(super) fn persist(path: &Path, data: Pending) -> Result<bool, StoreError> {
     let dir = folder(path);
     DirBuilder::new()
         .recursive(true)
@@ -80,7 +92,7 @@ pub(super) fn save(path: &Path, launch: &str, event: &str, text: &str) -> Result
     let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|_| StoreError)?;
     serde_json::to_writer(tmp.as_file_mut(), &data).map_err(|_| StoreError)?;
     tmp.as_file().sync_all().map_err(|_| StoreError)?;
-    match tmp.persist_noclobber(file(path, launch, event)) {
+    match tmp.persist_noclobber(file(path, &data.launch, &data.event)) {
         Ok(_) => File::open(dir)
             .and_then(|f| f.sync_all())
             .map_err(|_| StoreError)?,
@@ -90,14 +102,16 @@ pub(super) fn save(path: &Path, launch: &str, event: &str, text: &str) -> Result
     Ok(true)
 }
 
-fn replay(path: &Path, record: &Path) -> Result<(), StoreError> {
+fn read(path: &Path, record: &Path) -> Result<Pending, StoreError> {
     let data: Pending = serde_json::from_reader(File::open(record).map_err(|_| StoreError)?)
         .map_err(|_| StoreError)?;
     if !data.event.starts_with("codex:") || file(path, &data.launch, &data.event) != record {
         return Err(StoreError);
     }
-    let mut db = connect(path, Duration::from_millis(500))?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    Ok(data)
+}
+
+pub(super) fn publish(tx: &Connection, data: Pending) -> Result<bool, StoreError> {
     // Legacy files only prove the launch and any saved implicit target existed.
     // Never resolve their raw tags against the current journal.
     let after = match data.after.or(data.target) {
@@ -110,21 +124,27 @@ fn replay(path: &Path, record: &Path) -> Result<(), StoreError> {
     };
     let mut tasks = data.explicit;
     tasks.extend(data.target);
-    let saved = publish_reply_with_links(
-        &tx,
+    publish_reply_with_links(
+        tx,
         &data.launch,
         "Codex",
         &data.text,
         Some(&data.event),
         ReplyLinks::Captured { tasks, after },
-    )?;
-    if !saved {
+    )
+}
+
+fn replay(path: &Path, record: &Path, data: Pending) -> Result<(), StoreError> {
+    let mut db = connect(path, Duration::from_millis(500))?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let launch = data.launch.clone();
+    if !publish(&tx, data)? {
         return Err(StoreError);
     }
     tx.commit()?;
     // Retrying after a crash here is harmless: (reply_for,event_key) is unique.
     fs::remove_file(record).map_err(|_| StoreError)?;
-    crate::live_reply::notify_reply(path, &data.launch);
+    crate::live_reply::notify_reply(path, &launch);
     Ok(())
 }
 
@@ -132,12 +152,40 @@ fn drain(path: &Path) {
     let Ok(dir) = fs::read_dir(folder(path)) else {
         return;
     };
+    let mut queued = Vec::new();
     for entry in dir.flatten() {
-        if entry.path().extension().is_some_and(|s| s == "json")
+        let record = entry.path();
+        if record.extension().is_some_and(|s| s == "json")
             && entry.file_type().is_ok_and(|t| t.is_file())
-            && replay(path, &entry.path()).is_err()
         {
+            let Ok(data) = read(path, &record) else {
+                eprintln!("Cannot read a queued Codex reply.");
+                continue;
+            };
+            let at = data
+                .captured_at
+                .or_else(|| entry.metadata().ok()?.modified().ok());
+            queued.push((at, record, data));
+        }
+    }
+    replay_in_order(path, queued);
+}
+
+fn replay_in_order(path: &Path, mut queued: Vec<(Option<SystemTime>, PathBuf, Pending)>) {
+    // Equal journal boundaries are ordered by insertion ID. Do not let a
+    // younger answer pass an older one while the writer is still busy.
+    queued.sort_by(|(at, path, _), (other, other_path, _)| {
+        (at, path).cmp(&(other, other_path))
+    });
+    let mut blocked = std::collections::HashSet::new();
+    for (_, record, data) in queued {
+        if blocked.contains(&data.launch) {
+            continue;
+        }
+        let launch = data.launch.clone();
+        if replay(path, &record, data).is_err() {
             eprintln!("A queued Codex reply is still waiting for the journal.");
+            blocked.insert(launch);
         }
     }
 }
@@ -155,6 +203,10 @@ pub(super) fn start(path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn save(path: &Path, launch: &str, event: &str, text: &str) -> Result<bool, StoreError> {
+        persist(path, capture(path, launch, event, text)?.unwrap())
+    }
 
     #[test]
     fn v151_replay_is_atomic_and_survives_legacy_writes_and_reopen() {
@@ -199,7 +251,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT,'write failed'); END;",
         )
         .unwrap();
-        assert!(replay(&path, &record).is_err());
+        assert!(replay(&path, &record, read(&path, &record).unwrap()).is_err());
         assert_eq!(fs::read(&record).unwrap(), bytes);
         assert!(
             !db.prepare("SELECT 1 FROM journal WHERE kind='reply'")
@@ -208,7 +260,7 @@ mod tests {
                 .unwrap()
         );
         db.execute_batch("DROP TRIGGER reject_boundary").unwrap();
-        replay(&path, &record).unwrap();
+        replay(&path, &record, read(&path, &record).unwrap()).unwrap();
         drop(db);
         drop(history);
 
@@ -236,7 +288,7 @@ mod tests {
 
         let history = History::open_at(&root).unwrap();
         fs::write(&record, bytes).unwrap();
-        replay(&path, &record).unwrap();
+        replay(&path, &record, read(&path, &record).unwrap()).unwrap();
         let db = history.db().unwrap();
         let rows: Vec<(String, bool)> = db
             .prepare(
@@ -317,6 +369,117 @@ mod tests {
                 ("mixed".into(), 2, 1),
                 ("mixed".into(), 2, 2),
             ]
+        );
+    }
+
+    #[test]
+    fn direct_followups_use_the_original_turn_even_when_replayed_late() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let path = history.file();
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES(1,'key','core','t1',1,'bot','task','sent','first',1);",
+        ).unwrap();
+        assert!(publish_reply_on(&db, "key", "Codex", "first answer", None).unwrap());
+        assert!(save(path, "key", "codex:extra", "extra answer").unwrap());
+        db.execute_batch(
+            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES('core','t1',1,'bot','task','sent','second',3);",
+        )
+        .unwrap();
+        drain(path);
+        let extra = db
+            .query_row(
+                "SELECT id FROM journal WHERE event_key='codex:extra'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert!(publish_reply_on(&db, "key", "Codex", "second answer", None).unwrap());
+        let ids = db
+            .prepare(include_str!("../bots/direct-followups.sql"))
+            .unwrap()
+            .query_map([0, 100], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(ids, vec![extra]);
+    }
+
+    #[test]
+    fn reversed_directory_order_keeps_latest_helper_answer_last() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let path = history.file();
+        let (task, key) = history
+            .start_launch("core", "bot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let db = history.db().unwrap();
+        set_active_task_on(&db, &key, task, false).unwrap();
+        let queue = |event, text, seconds| {
+            let mut data = capture(path, &key, event, text).unwrap().unwrap();
+            data.captured_at = Some(UNIX_EPOCH + Duration::from_secs(seconds));
+            assert!(persist(path, data).unwrap());
+            let record = file(path, &key, event);
+            let saved = read(path, &record).unwrap();
+            (saved.captured_at, record, saved)
+        };
+        let old = queue("codex:old", "old", 1);
+        let new = queue("codex:new", "new", 2);
+        replay_in_order(path, vec![new, old]);
+        let latest: String = db
+            .query_row(
+                "SELECT text FROM helper_replies WHERE reply_for=?1 AND boundary=?2
+             ORDER BY boundary DESC,id DESC LIMIT 1",
+                params![key, task],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(latest, "new");
+    }
+
+    #[test]
+    fn replay_revalidates_implicit_and_explicit_targets_without_retargeting() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let path = history.file();
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+             (1,'key','core','t1',1,'bot','task','sent','first',1),
+             (2,'foreign','core','t2',2,'bot','task','sent','other session',2),
+             (3,'other','core','t1',1,'bot','task','sent','other launch',3),
+             (4,NULL,'core','t1',1,'bot','task','not_sent','stale',4),
+             (5,NULL,'core','t1',1,'bot','task','sent','future',5);",
+        ).unwrap();
+        set_active_task_on(&db, "key", 1, true).unwrap();
+        for event in ["codex:implicit", "codex:explicit"] {
+            let mut data = capture(path, "key", event, "answer").unwrap().unwrap();
+            data.after = Some(4);
+            data.target = (event == "codex:implicit").then_some(2);
+            if data.target.is_none() {
+                data.explicit = vec![2, 3, 4, 5, 999];
+            }
+            assert!(persist(path, data).unwrap());
+        }
+        drain(path);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM journal WHERE kind='reply' AND reply_to_id IS NULL",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        assert!(
+            !db.prepare("SELECT 1 FROM journal_reply_links")
+                .unwrap()
+                .exists([])
+                .unwrap()
         );
     }
 

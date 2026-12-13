@@ -2035,6 +2035,16 @@ pub fn publish_reply(
     {
         return Ok(true);
     }
+    // Take one WAL snapshot before waiting for a writer. Both immediate
+    // publication and deferred replay must use the same original target.
+    let captured = if let Some(event) = durable {
+        let Some(data) = pending_replies::capture(path, launch_key, event, text)? else {
+            return Ok(false);
+        };
+        Some(data)
+    } else {
+        None
+    };
     let wait = match durable {
         Some(_) => Duration::from_secs(4),
         None => Duration::from_secs(u64::from(crate::agent::REPLY_HOOK_SECONDS).saturating_sub(10)),
@@ -2042,12 +2052,15 @@ pub fn publish_reply(
     let mut db = connect(path, wait)?;
     let tx = match db.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(tx) => tx,
-        Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && durable.is_some() => {
-            return pending_replies::save(path, launch_key, durable.unwrap(), text);
+        Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && captured.is_some() => {
+            return pending_replies::persist(path, captured.unwrap());
         }
         Err(e) => return Err(e.into()),
     };
-    let saved = publish_reply_on(&tx, launch_key, source, text, event_key)?;
+    let saved = match captured {
+        Some(data) => pending_replies::publish(&tx, data)?,
+        None => publish_reply_on(&tx, launch_key, source, text, event_key)?,
+    };
     tx.commit()?;
     if saved {
         crate::live_reply::notify_reply(path, launch_key);
@@ -2249,7 +2262,20 @@ fn stamp_reply_links(
                 "INSERT INTO journal_reply_boundaries(reply_id,after_id) VALUES(?1,?2)",
                 params![reply_id, after],
             )?;
-            tasks
+            // The queue is outside the database. Recheck ownership in this
+            // transaction without ever resolving a replacement active task.
+            let mut owned = db.prepare_cached(
+                "SELECT 1 FROM journal WHERE id=?1 AND id<=?2 AND kind='task'
+                 AND state!='not_sent' AND core_id=?3 AND
+                 (launch_key=?4 OR (launch_key IS NULL AND address=?5 AND created_ms=?6))",
+            )?;
+            let mut valid = Vec::new();
+            for task in tasks {
+                if owned.exists(params![task, after, core_id, launch_key, address, created_ms])? {
+                    valid.push(task);
+                }
+            }
+            valid
         }
         ReplyLinks::Interim => return Ok(()),
     };
@@ -2679,6 +2705,12 @@ mod tests {
             publish_reply(&target, &identity, "Codex", "Answer", Some("codex:busy"))
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The writer activates another turn while the hook waits for the lock.
+        writer.execute(
+            "INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+             VALUES('core','bot','task','sent','new turn',2)", [],
+        ).unwrap();
+        set_active_task_on(&writer, &key, writer.last_insert_rowid(), true).unwrap();
         std::thread::sleep(Duration::from_millis(3400));
         writer.commit().unwrap();
         assert!(hook.join().unwrap().unwrap());

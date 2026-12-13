@@ -5,20 +5,24 @@
 SELECT r.id,r.reply_for
 FROM journal r
 JOIN journal launch ON launch.launch_key=r.reply_for
+LEFT JOIN journal_reply_boundaries b ON b.reply_id=r.id
 JOIN journal task ON task.id=(
     SELECT t.id FROM journal t
     WHERE t.id IN (SELECT launch.id UNION ALL SELECT id FROM journal
-                   WHERE core_id=launch.core_id AND address=launch.address AND created_ms=launch.created_ms AND id<r.id)
+                   WHERE core_id=launch.core_id AND address=launch.address AND created_ms=launch.created_ms AND id<=coalesce(b.after_id,r.id))
       AND t.kind='task' AND t.state!='not_sent' AND t.text!=''
       AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action'
-      AND t.in_reply_to IS NULL AND t.thread_reply_token IS NULL AND t.id<r.id
+      AND t.in_reply_to IS NULL AND t.thread_reply_token IS NULL AND t.id<=coalesce(b.after_id,r.id)
     ORDER BY t.id DESC LIMIT 1
 )
 WHERE r.id>?1 AND r.id<=?2 AND r.kind='reply' AND r.detail IS NOT 'fast_desk' AND r.answers_task IS NULL AND trim(r.text)!=''
   AND task.id>coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='floor:'||r.reply_for),0)
   AND (
-    EXISTS (SELECT 1 FROM journal p WHERE p.reply_for=r.reply_for AND p.kind='reply'
-              AND p.detail IS NOT 'fast_desk' AND p.answers_task IS NULL AND p.id>task.id AND p.id<r.id)
+    EXISTS (SELECT 1 FROM journal p LEFT JOIN journal_reply_boundaries pb ON pb.reply_id=p.id
+            WHERE p.reply_for=r.reply_for AND p.kind='reply'
+              AND p.detail IS NOT 'fast_desk' AND p.answers_task IS NULL AND p.id>task.id AND p.id<r.id
+              AND coalesce(pb.after_id,p.id)>=task.id
+              AND coalesce(pb.after_id,p.id)<=coalesce(b.after_id,r.id))
     OR (
       task.detail='steer'
       AND EXISTS (
