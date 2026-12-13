@@ -1726,6 +1726,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-person-messages.sql"),
         include_str!("migrate-browser-box-handoff.sql"),
         include_str!("migrate-person-effects.sql"),
+        include_str!("migrate-reply-boundary.sql"),
     ]
 }
 
@@ -2190,6 +2191,46 @@ fn link_reply_to_task(db: &Connection, reply_id: i64, task_id: i64) -> rusqlite:
     Ok(())
 }
 
+fn explicit_reply_tasks(
+    db: &Connection,
+    launch_key: &str,
+    reply_id: i64,
+    core_id: &str,
+    address: Option<&str>,
+    created_ms: Option<i64>,
+    explicit_ids: &[i64],
+) -> rusqlite::Result<Vec<i64>> {
+    let mut valid = Vec::new();
+    for &task_id in explicit_ids {
+        if task_id >= reply_id {
+            continue;
+        }
+        let matches_session: bool = match (address, created_ms) {
+            (Some(addr), Some(created)) => db.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM journal
+                     WHERE id = ?1 AND kind = 'task' AND id < ?2
+                       AND core_id = ?3 AND address = ?4 AND created_ms = ?5
+                 )",
+                params![task_id, reply_id, core_id, addr, created],
+                |row| row.get(0),
+            )?,
+            _ => db.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM journal
+                     WHERE id = ?1 AND kind = 'task' AND id < ?2 AND launch_key = ?3
+                 )",
+                params![task_id, reply_id, launch_key],
+                |row| row.get(0),
+            )?,
+        };
+        if matches_session {
+            valid.push(task_id);
+        }
+    }
+    Ok(valid)
+}
+
 fn stamp_reply_links(
     db: &Connection,
     launch_key: &str,
@@ -2200,59 +2241,26 @@ fn stamp_reply_links(
     explicit_ids: &[i64],
     links: ReplyLinks,
 ) -> rusqlite::Result<()> {
-    // Tier 1: Explicit [reply-to:...] tag. Validate each ID is a task in the same session with id < reply_id.
-    if !explicit_ids.is_empty() {
-        let mut valid = Vec::new();
-        for &task_id in explicit_ids {
-            if task_id >= reply_id {
-                continue;
-            }
-            let matches_session: bool = match (address, created_ms) {
-                (Some(addr), Some(created)) => db.query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM journal
-                         WHERE id = ?1 AND kind = 'task' AND id < ?2
-                           AND core_id = ?3 AND address = ?4 AND created_ms = ?5
-                     )",
-                    params![task_id, reply_id, core_id, addr, created],
-                    |row| row.get(0),
-                )?,
-                _ => db.query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM journal
-                         WHERE id = ?1 AND kind = 'task' AND id < ?2 AND launch_key = ?3
-                     )",
-                    params![task_id, reply_id, launch_key],
-                    |row| row.get(0),
-                )?,
-            };
-            if matches_session {
-                valid.push(task_id);
-            }
+    let live = matches!(links, ReplyLinks::Live);
+    let mut tasks = match links {
+        ReplyLinks::Live => explicit_reply_tasks(db, launch_key, reply_id, core_id, address, created_ms, explicit_ids)?,
+        ReplyLinks::Captured { tasks, after } => {
+            db.execute("UPDATE journal SET reply_after_id=?1 WHERE id=?2", params![after, reply_id])?;
+            tasks
         }
-        if !valid.is_empty() {
-            db.execute(
-                "UPDATE journal SET reply_to_id = ?1 WHERE id = ?2",
-                params![valid[0], reply_id],
-            )?;
-            for task_id in valid {
-                link_reply_to_task(db, reply_id, task_id)?;
-            }
-            return Ok(());
-        }
-    }
-
-    let target = match links {
-        ReplyLinks::Live => implicit_reply_task(db, launch_key, reply_id, core_id, address, created_ms)?,
-        ReplyLinks::Captured(target) => target,
-        ReplyLinks::Interim => None,
+        ReplyLinks::Interim => return Ok(()),
     };
-    if let Some(task_id) = target {
+    if tasks.is_empty() && live {
+        tasks.extend(implicit_reply_task(db, launch_key, reply_id, core_id, address, created_ms)?);
+    }
+    if let Some(first) = tasks.first() {
         db.execute(
             "UPDATE journal SET reply_to_id = ?1 WHERE id = ?2",
-            params![task_id, reply_id],
+            params![first, reply_id],
         )?;
-        link_reply_to_task(db, reply_id, task_id)?;
+        for task in tasks {
+            link_reply_to_task(db, reply_id, task)?;
+        }
     }
     Ok(())
 }
@@ -2260,7 +2268,7 @@ fn stamp_reply_links(
 enum ReplyLinks {
     Live,
     Interim,
-    Captured(Option<i64>),
+    Captured { tasks: Vec<i64>, after: i64 },
 }
 
 fn implicit_reply_task(
@@ -2370,6 +2378,15 @@ fn publish_reply_with_links(
         )
         .optional()?;
     if let Some((reply_id, core_id, address, created_ms)) = inserted {
+        let stale = match &links {
+            ReplyLinks::Captured { after, .. } => db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM journal WHERE kind='task' AND core_id=?1
+                 AND address=?2 AND created_ms=?3 AND id>?4 AND state!='not_sent')",
+                params![core_id, address, created_ms, after],
+                |row| row.get::<_, bool>(0),
+            )?,
+            _ => false,
+        };
         if !matches!(links, ReplyLinks::Interim) {
             stamp_reply_links(
                 db,
@@ -2381,6 +2398,9 @@ fn publish_reply_with_links(
                 &explicit_ids,
                 links,
             )?;
+        }
+        if stale {
+            return Ok(true);
         }
         // The reply can race finish_state in either order. Only reconcile
         // a review launch with an identified terminal and no later task.

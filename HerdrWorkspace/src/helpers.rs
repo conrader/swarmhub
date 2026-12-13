@@ -2612,7 +2612,7 @@ async fn start(
     let quick_action_name = (!uncertain && undelivered.is_none()).then(|| name.clone());
     let text = match undelivered {
         None if uncertain => format!(
-            "Created helper {described} as {address}{folder}. Task delivery is unconfirmed. Do not start another review or resend the task. Check `swarmhub-herdr helper read {name}` for its reply.{worktree_text}\n{next}\n{stays}"
+            "Created helper {described} as {address}{folder}. Task delivery is unconfirmed. The original task may already be running. Another review or resend could duplicate it. Reply status is available via `swarmhub-herdr helper read {name}`.{worktree_text}\n{next}\n{stays}"
         ),
         None => format!(
             "Started helper {described} as {address}{folder}.{worktree_text}\n{next}\n{stays}"

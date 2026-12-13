@@ -550,6 +550,11 @@ struct CodeBlock: View {
     @FocusState private var focused: Bool
     private var feedback = CopyFeedback()
 
+    init(code: String, run: TranscriptText.Run) {
+        self.code = code
+        self.run = run
+    }
+
     var body: some View {
         let revealed = hovering || focused || voiceOver || showActions
         VStack(alignment: .trailing, spacing: 0) {

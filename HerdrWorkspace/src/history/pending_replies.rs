@@ -12,6 +12,9 @@ struct Pending {
     // Capture the original target while WAL readers can still see it.
     // None is meaningful for a helper turn and must never be re-resolved.
     target: Option<i64>,
+    #[serde(default)]
+    explicit: Vec<i64>,
+    after: Option<i64>,
 }
 
 fn folder(path: &Path) -> PathBuf {
@@ -46,13 +49,23 @@ pub(super) fn save(path: &Path, launch: &str, event: &str, text: &str) -> Result
     let Some((core, addr, created)) = session else {
         return Ok(false);
     };
-    let target = implicit_reply_task(&db, launch, i64::MAX, &core, addr.as_deref(), created)?;
+    let after = db.query_row("SELECT max(id) FROM journal", [], |row| row.get(0))?;
+    let (ids, _) = parse_reply_to_tag(text);
+    let explicit =
+        explicit_reply_tasks(&db, launch, i64::MAX, &core, addr.as_deref(), created, &ids)?;
+    let target = if explicit.is_empty() {
+        implicit_reply_task(&db, launch, i64::MAX, &core, addr.as_deref(), created)?
+    } else {
+        None
+    };
     db.commit()?;
     let data = Pending {
         launch: launch.into(),
         event: event.into(),
         text: text.into(),
         target,
+        explicit,
+        after: Some(after),
     };
     let dir = folder(path);
     DirBuilder::new()
@@ -85,13 +98,25 @@ fn replay(path: &Path, record: &Path) -> Result<(), StoreError> {
     }
     let mut db = connect(path, Duration::from_millis(500))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Legacy files only prove the launch and any saved implicit target existed.
+    // Never resolve their raw tags against the current journal.
+    let after = match data.after.or(data.target) {
+        Some(id) => id,
+        None => tx.query_row(
+            "SELECT id FROM journal WHERE launch_key=?1",
+            [&data.launch],
+            |r| r.get(0),
+        )?,
+    };
+    let mut tasks = data.explicit;
+    tasks.extend(data.target);
     let saved = publish_reply_with_links(
         &tx,
         &data.launch,
         "Codex",
         &data.text,
         Some(&data.event),
-        ReplyLinks::Captured(data.target),
+        ReplyLinks::Captured { tasks, after },
     )?;
     if !saved {
         return Err(StoreError);
@@ -130,6 +155,113 @@ pub(super) fn start(path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_tags_only_link_tasks_valid_at_enqueue_and_legacy_tags_never_retarget() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let path = history.file();
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+             (1,'key','core','t1',1,'bot','task','sent','first',1),
+             (2,NULL,'core','t1',1,'bot','task','sent','second',2),
+             (3,'other','core','t2',2,'bot','task','sent','other session',3);",
+        ).unwrap();
+        set_active_task_on(&db, "key", 1, true).unwrap();
+        assert!(save(path, "key", "codex:mixed", "[reply-to:4,3,2,1] mixed").unwrap());
+        assert!(save(path, "key", "codex:future", "[reply-to:4] fallback").unwrap());
+        fs::write(
+            file(path, "key", "codex:legacy"),
+            r#"{"launch":"key","event":"codex:legacy","text":"[reply-to:4] legacy","target":1}"#,
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES(4,'core','t1',1,'bot','task','sent','later',4);",
+        )
+        .unwrap();
+        set_active_task_on(&db, "key", 4, true).unwrap();
+        drain(path);
+        assert!(publish_reply_on(&db, "key", "Codex", "[reply-to:4] live", None).unwrap());
+        let rows: Vec<(String, i64, i64)> = db.prepare(
+            "SELECT j.text,j.reply_to_id,l.task_id FROM journal j JOIN journal_reply_links l ON l.reply_id=j.id
+             ORDER BY j.text,l.task_id",
+        ).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap().collect::<Result<_,_>>().unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("fallback".into(), 1, 1),
+                ("legacy".into(), 1, 1),
+                ("live".into(), 4, 4),
+                ("mixed".into(), 2, 1),
+                ("mixed".into(), 2, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn delayed_helper_reply_cannot_finish_a_newer_assignment() {
+        for legacy in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let history = History::open_at(&temp.path().join("workspace")).unwrap();
+            let path = history.file();
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Parent','parent',1,1);
+                 INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                 (1,'parent','core','t1',1,'parent','task','sent','parent',1),
+                 (2,'child','core','t2',2,'helper','task','sent','first',2);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                 VALUES(2,'parent','child','easy','code','default');
+                 INSERT INTO helper_followups(task,launch,bot,instruction,cancelled)
+                 VALUES(2,2,'owner','first',1);",
+            ).unwrap();
+            set_active_task_on(&db, "child", 2, false).unwrap();
+            assert!(save(path, "child", "codex:old", "first answer").unwrap());
+            if legacy {
+                fs::write(file(path, "child", "codex:old"),
+                    r#"{"launch":"child","event":"codex:old","text":"[reply-to:3] first answer","target":null}"#).unwrap();
+            }
+            db.execute_batch(
+                "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES(3,'core','t2',2,'helper','task','sent','second',3);",
+            )
+            .unwrap();
+            drain(path);
+            let active = || {
+                crate::bots::helper_followups::has_active_sibling_helpers(
+                    &db,
+                    "core",
+                    "owner",
+                    Some(&std::collections::HashSet::from(["child"])),
+                )
+                .unwrap()
+            };
+            assert!(active());
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM journal_reply_links", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            db.execute("INSERT INTO helper_followups(task,launch,bot,instruction) VALUES(3,2,'owner','second')", []).unwrap();
+            let ready = || {
+                db.prepare(include_str!("../bots/helper-followups-ready.sql"))
+                    .unwrap()
+                    .exists(params!["core", "[]"])
+                    .unwrap()
+            };
+            assert!(!ready());
+            assert!(save(path, "child", "codex:new", "second answer").unwrap());
+            drain(path);
+            assert!(ready());
+            db.execute("UPDATE helper_followups SET cancelled=1", [])
+                .unwrap();
+            assert!(!active());
+        }
+    }
 
     #[test]
     fn busy_reply_survives_restart_and_a_new_turn_without_retargeting_or_duplicating() {

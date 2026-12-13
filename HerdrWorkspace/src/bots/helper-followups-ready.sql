@@ -17,16 +17,20 @@ WITH RECURSIVE pending AS (
                                  WHERE h.source_launch=f.launch AND h.source_task=f.task))
 ), chain(launch,key,task,ordinal,reply,shared) AS (
   SELECT f.launch,j.launch_key,f.task,f.ordinal,
-         (SELECT min(r.id) FROM journal r WHERE r.reply_for=j.launch_key AND r.kind='reply'
-            AND trim(r.text)!='' AND r.id>f.task),0
+         (SELECT r.id FROM journal r WHERE r.reply_for=j.launch_key AND r.kind='reply'
+            AND trim(r.text)!='' AND coalesce(r.reply_after_id,r.id)>=f.task
+          ORDER BY coalesce(r.reply_after_id,r.id),r.id LIMIT 1),0
   FROM assignments f JOIN journal j ON j.id=f.launch
   WHERE f.ordinal=1
   UNION ALL
   SELECT c.launch,c.key,n.task,n.ordinal,
-         CASE WHEN c.reply IS NOT NULL THEN (SELECT min(r.id) FROM journal r WHERE r.reply_for=c.key
-            AND r.kind='reply' AND trim(r.text)!='' AND r.id>max(n.task,c.reply)) END,
-         coalesce(c.reply>n.task,0)
+         CASE WHEN c.reply IS NOT NULL THEN (SELECT r.id FROM journal r WHERE r.reply_for=c.key
+            AND r.kind='reply' AND trim(r.text)!='' AND coalesce(r.reply_after_id,r.id)>=n.task
+            AND (coalesce(r.reply_after_id,r.id),r.id)>(coalesce(prev.reply_after_id,prev.id),prev.id)
+          ORDER BY coalesce(r.reply_after_id,r.id),r.id LIMIT 1) END,
+         coalesce(coalesce(prev.reply_after_id,prev.id)>=n.task,0)
   FROM chain c JOIN assignments n ON n.launch=c.launch AND n.ordinal=c.ordinal+1
+  LEFT JOIN journal prev ON prev.id=c.reply
 ) SELECT p.task,p.instruction,p.bot,p.name,substr(r.text,1,2000),r.id,r.detail,p.launch,c.shared
   FROM pending p JOIN chain c ON c.task=p.task LEFT JOIN journal r ON r.id=c.reply
   WHERE r.id IS NOT NULL OR p.state IN ('not_sent','start_not_observed')

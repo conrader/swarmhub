@@ -415,9 +415,9 @@ fn views_scoped(
     )?;
     let mut latest_reply = db.prepare(
         "SELECT id,substr(text,1,?5),at_ms,
-                id>(SELECT coalesce(max(id),0) FROM journal task
+                coalesce(reply_after_id,id)>=(SELECT coalesce(max(id),0) FROM journal task
                     WHERE task.kind='task' AND task.core_id=?2 AND task.address=?3 AND task.created_ms=?4)
-         FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id DESC LIMIT 1",
+         FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY coalesce(reply_after_id,id) DESC,id DESC LIMIT 1",
     )?;
     let mut helpers = Vec::new();
     let mut found = rows.query(params![
@@ -531,9 +531,10 @@ impl ViewCache {
                  WHERE ?3 IS NOT NULL AND agent=?3 AND core_id=?2 AND launch_key IS NOT NULL
              )
              SELECT h.launch FROM helpers h JOIN journal j ON j.id=h.launch
-             JOIN journal r ON r.id=(SELECT max(id) FROM journal WHERE reply_for=j.launch_key AND kind='reply')
+             JOIN journal r ON r.id=(SELECT id FROM journal WHERE reply_for=j.launch_key AND kind='reply'
+                 ORDER BY coalesce(reply_after_id,id) DESC,id DESC LIMIT 1)
              WHERE h.parent_key IN (SELECT key FROM parent_keys) AND j.core_id=?2
-               AND r.id>coalesce((SELECT max(t.id) FROM journal t WHERE t.kind='task' AND t.core_id=j.core_id
+               AND coalesce(r.reply_after_id,r.id)>=coalesce((SELECT max(t.id) FROM journal t WHERE t.kind='task' AND t.core_id=j.core_id
                  AND t.address=j.address AND t.created_ms=j.created_ms),j.id)
              ORDER BY r.id DESC LIMIT 1",
         )?.query_row(params![parent, core, bot], |row| row.get(0)).optional()?;
@@ -693,7 +694,7 @@ pub(super) fn ended_unanswered<'a>(
     )?;
     let mut latest_task = db.prepare_cached(LATEST_TASK)?;
     let mut answered = db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2)",
+        "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 AND coalesce(reply_after_id,id)>=?2)",
     )?;
     let mut ended = Vec::new();
     for agent in agents {
@@ -765,7 +766,7 @@ pub(super) fn overdue<'a>(
     )?;
     let mut latest_task = db.prepare_cached(LATEST_TASK)?;
     let mut answer = db.prepare_cached(
-        "SELECT at_ms FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2
+        "SELECT at_ms FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 AND coalesce(reply_after_id,id)>=?2
          ORDER BY id DESC LIMIT 1",
     )?;
     let mut due = Vec::new();
@@ -864,7 +865,7 @@ pub(super) fn live_unanswered_antigravity<'a>(
     )?;
     let mut latest_task = db.prepare_cached(LATEST_TASK)?;
     let mut has_reply = db.prepare_cached(
-        "SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 LIMIT 1",
+        "SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 AND coalesce(reply_after_id,id)>=?2 LIMIT 1",
     )?;
     let mut out = Vec::new();
     for agent in agents {
