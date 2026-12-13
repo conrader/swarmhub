@@ -2654,10 +2654,12 @@ async fn send_message_inner(
     let admission = body.client_message_id.as_deref().map(|key| MessageAdmission::new(&w, &id, created, key));
     let _admitted = if let (Some(admission), Some(key)) = (&admission, body.client_message_id.as_deref()) {
         let gate = admission.lock().await;
-        let db = w.history.reader().map_err(StoreError::from)?;
-        if let Some(receipt) = History::message_receipt(&db, &hello.core.id, &id, created, key)
-            .map_err(StoreError::from)?
-        {
+        let core = hello.core.id.clone();
+        let address = id.clone();
+        let key = key.to_owned();
+        if let Some(receipt) = history_http::before_message(&w.history, move |db| {
+            History::message_receipt(db, &core, &address, created, &key)
+        }).await? {
             return Ok(duplicate_message_receipt(receipt));
         }
         Some(gate)
@@ -2683,9 +2685,9 @@ async fn send_message_inner(
             .into());
         }
         let address = id.clone();
-        let quote = history_http::read(&w.history, move |db| {
+        let quote = history_http::before_message(&w.history, move |db| {
             History::direct_reply_quote(db, &target.core, &address, created, target.id)
-        }).await.map_err(history_http::Error::before_message)?;
+        }).await?;
         Some(quote.ok_or(ApiError::NotFound)?)
     } else {
         None

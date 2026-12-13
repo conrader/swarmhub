@@ -24,6 +24,7 @@ struct Store {
     revision_reader: Mutex<Connection>,
     helper_views: crate::helpers::ViewCache,
     read_slots: Arc<tokio::sync::Semaphore>,
+    admission_slots: Arc<tokio::sync::Semaphore>,
     file: PathBuf,
     _lock: File,
     /// Counts the times `watch_changes` saw the journal move, for the event streams (`events`).
@@ -354,6 +355,7 @@ impl History {
             revision_reader: Mutex::new(open_reader(&file)?),
             helper_views: Default::default(),
             read_slots: Arc::new(tokio::sync::Semaphore::new(CACHED_READERS)),
+            admission_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             file,
             _lock: lock,
             changed: tokio::sync::watch::Sender::new(0),
@@ -436,6 +438,11 @@ impl History {
 
     pub(crate) fn reader_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.0.read_slots.clone().try_acquire_owned().ok()
+    }
+
+    /// Pollers cannot consume these permits. The idle cache is not a connection limit.
+    pub(crate) async fn admission_slot(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.0.admission_slots.clone().acquire_owned().await.expect("admission stays open")
     }
 
     /// Lease an independent read-only WAL connection. The pool lock only protects idle handles.
@@ -536,8 +543,8 @@ impl History {
         Ok(())
     }
 
-    /// The direct-message route has already staged its files. Only a refused BEGIN IMMEDIATE
-    /// can be repeated here. Once acquired, run the complete transaction exactly once.
+    /// Files are already staged. Retry only setup and refused BEGIN IMMEDIATE.
+    /// Once acquired, run the complete transaction exactly once.
     pub(crate) async fn start_message(
         &self,
         core_id: &str,
@@ -549,20 +556,25 @@ impl History {
         client_message_id: Option<&str>,
     ) -> rusqlite::Result<Option<MessageAdmission>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut db = match connect(self.file(), Duration::ZERO) {
-            // Connection setup can itself need the schema lock. No transaction has started.
-            Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => return Ok(None),
-            result => result?,
-        };
-        // 4.5 s of async backoff, with no SQLite transaction or shared history mutex held.
-        for delay_ms in [0, 125, 375, 750, 1250, 2000] {
-            if delay_ms != 0 {
-                let next = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
-                tokio::time::sleep_until(next.min(deadline)).await;
-                if tokio::time::Instant::now() >= deadline {
-                    break;
-                }
+        // A zero-timeout BEGIN samples the writer only once. Keep sampling short gaps
+        // between background writes, without blocking a runtime thread or holding a lock.
+        let mut attempts = tokio::time::interval(Duration::from_millis(75));
+        attempts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut connection: Option<Connection> = None;
+        loop {
+            attempts.tick().await;
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
             }
+            // Connection setup can itself need the schema lock, before BEGIN.
+            let db = match &mut connection {
+                Some(db) => db,
+                None => match connect(self.file(), Duration::ZERO) {
+                    Ok(db) => connection.insert(db),
+                    Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => continue,
+                    Err(error) => return Err(error),
+                },
+            };
             match db.transaction_with_behavior(TransactionBehavior::Immediate) {
                 Ok(tx) => {
                     // BEGIN IMMEDIATE serializes the lookup with all other writes.
@@ -581,7 +593,6 @@ impl History {
                 Err(error) => return Err(error),
             }
         }
-        Ok(None)
     }
 
     fn insert_task(

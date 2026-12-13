@@ -116,6 +116,58 @@ struct HerdrTunnelSendTests {
         #expect(MockHTTPProtocol.recorded(host).filter { $0.url?.query != nil }.count == 3)
     }
 
+    @Test(arguments: [true, false])
+    func transientHistoryRefusalsPreserveSubmission(withFiles: Bool) async throws {
+        let bodies = AwaitableLog<Data>()
+        let (host, session) = MockHTTPProtocol.serve { request in
+            bodies.append(request.bodyData ?? Data())
+            switch bodies.all.count {
+            case 1: return (409, ["kind": "history_read_capacity", "outcome": "not_sent"])
+            case 2: return (409, ["kind": "history_busy", "outcome": "not_sent", "error": "Busy"])
+            default: return (202, ["queued": true, "priority": "person", "task_id": 42])
+            }
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "fixture", session: session)
+        let agent = HerdrClient.Agent(address: "t7", name: "bot", state: "live", createdMs: 1, template: nil, status: nil)
+        let files: [HerdrClient.TaskFile] = withFiles ? [.init(name: "a.txt", mime: "text/plain", data: Data("file".utf8))] : []
+        let result = try await client.sendPreparedMessage("hello", files: files, to: agent, core: "c",
+                                                         queueIfBusy: true, clientMessageID: withFiles ? "key" : nil)
+        #expect(result.queued == true && result.priority == "person" && result.taskId == 42)
+        #expect(bodies.all.count == 3)
+        #expect(Set(bodies.all).count == 1 && bodies.all.first?.isEmpty == false)
+    }
+
+    @Test(arguments: ["unconfirmed", "missing", "writeBusy", "unrelated", "wrongStatus"])
+    func historyRetryRequiresExplicitAdmissionRefusal(scenario: String) async {
+        let (host, session) = MockHTTPProtocol.serve { _ in
+            switch scenario {
+            case "unconfirmed": return (409, ["kind": "history_busy", "outcome": "unconfirmed", "error": "Unknown"])
+            case "missing": return (409, ["kind": "history_read_capacity", "error": "Unknown"])
+            case "writeBusy": return (500, ["kind": "history_busy", "error": "Check delivery"])
+            case "wrongStatus": return (503, ["kind": "history_busy", "outcome": "not_sent", "error": "Busy"])
+            default: return (409, ["kind": "blocked", "outcome": "not_sent", "error": "Sign in"])
+            }
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "fixture", session: session)
+        let agent = HerdrClient.Agent(address: "t7", name: "bot", state: "live", createdMs: 1, template: nil, status: nil)
+        await #expect(throws: (any Error).self) {
+            try await client.sendPreparedMessage("hello", files: [], to: agent, core: "c", queueIfBusy: true, clientMessageID: "key")
+        }
+        #expect(MockHTTPProtocol.recorded(host).count == 1)
+    }
+
+    @Test func persistentHistoryRefusalExhaustsAsNotDelivered() async {
+        let (host, session) = MockHTTPProtocol.serve { _ in
+            (409, ["kind": "history_busy", "outcome": "not_sent", "error": "Busy"])
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "fixture", session: session)
+        let agent = HerdrClient.Agent(address: "t7", name: "bot", state: "live", createdMs: 1, template: nil, status: nil)
+        await #expect(throws: HerdrClient.Failure.notDelivered("Busy")) {
+            try await client.sendPreparedMessage("hello", files: [], to: agent, core: "c", queueIfBusy: true, clientMessageID: "key")
+        }
+        #expect(MockHTTPProtocol.recorded(host).count == 5)
+    }
+
     @Test(arguments: [true, false]) func ambiguousPostRetriesOnlyWithIdempotency(capable: Bool) async throws {
         let submissions = AwaitableLog<String>()
         let clientMessageID = UUID().uuidString

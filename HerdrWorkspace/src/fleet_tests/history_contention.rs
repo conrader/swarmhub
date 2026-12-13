@@ -177,6 +177,69 @@ async fn client_message_id_deduplicates_multipart_before_staging() {
 }
 
 #[tokio::test]
+async fn quoted_send_has_headroom_even_when_pollers_fill_every_slot() {
+    let (_root, w, core, api) = fixture();
+    let reply: i64 = {
+        let db = w.history.db().unwrap();
+        let key: String = db.query_row(
+            "SELECT launch_key FROM journal WHERE address='t1'", [], |row| row.get(0),
+        ).unwrap();
+        assert!(history::publish_reply_on(&db, &key, "Agent", "Earlier reply", None).unwrap());
+        db.query_row("SELECT id FROM journal WHERE kind='reply'", [], |row| row.get(0)).unwrap()
+    };
+    let pollers: Vec<_> = std::iter::from_fn(|| w.history.reader_slot()).collect();
+    assert!(!pollers.is_empty());
+    assert_eq!(get(&api, DIRECT).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let response = send(&api)
+        .body(json!({"text":TEXT, "client_message_id":"quoted",
+                     "reply_to":{"core":"core","id":reply}}).to_string())
+        .send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let writes = core.writes();
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0]["text"].as_str().unwrap().contains("Earlier reply"));
+    assert_eq!(records(&w), 1);
+    drop(pollers);
+}
+
+#[tokio::test]
+async fn receipt_read_waits_out_a_transient_exclusive_lock() {
+    let (_root, w, core, api) = fixture();
+    w.history.db().unwrap().pragma_update(None, "journal_mode", "DELETE").unwrap();
+    let mut other = history::connection(w.history.file()).unwrap();
+    let writer = other.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive).unwrap();
+    let request = tokio::spawn(idempotent_send(&api, MESSAGE, "transient", false).send());
+    sleep(Duration::from_millis(350)).await;
+    assert!(!request.is_finished());
+    assert!(core.writes().is_empty());
+    writer.rollback().unwrap();
+    assert_eq!(request.await.unwrap().unwrap().status(), StatusCode::OK);
+    assert_eq!(records(&w), 1);
+    assert_eq!(core.writes().len(), 1);
+}
+
+#[tokio::test]
+async fn busy_connection_setup_retries_before_begin() {
+    let (_root, w, _core, _api) = fixture();
+    let agent = serde_json::from_value(json!({
+        "state":"live","address":"t1","created_ms":1,"name":"operator"
+    })).unwrap();
+    w.history.db().unwrap().pragma_update(None, "journal_mode", "DELETE").unwrap();
+    let mut other = history::connection(w.history.file()).unwrap();
+    let writer = other.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive).unwrap();
+    let (result, ()) = tokio::join!(
+        w.history.start_message("core", &agent, TEXT, None, false, &[], None),
+        async {
+            sleep(Duration::from_millis(250)).await;
+            writer.rollback().unwrap();
+        }
+    );
+    assert!(matches!(result.unwrap(), Some(history::MessageAdmission::New(..))));
+    assert_eq!(records(&w), 1);
+}
+
+#[tokio::test]
 async fn released_writer_admits_one_task_and_stages_the_attachment_once() {
     let (_root, w, core, api) = fixture();
     core.stages_files();

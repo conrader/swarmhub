@@ -1076,7 +1076,8 @@ struct HerdrClient: Sendable {
                 try Task.checkCancellation()
                 guard clientMessageID != nil else { throw error }
                 let ambiguous = Self.isAmbiguousDelivery(error)
-                if ambiguous, attempt < retryDelays.count {
+                // A server-reported uncertain write must not enter transport recovery.
+                if ambiguous, (error as? Failure) != .unconfirmedDelivery, attempt < retryDelays.count {
                     try await Task.sleep(for: retryDelays[attempt])
                     continue
                 }
@@ -1849,7 +1850,13 @@ struct HerdrClient: Sendable {
         return try? await recoverTunnel(port)
     }
 
-    private struct Problem: Decodable { let error: String; let outcome: String? }
+    private struct Problem: Decodable {
+        let error: String?
+        let outcome: String?
+        let kind: String?
+
+        var historyContention: Bool { kind == "history_busy" || kind == "history_read_capacity" }
+    }
 
     /// What a status other than 2xx means, with the bridge's own sentence when its body carries one.
     static func failure(status code: Int, body: Data, sendingTask: Bool = false) -> Failure {
@@ -1858,7 +1865,7 @@ struct HerdrClient: Sendable {
         let problem = try? JSONDecoder().decode(Problem.self, from: body)
         if sendingTask, let problem {
             if problem.outcome == "not_sent" { return .notDelivered(problem.error) }
-            if problem.outcome == "unconfirmed" { return .unconfirmedDelivery }
+            if problem.outcome == "unconfirmed" || problem.historyContention { return .unconfirmedDelivery }
             // These task routes return StoreError only before delivery. A failure to
             // record the outcome after delivery is reported separately as uncertain.
             if code == 500, problem.error == "The workspace could not access its saved history. Check the workspace server." {
@@ -1869,7 +1876,18 @@ struct HerdrClient: Sendable {
     }
 
     func send<T: Decodable>(_ request: URLRequest, sendingTask: Bool = false) async throws -> T {
-        let (data, status) = try await raw(request)
+        var (data, status) = try await raw(request)
+        // Reuse the exact JSON or multipart body, including any client_message_id.
+        // Admission refusals are safe even on bridges without idempotency support.
+        if sendingTask, T.self == MessageDelivery.self {
+            for ceiling in [250, 500, 1000, 2000] {
+                guard status == 409, let problem = try? JSONDecoder().decode(Problem.self, from: data),
+                      problem.outcome == "not_sent", problem.historyContention else { break }
+                try await Task.sleep(for: .milliseconds(Int.random(in: (ceiling / 2)...ceiling)))
+                try Task.checkCancellation()
+                (data, status) = try await raw(request)
+            }
+        }
         guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data, sendingTask: sendingTask) }
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
