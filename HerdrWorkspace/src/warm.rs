@@ -359,12 +359,20 @@ fn waiting(history: &History, key: &str) -> Result<Option<Waiting>, StoreError> 
 
 /// Include the same saved instructions, JSON escaping and hints that the first send will apply.
 pub(crate) fn task_fits(history: &History, key: &str, task: &str) -> Result<bool, StoreError> {
+    fits_first_message(history, key, task, true)
+}
+
+pub(crate) fn person_task_fits(history: &History, key: &str, task: &str) -> Result<bool, StoreError> {
+    fits_first_message(history, key, task, false)
+}
+
+fn fits_first_message(history: &History, key: &str, task: &str, outbox: bool) -> Result<bool, StoreError> {
     if core::validate_task(task).is_err() {
         return Ok(false);
     }
     let Some(waiting) = waiting(history, key)? else { return Ok(true); };
     let hints: Vec<_> = waiting.hints.iter().map(String::as_str).collect();
-    Ok(first_outbox_message(task, &waiting.instructions, &hints)
+    Ok(first_message_with_dynamic(task, &waiting.instructions, &hints, None, outbox)
         .is_ok_and(|message| core::validate_task(&message).is_ok()))
 }
 

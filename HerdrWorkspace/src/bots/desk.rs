@@ -999,13 +999,29 @@ pub(crate) async fn completed_background_only(w: &Workspace, agent: &Terminal) -
     !effectively_working(w,agent).await
 }
 
+// Start with active sessions (typically a handful), not all past launches.
+// SQLite preserves the loop order of a CROSS JOIN.
+const NUDGE_LAUNCHES: &str = "SELECT sat.launch_key
+    FROM session_active_task sat
+    CROSS JOIN journal l ON l.launch_key = sat.launch_key
+    WHERE sat.is_user = 0
+      AND EXISTS (
+          SELECT 1 FROM journal t
+          WHERE t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms
+            AND t.kind = 'task' AND t.task_origin = 'user'
+            AND t.state IN ('sent', 'unconfirmed') AND t.in_reply_to IS NULL
+            AND t.id < sat.task_id
+            AND NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = t.id)
+            AND NOT EXISTS (SELECT 1 FROM bot_state bs WHERE bs.key = 'unanswered_nudge:' || t.id)
+      )";
+
 /// Follow terminals holding queued outcomes or delivered handoffs and asks. Core signals a change on subscription
 /// too, closing the gap between the status read and subscribing. The clock also polls
 /// for older Cores and lost connections. No database lock is held across a Core call.
 pub(crate) async fn observe_turns(
     w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
 ) -> Result<(), crate::StoreError> {
-    let mut targets: Vec<String> = w.history.db()?.prepare_cached(
+    let mut targets: Vec<String> = w.history.reader()?.prepare_cached(
         "SELECT DISTINCT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot
          WHERE o.state='pending' AND NOT b.sleeping AND ((o.cause='outcome' AND o.message IS NULL)
            OR EXISTS (SELECT 1 FROM bot_outbox_busy WHERE outbox=o.id))
@@ -1016,23 +1032,9 @@ pub(crate) async fn observe_turns(
          UNION SELECT p.bot FROM person_pending p WHERE p.state='pending' AND p.bot IS NOT NULL",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     {
-        let db = w.history.db()?;
+        let db = w.history.reader()?;
         let nudge_launches: Vec<String> = db
-            .prepare_cached(
-                "SELECT sat.launch_key
-                 FROM session_active_task sat
-                 JOIN journal l ON l.launch_key = sat.launch_key
-                 WHERE sat.is_user = 0
-                   AND EXISTS (
-                       SELECT 1 FROM journal t
-                       WHERE t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms
-                         AND t.kind = 'task' AND t.task_origin = 'user'
-                         AND t.state IN ('sent', 'unconfirmed') AND t.in_reply_to IS NULL
-                         AND t.id < sat.task_id
-                         AND NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = t.id)
-                         AND NOT EXISTS (SELECT 1 FROM bot_state bs WHERE bs.key = 'unanswered_nudge:' || t.id)
-                   )",
-            )?
+            .prepare_cached(NUDGE_LAUNCHES)?
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for key in nudge_launches {
@@ -1389,14 +1391,15 @@ fn fit_riders<T, E>(
 /// waiting quiet tells and notices placed below a clear separator. Gives the text to type and the rows riding
 /// with it. An agent of no bot, or a bot with nothing waiting, types `prompt` as it is.
 pub(crate) fn with_person_riders(history: &crate::history::History, agent: &Terminal, prompt: String) -> (String, Vec<i64>) {
+    let Some(key) = agent.launch_key() else { return (prompt, Vec::new()) };
     let deferred = history.db().ok().and_then(|db| {
-        let key = agent.launch_key()?;
         let Ok(Who::Bot(bot)) = super::of_launch(&db, key) else { return None };
         take_deferred(&db, &bot.id).ok()
     }).unwrap_or_default();
     let room = crate::core::MAX_TASK_BYTES.saturating_sub(prompt.len());
     let fitted = fit_riders(&deferred, &prompt, room, with_person_deferred, |composed| {
-        Ok::<_, std::convert::Infallible>(crate::core::validate_task(composed).is_ok().then(|| composed.to_owned()))
+        // Leave room for the first send's saved instructions and mandatory hints.
+        Ok::<_, crate::StoreError>(warm::person_task_fits(history, key, composed)?.then(|| composed.to_owned()))
     });
     match fitted {
         Ok(Some((riding, text))) => (text, riding),
@@ -1551,22 +1554,30 @@ fn ready_outbox(db: &rusqlite::Connection) -> Vec<Waiting> {
     ready_outbox_at(db, now())
 }
 
-fn ready_outbox_at(db: &rusqlite::Connection, at: i64) -> Vec<Waiting> {
-    let _ = crate::history::History::expire_stale_person_pending(db);
+// The LEFT JOIN permits job retries even after an outbox row left 'pending'.
+// Bound both sources by their indexes before running the correlated lane checks.
+fn ready_outbox_sql() -> String {
     let lane = lane_sql("o");
     let blocked = lane_blocked_sql("o", "?1");
-    db.prepare_cached(&format!(
+    format!(
         "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
                 o.cause='outcome',o.cause='outcome' AND o.message IS NULL,o.mission,{MERGES}
          FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
-         WHERE NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
+         WHERE o.id IN (SELECT id FROM bot_outbox WHERE state='pending'
+                        UNION ALL SELECT outbox FROM job_deliveries WHERE state!='acknowledged' AND retry_ms<=?1)
+           AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
            AND NOT EXISTS (
              SELECT 1 FROM person_pending p WHERE p.bot=o.bot AND p.state IN ('pending','delivering'))
            AND NOT {blocked}
            AND ((d.outbox IS NULL AND o.state='pending' AND o.give_up_ms>?1 AND o.retry_after_ms<=?1)
             OR (d.state!='acknowledged' AND d.retry_ms<=?1))
          ORDER BY {lane}, CASE WHEN d.outbox IS NULL THEN o.created_ms ELSE d.retry_ms END, o.id LIMIT 200",
-    ))
+    )
+}
+
+fn ready_outbox_at(db: &rusqlite::Connection, at: i64) -> Vec<Waiting> {
+    let _ = crate::history::History::expire_stale_person_pending(db);
+    db.prepare_cached(&ready_outbox_sql())
     .and_then(|mut rows| {
         rows.query_map([at], |row| {
             Ok((Waiting {
@@ -2405,7 +2416,10 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     if let Some(carry) = &carry {
         request = super::quota_fallback::with_carry(carry, &request);
     }
-    let compose = |request: &str| if unread {
+    // Standing notes can be recorded before the first successful send. Merged sections
+    // and deferred notices must still leave room for the launch hints in that case.
+    let first_send = unread || warm::Start::of(&w.history, &agent).warm;
+    let compose = |request: &str| if first_send {
         first_outbox_task(&w.history, &key, prefix.clone(), request, item.id,
                           || compact_notes(&bot, policy.clone(), needs_instructions, "team"))
     } else {
@@ -4045,6 +4059,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn direct_followups_search_only_the_original_session_and_receipt() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = history.db().unwrap();
+        let mut plan = db.prepare(concat!("EXPLAIN QUERY PLAN ", include_str!("direct-followups.sql"))).unwrap();
+        let steps = plan.query_map([0_i64, 200], |row| row.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(steps.iter().any(|s| s.contains("bot_history_by_journal")), "{steps:?}");
+        assert_eq!(steps.iter().filter(|s| s.contains("by_session")).count(), 2, "{steps:?}");
+    }
+
+    #[test]
+    fn ready_outbox_looks_up_only_pending_and_due_rows() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = history.db().unwrap();
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {}", ready_outbox_sql())).unwrap();
+        let steps = plan.query_map([0_i64], |row| row.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(steps.iter().any(|s| s.contains("SEARCH o USING INTEGER PRIMARY KEY")), "{steps:?}");
+        assert!(steps.iter().any(|s| s.contains("bot_outbox_by_state")), "{steps:?}");
+        assert!(steps.iter().any(|s| s.contains("job_deliveries_due")), "{steps:?}");
+    }
+
+    #[test]
+    fn unanswered_nudges_look_up_only_active_launches() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = history.db().unwrap();
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {NUDGE_LAUNCHES}")).unwrap();
+        let steps = plan
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(steps.iter().any(|s| s.contains("SEARCH l ") && s.contains("launch_key=?")), "{steps:?}");
+    }
+
     #[tokio::test]
     async fn helper_wakeup_rider_and_single_shot_unanswered_nudge() {
         let (_scratch, history) = testing::journal(&["Jarvis"]);
@@ -4890,6 +4940,172 @@ Started the background server.\n\
             port: 0,
             token: "test-token".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn warm_backlog_person_delivery() {
+        warm_backlog(true, 416, 62).await; // 419 mandatory bytes including " | "
+        warm_backlog(true, 419, 62).await; // 419 bytes of hints alone
+    }
+
+    #[tokio::test]
+    async fn warm_backlog_outbox_delivery() {
+        warm_backlog(false, 416, 62).await;
+        warm_backlog(false, 419, 62).await;
+    }
+
+    #[tokio::test]
+    async fn warm_backlog_16340_plus_419_preserves_unsent_work() {
+        warm_backlog(true, 416, 63).await;
+        warm_backlog(false, 416, 63).await;
+    }
+
+    #[tokio::test]
+    async fn warm_backlog_larger_queues_preserve_every_notice() {
+        for count in [64, 128] {
+            warm_backlog(true, 416, count).await;
+            warm_backlog(false, 416, count).await;
+        }
+    }
+
+    async fn warm_backlog(person: bool, hint_bytes: usize, count: usize) {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Main"]);
+        let bot = testing::bot(&history, "Main");
+        let hint = "ż".repeat(208) + &"x".repeat(hint_bytes - 416);
+        assert_eq!(hint.len(), hint_bytes);
+        let (launch, key) = warm::start(&history, "core", &bot.agent_name, None, "{}", "", &[&hint])
+            .unwrap().unwrap();
+        let agent = serde_json::json!({
+            "address":"t1", "created_ms":42, "name":bot.agent_name,
+            "state":"live", "template":"codex", "status":{"state":"idle"},
+            "turn":1, "labels":{"swarmhub.workspace":"agent", "swarmhub.launch":key}
+        });
+        let terminal: Terminal = serde_json::from_value(agent.clone()).unwrap();
+        history.finish(launch, crate::history::State::Sent, None, Some(&terminal)).unwrap();
+        // Standing notes have been recorded, but no first message has reached Core yet.
+        super::super::noted(&history, &bot.id, &key).unwrap();
+        assert!(warm::Start::of(&history, &terminal).warm);
+        let socket = scratch.path().join("backlog.sock");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let terminals = Arc::new(Mutex::new(vec![agent]));
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(),
+            Arc::new(Mutex::new(Vec::new())), calls.clone());
+        let w = test_workspace(&history, socket);
+        let requests = ["Check the report.", "Check again.", "Verify totals.", "Show changes.",
+                        "List exceptions.", "Explain delays.", "Summarize findings."];
+        let exact = count == 63;
+        // Keep the 128-row fixture within two turns, including the coalesced requests.
+        let payload = match count { 63 => 240, 128 => 210, _ => 300 };
+        let mut notices: Vec<_> = (0..count)
+            .map(|i| format!("Notice {i:02} {}", "x".repeat(payload))).collect();
+        if exact {
+            // The old fit accepted the entire backlog before appending the mandatory suffix.
+            let compose = |rows: &[String]| {
+                let texts = rows.iter().map(String::as_str).collect::<Vec<_>>();
+                if person { with_person_deferred(requests[0], &texts) }
+                else { with_deferred(requests[0], &texts) }
+            };
+            let padding = 16_340 - compose(&notices).len();
+            notices.last_mut().unwrap().push_str(&"x".repeat(padding));
+            let original = compose(&notices);
+            assert_eq!(original.len(), 16_340);
+            assert_eq!(format!("{original} | {hint}").len(), 16_759);
+            assert!(crate::core::validate_task(&original).is_ok());
+            assert!(warm::first_message(&original, "", &[&hint]).is_err());
+        }
+        for (i, notice) in notices.iter().enumerate() {
+            history.db().unwrap().execute(
+                "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+                 VALUES(?1,'note',?2,'deferred',?3,?4)",
+                params![bot.id, notice, i, now() + 600_000],
+            ).unwrap();
+        }
+
+        let mut tasks = Vec::new();
+        if person {
+            // Queue every original before the first write. After the warm send the rest
+            // can share a turn, but each must retain its own journal entry.
+            for request in requests {
+                let crate::history::MessageAdmission::New(task, _) = history
+                    .start_message("core", &terminal, request, None, false, &[], None).await.unwrap().unwrap()
+                else { panic!("expected a new message") };
+                history.enqueue_person_pending(Some(&bot.id), "core", &terminal, task, request).unwrap();
+                tasks.push(task);
+            }
+            assert_eq!(history.db().unwrap().query_row(
+                "SELECT count(*) FROM person_pending WHERE bot=?1 AND state='pending'",
+                [&bot.id], |r| r.get::<_, usize>(0)).unwrap(), 7);
+        }
+        let delivered_ms = || history.db().unwrap().query_row(
+            "SELECT delivered_ms FROM warm_launches WHERE launch=?1",
+            [launch], |r| r.get::<_, Option<i64>>(0)).unwrap();
+        assert_eq!(delivered_ms(), None);
+
+        let mut delivered = 0;
+        for turn in 0..2 {
+            if person {
+                let pending = crate::history::History::pending_person_messages(&history.db().unwrap()).unwrap();
+                if exact && turn == 0 {
+                    terminals.lock().unwrap()[0]["test_refuse_send"] = serde_json::json!(true);
+                    assert!(!deliver_person(&w, &pending[0]).await);
+                    assert!(calls.lock().unwrap().is_empty());
+                    assert_eq!(delivered_ms(), None);
+                    let db = history.db().unwrap();
+                    assert_eq!(db.query_row(
+                        "SELECT count(*) FROM person_pending WHERE bot=?1 AND state='pending'",
+                        [&bot.id], |r| r.get::<_, usize>(0)).unwrap(), 7);
+                    assert!(take_deferred(&db, &bot.id).unwrap().iter().map(|(_, text)| text).eq(&notices));
+                    terminals.lock().unwrap()[0]["test_refuse_send"] = serde_json::json!(false);
+                }
+                assert!(deliver_person(&w, &pending[0]).await);
+            } else {
+                history.db().unwrap().execute(
+                    "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+                     VALUES(?1,'note',?2,'pending',?3,?4)",
+                    params![bot.id, requests[turn], now(), now() + 600_000],
+                ).unwrap();
+                let waiting = ready_outbox(&history.db().unwrap());
+                assert!(matches!(deliver(&w, &waiting[0]).await, Outcome::Typed));
+            }
+            let sends = calls.lock().unwrap();
+            assert_eq!(sends.len(), turn + 1);
+            let wire = sends[turn]["text"].as_str().unwrap();
+            // The profile suffix has its own bounded allowance. Hints and all riders
+            // belong to the task itself and must fit the unextended 16 KiB limit.
+            let task = wire.rsplit_once("\n\n[SwarmHub person profile] ").map_or(wire, |(task, _)| task);
+            assert!(task.len() <= crate::core::MAX_TASK_BYTES);
+            crate::core::validate_task(task).unwrap();
+            crate::person_profile::validate_prompt(wire).unwrap();
+            for (i, request) in requests.iter().enumerate() {
+                let expected = if person { i.min(1) == turn } else { i == turn };
+                assert_eq!(wire.matches(*request).count(), usize::from(expected));
+            }
+            assert_eq!(wire.matches(hint.as_str()).count(), usize::from(turn == 0));
+            assert!(delivered_ms().is_some());
+            assert!(!warm::Start::of(&history, &terminal).warm);
+            let remaining = take_deferred(&history.db().unwrap(), &bot.id).unwrap();
+            let end = notices.len() - remaining.len();
+            assert!(end > delivered);
+            assert_eq!(end < notices.len(), turn == 0);
+            assert!(remaining.iter().map(|(_, text)| text).eq(&notices[end..]));
+            for (i, notice) in notices.iter().enumerate() {
+                assert_eq!(wire.matches(notice).count(), usize::from((delivered..end).contains(&i)));
+            }
+            delivered = end;
+        }
+        assert_eq!(delivered, notices.len());
+        assert!(crate::history::History::pending_person_messages(&history.db().unwrap()).unwrap().is_empty());
+        assert!(ready_outbox(&history.db().unwrap()).is_empty());
+        for (task, request) in tasks.into_iter().zip(requests) {
+            let original: String = history.db().unwrap().query_row(
+                "SELECT j.text FROM journal j JOIN person_pending p ON p.task=j.id
+                 WHERE j.id=?1 AND p.state='delivered' AND j.state IN ('sent','start_not_observed')",
+                [task], |r| r.get(0)).unwrap();
+            assert_eq!(original, request);
+        }
+        server.abort();
     }
 
     #[test]

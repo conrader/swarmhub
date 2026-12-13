@@ -365,3 +365,131 @@ func workspaceSubmissionUpgradesWaitingHeadWithoutAnotherSend(promptCheck: Bool)
     #expect(bodies[1]["reply_to"] == nil)
     #expect(bodies[1]["text"] as? String == "In reply to “historical”\nnext")
 }
+
+enum SubmissionFault: CaseIterable, Sendable {
+    case refused, lost, missingID, unconfirmed, malformed, gateway, tunnel
+}
+
+@Test(arguments: SubmissionFault.allCases) @MainActor
+func workspaceSubmissionRecoversWithoutPathOrRosterChange(fault: SubmissionFault) async throws {
+    let accepted = fault != .refused && fault != .tunnel
+    let defaults = isolatedDefaults()
+    let bot = Bot(name: "Fixture", backend: .herdr)
+    let id = bot.id.uuidString.lowercased()
+    let endpoint = "/api/bots/\(id)/messages"
+    let posts = AwaitableLog<Data>()
+    let delays = AwaitableLog<Duration>()
+    let http = MockHTTPProtocol.serve { request in
+        let path = request.url?.path ?? ""
+        if path == endpoint, let data = request.bodyData {
+            posts.append(data)
+            if posts.all.count == 1 {
+                switch fault {
+                case .refused: return (0, URLError(.cannotConnectToHost))
+                case .lost: return (0, URLError(.networkConnectionLost))
+                case .missingID: return (202, ["queued": true])
+                case .unconfirmed: return (500, ["error": "unknown", "outcome": "unconfirmed"])
+                case .malformed: return (202, ["queued": true, "task_id": "invalid"])
+                case .gateway: return (503, ["error": "Unavailable"])
+                case .tunnel: break
+                }
+            }
+            return (202, ["queued": true, "task_id": 41])
+        }
+        if path.hasPrefix(endpoint + "/by-client/") {
+            return accepted ? (200, ["queued": true, "task_id": 41]) : (404, [:])
+        }
+        if path == endpoint + "/41" {
+            return (200, ["core": "core", "address": "t1", "created_ms": 42, "state": "sent"])
+        }
+        if path == "/api/history/core/t1/42" {
+            let items: [[String: Any]] = [
+                ["id": 41, "kind": "task", "state": "sent", "text": "fixture"],
+                ["id": 45, "kind": "reply", "reply_to_id": 41, "text": "answer"]
+            ]
+            return (200, ["items": items])
+        }
+        return (404, [:])
+    }
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
+    let server = HerdrServer(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: "http://\(http.host)")
+    store.saveHerdrServer(server, token: "fixture")
+    let stalled = LockedValue(fault == .tunnel)
+    store.herdrClientSetup = { client in
+        client.session = http.session
+        if fault == .tunnel {
+            client.prepare = {
+                if stalled.swap(false) { throw HerdrTunnel.Failure.timedOut }
+                return 8787
+            }
+        }
+    }
+    store.bots = [bot]
+    store.botQueueCores[server] = "core"
+    defaults.set([id], forKey: "herdrTeamMembers.\(server.id)")
+    store.sendRetryDelays = [.seconds(1), .seconds(3)]
+    store.sendRetrySleep = { delays.append($0) }
+    try #require(store.send(text: "fixture", bot: bot, conversation: bot, replyToID: nil))
+    let user = try #require(bot.messages.first { $0.role == .user })
+    try await waitUntil(timeout: .seconds(10)) { bot.messages.contains { $0.content == "answer" } }
+    #expect(store.turns.nextMessages.isEmpty)
+    #expect(delays.all == [.seconds(1)])
+    #expect(posts.all.count == (fault == .refused ? 2 : 1))
+    for data in posts.all {
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(body["client_message_id"] as? String == user.id.uuidString)
+    }
+    let requests = MockHTTPProtocol.recorded(http.host)
+    let lookup = endpoint + "/by-client/" + user.id.uuidString
+    let paths = [endpoint, lookup, endpoint + "/41", "/api/history/core/t1/42"]
+    let delivery = requests.filter { paths.contains($0.url?.path ?? "") }
+    let initial = fault == .tunnel ? [lookup] : [endpoint, lookup]
+    let expected = initial + (accepted ? [] : [endpoint]) + [endpoint + "/41", "/api/history/core/t1/42"]
+    #expect(delivery.compactMap { $0.url?.path } == expected)
+    for request in delivery {
+        let limit: TimeInterval = request.httpMethod == "POST" ? 15 : 8
+        #expect(request.timeoutInterval <= limit, "\(request.url?.path ?? "")")
+    }
+    #expect(bot.messages.filter { $0.role == .assistant }.count == 1)
+}
+
+@Test(arguments: [true, false]) @MainActor
+func workspaceSubmissionStopsWhenLookupFails(refused: Bool) async throws {
+    let defaults = isolatedDefaults()
+    let bot = Bot(name: "Fixture", backend: .herdr)
+    let id = bot.id.uuidString.lowercased()
+    let endpoint = "/api/bots/\(id)/messages"
+    let delays = AwaitableLog<Duration>()
+    let http = MockHTTPProtocol.serve { request in
+        if request.url?.path == endpoint { return (0, URLError(.timedOut)) }
+        if request.url?.path.hasPrefix(endpoint + "/by-client/") == true {
+            if refused { return (401, ["error": "Expired token"]) }
+            return (0, URLError(.timedOut))
+        }
+        return (404, [:])
+    }
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
+    let server = HerdrServer(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: "http://\(http.host)")
+    store.saveHerdrServer(server, token: "fixture")
+    store.herdrClientSetup = { $0.session = http.session }
+    store.bots = [bot]
+    store.botQueueCores[server] = "core"
+    defaults.set([id], forKey: "herdrTeamMembers.\(server.id)")
+    store.sendRetryDelays = [.seconds(1), .seconds(3)]
+    store.sendRetrySleep = { delays.append($0) }
+    for text in ["first", "second"] {
+        try #require(store.send(text: text, bot: bot, conversation: bot, replyToID: nil))
+    }
+    let user = try #require(bot.messages.first { $0.role == .user })
+    let lookups = refused ? 1 : 2
+    try await waitUntil(timeout: .seconds(10)) {
+        store.turns.nextMessages.first?.submissionAttempts == 1 + lookups &&
+            store.turns.submittingDirectFollowUps.isEmpty && user.metadata[AppStore.Submission.problem] != nil
+    }
+    let requests = MockHTTPProtocol.recorded(http.host)
+    #expect(delays.all == Array(store.sendRetryDelays.prefix(lookups)))
+    #expect(requests.filter { $0.httpMethod == "POST" }.count == 1)
+    #expect(requests.filter { $0.url?.path == endpoint + "/by-client/" + user.id.uuidString }.count == lookups)
+    #expect(store.turns.nextMessages.map { $0.bubble.content } == ["first", "second"])
+    #expect(user.metadata[AppStore.Submission.attempted] == "1")
+}

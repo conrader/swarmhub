@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import select
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,9 +21,16 @@ def verify(bridge, codex):
         (home / "hooks.json").write_text(
             '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/bin/true"}]}]}}'
         )
+        with sqlite3.connect(root / "journal.sqlite3") as db:
+            db.executescript("""
+                CREATE TABLE journal(id INTEGER PRIMARY KEY, launch_key TEXT);
+                CREATE TABLE helpers(launch INTEGER, is_review INTEGER);
+                CREATE TABLE bot_state(key TEXT, value TEXT);
+            """)
+            db.execute("INSERT INTO journal VALUES(1,?)", ("0" * 32,))
         environment = {
             "PATH": os.environ["PATH"], "HOME": str(root), "CODEX_HOME": str(home),
-            "SWARMHUB_CODEX_BIN": codex, "SWARMHUB_JOURNAL": str(root / "unused.sqlite3"),
+            "SWARMHUB_CODEX_BIN": codex, "SWARMHUB_JOURNAL": str(root / "journal.sqlite3"),
             "SWARMHUB_LAUNCH_KEY": "0" * 32,
         }
         with (root / "startup.log").open("wb") as log:

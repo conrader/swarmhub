@@ -1694,6 +1694,18 @@ pub(crate) fn untyped(ctx: &Ctx<'_>, outbox: i64, why: &str) -> rusqlite::Result
     Ok(())
 }
 
+// Avoid reading every completed message under the history write lock on each tick.
+const SETTLED_ATTEMPTS: &str =
+    "SELECT o.id FROM bot_outbox o JOIN journal j ON j.id=o.task
+         WHERE o.id IN (SELECT id FROM bot_outbox WHERE state='typing'
+                        UNION ALL SELECT id FROM bot_outbox WHERE state IN ('typed','failed') AND delivery_receipt='uncertain')
+           AND o.cause IN ('message','outcome','checkin')
+           AND ((o.state='typing' AND (j.state IN ('sent','not_sent')
+                  OR EXISTS (SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task)))
+             OR (o.state IN ('typed','failed') AND o.delivery_receipt='uncertain'
+                  AND (j.state='sent' OR EXISTS (SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task))))
+           AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)";
+
 /// Gives up what has waited too long to be typed.
 pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     // A job remains in the completion inbox until acknowledged and can be
@@ -1707,13 +1719,7 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     // The journal can settle after the transport returns or the workspace restarts.
     // Read it before expiring an attempt or running the check-in's answer timer.
     let settled = ctx.db.prepare_cached(
-        "SELECT o.id FROM bot_outbox o JOIN journal j ON j.id=o.task
-         WHERE o.cause IN ('message','outcome','checkin')
-           AND ((o.state='typing' AND (j.state IN ('sent','not_sent')
-                  OR EXISTS (SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task)))
-             OR (o.state IN ('typed','failed') AND o.delivery_receipt='uncertain'
-                  AND (j.state='sent' OR EXISTS (SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task))))
-           AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)",
+        SETTLED_ATTEMPTS,
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
     for id in settled { reconcile_delivery(ctx, id)?; }
     // A transport call may still be returning when its cutoff arrives. Arm the associated
@@ -2716,10 +2722,12 @@ pub(crate) struct Lines<'a> {
 /// `before`, when that is given).
 pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Vec<Entry>> {
     let newest_first = lines.after.is_none() || lines.before.is_some();
+    // Avoid scanning the entire workspace history to fill a quiet bot's page.
+    let scope = if lines.bot.is_some() { "bot=?3" } else { "?3 IS NULL" };
     let mut rows: Vec<Entry> = db
         .prepare_cached(&format!(
             "SELECT id,bot,kind,text,at_ms,unread,notify,code,journal,checkin,promise,message,final_status_work,final_status_by FROM bot_history
-             WHERE id>?1 AND id<?2 AND (?3 IS NULL OR bot=?3) AND (?4 IS NULL OR kind=?4)
+             WHERE id>?1 AND id<?2 AND {scope} AND (?4 IS NULL OR kind=?4)
              ORDER BY id {} LIMIT ?5",
             if newest_first { "DESC" } else { "ASC" }
         ))?
@@ -2899,6 +2907,23 @@ mod tests {
     use crate::history::History;
 
     const T0: i64 = 1_000_000;
+
+    #[test]
+    fn settlement_queries_only_typing_and_uncertain_attempts() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = history.db().unwrap();
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {SETTLED_ATTEMPTS}")).unwrap();
+        let steps = plan.query_map([], |row| row.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        // Depending on SQLite's estimates the outer lookup is either by rowid
+        // or two indexed OR branches (typing and the partial uncertain index).
+        let by_id = steps.iter().any(|s| s.contains("SEARCH o USING INTEGER PRIMARY KEY"));
+        let by_state = steps.iter().any(|s| s.contains("SEARCH o USING INDEX bot_outbox_by_state"))
+            && steps.iter().any(|s| s.contains("SEARCH o USING INDEX bot_outbox_uncertain"));
+        assert!(by_id || by_state, "{steps:?}");
+        assert!(steps.iter().any(|s| s.contains("bot_outbox_uncertain")), "{steps:?}");
+        assert!(!steps.iter().any(|s| s.starts_with("SCAN o ") || s.starts_with("SCAN bot_outbox ")), "{steps:?}");
+    }
 
     fn count(history: &History, sql: &str) -> i64 {
         history

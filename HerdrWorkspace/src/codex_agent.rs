@@ -62,12 +62,37 @@ fn bot_context_config(
 
 pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let (journal, key) = session()?;
-    let path = env::current_exe()?;
+    let role = launch_role(&journal, &key);
+    let mut path = env::current_exe()?;
+    let mut args: Vec<_> = env::args_os().skip(2).collect();
+    if role == LaunchRole::ReviewHelper {
+        // Core can strip environment variables. The service passes the
+        // canonical publisher independently of the ephemeral executable.
+        let supplied = env::var_os("SWARMHUB_PUBLISHER");
+        let publisher = if args.first().is_some_and(|arg| arg == crate::helpers::REVIEW_PUBLISHER) {
+            let stable = args.get(1).ok_or(crate::helpers::REVIEW_BLOCKED)?.clone();
+            if supplied.is_some_and(|value| value != stable) {
+                return Err(crate::helpers::REVIEW_BLOCKED.into());
+            }
+            args.drain(..2);
+            Some(stable)
+        } else {
+            supplied
+        };
+        if let Some(publisher) = publisher {
+            let publisher = std::path::PathBuf::from(publisher);
+            if !publisher.is_absolute() || publisher.canonicalize().ok().as_ref() != Some(&publisher)
+                || !crate::helpers::matches_bridge(&publisher, &std::fs::File::open(&path)?)?
+            {
+                return Err(crate::helpers::REVIEW_BLOCKED.into());
+            }
+            path = publisher;
+        }
+    }
     let path = path
         .to_str()
         .filter(|path| !path.chars().any(char::is_control))
         .ok_or("The workspace binary needs a UTF-8 path without control characters.")?;
-    let mut args: Vec<_> = env::args_os().skip(2).collect();
     let approvals = args
         .first()
         .is_some_and(|arg| arg == "--workspace-approvals");
@@ -78,8 +103,18 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     // (a resumed session, a fixed sandbox) starts directly, with review policy still applied.
     let plain = args.is_empty();
     let auto_enabled = plain && crate::bot_agent_settings::project_auto();
-    let role = launch_role(&journal, &key);
     crate::runtimes::ModelAgent::Codex.add_model_arg(&mut args)?;
+    // Validate before trust discovery or streaming can start any Codex process.
+    if role == LaunchRole::Unresolved {
+        return Err("Cannot verify the Codex launch identity.".into());
+    }
+    if role == LaunchRole::ReviewHelper {
+        if !plain || !matches!(args.as_slice(), [flag, model] if flag == "--model" && model == ASTRA_MODEL) {
+            return Err(crate::helpers::REVIEW_BLOCKED.into());
+        }
+        let db = history::connection(&journal)?;
+        crate::helpers::verify_review(&db, crate::helpers::ReviewLaunch::Wrapper(&key))?;
+    }
     let cwd = env::current_dir().ok();
     let reviews_dir =
         (role == LaunchRole::ReviewHelper).then(|| crate::helpers::cli::reviews_dir(&journal));
@@ -232,11 +267,15 @@ fn launch_role_from_db(db: &rusqlite::Connection, key: &str) -> LaunchRole {
                 'review_helper:' || ?1, 'review_check:' || ?1, 'review_dir:' || ?1
             )),
             (SELECT h.is_review FROM helpers h JOIN journal j ON j.id = h.launch
-             WHERE j.launch_key = ?1)",
+             WHERE j.launch_key = ?1),
+            EXISTS(SELECT 1 FROM journal WHERE launch_key = ?1)",
         [key],
         |row| {
             let has_review_metadata: bool = row.get(0)?;
             let review_flag: Option<i64> = row.get(1)?;
+            if !has_review_metadata && !row.get::<_, bool>(2)? {
+                return Ok(LaunchRole::Unresolved);
+            }
             Ok(match (has_review_metadata, review_flag) {
                 (false, None) => LaunchRole::NotHelper,
                 (false, Some(0)) => LaunchRole::CodingHelper,
@@ -501,7 +540,6 @@ mod tests {
         for (key, expected_role) in [
             (helper.as_str(), LaunchRole::CodingHelper),
             (parent.as_str(), LaunchRole::NotHelper),
-            ("unknown-launch", LaunchRole::NotHelper),
         ] {
             let role = launch_role(history.file(), key);
             assert_eq!(role, expected_role);
@@ -540,6 +578,7 @@ mod tests {
         assert!(remote.is_empty());
         assert!(server_only.is_empty());
 
+        assert_eq!(launch_role(history.file(), "unknown-launch"), LaunchRole::Unresolved);
         db.execute("UPDATE helpers SET is_review = 1", []).unwrap();
         assert_eq!(launch_role(history.file(), &helper), LaunchRole::ReviewHelper);
         db.execute("UPDATE helpers SET is_review = 0", []).unwrap();
@@ -653,7 +692,7 @@ mod tests {
             "/opt/bin/swarmhub-herdr",
             true,
             false,
-            launch_role(history.file(), "normal-key"),
+            LaunchRole::NotHelper,
             &[],
             Some(&review_cwd),
             Some(&reviews_dir),

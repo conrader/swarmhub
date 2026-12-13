@@ -630,18 +630,33 @@ fn starts_alphanumeric(value: &str) -> bool {
 }
 
 pub(crate) fn command_words(command: &str) -> Option<impl Iterator<Item = &str>> {
-    // Interpret neither the shell nor its arguments. Recognize a literal
-    // executable only; complicated wrappers can be labeled in the catalog.
-    if command.contains([
+    Some(literal_words(command)?.skip_while(|word| assignment(word).is_some()))
+}
+
+// Keep assignments visible to callers validating the complete argv. Service
+// templates quote an executable containing spaces. Accept a whole quoted
+// executable only, without expanding substitutions or shell fragments.
+pub(crate) fn literal_words(command: &str) -> Option<impl Iterator<Item = &str>> {
+    let command = command.trim_start_matches([' ', '\t']);
+    let (program, rest) = match command.chars().next()? {
+        quote @ ('\'' | '"') => {
+            let (path, rest) = command[1..].split_once(quote)?;
+            if !path.starts_with('/') || !rest.starts_with([' ', '\t'])
+                || path.chars().any(char::is_control)
+                || (quote == '"' && path.contains(['$', '`', '\\']))
+            {
+                return None;
+            }
+            (Some(path), rest)
+        }
+        _ => (None, command),
+    };
+    if rest.contains([
         '\n', '\r', '\'', '"', '$', '\\', '`', '&', '|', ';', '<', '>', '(', ')', '#',
     ]) {
         return None;
     }
-    let mut words = command.split_ascii_whitespace().peekable();
-    while words.peek().is_some_and(|word| assignment(word).is_some()) {
-        words.next();
-    }
-    Some(words)
+    Some(program.into_iter().chain(rest.split_ascii_whitespace()))
 }
 
 fn assignment(word: &str) -> Option<(&str, &str)> {
@@ -678,7 +693,12 @@ pub(crate) fn review_wrapper(command: &str) -> bool {
 
 fn model_agent(command: &str) -> Option<ModelAgent> {
     let mut words = command_words(command)?;
-    if words.next()?.rsplit('/').next() != Some("swarmhub-herdr") {
+    let program = words.next()?;
+    // Cargo gives the unit test executable a hashed filename.
+    let bridge = program.rsplit('/').next() == Some("swarmhub-herdr");
+    #[cfg(test)]
+    let bridge = bridge || std::env::current_exe().ok().as_deref() == Some(std::path::Path::new(program));
+    if !bridge {
         return None;
     }
     let wrapper = words.next()?;

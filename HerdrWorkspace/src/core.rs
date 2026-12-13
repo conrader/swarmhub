@@ -12,6 +12,7 @@ use tokio::{
 const LABEL: &str = "swarmhub.workspace";
 const LABEL_VALUE: &str = "agent";
 const LAUNCH_LABEL: &str = "swarmhub.launch";
+const ASTRA_TEMPLATE: &str = "swarmhub.astra-template";
 const TEMPLATE_LABEL: &str = "swarmhub.direct-template";
 /// A terminal that signs an AI program in again (`crate::ai_sign_in`): never a bot's agent, never in the roster.
 const SIGN_IN_VALUE: &str = "sign-in";
@@ -191,6 +192,7 @@ pub struct HelperOf<'a> {
 
 pub enum LaunchSource {
     Template(String, String),
+    Astra(String, crate::helpers::ReviewProgram, String),
     /// The template's program alone: nothing is typed (`warm`).
     Warm(String),
     FixtureWarm { template: String, core: String },
@@ -723,8 +725,14 @@ impl Core {
         source: LaunchSource,
         env: LaunchEnv<'_>,
     ) -> Result<Terminal, Failure> {
+        let mut astra = None;
         let mut reviewed = None;
         let (template, task, line, fixture_core) = match source {
+            LaunchSource::Astra(template, program, task) => {
+                crate::person_profile::validate_prompt(&task)?;
+                astra = Some((program, task));
+                (template, None, None, None)
+            }
             LaunchSource::Template(template, task) => (template, Some(task), None, None),
             LaunchSource::Warm(template) => (template, None, None, None),
             LaunchSource::FixtureWarm { template, core } => (template, None, None, Some(core)),
@@ -744,11 +752,14 @@ impl Core {
             crate::person_profile::validate_prompt(task)?;
         }
         let mut labels = BTreeMap::from([(LABEL, LABEL_VALUE), (LAUNCH_LABEL, env.key)]);
-        let argv = match (task, &line) {
-            (Some(task), _) => vec![template.clone(), task],
-            // Core starts the template's command and, with no task and no Markdown body, types nothing.
-            (None, None) => vec![template.clone()],
-            (None, Some(_)) => {
+        let argv = match (task, &line, &astra) {
+            (Some(task), _, _) => vec![template.clone(), task],
+            (None, _, Some(_)) => {
+                labels.insert(ASTRA_TEMPLATE, &template);
+                Vec::new() // Set the verified argv after waiting for launch capacity.
+            }
+            (None, None, None) => vec![template.clone()],
+            (None, Some(_), None) => {
                 // Calling terminal.run with a template name would paste its Markdown body.
                 labels.insert(TEMPLATE_LABEL, &template);
                 Vec::new()
@@ -844,6 +855,11 @@ impl Core {
             } else {
                 None
             };
+            if let Some((program, _)) = &astra {
+                let (argv, publisher) = program.checked_argv()?;
+                params["env"]["SWARMHUB_PUBLISHER"] = json!(publisher);
+                params["argv"] = json!(argv);
+            }
             self.rpc(method, params, 85, true).await?
         };
         terminal.hydrate_template();
@@ -853,6 +869,17 @@ impl Core {
                 || terminal.labels.get(REVIEWED_LABEL) != Some(&role.command_sha256))
         {
             return Err(Failure::Uncertain);
+        }
+        // A direct program has no Core template body or first message. Wait
+        // for its own idle report, then submit once with the idle condition.
+        if let Some((_program, task)) = astra {
+            if !terminal.managed() || terminal.launch_key() != Some(env.key)
+                || terminal.template.as_deref() != Some(template.as_str())
+            {
+                return Err(Failure::Uncertain);
+            }
+            self.deliver_review(&mut terminal, &task).await;
+            return Ok(terminal);
         }
         // Core returns the initial terminal snapshot with its first-message receipt. If it
         // withheld the task at a dialog, include the current status that explains why.
@@ -872,6 +899,61 @@ impl Core {
         } else {
             Err(Failure::Uncertain)
         }
+    }
+
+    // Once Core has created the terminal, every outcome belongs to that
+    // launch. Only status reads are safe to repeat. A lost send response
+    // stays unconfirmed until a reply proves delivery.
+    async fn deliver_review(&self, terminal: &mut Terminal, task: &str) {
+        let until = Instant::now() + Duration::from_secs(75);
+        let mut failures = 0;
+        let reason = loop {
+            if terminal.first_message.is_some() {
+                return;
+            }
+            if terminal.require_live().is_err() {
+                break "The review process exited before delivery.";
+            }
+            if terminal.retry_state().is_some() {
+                terminal.first_message = match self.send_terminal(terminal, task, Some("idle")).await {
+                    Ok(_) => Some(FirstMessage { sent: true, reason: None }),
+                    Err(error) => match crate::delivery_failure(&error) {
+                        (crate::history::State::NotSent, detail) => Some(FirstMessage {
+                            sent: false,
+                            reason: Some(detail.unwrap_or("Core could not accept the review task.").into()),
+                        }),
+                        _ => None,
+                    },
+                };
+                return;
+            }
+            if let Some(status) = terminal.status.as_ref().filter(|s| s.state == "blocked") {
+                break if status.kind.as_deref() == Some("auth") {
+                    "Sign in to the agent, then retry this message."
+                } else {
+                    "The review terminal is blocked."
+                };
+            }
+            if Instant::now() >= until {
+                break "The review terminal did not become ready.";
+            }
+            sleep(Duration::from_millis(150)).await;
+            match self.agent(&terminal.address, terminal.created_ms).await {
+                Ok(current) if current.launch_key() == terminal.launch_key()
+                    && current.template == terminal.template => {
+                    *terminal = current;
+                    failures = 0;
+                }
+                Ok(_) | Err(Failure::Missing) => break "The review terminal changed.",
+                Err(_) => {
+                    failures += 1;
+                    if failures >= 3 {
+                        break "Core could not confirm the review terminal was ready.";
+                    }
+                }
+            }
+        };
+        terminal.first_message = Some(FirstMessage { sent: false, reason: Some(reason.into()) });
     }
 
     pub async fn agent(&self, id: &str, created: u64) -> Result<Terminal, Failure> {
@@ -1601,6 +1683,12 @@ impl Terminal {
     }
 
     fn hydrate_template(&mut self) {
+        if self.template.is_none() && self.launch_key().is_some()
+            && let Some(name) = self.labels.get(ASTRA_TEMPLATE)
+            && matches!(name.as_str(), "codex" | "swarmhub-codex")
+        {
+            self.template = Some(name.clone());
+        }
         if self.template.is_none() && self.uses_opencode_api() {
             self.template = self.labels.get(TEMPLATE_LABEL).cloned();
         }
@@ -1896,6 +1984,47 @@ mod tests {
                 assert!(core.escape_antigravity(&other).await.is_err());
             }).await;
             assert_eq!(server.await.unwrap(), expected_keys);
+        }
+    }
+
+    #[tokio::test]
+    async fn review_keeps_terminal_on_status_outage_identity_change_and_send_rejection() {
+        for (mode, expected_calls) in [("outage", 3), ("changed", 1), ("rejected", 1), ("receipt", 0)] {
+            let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+            let server = tokio::spawn(async move {
+                let mut count = 0;
+                while let Some(stream) = connections.recv().await {
+                    count += 1;
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let call: Value = serde_json::from_str(&line).unwrap();
+                    let reply = if mode == "rejected" {
+                        assert_eq!(call["method"], "terminal.send");
+                        json!({"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"blocked","data":{"kind":"blocked"}}})
+                    } else {
+                        assert_eq!(call["method"], "terminal.get");
+                        if mode == "outage" {
+                            continue;
+                        }
+                        let mut other = terminal("idle", 1);
+                        other["labels"][LAUNCH_LABEL] = json!("other");
+                        json!({"jsonrpc":"2.0","id":1,"result":other})
+                    };
+                    stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+                count
+            });
+            let mut initial = terminal(if mode == "rejected" { "idle" } else { "starting" }, 1);
+            initial["labels"][LAUNCH_LABEL] = json!("original");
+            if mode == "receipt" {
+                initial["first_message"] = json!({"sent":true});
+            }
+            let mut agent: Terminal = serde_json::from_value(initial).unwrap();
+            CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_review(&mut agent, PROMPT)).await;
+            assert_eq!(agent.launch_key(), Some("original"));
+            assert_eq!(agent.first_message.unwrap().sent, mode == "receipt");
+            assert_eq!(server.await.unwrap(), expected_calls);
         }
     }
 

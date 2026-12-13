@@ -3,6 +3,24 @@ import Testing
 @testable import AgentApp
 
 struct HerdrTunnelSendTests {
+    @Test @MainActor func tunnelTimeoutBeforeSubmissionIsSafeToRetry() async throws {
+        let http = MockHTTPProtocol.serve { _ in (500, [:]) }
+        var client = HerdrClient(baseURL: URL(string: "http://\(http.host)")!, token: "fixture", session: http.session)
+        client.prepare = { throw HerdrTunnel.Failure.timedOut }
+        let id = UUID()
+        let backend = HerdrBackend(client: client, botName: "Test", botID: id, template: nil)
+        let stream = try await backend.send(.init(sessionID: id.uuidString, systemPrompt: "", messages: [("user", "Choice")]))
+        do {
+            for try await _ in stream {}
+            Issue.record("Expected a pre-submission tunnel timeout.")
+        } catch let failure as StreamBreak {
+            #expect(!failure.delivered && failure.requestStarted == false)
+            #expect(AppStore.isTransient(failure))
+            #expect(!TurnOutcome.classify(error: failure).ambiguous)
+        }
+        #expect(MockHTTPProtocol.recorded(http.host).isEmpty)
+    }
+
     @Test func consecutiveTimeoutsAndRecycleBackoff() {
         var health = HerdrTunnelHealth()
         let start = ContinuousClock.now

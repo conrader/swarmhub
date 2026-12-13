@@ -312,6 +312,31 @@ fn is_review(db: &rusqlite::Connection, launch: i64) -> bool {
 
 /// Whether `bot` still has other active helpers: either another unstaged follow-up for this bot,
 /// or a live helper terminal of the same parent launch that has not answered its latest task yet.
+// The follow-up sweep holds a write transaction. Only live terminals can
+// affect the batching decision. Start with their keys even for a parent with
+// thousands of historical helpers, and stop at the first unfinished sibling.
+const LIVE_SIBLING: &str = "SELECT EXISTS (
+         SELECT 1 FROM json_each(?3) live
+         CROSS JOIN journal j ON j.launch_key=live.value
+         CROSS JOIN helpers h ON h.launch=j.id
+         WHERE j.core_id=?1
+           AND h.parent_key IN (
+               SELECT DISTINCT h2.parent_key
+               FROM helper_followups f2
+               CROSS JOIN helpers h2 ON h2.launch=f2.launch
+               WHERE f2.bot=?2
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM journal r
+               WHERE r.reply_for=j.launch_key AND r.kind='reply' AND trim(r.text)!=''
+                 AND r.id > coalesce((
+                     SELECT max(t.id) FROM journal t
+                     WHERE t.kind='task' AND t.core_id=j.core_id
+                       AND t.address=j.address AND t.created_ms=j.created_ms
+                       AND t.state!='not_sent'
+                 ), j.id)
+           ))";
+
 fn has_active_sibling_helpers(
     db: &rusqlite::Connection,
     core: &str,
@@ -330,32 +355,10 @@ fn has_active_sibling_helpers(
     let Some(live) = live.filter(|keys| !keys.is_empty()) else {
         return Ok(false);
     };
-    let mut stmt = db.prepare_cached(
-        "SELECT j.launch_key
-         FROM helpers h
-         JOIN journal j ON j.id=h.launch
-         WHERE j.core_id=?1
-           AND h.parent_key IN (
-               SELECT DISTINCT h2.parent_key
-               FROM helper_followups f2
-               JOIN helpers h2 ON h2.launch=f2.launch
-               WHERE f2.bot=?2
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM journal r
-               WHERE r.reply_for=j.launch_key AND r.kind='reply' AND trim(r.text)!=''
-                 AND r.id > coalesce((
-                     SELECT max(t.id) FROM journal t
-                     WHERE t.kind='task' AND t.core_id=j.core_id
-                       AND t.address=j.address AND t.created_ms=j.created_ms
-                       AND t.state!='not_sent'
-                 ), j.id)
-           )",
-    )?;
-    let keys = stmt
-        .query_map(params![core, bot], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(keys.iter().any(|key| live.contains(key.as_str())))
+    let keys = serde_json::to_string(live)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    db.prepare_cached(LIVE_SIBLING)?
+        .query_row(params![core, bot, keys], |row| row.get(0))
 }
 
 #[cfg(test)]
@@ -631,6 +634,23 @@ mod tests {
             .unwrap();
         register(&history, "parent-key", "sampler", "verify first").unwrap();
         (scratch, history)
+    }
+
+    #[test]
+    fn only_live_siblings_delay_the_wakeup() {
+        let (_scratch, history) = pending_assignment();
+        let db = history.db().unwrap();
+        db.execute("UPDATE helper_followups SET cancelled=1", []).unwrap();
+        let active = |key| has_active_sibling_helpers(
+            &db, "core", "owner", Some(&HashSet::from([key])),
+        ).unwrap();
+        assert!(!active("parent-key"));
+        assert!(active("child-key"));
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {LIVE_SIBLING}")).unwrap();
+        let steps = plan.query_map(params!["core", "owner", "[]"], |row| row.get::<_, String>(3))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(steps.iter().any(|s| s.contains("SEARCH j ") && s.contains("launch_key=?")), "{steps:?}");
+        assert!(steps.iter().any(|s| s.contains("helper_followups_by_bot")), "{steps:?}");
     }
 
     #[test]

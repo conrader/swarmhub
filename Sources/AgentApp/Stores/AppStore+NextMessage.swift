@@ -12,6 +12,7 @@ struct QueuedNextMessage {
     var startupTarget: StartupSteerTarget?
     var predecessor: QueuePredecessor
     var restored = false
+    var submissionAttempts = 0
     init(id: UUID = UUID(), conversation: any Conversation, bubble: ChatMessage, kind: NextMessageRecord.Kind = .steer, anchorID: UUID? = nil,
          predecessor: QueuePredecessor = .conversation, restored: Bool = false) {
         self.id = id; self.conversation = conversation; self.bubble = bubble; self.kind = kind; self.anchorID = anchorID ?? bubble.id

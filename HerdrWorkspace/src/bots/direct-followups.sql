@@ -7,7 +7,8 @@ FROM journal r
 JOIN journal launch ON launch.launch_key=r.reply_for
 JOIN journal task ON task.id=(
     SELECT t.id FROM journal t
-    WHERE (t.id=launch.id OR (t.core_id=launch.core_id AND t.address=launch.address AND t.created_ms=launch.created_ms))
+    WHERE t.id IN (SELECT launch.id UNION ALL SELECT id FROM journal
+                   WHERE core_id=launch.core_id AND address=launch.address AND created_ms=launch.created_ms AND id<r.id)
       AND t.kind='task' AND t.state!='not_sent' AND t.text!=''
       AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action'
       AND t.in_reply_to IS NULL AND t.thread_reply_token IS NULL AND t.id<r.id
@@ -24,7 +25,8 @@ WHERE r.id>?1 AND r.id<=?2 AND r.kind='reply' AND r.detail IS NOT 'fast_desk' AN
         SELECT 1 FROM bot_outbox o
         WHERE o.task=(
           SELECT a.id FROM journal a
-          WHERE (a.id=launch.id OR (a.core_id=launch.core_id AND a.address=launch.address AND a.created_ms=launch.created_ms))
+          WHERE a.id IN (SELECT launch.id UNION ALL SELECT id FROM journal
+                         WHERE core_id=launch.core_id AND address=launch.address AND created_ms=launch.created_ms AND id<task.id)
             AND a.kind='task' AND a.state!='not_sent' AND a.text!=''
             AND a.in_reply_to IS NULL AND a.thread_reply_token IS NULL
             AND coalesce(a.detail,'')!='steer' AND a.id<task.id

@@ -563,6 +563,21 @@ pub(crate) fn evaluate(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     Ok(closed)
 }
 
+// Check only this bot's launches and their session rows. IN also deduplicates
+// the launch task when it is a member of its own session.
+const CARD_TASKS: &str =
+    "SELECT t.id,t.text FROM journal t
+     WHERE t.id IN (
+       SELECT id FROM journal WHERE launch_key IS NOT NULL AND agent=?1 AND id>?2
+       UNION ALL
+       SELECT s.id FROM journal l CROSS JOIN journal s
+       ON s.core_id=l.core_id AND s.address=l.address AND s.created_ms=l.created_ms
+       WHERE l.launch_key IS NOT NULL AND l.agent=?1 AND s.id>?2
+     )
+     AND t.kind='task' AND t.state!='not_sent' AND t.text!=''
+     AND NOT EXISTS(SELECT 1 FROM bot_outbox o WHERE o.task=t.id)
+     ORDER BY t.id";
+
 #[allow(clippy::too_many_arguments)]
 fn verdict(
     ctx: &Ctx<'_>,
@@ -610,13 +625,7 @@ fn verdict(
         // What reached any session of this bot after the card, oldest first, not typed by the workspace.
         let after: Vec<(i64, String)> = ctx
             .db
-            .prepare_cached(
-                "SELECT t.id,t.text FROM journal l JOIN journal t
-                   ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
-                 WHERE l.launch_key IS NOT NULL AND l.agent=?1 AND t.kind='task' AND t.state!='not_sent' AND t.text!=''
-                   AND t.id>?2 AND NOT EXISTS(SELECT 1 FROM bot_outbox o WHERE o.task=t.id)
-                 GROUP BY t.id ORDER BY t.id",
-            )?
+            .prepare_cached(CARD_TASKS)?
             .query_map(params![bot.agent_name, reply], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         if is_draft {
@@ -762,6 +771,18 @@ mod tests {
     use crate::history::History;
 
     const NOON: i64 = 1_800_000_000_000;
+
+    #[test]
+    fn card_checks_only_read_the_bot_launches_and_sessions() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = history.db().unwrap();
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {CARD_TASKS}")).unwrap();
+        let steps = plan.query_map(params!["Jarvis", 0], |row| row.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(steps.iter().any(|s| s.contains("journal_launch_by_agent")), "{steps:?}");
+        assert!(steps.iter().any(|s| s.contains("by_session") && s.contains("created_ms=?")), "{steps:?}");
+        assert!(!steps.iter().any(|s| s.contains("by_kind (kind=? AND id>?")), "{steps:?}");
+    }
     const MINUTE: i64 = 60_000;
     const HOUR: i64 = 60 * MINUTE;
     const CARD: &str = "Before I go on:\n\n```choices\nKeep the old lease?\n- Keep it\n- Replace it\n```";

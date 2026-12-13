@@ -1,3 +1,5 @@
+mod pending_replies;
+
 use crate::core::Terminal;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
@@ -382,6 +384,7 @@ impl History {
 
     /// Tells `changes` when the journal moved. It reads two counters and no rows, and only while someone listens.
     pub(crate) fn watch_changes(&self) {
+        pending_replies::start(self.file().to_owned());
         let history = self.clone();
         tokio::spawn(async move {
             let mut seen = None;
@@ -412,6 +415,22 @@ impl History {
 
     /// Serializes writes on the workspace connection. Use a reader for SELECT-only work.
     pub(crate) fn db(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
+        // A slow disk read under the writer lock can park every Tokio worker,
+        // starving even independent receipt reads and the SSH health check.
+        // Give the scheduler a replacement only while actually waiting. Bound
+        // the extra workers even if a burst of requests arrives during a stall.
+        static WAITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+        match self.0.db.try_lock() {
+            Ok(db) => return Ok(db),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(StoreError),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+            && let Ok(_slot) = WAITS.try_acquire()
+        {
+            return tokio::task::block_in_place(|| self.0.db.lock().map_err(|_| StoreError));
+        }
         self.0.db.lock().map_err(|_| StoreError)
     }
 
@@ -690,7 +709,11 @@ impl History {
     ) -> Result<String, StoreError> {
         Ok(self.db()?.query_row(
             "UPDATE journal SET state = CASE WHEN ?2='start_not_observed' AND EXISTS
-                (SELECT 1 FROM task_reply_receipts WHERE task=?1) THEN 'sent' ELSE ?2 END, detail = ?3,
+                (SELECT 1 FROM task_reply_receipts WHERE task=?1) THEN 'sent'
+                WHEN ?2='unconfirmed' AND ?4 IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM helpers h JOIN journal r ON r.reply_for=journal.launch_key
+                    WHERE h.launch=?1 AND h.is_review=1 AND r.kind='reply'
+                ) THEN 'sent' ELSE ?2 END, detail = ?3,
                client_message_id = CASE WHEN ?2='not_sent' THEN NULL ELSE client_message_id END,
                address = coalesce(?4, address), created_ms = coalesce(?5, created_ms)
              WHERE id = ?1 AND state = 'pending' RETURNING state",
@@ -1937,6 +1960,11 @@ pub(crate) fn migrate(
              lead INTEGER NOT NULL REFERENCES journal(id) ON DELETE CASCADE
          );
          CREATE INDEX IF NOT EXISTS person_turn_members_by_lead ON person_turn_members(lead);
+         CREATE INDEX IF NOT EXISTS helper_followups_by_bot ON helper_followups(bot, launch);
+         CREATE INDEX IF NOT EXISTS journal_nudge_tasks ON journal(core_id,address,created_ms,id)
+             WHERE kind='task' AND task_origin='user' AND state IN ('sent','unconfirmed') AND in_reply_to IS NULL;
+         CREATE INDEX IF NOT EXISTS bot_outbox_uncertain ON bot_outbox(state,id) WHERE delivery_receipt='uncertain';
+         CREATE INDEX IF NOT EXISTS bot_history_by_journal ON bot_history(journal) WHERE journal IS NOT NULL;
          CREATE TRIGGER IF NOT EXISTS person_turn_reply_observed AFTER INSERT ON task_reply_receipts
          BEGIN
              UPDATE journal SET state='sent' WHERE state='start_not_observed'
@@ -1998,7 +2026,28 @@ pub fn publish_reply(
     text: &str,
     event_key: Option<&str>,
 ) -> Result<bool, StoreError> {
-    let saved = publish_reply_on(&connection(path)?, launch_key, source, text, event_key)?;
+    // A keyed Codex event can survive a longer writer stall outside the
+    // journal. Unkeyed hooks cannot be retried safely, so keep their full wait.
+    let durable = event_key.filter(|key| source == "Codex" && key.starts_with("codex:"));
+    if let Some(event) = durable
+        && pending_replies::exists(path, launch_key, event)
+    {
+        return Ok(true);
+    }
+    let wait = match durable {
+        Some(_) => Duration::from_secs(4),
+        None => Duration::from_secs(u64::from(crate::agent::REPLY_HOOK_SECONDS).saturating_sub(10)),
+    };
+    let mut db = connect(path, wait)?;
+    let tx = match db.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(tx) => tx,
+        Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && durable.is_some() => {
+            return pending_replies::save(path, launch_key, durable.unwrap(), text);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let saved = publish_reply_on(&tx, launch_key, source, text, event_key)?;
+    tx.commit()?;
     if saved {
         crate::live_reply::notify_reply(path, launch_key);
     }
@@ -2149,6 +2198,7 @@ fn stamp_reply_links(
     address: Option<&str>,
     created_ms: Option<i64>,
     explicit_ids: &[i64],
+    links: ReplyLinks,
 ) -> rusqlite::Result<()> {
     // Tier 1: Explicit [reply-to:...] tag. Validate each ID is a task in the same session with id < reply_id.
     if !explicit_ids.is_empty() {
@@ -2192,6 +2242,35 @@ fn stamp_reply_links(
         }
     }
 
+    let target = match links {
+        ReplyLinks::Live => implicit_reply_task(db, launch_key, reply_id, core_id, address, created_ms)?,
+        ReplyLinks::Captured(target) => target,
+        ReplyLinks::Interim => None,
+    };
+    if let Some(task_id) = target {
+        db.execute(
+            "UPDATE journal SET reply_to_id = ?1 WHERE id = ?2",
+            params![task_id, reply_id],
+        )?;
+        link_reply_to_task(db, reply_id, task_id)?;
+    }
+    Ok(())
+}
+
+enum ReplyLinks {
+    Live,
+    Interim,
+    Captured(Option<i64>),
+}
+
+fn implicit_reply_task(
+    db: &Connection,
+    launch_key: &str,
+    reply_id: i64,
+    core_id: &str,
+    address: Option<&str>,
+    created_ms: Option<i64>,
+) -> rusqlite::Result<Option<i64>> {
     // Tier 2: session_active_task lookup for launch_key.
     let active: Option<(i64, i64)> = db
         .query_row(
@@ -2211,16 +2290,12 @@ fn stamp_reply_links(
                 |row| row.get(0),
             )?;
             if valid_task {
-                db.execute(
-                    "UPDATE journal SET reply_to_id = ?1 WHERE id = ?2",
-                    params![task_id, reply_id],
-                )?;
-                link_reply_to_task(db, reply_id, task_id)?;
+                return Ok(Some(task_id));
             }
         }
         // When is_user == 0 (helper wakeup / desk task), intentionally leave reply_to_id = NULL
         // and do NOT fall through to Tier 3 so a helper wakeup never consumes an unanswered user question.
-        return Ok(());
+        return Ok(None);
     }
 
     // Tier 3: Restart fallback (only when session_active_task has no row).
@@ -2245,15 +2320,11 @@ fn stamp_reply_links(
             let is_user = origin.as_deref() == Some("user")
                 || (origin.is_none() && !in_outbox);
             if is_user {
-                db.execute(
-                    "UPDATE journal SET reply_to_id = ?1 WHERE id = ?2",
-                    params![task_id, reply_id],
-                )?;
-                link_reply_to_task(db, reply_id, task_id)?;
+                return Ok(Some(task_id));
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) fn publish_reply_on(
@@ -2263,7 +2334,7 @@ pub(crate) fn publish_reply_on(
     text: &str,
     event_key: Option<&str>,
 ) -> Result<bool, StoreError> {
-    publish_reply_with_links(db, launch_key, source, text, event_key, true)
+    publish_reply_with_links(db, launch_key, source, text, event_key, ReplyLinks::Live)
 }
 
 /// An interim reply leaves the queued task awaiting the main bot's answer.
@@ -2274,7 +2345,7 @@ pub(crate) fn publish_interim_reply_on(
     text: &str,
     event_key: &str,
 ) -> Result<bool, StoreError> {
-    publish_reply_with_links(db, launch_key, source, text, Some(event_key), false)
+    publish_reply_with_links(db, launch_key, source, text, Some(event_key), ReplyLinks::Interim)
 }
 
 fn publish_reply_with_links(
@@ -2283,7 +2354,7 @@ fn publish_reply_with_links(
     source: &str,
     text: &str,
     event_key: Option<&str>,
-    link_task: bool,
+    links: ReplyLinks,
 ) -> Result<bool, StoreError> {
     let (explicit_ids, clean_text) = parse_reply_to_tag(text);
     let reply_at = now();
@@ -2299,7 +2370,7 @@ fn publish_reply_with_links(
         )
         .optional()?;
     if let Some((reply_id, core_id, address, created_ms)) = inserted {
-        if link_task {
+        if !matches!(links, ReplyLinks::Interim) {
             stamp_reply_links(
                 db,
                 launch_key,
@@ -2308,8 +2379,19 @@ fn publish_reply_with_links(
                 address.as_deref(),
                 created_ms,
                 &explicit_ids,
+                links,
             )?;
         }
+        // The reply can race finish_state in either order. Only reconcile
+        // a review launch with an identified terminal and no later task.
+        db.execute(
+            "UPDATE journal SET state='sent' WHERE launch_key=?1 AND state='unconfirmed'
+             AND address IS NOT NULL AND EXISTS (SELECT 1 FROM helpers WHERE launch=journal.id AND is_review=1)
+             AND NOT EXISTS (SELECT 1 FROM journal t WHERE t.core_id=journal.core_id
+                 AND t.address=journal.address AND t.created_ms=journal.created_ms
+                 AND t.kind='task' AND t.id>journal.id AND t.state!='not_sent')",
+            [launch_key],
+        )?;
         let _ = crate::bots::todos::on_helper_replied(db, launch_key, clean_text, reply_at);
         return Ok(true);
     }
@@ -2557,6 +2639,83 @@ pub(crate) fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_waits_for_busy_writer_and_saves_one_linked_reply() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let (task, key) = history.start_launch("core", "bot", "Boot", None, "{}", "").unwrap().unwrap();
+        let mut db = history.db().unwrap();
+        set_active_task_on(&db, &key, task, true).unwrap();
+        let writer = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        let target = history.file().to_path_buf();
+        let identity = key.clone();
+        let (started, ready) = std::sync::mpsc::channel();
+        let hook = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            publish_reply(&target, &identity, "Codex", "Answer", Some("codex:busy"))
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(3400));
+        writer.commit().unwrap();
+        assert!(hook.join().unwrap().unwrap());
+        assert!(publish_reply(history.file(), &key, "Codex", "Answer", Some("codex:busy")).unwrap());
+        let linked: i64 = db.query_row(
+            "SELECT count(*) FROM journal j JOIN journal_reply_links l ON l.reply_id=j.id
+             WHERE j.reply_for=?1 AND j.event_key='codex:busy' AND l.task_id=?2",
+            params![key, task], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(linked, 1);
+    }
+
+    #[test]
+    fn hook_link_failure_leaves_no_orphan_that_would_mask_a_retry() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let (task, key) = history.start_launch("core", "bot", "Boot", None, "{}", "").unwrap().unwrap();
+        let db = history.db().unwrap();
+        set_active_task_on(&db, &key, task, true).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_link BEFORE INSERT ON journal_reply_links
+                          BEGIN SELECT RAISE(ABORT,'link failed'); END;").unwrap();
+        assert!(publish_reply(history.file(), &key, "Codex", "Answer", Some("codex:retry")).is_err());
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM journal WHERE event_key='codex:retry'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(count, 0);
+        db.execute_batch("DROP TRIGGER reject_link").unwrap();
+        assert!(publish_reply(history.file(), &key, "Codex", "Answer", Some("codex:retry")).unwrap());
+        let linked: i64 = db.query_row(
+            "SELECT count(*) FROM journal_reply_links WHERE task_id=?1", [task], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(linked, 1);
+    }
+
+    #[test]
+    fn a_writer_wait_does_not_starve_independent_receipt_reads() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let writer = history.db().unwrap();
+        let blocked = history.clone();
+        let (enter, entered) = std::sync::mpsc::channel();
+        let waiter = runtime.spawn(async move {
+            enter.send(()).unwrap();
+            drop(blocked.db().unwrap());
+        });
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = history.clone();
+        let probe = runtime.spawn(async move {
+            let count = reader.reader().unwrap()
+                .query_row("SELECT count(*) FROM person_pending", [], |r| r.get::<_, i64>(0)).unwrap();
+            send.send(count).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        drop(writer);
+        runtime.block_on(waiter).unwrap();
+        runtime.block_on(probe).unwrap();
+        assert_eq!(result.unwrap(), 0);
+    }
 
     /// Merge gate: the scripts declare versions 1, 2, … up to the newest, each once, in that order. Two branches
     /// that took the same number, or a number skipped, fail here before they reach a workspace.

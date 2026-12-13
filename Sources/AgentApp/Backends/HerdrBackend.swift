@@ -397,6 +397,8 @@ struct HerdrBackend: AgentBackend {
                 } catch {
                     if delivered {
                         continuation.finish(throwing: StreamBreak(delivered: true, underlying: error))
+                    } else if !submitted.current, error is HerdrTunnel.Failure, HerdrClient.canResumeRead(after: error) {
+                        continuation.finish(throwing: StreamBreak(delivered: false, underlying: error, requestStarted: false))
                     } else if !submitted.current, let network = error as? URLError,
                               [.timedOut, .networkConnectionLost].contains(network.code) {
                         continuation.finish(throwing: HerdrClient.Failure.notDelivered("The workspace connection stalled before the message was sent."))

@@ -366,14 +366,19 @@ async fn status(
     status_row(&db, &bot, task).map(Json)
 }
 
-fn status_row(db: &Connection, bot: &str, task: i64) -> Result<serde_json::Value, ApiError> {
-    let row = db.query_row(
-        "SELECT j.core_id,coalesce(j.address,''),coalesce(j.created_ms,0),j.state,j.detail,j.text,j.at_ms,
+// Start at the task's reply links. Starting at kind='reply' reads the entire
+// workspace reply history on every status poll, including for unanswered tasks.
+const STATUS_SQL: &str =
+    "SELECT j.core_id,coalesce(j.address,''),coalesce(j.created_ms,0),j.state,j.detail,j.text,j.at_ms,
                 p.dispatch_ms-p.created_at_ms,
-                (SELECT min(r.at_ms)-p.created_at_ms FROM journal_reply_links l JOIN journal r ON r.id=l.reply_id
+                (SELECT min(r.at_ms)-p.created_at_ms FROM journal_reply_links l CROSS JOIN journal r ON r.id=l.reply_id
                  WHERE l.task_id=j.id AND r.kind='reply' AND r.detail IS NOT 'fast_desk' AND r.text!='')
            FROM journal j LEFT JOIN person_pending p ON p.task=j.id
-          WHERE j.id=?1 AND j.kind='task' AND (p.bot=?2 OR EXISTS (SELECT 1 FROM legacy_message_keys k WHERE k.bot=?2 AND k.task=j.id))",
+          WHERE j.id=?1 AND j.kind='task' AND (p.bot=?2 OR EXISTS (SELECT 1 FROM legacy_message_keys k WHERE k.bot=?2 AND k.task=j.id))";
+
+fn status_row(db: &Connection, bot: &str, task: i64) -> Result<serde_json::Value, ApiError> {
+    let row = db.query_row(
+        STATUS_SQL,
         params![task,bot.to_ascii_lowercase()], |r| Ok(json!({
             "id":task,"kind":"task","core":r.get::<_,String>(0)?,"address":r.get::<_,String>(1)?,
             "created_ms":r.get::<_,i64>(2)?,"state":r.get::<_,String>(3)?,"detail":r.get::<_,Option<String>>(4)?,
@@ -387,6 +392,18 @@ fn status_row(db: &Connection, bot: &str, task: i64) -> Result<serde_json::Value
 mod tests {
     use super::*;
     use crate::bots::testing::journal;
+
+    #[test]
+    fn status_reads_only_replies_linked_to_the_task() {
+        let (_scratch, history) = journal(&["Jarvis"]);
+        let db = history.reader().unwrap();
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {STATUS_SQL}")).unwrap();
+        let steps = plan.query_map(params![1, "jarvis-id"], |row| row.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(steps.iter().any(|s| s.contains("journal_reply_links_by_task")), "{steps:?}");
+        assert!(steps.iter().any(|s| s.contains("SEARCH r USING INTEGER PRIMARY KEY")), "{steps:?}");
+        assert!(!steps.iter().any(|s| s.contains("by_kind")), "{steps:?}");
+    }
 
     fn body(key: &str) -> Message {
         serde_json::from_value(json!({"text":"fixture", "client_message_id":key,

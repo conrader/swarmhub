@@ -16,6 +16,15 @@ extension AppStore {
         static let reconnect = "submissionReconnect"
         static let problem = "submissionProblem"
         static let reason = "workspaceWaitReason"
+
+        static func shouldReconcile(_ error: Error) -> Bool {
+            switch error {
+            case HerdrClient.Failure.personQueueUnconfirmed, HerdrClient.Failure.unconfirmedDelivery, is DecodingError:
+                return true
+            default:
+                return HerdrClient.canResumeRead(after: error)
+            }
+        }
     }
 
     func usesWorkspaceQueue(_ bot: Bot) -> Bool {
@@ -63,7 +72,9 @@ extension AppStore {
         let server = herdrServer(for: bot)
         guard !turns.saveFailing, !herdrMovingWork.contains(bot.id),
               user.metadata[Submission.problem] == nil,
+              let index = turns.nextMessages.firstIndex(where: { $0.id == next.id }),
               turns.submittingDirectFollowUps.insert(user.id).inserted else { return }
+        turns.nextMessages[index].submissionAttempts += 1
         if user.metadata[Submission.server] == nil { user.metadata[Submission.legacy] = "1" }
         pinSubmission(user, bot: bot)
         guard matchesSubmission(user, server: server), saveNow() == nil else {
@@ -86,7 +97,7 @@ extension AppStore {
                 let lookup = "/api/bots/\(bot.id.uuidString.lowercased())/messages/by-client/\(user.id.uuidString)"
                 var reconciled: HerdrClient.MessageDelivery?
                 if previouslyAttempted {
-                    do { reconciled = try await client.get(lookup) }
+                    do { reconciled = try await HerdrClient.withDeliveryTransport { try await client.get(lookup) } }
                     catch HerdrClient.Failure.http(404, _) { /* Repeat only the same durable key. */ }
                 }
                 var replyTo: (id: Int, core: String)?
@@ -114,9 +125,13 @@ extension AppStore {
                     let legacyTime = user.metadata[Submission.legacy] == nil ? nil : Int64(user.createdAt.timeIntervalSince1970 * 1000)
                     user.metadata[Submission.attempted] = "1"
                     guard saveNow() == nil else { throw CocoaError(.fileWriteUnknown) }
-                    result = try await client.enqueue(bot: bot.id, id: user.id, text: text, files: files,
-                                                          template: user.metadata[Submission.template], model: user.metadata[Submission.model],
-                                                          replyTo: replyTo, legacyTaskID: legacyID, legacyCreatedMs: legacyTime, reconcileOnly: reconcileOnly)
+                    let botID = bot.id, userID = user.id
+                    let template = user.metadata[Submission.template], model = user.metadata[Submission.model]
+                    result = try await HerdrClient.withDeliveryTransport { [replyTo] in
+                        try await client.enqueue(bot: botID, id: userID, text: text, files: files,
+                                                 template: template, model: model, replyTo: replyTo,
+                                                 legacyTaskID: legacyID, legacyCreatedMs: legacyTime, reconcileOnly: reconcileOnly)
+                    }
                 }
                 guard let task = result.taskId else { throw HerdrClient.Failure.personQueueUnconfirmed }
                 guard herdrServer(for: bot) == server, bots.contains(where: { $0 === bot }),
@@ -141,8 +156,12 @@ extension AppStore {
                 recoverAcceptedReply(in: bot, row: row)
                 sendQueuedNextMessage()
             } catch {
-                if TurnOutcome.classify(error: error).ambiguous || TransientNetwork.isTransient(error) {
+                let transient = Submission.shouldReconcile(error)
+                if TurnOutcome.classify(error: error).ambiguous || transient {
                     user.metadata[Submission.reconnect] = "1"
+                    if transient {
+                        scheduleSubmissionRetry(id: next.id, failures: next.submissionAttempts, server: server)
+                    }
                 } else if !previouslyAttempted && user.metadata[Submission.reconcileOnly] == nil {
                     user.metadata[Submission.attempted] = nil
                 }
@@ -150,6 +169,26 @@ extension AppStore {
                 objectWillChange.send()
                 save()
             }
+        }
+    }
+
+    /// A single lost request can leave both the network path and the roster healthy.
+    /// Re-enter the normal queue so a lost acknowledgement is looked up before another POST.
+    private func scheduleSubmissionRetry(id: UUID, failures: Int, server: HerdrServer) {
+        guard sendRetryDelays.indices.contains(failures) else { return }
+        let delay = sendRetryDelays[failures]
+        Task { [weak self, sendRetrySleep] in
+            do { try await sendRetrySleep(delay) } catch { return }
+            guard let self, !turns.pathDown, !turns.saveFailing, storeRestoreOffer == nil,
+                  let next = turns.nextMessages.first(where: { $0.id == id }),
+                  next.submissionAttempts == failures + 1, !next.restored,
+                  next.bubble.metadata[Submission.problem] != nil,
+                  next.bubble.metadata[Submission.reconnect] != nil,
+                  let bot = next.conversation as? Bot, bots.contains(where: { $0 === bot }),
+                  herdrServer(for: bot) == server, matchesSubmission(next.bubble, server: server) else { return }
+            next.bubble.metadata[Submission.problem] = nil
+            objectWillChange.send()
+            sendQueuedNextMessage(on: server)
         }
     }
 

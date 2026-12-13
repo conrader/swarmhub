@@ -148,7 +148,9 @@ extension AppStore {
         guard current() else { return false }
         do {
             if let id = receipt.botID, let task = receipt.taskID {
-                let status: HerdrClient.QueueStatus = try await client.get("/api/bots/\(id.uuidString.lowercased())/messages/\(task)")
+                let status: HerdrClient.QueueStatus = try await HerdrClient.withDeliveryTransport {
+                    try await client.get("/api/bots/\(id.uuidString.lowercased())/messages/\(task)")
+                }
                 guard current() else { return false }
                 if let user = trigger(of: row, in: conversation), user.metadata[Submission.reason] != status.detail {
                     user.metadata[Submission.reason] = status.detail
@@ -158,7 +160,9 @@ extension AppStore {
                 if status.state == "not_sent" { outcome = .notSent(status.detail) }
                 else if status.state == "sent" || status.state == "start_not_observed" {
                     journalCore = status.core
-                    outcome = try await receipt.read(from: client, session: status)
+                    outcome = try await HerdrClient.withDeliveryTransport {
+                        try await receipt.read(from: client, session: status)
+                    }
                 } else { outcome = .unresolved }
             } else {
                 outcome = try await receipt.read(from: client)

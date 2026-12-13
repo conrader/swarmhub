@@ -334,7 +334,7 @@ pub(crate) fn notify_reply(journal: &std::path::Path, key: &str) {
 
 fn launch_exists(w: &Workspace, key: &str) -> bool {
     key.len() == 32
-        && w.history.db().is_ok_and(|db| {
+        && w.history.reader().is_ok_and(|db| {
             db.query_row("SELECT 1 FROM journal WHERE launch_key=?1", [key], |_| {
                 Ok(())
             })

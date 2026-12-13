@@ -582,20 +582,23 @@ pub(crate) fn parents(
     Ok(helpers)
 }
 
+// Walk the live keys first. A core can contain thousands of retired sessions.
+const LIVE_PARENTS: &str =
+    "SELECT p.address,p.created_ms
+     FROM (SELECT DISTINCT value FROM json_each(?2)) live
+     CROSS JOIN journal p ON p.launch_key=live.value
+     WHERE p.core_id=?1 AND p.address IS NOT NULL AND p.created_ms IS NOT NULL
+       AND (EXISTS (SELECT 1 FROM native_children c WHERE c.launch=p.id)
+        OR EXISTS (SELECT 1 FROM helpers h CROSS JOIN journal j ON h.launch=j.id
+                   WHERE h.parent_key=p.launch_key AND j.core_id=p.core_id AND j.address IS NOT NULL))";
+
 /// Live parent sessions with saved child terminals, including those whose children all closed.
 pub(crate) fn session_parents(history: &History, core_id: &str, agents: &[Terminal]) -> Result<Vec<ParentRef>, StoreError> {
     let keys: Vec<_> = agents.iter().filter(|agent| agent.state == "live").filter_map(Terminal::launch_key).collect();
     if keys.is_empty() { return Ok(Vec::new()); }
     let keys = serde_json::to_string(&keys).map_err(|_| StoreError)?;
     let db = history.reader()?;
-    let mut query = db.prepare_cached(
-        "SELECT p.address,p.created_ms FROM journal p
-         WHERE p.core_id=?1 AND p.launch_key IN (SELECT value FROM json_each(?2))
-           AND p.address IS NOT NULL AND p.created_ms IS NOT NULL
-           AND (EXISTS (SELECT 1 FROM native_children c WHERE c.launch=p.id)
-            OR EXISTS (SELECT 1 FROM helpers h JOIN journal j ON h.launch=j.id
-                       WHERE h.parent_key=p.launch_key AND j.core_id=p.core_id AND j.address IS NOT NULL))"
-    )?;
+    let mut query = db.prepare_cached(LIVE_PARENTS)?;
     Ok(query.query_map(params![core_id, keys], |row| Ok(ParentRef { address: row.get(0)?, created_ms: row.get(1)? }))?
         .collect::<Result<Vec<_>, _>>()?)
 }
@@ -680,7 +683,10 @@ pub(super) fn ended_unanswered<'a>(
     core_id: &str,
     agents: &'a [Terminal],
 ) -> Result<Vec<(&'a Terminal, i64)>, StoreError> {
-    let db = history.db()?;
+    // Inspect one consistent snapshot without reserving the message writer
+    // for every ended terminal on the machine.
+    let mut reader = history.reader()?;
+    let db = reader.transaction()?;
     let mut helper = db.prepare_cached(
         "SELECT j.id FROM helpers h JOIN journal j ON j.id=h.launch
          WHERE j.launch_key=?1 AND j.core_id=?2",
@@ -1429,6 +1435,19 @@ mod tests {
         // "done" just after a follow-up was sent is the previous turn's word.
         assert!(!settled(true, Some("done"), false, true, 1_000));
         assert!(settled(true, Some("done"), false, true, QUIET_MS + 1));
+    }
+
+    #[test]
+    fn live_parents_use_launch_and_child_indexes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let db = history.db().unwrap();
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {LIVE_PARENTS}")).unwrap();
+        let steps = plan.query_map(params!["core", "[]"], |row| row.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(steps.iter().any(|s| s.contains("SEARCH p ") && s.contains("launch_key=?")), "{steps:?}");
+        assert!(steps.iter().any(|s| s.contains("helpers_by_parent")), "{steps:?}");
+        assert!(steps.iter().any(|s| s.contains("SEARCH j USING INTEGER PRIMARY KEY")), "{steps:?}");
     }
 
     #[test]

@@ -1279,6 +1279,14 @@ pub(crate) fn on_helper_cancelled(
     Ok(changed > 0)
 }
 
+// Keep todos as SQLite's outer loop. Starting at by_session(core_id) reads the full
+// core's journal on each sweep while holding the history connection.
+const HELPER_TODO_CANDIDATES: &str =
+    "SELECT t.helper_launch, j.launch_key
+     FROM bot_todos t CROSS JOIN journal j ON j.id=t.helper_launch
+     WHERE t.source='helper' AND t.status='in_progress' AND j.core_id=?1
+       AND (j.state='unconfirmed' OR (j.address IS NOT NULL AND j.created_ms IS NOT NULL))";
+
 /// Capture eligible helpers before asking Core for its terminal list. A newly acknowledged
 /// launch may be absent from that list even while running. After a lost receipt or restart,
 /// an unconfirmed launch can have only its launch key for identification.
@@ -1286,12 +1294,7 @@ pub(crate) fn helper_todo_candidates(
     db: &Connection,
     core_id: &str,
 ) -> rusqlite::Result<Vec<(i64, String)>> {
-    let mut stmt = db.prepare_cached(
-        "SELECT t.helper_launch, j.launch_key
-         FROM bot_todos t JOIN journal j ON j.id=t.helper_launch
-         WHERE t.source='helper' AND t.status='in_progress' AND j.core_id=?1
-           AND (j.state='unconfirmed' OR (j.address IS NOT NULL AND j.created_ms IS NOT NULL))",
-    )?;
+    let mut stmt = db.prepare_cached(HELPER_TODO_CANDIDATES)?;
     stmt.query_map([core_id], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
 }
 
@@ -1824,6 +1827,19 @@ mod tests {
         // Newest 50 kept (Task 54 down to Task 5).
         assert_eq!(fleet[0].title, "Task 54");
         assert_eq!(fleet[49].title, "Task 5");
+    }
+
+    #[test]
+    fn helper_todos_look_up_journal_entries_by_launch_id() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {HELPER_TODO_CANDIDATES}")).unwrap();
+        let steps = plan
+            .query_map(["core"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(steps.iter().any(|s| s.contains("SEARCH j USING INTEGER PRIMARY KEY")), "{steps:?}");
     }
 
     #[test]

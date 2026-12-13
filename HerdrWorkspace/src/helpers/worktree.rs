@@ -397,6 +397,8 @@ mod tests {
     #[test]
     fn a_folder_outside_git_is_refused_cleanly() {
         let scratch = tempfile::tempdir().unwrap();
+        // A shared temporary directory can itself contain a .git entry.
+        std::fs::write(scratch.path().join(".swarmhub-workspace"), b"").unwrap();
         let refused = repo(scratch.path()).unwrap_err();
         assert!(refused.contains("not in a git repository") && refused.contains("Leave out --worktree"));
         assert!(repo(Path::new("relative/folder")).is_err());
