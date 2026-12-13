@@ -14,6 +14,8 @@ import Observation
         /// Incremented when this bot's structural presence changes (ignores token/cost-only ticks,
         /// which are isolated in `BotUsageBook`).
         var presenceRevision: UInt64 = 0
+        /// Shared by the inspector, context popover and chat, independent of session usage.
+        var chatSummary: ChatSummaryStatus = .idle
         /// Current readiness of this bot's agent.
         var readiness: HerdrAgentReadiness?
         /// Current runtime/model reading of this bot's agent.

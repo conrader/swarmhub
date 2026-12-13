@@ -55,17 +55,13 @@ private struct ComposerContextUsageDetails: View {
     let store: AppStore
     let bot: Bot
     let reading: ComposerContextUsageReading
-    @State private var notice = ""
 
     var body: some View {
         BotStoreAware(bot: bot) { relay in
             VStack(alignment: .leading, spacing: 8) {
                 Text("Context window").font(.headline)
                 Text(reading.details).monospacedDigit()
-                SummarizeBotButtonBody(store: relay.store, bot: bot, compact: true) { notice = $0 }
-                if !notice.isEmpty {
-                    Text(notice).font(.caption).textSelection(.enabled)
-                }
+                SummarizeBotButtonBody(relay: relay, bot: bot, compact: true)
             }
             .padding()
             .frame(idealWidth: 250)

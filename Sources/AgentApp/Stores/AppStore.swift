@@ -378,7 +378,6 @@ import AppKit
     @Published var herdrPrompts: [UUID: HerdrPrompt] = [:]
     var herdrPromptBook = HerdrPromptBook()
     var notificationBook = NotificationBook()
-    @Published var summarizingChats: Set<UUID> = []
     var herdrWarming: [UUID: Task<Void, Never>] = [:]
     @Published var serverAIRevision = 0
     /// An AI registration or installation stays in flight when its Settings section closes.

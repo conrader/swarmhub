@@ -29,6 +29,8 @@ extension AppStore {
 
     func setHerdrCarryOver(_ state: HerdrCarryOver?, for bot: Bot) {
         if state?.summaryEndsAt == nil, herdrCarryOver(for: bot)?.summaryEndsAt != nil {
+            let box = herdrPolling.botBox(for: bot.id)
+            if box.chatSummary == .ready { box.chatSummary = .idle }
             try? FileManager.default.removeItem(at: chatSummaryURL(bot.id))
         }
         if let state { defaults.set(try? JSONEncoder().encode(state), forKey: Self.herdrCarryOverKey(bot.id)) }

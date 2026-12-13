@@ -345,6 +345,8 @@ struct PooledChatView: View {
                     GoalStatusView(bot: bot, goal: goal)
                 }
                 if bot.sampleProfile != nil, store.helperSteeringDrafts[bot.id] == nil { SampleWalkthroughBar(bot: bot) }
+                ChatSummaryFeedback(box: store.herdrPolling.botBox(for: bot.id))
+                    .frame(maxWidth: 720)
                 if let guidance = store.helperSteeringDrafts[bot.id] {
                     ChatQueueSummary(queue: queue).id(bot.id).frame(maxWidth: ReadingMetrics.width)
                     HelperSteeringComposer(draft: guidance, chatID: bot.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))

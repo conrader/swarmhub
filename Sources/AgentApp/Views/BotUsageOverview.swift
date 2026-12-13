@@ -14,7 +14,6 @@ private struct BotUsageOverviewContent: View {
     let store: AppStore
     let bot: Bot
     @ObservedObject var usageEntry: BotUsageEntry
-    @State private var note = ""
 
     var body: some View {
         let server = store.herdrServer(for: bot)
@@ -56,8 +55,7 @@ private struct BotUsageOverviewContent: View {
                     presence?.session == nil ? "No active session" : "Usage has not been reported for this session")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            SummarizeBotButton(bot: bot) { note = $0 }
-            if !note.isEmpty { Text(note).font(.caption).textSelection(.enabled) }
+            SummarizeBotButton(bot: bot)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
@@ -196,11 +194,10 @@ private struct RuntimeAccountRowBody: View {
 struct SummarizeBotButton: View {
     let bot: Bot
     var disabled = false
-    let notice: (String) -> Void
 
     var body: some View {
         BotStoreAware(bot: bot) { relay in
-            SummarizeBotButtonBody(store: relay.store, bot: bot, disabled: disabled, notice: notice)
+            SummarizeBotButtonBody(relay: relay, bot: bot, disabled: disabled)
         }
     }
 }
@@ -217,43 +214,84 @@ enum ChatSummaryActionState: Equatable {
 }
 
 struct SummarizeBotButtonBody: View {
-    let store: AppStore
+    @ObservedObject var relay: StoreRelay
+    private var store: AppStore { relay.store }
     let bot: Bot
     var disabled = false
     var compact = false
-    let notice: (String) -> Void
 
     private var hasCompletedReply: Bool {
         bot.messages.reversed().contains { $0.role == .assistant && !$0.isStreaming && $0.presentation == .text }
     }
 
-    private var state: ChatSummaryActionState {
-        ChatSummaryActionState(
-            available: !disabled && bot.backend == .herdr && !bot.isDemo && !bot.isReadOnlyArchive
-                && store.helperRosters[store.herdrServer(for: bot).id] != .unavailable
-                && hasCompletedReply,
-            busy: store.herdrBotIsBusy(bot),
-            preparing: store.summarizingChats.contains(bot.id)
-        )
-    }
-
     var body: some View {
-        let state = state
-        if compact || hasCompletedReply {
-            Button(state == .preparing ? "Preparing chat summary…" : compact ? "Summarize / Compact chat" : "Summarize & start fresh") {
-                guard self.state == .ready else { return }
-                notice("")
-                Task {
-                    do {
-                        try await store.summarizeAndStartFresh(bot)
-                        notice("Summary ready. Your next message continues in a fresh session.")
-                        await store.refreshHerdrAgentReading(for: bot)
-                    } catch { notice(error.localizedDescription) }
+        let box = store.herdrPolling.botBox(for: bot.id)
+        // Busy checks also read snapshots that don't publish through the relay.
+        let _ = (box.presenceRevision, box.readiness, box.helpersRevision)
+        let completed = hasCompletedReply
+        let state = ChatSummaryActionState(
+            available: !disabled && bot.backend == .herdr && !bot.isDemo && !bot.isReadOnlyArchive
+                && store.helperRosters[store.herdrServer(for: bot).id] != .unavailable && completed,
+            busy: store.herdrBotIsBusy(bot),
+            preparing: box.chatSummary == .preparing
+        )
+        if compact || completed || state == .preparing {
+            Button {
+                store.startChatSummary(bot)
+            } label: {
+                if state == .preparing {
+                    ChatSummaryProgress()
+                } else {
+                    Text(compact ? "Summarize / Compact chat" : "Summarize & start fresh")
                 }
             }
             .disabled(state != .ready)
-            .help("Keep your messages and give the new session a summary of this chat.")
+            .help(state == .busy ? "Wait until the chat is idle to summarize it." :
+                "Keep your messages and give the new session a summary of this chat.")
         }
+        if state != .preparing {
+            ChatSummaryFeedback(box: box)
+        }
+    }
+}
+
+private struct ChatSummaryProgress: View {
+    var body: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.small).accessibilityHidden(true)
+            Text("Preparing chat summary…")
+        }
+    }
+}
+
+struct ChatSummaryFeedback: View {
+    let box: HerdrPollingState.BotBox
+
+    var body: some View {
+        switch box.chatSummary {
+        case .idle:
+            EmptyView()
+        case .preparing:
+            ChatSummaryProgress().font(.callout).padding(.vertical, 6)
+        case .ready:
+            result("Summary ready. Your next message continues in a fresh session.", failed: false)
+        case .failed(let reason):
+            result("Couldn’t finish preparing the chat summary. " + reason, failed: true)
+        }
+    }
+
+    private func result(_ message: String, failed: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Label(message, systemImage: failed ? "exclamationmark.triangle" : "checkmark.circle")
+                .foregroundStyle(failed ? AppColor.failure : AppColor.secondaryText)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Dismiss") {
+                if box.chatSummary != .preparing { box.chatSummary = .idle }
+            }.buttonStyle(.link)
+        }
+        .font(.caption)
+        .padding(.vertical, 4)
     }
 }
 

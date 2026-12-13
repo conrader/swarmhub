@@ -13,6 +13,7 @@ import Testing
                     ChatMessage(role: .assistant, content: "Recorded the date.")]
     let ids = bot.messages.map(\.id)
     try await store.summarizeAndStartFresh(bot)
+    #expect(store.herdrPolling.botBox(for: bot.id).chatSummary == .ready)
     #expect(bot.messages.map(\.id) == ids && !bridge.liveNames.contains(name))
     let cache = try #require(GrokHandoffCache.load(store.chatSummaryURL(bot.id)))
     #expect(cache.summary == "Release on Friday." && cache.messages == 2)
@@ -23,6 +24,7 @@ import Testing
     #expect(fresh.text.contains(cache.summary) && fresh.text.hasSuffix("What day?"))
     #expect(fresh.files["conversation-full.md"]?.contains("Use the Friday release slot.") == true)
     #expect(fresh.files["conversation-so-far.md"]?.contains("Use the Friday release slot.") == false)
+    #expect(store.herdrPolling.botBox(for: bot.id).chatSummary == .idle)
     #expect(!FileManager.default.fileExists(atPath: store.chatSummaryURL(bot.id).path))
 }
 
@@ -36,10 +38,13 @@ import Testing
     bridge.seed(agent: name)
     let pending = Task { try await store.summarizeAndStartFresh(bot) }
     try await waitUntil { bridge.sent.contains { $0.agent.hasPrefix("handoff-") } }
+    #expect(store.herdrPolling.botBox(for: bot.id).chatSummary == .preparing)
     #expect(store.send(text: "A new question"))
     try await waitUntil { store.runningTurns.isEmpty && bot.messages.contains { $0.content == "ok" } }
     bridge.release("Summary of the previous exchange.")
     await #expect(throws: (any Error).self) { try await pending.value }
+    #expect(store.herdrPolling.botBox(for: bot.id).chatSummary ==
+        .failed("The chat changed while preparing its summary. Try again when it is idle."))
     #expect(bridge.liveNames.contains(name) && store.herdrCarryOver(for: bot) == nil)
     #expect(!bridge.sent.contains { $0.agent == name && $0.route == "end" })
 }
@@ -58,4 +63,38 @@ import Testing
     bridge.release("First build passed.")
     await #expect(throws: (any Error).self) { try await pending.value }
     #expect(bridge.liveNames.contains(name) && !bridge.sent.contains { $0.agent == name && $0.route == "end" })
+}
+
+@Test @MainActor func chatSummaryFeedbackIsImmediateAndSharedOnlyWithinOneBot() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    bridge.answers = { _ in "Release on Friday." }
+    let (store, bot) = try handoffStore(bridge)
+    bot.messages = [ChatMessage(role: .assistant, content: "Friday is confirmed.")]
+    let other = store.herdrPolling.botBox(for: UUID())
+    let box = store.herdrPolling.botBox(for: bot.id)
+    let task = try #require(store.startChatSummary(bot))
+    // No yield between the click and these checks, even with two surfaces open.
+    #expect(box.chatSummary == .preparing)
+    #expect(store.startChatSummary(bot) == nil)
+    #expect(box.chatSummary == .preparing)
+    #expect(other.chatSummary == .idle)
+    try await task.value
+    #expect(store.herdrPolling.botBox(for: bot.id).chatSummary == .ready)
+    #expect(other.chatSummary == .idle)
+}
+
+@Test @MainActor func chatSummaryFeedbackReportsEarlyFailureAndClearsItOnRetry() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    bridge.answers = { _ in "Friday confirmed." }
+    let (store, bot) = try handoffStore(bridge)
+    let box = store.herdrPolling.botBox(for: bot.id)
+    await #expect(throws: (any Error).self) { try await store.summarizeAndStartFresh(bot) }
+    #expect(box.chatSummary == .failed("This chat has no completed exchanges to summarize."))
+    bot.messages = [ChatMessage(role: .assistant, content: "Confirmed Friday.")]
+    let retry = try #require(store.startChatSummary(bot))
+    #expect(box.chatSummary == .preparing)
+    try await retry.value
+    #expect(box.chatSummary == .ready)
 }

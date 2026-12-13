@@ -1,15 +1,46 @@
 import Foundation
 
+enum ChatSummaryStatus: Equatable {
+    case idle, preparing, ready, failed(String)
+}
+
 extension AppStore {
     func chatSummaryURL(_ bot: UUID) -> URL {
         grokHistory.directory.appending(path: "\(bot.uuidString.lowercased()).chat-summary.json")
     }
 
+    /// Reserve the chat in the button action, before the first task hop. A second
+    /// click from another surface must leave the original operation in charge.
+    @discardableResult
+    func startChatSummary(_ bot: Bot) -> Task<Void, Error>? {
+        let box = herdrPolling.botBox(for: bot.id)
+        guard box.chatSummary != .preparing else { return nil }
+        box.chatSummary = .preparing
+        return Task {
+            do {
+                try await prepareChatSummary(bot)
+                box.chatSummary = .ready
+                await refreshHerdrAgentReading(for: bot, requireFresh: true)
+            } catch {
+                let reason = error is HerdrClient.SummaryTimeout
+                    ? "The summary timed out. Try again." : error.localizedDescription
+                box.chatSummary = .failed(reason)
+                throw error
+            }
+        }
+    }
+
     func summarizeAndStartFresh(_ bot: Bot) async throws {
+        guard let task = startChatSummary(bot) else {
+            throw BackendError.unavailable("A chat summary is already in progress.")
+        }
+        try await task.value
+    }
+
+    private func prepareChatSummary(_ bot: Bot) async throws {
         let changed = BackendError.unavailable("The chat changed while preparing its summary. Try again when it is idle.")
         guard bots.contains(bot), bot.backend == .herdr, !bot.isDemo, !bot.isReadOnlyArchive,
-              !herdrBotIsBusy(bot), summarizingChats.insert(bot.id).inserted else { throw changed }
-        defer { summarizingChats.remove(bot.id) }
+              !herdrBotIsBusy(bot) else { throw changed }
 
         await herdrWarming[bot.id]?.value
         let backend = try herdrBackend(for: bot), server = herdrServer(for: bot)

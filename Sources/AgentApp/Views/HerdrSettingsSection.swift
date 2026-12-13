@@ -498,7 +498,7 @@ private struct HerdrAgentControlsBody: View {
             }
             if !note.isEmpty { Text(note).font(.callout).textSelection(.enabled) }
             HerdrSessionUsageBlock(usageEntry: store.usageEntry(for: bot))
-            SummarizeBotButton(bot: bot, disabled: restarting || switching) { note = $0 }
+            SummarizeBotButton(bot: bot, disabled: restarting || switching)
             if !bot.documentReadOnly {
                 Divider()
                 HerdrHelperModelSection(bot: bot, server: server, templates: templates, preset: preset?.helper)
@@ -516,7 +516,9 @@ private struct HerdrAgentControlsBody: View {
                             .disabled(switching || store.isAnswering(bot))
                     }
                     SettingBlock(title: "New conversation", detail: GrokHandoffCopy.newConversation(bot.name, readsHistory: store.grokHandoffIsOn(for: bot))) {
-                        Button(HerdrAgentReading.startFresh) { confirmFresh = true }.disabled(restarting || switching || store.isAnswering(bot) || store.summarizingChats.contains(bot.id))
+                        Button(HerdrAgentReading.startFresh) { confirmFresh = true }
+                            .disabled(restarting || switching || store.isAnswering(bot)
+                                || store.herdrPolling.botBox(for: bot.id).chatSummary == .preparing)
                     }
                     // It is started when its chat opens, so the first message does not wait for it.
                     let ahead = store.herdrStartsAhead(for: bot)
