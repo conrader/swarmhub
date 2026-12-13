@@ -58,6 +58,7 @@ mod history_http;
 mod job_reviews;
 mod job_worker;
 mod jobs;
+mod launch_capacity;
 mod linked_files;
 mod live_reply;
 mod machines;
@@ -1132,10 +1133,11 @@ impl Failure {
                     "not_found" => StatusCode::NOT_FOUND,
                     "blocked" | "status_mismatch" | "name_taken" | "finished" | warm::NOT_READY => StatusCode::CONFLICT,
                     "invalid_params" | "invalid_template" => StatusCode::UNPROCESSABLE_ENTITY,
+                    launch_capacity::REFUSAL => StatusCode::TOO_MANY_REQUESTS,
                     _ => StatusCode::BAD_GATEWAY,
                 };
-                // A warm agent that is still starting: a client tells this refusal from the others by its kind.
-                if kind == warm::NOT_READY {
+                // Give clients the kind for temporary refusals that can be retried.
+                if matches!(kind.as_str(), warm::NOT_READY | launch_capacity::REFUSAL) {
                     return (status, json!({ "error":message, "kind":kind }));
                 }
                 (status, message)
@@ -1255,6 +1257,7 @@ async fn phone_delivery_errors_preserve_status_and_journal_identity() {
     for (failure, status, outcome, legacy_kind) in [
         (Failure::Rejected("blocked".into(), "Needs input".into()), StatusCode::CONFLICT, "not_sent", None),
         (Failure::Rejected(warm::NOT_READY.into(), "Still starting".into()), StatusCode::CONFLICT, "not_sent", Some(warm::NOT_READY)),
+        (Failure::Rejected(launch_capacity::REFUSAL.into(), "Full".into()), StatusCode::TOO_MANY_REQUESTS, "not_sent", Some(launch_capacity::REFUSAL)),
         (Failure::Uncertain, StatusCode::BAD_GATEWAY, "unconfirmed", None),
         (Failure::Rejected("unknown".into(), "Unknown".into()), StatusCode::BAD_GATEWAY, "unconfirmed", None),
     ] {
@@ -1285,6 +1288,7 @@ fn delivery_failure(error: &Failure) -> (DeliveryState, Option<&str>) {
                     | "invalid_params"
                     | "invalid_template"
                     | "spawn_failed"
+                    | launch_capacity::REFUSAL
                     | warm::NOT_READY
             ) =>
         {

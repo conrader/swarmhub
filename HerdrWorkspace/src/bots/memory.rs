@@ -387,16 +387,26 @@ fn load_history_highlights(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     out.extend(bot_rows);
 
-    // Also pull the newest direct conversation exchange highlights if room remains.
+    // Each identity gets its own indexed lookup. Combining them with OR lets SQLite scan all
+    // tasks and replies while the desk holds the shared journal lock.
     let mut jstmt = db.prepare_cached(
-        "SELECT kind, text
-         FROM journal
-         WHERE (parent_bot_id = ?1 OR agent = ?2)
-           AND (kind = 'reply' OR (kind = 'task' AND state = 'sent'))
-           AND length(trim(text)) > 0
-           AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = journal.id)
-         ORDER BY id DESC
-         LIMIT 4",
+        "WITH by_bot AS (
+            SELECT id FROM journal WHERE parent_bot_id=?1
+              AND kind IN ('task','reply') AND (kind='reply' OR state='sent')
+              AND length(trim(text))>0
+              AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch=journal.id)
+            ORDER BY id DESC LIMIT 4
+         ), by_name AS (
+            SELECT id FROM journal WHERE agent=?2
+              AND kind IN ('task','reply') AND (kind='reply' OR state='sent')
+              AND length(trim(text))>0
+              AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch=journal.id)
+            ORDER BY id DESC LIMIT 4
+         ), candidates AS (
+            SELECT id FROM by_bot UNION SELECT id FROM by_name
+         )
+         SELECT journal.kind,journal.text FROM candidates
+         JOIN journal ON journal.id=candidates.id ORDER BY journal.id DESC LIMIT 4",
     )?;
     let journal_rows = jstmt
         .query_map(params![bot_id, agent_name], |r| {
