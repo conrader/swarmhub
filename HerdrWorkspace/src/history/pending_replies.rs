@@ -157,6 +157,125 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v151_replay_is_atomic_and_survives_legacy_writes_and_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let path = root.join("workspace.sqlite3");
+        private_file(&path).unwrap();
+        let legacy = Connection::open(&path).unwrap();
+        for script in migrations().iter().take(151) {
+            legacy.execute_batch(script).unwrap();
+        }
+        let version = |db: &Connection| {
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(version(&legacy), 151);
+        legacy.execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES(1,'key','core','t1',1,'bot','task','sent','first',1);",
+        ).unwrap();
+        let layout = |db: &Connection| {
+            db.query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='journal'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let original = layout(&legacy);
+        drop(legacy);
+
+        let history = History::open_at(&root).unwrap();
+        let db = history.db().unwrap();
+        assert_eq!(layout(&db), original);
+        set_active_task_on(&db, "key", 1, true).unwrap();
+        assert!(save(&path, "key", "codex:retry", "queued").unwrap());
+        let record = file(&path, "key", "codex:retry");
+        let bytes = fs::read(&record).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_boundary BEFORE INSERT ON journal_reply_boundaries
+             BEGIN SELECT RAISE(ABORT,'write failed'); END;",
+        )
+        .unwrap();
+        assert!(replay(&path, &record).is_err());
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+        assert!(
+            !db.prepare("SELECT 1 FROM journal WHERE kind='reply'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        db.execute_batch("DROP TRIGGER reject_boundary").unwrap();
+        replay(&path, &record).unwrap();
+        drop(db);
+        drop(history);
+
+        // Rollback uses user_version and the old journal statements. It
+        // doesn't need to read or populate the supplemental table.
+        let legacy = connection(&path).unwrap();
+        assert_eq!(version(&legacy), latest_version() as i64);
+        assert_eq!(
+            legacy
+                .query_row(
+                    "SELECT text FROM journal WHERE reply_for='key' AND reply_to_id=1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap(),
+            "queued"
+        );
+        legacy
+            .execute_batch(
+                "INSERT INTO journal(reply_for,core_id,agent,kind,state,text,at_ms)
+             VALUES('key','core','bot','reply','received','ordinary',2);",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let history = History::open_at(&root).unwrap();
+        fs::write(&record, bytes).unwrap();
+        replay(&path, &record).unwrap();
+        let db = history.db().unwrap();
+        let rows: Vec<(String, bool)> = db
+            .prepare(
+                "SELECT text,boundary=CASE WHEN text='queued' THEN 1 ELSE id END
+             FROM helper_replies WHERE reply_for='key' ORDER BY boundary,id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![("queued".into(), true), ("ordinary".into(), true)]
+        );
+        assert_eq!(version(&db), latest_version() as i64);
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn newer_layout_is_rejected_without_relabeling_or_installing_boundaries() {
+        let db = Connection::open_in_memory().unwrap();
+        let newer = latest_version() + 1;
+        db.pragma_update(None, "user_version", newer).unwrap();
+        assert!(migrate(&db, None).is_err());
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0))
+                .unwrap(),
+            newer
+        );
+        assert!(
+            !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='journal_reply_boundaries'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn queued_tags_only_link_tasks_valid_at_enqueue_and_legacy_tags_never_retarget() {
         let temp = tempfile::tempdir().unwrap();
         let history = History::open_at(&temp.path().join("workspace")).unwrap();

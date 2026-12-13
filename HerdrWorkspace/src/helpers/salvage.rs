@@ -156,7 +156,7 @@ pub(crate) fn save_with_source(
         "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms, event_key)
          SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', ?3, ?4, ?5, ?6
          FROM journal WHERE launch_key = ?1
-           AND NOT EXISTS (SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 AND coalesce(reply_after_id,id)>=?2)
+           AND NOT EXISTS (SELECT 1 FROM helper_replies WHERE reply_for=?1 AND id>?2 AND boundary>=?2)
          ON CONFLICT(reply_for, event_key) WHERE event_key IS NOT NULL DO NOTHING",
         params![key, task, text, source, now(), format!("{prefix}:{task}")],
     )?;

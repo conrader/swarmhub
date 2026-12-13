@@ -327,9 +327,9 @@ const LIVE_SIBLING: &str = "SELECT EXISTS (
                WHERE f2.bot=?2
            )
            AND NOT EXISTS (
-               SELECT 1 FROM journal r
-               WHERE r.reply_for=j.launch_key AND r.kind='reply' AND trim(r.text)!=''
-                 AND coalesce(r.reply_after_id,r.id) >= coalesce((
+               SELECT 1 FROM helper_replies r
+               WHERE r.reply_for=j.launch_key AND trim(r.text)!=''
+                 AND r.boundary >= coalesce((
                      SELECT max(t.id) FROM journal t
                      WHERE t.kind='task' AND t.core_id=j.core_id
                        AND t.address=j.address AND t.created_ms=j.created_ms

@@ -1726,7 +1726,6 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-person-messages.sql"),
         include_str!("migrate-browser-box-handoff.sql"),
         include_str!("migrate-person-effects.sql"),
-        include_str!("migrate-reply-boundary.sql"),
     ]
 }
 
@@ -1954,6 +1953,7 @@ pub(crate) fn migrate(
         version = target;
     }
     crate::project_notes::prepare_search(db)?;
+    db.execute_batch(include_str!("history/reply-boundaries.sql"))?;
     // Idempotent burst membership schema and hot-path indexes.
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS person_turn_members (
@@ -2245,7 +2245,10 @@ fn stamp_reply_links(
     let mut tasks = match links {
         ReplyLinks::Live => explicit_reply_tasks(db, launch_key, reply_id, core_id, address, created_ms, explicit_ids)?,
         ReplyLinks::Captured { tasks, after } => {
-            db.execute("UPDATE journal SET reply_after_id=?1 WHERE id=?2", params![after, reply_id])?;
+            db.execute(
+                "INSERT INTO journal_reply_boundaries(reply_id,after_id) VALUES(?1,?2)",
+                params![reply_id, after],
+            )?;
             tasks
         }
         ReplyLinks::Interim => return Ok(()),

@@ -1321,8 +1321,8 @@ pub(crate) fn reconcile_gone_helpers(
         )?;
         let reply_row: Option<(Option<String>, String)> = db
             .query_row(
-                "SELECT detail, text FROM journal
-                 WHERE reply_for = ?1 AND kind = 'reply' AND id > ?2 AND coalesce(reply_after_id,id) >= ?2
+                "SELECT detail, text FROM helper_replies
+                 WHERE reply_for = ?1 AND id > ?2 AND boundary >= ?2
                  ORDER BY id DESC LIMIT 1",
                 params![key, latest_task],
                 |row| Ok((row.get(0)?, row.get(1)?)),
