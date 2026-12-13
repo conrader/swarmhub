@@ -1265,6 +1265,15 @@ private final class ChatScrollFlippedView: NSView {
     #expect(model.follows(bot))
     #expect(!model.scrolledUp(bot))
 
+    // During text layout AppKit can clamp the clip before the SwiftUI observer shrinks.
+    doc.frame.size.height -= 21
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: doc.frame.height - scroll.contentView.bounds.height))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    viewport.scrollGeometryChanged(source: .bounds)
+    #expect(model.follows(bot), "A stale observer during a document clamp must preserve tail following")
+    observer.frame = doc.bounds
+    viewport.scrollGeometryChanged(source: .layout)
+
     // Shrink document by 80pt and clamp clipView origin.y up by 80pt (simulating a collapsed card at bottom).
     doc.frame.size.height -= 80
     observer.frame = doc.bounds

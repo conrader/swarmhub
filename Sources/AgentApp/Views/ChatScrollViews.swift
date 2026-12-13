@@ -1224,6 +1224,17 @@ import SwiftUI
         let bottom = clipView.isFlipped ? (rectInClip.maxY - vis.minY) : (vis.maxY - rectInClip.minY)
 
         let previousMetrics = metrics
+        // AppKit can clamp the clip to a shorter document before SwiftUI resizes
+        // the observer. Both markers then appear to move down despite the clip
+        // still being at the bottom. Wait for layout to supply matching frames.
+        if source == .bounds, !inLiveScroll, previousMetrics.hasSample,
+           abs(previousMetrics.bottom - previousMetrics.height) <= 1,
+           start > previousMetrics.start + 0.5, bottom > height + 0.5,
+           let document = scrollView.documentView,
+           abs(clipView.documentVisibleRect.maxY - document.bounds.maxY) <= 1,
+           document.isFlipped {
+            return
+        }
         metrics = ScrollMetrics(start: start, bottom: bottom, height: height, hasSample: true)
         visible.height = height
         visible.start = start
