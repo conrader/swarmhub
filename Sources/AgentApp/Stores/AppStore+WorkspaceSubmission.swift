@@ -159,7 +159,7 @@ extension AppStore {
                 let transient = Submission.shouldReconcile(error)
                 if TurnOutcome.classify(error: error).ambiguous || transient {
                     user.metadata[Submission.reconnect] = "1"
-                    if transient {
+                    if transient || user.metadata[Submission.attempted] != nil {
                         scheduleSubmissionRetry(id: next.id, failures: next.submissionAttempts, server: server)
                     }
                 } else if !previouslyAttempted && user.metadata[Submission.reconcileOnly] == nil {

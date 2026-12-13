@@ -367,7 +367,7 @@ func workspaceSubmissionUpgradesWaitingHeadWithoutAnotherSend(promptCheck: Bool)
 }
 
 enum SubmissionFault: CaseIterable, Sendable {
-    case refused, lost, missingID, unconfirmed, malformed, gateway, tunnel
+    case refused, lost, missingID, unconfirmed, malformed, gateway, gatewayTimeout, ambiguousServerError, tunnel
 }
 
 @Test(arguments: SubmissionFault.allCases) @MainActor
@@ -391,6 +391,8 @@ func workspaceSubmissionRecoversWithoutPathOrRosterChange(fault: SubmissionFault
                 case .unconfirmed: return (500, ["error": "unknown", "outcome": "unconfirmed"])
                 case .malformed: return (202, ["queued": true, "task_id": "invalid"])
                 case .gateway: return (503, ["error": "Unavailable"])
+                case .gatewayTimeout: return (504, [:])
+                case .ambiguousServerError: return (500, ["error": "Internal error"])
                 case .tunnel: break
                 }
             }
