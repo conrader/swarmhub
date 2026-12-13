@@ -17,7 +17,6 @@ struct ComposerView: View {
     var dismissDeliveryNotice: (() -> Void)? = nil
     var openDeliveryTerminal: (() -> Void)? = nil
     var dock: ChatComposerDock? = nil
-    var contextUsage: ComposerContextUsage? = nil
     var replyPreview: String? = nil
     var clearReply: () -> Void = {}
     var hasQueuedChain = false
@@ -220,11 +219,11 @@ struct ComposerView: View {
                 }
                 composerCard
             }
-            .glassSurface(in: RoundedRectangle(cornerRadius: 12, style: .continuous),
-                          tint: AppColor.raised.opacity(AppGlass.surfaceTint), border: Color.clear)
+            .background(AppColor.raised, in: RoundedRectangle(cornerRadius: ReadingMetrics.editorRadius, style: .continuous))
+            .shadow(color: .black.opacity(0.07), radius: 10, y: 3)
             .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(focused ? AppColor.separator.opacity(0.95) : AppColor.separator.opacity(0.72), lineWidth: 1)
+                RoundedRectangle(cornerRadius: ReadingMetrics.editorRadius, style: .continuous)
+                    .strokeBorder(focused ? Color.accentColor : AppColor.separator, lineWidth: focused ? 1.5 : 1 / displayScale)
                     .allowsHitTesting(false)
             }
         }
@@ -245,7 +244,7 @@ struct ComposerView: View {
                 }
             }
         }
-        .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 14).frame(maxWidth: 768)
+        .padding(.top, 10).padding(.bottom, 14).modifier(ReadingInset())
         .fileImporter(isPresented: $importing, allowedContentTypes: imagePicker ? [.image] : DocumentKind.officeContentTypes + [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
             let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
@@ -300,11 +299,27 @@ struct ComposerView: View {
                     }
                 }
             }
-            input.chromeProbe("composer_input")
+            if let voiceMemo {
+                QuickVoiceMemoComposerControl(voiceMemo: voiceMemo, targetBotID: voiceMemoTargetBotID, onDeliver: onDeliverVoiceMemo)
+            }
+            HStack(alignment: .bottom, spacing: ComposerMetrics.spacing) {
+                addMenu
+                input.chromeProbe("composer_input")
+                if !actions.showsFollowUpChoices {
+                    jump
+                    primaryActions
+                }
+            }
+            if actions.showsFollowUpChoices {
+                HStack(spacing: ComposerMetrics.spacing) {
+                    jump
+                    Spacer(minLength: 0)
+                    primaryActions
+                }
+            }
             if actions.reading {
                 Text("Preparing attachment…").font(.caption).foregroundStyle(.secondary)
             }
-            toolbar
             if let voiceMemo {
                 QuickVoiceMemoStatusBanner(voiceMemo: voiceMemo, onRetryDeliver: onDeliverVoiceMemo)
             }
@@ -314,72 +329,15 @@ struct ComposerView: View {
                 Text(hint).font(.caption).foregroundStyle(AppColor.secondaryText)
             }
         }
-        .padding(10)
-        .background(Color.primary.opacity(0.018), in: dockState.composerShape)
+        .padding(12)
     }
 
-    private var toolbar: some View {
-        ViewThatFits(in: .horizontal) {
-            toolbarRow(overflow: false, showHint: true)
-            toolbarRow(overflow: false, showHint: false)
-            toolbarRow(overflow: true, showHint: false)
-            VStack(alignment: .trailing, spacing: 4) {
-                HStack { attachmentButton; overflowMenu; Spacer(minLength: 0); contextUsage; jump }
-                primaryActions
-            }
-        }
-    }
-
-    private func toolbarRow(overflow: Bool, showHint: Bool) -> some View {
-        HStack(spacing: ComposerMetrics.spacing) {
-            attachmentButton
-            if overflow {
-                overflowMenu
-            } else {
-                secondaryControls
-            }
-            Spacer(minLength: 4)
-            contextUsage
-            jump.fixedSize()
-            if showHint {
-                Text(actions.keyboardHint).font(.caption.monospaced()).foregroundStyle(AppColor.secondaryText).fixedSize()
-            }
-            primaryActions
-        }
-    }
-
-    private var attachmentButton: some View {
-        Button {
-            imagePicker = false
-            importing = true
-        } label: {
-            Image(systemName: "paperclip").frame(width: ComposerMetrics.control, height: ComposerMetrics.control)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Attach files")
-        .help("Attach images, videos or documents").composerSlot("composer_attach")
-    }
-
-    @ViewBuilder private var secondaryControls: some View {
-        Button(action: toggleScreenshot) {
-            Image(systemName: screenshotLabel == "Screenshot" ? "camera" : "checkmark.circle")
-        }.buttonStyle(.appleIcon).accessibilityLabel(screenshotLabel).help(screenshotLabel)
-        if !manageActions.isEmpty {
-            ManageBotsMenu(actions: manageActions, perform: manage) { Image(systemName: "plus") }
-                .composerSlot("composer_manage")
-        }
-        if offersGoal {
-            Button("/goal", action: insertGoal).buttonStyle(.appleSecondary).help("Start a goal with this draft")
-            GoalBudgetButton(draft: $text, sample: sampleChat) { requestEditorFocus() }
-                .buttonStyle(.appleSecondary)
-        }
-        if let voiceMemo {
-            QuickVoiceMemoComposerControl(voiceMemo: voiceMemo, targetBotID: voiceMemoTargetBotID, onDeliver: onDeliverVoiceMemo)
-        }
-    }
-
-    private var overflowMenu: some View {
+    private var addMenu: some View {
         Menu {
+            Button("Attach files…", systemImage: "paperclip") {
+                imagePicker = false
+                importing = true
+            }
             Button(screenshotLabel, systemImage: "camera", action: toggleScreenshot)
             ForEach(manageActions) { action in Button(action.title, systemImage: action.systemImage) { manage(action) } }
             if offersGoal {
@@ -392,11 +350,13 @@ struct ComposerView: View {
                 QuickVoiceMemoOverflowActions(voiceMemo: voiceMemo, targetBotID: voiceMemoTargetBotID, onDeliver: onDeliverVoiceMemo)
             }
         } label: {
-            Image(systemName: "ellipsis")
+            Image(systemName: "plus").font(.system(size: 16, weight: .medium))
+                .frame(width: ComposerMetrics.control, height: ComposerMetrics.control)
+                .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .accessibilityLabel("More composer actions")
-        .composerSlot(manageActions.isEmpty ? "composer_more" : "composer_manage")
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .accessibilityLabel("Add").help("Attach files or add to this message")
+        .composerSlot("composer_attach")
         .modifier(GoalBudgetPopover(draft: $text, sample: sampleChat, showing: $showOverflowBudget, focusComposer: requestEditorFocus))
     }
 
@@ -465,16 +425,16 @@ struct ComposerView: View {
         }.fixedSize()
     }
 
-    /// The draft, sized by a hidden copy of its text (wrapped lines included): two lines of height by default, the first line
+    /// The hidden sizing text starts at one line, keeps the first line
     /// at the top, more lines grow it up to `ComposerMetrics.maxInput`, then the editor scrolls. The placeholder sits where
     /// the first typed line does.
     private var input: some View {
-        Text(ComposerMetrics.sizingText(text)).font(.body)
+        Text(ComposerMetrics.sizingText(text)).font(.system(size: ReadingMetrics.typeSize))
             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, ComposerMetrics.linePadding)
             .padding(.vertical, ComposerMetrics.textInset).hidden()
             .frame(minHeight: ComposerMetrics.minInput, maxHeight: ComposerMetrics.maxInput).fixedSize(horizontal: false, vertical: true)
             .overlay {
-                TextEditor(text: $text).font(.body).scrollContentBackground(.hidden)
+                TextEditor(text: $text).font(.system(size: ReadingMetrics.typeSize)).scrollContentBackground(.hidden)
                     .background {
                         ComposerEditorFocusBridge(
                             focusRequestToken: focusRequestToken,
@@ -489,7 +449,7 @@ struct ComposerView: View {
                         if text.isEmpty {
                             if let ghost = ComposerSuggestion.ghost(text: text, suggestion: suggestion, streaming: isStreaming) {
                                 HStack(spacing: 8) {
-                                    Text(ghost).font(.body).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                                    Text(ghost).font(.system(size: ReadingMetrics.typeSize)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                                     Spacer(minLength: 0)
                                     Text("Tab").font(.caption.monospaced()).foregroundStyle(.secondary)
                                         .padding(.horizontal, 4).overlay(RoundedRectangle(cornerRadius: 4).stroke(AppColor.separator, lineWidth: 0.5))
@@ -498,7 +458,7 @@ struct ComposerView: View {
                                 .accessibilityLabel("Suggested message: " + ghost).accessibilityIdentifier("chat.suggestion")
                                 .allowsHitTesting(false).padding(.top, ComposerMetrics.editorInset).padding(.leading, ComposerMetrics.linePadding).padding(.trailing, 4)
                             } else {
-                                Text(placeholder).font(.body).foregroundStyle(AppColor.mark).lineLimit(1)
+                                Text(placeholder).font(.system(size: ReadingMetrics.typeSize)).foregroundStyle(AppColor.mark).lineLimit(1)
                                     .accessibilityHidden(true)
                                     .allowsHitTesting(false).padding(.top, ComposerMetrics.editorInset).padding(.leading, ComposerMetrics.linePadding)
                             }
@@ -725,13 +685,11 @@ enum ComposerMetrics {
     /// Every control's slot, and the draft's height at one line.
     static let control: CGFloat = 28
     static let spacing: CGFloat = 7
-    /// The draft's height when empty or at one line: two text lines (a 16 pt body line each) plus the insets.
-    static let minLines: Int = 2
-    static let minInput: CGFloat = CGFloat(minLines) * 16 + 2 * textInset
+    static let minLines = 1
+    static let minInput = control
     /// The draft's tallest size (about eight lines); beyond it the editor scrolls.
     static let maxInput: CGFloat = 140
-    /// Space above the first line and below the last: (28 − a 16 pt body line) / 2.
-    static let textInset: CGFloat = 6
+    static let textInset: CGFloat = 4.5
     /// Where the editor's text view draws its first line below its own top, and the gap before each line (NSTextView's
     /// line fragment padding); the placeholder and the sizing text use the same offsets.
     static let editorInset: CGFloat = 0

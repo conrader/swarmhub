@@ -57,7 +57,7 @@ import Testing
             _ = try await mountedText(host)
             #expect(element("details.close", in: host) != nil)
             size.width = 720
-            try await waitUntil(timeout: .seconds(5)) { element("chat.actions", in: host) != nil }
+            try await waitUntil(timeout: .seconds(5)) { element("Show sidebar", in: host) != nil && element("details.close", in: host) == nil }
             #expect(element("chat.actions", in: host) != nil)
             #expect(element("Show sidebar", in: host) != nil && element("details.close", in: host) == nil)
             AppCommand.model.performWorkspaceAction(in: store, windowWidth: 720)
@@ -320,10 +320,11 @@ import Testing
         var copied: NSPasteboardItem?
         let block = CodeBlock(code: "sample", run: .init(value: .init("sample"), offset: 0))
             .environment(\.writeChatClipboard, { copied = $0; return true })
+            .environment(\.showTranscriptActions, true)
         try await withAccessibleBlock(block, fixture: fixture) { host in
             _ = try await mountedText(host)
             try await press("Copy code", in: host)
-            #expect(try await mountedText(host).contains("Copied"))
+            try await waitUntil(timeout: .seconds(2)) { element("Copied code", in: host) != nil }
             #expect(copied?.string(forType: .string) == "sample")
             try await waitUntil(timeout: .seconds(4)) { element("Copy code", in: host) != nil }
         }

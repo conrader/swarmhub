@@ -132,7 +132,7 @@ enum ChromeChecks {
         var errors: [String] = []
         let standardControlIDs = [
             "meeting_recorder", "hide_sidebar", "new_bot", "show_sidebar",
-            "chat_model", "chat_mission", "chat_terminal", "chat_details",
+            "chat_actions", "chat_terminal", "chat_details",
             "details_tabs", "details_close",
         ]
         for id in standardControlIDs {

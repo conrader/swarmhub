@@ -176,12 +176,12 @@ struct ChatComposerDockState: Equatable {
     var isJoined: Bool { waitingCount > 0 || hasDecision || hasNotice }
     var defaultQueueExpanded: Bool { (1...2).contains(waitingCount) }
     var composerShape: UnevenRoundedRectangle {
-        UnevenRoundedRectangle(topLeadingRadius: isJoined ? 0 : 12, bottomLeadingRadius: 12,
-                               bottomTrailingRadius: 12, topTrailingRadius: isJoined ? 0 : 12)
+        UnevenRoundedRectangle(topLeadingRadius: isJoined ? 0 : ReadingMetrics.editorRadius, bottomLeadingRadius: ReadingMetrics.editorRadius,
+                               bottomTrailingRadius: ReadingMetrics.editorRadius, topTrailingRadius: isJoined ? 0 : ReadingMetrics.editorRadius)
     }
     var dockShape: UnevenRoundedRectangle {
-        UnevenRoundedRectangle(topLeadingRadius: 12, bottomLeadingRadius: 0,
-                               bottomTrailingRadius: 0, topTrailingRadius: 12)
+        UnevenRoundedRectangle(topLeadingRadius: ReadingMetrics.editorRadius, bottomLeadingRadius: 0,
+                               bottomTrailingRadius: 0, topTrailingRadius: ReadingMetrics.editorRadius)
     }
 }
 

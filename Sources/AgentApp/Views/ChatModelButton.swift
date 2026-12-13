@@ -1,18 +1,9 @@
 import SwiftUI
 
 struct ChatModelButton: View {
-    let bot: Bot
-    var body: some View {
-        BotStoreAware(bot: bot) { relay in
-            ChatModelButtonBody(store: relay.store, bot: bot)
-        }
-    }
-}
-
-private struct ChatModelButtonBody: View {
     let store: AppStore
     let bot: Bot
-    @State private var failure: String?
+    @Binding var failure: String?
 
     private var reading: HerdrAgentReading? { store.herdrPolling.botBox(for: bot.id).reading }
     private var templates: [HerdrClient.Template] {
@@ -20,116 +11,10 @@ private struct ChatModelButtonBody: View {
         return reading.templates.filter { bot.canSwitch(to: $0) }
     }
 
-    private var next: HerdrClient.Template? {
-        let choices = templates
-        guard choices.count > 1 else { return nil }
-        let name = store.herdrTemplate(for: bot) ?? reading?.runtime?.name
-        guard let index = choices.firstIndex(where: { $0.name == name }) else { return choices.first }
-        return choices[(index + 1) % choices.count]
-    }
-
-    @State private var primaryHovered = false
-    @State private var menuHovered = false
-
-    private var anyHovered: Bool { primaryHovered || menuHovered }
-
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-        let usageEntry = store.usageEntry(for: bot)
-        HStack(spacing: 0) {
-            Button {
-                if let next { choose(next, model: HerdrModelChoice.recommended) }
-                else { store.openInfoTab(.model) }
-            } label: {
-                ChatModelUsageCaption(reading: reading, usageEntry: usageEntry)
-                    .padding(.leading, 9)
-                    .padding(.trailing, templates.isEmpty ? 9 : 7)
-                    .frame(height: 28)
-                    .background(primaryHovered ? Color.primary.opacity(0.055) : Color.clear)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .onHover { primaryHovered = $0 }
-            .accessibilityIdentifier("chat.bot.model")
-            .help(tooltipText(usage: usageEntry.usage))
-            if !templates.isEmpty {
-                Rectangle()
-                    .fill(AppColor.outline.opacity(0.55))
-                    .frame(width: 1, height: 14)
-                Menu { choices } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(menuHovered ? .primary : .secondary)
-                        .frame(width: 24, height: 28)
-                        .background(menuHovered ? Color.primary.opacity(0.055) : Color.clear)
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .onHover { menuHovered = $0 }
-                .accessibilityLabel("Choose model for " + bot.name)
-                .accessibilityIdentifier("chat.bot.model.choices")
-                .help("Choose an AI or model for " + bot.name)
-            }
-        }
-        .frame(height: 28)
-        .background(AppColor.raised, in: shape)
-        .clipShape(shape)
-        .overlay {
-            shape.strokeBorder(anyHovered ? AppColor.outline : AppColor.outline.opacity(0.65), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
-        .chromeProbe("chat_model")
-        .disabled(store.checkingHerdrModelChoices.contains(bot.id))
-        .alert("Couldn’t switch model", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
-            Button("OK") { failure = nil }
-        } message: { Text(failure ?? "") }
-    }
-
-    private func tooltipText(usage: HerdrClient.SessionUsage?) -> String {
-        var lines: [String] = []
-        if let model = reading?.headerModel { lines.append(model) }
-        if let target = reading?.pendingTarget {
-            lines.append("Next direct turn · \(target)")
-        } else {
-            if let percent = usage?.contextPercent { lines.append("Context \(percent)%") }
-            if let cost = usage?.estimatedCost { lines.append("Est. \(cost)") }
-        }
-        lines.append(next.map { "Switch \(bot.name) to \($0.pickerLabel)" } ?? "Open this bot’s model settings")
-        return lines.joined(separator: "\n")
-    }
-
-    private struct ChatModelUsageCaption: View {
-        let reading: HerdrAgentReading?
-        @ObservedObject var usageEntry: BotUsageEntry
-
-        var body: some View {
-            let usage = usageEntry.usage
-            HStack(spacing: 5) {
-                if let reading, let label = reading.confirmedModelLabel {
-                    ViewThatFits(in: .horizontal) {
-                        Text(reading.headerModel).fixedSize()
-                        Text(label.split(separator: "/").last.map(String.init) ?? label).fixedSize()
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(reading.headerModel)
-                } else {
-                    Text(reading?.headerModel ?? "Model settings")
-                }
-                if let target = reading?.pendingTarget {
-                    Text("→ \(target)")
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel("Next direct turn · \(target)")
-                } else if let percent = usage?.contextPercent {
-                    Text("\(percent)%")
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-                }
-            }
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-        }
+        Menu(reading?.headerModel ?? "Model") { choices }
+            .disabled(store.checkingHerdrModelChoices.contains(bot.id))
+            .accessibilityIdentifier("chat.bot.model.choices")
     }
 
     @ViewBuilder private var choices: some View {
@@ -150,6 +35,7 @@ private struct ChatModelButtonBody: View {
         }
         Divider()
         Button("Model settings…") { store.openInfoTab(.model) }
+            .accessibilityIdentifier("chat.bot.model")
     }
 
     private func modelChoice(_ title: String, template: HerdrClient.Template, model: String) -> some View {

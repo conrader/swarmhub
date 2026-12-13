@@ -742,16 +742,6 @@ struct QuickVoiceMemoComposerControl: View {
                     Text("Transcribing…").font(.caption)
                 }
                 .frame(height: 24)
-            } else {
-                Button {
-                    Task { await voiceMemo.startRecording(targetBotID: targetBotID) }
-                } label: {
-                    Label("Voice Note", systemImage: "mic")
-                }
-                .buttonStyle(.appleSecondary)
-                .controlSize(.small)
-                .help("Record a local $0 voice note into this draft")
-                .accessibilityIdentifier("composer.voiceMemo.start")
             }
         }
     }

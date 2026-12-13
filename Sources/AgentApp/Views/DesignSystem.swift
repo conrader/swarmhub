@@ -227,3 +227,43 @@ extension Notification.Name {
     static let newBot = Notification.Name("AgentApp.newBot")
     static let commandPalette = Notification.Name("AgentApp.commandPalette")
 }
+
+enum ReadingMetrics {
+    static let width: CGFloat = 720
+    static let typeSize: CGFloat = 15
+    static let codeSize: CGFloat = 13
+    static let editorRadius: CGFloat = 16
+
+    static func gutter(for width: CGFloat) -> CGFloat {
+        width <= 350 ? 12 : width < 520 ? 16 : 24
+    }
+}
+
+/// Apply the same inset to the stream and dock without a geometry state update.
+struct ReadingColumn: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let content = subviews.first else { return .zero }
+        let width = min(proposal.width ?? ReadingMetrics.width, ReadingMetrics.width)
+        let inner = max(0, width - 2 * ReadingMetrics.gutter(for: width))
+        let child = content.sizeThatFits(.init(width: inner, height: proposal.height))
+        return CGSize(width: width, height: child.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let content = subviews.first else { return }
+        let inset = ReadingMetrics.gutter(for: bounds.width)
+        content.place(at: CGPoint(x: bounds.minX + inset, y: bounds.minY),
+                          proposal: .init(width: max(0, bounds.width - 2 * inset), height: bounds.height))
+    }
+}
+
+struct ReadingInset: ViewModifier {
+    func body(content: Content) -> some View {
+        ReadingColumn { content.frame(maxWidth: .infinity) }
+    }
+}
+
+extension EnvironmentValues {
+    /// Keep transcript controls visible for assistive navigation and deterministic renders.
+    @Entry var showTranscriptActions = false
+}

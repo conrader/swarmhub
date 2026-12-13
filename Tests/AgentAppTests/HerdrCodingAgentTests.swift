@@ -617,9 +617,9 @@ import Testing
 
         // The light text of the card and both actions stands out against the dark chat in each region.
         // The transcript and composer sit outside these crops.
-        let card = CGRect(x: 30, y: 294, width: 240, height: 85)
-        let helperTerminal = CGRect(x: 555, y: 294, width: 107, height: 85)
-        let details = CGRect(x: 664, y: 294, width: 66, height: 85)
+        let card = CGRect(x: 30, y: 334, width: 240, height: 85)
+        let helperTerminal = CGRect(x: 555, y: 334, width: 107, height: 85)
+        let details = CGRect(x: 664, y: 334, width: 66, height: 85)
         func headerHasTerminal(_ image: CGImage) async throws -> Bool {
             let header = try #require(image.cropping(to: CGRect(x: 0, y: 0, width: size.width, height: 54)))
             return try await recognizedLines(in: header).contains { $0.contains("Terminal") }
@@ -631,7 +631,21 @@ import Testing
         }
         #expect(try await !headerHasTerminal(live))
         #expect(try await !headerHasTerminal(ended))
-        #expect(try await headerHasTerminal(own))
+        // Preview now lives in More and remains a named accessibility action.
+        #expect(try await !headerHasTerminal(own))
+        let fixture = ServerFixture { _ in (404, [:]) }
+        fixture.store.launchWorkEnabled = false
+        fixture.store.bots = [bot]
+        fixture.store.selectedBot = bot
+        fixture.store.herdrAgentReadings[bot.id] = reading
+        try await withAccessibleBlock(ChatView(bot: bot), fixture: fixture, size: size) { host in
+            _ = try await mountedText(host)
+            let menu = try #require(element("chat.actions", in: host))
+            let actions = menu.accessibilityCustomActions?() ?? []
+            let preview = try #require(actions.first { $0.name == "Preview Live Output" })
+            #expect(preview.handler?() == true)
+            #expect(fixture.store.inspectorTerminal != nil)
+        }
     }
 
     private func lightPixels(in region: CGRect, of image: CGImage) throws -> Int {

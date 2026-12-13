@@ -66,7 +66,9 @@ import Testing
         store.bots = [bot]
         store.open(bot)
         #expect(!store.showsInfo(at: 984))
-        #expect(store.showsInfo(at: 1120))
+        for width: CGFloat in [720, 899, 900, 980, 1000, 1120, 1440] {
+            #expect(!store.showsInfo(at: width))
+        }
 
         AppCommand.toggleInfo.performWorkspaceAction(in: store, windowWidth: 984)
         #expect(store.showsInfo(at: 984))

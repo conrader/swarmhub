@@ -91,6 +91,14 @@ struct MessageRowView: View, @MainActor Equatable {
     var botName: String = "your bot"
 
     @State private var showingReactions = false
+    @State private var hovering = false
+    @FocusState private var actionsFocused: Bool
+    @FocusState private var rowFocused: Bool
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.showTranscriptActions) private var showActions
+    private var feedback = CopyFeedback()
+
+    private var revealed: Bool { hovering || rowFocused || actionsFocused || showingReactions || voiceOver || showActions }
 
     init(
         message: ChatMessage,
@@ -149,7 +157,7 @@ struct MessageRowView: View, @MainActor Equatable {
     }
 
     private var userBubbleFill: AnyShapeStyle {
-        accent == "Blue" ? AnyShapeStyle(AppColor.adaptive(Palette.userBubble)) : AnyShapeStyle(TintShapeStyle().opacity(0.16))
+        accent == "Blue" ? AnyShapeStyle(AppColor.adaptive(Palette.userBubble)) : AnyShapeStyle(AppColor.selection)
     }
 
     var body: some View {
@@ -256,7 +264,6 @@ struct MessageRowView: View, @MainActor Equatable {
                                 .fixedSize().help(shownDate.formatted(date: .complete, time: .standard))
                         }.accessibilityElement(children: .combine)
                         Spacer(minLength: 4)
-                        if offersActions && !message.isHeldForBurst { actions }
                     }
                 }
                 if !message.attachments.isEmpty { AttachmentThumbnails(attachments: message.attachments) }
@@ -323,7 +330,7 @@ struct MessageRowView: View, @MainActor Equatable {
                         .help(message.metadata[GoalKey.evidence] ?? outcome)
                 }
                 replyAttachments
-                if message.turnState == .finished, let summary = message.runSummary {
+                if message.turnState == .finished, !ActivityCopy.canUnfold(message.activity), let summary = message.runSummary {
                     Text(summary.line).font(.caption).foregroundStyle(.secondary)
                         .help("Elapsed time and tool calls reported to SwarmHub. The model label comes from this reply’s session.")
                 }
@@ -331,13 +338,25 @@ struct MessageRowView: View, @MainActor Equatable {
                     HStack(spacing: 3) { ForEach(message.reactions, id: \.self) { emoji in Button { storeRef?.store.toggleReaction(emoji, on: message) } label: { Text(emoji).font(.caption).padding(4).background(AppColor.card, in: Capsule()).overlay(Capsule().stroke(AppColor.separator)) }.buttonStyle(.plain).help("Remove tapback") } }
                 }
                 if TurnStateFooter.isShown(for: message) { TurnStateFooter(message: message) }
-                if !showsHeading && offersActions && !showsQueue && !message.isHeldForBurst { actions }
             }
-        }.frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
-            .padding(mine ? .leading : .trailing, mine ? 110 : 30)
-            .padding(.horizontal, 28)
+            .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
             .padding(.top, showsQueue ? 3 : mine ? 14 : 9)
-            .padding(.bottom, showsQueue ? 3 : 8)
+            .padding(.bottom, showsQueue ? 3 : 24)
+            .overlay(alignment: mine ? .bottomTrailing : .bottomLeading) {
+                if revealed && offersActions && !showsQueue && !message.isHeldForBurst {
+                    actions.focused($actionsFocused)
+                }
+            }
+            .contentShape(Rectangle())
+            .focusable(offersActions && !showsQueue && !message.isHeldForBurst)
+            .focused($rowFocused)
+            .onHover { hovering = $0 }
+            .contextMenu { rowCommands }
+            .accessibilityActions { rowCommands }
+            .accessibilityValue(shownDate.formatted(date: .abbreviated, time: .shortened))
+        }
+        .padding(.leading, mine ? 24 : 0)
+        .modifier(ReadingInset())
             .background {
                 if isHighlighted {
                     RoundedRectangle(cornerRadius: 10)
@@ -392,6 +411,20 @@ struct MessageRowView: View, @MainActor Equatable {
     /// An empty assistant text row (not sent, stopped before a token) offers no tapback or reply.
     private var isEmptyReply: Bool {
         message.role == .assistant && message.presentation == .text && message.attachments.isEmpty && message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    @ViewBuilder private var rowCommands: some View {
+        if offersActions && !message.isQueuedUserMessage && !message.isHeldForBurst {
+            if message.role == .assistant && message.presentation == .text {
+                Button("Copy reply") {
+                    feedback.copy(SwarmhubBlock.visibleText(message.finalText), announcement: "Copied reply")
+                }
+            }
+            Button("Reply to message", action: reply)
+            ForEach(MessageView.tapbacks, id: \.self) { emoji in
+                Button("React \(emoji)") { storeRef?.store.toggleReaction(emoji, on: message) }
+            }
+        }
     }
 
     private var actions: some View {
@@ -462,15 +495,13 @@ struct MessageRowView: View, @MainActor Equatable {
                 let style = UserBubbleStyle(message)
                 let bubble = style.shape
                 MessageBubbleLayout { UserMessageText(projection: message.userText) }
-                    .font(.body).lineSpacing(3)
-                    .padding(.horizontal, 13).padding(.vertical, 9)
+                    .font(.system(size: ReadingMetrics.typeSize)).lineSpacing(4)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
                     .background(userBubbleFill, in: bubble)
                     .background(AppColor.chat, in: bubble)
                     .overlay {
                         if style.outline == .failed {
                             bubble.strokeBorder(AppColor.caution, lineWidth: 1)
-                        } else {
-                            bubble.strokeBorder(.tint.opacity(0.16), lineWidth: 0.5)
                         }
                     }
             }

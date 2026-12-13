@@ -31,6 +31,11 @@ struct ActivityRow: View {
         self.message = message; _expanded = State(initialValue: expanded); self.range = range; self.live = live; self.headerOnly = headerOnly
     }
 
+    var showsRunSummary: Bool {
+        guard message.turnState == .finished, !message.isStreaming, !headerOnly else { return false }
+        return range == nil || range?.upperBound == message.activity?.steps.count
+    }
+
     private var streaming: Bool { message.isStreaming && live }
     /// The steps this row lists.
     private var shown: ToolActivity? {
@@ -59,6 +64,9 @@ struct ActivityRow: View {
                         if (range?.lowerBound ?? 0) == 0, activity.total > activity.steps.count { Text("Earlier \(activity.total - activity.steps.count) steps not kept").font(.caption2).foregroundStyle(AppColor.secondaryText) }
                         ForEach(Array(shown.steps.enumerated()), id: \.offset) { _, step in
                             StepLine(step: step, number: activity.number(of: step), running: ActivityCopy.isRunning(step, streaming: message.isStreaming))
+                        }
+                        if showsRunSummary, let summary = message.runSummary {
+                            Text(summary.line).font(.caption).foregroundStyle(.secondary)
                         }
                     }.padding(.leading, 14).padding(.vertical, 6)
                 }
@@ -110,15 +118,9 @@ struct ActivityRow: View {
             let acceptedAt = message.metadata[TurnKey.acceptedAt].flatMap(TimeInterval.init).map(Date.init(timeIntervalSinceReferenceDate:))
             Text(ActivityCopy.liveLine(activity, since: acceptedAt ?? message.createdAt, lastText: message.lastTextAt, now: now, status: reported)).monospacedDigit().layoutPriority(1)
                 .accessibilityIdentifier("reply.status")
-            if said == nil, phase == .working, let preview = activity?.current?.preview {
-                Text(preview).font(.caption.monospaced()).foregroundStyle(AppColor.mark).lineLimit(1).truncationMode(.middle)
-            }
         } else if let shown, let summary = ActivityCopy.summary(shown, since: range == nil ? message.createdAt : shown.steps.first?.startedAt ?? message.createdAt) {
             Text(summary).monospacedDigit().layoutPriority(1)
             if shown.steps.contains(where: \.failed) { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppColor.caution) }
-            if !expanded, let command = ActivityCopy.lastCommand(in: shown) {
-                Text(verbatim: command).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
-            }
         }
     }
 }

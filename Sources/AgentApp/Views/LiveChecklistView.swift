@@ -66,8 +66,7 @@ struct LiveChecklistView: View {
             Rectangle().fill(AppColor.separator.opacity(0.65)).frame(height: 0.5)
                 .allowsHitTesting(false)
         }
-        .padding(.horizontal, 28)
-        .frame(maxWidth: 768)
+        .modifier(ReadingInset())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.liveChecklist")
     }

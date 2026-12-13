@@ -34,7 +34,8 @@ struct TranscriptRunView: View {
                 NativeRun(run: run, style: style, row: row, selection: selection, find: find)
             }
         } else {
-            Text(run.value.highlightingInlineCode).textSelection(.enabled)
+            Text(run.value.highlightingInlineCode).font(style.swiftUIFont)
+                .lineSpacing(style == .code ? 2 : TranscriptFont.proseLineSpacing).textSelection(.enabled)
         }
     }
 }
@@ -109,32 +110,32 @@ enum TranscriptFont: Equatable, Hashable {
     }()
     @MainActor private static let codeParagraph: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()
-        p.lineSpacing = 0
+        p.lineSpacing = 2
         return p.copy() as! NSParagraphStyle
     }()
 
     @MainActor var font: NSFont {
         switch self {
         case .heading(let level):
-            let size: CGFloat = switch level { case 1: 22; case 2: 17; default: 13 }
+            let size: CGFloat = switch level { case 1: 22; case 2: 17; default: ReadingMetrics.typeSize }
             return .systemFont(ofSize: size, weight: .semibold)
-        case .code: return .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-        case .marker: return .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        case .code: return .monospacedSystemFont(ofSize: ReadingMetrics.codeSize, weight: .regular)
+        case .marker: return .monospacedDigitSystemFont(ofSize: ReadingMetrics.typeSize, weight: .regular)
         case .caption: return .systemFont(ofSize: NSFont.smallSystemFontSize)
-        default: return .systemFont(ofSize: NSFont.systemFontSize, weight: self == .bold ? .bold : .regular)
+        default: return .systemFont(ofSize: ReadingMetrics.typeSize, weight: self == .bold ? .bold : .regular)
         }
     }
 
     @MainActor var swiftUIFont: Font {
         switch self {
         case .heading(let level):
-            let size: CGFloat = switch level { case 1: 22; case 2: 17; default: 13 }
+            let size: CGFloat = switch level { case 1: 22; case 2: 17; default: ReadingMetrics.typeSize }
             return .system(size: size, weight: .semibold)
-        case .code: return .system(size: NSFont.smallSystemFontSize, weight: .regular, design: .monospaced)
-        case .marker: return .system(size: NSFont.systemFontSize, weight: .regular).monospacedDigit()
+        case .code: return .system(size: ReadingMetrics.codeSize, weight: .regular, design: .monospaced)
+        case .marker: return .system(size: ReadingMetrics.typeSize, weight: .regular).monospacedDigit()
         case .caption: return .system(size: NSFont.smallSystemFontSize)
-        case .bold: return .system(size: NSFont.systemFontSize, weight: .bold)
-        case .body: return .system(size: NSFont.systemFontSize, weight: .regular)
+        case .bold: return .system(size: ReadingMetrics.typeSize, weight: .bold)
+        case .body: return .system(size: ReadingMetrics.typeSize, weight: .regular)
         }
     }
 
@@ -237,7 +238,7 @@ private struct DeferredRunView: View {
         }
         return Text(value)
             .font(style.swiftUIFont)
-            .lineSpacing(style == .code ? 0 : TranscriptFont.proseLineSpacing)
+            .lineSpacing(style == .code ? 2 : TranscriptFont.proseLineSpacing)
             .foregroundStyle(style == .marker ? Color(nsColor: .controlAccentColor) : Color(nsColor: .labelColor))
             .fixedSize(horizontal: false, vertical: true)
             .allowsHitTesting(false)

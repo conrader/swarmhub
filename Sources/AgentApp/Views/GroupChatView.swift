@@ -2,7 +2,6 @@ import SwiftUI
 
 /// A group's shared thread: the user's messages and each member's replies under its own avatar.
 struct GroupChatView: View {
-    @Environment(\.compactWorkspace) private var compact
     @Environment(\.workspaceApprovals) private var approvalInboxes
     @EnvironmentObject private var store: AppStore; @ObservedObject var group: GroupChat
     @State private var draft: String; private var intake: AttachmentIntake { store.attachmentIntake(for: group.id) }
@@ -11,7 +10,6 @@ struct GroupChatView: View {
     @State private var selection = MessageSelection()
     private var transcriptActions = ChatTranscriptActions()
     @State private var composerWantsFocus = false
-    @Environment(\.visibleWorkspaceDetails) private var windowVisibility
     @Environment(\.grokHistoryExpanded) private var historyExpanded
 
     init(group: GroupChat, initialDraft: String = "") {
@@ -41,12 +39,9 @@ struct GroupChatView: View {
             HStack(spacing: 11) {
                 ShowSidebarItem()
                 GroupAvatarStack(group: group, members: members, size: 28, halo: AppColor.chat, probe: "group_header:\(group.id)")
-                Button {
-                    store.toggleDetails(source: "group_title", fallbackCompact: compact, fallbackVisible: windowVisibility)
-                } label: {
-                    Text(group.name).font(.system(size: 14, weight: .semibold)).lineLimit(1).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                Text(members.isEmpty ? "No bots yet" : ([store.userName] + members.map(\.name)).joined(separator: ", ")).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                Text(group.name).font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                Text(members.isEmpty ? "No bots yet" : AppStore.botCount(members.count))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 2)
                 HStack(spacing: 8) {
                     if let bot = members.first(where: { $0.backend == .herdr }) {
@@ -78,7 +73,7 @@ struct GroupChatView: View {
                             findMatches: actions.matches
                         )
                         ChatBottomMarker()
-                    }.frame(maxWidth: 720).frame(maxWidth: .infinity).trackChatContent(viewport, follow: { !selection.characters.holdsScroll }).messageSelectionContent(selection)
+                    }.frame(maxWidth: ReadingMetrics.width).frame(maxWidth: .infinity).trackChatContent(viewport, follow: { !selection.characters.holdsScroll }).messageSelectionContent(selection)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).id(group.id).background(AppColor.chat)
                 // ⌘/⇧-click picks rows, ⌘C copies them; another group starts with none picked.
                 .messageSelection(selection, viewport: viewport).onChange(of: group.id) { _, _ in selection.clear() }
@@ -103,11 +98,10 @@ struct GroupChatView: View {
             .overlay(alignment: .topTrailing) {
                 actions.bar(rows: shown, revision: group.historyRevision, store: store, viewport: viewport)
             }
-            Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
             VStack(spacing: 0) {
                 reviewTray(members)
                 if let guidance = store.helperSteeringDrafts[group.id] {
-                    ChatQueueSummary(queue: queue).id(group.id).frame(maxWidth: 720)
+                    ChatQueueSummary(queue: queue).id(group.id).frame(maxWidth: ReadingMetrics.width)
                     HelperSteeringComposer(draft: guidance, chatID: group.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
                 } else {
                     mentionFeedback.font(.callout).padding(.horizontal)
@@ -224,7 +218,7 @@ struct GroupChatView: View {
                     }.buttonStyle(.link).font(.caption)
                 }
             }
-        }.padding(.horizontal, 28).padding(.top, 8).frame(maxWidth: 768)
+        }.padding(.top, 8).modifier(ReadingInset())
     }
 
     private func authorName(_ message: ChatMessage) -> String {

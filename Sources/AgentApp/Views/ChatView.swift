@@ -77,15 +77,12 @@ struct ChatView: View {
 
 struct PooledChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.compactWorkspace) private var compact
-    @Environment(\.openWindow) private var openWindow
     @Environment(\.pooledHostActive) private var envHostActive
     @Environment(\.pooledHostActiveBox) private var activeBox
     @ObservedObject var relay: StoreRelay
     let bot: Bot
     private let initialDraft: String
     @State private var activeBotID: UUID
-    @State private var headerWidth: CGFloat = .infinity
     @StateObject private var viewportBox = ChatViewportBox()
     private var viewport: ChatViewport { viewportBox.viewport }
     @State private var selection = MessageSelection()
@@ -95,7 +92,6 @@ struct PooledChatView: View {
     /// The messages between bots that are unfolded, while this chat is on screen.
     @StateObject private var folds: ChatFolds
     @Environment(\.workspaceApprovals) private var approvalInboxes
-    @Environment(\.visibleWorkspaceDetails) private var windowVisibility
     @Environment(\.grokHistoryExpanded) private var historyExpanded
 
     private var store: AppStore { relay.store }
@@ -140,18 +136,19 @@ struct PooledChatView: View {
         VStack(spacing: 0) {
             HStack(spacing: 11) {
                 ShowSidebarItem()
-                BotAvatar(bot: bot, size: 30, motion: .focus, isWorking: answering, probe: "chat_header",
+                BotAvatar(bot: bot, size: 28, motion: .focus, isWorking: answering, probe: "chat_header",
                           hasActiveCodingAgent: coding, isBrowserBot: store.isBrowserBot(bot), mainBotLabel: store.herdrMainBotLabel(bot))
-                Button {
-                    store.toggleDetails(source: "chat_title", fallbackCompact: compact, fallbackVisible: windowVisibility, bot: bot)
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(bot.name).font(.system(size: 14, weight: .semibold))
-                        if !Bot.isHiddenTitle(bot.title) {
-                            Text(verbatim: bot.title).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }.lineLimit(1).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel(bot.name)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(bot.name).font(.system(size: 15, weight: .semibold))
+                    if let reading = store.herdrPolling.botBox(for: bot.id).reading, let pending = reading.pendingTarget {
+                        ViewThatFits(in: .horizontal) {
+                            Text(verbatim: "\(reading.headerModel) → \(pending)").fixedSize()
+                            Text(verbatim: "Next turn · \(pending)")
+                        }.font(.caption).foregroundStyle(.secondary)
+                    } else if !Bot.isHiddenTitle(bot.title) {
+                        Text(verbatim: bot.title).font(.caption).foregroundStyle(.secondary)
+                    }
+                }.lineLimit(1)
                 if bot.backend == .herdr, !answering, let readiness = store.herdrReadiness[bot.id],
                    readiness != .ready || store.herdrPresence(for: bot)?.isActive != true {
                     HerdrReadinessMark(readiness: readiness, reduceMotion: reduceMotion)
@@ -159,35 +156,18 @@ struct PooledChatView: View {
                 if let members = bot.archivedMembers { Text("Archived group · \(members.joined(separator: ", "))").font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
                 Spacer(minLength: 2)
                 HStack(spacing: 8) {
-                    let collapseLeading = compact || headerWidth < 410 || (session != nil && headerWidth < 540)
-                    let collapseTerminal = compact || headerWidth < 420
-                    let hasLeadingActions = bot.sampleProfile != nil
-                        || (bot.backend == .herdr && !bot.isReadOnlyArchive)
-                        || store.offersMissions(bot)
-                    if collapseLeading, hasLeadingActions || (collapseTerminal && session != nil) {
-                        narrowActionsMenu(session: collapseTerminal ? session : nil)
-                    } else {
-                        if let profile = bot.sampleProfile, let model = bot.sampleModelLabel {
-                            SampleModelPicker(bot: bot, profile: profile, selection: model)
-                        } else if bot.backend == .herdr, !bot.isReadOnlyArchive {
-                            ChatModelButton(bot: bot).id(bot.id)
-                        }
-                        if store.offersMissions(bot) { missionButton }
-                    }
-                    if let session, !collapseTerminal {
-                        ChatTerminalMenuButton(
-                            server: store.herdrServer(for: bot),
-                            target: LiveTerminal(agent: session, title: bot.name),
-                            openInteractive: { terminal = HerdrTerminalTarget(agent: session) }
-                        )
+                    if bot.sampleProfile != nil || (bot.backend == .herdr && !bot.isReadOnlyArchive)
+                        || store.offersMissions(bot) || session != nil {
+                        ChatActionsMenu(store: store, bot: bot, session: session, terminal: $terminal,
+                                        usageEntry: store.usageEntry(for: bot))
+                            .id(bot.id)
+                            .id(isHostActive)
                     }
                     ShowDetailsItem()
                 }
             }
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { headerWidth = $0 }
             .padding(.horizontal, ChromeMetrics.headerPadding).frame(height: 54).windowDragStrip(probe: "chat_header")
-                // The bot's own colour, as a soft wash behind its name: each chat is recognisably its bot's.
-                .background(LinearGradient(colors: [bot.tint.opacity(0.13), bot.tint.opacity(0.03)], startPoint: .leading, endPoint: .trailing)).background(AppColor.chat)
+            .background(AppColor.chat)
             Rectangle().fill(AppColor.separator).frame(height: 0.5)
             if store.sleepingWithActiveMission(bot) {
                 SleepingMissionWarning(bot: bot)
@@ -232,7 +212,7 @@ struct PooledChatView: View {
                             onJump: { jump(to: $0) }
                         )
                         ChatBottomMarker()
-                    }.frame(maxWidth: 720).frame(maxWidth: .infinity).trackChatContent(viewport, follow: { !selection.characters.holdsScroll }).messageSelectionContent(selection).environment(\.chatFolds, folds)
+                    }.frame(maxWidth: ReadingMetrics.width).frame(maxWidth: .infinity).trackChatContent(viewport, follow: { !selection.characters.holdsScroll }).messageSelectionContent(selection).environment(\.chatFolds, folds)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).background(AppColor.chat)
                 // ⌘/⇧-click picks rows, ⌘C copies them; another conversation starts with none picked.
                 .messageSelection(selection, viewport: viewport).onChange(of: bot.id) { _, _ in selection.clear(); folds.state.foldAll() }
@@ -256,7 +236,6 @@ struct PooledChatView: View {
             .overlay(alignment: .topTrailing) {
                 actions.bar(rows: shown, revision: bot.historyRevision, store: store, viewport: viewport)
             }
-            Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
             bottomBar(queue: queue, requests: requests, hasCommands: !commands.isEmpty)
                 .background(AppColor.chat)
                 .layoutPriority(1)
@@ -324,98 +303,6 @@ struct PooledChatView: View {
             }
             .onDisappear { viewport.cancelOpeningExpansion() }
     }
-    private func narrowActionsMenu(session: HerdrClient.AgentRef?) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-        return HoverButtonSurface { hovered in
-            Menu {
-                if let profile = bot.sampleProfile {
-                    Menu("Model") {
-                        ForEach(profile.models, id: \.self) { model in
-                            Button(model) { store.selectSampleModel(model, for: bot) }
-                        }
-                    }
-                } else if bot.backend == .herdr, !bot.isReadOnlyArchive {
-                    Button("Model settings…", systemImage: AgentInfoTab.model.symbol) { store.openInfoTab(.model) }
-                }
-                if store.offersMissions(bot) {
-                    Button("Mission…", systemImage: "flag") { store.missionEditor = MissionEditorRequest(bot: bot.id) }
-                }
-                if let session {
-                    let server = store.herdrServer(for: bot)
-                    let target = LiveTerminal(agent: session, title: bot.name)
-                    Divider()
-                    Button("Preview Live Output", systemImage: "sidebar.right") {
-                        store.previewInInspector(.init(server: server, target: target))
-                    }
-                    Button("Open Interactive Terminal…", systemImage: "terminal") {
-                        terminal = HerdrTerminalTarget(agent: session)
-                    }
-                    Button("Pop Out Floating Window", systemImage: "pip.enter") {
-                        openWindow(value: TerminalBrowserRequest(server: server, target: target, floating: true))
-                    }
-                    Button("All Fleet Terminals…", systemImage: "macwindow.on.rectangle") {
-                        openWindow(value: TerminalBrowserRequest(server: server))
-                    }
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(hovered ? .primary : .secondary)
-                    .frame(width: 28, height: 28)
-                    .background(AppColor.raised, in: shape)
-                    .overlay {
-                        if hovered { shape.fill(Color.primary.opacity(0.055)) }
-                    }
-                    .overlay {
-                        shape.strokeBorder(hovered ? AppColor.outline : AppColor.outline.opacity(0.65), lineWidth: 1)
-                    }
-                    .contentShape(shape)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("More actions")
-            .accessibilityLabel("More actions")
-            .accessibilityIdentifier("chat.actions")
-        }
-    }
-
-    private var missionButton: some View {
-        let mission = store.liveMission(for: bot)
-        let help = mission.map { "Mission · \(MissionCopy.status($0, now: .now)) — \($0.objective)" }
-            ?? "Give \(bot.name) a lasting direction to work on around the clock"
-        return Button {
-            UIClickDiagnostics.shared.recordUIAction(action: "open_mission_editor", source: "chat_header_mission", botID: bot.id, botName: bot.name)
-            store.missionEditor = MissionEditorRequest(bot: bot.id)
-        } label: {
-            if let mission {
-                let symbol = mission.isPaused ? "pause.circle.fill" : "flag.fill"
-                ViewThatFits(in: .horizontal) {
-                    Label("Mission", systemImage: symbol).fixedSize()
-                    Image(systemName: symbol)
-                }.foregroundStyle(mission.isPaused ? Color.secondary : Color.accentColor)
-            } else {
-                Label("Mission", systemImage: "flag").fixedSize()
-            }
-        }
-        .buttonStyle(.appleSecondary)
-        .fixedSize()
-        .chromeProbe("chat_mission")
-        .help(help)
-        .accessibilityLabel(mission == nil ? "Set a mission for \(bot.name)" : "Mission for \(bot.name)")
-        .accessibilityValue(mission.map { $0.isPaused ? "Paused" : "Active" } ?? "")
-        .accessibilityIdentifier("chat.bot.mission")
-    }
-
-    /// The replies that open a run of the bot's own rows (the first after something the person, or the app, wrote):
-    /// they carry the bot's face and name, so a long chat always shows who is talking.
-    private func author(of message: ChatMessage, openers: Set<UUID>) -> Bot? {
-        if bot.sampleProfile != nil, let authorID = message.authorID, message.role == .assistant,
-           let author = store.bots.first(where: { $0.id == authorID && $0.sampleProfile != nil }) { return author }
-        return openers.contains(message.id) ? bot : nil
-    }
-
-
     private func jump(to id: UUID) {
         store.scrollTarget = ChatMessageLocation(conversation: bot.id, message: id)
         withAnimation(reduceMotion ? nil : .easeIn(duration: 0.15)) {
@@ -459,7 +346,7 @@ struct PooledChatView: View {
                 }
                 if bot.sampleProfile != nil, store.helperSteeringDrafts[bot.id] == nil { SampleWalkthroughBar(bot: bot) }
                 if let guidance = store.helperSteeringDrafts[bot.id] {
-                    ChatQueueSummary(queue: queue).id(bot.id).frame(maxWidth: 720)
+                    ChatQueueSummary(queue: queue).id(bot.id).frame(maxWidth: ReadingMetrics.width)
                     HelperSteeringComposer(draft: guidance, chatID: bot.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
                 } else {
                     ChatComposerHost(relay: relay, bot: bot, initialDraft: initialDraft, viewport: viewport,
@@ -519,10 +406,10 @@ private struct ChatTranscriptRows: View {
 
     private var store: AppStore { relay.store }
 
-    private func author(of message: ChatMessage, openers: Set<UUID>) -> Bot? {
+    private func author(of message: ChatMessage) -> Bot? {
         if bot.sampleProfile != nil, let authorID = message.authorID, message.role == .assistant,
            let author = store.bots.first(where: { $0.id == authorID && $0.sampleProfile != nil }) { return author }
-        return openers.contains(message.id) ? bot : nil
+        return nil
     }
 
     var body: some View {
@@ -546,7 +433,6 @@ private struct ChatTranscriptRows: View {
                     store.composerFocus = bot.id
                 }
             }
-            let openers = ChatView.openers(page)
             let answers = ChatView.answerMap(cached: queue.answerByQuestionID, tail: shown.suffix(4))
             let awaitingAnswerIDs = queue.awaitingAnswerIDs
             if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
@@ -559,7 +445,7 @@ private struct ChatTranscriptRows: View {
                                isAfterLatestReply: awaitingAnswerIDs.contains(message.id),
                                onJump: onJump,
                                isHighlighted: highlightedMessageID == message.id,
-                               actionTarget: .bot(botID: botID), reply: { store.replyTo = message }, author: author(of: message, openers: openers),
+                               actionTarget: .bot(botID: botID), reply: { store.replyTo = message }, author: author(of: message),
                                reviewBot: bot, proposals: inlineRequests[message.id] ?? [],
                                isLastShown: index == lastShownIndex,
                                botName: botName)
@@ -741,7 +627,6 @@ private struct ChatComposerHost: View {
                      dismissDeliveryNotice: store.canDismissHerdrDeliveryNotice(for: bot) ? { store.dismissHerdrDeliveryNotice(for: bot) } : nil,
                      openDeliveryTerminal: decision == nil ? openDeliveryTerminal : nil,
                      dock: dock,
-                     contextUsage: ComposerContextUsage(store: store, bot: bot, usageEntry: store.usageEntry(for: bot)),
                      replyPreview: reply.map { "Replying to \($0.role == .user ? "you" : bot.name): \(store.displayLine($0))" },
                      clearReply: { store.draftReplyIDs[bot.id] = nil },
                      hasQueuedChain: store.hasWaitingTurn(in: bot) || store.hasHeldBurst(in: bot),
@@ -953,5 +838,105 @@ private struct PooledChatActiveObserver: View {
         Color.clear.onChange(of: active, initial: true) { old, next in
             onChange(next, old != next)
         }
+    }
+}
+
+// Keep presentations and usage observation local to the selected bot. Replacing
+// this view also isolates late model-check completions from the next chat.
+private struct ChatActionsMenu: View {
+    @Environment(\.openWindow) private var openWindow
+    let store: AppStore
+    let bot: Bot
+    let session: HerdrClient.AgentRef?
+    @Binding var terminal: HerdrTerminalTarget?
+    @ObservedObject var usageEntry: BotUsageEntry
+    @State private var modelFailure: String?
+    @State private var showingContext = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let usage = usageEntry.usage
+        let context = ComposerContextUsageReading(usage: usage)
+        return HoverButtonSurface { hovered in
+            Menu {
+                if let profile = bot.sampleProfile {
+                    Menu("Model") {
+                        ForEach(profile.models, id: \.self) { model in
+                            Button(model) { store.selectSampleModel(model, for: bot) }
+                        }
+                    }
+                } else if bot.backend == .herdr, !bot.isReadOnlyArchive {
+                    ChatModelButton(store: store, bot: bot, failure: $modelFailure)
+                    if let reading = context {
+                        Button("Context · \(reading.percent)%") { showingContext = true }
+                            .accessibilityIdentifier("composer.contextUsage")
+                    }
+                    if let cost = usage?.estimatedCost { Text("Estimated cost · \(cost)") }
+                }
+                if store.offersMissions(bot) {
+                    Button("Mission…", systemImage: "flag") { openMission() }
+                        .accessibilityIdentifier("chat.bot.mission")
+                }
+                if let session {
+                    let server = store.herdrServer(for: bot)
+                    let target = LiveTerminal(agent: session, title: bot.name)
+                    Divider()
+                    Button("Preview Live Output", systemImage: "sidebar.right") {
+                        store.previewInInspector(.init(server: server, target: target))
+                    }
+                    .accessibilityIdentifier("chat.terminal")
+                    Button("Open Interactive Terminal…", systemImage: "terminal") {
+                        terminal = HerdrTerminalTarget(agent: session)
+                    }
+                    Button("Pop Out Floating Window", systemImage: "pip.enter") {
+                        openWindow(value: TerminalBrowserRequest(server: server, target: target, floating: true))
+                    }
+                    Button("All Fleet Terminals…", systemImage: "macwindow.on.rectangle") {
+                        openWindow(value: TerminalBrowserRequest(server: server))
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(hovered ? .primary : .secondary)
+                    .frame(width: 28, height: 28)
+                    .background(hovered ? Color.primary.opacity(0.055) : Color.clear, in: shape)
+                    .contentShape(shape)
+            }
+            .menuStyle(.button).buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .frame(width: 28, height: 28)
+            .help("More actions")
+            .accessibilityLabel("More actions")
+            .accessibilityIdentifier("chat.actions")
+            .accessibilityValue(store.liveMission(for: bot).map { $0.isPaused ? "Paused" : "Active" } ?? "")
+            .accessibilityActions {
+                if bot.backend == .herdr, !bot.isReadOnlyArchive, bot.sampleProfile == nil {
+                    Button("Model settings…") { store.openInfoTab(.model) }
+                    if let context {
+                        Button("Context window usage · \(context.percent)%") { showingContext = true }
+                    }
+                }
+                if store.offersMissions(bot) { Button("Mission…") { openMission() } }
+                if let session {
+                    Button("Preview Live Output") {
+                        store.previewInInspector(.init(server: store.herdrServer(for: bot),
+                                                       target: LiveTerminal(agent: session, title: bot.name)))
+                    }
+                }
+            }
+            .alert("Couldn’t switch model", isPresented: Binding(get: { modelFailure != nil }, set: { if !$0 { modelFailure = nil } })) {
+                Button("OK") { modelFailure = nil }
+            } message: { Text(modelFailure ?? "") }
+            .chromeProbe("chat_actions")
+            .popover(isPresented: $showingContext) {
+                ComposerContextUsage(store: store, bot: bot, usageEntry: usageEntry)
+            }
+        }
+    }
+
+    private func openMission() {
+        UIClickDiagnostics.shared.recordUIAction(action: "open_mission_editor", source: "chat_header_mission", botID: bot.id, botName: bot.name)
+        store.missionEditor = MissionEditorRequest(bot: bot.id)
     }
 }

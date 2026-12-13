@@ -103,6 +103,7 @@ private let missionJSON = """
     store.bots = [bot]
     store.selectedBot = bot
     store.applyServerMissions([mission], server: store.herdrServer(for: bot))
+    store.showInfo = true
 
     let size = CGSize(width: width, height: 600)
     let host = NSHostingView(rootView: view(bot).environmentObject(store).defaultAppStorage(store.defaults)
@@ -131,15 +132,17 @@ private let missionJSON = """
             let text = try await mountedText(host)
             #expect(!text.contains(mission.objective) && !text.contains("cycle 12"))
             #expect(missionElement("chat.mission.details", in: host) == nil)
-            let button = try #require(missionElement("chat.bot.mission", in: host))
+            let button = try #require(missionElement("chat.actions", in: host))
             let state: String? = button.accessibilityValue?()
             #expect(state == "Active")
             let frame = try #require(button.accessibilityFrame?())
             let window = try #require(host.window)
             let bounds = window.convertToScreen(host.convert(host.bounds, to: nil))
             #expect(!frame.isEmpty && bounds.contains(frame) && frame.midY >= bounds.maxY - 54)
-            #expect(button.accessibilityPerformPress?() == true)
-            try await waitUntil(timeout: .seconds(5)) { store.missionEditor?.bot == bot.id }
+            let actions = button.accessibilityCustomActions?() ?? []
+            let missionAction = try #require(actions.first { $0.name == "Mission…" })
+            #expect(missionAction.handler?() == true)
+            #expect(store.missionEditor?.bot == bot.id)
         }
     }
 

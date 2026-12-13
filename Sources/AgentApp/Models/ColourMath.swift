@@ -102,18 +102,18 @@ struct BotTintPair: Equatable, Sendable {
 /// what a control or a card looks like on each of them.
 enum Palette {
     typealias Pair = (light: UInt32, dark: UInt32)
-    static let sidebar: Pair = (0xF5F5F7, 0x0C0C0F), chat: Pair = (0xFFFFFF, 0x111114), panel: Pair = (0xF8F9FB, 0x0E0E11)
-    static let card: Pair = (0xF8F9FB, 0x17171D), raised: Pair = (0xFFFFFF, 0x19191F)
-    static let separator: Pair = (0xDCDDE0, 0x303037), selection: Pair = (0xE2E4EB, 0x25252B)
+    static let sidebar: Pair = (0xF6F7F9, 0x101114), chat: Pair = (0xFFFFFF, 0x141518), panel: Pair = (0xF8F9FB, 0x17181C)
+    static let card: Pair = (0xF8F9FB, 0x1C1E23), raised: Pair = (0xFFFFFF, 0x1C1E23)
+    static let separator: Pair = (0xE2E5EA, 0x30333B), selection: Pair = (0xE5EAF2, 0x292E38)
     /// The line around a control that is not chosen (a tile, a switch that is off), and the mark inside one that is.
-    static let outline: Pair = (0x7A7D89, 0x7C7F8C)
+    static let outline: Pair = (0x757986, 0x898E9B)
     /// Small marks drawn straight on a surface (the actions under a message): 4.5:1 on every surface.
     static let mark: Pair = (0x5B6070, 0xA3A5B0)
     /// What is written or drawn on a fill of the accent: white on a light window, charcoal on a dark one, where the
     /// accents are brighter. Either reads at 4.5:1 on Clay, Sage and Graphite.
     static let onAccent: Pair = (0xFFFFFF, 0x111114)
     static let blue: Pair = (0x2563EB, 0x5B93FF)
-    static let userBubble: Pair = (0xEAF1FF, 0x1D283D)
+    static let userBubble: Pair = (0xEEF3FC, 0x202B3E)
     static let clay: Pair = (0xB84A1E, 0xD97A3E), sage: Pair = (0x55784F, 0x7FA079)
     /// Graphite follows the text colour.
     static let graphite: Pair = (0x111318, 0xF4F4F6)

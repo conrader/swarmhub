@@ -1125,7 +1125,7 @@ private final class MockMeetingUploader: MeetingUploading, @unchecked Sendable {
         let controlHost = NSHostingView(rootView: composerControl)
         controlHost.frame = NSRect(x: 0, y: 0, width: 120, height: 28)
         controlHost.layoutSubtreeIfNeeded()
-        #expect(controlHost.fittingSize.width > 0)
+        #expect(controlHost.fittingSize.width == 0, "idle voice notes live in Add")
     }
 
     @MainActor @Test func multiChunkM4APreservationOnRecoverAndReexportWithoutCaf() async throws {

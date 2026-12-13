@@ -32,11 +32,11 @@ import Testing
         #expect(!AppGlass.byDefault, "a test run, like a render, draws the plain surfaces: they are what can be put into a picture")
     }
 
-    @Test func theMessageBoxIsGlassWhereTheMacHasIt() async throws {
+    @Test func theMessageBoxKeepsAnOpaqueReadingSurface() async throws {
         let composer = ComposerView(text: .constant(""), attachments: .constant([]), isStreaming: false, send: {}, stop: {}).background(AppColor.chat)
         #expect(try await glassLayers(in: composer, allowed: false) == 0, "the surface of before has no backdrop layer")
         let found = try await glassLayers(in: composer, allowed: true)
-        if #available(macOS 26.0, *) { #expect(found > 0, "the message box is a glass surface") } else { #expect(found == 0) }
+        #expect(found == 0, "the editor stays opaque even when floating controls use glass")
     }
 
     @Test func aCardAboveTheMessageBoxIsGlassAndAMessageInTheChatIsNot() async throws {
@@ -72,8 +72,8 @@ import Testing
         #expect(try await glassLayers(in: sidebar, allowed: false, size: NSSize(width: 280, height: 500)) == 0)
         let inChat = try await glassLayers(in: chat, allowed: true, size: size), inSidebar = try await glassLayers(in: sidebar, allowed: true, size: NSSize(width: 280, height: 500))
         if #available(macOS 26.0, *) {
-            #expect(inChat > 0, "the message box and the card on it")
-            #expect(inSidebar > 0, "the Settings button at the foot of the sidebar")
+            #expect(inChat > 0, "the pending decision floats above the editor")
+            #expect(inSidebar == 0, "the Workspace menu sits on the sidebar surface")
         } else { #expect(inChat == 0 && inSidebar == 0) }
     }
 }

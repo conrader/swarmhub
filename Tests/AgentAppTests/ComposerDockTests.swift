@@ -5,14 +5,14 @@ import Testing
     @Test func dockJoinsOnlyWhenItHasContent() {
         let empty = ChatComposerDockState(waitingCount: 0, hasDecision: false, hasNotice: false)
         #expect(!empty.isJoined)
-        #expect(empty.composerShape.cornerRadii.topLeading == 12)
+        #expect(empty.composerShape.cornerRadii.topLeading == 16)
         #expect(!empty.defaultQueueExpanded)
 
         let waiting = ChatComposerDockState(waitingCount: 2, hasDecision: false, hasNotice: false)
         #expect(waiting.isJoined)
         #expect(waiting.composerShape.cornerRadii.topLeading == 0)
-        #expect(waiting.composerShape.cornerRadii.bottomTrailing == 12)
-        #expect(waiting.dockShape.cornerRadii.topTrailing == 12)
+        #expect(waiting.composerShape.cornerRadii.bottomTrailing == 16)
+        #expect(waiting.dockShape.cornerRadii.topTrailing == 16)
         #expect(waiting.dockShape.cornerRadii.bottomLeading == 0)
         #expect(waiting.defaultQueueExpanded)
         #expect(!ChatComposerDockState(waitingCount: 3, hasDecision: false, hasNotice: false).defaultQueueExpanded)

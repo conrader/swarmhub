@@ -87,6 +87,8 @@ private struct InspectorTodosContent: View {
     }
 
     let store: AppStore
+    @Environment(\.pooledHostActiveBox) private var activeBox
+    @Environment(\.pooledHostActive) private var hostActive
     @Environment(\.timeZone) private var timeZone
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -137,7 +139,10 @@ private struct InspectorTodosContent: View {
         return primaryServers
     }
 
-    private var refreshTaskID: String {
+    private var refreshTaskID: String? {
+        // PooledHostActiveBox is observable. A hidden inspector should drop
+        // its poll and immediately refresh when the same host is revealed.
+        guard activeBox?.isActive ?? hostActive else { return nil }
         let serverIDs = activeServers.map { "\($0.id)-\($0.place)-\($0.address)" }.joined(separator: ",")
         return "\(target.conversationID.uuidString):\(scope.rawValue):\(serverIDs)"
     }
@@ -508,7 +513,7 @@ private struct InspectorTodosContent: View {
             EmptyView()
         }
         .task(id: refreshTaskID) {
-            guard store.launchWorkEnabled else { return }
+            guard store.launchWorkEnabled, activeBox?.isActive ?? hostActive else { return }
             while !Task.isCancelled {
                 await refresh()
                 try? await Task.sleep(for: .seconds(5))
@@ -596,7 +601,7 @@ private struct InspectorTodosContent: View {
         let trimmedTitle = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 6) {
             if let parent {
-                Text("Add a step to \(parent.title)")
+                Text(verbatim: "Add a step to \(parent.title)")
                     .font(.caption.weight(.medium))
             }
             TextField("Queue a task for \(name)…", text: $draftTitle)
@@ -829,7 +834,7 @@ private struct InspectorTodosContent: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 5) {
-                            Text(verbatim: node.todo.title)
+                            Text(verbatim: "#\(node.todo.id) \(node.todo.title)")
                                 .font(.caption.weight(.semibold))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             badge("\(node.doneLeafCount)/\(node.totalLeafCount)", color: Color.accentColor)
@@ -906,7 +911,7 @@ private struct InspectorTodosContent: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     let title = inAttention ? [tree?.breadcrumb(for: todo), todo.title].compactMap { $0 }.joined(separator: " · ") : todo.title
-                    Text(verbatim: title)
+                    Text(verbatim: "#\(todo.id) \(title)")
                         .font(todo.isFailed || todo.isInReview || todo.isInProgress ? .caption.weight(.medium) : .caption)
                         .foregroundStyle(todo.isFailed ? AppColor.failure : (todo.isDone ? .secondary : .primary))
                         .strikethrough(todo.isDone)
@@ -1134,7 +1139,7 @@ private struct InspectorTodosContent: View {
                 .foregroundStyle(AppColor.good.opacity(0.85))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: todo.title)
+                Text(verbatim: "#\(todo.id) \(todo.title)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)

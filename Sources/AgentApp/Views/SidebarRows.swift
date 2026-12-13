@@ -79,13 +79,7 @@ struct RowChrome: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: SidebarMetrics.selectionRadius)
         content.padding(.horizontal, SidebarMetrics.rowPadding).frame(height: SidebarMetrics.rowHeight).contentShape(shape)
-            .background(selected ? AnyShapeStyle(TintShapeStyle().opacity(SidebarMetrics.selectionWash)) : hovering ? AnyShapeStyle(AppColor.selection.opacity(0.6)) : AnyShapeStyle(.clear), in: shape)
-            .overlay(alignment: .leading) {
-                if selected {
-                    Capsule().fill(.tint).frame(width: 2, height: 18)
-                        .padding(.leading, 3).accessibilityHidden(true)
-                }
-            }
+            .background(selected ? AppColor.selection : hovering ? Color.primary.opacity(0.05) : Color.clear, in: shape)
     }
 }
 

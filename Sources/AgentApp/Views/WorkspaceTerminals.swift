@@ -102,31 +102,33 @@ private struct ChatTerminalMenuButtonBody: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         HStack(spacing: 0) {
-            Button(action: previewDocked) {
-                HStack(spacing: 5) {
-                    Image(systemName: "terminal")
-                        .font(.system(size: 13, weight: .medium))
-                    Text(label)
-                        .font(.system(size: 12.5, weight: .medium))
+            if groupID == nil {
+                Button(action: previewDocked) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 13, weight: .medium))
+                        Text(label)
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .padding(.leading, 9)
+                    .padding(.trailing, 7)
+                    .frame(height: 28)
+                    .background(primaryHovered ? Color.primary.opacity(0.055) : Color.clear)
+                    .contentShape(Rectangle())
                 }
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .padding(.leading, 9)
-                .padding(.trailing, 7)
-                .frame(height: 28)
-                .background(primaryHovered ? Color.primary.opacity(0.055) : Color.clear)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .onHover { primaryHovered = $0 }
+                .help(target.map { "Preview \($0.title) live terminal in Details" } ?? "Preview live terminals in Details")
+                .accessibilityLabel(target.map { "Terminal for \($0.title)" } ?? label)
+                .accessibilityIdentifier("chat.terminal")
+
+                Rectangle()
+                    .fill(AppColor.outline.opacity(0.55))
+                    .frame(width: 1, height: 14)
+
             }
-            .buttonStyle(.plain)
-            .onHover { primaryHovered = $0 }
-            .help(target.map { "Preview \($0.title) live terminal in Details" } ?? "Preview live terminals in Details")
-            .accessibilityLabel(target.map { "Terminal for \($0.title)" } ?? label)
-            .accessibilityIdentifier("chat.terminal")
-
-            Rectangle()
-                .fill(AppColor.outline.opacity(0.55))
-                .frame(width: 1, height: 14)
-
             Menu {
                 Button("Preview Live Output", systemImage: "sidebar.right", action: previewDocked)
                 if let openInteractive {
@@ -140,8 +142,8 @@ private struct ChatTerminalMenuButtonBody: View {
                     openWindow(value: TerminalBrowserRequest(server: server))
                 }
             } label: {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9.5, weight: .semibold))
+                Image(systemName: groupID == nil ? "chevron.down" : "ellipsis.circle")
+                    .font(.system(size: groupID == nil ? 9.5 : 14, weight: .semibold))
                     .foregroundStyle(menuHovered ? .primary : .secondary)
                     .frame(width: 24, height: 28)
                     .background(menuHovered ? Color.primary.opacity(0.055) : Color.clear)

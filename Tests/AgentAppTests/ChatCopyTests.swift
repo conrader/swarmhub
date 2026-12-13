@@ -26,7 +26,7 @@ import Testing
         }
         let fixture = ServerFixture { _ in (404, [:]) }
         fixture.store.launchWorkEnabled = false
-        try await withAccessibleBlock(view.environment(\.writeChatClipboard, writer), fixture: fixture) { host in
+        try await withAccessibleBlock(view.environment(\.writeChatClipboard, writer).environment(\.showTranscriptActions, true), fixture: fixture) { host in
             func waitForButton(_ name: String) async throws {
                 do {
                     try await waitUntil(timeout: .seconds(8)) {
@@ -78,7 +78,7 @@ import Testing
         try await verifyCopy(CopyButton(text: value), action: "Copy", confirmation: "Copied", expected: value)
     }
 
-    @Test func codeCopyReceivesPointerBesideLongLineAndResets() async throws {
+    @Test func codeCopyReceivesPointerAboveLongLineAndResets() async throws {
         let code = "https://example.test/" + String(repeating: "segment/", count: 40) + "?q=hello%20world"
         let message = ChatMessage(role: .assistant, content: "```text\n" + code + "\n```")
         let selection = MessageSelection()
@@ -95,7 +95,8 @@ import Testing
             let textView = try #require(self.codeView(in: host, matching: code))
             let visible = window.convertToScreen(textView.convert(textView.visibleRect.intersection(textView.bounds), to: nil))
             #expect(!visible.isEmpty)
-            #expect(visible.maxX <= buttonFrame.minX)
+            #expect(visible.maxY <= buttonFrame.minY)
+            #expect(visible.width > 250)
 
             selection.hoverTranscript(true)
             selection.toggle(message.id)

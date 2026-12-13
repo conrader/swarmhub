@@ -14,8 +14,8 @@ enum ChromeMetrics {
 
     /// The chat can share the 980 pt window with both side columns.
     static let chatWidthWithInspector: CGFloat = 350
-    /// At the compact preview width, keep both the session tree and the conversation visible.
-    static func showsInspectorByDefault(at width: CGFloat) -> Bool { width >= 1000 }
+    /// Start with navigation and chat at every width. An explicit inspector preference takes precedence.
+    static func showsInspectorByDefault(at width: CGFloat) -> Bool { false }
 
     /// The resizable Details or Members column.
     static let infoWidth: (min: CGFloat, ideal: CGFloat, max: CGFloat) = (256, 256, 380)

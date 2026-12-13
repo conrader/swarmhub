@@ -218,7 +218,7 @@ private final class _NSGlassEffectLookalike: NSView {}
             "hide_sidebar": r(166, 4, 28, 28),
             "new_bot": r(200, 4, 28, 28),
             "chat_header": r(236, 0, 620, 54),
-            "chat_model": r(540, 13, 110, 28),
+            "chat_actions": r(540, 13, 110, 28),
             "chat_mission": r(658, 13, 84, 28),
             "chat_terminal": r(750, 13, 112, 28),
             "chat_details": r(870, 13, 76, 28),
@@ -230,8 +230,8 @@ private final class _NSGlassEffectLookalike: NSView {}
     #expect(ChromeChecks.heightParity(aligned).isEmpty)
 
     // Drifting button height (e.g. old 35pt model box or 24pt bordered recorder) must fail.
-    let driftedButton = with(["layout", "chat_model"], r(540, 10, 110, 35), in: aligned)
-    #expect(ChromeChecks.heightParity(driftedButton).contains { $0.contains("chat_model") })
+    let driftedButton = with(["layout", "chat_actions"], r(540, 10, 110, 35), in: aligned)
+    #expect(ChromeChecks.heightParity(driftedButton).contains { $0.contains("chat_actions") })
 
     let driftedHeader = with(["layout", "details_header"], r(856, 0, 320, 48), in: aligned)
     #expect(ChromeChecks.heightParity(driftedHeader).contains { $0.contains("details_header") })
@@ -288,7 +288,8 @@ private final class _NSGlassEffectLookalike: NSView {}
     }
     walkAX(host)
 
-    #expect(idCounts["meeting.recorder.button"] == 1, "exactly 1 Meeting Recorder button in main window (got \(idCounts["meeting.recorder.button"] ?? 0))")
+    #expect(idCounts["sidebar.workspace"] != nil)
+    #expect(idCounts["sidebar.todos"] == 1)
     #expect((idCounts["chat.terminal"] ?? 0) <= 1, "at most 1 Terminal primary trigger in main window (got \(idCounts["chat.terminal"] ?? 0))")
     #expect(idCounts["meeting.recorder.activePill"] == nil, "active-recording pill must be absent when sidebar is visible and idle")
     #expect(idCounts["inspector.bot.edit"] == 1, "Overview identity header must host explicit Edit… button")
@@ -297,9 +298,11 @@ private final class _NSGlassEffectLookalike: NSView {}
     #expect(!labels.contains(SimpleCopy.agentSettings), "bottom-right orphaned Bot Settings gear must be removed")
 
     // 2. Measure live ChromeProbes heights
+    var workspaceTriggers = 0
     var frames: [String: CGRect] = [:]
     func walkProbes(_ view: NSView) {
         if let probe = view as? ChromeProbeView, !probe.probeID.isEmpty, !probe.isHiddenOrHasHiddenAncestor {
+            if probe.probeID == "sidebar_workspace" { workspaceTriggers += 1 }
             let rect = probe.convert(probe.bounds, to: host)
             if rect.width > 0 && rect.height > 0 { frames[probe.probeID] = rect }
         }
@@ -307,6 +310,7 @@ private final class _NSGlassEffectLookalike: NSView {}
     }
     walkProbes(host)
 
+    #expect(workspaceTriggers == 1)
     let parityErrors = ChromeChecks.heightParity(["layout": frames.mapValues(ChromeGeometry.dict)])
     #expect(parityErrors.isEmpty, "height parity failures: \(parityErrors) (frames: \(frames.mapValues(\.size)))")
     if let sidebarRow = frames["sidebar_row"] {

@@ -544,21 +544,33 @@ private struct MarkdownTableCellLayout: Layout {
 struct CodeBlock: View {
     let code: String
     let run: TranscriptText.Run
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.showTranscriptActions) private var showActions
+    @State private var hovering = false
+    @FocusState private var focused: Bool
+    private var feedback = CopyFeedback()
 
     var body: some View {
-        HStack(alignment: .top, spacing: 0) {
+        let revealed = hovering || focused || voiceOver || showActions
+        VStack(alignment: .trailing, spacing: 0) {
+            CopyButton(text: code, subject: "code", iconOnly: false)
+                .buttonStyle(.plain).font(.callout.weight(.medium)).foregroundStyle(AppColor.mark)
+                .frame(height: 24).padding(.horizontal, 12)
+                .focused($focused)
+                .opacity(revealed ? 1 : 0)
+                .allowsHitTesting(revealed)
             ScrollView(.horizontal) {
                 TranscriptRunView(run: run, style: .code)
-                    .font(.system(.callout, design: .monospaced)).padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.bottom, 12)
             }
-            CopyButton(text: code, subject: "code", iconOnly: false)
-                .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small)
-                .fixedSize().frame(width: 76).padding(.top, 6)
         }
-        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1).allowsHitTesting(false) }
+        .background(AppColor.adaptive(light: 0xF3F5F8, dark: 0x1C1E23), in: RoundedRectangle(cornerRadius: 10))
+        .onHover { hovering = $0 }
+        .contextMenu { Button("Copy code", action: copy) }
+        .accessibilityAction(named: Text("Copy code"), copy)
     }
+
+    private func copy() { feedback.copy(code, announcement: "Copied code") }
 }
 
 struct LinkPillRow: View {

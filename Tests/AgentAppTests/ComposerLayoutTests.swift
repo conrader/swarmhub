@@ -15,7 +15,7 @@ private let scale: CGFloat = 2
     /// The editor's text view and the height its scroll view shows.
     let textViewHeight: CGFloat?, visibleHeight: CGFloat?
 
-    var controls: [String] { ["composer_attach", "composer_manage", "composer_send"] }
+    var controls: [String] { ["composer_attach", "composer_send"] }
 
     /// The vertical middle (points) of the pixels in `rect` that differ from the composer's background.
     func inkMidY(in rect: CGRect) -> CGFloat? { inkRows(in: rect).map { ($0.lowerBound + $0.upperBound) / 2 } }
@@ -67,7 +67,7 @@ private let scale: CGFloat = 2
     return nil
 }
 
-/// The composer as a 1:1 chat with the manager bot shows it: paperclip, `+`, draft, send.
+/// The composer as a 1:1 chat with the manager bot shows it: Add, draft, Send.
 @MainActor private func renderComposer(_ text: String, shot: String) async throws -> RenderedComposer {
     _ = NSApplication.shared
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
@@ -100,19 +100,18 @@ private let scale: CGFloat = 2
                             visibleHeight: editor?.enclosingScrollView?.contentView.bounds.height)
 }
 
-/// The editor spans the width of the toolbar, with all controls in their own row below it.
+/// The editor grows above its bottom-aligned Add and Send controls.
 @MainActor private func expectRow(_ composer: RenderedComposer) throws {
     let input = try #require(composer.slots["composer_input"])
     let attach = try #require(composer.slots["composer_attach"])
     let send = try #require(composer.slots["composer_send"])
-    #expect(abs(input.minX - attach.minX) < 0.5)
-    #expect(abs(input.maxX - send.maxX) < 0.5)
-    #expect(attach.maxX < send.minX)
+    #expect(attach.maxX < input.minX && input.maxX < send.minX)
+    #expect(composer.slots["composer_manage"] == nil)
     for id in composer.controls {
         let slot = try #require(composer.slots[id])
         #expect(abs(slot.width - ComposerMetrics.control) < 0.5 && abs(slot.height - ComposerMetrics.control) < 0.5)
         #expect(abs(slot.midY - send.midY) < 0.5)
-        #expect(slot.minY > input.maxY)
+        #expect(abs(slot.maxY - input.maxY) < 0.5)
     }
 }
 
@@ -137,7 +136,7 @@ private let textTolerance: CGFloat = 2
         try expectRow(composer)
         try expectControlsCentred(composer)
         let input = try #require(composer.slots["composer_input"])
-        #expect(abs(input.height - ComposerMetrics.minInput) < 0.5, "empty draft is two lines tall: \(input.height)")
+        #expect(abs(input.height - ComposerMetrics.minInput) < 0.5, "empty draft is one line tall: \(input.height)")
         let text = CGRect(x: input.minX, y: input.minY, width: input.width * 0.6, height: ComposerMetrics.textInset + 16)
         let placeholder = try #require(composer.inkMidY(in: text), "the placeholder is drawn on the first line")
         #expect(abs(placeholder - (input.minY + ComposerMetrics.control / 2)) <= textTolerance, "placeholder at \(placeholder), first line band at \(input.minY + ComposerMetrics.control / 2)")
@@ -149,7 +148,7 @@ private let textTolerance: CGFloat = 2
         try expectRow(typed)
         try expectControlsCentred(typed)
         let input = try #require(typed.slots["composer_input"])
-        #expect(abs(input.height - ComposerMetrics.minInput) < 0.5, "one typed line keeps two lines of height: \(input.height)")
+        #expect(abs(input.height - ComposerMetrics.minInput) < 0.5, "one typed line keeps one line of height: \(input.height)")
         let region = CGRect(x: input.minX, y: input.minY, width: input.width * 0.6, height: ComposerMetrics.textInset + 16)
         let line = try #require(typed.inkMidY(in: region), "the typed text is drawn")
         let placeholder = try #require(empty.inkMidY(in: region))
@@ -181,10 +180,30 @@ private let textTolerance: CGFloat = 2
         #expect(composer.textViewHeight.map { $0 > (composer.visibleHeight ?? .infinity) } ?? false, "the editor scrolls the rest")
     }
 
-    @Test func defaultHeightIsTwoLines() {
-        #expect(ComposerMetrics.minLines == 2)
-        #expect(ComposerMetrics.minInput == 2 * 16 + 2 * ComposerMetrics.textInset)
-        #expect(ComposerMetrics.minInput > ComposerMetrics.control && ComposerMetrics.minInput < ComposerMetrics.maxInput)
+    @Test func busyComposerKeepsEditorAndFollowUpControlsInsideNarrowChat() async throws {
+        let fixture = ServerFixture { _ in (404, [:]) }
+        fixture.store.launchWorkEnabled = false
+        let view = ComposerView(text: .constant("Please check the logs"), attachments: .constant([]),
+                                isStreaming: true, canSteer: true, send: {}, stop: {}, queueFollowUp: {})
+        try await withMountedBlock(view, fixture: fixture, size: .init(width: 350, height: 220)) { host in
+            _ = try await mountedText(host)
+            let frames = probes(in: host)
+            let editor = try #require(frames["composer_input"])
+            #expect(editor.width > 200)
+            for name in ["composer_steer", "composer_queue", "composer_send"] {
+                let frame = try #require(frames[name])
+                #expect(frame.minY >= editor.maxY)
+                #expect(frame.minX >= 12 && frame.maxX <= 338)
+            }
+        }
+    }
+
+    @Test func singleLineAndAdaptiveGutters() {
+        #expect(ComposerMetrics.minLines == 1)
+        #expect(ComposerMetrics.minInput == ComposerMetrics.control)
+        #expect(ReadingMetrics.gutter(for: 350) == 12)
+        #expect(ReadingMetrics.gutter(for: 519) == 16)
+        #expect(ReadingMetrics.gutter(for: 720) == 24)
     }
 
     @Test func sizingTextKeepsEmptyAndTrailingLines() {

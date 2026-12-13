@@ -1,10 +1,13 @@
 import SwiftUI
 
-/// The left column, like Grok Bot's (P20): round search and + at the top, one list: pinned chats as big marks first, then the chats in
-/// the user's named, foldable sections (newest conversations first inside each; with no sections and no pins it is one flat
-/// list), a Herdr bot's helper agents nested under it, then a quiet "Hidden chats" disclosure, and a bottom bar with the user's initial and a Settings pill.
+/// Primary navigation stays fixed above the conversation list.
 struct SidebarView: View {
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openSettings) private var openSettings
+    private enum WorkspacePopover: Int, Identifiable {
+        case recordings, usage
+        var id: Int { rawValue }
+    }
+    @State private var popover: WorkspacePopover?
     @EnvironmentObject private var store: AppStore
     @Environment(\.openWindow) private var openWindow
     @Binding var selection: Bot?
@@ -12,7 +15,6 @@ struct SidebarView: View {
     var isVisible = true
     @State private var botToDelete: Bot?; @State private var groupToDelete: GroupChat?
     @State private var sectionPrompt: SidebarSectionPrompt?; @State private var sectionToDelete: UUID?
-    @AppStorage(SidebarMetrics.accountNameKey) private var accountName = ""
 
     private var newMenu: some View {
         Menu {
@@ -33,15 +35,12 @@ struct SidebarView: View {
             store.showingCommandPalette = true
         } label: {
             HStack {
-                ViewThatFits(in: .horizontal) {
-                    Text("Jump to bot or Page…").fixedSize()
-                    Text("Jump to…").fixedSize()
-                }
+                Image(systemName: "magnifyingglass")
+                Text("Search")
                 Spacer()
                 Text(AppCommand.quickSwitcher.shortcutText).font(.caption.monospaced())
             }.font(.callout).foregroundStyle(.secondary).padding(.horizontal, 9).frame(height: 28)
-                .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 6))
-                .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(AppColor.separator).allowsHitTesting(false) }
+                .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("Search").chromeProbe("search")
     }
 
@@ -52,7 +51,7 @@ struct SidebarView: View {
             if !belowWorkflowBar {
                 HStack(spacing: 6) {
                     Spacer(minLength: ChromeMetrics.lightsClearance)
-                    MeetingRecorderToolbarButton()
+                    CollapsedSidebarRecordingPill(recorder: store.meetingRecorder, store: store)
                     HideSidebarButton()
                     newMenu
                 }.padding(.trailing, SidebarMetrics.listInset)
@@ -75,6 +74,7 @@ struct SidebarView: View {
                         }
                         if changed { store.objectWillChange.send() }
                     }
+                SidebarTodosButton(store: store)
             }.padding(.horizontal, SidebarMetrics.listInset).padding(.vertical, 4)
             ReviewUpdatesButton()
             let layout = store.sidebarLayout
@@ -121,26 +121,7 @@ struct SidebarView: View {
                     }
                 }.padding(.horizontal, SidebarMetrics.listInset).padding(.top, 4)
             }.chromeProbe("sidebar_list")
-            Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
-            VStack(spacing: 0) {
-                SidebarQuotaFooter(store: store, isVisible: isVisible)
-                HStack {
-                    let endpoints = Set(store.herdrServers.filter { $0.kind == .ssh }.compactMap(\.sshEndpoint)
-                        .map { "\($0.host.lowercased()):\($0.port ?? 22)" })
-                    let sampleHosts = endpoints.isEmpty && store.showsSampleTeam
-                    let count = sampleHosts ? SampleWorkspace.hosts.count : endpoints.count
-                    Text(count == 1 ? "1 SSH host" : "\(count) SSH hosts")
-                        .help(sampleHosts ? "Sample SSH hosts: " + SampleWorkspace.hosts.joined(separator: ", ") : "Configured SSH hosts")
-                        .accessibilityLabel(sampleHosts ? "\(count) sample SSH hosts" : "\(count) SSH hosts")
-                    Spacer()
-                    Text(AppStore.botCount(store.bots.filter { !$0.isReadOnlyArchive }.count))
-                        .help("Bots in this workspace, including hidden bots")
-                }.font(.caption).foregroundStyle(.secondary)
-                    .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
-                bottomBar
-            }
-            .background(AppColor.sidebar)
-            .layoutPriority(1)
+            bottomBar.layoutPriority(1)
         }.background(AppColor.sidebar)
         .modifier(SidebarSectionPrompts(prompt: $sectionPrompt, sectionToDelete: $sectionToDelete))
         .alert(BotRemovalCopy.title(botToDelete?.name ?? "bot"), isPresented: Binding(get: { botToDelete != nil }, set: { if !$0 { botToDelete = nil } })) {
@@ -163,32 +144,75 @@ struct SidebarView: View {
         if store.sidebar.section(id)?.chats.isEmpty ?? true { store.deleteSidebarSection(id) } else { sectionToDelete = id }
     }
 
-    /// Settings, Integrations, Fleet Todos, and Workspace Activity.
+    private var integrationServer: HerdrServer? { store.herdrConfigured ? store.theHerdrServer : nil }
+
     private var bottomBar: some View {
-        HStack(spacing: 6) {
-            // One button: the person's initial and "Settings" (two buttons that opened the same window read as two things).
-            SettingsLink {
-                HStack(spacing: 5) {
-                    Text(UserIdentity.initial(of: accountName)).font(.system(size: 11, weight: .bold)).foregroundStyle(AppColor.onAccent)
-                        .frame(width: 20, height: 20).background(Circle().fill(.tint))
-                    Text("Settings").font(.system(size: 12.5, weight: .medium)).fixedSize()
-                        .foregroundStyle(colorScheme == .dark ? Color.white : Color.black)
-                }.padding(.leading, 4).padding(.trailing, 9)
-                    .frame(height: SidebarMetrics.roundButton).glassSurface(in: Capsule(), interactive: true, fallback: Color.primary.opacity(0.08), border: Color.clear).contentShape(Capsule())
-            }.buttonStyle(.plain).help("Settings (\(AppCommand.settings.shortcutText))").accessibilityLabel("Settings")
+        Menu {
+            SettingsLink { Label("Settings…", systemImage: "gearshape") }
             SidebarIntegrationsButton(store: store)
-            Spacer(minLength: 2)
-            SidebarTodosButton(store: store)
-            Button {
-                UIClickDiagnostics.shared.recordUIAction(action: "open_activity", source: "sidebar_activity_button")
-                store.showOnlyAttention = false; store.showingActivity = true
-            } label: {
-                ViewThatFits(in: .horizontal) {
-                    Label("Activity", systemImage: AppCommand.activity.icon).fixedSize()
-                    Image(systemName: AppCommand.activity.icon)
-                }
-            }.buttonStyle(.appleGhost).accessibilityLabel("Workspace activity").help("Workspace activity (\(AppCommand.activity.shortcutText))")
-        }.padding(.horizontal, SidebarMetrics.listInset).frame(height: SidebarMetrics.bottomBar)
+            Button("Activity", systemImage: AppCommand.activity.icon) {
+                AppCommand.activity.performWorkspaceAction(in: store)
+            }
+            Button("Usage", systemImage: "chart.bar") { popover = .usage }
+            Button("Meeting & Recordings…", systemImage: "waveform") { popover = .recordings }
+                .accessibilityIdentifier("meeting.recorder.button")
+            Button("Updates…", systemImage: "arrow.down.to.line") {
+                store.settingsDestination = .pane(.updates)
+                openSettings()
+            }
+        } label: {
+            HStack {
+                Label("Workspace", systemImage: "square.grid.2x2")
+                Spacer()
+                Image(systemName: "chevron.down").font(.caption)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 32)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .accessibilityLabel("Workspace")
+        .accessibilityIdentifier("sidebar.workspace")
+        .chromeProbe("sidebar_workspace")
+        .padding(.horizontal, SidebarMetrics.listInset).frame(height: SidebarMetrics.bottomBar)
+        .task(id: integrationServer) {
+            guard store.launchWorkEnabled, let server = integrationServer, let client = try? store.herdrClient(for: server) else { return }
+            guard let connected = await client.integrationConnectionStatus(),
+                  !Task.isCancelled, self.integrationServer == server, !store.showingIntegrations else { return }
+            if connected {
+                store.integrationStatusServer = server
+            } else if store.integrationStatusServer == server {
+                store.integrationStatusServer = nil
+            }
+        }
+        .popover(item: $popover) { item in
+            switch item {
+            case .recordings:
+                MeetingRecorderPopoverView(recorder: store.meetingRecorder, store: store)
+            case .usage:
+                usageSummary
+            }
+        }
+    }
+
+    private var usageSummary: some View {
+        VStack(spacing: 0) {
+            SidebarQuotaFooter(store: store, isVisible: isVisible)
+            HStack {
+                let endpoints = Set(store.herdrServers.filter { $0.kind == .ssh }.compactMap(\.sshEndpoint)
+                    .map { "\($0.host.lowercased()):\($0.port ?? 22)" })
+                let sampleHosts = endpoints.isEmpty && store.showsSampleTeam
+                let count = sampleHosts ? SampleWorkspace.hosts.count : endpoints.count
+                Text(count == 1 ? "1 SSH host" : "\(count) SSH hosts")
+                    .help(sampleHosts ? "Sample SSH hosts: " + SampleWorkspace.hosts.joined(separator: ", ") : "Configured SSH hosts")
+                    .accessibilityLabel(sampleHosts ? "\(count) sample SSH hosts" : "\(count) SSH hosts")
+                Spacer()
+                Text(AppStore.botCount(store.bots.filter { !$0.isReadOnlyArchive }.count))
+                    .help("Bots in this workspace, including hidden bots")
+            }.font(.caption).foregroundStyle(.secondary)
+                .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
+        }
+        .padding().frame(width: 300)
     }
 
     /// The bot's row; under it, while its Herdr agent has helper agents, one row for each. With a helper open the
@@ -253,39 +277,13 @@ private struct SidebarIntegrationsButton: View {
         Button {
             AppCommand.integrations.performWorkspaceAction(in: store)
         } label: {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 4) {
-                    icon
-                    Text("Apps")
-                }.fixedSize()
-                icon
-            }
+            Label(connected ? "Integrations · Connected" : "Integrations", systemImage: AppCommand.integrations.icon)
         }
-        .buttonStyle(.appleGhost)
         .disabled(!AppCommand.integrations.isEnabled(in: store))
         .accessibilityLabel("Integrations")
         .accessibilityValue(connected ? "Connected" : "")
         .accessibilityIdentifier("sidebar.integrations")
         .help("Integrations (\(AppCommand.integrations.shortcutText))")
-        .task(id: server) {
-            guard let server, let client = try? store.herdrClient(for: server) else { return }
-            guard let connected = await client.integrationConnectionStatus(),
-                  !Task.isCancelled, self.server == server, !store.showingIntegrations else { return }
-            if connected {
-                store.integrationStatusServer = server
-            } else if store.integrationStatusServer == server {
-                store.integrationStatusServer = nil
-            }
-        }
-    }
-
-    private var icon: some View {
-        Image(systemName: AppCommand.integrations.icon)
-            .overlay(alignment: .topTrailing) {
-                if connected {
-                    Circle().fill(.green).frame(width: 6, height: 6).offset(x: 4, y: -3)
-                }
-            }
     }
 }
 
@@ -300,25 +298,14 @@ private struct SidebarTodosButton: View {
             UIClickDiagnostics.shared.recordUIAction(action: "open_fleet_todos", source: "sidebar_todos_button")
             store.showOnlyAttention = false; store.showingTodos = true
         } label: {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 4) {
-                    Label("Todos", systemImage: "checklist").fixedSize()
-                    if todoCount > 0 {
-                        Text(todoCount > 99 ? "99+" : "\(todoCount)")
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    }
-                }.fixedSize()
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "checklist")
-                    if todoCount > 0 {
-                        Circle().fill(Color.accentColor).frame(width: 6, height: 6).offset(x: 4, y: -3)
-                    }
-                }
+            HStack(spacing: 7) {
+                Image(systemName: "checklist").foregroundStyle(.secondary)
+                Text("Todos").font(.callout.weight(.medium))
+                Spacer()
+                if todoCount > 0 { Text("\(todoCount)").font(.caption.monospacedDigit()) }
             }
-        }.buttonStyle(.appleGhost).accessibilityLabel("Todos")
+            .padding(.horizontal, 9).frame(height: 28).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel("Todos")
             .accessibilityValue(todoCount == 0 ? "None" : "\(todoCount) open")
             .help("Fleet todos across all bots")
             .accessibilityIdentifier("sidebar.todos")
@@ -393,16 +380,15 @@ struct SidebarAttentionButton: View {
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: "tray").foregroundStyle(.secondary)
-                Text("Needs Attention").font(.callout.weight(.medium))
+                Text("Inbox").font(.callout.weight(.medium))
                 Spacer(minLength: 2)
-                Text(coverage.badge(count)).font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(count == 0 ? Color.secondary : Color.accentColor)
-                    .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background((count == 0 ? Color.secondary : Color.accentColor).opacity(0.10), in: Capsule())
+                if count > 0 || coverage.detail != nil {
+                    Text(coverage.badge(count)).font(.caption.monospacedDigit())
+                }
             }.padding(.horizontal, 9).frame(height: 28)
                 .background(store.showOnlyAttention ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
                 .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("Needs Attention").accessibilityValue(coverage.accessibleCount(count))
+        }.buttonStyle(.plain).accessibilityLabel("Inbox").accessibilityValue(coverage.accessibleCount(count))
             .help(coverage.detail ?? "Pending requests, interrupted replies and failed checks.")
     }
 }
