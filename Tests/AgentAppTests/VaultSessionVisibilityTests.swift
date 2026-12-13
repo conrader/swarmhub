@@ -49,6 +49,20 @@ import Testing
         #expect(status([working]) == .busy)
     }
 
+    @MainActor @Test func summaryPreparationBlocksRecoveryOnlyForItsBot() {
+        let fixture = ServerFixture { _ in (503, [:]) }
+        let store = fixture.store
+        let bot = Bot(name: "Summarizing", backend: .herdr)
+        let other = Bot(name: "Idle", backend: .herdr)
+        store.bots = [bot, other]
+        let box = store.herdrPolling.botBox(for: bot.id)
+        box.chatSummary = .preparing
+        #expect(store.vaultSessionBusy(bot))
+        #expect(!store.vaultSessionBusy(other))
+        box.chatSummary = .ready
+        #expect(!store.vaultSessionBusy(bot))
+    }
+
     @MainActor @Test func reconnectAndRecheckCannotRecoverAnotherLaunch() async throws {
         let bot = Bot(name: "Fixture", backend: .herdr)
         let name = bot.herdrAgentName

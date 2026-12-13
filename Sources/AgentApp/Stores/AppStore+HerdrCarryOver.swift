@@ -83,8 +83,9 @@ extension AppStore {
     }
 
     func vaultSessionBusy(_ bot: Bot) -> Bool {
-        herdrPolling.botBox(for: bot.id).restartingSession || herdrBotIsBusy(bot)
-            || summarizingChats.contains(bot.id) || herdrWarming[bot.id] != nil
+        let box = herdrPolling.botBox(for: bot.id)
+        return box.restartingSession || herdrBotIsBusy(bot)
+            || box.chatSummary == .preparing || herdrWarming[bot.id] != nil
     }
 
     private func vaultSessionMatches(_ bot: Bot, server: HerdrServer) -> Bool {
