@@ -417,7 +417,7 @@ fn views_scoped(
         "SELECT id,substr(text,1,?5),at_ms,
                 boundary>=(SELECT coalesce(max(id),0) FROM journal task
                     WHERE task.kind='task' AND task.core_id=?2 AND task.address=?3 AND task.created_ms=?4)
-         FROM helper_replies WHERE reply_for=?1 ORDER BY boundary DESC,id DESC LIMIT 1",
+         FROM helper_replies WHERE reply_for=?1 ORDER BY boundary DESC,captured_ns DESC,id DESC LIMIT 1",
     )?;
     let mut helpers = Vec::new();
     let mut found = rows.query(params![
@@ -532,7 +532,7 @@ impl ViewCache {
              )
              SELECT h.launch FROM helpers h JOIN journal j ON j.id=h.launch
              JOIN helper_replies r ON r.id=(SELECT id FROM helper_replies WHERE reply_for=j.launch_key
-                 ORDER BY boundary DESC,id DESC LIMIT 1)
+                 ORDER BY boundary DESC,captured_ns DESC,id DESC LIMIT 1)
              WHERE h.parent_key IN (SELECT key FROM parent_keys) AND j.core_id=?2
                AND r.boundary>=coalesce((SELECT max(t.id) FROM journal t WHERE t.kind='task' AND t.core_id=j.core_id
                  AND t.address=j.address AND t.created_ms=j.created_ms),j.id)
@@ -767,7 +767,7 @@ pub(super) fn overdue<'a>(
     let mut latest_task = db.prepare_cached(LATEST_TASK)?;
     let mut answer = db.prepare_cached(
         "SELECT at_ms FROM helper_replies WHERE reply_for=?1 AND id>?2 AND boundary>=?2
-         ORDER BY id DESC LIMIT 1",
+         ORDER BY boundary DESC,captured_ns DESC,id DESC LIMIT 1",
     )?;
     let mut due = Vec::new();
     for agent in agents {

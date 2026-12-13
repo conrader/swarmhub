@@ -19,15 +19,15 @@ WITH RECURSIVE pending AS (
   SELECT f.launch,j.launch_key,f.task,f.ordinal,
          (SELECT r.id FROM helper_replies r WHERE r.reply_for=j.launch_key
             AND trim(r.text)!='' AND r.boundary>=f.task
-          ORDER BY r.boundary,r.id LIMIT 1),0
+          ORDER BY r.boundary,r.captured_ns,r.id LIMIT 1),0
   FROM assignments f JOIN journal j ON j.id=f.launch
   WHERE f.ordinal=1
   UNION ALL
   SELECT c.launch,c.key,n.task,n.ordinal,
          CASE WHEN c.reply IS NOT NULL THEN (SELECT r.id FROM helper_replies r WHERE r.reply_for=c.key
             AND trim(r.text)!='' AND r.boundary>=n.task
-            AND (r.boundary,r.id)>(prev.boundary,prev.id)
-          ORDER BY r.boundary,r.id LIMIT 1) END,
+            AND (r.boundary,r.captured_ns,r.id)>(prev.boundary,prev.captured_ns,prev.id)
+          ORDER BY r.boundary,r.captured_ns,r.id LIMIT 1) END,
          coalesce(prev.boundary>=n.task,0)
   FROM chain c JOIN assignments n ON n.launch=c.launch AND n.ordinal=c.ordinal+1
   LEFT JOIN helper_replies prev ON prev.id=c.reply

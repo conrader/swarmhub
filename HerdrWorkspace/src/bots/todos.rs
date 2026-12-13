@@ -1323,7 +1323,7 @@ pub(crate) fn reconcile_gone_helpers(
             .query_row(
                 "SELECT detail, text FROM helper_replies
                  WHERE reply_for = ?1 AND id > ?2 AND boundary >= ?2
-                 ORDER BY boundary DESC, id DESC LIMIT 1",
+                 ORDER BY boundary DESC, captured_ns DESC, id DESC LIMIT 1",
                 params![key, latest_task],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )

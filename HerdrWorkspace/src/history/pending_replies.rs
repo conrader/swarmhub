@@ -29,7 +29,30 @@ fn file(path: &Path, launch: &str, event: &str) -> PathBuf {
 }
 
 pub(super) fn exists(path: &Path, launch: &str, event: &str) -> bool {
-    file(path, launch, event).is_file()
+    validated(path, &file(path, launch, event)).is_some()
+}
+
+// A retry and a drain may discover the same broken file. Serialize the
+// recheck and rename so neither can quarantine a replacement from the other.
+fn validated(path: &Path, record: &Path) -> Option<Pending> {
+    if !record.is_file() {
+        return None;
+    }
+    if let Ok(data) = read(path, record) {
+        return Some(data);
+    }
+    let dir = File::open(folder(path)).ok()?;
+    dir.lock().ok()?;
+    if let Ok(data) = read(path, record) {
+        return Some(data);
+    }
+    if record.is_file() {
+        let quarantine = record.with_extension(format!("{}.corrupt", now()));
+        if fs::rename(record, quarantine).is_err() {
+            eprintln!("Cannot quarantine an unreadable queued Codex reply.");
+        }
+    }
+    None
 }
 
 pub(super) fn capture(
@@ -92,11 +115,26 @@ pub(super) fn persist(path: &Path, data: Pending) -> Result<bool, StoreError> {
     let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|_| StoreError)?;
     serde_json::to_writer(tmp.as_file_mut(), &data).map_err(|_| StoreError)?;
     tmp.as_file().sync_all().map_err(|_| StoreError)?;
-    match tmp.persist_noclobber(file(path, &data.launch, &data.event)) {
+    let record = file(path, &data.launch, &data.event);
+    // A competing writer may have installed a file since the first check.
+    let saved = match tmp.persist_noclobber(&record) {
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+            if validated(path, &record).is_some() {
+                return Ok(true);
+            }
+            e.file.persist_noclobber(&record)
+        }
+        result => result,
+    };
+    match saved {
         Ok(_) => File::open(dir)
             .and_then(|f| f.sync_all())
             .map_err(|_| StoreError)?,
-        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => (),
+        Err(e)
+            if e.error.kind() == ErrorKind::AlreadyExists && validated(path, &record).is_some() =>
+        {
+            ()
+        }
         Err(_) => return Err(StoreError),
     }
     Ok(true)
@@ -122,6 +160,10 @@ pub(super) fn publish(tx: &Connection, data: Pending) -> Result<bool, StoreError
             |r| r.get(0),
         )?,
     };
+    let captured_ns = data
+        .captured_at
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .and_then(|elapsed| i64::try_from(elapsed.as_nanos()).ok());
     let mut tasks = data.explicit;
     tasks.extend(data.target);
     publish_reply_with_links(
@@ -130,7 +172,11 @@ pub(super) fn publish(tx: &Connection, data: Pending) -> Result<bool, StoreError
         "Codex",
         &data.text,
         Some(&data.event),
-        ReplyLinks::Captured { tasks, after },
+        ReplyLinks::Captured {
+            tasks,
+            after,
+            captured_ns,
+        },
     )
 }
 
@@ -163,13 +209,13 @@ fn records(path: &Path) -> Result<Vec<Queued>, StoreError> {
         if record.extension().is_some_and(|s| s == "json")
             && entry.file_type().is_ok_and(|t| t.is_file())
         {
-            let Ok(data) = read(path, &record) else {
-                eprintln!("Cannot read a queued Codex reply.");
+            let Some(mut data) = validated(path, &record) else {
                 continue;
             };
             let at = data
                 .captured_at
                 .or_else(|| entry.metadata().ok()?.modified().ok());
+            data.captured_at = at;
             queued.push((at, record, data));
         }
     }
@@ -177,12 +223,10 @@ fn records(path: &Path) -> Result<Vec<Queued>, StoreError> {
 }
 
 fn sort_records(queued: &mut [Queued]) {
-    queued.sort_by(|(at, path, _), (other, other_path, _)| {
-        (at, path).cmp(&(other, other_path))
-    });
+    queued.sort_by(|(at, path, _), (other, other_path, _)| (at, path).cmp(&(other, other_path)));
 }
 
-// Equal boundaries are ordered by insertion ID. Publish older records in
+// Publish already visible older records in
 // the live writer's transaction and leave their files intact until commit.
 pub(super) fn publish_before(
     tx: &Connection,
@@ -269,6 +313,10 @@ mod tests {
             )
             .unwrap()
         };
+        legacy.execute_batch(
+            "CREATE TABLE journal_reply_boundaries(reply_id INTEGER PRIMARY KEY, after_id INTEGER NOT NULL);
+             CREATE VIEW helper_replies AS SELECT id,id AS boundary FROM journal WHERE kind='reply';",
+        ).unwrap();
         let original = layout(&legacy);
         drop(legacy);
 
@@ -442,6 +490,89 @@ mod tests {
     }
 
     #[test]
+    fn stalled_capture_replayed_after_a_newer_reply_keeps_capture_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let path = history.file();
+        let (task, key) = history
+            .start_launch("core", "bot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let db = history.db().unwrap();
+        set_active_task_on(&db, &key, task, false).unwrap();
+        let mut old = capture(path, &key, "codex:old", "old").unwrap().unwrap();
+        let mut new = capture(path, &key, "codex:new", "new").unwrap().unwrap();
+        old.captured_at = Some(UNIX_EPOCH + Duration::from_nanos(1));
+        new.captured_at = Some(UNIX_EPOCH + Duration::from_nanos(2));
+        assert!(publish(&db, new).unwrap());
+        assert!(persist(path, old).unwrap());
+        drain(path);
+        let answers = db
+            .prepare(
+                "SELECT text,id FROM helper_replies WHERE reply_for=?1 AND boundary=?2
+             ORDER BY boundary DESC,captured_ns DESC,id DESC",
+            )
+            .unwrap()
+            .query_map(params![key, task], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[0].0, "new");
+        assert!(answers[0].1 < answers[1].1);
+    }
+
+    #[test]
+    fn corrupt_queue_entries_are_quarantined_and_retries_recover() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let path = history.file();
+        let (_, key) = history
+            .start_launch("core", "bot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        for event in ["codex:retry", "codex:drain", "codex:race"] {
+            save(path, &key, event, "original").unwrap();
+            let record = file(path, &key, event);
+            fs::write(&record, b"{").unwrap();
+            match event {
+                "codex:retry" => {
+                    assert!(publish_reply(path, &key, "Codex", "retry", Some(event)).unwrap())
+                }
+                "codex:drain" => {
+                    drain(path);
+                    assert!(!record.exists());
+                    assert!(save(path, &key, event, "retry").unwrap());
+                }
+                _ => assert!(save(path, &key, event, "retry").unwrap()),
+            }
+            drain(path);
+        }
+        assert_eq!(
+            fs::read_dir(folder(path))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "corrupt"))
+                .count(),
+            3
+        );
+        assert_eq!(
+            history
+                .db()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM journal WHERE kind='reply' AND text='retry'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            3
+        );
+    }
+
+    #[test]
     fn live_reply_follows_queued_answer_at_the_same_boundary() {
         let temp = tempfile::tempdir().unwrap();
         let history = History::open_at(&temp.path().join("workspace")).unwrap();
@@ -457,8 +588,10 @@ mod tests {
         assert!(!exists(path, &key, "codex:old"));
         drain(path);
         let answers = db
-            .prepare("SELECT text FROM helper_replies WHERE reply_for=?1 AND boundary=?2
-                      ORDER BY boundary DESC,id DESC")
+            .prepare(
+                "SELECT text FROM helper_replies WHERE reply_for=?1 AND boundary=?2
+                      ORDER BY boundary DESC,captured_ns DESC,id DESC",
+            )
             .unwrap()
             .query_map(params![key, task], |r| r.get::<_, String>(0))
             .unwrap()
@@ -492,7 +625,7 @@ mod tests {
         let latest: String = db
             .query_row(
                 "SELECT text FROM helper_replies WHERE reply_for=?1 AND boundary=?2
-             ORDER BY boundary DESC,id DESC LIMIT 1",
+             ORDER BY boundary DESC,captured_ns DESC,id DESC LIMIT 1",
                 params![key, task],
                 |r| r.get(0),
             )

@@ -711,8 +711,7 @@ impl History {
             "UPDATE journal SET state = CASE WHEN ?2='start_not_observed' AND EXISTS
                 (SELECT 1 FROM task_reply_receipts WHERE task=?1) THEN 'sent'
                 WHEN ?2='unconfirmed' AND ?4 IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM helpers h JOIN journal r ON r.reply_for=journal.launch_key
-                    WHERE h.launch=?1 AND h.is_review=1 AND r.kind='reply'
+                    SELECT 1 FROM review_reply_receipts WHERE launch=?1
                 ) THEN 'sent' ELSE ?2 END, detail = ?3,
                client_message_id = CASE WHEN ?2='not_sent' THEN NULL ELSE client_message_id END,
                address = coalesce(?4, address), created_ms = coalesce(?5, created_ms)
@@ -1953,7 +1952,18 @@ pub(crate) fn migrate(
         version = target;
     }
     crate::project_notes::prepare_search(db)?;
-    db.execute_batch(include_str!("history/reply-boundaries.sql"))?;
+    // Upgrade the original v151 view atomically, retaining its boundary rows.
+    let metadata = db.unchecked_transaction()?;
+    let old_view: bool = metadata.query_row(
+        "SELECT count(*)>0 AND count(*) FILTER (WHERE name='captured_ns')=0
+         FROM pragma_table_info('helper_replies')",
+        [], |row| row.get(0),
+    )?;
+    if old_view {
+        metadata.execute_batch("DROP VIEW helper_replies")?;
+    }
+    metadata.execute_batch(include_str!("history/reply-boundaries.sql"))?;
+    metadata.commit()?;
     // Idempotent burst membership schema and hot-path indexes.
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS person_turn_members (
@@ -2265,11 +2275,17 @@ fn stamp_reply_links(
     let live = matches!(links, ReplyLinks::Live);
     let mut tasks = match links {
         ReplyLinks::Live => explicit_reply_tasks(db, launch_key, reply_id, core_id, address, created_ms, explicit_ids)?,
-        ReplyLinks::Captured { tasks, after } => {
+        ReplyLinks::Captured { tasks, after, captured_ns } => {
             db.execute(
                 "INSERT INTO journal_reply_boundaries(reply_id,after_id) VALUES(?1,?2)",
                 params![reply_id, after],
             )?;
+            if let Some(ns) = captured_ns {
+                db.execute(
+                    "INSERT INTO journal_reply_captures(reply_id,captured_ns) VALUES(?1,?2)",
+                    params![reply_id, ns],
+                )?;
+            }
             // The queue is outside the database. Recheck ownership in this
             // transaction without ever resolving a replacement active task.
             let mut owned = db.prepare_cached(
@@ -2305,7 +2321,7 @@ fn stamp_reply_links(
 enum ReplyLinks {
     Live,
     Interim,
-    Captured { tasks: Vec<i64>, after: i64 },
+    Captured { tasks: Vec<i64>, after: i64, captured_ns: Option<i64> },
 }
 
 fn implicit_reply_task(
@@ -2416,31 +2432,42 @@ fn publish_reply_with_links(
         .optional()?;
     if let Some((reply_id, core_id, address, created_ms)) = inserted {
         let stale = match &links {
-            ReplyLinks::Captured { after, .. } => db.query_row(
+            ReplyLinks::Captured { after, captured_ns, .. } => db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM journal WHERE kind='task' AND core_id=?1
-                 AND address=?2 AND created_ms=?3 AND id>?4 AND state!='not_sent')",
-                params![core_id, address, created_ms, after],
+                 AND address=?2 AND created_ms=?3 AND id>?4 AND state!='not_sent')
+                 OR EXISTS(SELECT 1 FROM helper_replies WHERE reply_for=?5 AND id>?4
+                     AND boundary=?4 AND captured_ns>coalesce(?6,0))",
+                params![core_id, address, created_ms, after, launch_key, captured_ns],
                 |row| row.get::<_, bool>(0),
             )?,
             _ => false,
         };
-        if !matches!(links, ReplyLinks::Interim) {
-            stamp_reply_links(
-                db,
-                launch_key,
-                reply_id,
-                &core_id,
-                address.as_deref(),
-                created_ms,
-                &explicit_ids,
-                links,
-            )?;
-        }
-        if stale {
+        if matches!(links, ReplyLinks::Interim) {
             return Ok(true);
         }
-        // The reply can race finish_state in either order. Only reconcile
-        // a review launch with an identified terminal and no later task.
+        stamp_reply_links(
+            db,
+            launch_key,
+            reply_id,
+            &core_id,
+            address.as_deref(),
+            created_ms,
+            &explicit_ids,
+            links,
+        )?;
+        if stale || clean_text.trim().is_empty()
+            || matches!(source, crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
+        {
+            return Ok(true);
+        }
+        // Salvage writes directly to the journal. Record positive evidence
+        // for finish_state only when a final reply wins the launch race.
+        db.execute(
+            "INSERT OR IGNORE INTO review_reply_receipts(launch,reply_id)
+             SELECT j.id,?2 FROM journal j JOIN helpers h ON h.launch=j.id
+             WHERE j.launch_key=?1 AND j.state='pending' AND h.is_review=1",
+            params![launch_key, reply_id],
+        )?;
         db.execute(
             "UPDATE journal SET state='sent' WHERE launch_key=?1 AND state='unconfirmed'
              AND address IS NOT NULL AND EXISTS (SELECT 1 FROM helpers WHERE launch=journal.id AND is_review=1)
@@ -2696,6 +2723,51 @@ pub(crate) fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_final_review_reply_confirms_delivery_in_either_order() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let (_, parent) = history.start_launch("core", "parent", "Boot", None, "{}", "").unwrap().unwrap();
+        for early in [false, true] {
+            let (task, key) = history.start_launch("core", "review", "Review", None, "{}", "").unwrap().unwrap();
+            let terminal: Terminal = serde_json::from_value(serde_json::json!({
+                "address": format!("t{task}"), "created_ms": task, "state": "live"
+            })).unwrap();
+            {
+                let db = history.db().unwrap();
+                db.execute(
+                    "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review)
+                     VALUES(?1,?2,?3,'easy','code','default',1)",
+                    params![task, parent, key],
+                ).unwrap();
+                publish_interim_reply_on(&db, &key, "fast_desk", "Working", "progress").unwrap();
+                // Salvage inserts a synthetic journal row without publishing a final reply.
+                db.execute(
+                    "INSERT INTO journal(reply_for,core_id,agent,kind,state,text,detail,at_ms)
+                     VALUES(?1,'core','review','reply','received','partial',?2,1)",
+                    params![key, crate::helpers::STOPPED_SOURCE],
+                ).unwrap();
+                if early {
+                    publish_reply_on(&db, &key, "Codex", "PASS", None).unwrap();
+                }
+            }
+            let state = history.finish_state(task, State::Unconfirmed, None, Some(&terminal)).unwrap();
+            if early {
+                assert_eq!(state, "sent");
+                continue;
+            }
+            assert_eq!(state, "unconfirmed");
+            let db = history.db().unwrap();
+            publish_interim_reply_on(&db, &key, "fast_desk", "Working", "more").unwrap();
+            publish_reply_on(&db, &key, crate::helpers::CLOSED_SOURCE, "partial", None).unwrap();
+            let state = || db.query_row("SELECT state FROM journal WHERE id=?1", [task],
+                |r| r.get::<_, String>(0)).unwrap();
+            assert_eq!(state(), "unconfirmed");
+            publish_reply_on(&db, &key, "Codex", "PASS", None).unwrap();
+            assert_eq!(state(), "sent");
+        }
+    }
 
     #[test]
     fn hook_waits_for_busy_writer_and_saves_one_linked_reply() {

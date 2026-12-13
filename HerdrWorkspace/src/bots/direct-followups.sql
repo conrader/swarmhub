@@ -6,6 +6,7 @@ SELECT r.id,r.reply_for
 FROM journal r
 JOIN journal launch ON launch.launch_key=r.reply_for
 LEFT JOIN journal_reply_boundaries b ON b.reply_id=r.id
+LEFT JOIN journal_reply_captures c ON c.reply_id=r.id
 JOIN journal task ON task.id=(
     SELECT t.id FROM journal t
     WHERE t.id IN (SELECT launch.id UNION ALL SELECT id FROM journal
@@ -30,10 +31,12 @@ WHERE r.id IN (
   AND task.id>coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='floor:'||r.reply_for),0)
   AND (
     EXISTS (SELECT 1 FROM journal p LEFT JOIN journal_reply_boundaries pb ON pb.reply_id=p.id
+            LEFT JOIN journal_reply_captures pc ON pc.reply_id=p.id
             WHERE p.reply_for=r.reply_for AND p.kind='reply'
               AND p.detail IS NOT 'fast_desk' AND p.answers_task IS NULL AND p.id>task.id
               AND coalesce(pb.after_id,p.id)>=task.id
-              AND (coalesce(pb.after_id,p.id),p.id)<(coalesce(b.after_id,r.id),r.id))
+              AND (coalesce(pb.after_id,p.id),coalesce(pc.captured_ns,0),p.id)
+                <(coalesce(b.after_id,r.id),coalesce(c.captured_ns,0),r.id))
     OR (
       task.detail='steer'
       AND EXISTS (
