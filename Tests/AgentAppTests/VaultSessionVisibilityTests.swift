@@ -3,7 +3,7 @@ import SwiftUI
 import Testing
 @testable import AgentApp
 
-@Suite struct VaultSessionVisibilityTests {
+@Suite(.serialized) struct VaultSessionVisibilityTests {
     @Test func bridgeMetadataAndIdleChecks() throws {
         let id = UUID()
         let decoder = JSONDecoder()
@@ -82,6 +82,116 @@ import Testing
         #expect(!bot.showsVaultSession)
     }
 
+    @MainActor @Test(arguments: [401, 403, 409, 502])
+    func recoveryPostPreservesCarryOverOnRejection(code: Int) async throws {
+        let bot = Bot(name: "Fixture", backend: .herdr)
+        let name = bot.herdrAgentName
+        let fixture = ServerFixture { request in
+            if request.httpMethod == "POST" { return (code, [:]) }
+            let agent: [String: Any] = ["name": name, "address": "t1", "created_ms": 42,
+                "state": "live", "status": ["state": "idle"], "vault_session_stale": true]
+            return (200, ["core": "fixture", "agents": [agent]] as [String: Any])
+        }
+        let store = fixture.store
+        var server = fixture.server
+        server.address = "https://" + fixture.host
+        store.saveHerdrServers([server])
+        store.bots = [bot]
+        let target = HerdrClient.AgentRef(address: "t1", createdMs: 42)
+        let old = HerdrAgentLaunch(server: server.id, core: "previous", address: "t0", createdMs: 1)
+        let saved = AppStore.HerdrCarryOver(old: old, failedFor: old, failures: 2,
+                                           at: Date(timeIntervalSince1970: 123), summaryEndsAt: "summary")
+        for previous in [nil, saved] {
+            store.setHerdrCarryOver(previous, for: bot)
+            do {
+                try await store.recoverVaultSession(for: bot, server: server, core: "fixture", target: target)
+                Issue.record("Expected recovery to throw")
+            } catch let failure as HerdrClient.Failure {
+                #expect(failure == HerdrClient.failure(status: code, body: Data()))
+            }
+            #expect(!store.herdrPolling.botBox(for: bot.id).recoveringVaultSession)
+            if code == 502 {
+                // A gateway error cannot establish whether the old launch ended.
+                #expect(store.herdrCarryOver(for: bot)?.old?.address == "t1")
+            } else {
+                #expect(store.herdrCarryOver(for: bot) == previous)
+            }
+        }
+        let attempt = ["/api/workspace", "/api/vault/recover-session"]
+        #expect(fixture.paths == attempt + attempt)
+    }
+
+    @MainActor private func withVaultPanel(_ view: some View, fixture: ServerFixture, size: NSSize,
+                                           check: @MainActor (NSView) async throws -> Void) async throws {
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(enhanced)
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(previous ?? false, forAttribute: enhanced) }
+        let panel = view.defaultAppStorage(fixture.store.defaults).frame(width: size.width, height: size.height)
+        try await withMountedBlock(panel, fixture: fixture, size: size, check: check)
+    }
+
+    @MainActor private func expectCard(_ expected: VaultSessionStatus, in host: NSView) async throws {
+        try await waitUntil(timeout: .seconds(5)) {
+            host.layoutSubtreeIfNeeded()
+            var visited = Set<ObjectIdentifier>()
+            var details: [String] = []
+            var enabled: Bool?
+            @MainActor func visit(_ node: AnyObject) {
+                guard visited.insert(ObjectIdentifier(node)).inserted else { return }
+                switch node.accessibilityIdentifier?() {
+                case "inspector.vault.status":
+                    let value: String? = node.accessibilityValue?()
+                    details += [value, node.accessibilityLabel?(), node.accessibilityTitle?()].compactMap { $0 }
+                case "inspector.vault.recover":
+                    enabled = node.isAccessibilityEnabled?()
+                default: break
+                }
+                for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject) }
+                if let view = node as? NSView { view.subviews.forEach { visit($0) } }
+            }
+            visit(host)
+            return details.contains(expected.detail) && enabled == expected.canRecover
+        }
+    }
+
+    @MainActor @Test func mountedDuringRecoveryRechecksSameLaunchAndHelpers() async throws {
+        let bot = Bot(name: "Fixture", backend: .herdr)
+        let name = bot.herdrAgentName
+        let stale = AwaitableLog<Bool>()
+        let fixture = ServerFixture { request in
+            guard request.httpMethod == "GET" else { return (409, [:]) }
+            let agent: [String: Any] = ["name": name, "address": "t1", "created_ms": 42,
+                "state": "live", "status": ["state": "idle"], "vault_session_stale": stale.all.last ?? false]
+            return (200, ["core": "fixture", "agents": [agent]] as [String: Any])
+        }
+        let store = fixture.store
+        var server = fixture.server
+        server.address = "https://" + fixture.host
+        store.saveHerdrServers([server])
+        store.bots = [bot]
+        var agent = HerdrClient.Agent(address: "t1", name: name, state: "live", createdMs: 42,
+                                      template: nil, status: .init(state: "idle"), vaultSessionStale: false)
+        store.herdrAgentPresence[bot.id] = HerdrAgentPresence(server: server, agent: agent)
+        let box = store.herdrPolling.botBox(for: bot.id)
+        box.recoveringVaultSession = true
+        let section = VaultSessionSection(store: store, bot: bot, server: server)
+        try await withVaultPanel(section, fixture: fixture, size: NSSize(width: 360, height: 240)) { host in
+            try await expectCard(.recovering, in: host)
+            #expect(fixture.paths.isEmpty)
+            box.recoveringVaultSession = false
+            try await expectCard(.notStale, in: host)
+            stale.append(true)
+            agent.vaultSessionStale = true
+            store.herdrAgentPresence[bot.id] = HerdrAgentPresence(server: server, agent: agent)
+            try await expectCard(.stale(core: "fixture", target: agent.ref), in: host)
+            stale.append(false)
+            box.helpersRevision &+= 1
+            try await expectCard(.notStale, in: host)
+        }
+    }
+
     /// Offscreen only. All requests stay inside MockHTTPProtocol and only GETs may succeed.
     @MainActor @Test func syntheticDetailsScreenshots() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("AgentAppSnapshots-vault-session")
@@ -103,7 +213,6 @@ import Testing
             store.saveHerdrServers([server])
             store.bots = [bot]
             store.selectedBot = bot
-            let status = await store.vaultSessionStatus(for: bot, server: server)
             let expected: VaultSessionStatus = switch scenario {
             case "stale": .stale(core: "fixture", target: .init(address: "t1", createdMs: 42))
             case "current": .notStale
@@ -111,13 +220,17 @@ import Testing
             case "missing": .unreported
             default: .unavailable
             }
-            #expect(status == expected)
             for tab in [AgentInfoTab.overview, .model] {
                 store.infoTab = tab
-                let view = InfoPanel(bot: bot).environmentObject(store).defaultAppStorage(store.defaults)
+                let view = InfoPanel(bot: bot)
                 let size = NSSize(width: tab == .model ? ChromeMetrics.infoWidth.min : 360, height: 720)
-                let data = try #require(await SnapshotRenderer.png(view, size: size))
-                try data.write(to: folder.appendingPathComponent("\(scenario)-\(tab.rawValue).png"))
+                try await withVaultPanel(view, fixture: fixture, size: size) { host in
+                    try await expectCard(expected, in: host)
+                    let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                    host.cacheDisplay(in: host.bounds, to: bitmap)
+                    let data = try #require(bitmap.representation(using: .png, properties: [:]))
+                    try data.write(to: folder.appendingPathComponent("\(scenario)-\(tab.rawValue).png"))
+                }
             }
             #expect(fixture.paths.contains("/api/workspace"))
             #expect(!fixture.paths.contains(where: { $0.hasPrefix("/api/vault") }))

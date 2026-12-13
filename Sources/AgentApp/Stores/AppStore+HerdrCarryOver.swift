@@ -111,11 +111,24 @@ extension AppStore {
                             secure: client.supportsVaultTransport) == .stale(core: core, target: target)
         else { throw HerdrMoveError.undoBusy }
         let launch = HerdrAgentLaunch(server: server.id, core: core, address: target.address, createdMs: target.createdMs)
-        if herdrCarryApplies(to: bot) {
-            let summaryEnd = herdrCarryOver(for: bot)?.summaryEndsAt
-            setHerdrCarryOver(HerdrCarryOver(old: launch, at: now(), summaryEndsAt: summaryEnd), for: bot)
+        let previous = herdrCarryOver(for: bot)
+        let armed = herdrCarryApplies(to: bot)
+            ? HerdrCarryOver(old: launch, at: now(), summaryEndsAt: previous?.summaryEndsAt) : nil
+        if let armed { setHerdrCarryOver(armed, for: bot) }
+        do {
+            try await client.recoverVaultSession(core: core, bot: bot.id, target: target)
+        } catch let failure as HerdrClient.Failure {
+            // A lost response or server error can follow a successful end. Only undo a
+            // definite rejection, and never overwrite a newer handoff or a cleared note.
+            switch failure {
+            case .invalidURL, .unauthorized, .refusedHost, .http(400..<500, _):
+                if let armed, herdrCarryOver(for: bot) == armed {
+                    setHerdrCarryOver(previous, for: bot)
+                }
+            default: break
+            }
+            throw failure
         }
-        try await client.recoverVaultSession(core: core, bot: bot.id, target: target)
         guard vaultSessionMatches(bot, server: server) else { return }
         herdrReadiness[bot.id] = nil
         if launchWorkEnabled { await warmHerdrAgent(for: bot)?.value }

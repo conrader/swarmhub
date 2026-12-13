@@ -109,6 +109,7 @@ struct HerdrHelperOverview {
 struct HerdrAgentPresence: Equatable {
     let server: HerdrServer
     let session: HerdrClient.AgentRef?
+    let vaultSessionStale: Bool?
     let isActive: Bool
     let usage: HerdrClient.SessionUsage?
     let template: String?
@@ -118,6 +119,7 @@ struct HerdrAgentPresence: Equatable {
     init(server: HerdrServer, agent: HerdrClient.Agent?, program: String? = nil, nextTemplate: String? = nil) {
         self.server = server
         session = agent?.ref
+        vaultSessionStale = agent?.vaultSessionStale
         usage = agent?.sessionUsage
         template = agent?.template
         self.program = program
@@ -128,6 +130,7 @@ struct HerdrAgentPresence: Equatable {
     func structurallyEquals(_ other: Self) -> Bool {
         server == other.server
             && session == other.session
+            && vaultSessionStale == other.vaultSessionStale
             && isActive == other.isActive
             && template == other.template
             && program == other.program

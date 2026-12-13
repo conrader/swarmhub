@@ -11,14 +11,19 @@ struct VaultSessionSection: View {
     private struct Check: Equatable {
         let active: Bool
         let session: HerdrClient.AgentRef?
+        let presenceRevision: UInt64
+        let helpersRevision: UInt64
+        let recoveringElsewhere: Bool
         let refresh: Int
     }
 
     var body: some View {
         let box = store.herdrPolling.botBox(for: bot.id)
-        let _ = box.presenceRevision
-        let _ = box.helpersRevision
-        let check = Check(active: host?.isActive ?? true, session: store.herdrPresence(for: bot)?.session, refresh: refresh)
+        // A newly mounted panel must recheck when recovery finishes. The initiating
+        // panel already receives its own success or failure message from the action.
+        let check = Check(active: host?.isActive ?? true, session: store.herdrPresence(for: bot)?.session,
+                          presenceRevision: box.presenceRevision, helpersRevision: box.helpersRevision,
+                          recoveringElsewhere: box.recoveringVaultSession && status != .recovering, refresh: refresh)
         let shown: VaultSessionStatus = box.recoveringVaultSession ? .recovering
             : status.canRecover && store.vaultSessionBusy(bot) ? .busy : status
         VaultSessionCard(status: shown, refresh: {
@@ -35,11 +40,8 @@ struct VaultSessionSection: View {
             }
         })
         .task(id: check) {
-            guard check.active, !box.recoveringVaultSession else {
-                status = .unavailable
-                return
-            }
-            guard store.launchWorkEnabled else { status = .unavailable; return }
+            guard check.active, store.launchWorkEnabled else { status = .unavailable; return }
+            guard !check.recoveringElsewhere, !box.recoveringVaultSession else { return }
             status = .checking
             let result = await store.vaultSessionStatus(for: bot, server: server)
             guard !Task.isCancelled, !box.recoveringVaultSession else { return }
@@ -64,6 +66,7 @@ struct VaultSessionCard: View {
             }
             Text(status.detail).font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("inspector.vault.status")
             Button("Recover Vault session", action: recover)
                 .disabled(!status.canRecover)
                 .accessibilityIdentifier("inspector.vault.recover")
