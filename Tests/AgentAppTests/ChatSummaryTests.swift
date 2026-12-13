@@ -28,6 +28,26 @@ import Testing
     #expect(!FileManager.default.fileExists(atPath: store.chatSummaryURL(bot.id).path))
 }
 
+@Test @MainActor func cancellingChatSummaryCallerKeepsOriginalSession() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    bridge.holds = { $0.contains("preparing a handover") }
+    let (store, bot) = try handoffStore(bridge)
+    bot.messages = [ChatMessage(role: .assistant, content: "Friday is confirmed.")]
+    let name = HerdrBackend.agentName(botName: bot.name, botID: bot.id)
+    bridge.seed(agent: name)
+    let pending = Task { try await store.summarizeAndStartFresh(bot) }
+    try await waitUntil { bridge.sent.contains { $0.agent.hasPrefix("handoff-") } }
+    pending.cancel()
+    bridge.release("Release on Friday.")
+    await #expect(throws: CancellationError.self) { try await pending.value }
+    #expect(store.herdrPolling.botBox(for: bot.id).chatSummary == .idle)
+    #expect(bridge.liveNames == [name])
+    #expect(!bridge.sent.contains { $0.agent == name && $0.route == "end" })
+    #expect(store.herdrCarryOver(for: bot) == nil)
+    #expect(!FileManager.default.fileExists(atPath: store.chatSummaryURL(bot.id).path))
+}
+
 @Test @MainActor func newMessageWhileSummarizingKeepsOriginalSession() async throws {
     let bridge = HandoffBridge()
     bridge.agentState = "idle"

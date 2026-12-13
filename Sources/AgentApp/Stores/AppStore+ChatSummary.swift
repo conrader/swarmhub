@@ -18,10 +18,15 @@ extension AppStore {
         box.chatSummary = .preparing
         return Task {
             do {
+                try Task.checkCancellation()
                 try await prepareChatSummary(bot)
                 box.chatSummary = .ready
                 await refreshHerdrAgentReading(for: bot, requireFresh: true)
             } catch {
+                if Task.isCancelled || error is CancellationError {
+                    box.chatSummary = .idle
+                    throw CancellationError()
+                }
                 let reason = error is HerdrClient.SummaryTimeout
                     ? "The summary timed out. Try again." : error.localizedDescription
                 box.chatSummary = .failed(reason)
@@ -34,7 +39,11 @@ extension AppStore {
         guard let task = startChatSummary(bot) else {
             throw BackendError.unavailable("A chat summary is already in progress.")
         }
-        try await task.value
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private func prepareChatSummary(_ bot: Bot) async throws {
@@ -64,6 +73,7 @@ extension AppStore {
         let parts = await Task.detached(priority: .userInitiated) {
             GrokHandoff.parts(of: GrokHandoff.Transcript(lines).spoken, botName: name)
         }.value
+        try Task.checkCancellation()
         guard let parts else { throw HerdrClient.Failure.silent }
         // The summary agent has its own identity and can run alongside the person's chat.
         let written = try await backend.client.summarise(parts.files, name: HerdrClient.compactorName(for: UUID()),
@@ -75,6 +85,7 @@ extension AppStore {
         let live = try await backend.client.workspace()
         try checkIdle(live)
         guard herdrCarryLines(of: bot) == lines else { throw changed }
+        try Task.checkCancellation()
         // Save before ending the exact launch. A lost end receipt cannot lose the handoff,
         // and a session which is still alive skips its own summary.
         try cache.save(to: chatSummaryURL(bot.id), directory: grokHistory.directory)
