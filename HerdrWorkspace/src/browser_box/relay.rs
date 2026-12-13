@@ -710,6 +710,7 @@ struct ClientState {
     initialize: Option<Value>,
     initialized: Option<Value>,
     pending: HashMap<String, (Value, String)>,
+    discovered: bool,
     input_done: bool,
     incomplete_write: bool,
 }
@@ -724,12 +725,16 @@ impl ClientState {
         }
     }
 
+    fn request(line: &[u8]) -> Option<(Value, String)> {
+        let message: Value = serde_json::from_slice(line).ok()?;
+        let method = message.get("method")?.as_str()?;
+        let id = message.get("id").filter(|id| !id.is_null())?;
+        Some((id.clone(), method.to_string()))
+    }
+
     fn sending(&mut self, line: &[u8]) {
-        let message: Value = serde_json::from_slice(line).unwrap_or(Value::Null);
-        if let Some(method) = message.get("method").and_then(Value::as_str) {
-            if let Some(id) = message.get("id").filter(|id| !id.is_null()) {
-                self.pending.insert(id.to_string(), (id.clone(), method.to_string()));
-            }
+        if let Some((id, method)) = Self::request(line) {
+            self.pending.insert(id.to_string(), (id, method));
         }
     }
 
@@ -836,6 +841,12 @@ fn line_of(message: &Value) -> Vec<u8> {
     bytes
 }
 
+enum Connection {
+    Ready(ClientBridge),
+    End,
+    TimedOut(String),
+}
+
 /// Read stdin during both backoff and handshake. Unsent lines stay in order through a
 /// reconnect. An EOF with no queued input ends discovery immediately.
 async fn connect_with_retry(
@@ -846,18 +857,18 @@ async fn connect_with_retry(
     opening: &[u8],
     mut pause: Duration,
     deadline: Instant,
-) -> Result<Option<ClientBridge>, String> {
+) -> Result<Connection, String> {
     let retry = async {
         let mut why = NO_WORKSPACE.to_string();
         loop {
             let next = Instant::now() + pause;
             if next >= deadline {
                 sleep_until(deadline).await;
-                return Err(why);
+                return Ok(Connection::TimedOut(why));
             }
             sleep_until(next).await;
             if Instant::now() >= deadline {
-                return Err(why);
+                return Ok(Connection::TimedOut(why));
             }
             let attempt = async {
                 let socket = resolve().map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
@@ -870,11 +881,11 @@ async fn connect_with_retry(
             };
             let result = tokio::select! {
                 biased;
-                _ = sleep_until(deadline) => return Err(NO_ANSWER.into()),
+                _ = sleep_until(deadline) => return Ok(Connection::TimedOut(NO_ANSWER.into())),
                 result = attempt => result,
             };
             match result {
-                Ok(bridge) => return Ok(Some(bridge)),
+                Ok(bridge) => return Ok(Connection::Ready(bridge)),
                 Err(Opened::Refused(refused)) => return Err(refused),
                 Err(Opened::Unreachable(unreachable)) => why = unreachable,
             }
@@ -884,7 +895,7 @@ async fn connect_with_retry(
     tokio::pin!(retry);
     loop {
         if state.input_done && state.waiting.is_empty() {
-            return Ok(None);
+            return Ok(Connection::End);
         }
         tokio::select! {
             read = input.read_until(b'\n', &mut state.input_line), if !state.input_done => state.receive(read.map_err(|why| why.to_string())?),
@@ -945,7 +956,12 @@ async fn relay_client(
                         reply.clear();
                         continue;
                     }
-                    state.pending.remove(&id.to_string());
+                    if let Some((_, method)) = state.pending.remove(&id.to_string())
+                        && method == "tools/list" && message["result"]["tools"].is_array()
+                        && message.get("error").is_none()
+                    {
+                        state.discovered = true;
+                    }
                 }
                 output.write_all(&reply).and_then(|()| output.flush()).map_err(|why| why.to_string())?;
                 reply.clear();
@@ -1010,8 +1026,29 @@ async fn run_client_at(
             opening.extend(line_of(initialized));
         }
         let deadline = recovery.unwrap_or_else(|| Instant::now() + budget);
-        let Some(bridge) = connect_with_retry(&resolve, key, &mut input, &mut state, &opening, pause, deadline).await? else {
-            break;
+        let bridge = match connect_with_retry(&resolve, key, &mut input, &mut state, &opening, pause, deadline).await? {
+            Connection::Ready(bridge) => bridge,
+            Connection::End => break,
+            Connection::TimedOut(why) if !state.discovered => return Err(why),
+            Connection::TimedOut(why) => {
+                // Expire the backlog, not the agent's established stdio session. Only
+                // fresh input starts another authenticated attempt. Attempted writes
+                // were already failed when the previous bridge disconnected.
+                for line in state.waiting.drain(..) {
+                    if let Some((id, method)) = ClientState::request(&line) {
+                        output.write_all(&line_of(&failed(&id, &method, &why)))
+                            .and_then(|()| output.flush()).map_err(|why| why.to_string())?;
+                    }
+                }
+                if state.input_done {
+                    break;
+                }
+                let read = input.read_until(b'\n', &mut state.input_line).await.map_err(|why| why.to_string())?;
+                state.receive(read);
+                recovery = None;
+                pause = Duration::ZERO;
+                continue;
+            }
         };
         if !state.waiting.is_empty() {
             recovery = Some(deadline);

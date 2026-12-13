@@ -711,13 +711,13 @@ async fn queued_eof_keeps_the_same_deadline_after_disconnect() {
     let result = connect_with_retry(
         &resolved, "fixture-key", &mut input, &mut state, &[], RETRY_FIRST, deadline,
     ).await;
-    assert!(matches!(result, Err(why) if why == NO_WORKSPACE));
+    assert!(matches!(result, Ok(Connection::TimedOut(why)) if why == NO_WORKSPACE));
     let expired = Instant::now();
     assert!(expired >= deadline);
     let result = connect_with_retry(
         &resolved, "fixture-key", &mut input, &mut state, &[], RETRY_FIRST, deadline,
     ).await;
-    assert!(matches!(result, Err(why) if why == NO_WORKSPACE));
+    assert!(matches!(result, Ok(Connection::TimedOut(why)) if why == NO_WORKSPACE));
     assert_eq!(Instant::now(), expired);
     assert_eq!(attempts.get(), 0);
     assert_eq!(state.waiting, VecDeque::from([b"queued\n".to_vec()]));
@@ -4940,4 +4940,52 @@ fn browser_discovery_refuses_an_unreadable_helper_table() {
     assert!(lookup("op-helper-key").is_ok());
     history.db().unwrap().execute_batch("DROP TABLE helpers").unwrap();
     assert_eq!(lookup("op-helper-key"), Err(crate::browser_box::UNREADABLE.to_string()));
+}
+
+#[tokio::test]
+async fn discovered_client_fails_unsent_calls_at_deadline_then_accepts_fresh_input() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("relay/browser.sock");
+    let listener = bind_private(&socket).unwrap();
+    let (mut agent, input) = tokio::io::duplex(1024);
+    let (output, mut responses) = std::os::unix::net::UnixStream::pair().unwrap();
+    responses.set_nonblocking(true).unwrap();
+    let mut responses = BufReader::new(UnixStream::from_std(responses).unwrap()).lines();
+    let client = run_client_at(|| Ok(socket.clone()), "fixture-key", input, output, Duration::from_secs(2));
+    let bridge = async {
+        let mut first = accept_queued_client(&listener).await;
+        first.write_all(b"{\"ok\":true}\n").await.unwrap();
+        let list = line_of(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+        agent.write_all(&list).await.unwrap();
+        let mut line = Vec::new();
+        first.read_until(b'\n', &mut line).await.unwrap();
+        assert_eq!(line, list);
+        first.write_all(b"{\"id\":1,\"result\":{\"tools\":[]}}\n").await.unwrap();
+        assert!(responses.next_line().await.unwrap().is_some());
+        drop(listener);
+        fs::remove_file(&socket).unwrap();
+        first.shutdown().await.unwrap();
+        assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+
+        agent.write_all(&line_of(&call(2, "browser_click", "unsent"))).await.unwrap();
+        let ping = line_of(&json!({"jsonrpc":"2.0","id":3,"method":"ping"}));
+        agent.write_all(&ping[..8]).await.unwrap();
+        let error = responses.next_line().await.unwrap().expect("stdio must survive the outage");
+        assert_eq!(serde_json::from_str::<Value>(&error).unwrap(), tool_error(&json!(2), NO_WORKSPACE));
+
+        let listener = bind_private(&socket).unwrap();
+        agent.write_all(&ping[8..]).await.unwrap();
+        drop(agent);
+        let mut next = accept_queued_client(&listener).await;
+        next.write_all(b"{\"ok\":true}\n").await.unwrap();
+        line.clear();
+        next.read_to_end(&mut line).await.unwrap();
+        assert_eq!(line, ping);
+        next.write_all(b"{\"id\":3,\"result\":{}}\n").await.unwrap();
+        drop(next);
+        assert_eq!(responses.next_line().await.unwrap().as_deref(), Some(r#"{"id":3,"result":{}}"#));
+        assert!(responses.next_line().await.unwrap().is_none());
+    };
+    let (result, ()) = timeout(Duration::from_secs(10), async { tokio::join!(client, bridge) }).await.unwrap();
+    assert_eq!(result, Ok(()));
 }
