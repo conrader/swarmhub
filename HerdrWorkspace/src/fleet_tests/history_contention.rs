@@ -204,6 +204,28 @@ async fn quoted_send_has_headroom_even_when_pollers_fill_every_slot() {
 }
 
 #[tokio::test]
+async fn lost_response_then_busy_receipt_lookup_preserves_uncertainty() {
+    let (_root, w, core, api) = fixture();
+    let key = "lost-response";
+    w.history.db().unwrap().pragma_update(None, "journal_mode", "DELETE").unwrap();
+    // Discard the original receipt after dispatch.
+    drop(idempotent_send(&api, MESSAGE, key, false).send().await.unwrap());
+    assert_eq!(core.writes().len(), 1);
+
+    let mut other = history::connection(w.history.file()).unwrap();
+    let writer = other.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive).unwrap();
+    let retry = idempotent_send(&api, MESSAGE, key, false).send().await.unwrap();
+    assert_eq!(retry.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(body(retry).await["outcome"], "unconfirmed");
+    writer.rollback().unwrap();
+
+    let recovered = idempotent_send(&api, MESSAGE, key, false).send().await.unwrap();
+    assert_eq!(body(recovered).await["deduplicated"], true);
+    assert_eq!(records(&w), 1);
+    assert_eq!(core.writes().len(), 1);
+}
+
+#[tokio::test]
 async fn receipt_read_waits_out_a_transient_exclusive_lock() {
     let (_root, w, core, api) = fixture();
     w.history.db().unwrap().pragma_update(None, "journal_mode", "DELETE").unwrap();

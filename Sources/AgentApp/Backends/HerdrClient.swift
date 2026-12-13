@@ -1061,6 +1061,8 @@ struct HerdrClient: Sendable {
         return try await postFileTask(base + "/messages/with-files", body, files: files, sendingTask: true)
     }
 
+    @TaskLocal private static var verifyingMessageReceipt = false
+
     /// The bridge deduplicates this exact submission and returns its original task ID.
     func sendPreparedMessage(_ text: String, files: [TaskFile], to agent: Agent, core: String, turnReference: String? = nil,
                              queueIfBusy: Bool, asyncAccept: Bool = false, clientMessageID: String?, retryingDelivery: Bool = false) async throws -> MessageDelivery {
@@ -1068,8 +1070,11 @@ struct HerdrClient: Sendable {
         let target = DeliveryTarget(core: core, agent: agent.ref)
         for attempt in 0...retryDelays.count {
             do {
-                let result = try await sendMessage(text, files: files, to: agent, core: core, turnReference: turnReference,
-                                                   queueIfBusy: queueIfBusy, asyncAccept: asyncAccept, clientMessageID: clientMessageID)
+                let verifying = clientMessageID != nil && (retryingDelivery || attempt > 0)
+                let result = try await Self.$verifyingMessageReceipt.withValue(verifying) {
+                    try await sendMessage(text, files: files, to: agent, core: core, turnReference: turnReference,
+                                          queueIfBusy: queueIfBusy, asyncAccept: asyncAccept, clientMessageID: clientMessageID)
+                }
                 if clientMessageID != nil, result.taskId == nil { throw IdempotentDeliveryUnconfirmed(target: target) }
                 return result
             } catch {
@@ -1881,8 +1886,11 @@ struct HerdrClient: Sendable {
         // Admission refusals are safe even on bridges without idempotency support.
         if sendingTask, T.self == MessageDelivery.self {
             for ceiling in [250, 500, 1000, 2000] {
-                guard status == 409, let problem = try? JSONDecoder().decode(Problem.self, from: data),
+                guard status >= 400, let problem = try? JSONDecoder().decode(Problem.self, from: data),
                       problem.outcome == "not_sent", problem.historyContention else { break }
+                // Older bridges also report not_sent when they cannot read a previous receipt.
+                if Self.verifyingMessageReceipt { throw Failure.unconfirmedDelivery }
+                guard status == 409 else { break }
                 try await Task.sleep(for: .milliseconds(Int.random(in: (ceiling / 2)...ceiling)))
                 try Task.checkCancellation()
                 (data, status) = try await raw(request)

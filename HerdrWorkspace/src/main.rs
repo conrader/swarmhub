@@ -2657,9 +2657,12 @@ async fn send_message_inner(
         let core = hello.core.id.clone();
         let address = id.clone();
         let key = key.to_owned();
-        if let Some(receipt) = history_http::before_message(&w.history, move |db| {
+        // An earlier POST may have succeeded and lost its response. Only a
+        // successful lookup can rule out a receipt for this key.
+        let receipt = history_http::before_message(&w.history, move |db| {
             History::message_receipt(db, &core, &address, created, &key)
-        }).await? {
+        }).await.map_err(|_| Failure::Uncertain)?;
+        if let Some(receipt) = receipt {
             return Ok(duplicate_message_receipt(receipt));
         }
         Some(gate)

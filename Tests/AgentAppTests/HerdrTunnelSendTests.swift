@@ -156,6 +156,24 @@ struct HerdrTunnelSendTests {
         #expect(MockHTTPProtocol.recorded(host).count == 1)
     }
 
+    @Test(arguments: [false, true])
+    func lostResponseThenBusyReceiptLookupStaysUnconfirmed(retryingDelivery: Bool) async {
+        let submissions = AwaitableLog<String>()
+        let (host, session) = MockHTTPProtocol.serve { request in
+            let body = request.bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            submissions.append(body?["client_message_id"] as? String ?? "")
+            if submissions.all.count == 1 { return (0, URLError(.timedOut)) }
+            return (409, ["kind": "history_busy", "outcome": "not_sent", "error": "Busy"])
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "fixture", session: session)
+        let agent = HerdrClient.Agent(address: "t7", name: "bot", state: "live", createdMs: 1, template: nil, status: nil)
+        await #expect(throws: HerdrClient.IdempotentDeliveryUnconfirmed.self) {
+            try await client.sendPreparedMessage("hello", files: [], to: agent, core: "c", queueIfBusy: true,
+                                                 clientMessageID: "key", retryingDelivery: retryingDelivery)
+        }
+        #expect(submissions.all == ["key", "key"])
+    }
+
     @Test func persistentHistoryRefusalExhaustsAsNotDelivered() async {
         let (host, session) = MockHTTPProtocol.serve { _ in
             (409, ["kind": "history_busy", "outcome": "not_sent", "error": "Busy"])
