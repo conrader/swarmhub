@@ -1042,8 +1042,11 @@ async fn run_client_at(
 
 pub(super) fn lookup_for(history: crate::history::History, data: PathBuf) -> Lookup {
     Arc::new(move |key| {
-        let db = history.db().map_err(|_| super::UNREADABLE.to_string())?;
-        super::browser_bot_for_launch(&db, &data, key)
+        // Authorize each handshake against one committed snapshot without
+        // blocking the relay worker behind unrelated journal writes.
+        history
+            .read_snapshot(|db| Ok(super::browser_bot_for_launch(db, &data, key)))
+            .map_err(|_| super::UNREADABLE.to_string())?
     })
 }
 

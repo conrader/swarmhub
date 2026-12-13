@@ -4897,3 +4897,47 @@ async fn browser_vault_capture_refuses_two_new_keys_and_plain_http() {
         }
     }
 }
+
+#[tokio::test]
+async fn helper_discovery_does_not_wait_for_an_unrelated_journal_writer() {
+    let (r, _scratch, history, _) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let parent = crate::bots::testing::session(&history, "Operator", "op-term");
+    let helper = "op-helper-key";
+    insert_helper(&history, &parent, helper, "browser-task", false);
+
+    // Keep a WAL writer open until the client sees the catalog. A separate OS thread
+    // can still release it if the relay blocks the Tokio worker on the writer mutex.
+    let (ready, locked) = std::sync::mpsc::channel();
+    let (done, release) = std::sync::mpsc::channel();
+    let writer = history.clone();
+    let thread = std::thread::spawn(move || {
+        let mut db = writer.db().unwrap();
+        let _tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        ready.send(()).unwrap();
+        release.recv_timeout(Duration::from_secs(3)).is_ok()
+    });
+    locked.recv().unwrap();
+    assert!(crate::browser_box::browser_for(history.file(), helper));
+    let mut client = r.open_as(helper).await;
+    client.start().await;
+    client.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let reply = client.recv().await;
+    let _ = done.send(());
+    assert!(thread.join().unwrap(), "discovery waited for the journal writer");
+    assert_eq!(reply["id"], 2);
+    assert!(reply["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "browser_tabs"));
+    assert!(r.boxes.mcp_tools_listed(helper));
+    assert!(!r.boxes.mcp_tools_listed(&parent));
+    assert!(r.seen().is_empty());
+}
+
+#[test]
+fn browser_discovery_refuses_an_unreadable_helper_table() {
+    let (_scratch, history) = crate::bots::testing::journal(&["Operator"]);
+    let parent = crate::bots::testing::session(&history, "Operator", "op-term");
+    insert_helper(&history, &parent, "op-helper-key", "browser-task", false);
+    let lookup = lookup_for(history.clone(), history.file().parent().unwrap().to_path_buf());
+    assert!(lookup("op-helper-key").is_ok());
+    history.db().unwrap().execute_batch("DROP TABLE helpers").unwrap();
+    assert_eq!(lookup("op-helper-key"), Err(crate::browser_box::UNREADABLE.to_string()));
+}
