@@ -3278,6 +3278,28 @@ mod tests {
     }
 
     #[test]
+    fn replayed_first_answer_recovers_a_followup_past_the_cursor() {
+        let (_scratch, history) = testing::journal(&["GameDev"]);
+        let key = testing::session(&history, "GameDev", "t7");
+        let db = history.db().unwrap();
+        let boundary: i64 = db.query_row("SELECT max(id) FROM journal", [], |r| r.get(0)).unwrap();
+        let reply = |text| {
+            assert!(crate::history::publish_reply(history.file(), &key, "Agent", text, None).unwrap());
+        };
+        reply("Follow-up");
+        sync_direct_followups(&db).unwrap();
+        assert!(!db.prepare("SELECT 1 FROM bot_history").unwrap().exists([]).unwrap());
+        reply("Original");
+        db.execute("INSERT INTO journal_reply_boundaries SELECT max(id),?1 FROM journal", [boundary]).unwrap();
+        sync_direct_followups(&db).unwrap();
+        assert!(db.prepare("SELECT 1 FROM bot_history WHERE text='Follow-up'").unwrap().exists([]).unwrap());
+        db.execute("DELETE FROM bot_state WHERE key='direct_followup_cursor'", []).unwrap();
+        sync_direct_followups(&db).unwrap();
+        let chat: String = db.query_row("SELECT group_concat(text) FROM bot_history", [], |r| r.get(0)).unwrap();
+        assert_eq!(chat, "Follow-up");
+    }
+
+    #[test]
     fn delayed_direct_replies_reach_chat_once_without_replaying_the_task() {
         let (_scratch, history) = testing::journal(&["GameDev"]);
         let key = testing::session(&history, "GameDev", "t7");
@@ -4993,8 +5015,8 @@ Started the background server.\n\
         let server = spawn_mock_error_core(socket.clone(), terminals.clone(),
             Arc::new(Mutex::new(Vec::new())), calls.clone());
         let w = test_workspace(&history, socket);
-        let requests = ["Check the report.", "Check again.", "Verify totals.", "Show changes.",
-                        "List exceptions.", "Explain delays.", "Summarize findings."];
+        let requests = ["Item alpha", "Item beta", "Item gamma", "Item delta",
+                        "Item epsilon", "Item zeta", "Item eta"];
         let exact = count == 63;
         // Keep the 128-row fixture within two turns, including the coalesced requests.
         let payload = match count { 63 => 240, 128 => 210, _ => 300 };

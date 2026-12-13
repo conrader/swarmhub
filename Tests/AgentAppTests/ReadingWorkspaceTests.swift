@@ -70,10 +70,17 @@ import Testing
                 let menu = element("chat.actions", in: host)
                 return (menu?.accessibilityCustomActions?() ?? []).map(\.name).filter { $0.hasPrefix("Context") }
             }
+            let agent = HerdrClient.Agent(address: "first", name: "First", state: "running", createdMs: 1,
+                template: "codex", status: .init(state: "idle"),
+                sessionUsage: .init(contextTokens: 42, windowTokens: 100, totalTokens: 100, opencodeCostUsd: nil))
+            store.herdrAgentPresence[first.id] = .init(server: store.herdrServer(for: first), agent: agent)
+            entry.usage = nil // Presence is available before the observed entry has usage.
+            try await waitUntil(timeout: .seconds(4)) { contextActions() == ["Context window usage · 42%"] }
             entry.usage = .init(contextTokens: 25, windowTokens: 100, totalTokens: 100, opencodeCostUsd: nil)
             try await waitUntil(timeout: .seconds(4)) { contextActions() == ["Context window usage · 25%"] }
             entry.usage = .init(contextTokens: 90, windowTokens: 100, totalTokens: 100, opencodeCostUsd: nil)
             try await waitUntil(timeout: .seconds(4)) { contextActions() == ["Context window usage · 90%"] }
+            store.herdrAgentPresence[first.id] = nil
             store.selectedBot = second
             selection.bot = second
             try await waitUntil(timeout: .seconds(4)) { element("chat.actions", in: host) != nil && contextActions().isEmpty }

@@ -855,7 +855,8 @@ private struct ChatActionsMenu: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-        let usage = usageEntry.usage
+        let _ = store.herdrPolling.botBox(for: bot.id).presenceRevision
+        let usage = usageEntry.usage ?? store.herdrPresence(for: bot)?.usage
         let context = ComposerContextUsageReading(usage: usage)
         return HoverButtonSurface { hovered in
             Menu {

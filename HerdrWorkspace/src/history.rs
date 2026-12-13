@@ -2057,11 +2057,19 @@ pub fn publish_reply(
         }
         Err(e) => return Err(e.into()),
     };
+    let mut replayed = Vec::new();
     let saved = match captured {
-        Some(data) => pending_replies::publish(&tx, data)?,
+        Some(data) => {
+            replayed = pending_replies::publish_before(&tx, path, &data)?;
+            pending_replies::publish(&tx, data)?
+        }
         None => publish_reply_on(&tx, launch_key, source, text, event_key)?,
     };
     tx.commit()?;
+    for record in replayed {
+        // A concurrent drain may already have removed the deduplicated event.
+        let _ = fs::remove_file(record);
+    }
     if saved {
         crate::live_reply::notify_reply(path, launch_key);
     }

@@ -1323,7 +1323,7 @@ pub(crate) fn reconcile_gone_helpers(
             .query_row(
                 "SELECT detail, text FROM helper_replies
                  WHERE reply_for = ?1 AND id > ?2 AND boundary >= ?2
-                 ORDER BY id DESC LIMIT 1",
+                 ORDER BY boundary DESC, id DESC LIMIT 1",
                 params![key, latest_task],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -1840,6 +1840,32 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert!(steps.iter().any(|s| s.contains("SEARCH j USING INTEGER PRIMARY KEY")), "{steps:?}");
+    }
+
+    #[test]
+    fn helper_todos_use_the_latest_boundary_when_an_older_answer_replays() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES
+                (10,'parent-key','core','alpha-1','task','sent','parent',1),
+                (11,'helper-key','core','helper','task','sent','assignment',2);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                VALUES(11,'parent-key','helper','easy','code','small');"
+        ).unwrap();
+        on_helper_started(&db, "parent-key", 11, "helper", "assignment", 3).unwrap().unwrap();
+        db.execute(
+            "INSERT INTO journal(id,reply_for,core_id,agent,kind,state,text,detail,at_ms) VALUES
+                (12,'helper-key','core','helper','reply','received','stopped',?1,4),
+                (13,'helper-key','core','helper','reply','received','older','Codex',5)",
+            [crate::helpers::STOPPED_SOURCE],
+        ).unwrap();
+        db.execute("INSERT INTO journal_reply_boundaries VALUES(13,11)", []).unwrap();
+        assert_eq!(reconcile_gone_helpers(&db, vec![(11, "helper-key".into())], &[], 6).unwrap(), 1);
+        let status: String = db.query_row(
+            "SELECT status FROM bot_todos WHERE helper_launch=11", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(status, "failed");
     }
 
     #[test]

@@ -183,7 +183,7 @@ private let textTolerance: CGFloat = 2
     @Test func busyComposerKeepsEditorAndFollowUpControlsInsideNarrowChat() async throws {
         let fixture = ServerFixture { _ in (404, [:]) }
         fixture.store.launchWorkEnabled = false
-        let view = ComposerView(text: .constant("Please check the logs"), attachments: .constant([]),
+        let view = ComposerView(text: .constant("Draft message text"), attachments: .constant([]),
                                 isStreaming: true, canSteer: true, send: {}, stop: {}, queueFollowUp: {})
         try await withMountedBlock(view, fixture: fixture, size: .init(width: 350, height: 220)) { host in
             _ = try await mountedText(host)

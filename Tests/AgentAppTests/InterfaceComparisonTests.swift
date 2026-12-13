@@ -12,9 +12,9 @@ import Testing
     store.loadDemoData()
     let bot = try #require(store.bots.first)
     bot.messages = [
-        .init(role: .user, content: "How did the checkout pilot go?"),
+        .init(role: .user, content: "Checkout pilot results"),
         .init(role: .assistant, content: "## Pilot results\n\nOf **240 orders**, 238 went through on the first attempt. Two timed out during address validation. Both succeeded on retry.\n\n- Median checkout took 42 seconds.\n- No orders were duplicated."),
-        .init(role: .user, content: "Show me the retry policy and what we should track next."),
+        .init(role: .user, content: "Retry policy and follow-up metrics"),
         .init(role: .assistant, content: "Retry only when the address service times out.\n\n```swift\nlet policy = RetryPolicy(attempts: 2, delay: .seconds(1))\n```\n\nTrack the timeout rate by region for another week before expanding the pilot.")
     ]
     store.selectedBot = bot

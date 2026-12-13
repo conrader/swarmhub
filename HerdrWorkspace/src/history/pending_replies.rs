@@ -148,12 +148,17 @@ fn replay(path: &Path, record: &Path, data: Pending) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn drain(path: &Path) {
-    let Ok(dir) = fs::read_dir(folder(path)) else {
-        return;
+type Queued = (Option<SystemTime>, PathBuf, Pending);
+
+fn records(path: &Path) -> Result<Vec<Queued>, StoreError> {
+    let dir = match fs::read_dir(folder(path)) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(StoreError),
     };
     let mut queued = Vec::new();
-    for entry in dir.flatten() {
+    for entry in dir {
+        let entry = entry.map_err(|_| StoreError)?;
         let record = entry.path();
         if record.extension().is_some_and(|s| s == "json")
             && entry.file_type().is_ok_and(|t| t.is_file())
@@ -168,15 +173,43 @@ fn drain(path: &Path) {
             queued.push((at, record, data));
         }
     }
-    replay_in_order(path, queued);
+    Ok(queued)
 }
 
-fn replay_in_order(path: &Path, mut queued: Vec<(Option<SystemTime>, PathBuf, Pending)>) {
-    // Equal journal boundaries are ordered by insertion ID. Do not let a
-    // younger answer pass an older one while the writer is still busy.
+fn sort_records(queued: &mut [Queued]) {
     queued.sort_by(|(at, path, _), (other, other_path, _)| {
         (at, path).cmp(&(other, other_path))
     });
+}
+
+// Equal boundaries are ordered by insertion ID. Publish older records in
+// the live writer's transaction and leave their files intact until commit.
+pub(super) fn publish_before(
+    tx: &Connection,
+    path: &Path,
+    live: &Pending,
+) -> Result<Vec<PathBuf>, StoreError> {
+    let mut queued = records(path)?;
+    queued.retain(|(at, _, data)| data.launch == live.launch && *at <= live.captured_at);
+    sort_records(&mut queued);
+    let mut committed = Vec::new();
+    for (_, record, data) in queued {
+        if !publish(tx, data)? {
+            return Err(StoreError);
+        }
+        committed.push(record);
+    }
+    Ok(committed)
+}
+
+fn drain(path: &Path) {
+    if let Ok(queued) = records(path) {
+        replay_in_order(path, queued);
+    }
+}
+
+fn replay_in_order(path: &Path, mut queued: Vec<Queued>) {
+    sort_records(&mut queued);
     let mut blocked = std::collections::HashSet::new();
     for (_, record, data) in queued {
         if blocked.contains(&data.launch) {
@@ -406,6 +439,32 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(ids, vec![extra]);
+    }
+
+    #[test]
+    fn live_reply_follows_queued_answer_at_the_same_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let path = history.file();
+        let (task, key) = history
+            .start_launch("core", "bot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let db = history.db().unwrap();
+        set_active_task_on(&db, &key, task, false).unwrap();
+        assert!(save(path, &key, "codex:old", "old").unwrap());
+        assert!(publish_reply(path, &key, "Codex", "live", Some("codex:live")).unwrap());
+        assert!(!exists(path, &key, "codex:old"));
+        drain(path);
+        let answers = db
+            .prepare("SELECT text FROM helper_replies WHERE reply_for=?1 AND boundary=?2
+                      ORDER BY boundary DESC,id DESC")
+            .unwrap()
+            .query_map(params![key, task], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(answers, ["live", "old"]);
     }
 
     #[test]

@@ -15,14 +15,25 @@ JOIN journal task ON task.id=(
       AND t.in_reply_to IS NULL AND t.thread_reply_token IS NULL AND t.id<=coalesce(b.after_id,r.id)
     ORDER BY t.id DESC LIMIT 1
 )
-WHERE r.id>?1 AND r.id<=?2 AND r.kind='reply' AND r.detail IS NOT 'fast_desk' AND r.answers_task IS NULL AND trim(r.text)!=''
+-- A replay can establish an earlier answer after the cursor passed its follow-up.
+-- Revisit only replies from that launch between capture and the previous cursor.
+WHERE r.id IN (
+    SELECT id FROM journal WHERE id>?1 AND id<=?2 AND kind='reply'
+    UNION
+    SELECT prior.id FROM journal_reply_boundaries late
+    JOIN journal answer ON answer.id=late.reply_id
+    JOIN journal prior ON prior.reply_for=answer.reply_for AND prior.kind='reply'
+        AND prior.id>late.after_id AND prior.id<=?1
+    WHERE late.reply_id>?1 AND late.reply_id<=?2
+)
+  AND r.kind='reply' AND r.detail IS NOT 'fast_desk' AND r.answers_task IS NULL AND trim(r.text)!=''
   AND task.id>coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='floor:'||r.reply_for),0)
   AND (
     EXISTS (SELECT 1 FROM journal p LEFT JOIN journal_reply_boundaries pb ON pb.reply_id=p.id
             WHERE p.reply_for=r.reply_for AND p.kind='reply'
-              AND p.detail IS NOT 'fast_desk' AND p.answers_task IS NULL AND p.id>task.id AND p.id<r.id
+              AND p.detail IS NOT 'fast_desk' AND p.answers_task IS NULL AND p.id>task.id
               AND coalesce(pb.after_id,p.id)>=task.id
-              AND coalesce(pb.after_id,p.id)<=coalesce(b.after_id,r.id))
+              AND (coalesce(pb.after_id,p.id),p.id)<(coalesce(b.after_id,r.id),r.id))
     OR (
       task.detail='steer'
       AND EXISTS (
