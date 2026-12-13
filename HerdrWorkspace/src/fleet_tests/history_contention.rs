@@ -152,27 +152,65 @@ async fn client_message_id_preserves_the_person_pending_receipt() {
     assert!(core.writes().is_empty());
 }
 
-#[tokio::test]
-async fn client_message_id_deduplicates_multipart_before_staging() {
-    let (_root, w, core, api) = fixture();
-    core.stages_files();
-    let upload = || api.client.post(format!("{ORIGIN}/api/agents/t1/1/message/with-files"))
+fn upload(api: &TestApi) -> reqwest::RequestBuilder {
+    api.client.post(format!("{ORIGIN}/api/agents/t1/1/message/with-files"))
         .bearer_auth(AUTH)
         .header("origin", ORIGIN)
         .header("content-type", format!("multipart/form-data; boundary={BOUNDARY}"))
         .body(multipart(
             &json!({"text":TEXT,"expected_core":"core","client_message_id":"attachment"}),
             &[("item.png", vec![1, 2, 3])],
-        ));
-    let response = upload().send().await.unwrap();
+        ))
+}
+
+#[tokio::test]
+async fn failed_staging_releases_the_message_id_for_retry() {
+    let (_root, w, core, api) = fixture();
+    core.stages_files();
+    core.reject_next_put();
+    let failed = upload(&api).send().await.unwrap();
+    assert_eq!(failed.status(), StatusCode::CONFLICT);
+    let failed = body(failed).await;
+    assert_eq!(failed["outcome"], "not_sent");
+    assert!(core.writes().is_empty());
+    let released: bool = w.history.db().unwrap().query_row(
+        "SELECT state='not_sent' AND client_message_id IS NULL FROM journal WHERE id=?1",
+        [failed["task_id"].as_i64().unwrap()], |row| row.get(0),
+    ).unwrap();
+    assert!(released);
+    let retry = upload(&api).send().await.unwrap();
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_ne!(body(retry).await["task_id"], failed["task_id"]);
+    assert_eq!(core.writes().len(), 2);
+}
+
+#[tokio::test]
+async fn multipart_stages_once_across_admission_refusal_retry_and_duplicate() {
+    let (_root, w, core, api) = fixture();
+    core.stages_files();
+    let mut other = history::connection(w.history.file()).unwrap();
+    let writer = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let refused = upload(&api).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let refusal = body(refused).await;
+    assert_eq!(refusal["outcome"], "not_sent");
+    assert_eq!(refusal["kind"], "history_busy");
+    assert!(core.writes().is_empty());
+    assert_eq!(records(&w), 0);
+    writer.rollback().unwrap();
+
+    let response = upload(&api).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let first = body(response).await;
-    let response = upload().send().await.unwrap();
+    let response = upload(&api).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let retry = body(response).await;
     assert_eq!(retry["task_id"], first["task_id"]);
     assert_eq!(retry["deduplicated"], true);
-    assert_eq!(core.writes().len(), 2);
+    let writes = core.writes();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0]["name"], "item.png");
+    assert!(writes[1]["text"].as_str().unwrap().contains("/staged/item.png"));
     assert_eq!(records(&w), 1);
 }
 
@@ -283,19 +321,12 @@ async fn released_writer_admits_one_task_and_stages_the_attachment_once() {
             &[("item.png", vec![1, 2, 3])],
         ));
     let response = tokio::spawn(request.send());
-    timeout(Duration::from_secs(2), async {
-        while core.writes().is_empty() {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
     // Allow multiple admission attempts on this single-thread runtime. WAL readers can still see the previous page.
     sleep(Duration::from_millis(250)).await;
     assert!(!response.is_finished());
     assert_eq!(get(&api, DIRECT).await.status(), StatusCode::OK);
     assert_eq!(records(&w), 0);
-    assert_eq!(core.writes().len(), 1);
+    assert!(core.writes().is_empty());
     writer.rollback().unwrap();
 
     let response = response.await.unwrap().unwrap();

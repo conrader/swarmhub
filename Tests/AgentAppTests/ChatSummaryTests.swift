@@ -118,3 +118,38 @@ import Testing
     try await retry.value
     #expect(box.chatSummary == .ready)
 }
+
+@Test @MainActor func chatSummaryWaitsForVaultRecoveryAndSessionRestart() async throws {
+    let bridge = HandoffBridge()
+    let (store, bot) = try handoffStore(bridge)
+    bot.messages = [ChatMessage(role: .assistant, content: "Friday is confirmed.")]
+    let box = store.herdrPolling.botBox(for: bot.id)
+    for recovering in [true, false] {
+        let reason = recovering
+            ? "Wait for Vault session recovery to finish before summarizing this chat."
+            : "Wait for the session restart to finish before summarizing this chat."
+        box.recoveringVaultSession = recovering
+        box.restartingSession = !recovering
+        #expect(ChatSummaryActionState(available: true, busy: false, box: box) == .busy)
+        #expect(store.startChatSummary(bot) == nil)
+        do {
+            try await store.summarizeAndStartFresh(bot)
+            Issue.record("Summary started during a session change")
+        } catch {
+            #expect(error.localizedDescription == reason)
+        }
+        #expect(box.chatSummary == .idle)
+        box.recoveringVaultSession = false
+        box.restartingSession = false
+        #expect(ChatSummaryActionState(available: true, busy: false, box: box) == .ready)
+
+        // Recheck after the task hop, even if the click reserved the chat first.
+        let task = try #require(store.startChatSummary(bot))
+        box.recoveringVaultSession = recovering
+        box.restartingSession = !recovering
+        await #expect(throws: BackendError.self) { try await task.value }
+        #expect(box.chatSummary == .failed(reason))
+        box.chatSummary = .idle
+    }
+    #expect(bridge.sent.isEmpty)
+}

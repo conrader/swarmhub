@@ -2697,12 +2697,12 @@ async fn send_message_inner(
     };
     bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
     let task = runtime_task(&body.text, body.turn_reference.as_deref())?;
-    let text = stage_message(&w, &agent, &hello.core.id, &task, &files).await?;
     const INTRO: &str = "The user is replying to this excerpt from your earlier message (a JSON string for context):";
     let base = quote
         .as_ref()
-        .map(|quote| format!("{INTRO}\n{}\n\nCurrent task:\n{}", json!(quote.text), text));
-    let instruction = (base.is_some() && agent.launch_key().is_some())
+        .map(|quote| format!("{INTRO}\n{}\n\nCurrent task:\n{}", json!(quote.text), task))
+        .unwrap_or(task);
+    let instruction = (quote.is_some() && agent.launch_key().is_some())
         .then(|| std::env::current_exe().ok())
         .flatten()
         .and_then(|exe| exe.into_os_string().into_string().ok())
@@ -2711,8 +2711,8 @@ async fn send_message_inner(
             " To post one answer in this thread, pipe only the answer text into this command (leave the token out of your answer): {} thread-reply ",
             agent::shell_quote(&exe)
         ))
-        .filter(|instruction| base.as_ref().is_some_and(|base| base.len() + instruction.len() + 32 <= 16_384));
-    core::validate_task(base.as_deref().unwrap_or(&text))?;
+        .filter(|instruction| base.len() + instruction.len() + 32 <= core::MAX_TASK_BYTES);
+    core::validate_task(&base)?;
     // A token the person pasted is typed to the agent for this turn, but kept out of the saved history.
     let attempt = w.history.start_message(
         &hello.core.id,
@@ -2728,10 +2728,31 @@ async fn send_message_inner(
         history::MessageAdmission::Existing(receipt) => return Ok(duplicate_message_receipt(receipt)),
         history::MessageAdmission::New(record, token) => (record, token),
     };
+    // Only the winning admission may upload files. A refused or duplicate POST
+    // must leave no terminal copies, even when the client retries the whole body.
+    let mut prompt = if files.is_empty() {
+        base
+    } else {
+        let staged = stage_message(&w, &agent, &hello.core.id, &base, &files).await
+            .and_then(|prompt| {
+                core::validate_task(&prompt)?;
+                Ok(prompt)
+            });
+        match staged {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                w.history.finish(
+                    record, DeliveryState::NotSent, Some("The workspace could not prepare the message."), None,
+                ).map_err(ApiError::Storage)?;
+                return Err(error.recorded(record));
+            }
+        }
+    };
     // The person asked this agent for something: a bot may take its browser back from a take-over.
     browser_box::person_wrote(&agent.display_name());
-    let mut prompt = base.unwrap_or(text);
-    if let (Some(instruction), Some(token)) = (instruction, token) {
+    if let (Some(instruction), Some(token)) = (instruction, token)
+        && prompt.len() + instruction.len() + token.len() <= core::MAX_TASK_BYTES
+    {
         prompt.insert_str(INTRO.len(), &format!("{instruction}{token}"));
     }
     let bot_id = w.history.reader().ok().and_then(|db| {

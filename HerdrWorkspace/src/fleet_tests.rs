@@ -740,6 +740,7 @@ mod job_delivery {
         unsupported: bool,
         /// Core can stage files into a terminal (`terminal.put`).
         stages_files: bool,
+        reject_next_put: bool,
     }
 
     pub(super) struct FakeCore {
@@ -827,6 +828,10 @@ mod job_delivery {
             self.state.lock().unwrap().reject_next_kill = Some(kind);
         }
 
+        pub(super) fn reject_next_put(&self) {
+            self.state.lock().unwrap().reject_next_put = true;
+        }
+
         pub(super) fn stages_files(&self) {
             self.state.lock().unwrap().stages_files = true;
         }
@@ -875,6 +880,9 @@ mod job_delivery {
                 "templates.list" => json!({"templates":[{"name":"fixture","description":"Offline fixture"}]}),
                 "terminal.put" => {
                     assert!(self.stages_files);
+                    if std::mem::take(&mut self.reject_next_put) {
+                        return (Err("blocked"), None);
+                    }
                     self.writes.push(p.clone());
                     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, p["data"].as_str().unwrap()).unwrap().len();
                     json!({"path":format!("/staged/{}", p["name"].as_str().unwrap()),"bytes":bytes})

@@ -205,6 +205,11 @@ struct SummarizeBotButton: View {
 enum ChatSummaryActionState: Equatable {
     case ready, unavailable, busy, preparing
 
+    @MainActor init(available: Bool, busy: Bool, box: HerdrPollingState.BotBox) {
+        self.init(available: available, busy: box.chatSummarySessionBlock != nil || busy,
+                  preparing: box.chatSummary == .preparing)
+    }
+
     init(available: Bool, busy: Bool, preparing: Bool) {
         if preparing { self = .preparing }
         else if !available { self = .unavailable }
@@ -232,8 +237,7 @@ struct SummarizeBotButtonBody: View {
         let state = ChatSummaryActionState(
             available: !disabled && bot.backend == .herdr && !bot.isDemo && !bot.isReadOnlyArchive
                 && store.helperRosters[store.herdrServer(for: bot).id] != .unavailable && completed,
-            busy: store.herdrBotIsBusy(bot),
-            preparing: box.chatSummary == .preparing
+            busy: store.herdrBotIsBusy(bot), box: box
         )
         if compact || completed || state == .preparing {
             Button {

@@ -543,7 +543,7 @@ impl History {
         Ok(())
     }
 
-    /// Files are already staged. Retry only setup and refused BEGIN IMMEDIATE.
+    /// Admit before staging files. Retry only setup and refused BEGIN IMMEDIATE.
     /// Once acquired, run the complete transaction exactly once.
     pub(crate) async fn start_message(
         &self,

@@ -650,7 +650,7 @@ private struct HerdrAgentControlsBody: View {
 
     private func restart() {
         let box = store.herdrPolling.botBox(for: bot.id)
-        guard !box.restartingSession, !box.recoveringVaultSession else { return }
+        guard !box.restartingSession, !box.recoveringVaultSession, box.chatSummary != .preparing else { return }
         box.restartingSession = true
         note = ""
         Task {
