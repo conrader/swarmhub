@@ -82,21 +82,44 @@ extension AppStore {
         }
     }
 
+    func vaultSessionBusy(_ bot: Bot) -> Bool {
+        herdrPolling.botBox(for: bot.id).restartingSession || herdrBotIsBusy(bot)
+            || summarizingChats.contains(bot.id) || herdrWarming[bot.id] != nil
+    }
+
+    private func vaultSessionMatches(_ bot: Bot, server: HerdrServer) -> Bool {
+        bot.showsVaultSession && bots.contains(where: { $0 === bot }) && herdrServer(for: bot) == server
+    }
+
+    func vaultSessionStatus(for bot: Bot, server: HerdrServer) async -> VaultSessionStatus {
+        guard vaultSessionMatches(bot, server: server),
+              let client = try? herdrClient(for: server),
+              let roster = try? await client.vaultSessionRoster(),
+              vaultSessionMatches(bot, server: server) else { return .unavailable }
+        return roster.status(bot: bot.id, name: bot.herdrAgentName, busy: vaultSessionBusy(bot), secure: client.supportsVaultTransport)
+    }
+
     func recoverVaultSession(for bot: Bot, server: HerdrServer, core: String, target: HerdrClient.AgentRef) async throws {
+        let box = herdrPolling.botBox(for: bot.id)
+        guard !box.recoveringVaultSession, vaultSessionMatches(bot, server: server) else { throw HerdrMoveError.undoBusy }
+        box.recoveringVaultSession = true
+        defer { box.recoveringVaultSession = false }
         let client = try herdrClient(for: server)
-        let workspace = try await client.workspace()
-        let name = bot.herdrAgentName
-        guard bots.contains(bot), !bot.isDemo, !bot.isReadOnlyArchive, herdrServer(for: bot) == server,
-              workspace.core == core, let agent = client.liveAgent(named: name, in: workspace),
-              agent.ref == target, agent.parent == nil, agent.vaultSessionStale == true, agent.isIdleForRollover,
-              !herdrBotIsBusy(bot), !herdrAgentIsBusy(agent, in: workspace.agents) else { throw HerdrMoveError.undoBusy }
+        let roster = try await client.vaultSessionRoster()
+        guard !Task.isCancelled, vaultSessionMatches(bot, server: server),
+              roster.status(bot: bot.id, name: bot.herdrAgentName, busy: vaultSessionBusy(bot),
+                            secure: client.supportsVaultTransport) == .stale(core: core, target: target)
+        else { throw HerdrMoveError.undoBusy }
         let launch = HerdrAgentLaunch(server: server.id, core: core, address: target.address, createdMs: target.createdMs)
-        armHerdrCarryOver(for: [bot], running: [bot.id: launch])
+        if herdrCarryApplies(to: bot) {
+            let summaryEnd = herdrCarryOver(for: bot)?.summaryEndsAt
+            setHerdrCarryOver(HerdrCarryOver(old: launch, at: now(), summaryEndsAt: summaryEnd), for: bot)
+        }
         try await client.recoverVaultSession(core: core, bot: bot.id, target: target)
-        guard bots.contains(bot), herdrServer(for: bot) == server else { return }
+        guard vaultSessionMatches(bot, server: server) else { return }
         herdrReadiness[bot.id] = nil
         if launchWorkEnabled { await warmHerdrAgent(for: bot)?.value }
-        await refreshHerdrAgentReading(for: bot)
+        await refreshHerdrAgentReading(for: bot, requireFresh: true)
     }
 
     // MARK: The chat as a conversation to hand over

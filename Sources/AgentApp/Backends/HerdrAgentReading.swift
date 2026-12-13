@@ -44,7 +44,6 @@ struct HerdrAgentReading: Equatable, Sendable {
     private var activeProgram: String?
     private(set) var launchedProgramName: String?
     var confirmed = false
-    var vaultSessionStale = false
     var autoRestartPending = false
     var reviewDescription: String?
 
@@ -77,7 +76,6 @@ struct HerdrAgentReading: Equatable, Sendable {
         }
         guard let agent else { return }
         codexSessionModel = agent.codexSessionModel
-        vaultSessionStale = agent.vaultSessionStale == true
         autoRestartPending = agent.autoRestartPending == true
         reviewDescription = agent.reviewDescription
         self.session = agent.ref; activeTemplate = agent.template

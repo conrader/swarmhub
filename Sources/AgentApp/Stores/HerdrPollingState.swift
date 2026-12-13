@@ -18,6 +18,8 @@ import Observation
         var chatSummary: ChatSummaryStatus = .idle
         /// Current readiness of this bot's agent.
         var readiness: HerdrAgentReadiness?
+        var restartingSession = false
+        var recoveringVaultSession = false
         /// Current runtime/model reading of this bot's agent.
         var reading: HerdrAgentReading?
         /// Incremented when any `herdrHelpers`, `herdrHelperReads`, or `helperGroupNames` entry

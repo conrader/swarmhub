@@ -54,6 +54,11 @@ struct PooledInfoPanel: View {
                         SampleInspector(bot: bot, profile: profile, tab: selectedTab)
                         if selectedTab == .overview { groups }
                     } else {
+                        if (selectedTab == .overview || selectedTab == .model), bot.showsVaultSession {
+                            let server = store.herdrServer(for: bot)
+                            VaultSessionSection(store: store, bot: bot, server: server)
+                                .id(server).id(ObjectIdentifier(bot))
+                        }
                         panelContent
                     }
                 }.padding(14).frame(maxWidth: .infinity, alignment: .leading)

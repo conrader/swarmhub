@@ -402,6 +402,7 @@ struct HerdrAgentControls: View {
     var body: some View {
         BotStoreAware(bot: bot) { relay in
             HerdrAgentControlsBody(store: relay.store, bot: bot, preset: preset)
+                .disabled(relay.store.herdrPolling.botBox(for: bot.id).recoveringVaultSession)
         }
     }
 }
@@ -411,7 +412,8 @@ private struct HerdrAgentControlsBody: View {
     let bot: Bot
     @State private var template = ""; @State private var model = ""
     @State private var templates: [HerdrClient.Template]; @State private var models: [HerdrClient.Template.Model]
-    @State private var note = ""; @State private var loaded = false; @State private var restarting = false
+    @State private var note = ""; @State private var loaded = false
+    private var restarting: Bool { store.herdrPolling.botBox(for: bot.id).restartingSession }
     @State private var showAdvanced = false
     @Environment(\.inspectorStartsAdvanced) private var renderOpen
     @State private var modelListError: String?
@@ -480,20 +482,6 @@ private struct HerdrAgentControlsBody: View {
                     }
                     .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            if reading?.vaultSessionStale == true, let core = reading?.core, let target = reading?.session {
-                SettingBlock(title: "Vault session", detail: "The bridge restarted. Recover the idle session to keep this conversation and request fresh Vault access.") {
-                    Button("Recover Vault session") {
-                        restarting = true
-                        Task {
-                            defer { restarting = false }
-                            do {
-                                try await store.recoverVaultSession(for: bot, server: server, core: core, target: target)
-                                note = "Your next message uses a fresh session. Request Vault access there."
-                            } catch { note = error.localizedDescription }
-                        }
-                    }.disabled(restarting || store.herdrBotIsBusy(bot))
                 }
             }
             if !note.isEmpty { Text(note).font(.callout).textSelection(.enabled) }
@@ -661,7 +649,10 @@ private struct HerdrAgentControlsBody: View {
     }
 
     private func restart() {
-        restarting = true; note = ""
+        let box = store.herdrPolling.botBox(for: bot.id)
+        guard !box.restartingSession, !box.recoveringVaultSession else { return }
+        box.restartingSession = true
+        note = ""
         Task {
             do {
                 let closed = try await store.restartHerdrAgent(for: bot)
@@ -674,7 +665,7 @@ private struct HerdrAgentControlsBody: View {
                 note = Self.restartNote(closed: closed, starting: starting)
             } catch { note = error.localizedDescription }
             await store.refreshHerdrAgentReading(for: bot)
-            restarting = false
+            box.restartingSession = false
         }
     }
 

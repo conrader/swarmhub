@@ -56,6 +56,7 @@ extension HerdrClient {
     func recoverVaultSession(core: String, bot: UUID, target: AgentRef) async throws {
         try await vaultWrite("/api/vault/recover-session", ["core": core, "bot": bot.uuidString.lowercased(),
             "target": ["address": target.address, "created_ms": target.createdMs] as [String: Any]])
+        await readCache?.invalidate()
     }
 
     func vaultRequests() async throws -> [HerdrVault.Request] {
@@ -81,8 +82,19 @@ extension HerdrClient {
         try await vaultWrite(path + "/remove", ["revision": entry.revision])
     }
 
+    var supportsVaultTransport: Bool {
+        baseURL.scheme == "https" || ["127.0.0.1", "localhost"].contains(baseURL.host?.lowercased() ?? "")
+    }
+
+    /// Read only the roster fields needed for recovery. Never reuse a model reading or an in-flight poll.
+    func vaultSessionRoster() async throws -> VaultSessionRoster {
+        var request = try self.request("/api/workspace", method: "GET", body: nil, timeout: 12)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        return try await send(request)
+    }
+
     private func vaultWrite(_ path: String, _ body: [String: Any]) async throws {
-        guard baseURL.scheme == "https" || ["127.0.0.1", "localhost"].contains(baseURL.host?.lowercased() ?? "") else {
+        guard supportsVaultTransport else {
             throw Failure.http(0, "Open this workspace over HTTPS or a local SSH tunnel to use the Vault.")
         }
         var request = try self.request(path, method: "POST", body: JSONSerialization.data(withJSONObject: body), timeout: 15)
