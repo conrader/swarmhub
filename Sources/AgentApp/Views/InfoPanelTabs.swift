@@ -437,13 +437,13 @@ struct MoreInfoSections<Tab: InspectorTabItem>: View {
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 9.5, weight: .semibold))
                             }
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
                             .padding(.horizontal, 9)
                             .frame(height: 28)
-                            .background(Color.accentColor.opacity(hovered ? 0.20 : 0.14), in: shape)
+                            .background(hovered ? AppColor.selection : AppColor.raised, in: shape)
                             .overlay {
-                                shape.strokeBorder(Color.accentColor.opacity(hovered ? 0.55 : 0.38), lineWidth: 1)
+                                shape.strokeBorder(AppColor.outline, lineWidth: 1)
                             }
                             .contentShape(shape)
                         }
@@ -480,7 +480,11 @@ struct MoreInfoSections<Tab: InspectorTabItem>: View {
                                 Text(tab.title)
                                 Spacer()
                                 if tab == selection { Image(systemName: "checkmark") }
-                            }.padding(6).contentShape(Rectangle())
+                            }
+                            .font(WorkspaceType.detail)
+                            .padding(7)
+                            .background(tab == selection ? AppColor.selection : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                            .contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityAddTraits(tab == selection ? .isSelected : [])
                     }
                 }.padding(6).frame(width: 156)

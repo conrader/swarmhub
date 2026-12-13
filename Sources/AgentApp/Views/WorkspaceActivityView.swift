@@ -253,10 +253,10 @@ struct WorkspaceActivityView: View {
         let bot = store.bots.first { $0.id == UUID(uuidString: result.ownerBotId) && $0.backend == .herdr && store.herdrServer(for: $0) == server }
         return VStack(alignment: .leading, spacing: 3) {
             Text("\(result.ownerName ?? bot?.name ?? result.ownerBotId) · Job \(result.verdict)")
-                .font(.body.weight(.medium))
+                .font(WorkspaceType.row)
             if let detail = result.outcomeDetail, !detail.isEmpty { Text(detail) }
             Text([server.name, result.delivery, result.blocker].compactMap { $0 }.joined(separator: " · "))
-                .font(.callout).foregroundStyle(.secondary)
+                .font(.callout).foregroundStyle(AppColor.secondaryText)
             if let bot {
                 Button("Open \(bot.name) chat") { store.open(bot); dismiss() }
                     .buttonStyle(.appleSecondary)
@@ -264,6 +264,24 @@ struct WorkspaceActivityView: View {
             }
         }.padding(6).help(result.id)
             .attentionAction(.job(result, on: server), store: store)
+    }
+
+    @ViewBuilder private var coverageStatus: some View {
+        if let detail = coverage.detail {
+            if coverage == .checking {
+                WorkspaceStatus(title: detail)
+            } else {
+                Text(detail).font(WorkspaceType.detail).foregroundStyle(AppColor.secondaryText).padding(.top, 6)
+            }
+        }
+        ForEach(inboxes.values.filter(\.unavailable).map(\.server).sorted { $0.id < $1.id }) { server in
+            Label("Can’t check approvals on \(server.name)", systemImage: "exclamationmark.triangle")
+                .font(.callout).foregroundStyle(AppColor.secondaryText).padding(.top, 6)
+        }
+        ForEach(servers.filter { serverReadings[$0.id]?.unavailable == true && inboxes[$0.id]?.unavailable == false }) { server in
+            Label("Can’t check background jobs or CI on \(server.name)", systemImage: "exclamationmark.triangle")
+                .font(.callout).foregroundStyle(AppColor.secondaryText).padding(.top, 6)
+        }
     }
 
     private struct ActivitySection: Identifiable {
@@ -288,17 +306,20 @@ struct WorkspaceActivityView: View {
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(row.chat.displayName).font(.body.weight(.medium))
+                    Text(row.chat.displayName).font(WorkspaceType.row)
                     Group {
                         if row.liveWorking { liveWorkingLine(row) } else { Text(row.detail) }
-                    }.font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                    }.font(.callout).foregroundStyle(AppColor.secondaryText).lineLimit(2)
                 }
                 Spacer()
                 if row.chat.isUnread && row.section != .unread {
                     Circle().fill(.tint).frame(width: 7, height: 7)
                 }
-                Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
-            }.padding(6).contentShape(Rectangle())
+                Image(systemName: "chevron.right").foregroundStyle(AppColor.secondaryText).accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(AppColor.panel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("\(row.chat.displayName), \(row.detail)")
             .accessibilityValue(row.chat.isUnread ? "Unread" : "")
             .modifier(ActivityRowAction(row: row))
@@ -364,14 +385,14 @@ struct WorkspaceActivityView: View {
                                 .accessibilityAddTraits(.isHeader)
                             Text("Choices, messages to send, approvals and failed checks across your bots")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppColor.secondaryText)
                         }
                         .lineLimit(1)
                     }
                     Spacer(minLength: 4)
                     HStack(spacing: 8) {
                         if let clearedSummary {
-                            Text(clearedSummary).font(.callout).foregroundStyle(.secondary).accessibilityIdentifier("workspace.attention.cleared")
+                            Text(clearedSummary).font(.callout).foregroundStyle(AppColor.secondaryText).accessibilityIdentifier("workspace.attention.cleared")
                         }
                         if lastClear != nil {
                             Button("Undo") { undoClear() }
@@ -401,7 +422,7 @@ struct WorkspaceActivityView: View {
                 Rectangle().fill(AppColor.separator).frame(height: 0.5)
             } else {
                 HStack {
-                    Text("Activity").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    Text("Activity").font(WorkspaceType.title).accessibilityAddTraits(.isHeader)
                     Spacer()
                     Button("Done") { close() }
                         .buttonStyle(.appleProminent)
@@ -411,29 +432,21 @@ struct WorkspaceActivityView: View {
                 .padding()
                 Divider()
             }
-            if let detail = coverage.detail {
-                Text(detail).font(.callout).padding(.horizontal).padding(.top, 6)
-            }
-            ForEach(inboxes.values.filter(\.unavailable).map(\.server).sorted { $0.id < $1.id }) { server in
-                Label("Can’t check approvals on \(server.name)", systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundStyle(.secondary).padding(.horizontal).padding(.top, 6)
-            }
-            ForEach(servers.filter { serverReadings[$0.id]?.unavailable == true && inboxes[$0.id]?.unavailable == false }) { server in
-                Label("Can’t check background jobs or CI on \(server.name)", systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundStyle(.secondary).padding(.horizontal).padding(.top, 6)
-            }
             Group {
                 if cleared && receipts.isEmpty && samples.isEmpty && confirmed.isEmpty {
-                    ContentUnavailableView(attentionOnly ? "No pending items" : "No chat activity", systemImage: AppCommand.activity.icon,
-                                           description: Text(attentionOnly ? "Requests, interrupted replies and failed checks appear here." : "Chats with pending work or unread messages appear here."))
+                    WorkspaceStatus(title: attentionOnly ? "No pending items" : "No chat activity",
+                                    symbol: AppCommand.activity.icon,
+                                    detail: attentionOnly ? "Requests, interrupted replies and failed checks appear here." : "Chats with pending work or unread messages appear here.")
+                        .padding().frame(maxWidth: 400)
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: attentionOnly ? 10 : 3) {
+                            coverageStatus
                             if cleared {
                                 Label("No pending items", systemImage: "checkmark.circle").padding(.vertical, 8)
                             }
                             if servers.contains(where: { !ciFailures(on: $0).isEmpty }) {
-                                Text("Failed pull request checks").font(.headline).accessibilityAddTraits(.isHeader).padding(.top, 10)
+                                Text("Failed pull request checks").font(WorkspaceType.heading).accessibilityAddTraits(.isHeader).padding(.top, 10)
                                 ForEach(servers) { server in
                                     ForEach(ciFailures(on: server)) { failure in
                                         WorkspaceCIFailureRow(server: server, failure: failure)
@@ -441,7 +454,7 @@ struct WorkspaceActivityView: View {
                                 }
                             }
                             if servers.contains(where: { !completions(on: $0).isEmpty }) {
-                                Text("Background job results").font(.headline).accessibilityAddTraits(.isHeader).padding(.top, 10)
+                                Text("Background job results").font(WorkspaceType.heading).accessibilityAddTraits(.isHeader).padding(.top, 10)
                                 ForEach(servers) { server in
                                     ForEach(completions(on: server)) { result in
                                         completionRow(result, on: server)
@@ -451,8 +464,8 @@ struct WorkspaceActivityView: View {
                             ForEach(sections) { section in
                                 if !attentionOnly {
                                     HStack {
-                                        Text(section.id.rawValue).font(.headline)
-                                        Text("\(section.rows.count)").foregroundStyle(.secondary).monospacedDigit()
+                                        Text(section.id.rawValue).font(WorkspaceType.heading)
+                                        Text("\(section.rows.count)").foregroundStyle(AppColor.secondaryText).monospacedDigit()
                                     }.accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
                                         .padding(.top, 10)
                                 }
@@ -504,7 +517,7 @@ struct WorkspaceActivityView: View {
                                                     if let reviewer = review.request.reviewer, let name = reviewer.botName,
                                                        reviewer.assessment != nil, reviewer.problem == nil {
                                                         Text("Reviewed by " + HerdrClient.Approval.visible(name))
-                                                            .font(.caption).foregroundStyle(.secondary)
+                                                            .font(.caption).foregroundStyle(AppColor.secondaryText)
                                                     }
                                                     Button("Inspect \(HerdrClient.Approval.visible(review.request.tool)) request") {
                                                         selectedReview = review
@@ -519,7 +532,7 @@ struct WorkspaceActivityView: View {
                                 HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: [])
                             }
                             if cleared && receipts.isEmpty && !samples.isEmpty {
-                                Text("Recent decisions").font(.headline).accessibilityAddTraits(.isHeader)
+                                Text("Recent decisions").font(WorkspaceType.heading).accessibilityAddTraits(.isHeader)
                             }
                             ForEach(samples) { bot in
                                 if let review = bot.sampleReview {
@@ -530,7 +543,7 @@ struct WorkspaceActivityView: View {
                             }
                             if !receipts.isEmpty {
                                 HStack {
-                                    Text("Recent decisions").font(.headline).accessibilityAddTraits(.isHeader)
+                                    Text("Recent decisions").font(WorkspaceType.heading).accessibilityAddTraits(.isHeader)
                                     Spacer()
                                     Button("Clear") { store.clearRecentInboxDecisions() }
                                         .buttonStyle(.appleSecondary)
@@ -619,7 +632,7 @@ private struct AttentionOpenCardView: View {
                 Text(verbatim: heading).font(.callout.weight(.semibold))
                 Text(card.label)
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppColor.secondaryText)
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .background(AppColor.raised, in: Capsule())
                 Spacer(minLength: 4)
@@ -760,9 +773,9 @@ private struct AttentionOpenCardView: View {
             store.open(card, in: row.chat)
         } label: {
             HStack {
-                Text(verbatim: card.title).font(.callout).foregroundStyle(.secondary).lineLimit(3).multilineTextAlignment(.leading)
+                Text(verbatim: card.title).font(.callout).foregroundStyle(AppColor.secondaryText).lineLimit(3).multilineTextAlignment(.leading)
                 Spacer()
-                Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
+                Image(systemName: "chevron.right").foregroundStyle(AppColor.secondaryText).accessibilityHidden(true)
             }.contentShape(Rectangle())
         }.buttonStyle(.plain)
     }

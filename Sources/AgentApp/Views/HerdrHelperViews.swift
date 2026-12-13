@@ -364,7 +364,7 @@ struct HerdrHelperAgentsCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Text("Helper agents").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                Text("Helper agents").font(WorkspaceType.row).foregroundStyle(tint.ink).accessibilityAddTraits(.isHeader)
                 if collapsed {
                     Text(Self.summary(helpers)).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(1)
                 }
@@ -374,7 +374,7 @@ struct HerdrHelperAgentsCard: View {
                 } label: {
                     Label(collapsed ? "Show" : "Hide", systemImage: collapsed ? "chevron.up" : "chevron.down")
                 }
-                .buttonStyle(.borderless).controlSize(.small)
+                .buttonStyle(.appleGhost).controlSize(.small)
                 .help(collapsed ? "Show helper agents" : "Hide helper agents")
                 .accessibilityIdentifier("chat.helperAgents.toggle")
             }
@@ -385,7 +385,14 @@ struct HerdrHelperAgentsCard: View {
                     rows
                 }
             }
-        }.chatCard(tint: tint).accessibilityElement(children: .contain).accessibilityIdentifier("chat.helperAgents")
+        }
+        .padding(.vertical, 6)
+        .overlay(alignment: .top) {
+            Rectangle().fill(AppColor.separator).frame(height: 0.5).allowsHitTesting(false)
+        }
+        .modifier(ReadingInset())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.helperAgents")
     }
 
     /// The folded card's one line: the helper and its state, or how many there are and how many work.
@@ -402,23 +409,25 @@ struct HerdrHelperAgentsCard: View {
                     HerdrHelperGlyph(helper: helper).font(.callout).frame(width: 16)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text(helper.name).font(.callout.weight(.semibold)).lineLimit(1).help(helper.name)
+                            Text(helper.name).font(WorkspaceType.detail.weight(.semibold)).lineLimit(1).help(helper.name)
                             if !helper.runLine.isEmpty {
-                                Text(helper.runLine).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(1)
+                                Text(helper.runLine).font(.callout).foregroundStyle(AppColor.secondaryText).lineLimit(1)
                             }
                         }
                         if let result = helper.resultPreview {
                             Text(result).font(.callout).lineLimit(2).accessibilityLabel("Result from \(helper.name): \(result)")
                         } else {
-                            Text(helper.statusLine).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(1)
+                            Text(helper.statusLine).font(.callout).foregroundStyle(AppColor.secondaryText).lineLimit(1)
                         }
                         if helper.resultPreview == nil, !helper.taskLine.isEmpty {
-                            Text(helper.taskLine).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(2).help(helper.taskLine)
+                            Text(helper.taskLine).font(.callout).foregroundStyle(AppColor.secondaryText).lineLimit(2).help(helper.taskLine)
                         }
                     }
                     Spacer(minLength: 4)
                     if helper.isLive {
                         Button("Terminal", systemImage: "terminal") { openTerminal(helper) }
+                            .labelStyle(.iconOnly)
+                            .help("Open terminal for \(helper.name)")
                             .accessibilityLabel("Open terminal for \(helper.name)").accessibilityIdentifier("chat.helper.terminal.\(helper.id)")
                     }
                     Button("Details") { openDetails(helper) }.accessibilityLabel("Details for \(helper.name)")
@@ -449,8 +458,9 @@ private struct HerdrHelpersSectionBody: View {
         if let list = store.herdrHelpers[bot.id], !list.helpers.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("\(bot.name)’s helper sessions").font(.headline); Spacer()
-                    Text(Self.count(list)).font(.caption).foregroundStyle(.secondary)
+                    Text("\(bot.name)’s helper sessions").font(WorkspaceType.heading).accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 4)
+                    Text(Self.count(list)).font(.callout).foregroundStyle(AppColor.secondaryText)
                 }
                 ForEach(list.helpers.filter { !$0.hasOpenTask }) { helper in
                     HerdrHelperCard(helper: helper, selected: store.isOpen(helper, of: bot)) { store.open(helper, of: bot) }
@@ -480,12 +490,12 @@ struct HerdrHelperCard: View {
                     HerdrHelperGlyph(helper: helper).font(.system(size: 13, weight: .semibold))
                     Text(helper.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(.primary).lineLimit(1)
                     Spacer(minLength: 4)
-                    Text(helper.statusLine).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(1)
+                    Text(helper.statusLine).font(.callout).foregroundStyle(AppColor.secondaryText).lineLimit(1)
                 }
                 if let task = helper.assignment, !task.isEmpty {
-                    Text(task).font(.callout).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                    Text(task).font(WorkspaceType.detail).foregroundStyle(AppColor.secondaryText).lineLimit(2).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 }
-                if !helper.runLine.isEmpty { Text(helper.runLine).font(.caption).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading) }
+                if !helper.runLine.isEmpty { Text(helper.runLine).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading) }
             }
             .inspectorCard(padding: 10, selected: selected).contentShape(RoundedRectangle(cornerRadius: AppleMetrics.corner, style: .continuous))
         }.buttonStyle(.plain).help("Helper \(helper.name): \(helper.statusLine). \(helper.assignment ?? "")")
@@ -546,6 +556,7 @@ struct HerdrHelperView: View {
                 if let closeOverviewDetails {
                     Button("Done", action: closeOverviewDetails)
                         .buttonStyle(.appleSecondary)
+                        .keyboardShortcut(.cancelAction)
                 } else {
                     ShowSidebarItem()
                     Button {
@@ -557,7 +568,7 @@ struct HerdrHelperView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text([shown?.name ?? "Helper", "Helper of " + back.delegatorName(for: bot)].joined(separator: " · "))
                         .font(.system(size: 14, weight: .semibold)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                    Text([stopped ? "Stopped" : unavailable ? "Status unavailable" : shown?.statusLine, groupName ?? store.helperGroupNames[selection.parent] ?? selection.groupRuntime].compactMap { $0 }.joined(separator: " · ")).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    Text([stopped ? "Stopped" : unavailable ? "Status unavailable" : shown?.statusLine, groupName ?? store.helperGroupNames[selection.parent] ?? selection.groupRuntime].compactMap { $0 }.joined(separator: " · ")).font(.callout).foregroundStyle(AppColor.secondaryText).lineLimit(1)
                 }
                 Spacer()
                 HStack(spacing: 8) {
@@ -698,7 +709,10 @@ struct HerdrHelperView: View {
                         Text(problem).font(.caption).foregroundStyle(AppColor.caution).textSelection(.enabled)
                         Button("Retry history") { readAttempt += 1 }
                     }
-                }.padding(.horizontal, 18).padding(.vertical, compactHeight ? 8 : 18).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, compactHeight ? 8 : 18)
+                .modifier(ReadingInset())
             }
             if pinActions {
                 CompactHelperFooter {
@@ -772,7 +786,7 @@ struct HerdrHelperView: View {
         }
     }
 
-    private func quiet(_ text: String) -> some View { Text(text).foregroundStyle(.secondary) }
+    private func quiet(_ text: String) -> some View { Text(text).font(WorkspaceType.detail).foregroundStyle(AppColor.secondaryText) }
 
     /// "Running a command" and its command line; the last unfinished step of a working helper is the one running now.
     private func step(_ call: HerdrClient.ToolCall, running: Bool) -> some View {
@@ -966,9 +980,9 @@ func helperPart<Content: View>(_ title: String, detail: String?, @ViewBuilder co
 func helperPart<Detail: View, Content: View>(_ title: String, @ViewBuilder detail: () -> Detail, @ViewBuilder content: () -> Content) -> some View {
     VStack(alignment: .leading, spacing: 0) {
         HStack(spacing: 8) {
-            Text(title).font(.callout.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            Text(title).font(WorkspaceType.row).accessibilityAddTraits(.isHeader)
             Spacer(minLength: 4)
-            detail().font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+            detail().font(.callout.monospaced()).foregroundStyle(AppColor.secondaryText).lineLimit(1)
         }.padding(.horizontal, 12).padding(.vertical, 8)
         Divider()
         VStack(alignment: .leading, spacing: 6) { content() }

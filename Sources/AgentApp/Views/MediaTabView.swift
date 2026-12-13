@@ -33,21 +33,24 @@ private struct MediaTabViewBody: View {
                 Button("Browse project notes…") { browsingNotes = true }
             }
             // P38: saved documents first; the chat's images, files and links below.
-            if !bot.isDemo { ArtifactLibraryView(bot: bot).padding(.bottom, 12); Text("In this chat").font(.headline) }
-            if items.isEmpty { Text("Images, files and links shared in this chat will appear here.").foregroundStyle(.secondary) }
+            if !bot.isDemo { ArtifactLibraryView(bot: bot).padding(.bottom, 12); Text("In this chat").font(WorkspaceType.heading).accessibilityAddTraits(.isHeader) }
+            if items.isEmpty {
+                WorkspaceStatus(title: "No shared media", symbol: "photo.on.rectangle",
+                                detail: "Images, files and links shared in this chat will appear here.")
+            }
             ForEach(items) { item in
                 HStack(spacing: 10) {
                     Button { store.jump(to: item) } label: {
                         HStack(spacing: 10) {
-                            thumbnail(item).frame(width: 40, height: 40).background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 7)).clipShape(RoundedRectangle(cornerRadius: 7))
+                            thumbnail(item).frame(width: 40, height: 40).background(AppColor.panel, in: RoundedRectangle(cornerRadius: 7)).clipShape(RoundedRectangle(cornerRadius: 7))
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(item.title).font(.caption.weight(.medium)).lineLimit(1)
-                                Text("\(item.kind.rawValue.capitalized) · \(item.date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: timeZone)))").font(.caption2).foregroundStyle(.secondary)
+                                Text(item.title).font(WorkspaceType.detail.weight(.medium)).lineLimit(1)
+                                Text("\(item.kind.rawValue.capitalized) · \(item.date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: timeZone)))").font(.callout).foregroundStyle(AppColor.secondaryText)
                             }
                             Spacer(minLength: 0)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain).help("Show in chat")
-                    if item.kind == .link, let link = item.url.flatMap(URL.init(string:)) { Button { ExternalLink.open(link) } label: { Image(systemName: "arrow.up.right.square") }.buttonStyle(.plain).foregroundStyle(.secondary).help(link.absoluteString) }
+                    if item.kind == .link, let link = item.url.flatMap(URL.init(string:)) { Button { ExternalLink.open(link) } label: { Image(systemName: "arrow.up.right.square") }.buttonStyle(.plain).foregroundStyle(AppColor.secondaryText).help(link.absoluteString) }
                 }.inspectorCard(padding: 8)
             }
         }
@@ -64,9 +67,9 @@ private struct MediaTabViewBody: View {
         } else if item.kind == .image, let url = item.url {
             RemoteOrDataImage(url: url, maxWidth: 40, maxHeight: 40)
         } else if item.kind == .video {
-            Image(systemName: "film").foregroundStyle(.secondary)
+            Image(systemName: "film").foregroundStyle(AppColor.secondaryText)
         } else {
-            Image(systemName: item.kind == .link ? "link" : item.kind == .image ? "photo" : item.attachment.map { DocumentKind(mimeType: $0.mimeType) != nil } == true ? "doc.richtext" : "doc").foregroundStyle(.secondary)
+            Image(systemName: item.kind == .link ? "link" : item.kind == .image ? "photo" : item.attachment.map { DocumentKind(mimeType: $0.mimeType) != nil } == true ? "doc.richtext" : "doc").foregroundStyle(AppColor.secondaryText)
         }
     }
 }

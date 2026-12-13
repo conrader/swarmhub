@@ -48,7 +48,7 @@ struct SettingsSimplePane: View {
                 }
                 concurrentReplies
                 DisclosureGroup("Recent errors") {
-                    if store.recentErrors.isEmpty { Text("No dismissed alerts.").foregroundStyle(.secondary) }
+                    if store.recentErrors.isEmpty { WorkspaceStatus(title: "No dismissed alerts.", symbol: "bell") }
                     ForEach(store.recentErrors) { entry in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
@@ -81,7 +81,9 @@ struct SettingsSimplePane: View {
                         .font(.caption)
                     }
                 }
-            }.padding(.horizontal, 32).padding(.vertical, 24).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(24)
+            .frame(maxWidth: ReadingMetrics.width, alignment: .leading)
         }
     }
 
@@ -130,7 +132,7 @@ struct SettingsSimplePane: View {
                     .frame(width: 56, height: 56).background(Circle().fill(.tint)).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     TextField(SimpleCopy.yourName, text: $accountName, prompt: Text(UserIdentity.fallback()))
-                        .textFieldStyle(.plain).font(.title2.bold()).padding(.vertical, 6).padding(.horizontal, 10).frame(maxWidth: 300)
+                        .textFieldStyle(.plain).font(WorkspaceType.title).padding(.vertical, 6).padding(.horizontal, 10).frame(maxWidth: 300)
                         .focused($focusedField, equals: .name)
                         .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         .editorOutline(focused: focusedField == .name, corner: 9).accessibilityLabel(SimpleCopy.yourName)
@@ -140,7 +142,7 @@ struct SettingsSimplePane: View {
             SettingBlock(title: AboutYouCopy.title, detail: AboutYouCopy.detail) {
                 TextEditor(text: Binding(get: { aboutYou }, set: { aboutYou = String($0.prefix(HerdrAboutYou.limit)) }))
                     .focused($focusedField, equals: .about)
-                    .font(.body).scrollContentBackground(.hidden).padding(8).frame(height: 96)
+                    .font(.system(size: ReadingMetrics.typeSize)).scrollContentBackground(.hidden).padding(8).frame(height: 96)
                     .editorOutline(focused: focusedField == .about, corner: 10)
                     .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous)).accessibilityLabel(AboutYouCopy.title)
                     .overlay(alignment: .topLeading) {
@@ -322,18 +324,22 @@ private struct ThemeTile: View {
                 .overlay { RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(selected ? AnyShapeStyle(TintShapeStyle()) : AnyShapeStyle(AppColor.outline), lineWidth: selected ? 3 : 1) }
                 // The chosen theme is ringed and ticked, like the wallpaper and appearance pickers of System Settings.
                 .overlay(alignment: .bottomTrailing) { if selected { ChosenMark(selected: true, size: 20).overlay(Circle().strokeBorder(AppColor.panel, lineWidth: 1.5)).offset(x: 6, y: 6) } }
-                Text(name).font(.system(size: 12, weight: selected ? .semibold : .regular)).foregroundStyle(selected ? .primary : .secondary)
+                Text(name).font(WorkspaceType.detail.weight(selected ? .semibold : .regular)).foregroundStyle(selected ? Color.primary : AppColor.secondaryText)
             }.contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel(name).accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
     }
 
     private struct MiniWindow: View {
         @Environment(\.colorScheme) private var scheme
+        private func swatch(_ pair: Palette.Pair) -> Color {
+            let rgb = Palette.rgb(pair, dark: scheme == .dark)
+            return Color(.sRGB, red: rgb.red, green: rgb.green, blue: rgb.blue)
+        }
+
         var body: some View {
             // The surfaces are resolved for the tile's own scheme, whatever the window around it is in.
-            let dark = scheme == .dark
-            let sidebar = Color(hex: dark ? "#181915" : "#F2F1E8") ?? .gray, chat = Color(hex: dark ? "#1E1F1B" : "#FDFCF8") ?? .gray
-            let raised = Color(hex: dark ? "#2E3029" : "#EFEDE3") ?? .gray, ink = Color(hex: dark ? "#F7F7F2" : "#262821") ?? .primary
+            let sidebar = swatch(Palette.sidebar), chat = swatch(Palette.chat)
+            let raised = swatch(Palette.selection), ink = swatch(Palette.graphite)
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(0..<3, id: \.self) { index in

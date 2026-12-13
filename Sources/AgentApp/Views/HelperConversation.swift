@@ -87,14 +87,14 @@ struct HelperChatGuidance: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
-            Text("You via " + botName).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Text(HerdrHelperView.assignment(message.content)).textSelection(.enabled)
+            Text("You via " + botName).font(.caption.weight(.semibold)).foregroundStyle(AppColor.secondaryText)
+            Text(HerdrHelperView.assignment(message.content)).font(.system(size: ReadingMetrics.typeSize)).textSelection(.enabled)
                 .padding(.horizontal, 14).padding(.vertical, 10)
-                .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 16))
+                .background(AppColor.adaptive(Palette.userBubble), in: RoundedRectangle(cornerRadius: 16))
             if message.metadata[TurnWaitCopy.key] == "waiting" {
-                Text("Queued in " + botName + "’s chat").font(.caption).foregroundStyle(.secondary)
+                Text("Queued in " + botName + "’s chat").font(.caption).foregroundStyle(AppColor.secondaryText)
             } else if let caption = SteerCopy.caption(message, botName: botName) {
-                Text(caption).font(.caption).foregroundStyle(.secondary)
+                Text(caption).font(.caption).foregroundStyle(AppColor.secondaryText)
             }
         }.frame(maxWidth: .infinity, alignment: .trailing)
     }
@@ -115,7 +115,7 @@ struct HelperChatSteps<Step, Row: View>: View {
             DisclosureGroup(isExpanded: $expanded) {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
-                    if steps.isEmpty { Text("No steps yet.").foregroundStyle(.secondary) }
+                    if steps.isEmpty { Text("No steps yet.").foregroundStyle(AppColor.secondaryText) }
                     if steps.count > 3 {
                         Button(showEarlier ? "Show latest 3" : "Show earlier steps (\(steps.count - 3))") {
                             showEarlier.toggle()
@@ -127,9 +127,9 @@ struct HelperChatSteps<Step, Row: View>: View {
                 }.padding(.horizontal, 8).padding(.vertical, compactHeight ? 4 : 8).frame(maxWidth: .infinity, alignment: .leading)
             } label: {
                 HStack {
-                    Text(title).font(.callout.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    Text(title).font(WorkspaceType.row).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 4)
-                    if let model { Text(verbatim: model).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1) }
+                    if let model { Text(verbatim: model).font(.callout.monospaced()).foregroundStyle(AppColor.secondaryText).lineLimit(1) }
                 }
             }.padding(.horizontal, 10).padding(.vertical, 7)
         }.background(AppColor.card, in: RoundedRectangle(cornerRadius: 7))
@@ -156,9 +156,9 @@ struct HelperChatTerminal: View {
             DisclosureGroup("Terminal output", isExpanded: $expanded) {
                 ScrollView(.horizontal) {
                     VStack(alignment: .leading, spacing: 3) {
-                        if let command, !command.isEmpty { Text(verbatim: "$ " + command).lineLimit(2).foregroundStyle(.secondary) }
+                        if let command, !command.isEmpty { Text(verbatim: "$ " + command).lineLimit(2).foregroundStyle(AppColor.secondaryText) }
                         if !excerpt.isEmpty { Text(verbatim: excerpt) }
-                    }.font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                    }.font(.system(size: ReadingMetrics.codeSize, design: .monospaced)).textSelection(.enabled)
                         .fixedSize(horizontal: true, vertical: true)
                 }.padding(.top, 3)
             }.font(.callout).padding(9)
@@ -181,7 +181,7 @@ struct HelperChatReply: View {
         let hasOutput = command?.isEmpty == false || !HelperChatTerminal.excerpt(output ?? "").isEmpty
         helperPart(title, detail: hasOutput ? "Terminal output below" : nil) {
             if let text, !text.isEmpty { NativeSessionReply(text: text, media: media) }
-            else { Text(placeholder).foregroundStyle(.secondary) }
+            else { Text(placeholder).foregroundStyle(AppColor.secondaryText) }
             if hasOutput { HelperChatTerminal(command: command, output: output ?? "") }
         }.accessibilityElement(children: .contain).accessibilityIdentifier("helper.chatReply")
     }

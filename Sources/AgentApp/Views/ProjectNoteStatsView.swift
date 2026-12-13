@@ -300,7 +300,7 @@ struct ProjectNoteStatsView: View {
             controlsBar
             if let error {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(error).foregroundStyle(.red).textSelection(.enabled)
+                    Text(error).foregroundStyle(AppColor.failure).textSelection(.enabled)
                     Button("Retry") { refreshNonce += 1 }
                 }
             } else if let stats {
@@ -318,7 +318,7 @@ struct ProjectNoteStatsView: View {
                     .padding(.vertical, 2)
                 }
             } else {
-                ProgressView("Loading Second Brain stats…")
+                WorkspaceStatus(title: "Loading Second Brain stats…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -354,7 +354,7 @@ struct ProjectNoteStatsView: View {
             if let stats {
                 Text("Updated \(formatShortTime(stats.generatedMs))")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppColor.secondaryText)
             }
             Button {
                 refreshNonce += 1
@@ -377,7 +377,7 @@ struct ProjectNoteStatsView: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text("Vector Coverage")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppColor.secondaryText)
                 Text(String(format: "%.1f%%", stats.bgeM3CoveragePct))
                     .font(.title2.weight(.semibold))
                     .monospacedDigit()
@@ -385,12 +385,12 @@ struct ProjectNoteStatsView: View {
                     .tint(stats.bgeM3CoveragePct >= 90 ? .green : (stats.bgeM3CoveragePct >= 50 ? .orange : .red))
                 Text("\(stats.embeddedChunks) chunks · \(stats.embedModel)")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppColor.secondaryText)
                     .lineLimit(1)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+            .background { InspectorSurface() }
 
             Button {
                 showDbstatTables.toggle()
@@ -399,23 +399,23 @@ struct ProjectNoteStatsView: View {
                     HStack {
                         Text("SQLite note_*")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppColor.secondaryText)
                         Spacer()
                         Image(systemName: showDbstatTables ? "chevron.up" : "chevron.down")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppColor.secondaryText)
                     }
                     Text(String(format: "%.2f MiB", stats.dbstatTotalMib))
                         .font(.title2.weight(.semibold))
                         .monospacedDigit()
                     Text(stats.dbstatAvailable ? "SQLite dbstat (\(stats.dbstatTables.count) tables)" : "Estimated size")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppColor.secondaryText)
                         .lineLimit(1)
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+                .background { InspectorSurface() }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -433,7 +433,7 @@ struct ProjectNoteStatsView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 5) {
                 Circle().fill(tint.opacity(0.8)).frame(width: 6, height: 6)
-                Text(title).font(.caption).foregroundStyle(.secondary)
+                Text(title).font(.caption).foregroundStyle(AppColor.secondaryText)
             }
             Text(value)
                 .font(.title3.weight(.semibold))
@@ -442,18 +442,18 @@ struct ProjectNoteStatsView: View {
                 .minimumScaleFactor(0.75)
             Text(subtitle)
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppColor.secondaryText)
                 .lineLimit(1)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+        .background { InspectorSurface() }
     }
 
     private func dbstatBreakdownCard(_ stats: ProjectNoteStats) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Storage breakdown by table")
-                .font(.subheadline.weight(.medium))
+                .font(WorkspaceType.heading).accessibilityAddTraits(.isHeader)
             let maxBytes = max(stats.dbstatTables.map(\.bytes).max() ?? 1, 1)
             ForEach(stats.dbstatTables) { item in
                 HStack(spacing: 8) {
@@ -471,20 +471,20 @@ struct ProjectNoteStatsView: View {
                     .frame(height: 12)
                     Text(String(format: "%.3f MiB", item.mib))
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppColor.secondaryText)
                         .frame(width: 78, alignment: .trailing)
                 }
             }
         }
         .padding(12)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+        .background { InspectorSurface() }
     }
 
     private func perBotCard(_ stats: ProjectNoteStats) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Per-bot read / write breakdown (\(stats.days)d)")
-                    .font(.subheadline.weight(.semibold))
+                    .font(WorkspaceType.heading).accessibilityAddTraits(.isHeader)
                 Spacer()
                 HStack(spacing: 10) {
                     legendDot("Writes", color: .orange)
@@ -492,13 +492,13 @@ struct ProjectNoteStatsView: View {
                     legendDot("Searches", color: .teal)
                 }
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppColor.secondaryText)
             }
 
             if stats.perBot.isEmpty {
                 Text("No recorded bot or operator activity in the last \(stats.days)d.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppColor.secondaryText)
                     .padding(.vertical, 6)
             } else {
                 let maxTotal = max(stats.perBot.map(\.totalWindow).max() ?? 1, 1)
@@ -536,12 +536,12 @@ struct ProjectNoteStatsView: View {
 
                             Text("\(bot.writesWindow)W · \(bot.readsWindow)R · \(bot.searchesWindow)S")
                                 .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppColor.secondaryText)
                                 .frame(width: 116, alignment: .trailing)
 
                             Text(formatRelativeTime(bot.lastSeenMs, nowMs: stats.generatedMs))
                                 .font(.caption2)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(AppColor.secondaryText)
                                 .frame(width: 56, alignment: .trailing)
                         }
                     }
@@ -549,7 +549,7 @@ struct ProjectNoteStatsView: View {
             }
         }
         .padding(12)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+        .background { InspectorSurface() }
     }
 
     private func legendDot(_ label: String, color: Color) -> some View {
@@ -563,17 +563,17 @@ struct ProjectNoteStatsView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Wikilink Hub & Cluster Graph")
-                    .font(.subheadline.weight(.semibold))
+                    .font(WorkspaceType.heading).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Text("\(stats.graph.nodes.count) nodes · \(stats.graph.edges.count) edges")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppColor.secondaryText)
             }
 
             if stats.graph.nodes.isEmpty {
                 Text("No wikilink connections yet. Add [[Note Title]] links between approved notes to explore hubs and clusters.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppColor.secondaryText)
                     .padding(.vertical, 8)
             } else {
                 WikilinkGraphInteractiveView(
@@ -588,7 +588,7 @@ struct ProjectNoteStatsView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Top Hubs")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppColor.secondaryText)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(stats.topHubs.prefix(12)) { hub in
@@ -601,7 +601,7 @@ struct ProjectNoteStatsView: View {
                                             .lineLimit(1)
                                         Text("↓\(hub.inboundLinks) ↑\(hub.outboundLinks)")
                                             .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(AppColor.secondaryText)
                                     }
                                     .font(.caption)
                                     .padding(.horizontal, 8)
@@ -619,18 +619,18 @@ struct ProjectNoteStatsView: View {
             }
         }
         .padding(12)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+        .background { InspectorSurface() }
     }
 
     private func insightsColumns(_ stats: ProjectNoteStats) -> some View {
-        HStack(alignment: .top, spacing: 12) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 12, alignment: .top)], spacing: 12) {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Top Read Notes (\(stats.days)d)")
-                    .font(.subheadline.weight(.semibold))
+                    .font(WorkspaceType.heading).accessibilityAddTraits(.isHeader)
                 if stats.topReadNotes.isEmpty {
                     Text("No note reads in this window.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppColor.secondaryText)
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(stats.topReadNotes.prefix(10)) { item in
@@ -649,7 +649,7 @@ struct ProjectNoteStatsView: View {
                                         .background(Color.blue.opacity(0.15), in: Capsule())
                                     Text(formatRelativeTime(item.lastReadMs, nowMs: stats.generatedMs))
                                         .font(.caption2)
-                                        .foregroundStyle(.tertiary)
+                                        .foregroundStyle(AppColor.secondaryText)
                                         .frame(width: 48, alignment: .trailing)
                                 }
                                 .contentShape(Rectangle())
@@ -661,15 +661,15 @@ struct ProjectNoteStatsView: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+            .background { InspectorSurface() }
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("Weak / Missed Queries (\(stats.days)d)")
-                    .font(.subheadline.weight(.semibold))
+                    .font(WorkspaceType.heading).accessibilityAddTraits(.isHeader)
                 if stats.weakQueries.isEmpty {
                     Text("No 0-hit or weak-confidence queries in this window.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppColor.secondaryText)
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(stats.weakQueries.prefix(10)) { q in
@@ -688,12 +688,12 @@ struct ProjectNoteStatsView: View {
                                     if let ms = q.latencyMs {
                                         Text("\(ms) ms")
                                             .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(AppColor.secondaryText)
                                     }
                                     Spacer()
                                     Text(formatRelativeTime(q.createdMs, nowMs: stats.generatedMs))
                                         .font(.caption2)
-                                        .foregroundStyle(.tertiary)
+                                        .foregroundStyle(AppColor.secondaryText)
                                 }
                             }
                         }
@@ -702,7 +702,7 @@ struct ProjectNoteStatsView: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+            .background { InspectorSurface() }
         }
     }
 
@@ -716,7 +716,7 @@ struct ProjectNoteStatsView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Activity Feed")
-                    .font(.subheadline.weight(.semibold))
+                    .font(WorkspaceType.heading).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Picker("Feed", selection: $feedFilter) {
                     Text("All").tag(FeedFilter.all)
@@ -730,7 +730,7 @@ struct ProjectNoteStatsView: View {
             if events.isEmpty {
                 Text("No matching events in this time window.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppColor.secondaryText)
                     .padding(.vertical, 6)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
@@ -757,7 +757,7 @@ struct ProjectNoteStatsView: View {
                             } else {
                                 Text("Browse / batch")
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(AppColor.secondaryText)
                             }
 
                             Spacer(minLength: 4)
@@ -765,7 +765,7 @@ struct ProjectNoteStatsView: View {
                             if let hits = ev.hitCount {
                                 Text("\(hits) hits")
                                     .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(AppColor.secondaryText)
                             }
                             if let conf = ev.confidence {
                                 badge(conf, color: confidenceColor(conf))
@@ -775,7 +775,7 @@ struct ProjectNoteStatsView: View {
                             }
                             Text(formatRelativeTime(ev.createdMs, nowMs: stats.generatedMs))
                                 .font(.caption2)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(AppColor.secondaryText)
                                 .frame(width: 50, alignment: .trailing)
                         }
                         .padding(.vertical, 2)
@@ -785,7 +785,7 @@ struct ProjectNoteStatsView: View {
             }
         }
         .padding(12)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+        .background { InspectorSurface() }
     }
 
     private func badge(_ text: String, color: Color) -> some View {
@@ -794,7 +794,7 @@ struct ProjectNoteStatsView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(color.opacity(0.16), in: Capsule())
-            .foregroundStyle(color == .secondary ? Color.primary : color)
+            .foregroundStyle(.primary)
     }
 
     private func eventLabel(_ raw: String) -> String {
@@ -1011,7 +1011,7 @@ private struct WikilinkGraphInteractiveView: View {
                                 ].compactMap { $0 }.joined(separator: " · ")
                             )
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppColor.secondaryText)
                         }
                         Spacer()
                         Button("Open note") {
@@ -1024,7 +1024,7 @@ private struct WikilinkGraphInteractiveView: View {
                             HStack(spacing: 5) {
                                 Text("Connected:")
                                     .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(AppColor.secondaryText)
                                 ForEach(connected.prefix(8)) { neighbor in
                                     Button(neighbor.title) {
                                         selectedNodeId = neighbor.id
@@ -1038,11 +1038,11 @@ private struct WikilinkGraphInteractiveView: View {
                     }
                 }
                 .padding(8)
-                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+                .background { InspectorSurface() }
             } else {
                 Text("Click any node to inspect links and open the note · Drag to pan.")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppColor.secondaryText)
             }
         }
     }

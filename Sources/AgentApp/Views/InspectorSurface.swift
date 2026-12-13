@@ -6,7 +6,7 @@ struct InspectorSurface: View {
     var selected = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         shape.fill(AppColor.raised)
             .overlay {
                 if selected { shape.fill(.tint.opacity(0.10)) }
@@ -15,7 +15,9 @@ struct InspectorSurface: View {
                 if contrast == .increased {
                     shape.strokeBorder(.primary, lineWidth: selected ? 2 : 1)
                 } else if selected {
-                    shape.strokeBorder(.tint.opacity(0.65), lineWidth: 1)
+                    shape.strokeBorder(AppColor.outline, lineWidth: 1.5)
+                } else {
+                    shape.strokeBorder(AppColor.separator, lineWidth: 0.5)
                 }
             }
             .accessibilityHidden(true)

@@ -59,16 +59,19 @@ struct ProjectNoteLibrary: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Project notes").font(.headline)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Second Brain").font(WorkspaceType.title).accessibilityAddTraits(.isHeader)
+                    Text("Project notes").font(WorkspaceType.detail).foregroundStyle(AppColor.secondaryText)
+                }
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Done") { dismiss() }.buttonStyle(.appleSecondary).keyboardShortcut(.cancelAction)
             }
             if let error {
-                Text(error).textSelection(.enabled)
+                Text(error).foregroundStyle(AppColor.failure).textSelection(.enabled)
                 Button("Retry") { retry += 1 }
             } else if let projects {
                 if projects.isEmpty {
-                    Text("No projects available.").foregroundStyle(.secondary)
+                    WorkspaceStatus(title: "No projects available.", symbol: "folder")
                 } else {
                     Picker("Project", selection: $project) {
                         ForEach(projects) { Text($0.name).tag(Optional($0.id)) }
@@ -77,10 +80,11 @@ struct ProjectNoteLibrary: View {
                         ProjectNoteList(server: server, project: project).id(project)
                     }
                 }
-            } else { ProgressView("Loading projects…") }
+            } else { WorkspaceStatus(title: "Loading projects…") }
             Spacer(minLength: 0)
         }
         .padding().frame(minWidth: 620, idealWidth: 820, minHeight: 460, idealHeight: 620)
+        .background(AppColor.panel)
         .task(id: retry) {
             error = nil
             do {
@@ -158,23 +162,30 @@ private struct ProjectNoteList: View {
                         .onCommand(Selector(("performTextFinderAction:"))) { searchFocused = true }
                 }
                 if let problem {
-                    Text(problem).textSelection(.enabled)
+                    Text(problem).foregroundStyle(AppColor.failure).textSelection(.enabled)
                     Button("Retry") { retry += 1 }
                 } else if let rows {
                     if rows.isEmpty {
-                        Text(emptyMessage).foregroundStyle(.secondary)
+                        WorkspaceStatus(title: emptyMessage, symbol: section == .notes ? "doc.text.magnifyingglass" : "tray")
                     } else {
                         List(rows) { row in
                             Button { selected = row } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(row.title).font(.headline)
-                                    Text(row.caption).font(.caption).foregroundStyle(.secondary)
-                                    if let snippet = row.snippet { Text(snippet).lineLimit(2) }
-                                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(row.title).font(WorkspaceType.heading)
+                                    Text(row.caption).font(.callout).foregroundStyle(AppColor.secondaryText)
+                                    if let snippet = row.snippet { Text(snippet).font(WorkspaceType.detail).lineLimit(2) }
+                                }
+                                .multilineTextAlignment(.leading)
+                                .padding(.vertical, 6)
+                                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                             }.buttonStyle(.plain)
+                            .listRowBackground(AppColor.raised)
                         }
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+                        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10))
                     }
-                } else { ProgressView("Loading…") }
+                } else { WorkspaceStatus(title: "Loading…") }
             }
         }
         .task(id: "\(retry)/\(searchPath ?? "stats")") {
@@ -217,12 +228,12 @@ private struct ProjectNoteReader: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(row.title).font(.headline)
+                Text(row.title).font(WorkspaceType.title).accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Done") { dismiss() }.buttonStyle(.appleSecondary).keyboardShortcut(.cancelAction)
             }
             if let error {
-                Text(error).textSelection(.enabled)
+                Text(error).foregroundStyle(AppColor.failure).textSelection(.enabled)
                 Button("Reload") { retry += 1 }
             } else if let summary = content?.reviewSummary {
                 Text(summary).textSelection(.enabled)
@@ -232,8 +243,12 @@ private struct ProjectNoteReader: View {
                     Text("Note #\(note) · Revision \(revision)").font(.caption)
                 }
                 ScrollView {
-                    Text(verbatim: body).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(verbatim: body)
+                        .font(.system(size: ReadingMetrics.typeSize)).lineSpacing(3)
+                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        .modifier(ReadingInset()).padding(.vertical, 14)
                 }
+                .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10))
                 Text("Source: \(source)").textSelection(.enabled)
                 if let provenance = content.provenance {
                     DisclosureGroup("Source record details") {
@@ -248,9 +263,10 @@ private struct ProjectNoteReader: View {
                         Button("Decline proposal") { decide(false) }
                     }.disabled(deciding)
                 }
-            } else { ProgressView("Opening…") }
+            } else { WorkspaceStatus(title: "Opening…") }
         }
         .padding().frame(minWidth: 460, idealWidth: 620, minHeight: 320, idealHeight: 460)
+        .background(AppColor.panel)
         .task(id: retry) {
             error = nil
             content = nil

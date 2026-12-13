@@ -10,12 +10,19 @@ struct SettingsView: View {
     var body: some View {
         Group {
             if store.isSetupPreview {
-                Text(SimpleCopy.previewOff).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                WorkspaceStatus(title: SimpleCopy.previewOff, symbol: "gearshape").padding().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 NavigationSplitView {
                     List(SettingsLayout.Pane.allCases, selection: $pane) { item in
-                        Label { Text(item.rawValue) } icon: { SymbolTile(symbol: item.icon, colour: item.colour, size: 22) }.padding(.vertical, 3).tag(item)
-                    }.navigationSplitViewColumnWidth(180)
+                        Label(item.rawValue, systemImage: item.icon)
+                            .font(WorkspaceType.detail.weight(pane == item ? .semibold : .regular))
+                            .padding(.vertical, 5)
+                            .tag(item)
+                    }
+                    .listStyle(.sidebar)
+                    .scrollContentBackground(.hidden)
+                    .background(AppColor.sidebar)
+                    .navigationSplitViewColumnWidth(180)
                 } detail: {
                     // General, Servers and Software Update lay their own groups out; About is a grouped form.
                     Group {
@@ -25,8 +32,7 @@ struct SettingsView: View {
                             ScrollViewReader { proxy in
                                 ScrollView {
                                     SettingsAccountPane(serverAIsRequest: $serverAIsRequest)
-                                        .padding(.horizontal, 28).padding(.vertical, 22)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(24).frame(maxWidth: ReadingMetrics.width, alignment: .leading)
                                         .id(SettingsLayout.Pane.servers)
                                 }
                                 .onChange(of: serverAIsRequest, initial: true) { _, request in
@@ -39,19 +45,21 @@ struct SettingsView: View {
                                 HerdrFleetNotesSection(server: server)
                                     // A changed endpoint may keep the same server ID. Clear the editor in that case too.
                                     .id(server)
-                                    .padding(.horizontal, 28).padding(.vertical, 22)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(24).frame(maxWidth: ReadingMetrics.width, alignment: .leading)
                             }
                         case .vault: HerdrVaultSettings()
-                        case .updates: ScrollView { SoftwareUpdatePane().padding(.horizontal, 28).padding(.vertical, 22).frame(maxWidth: .infinity, alignment: .leading) }
+                        case .updates: ScrollView { SoftwareUpdatePane().padding(24).frame(maxWidth: ReadingMetrics.width, alignment: .leading) }
                         case .whatsNew: WhatsNewPane()
                         case .about: Form { Section { UpdateCheckRow() }; SettingsAboutPane() }.formStyle(.grouped)
                         }
-                    }.navigationTitle(pane.rawValue)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(AppColor.panel)
+                    .navigationTitle(pane.rawValue)
                 }
             }
         }
-        .frame(width: 760, height: 560).background(AppColor.panel).tint(AppTheme.accentColor(for: accent))
+        .frame(minWidth: 760, idealWidth: 760, minHeight: 420, idealHeight: 560).background(AppColor.panel).tint(AppTheme.accentColor(for: accent))
         .onChange(of: store.settingsDestination, initial: true) { showRequestedDestination() }
     }
     private func showRequestedDestination() {

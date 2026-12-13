@@ -44,7 +44,7 @@ private struct HerdrActiveHelpersSectionBody: View {
         let overview = HerdrActiveHelpersSection.scopedOverview(store.herdrHelperOverview, for: bot, on: server)
         if overview.hasBots {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Active helpers").font(.headline).accessibilityAddTraits(.isHeader)
+                Text("Active helpers").font(WorkspaceType.heading).accessibilityAddTraits(.isHeader)
                     .help(bot.map { "Active SwarmHub helper sessions for \($0.name)." }
                           ?? "Active SwarmHub helper sessions for your bots.")
                 ForEach(overview.rows) { row in
@@ -53,7 +53,7 @@ private struct HerdrActiveHelpersSectionBody: View {
                 ForEach(overview.nativeRows) { row in
                     VStack(alignment: .leading, spacing: 3) {
                         Text([bot == nil ? row.bot.name : nil, row.groupName, row.target.title].compactMap { $0 }.joined(separator: " · "))
-                            .font(.callout.weight(.medium)).foregroundStyle(.primary)
+                            .font(WorkspaceType.row).foregroundStyle(.primary)
                         Text(row.target.detail)
                         Button("Preview output", systemImage: "terminal") {
                             store.previewInInspector(.init(server: row.server, target: row.target), fallbackBot: row.bot)
@@ -62,16 +62,16 @@ private struct HerdrActiveHelpersSectionBody: View {
                     }.inspectorCard(padding: 8)
                 }
                 if overview.confirmedEmpty {
-                    Text(overview.disconnected.isEmpty ? "No active helpers." : "No active helpers on connected workspaces.")
+                    WorkspaceStatus(title: overview.disconnected.isEmpty ? "No active helpers." : "No active helpers on connected workspaces.", symbol: "person.2")
                 }
                 ForEach(overview.unattributed, id: \.server.id) { item in
                     Text("Live helpers in other sessions on \(item.server.name): \(item.count)")
                 }
                 ForEach(overview.disconnected) { server in Text("\(server.name) is disconnected.") }
-                ForEach(overview.checking) { server in Text("Checking \(server.name)…") }
+                ForEach(overview.checking) { server in WorkspaceStatus(title: "Checking \(server.name)…") }
                 ForEach(overview.unavailable) { server in Text("Couldn’t read all helper activity on \(server.name).") }
             }
-            .font(.callout).foregroundStyle(AppColor.secondaryText)
+            .font(WorkspaceType.detail).foregroundStyle(AppColor.secondaryText)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityIdentifier("overview.activeHelpers")
             .sheet(item: $details) { row in
@@ -109,9 +109,9 @@ private struct ActiveHelperRowBody: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
                 HerdrHelperGlyph(helper: helper)
-                Text([omitBotName ? nil : bot.name, groupName, helper.name].compactMap { $0 }.joined(separator: " · ")).font(.callout.weight(.medium)).foregroundStyle(.primary)
+                Text([omitBotName ? nil : bot.name, groupName, helper.name].compactMap { $0 }.joined(separator: " · ")).font(WorkspaceType.row).foregroundStyle(.primary)
                 Spacer(minLength: 4)
-                Button("Details", action: openDetails).buttonStyle(.link)
+                Button("Details", action: openDetails).buttonStyle(.appleSecondary).controlSize(.small)
                     .accessibilityLabel("Details for \(helper.name), helper of \(bot.name)\(groupName.map { " in " + $0 } ?? "")")
             }
             Text(helper.statusLine)

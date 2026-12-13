@@ -93,13 +93,13 @@ struct PooledInfoPanel: View {
                     HerdrHelperModelSection(bot: bot, server: server, templates: [], approvalsOnly: true)
                 }
                 Divider()
-                Text("Pending approvals").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text("Pending approvals").font(WorkspaceType.heading).accessibilityAddTraits(.isHeader)
                 if inboxes[server.id]?.unavailable == true {
                     Text("Can’t check approvals on " + server.name).foregroundStyle(.secondary)
                 } else if inboxes[server.id] == nil {
-                    ProgressView("Checking approvals…").controlSize(.small)
+                    WorkspaceStatus(title: "Checking approvals…")
                 } else if store.approvals(for: bot, in: nil, inboxes: inboxes).isEmpty && store.herdrPrompts[bot.id] == nil {
-                    Text("No pending requests").foregroundStyle(.secondary)
+                    WorkspaceStatus(title: "No pending requests", symbol: "checkmark.shield")
                 }
                 HerdrChatApprovals(bot: bot, server: server).id(server.id)
                 if !bot.documentReadOnly {
@@ -135,12 +135,12 @@ struct PooledInfoPanel: View {
             BotAvatar(bot: bot, size: 36, motion: .focus, isWorking: store.isWorking(bot), probe: "overview", facing: .left,
                       isBrowserBot: store.isBrowserBot(bot), mainBotLabel: store.herdrMainBotLabel(bot))
             VStack(alignment: .leading, spacing: 2) {
-                Text(bot.name).font(.headline)
+                Text(bot.name).font(WorkspaceType.heading).lineLimit(2).help(bot.name).accessibilityAddTraits(.isHeader)
                 if !Bot.isHiddenTitle(bot.title) {
-                    Text(bot.title).font(.callout).foregroundStyle(.secondary)
+                    Text(bot.title).font(WorkspaceType.detail).foregroundStyle(AppColor.secondaryText).lineLimit(2).help(bot.title)
                 }
                 if !bot.botDescription.isEmpty {
-                    Text(verbatim: bot.botDescription).font(.caption).foregroundStyle(.secondary).lineLimit(3).help(bot.botDescription)
+                    Text(verbatim: bot.botDescription).font(.callout).foregroundStyle(AppColor.secondaryText).lineLimit(3).help(bot.botDescription)
                 }
             }
             Spacer(minLength: 4)
