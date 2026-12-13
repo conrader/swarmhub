@@ -2462,12 +2462,17 @@ fn publish_reply_with_links(
         }
         // Salvage writes directly to the journal. Record positive evidence
         // for finish_state only when a final reply wins the launch race.
-        db.execute(
-            "INSERT OR IGNORE INTO review_reply_receipts(launch,reply_id)
-             SELECT j.id,?2 FROM journal j JOIN helpers h ON h.launch=j.id
+        let pending_review: Option<i64> = db.query_row(
+            "SELECT j.id FROM journal j JOIN helpers h ON h.launch=j.id
              WHERE j.launch_key=?1 AND j.state='pending' AND h.is_review=1",
-            params![launch_key, reply_id],
-        )?;
+            [launch_key], |r| r.get(0),
+        ).optional()?;
+        if let Some(launch) = pending_review {
+            db.execute(
+                "INSERT OR IGNORE INTO review_reply_receipts(launch,reply_id) VALUES(?1,?2)",
+                params![launch, reply_id],
+            )?;
+        }
         db.execute(
             "UPDATE journal SET state='sent' WHERE launch_key=?1 AND state='unconfirmed'
              AND address IS NOT NULL AND EXISTS (SELECT 1 FROM helpers WHERE launch=journal.id AND is_review=1)
