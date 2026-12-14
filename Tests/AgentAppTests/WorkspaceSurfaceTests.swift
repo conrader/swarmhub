@@ -42,6 +42,23 @@ import Testing
         }
     }
 
+    @Test func coverageWarningSitsAboveScrollingActivity() async throws {
+        let fixture = ServerFixture { _ in (404, [:]) }
+        fixture.store.launchWorkEnabled = false
+        let view = WorkspaceActivityView(attentionOnly: true)
+            .environment(\.workspaceCoverage, .unavailable)
+            .frame(width: 760, height: 360)
+        try await withAccessibleBlock(view, fixture: fixture, size: .init(width: 760, height: 360)) { host in
+            host.layoutSubtreeIfNeeded()
+            let scroll = try #require(element("workspace.activity.scroll", in: host))
+            let warning = try #require(element("workspace.coverage.warning", in: host))
+            #expect(element("workspace.coverage.warning", in: scroll) == nil)
+            let frame = try #require(warning.accessibilityFrame?())
+            let viewport = try #require(scroll.accessibilityFrame?())
+            #expect(!frame.isEmpty && frame.minY >= viewport.maxY)
+        }
+    }
+
     @Test func narrowStatusWrapsInsteadOfClipping() {
         _ = NSApplication.shared
         let status = WorkspaceStatus(title: "No active helpers on connected workspaces.", symbol: "person.2",

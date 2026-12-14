@@ -1,19 +1,20 @@
 import AppKit
 import SwiftUI
 import Testing
+import Vision
 @testable import AgentApp
+
+private let snapshotDirectory = ProcessInfo.processInfo.environment["SWARMHUB_SURFACE_PNG_DIR"] ?? ""
 
 /// Run this same file on each revision with separate SWARMHUB_SURFACE_PNG_DIR directories.
 /// Render only the fixture views, never the active app or a desktop capture.
-@MainActor @Test func workspaceSurfaceSnapshots() async throws {
-    guard let path = ProcessInfo.processInfo.environment["SWARMHUB_SURFACE_PNG_DIR"], !path.isEmpty else { return }
-    let folder = URL(fileURLWithPath: path, isDirectory: true)
+@MainActor @Test(.enabled(if: !snapshotDirectory.isEmpty, "Set SWARMHUB_SURFACE_PNG_DIR to render snapshots"))
+func workspaceSurfaceSnapshots() async throws {
+    let folder = URL(fileURLWithPath: snapshotDirectory, isDirectory: true)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     for scheme in [ColorScheme.light, .dark] {
         let fixture = ServerFixture { request in
             switch request.url?.path {
-            case "/api/bots/fleet-notes":
-                return (200, ["notes": [["key": "garden", "text": "Label the seedlings.", "author": "person", "updated_ms": 42]]])
             case "/api/library/note-projects": return (200, [["id": 7, "name": "Community garden"]])
             case "/api/projects/7/notes":
                 return (200, [["note": 1, "revision": 2, "title": "Spring planting", "snippet": "Start with peas and spinach."]])
@@ -41,32 +42,45 @@ import Testing
         store.bots = [bot]
         store.infoTab = .overview
 
-        func capture(_ name: String, _ view: some View, _ width: CGFloat, _ height: CGFloat) async throws {
+        @discardableResult
+        func capture(_ name: String, _ view: some View, _ width: CGFloat, _ height: CGFloat, store: AppStore) async throws -> Data {
             let root = view.environmentObject(store).defaultAppStorage(store.defaults).background(AppColor.chat)
             let data = try #require(await SnapshotRenderer.png(root, size: NSSize(width: width, height: height), scheme: scheme))
             try data.write(to: folder.appending(path: name + (scheme == .dark ? "-dark.png" : "-light.png")), options: .atomic)
+            return data
         }
 
-        try await capture("inspector", InfoPanel(bot: bot), 256, 560)
-        try await capture("activity", WorkspaceActivityView(), 440, 420)
+        try await capture("inspector", InfoPanel(bot: bot), 256, 560, store: store)
+        try await capture("activity", WorkspaceActivityView(), 440, 420, store: store)
         let helpers = ["Scout", "Writer", "Planner", "Editor"].enumerated().map { index, name in
             HerdrClient.Helper(address: "sample-\(index)", createdMs: 1, name: name,
                                task: "Collect the seed list", state: "live", status: .init(state: "working"))
         }
         let drawer = HerdrHelperAgentsCard(helpers: helpers, tint: .app, openTerminal: { _ in }, openDetails: { _ in })
-        try await capture("helpers", drawer.frame(width: 350, height: 220), 350, 220)
-        store.settingsDestination = .pane(.fleetNotes)
-        try await capture("settings", SettingsView(), 760, 560)
-        try await capture("notes", ProjectNoteLibrary(server: fixture.server), 620, 460)
+        try await capture("helpers", drawer.frame(width: 350, height: 220), 350, 220, store: store)
+        // Only Settings needs launch work, using the fixture's isolated mock session.
+        let settings = ServerFixture { request in
+            guard request.url?.path == "/api/bots/fleet-notes" else { return (404, [:]) }
+            return (200, ["notes": [["key": "garden", "text": "Label the seedlings.", "author": "person", "updated_ms": 42]]])
+        }
+        settings.store.settingsDestination = .pane(.fleetNotes)
+        let png = try await capture("settings", SettingsView(), 760, 560, store: settings.store)
+        let recognition = VNRecognizeTextRequest()
+        recognition.recognitionLanguages = ["en-US"]
+        try VNImageRequestHandler(data: png).perform([recognition])
+        let text = recognition.results?.compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ") ?? ""
+        #expect(text.contains("Label the seedlings"))
+        #expect(!text.contains("Loading fleet notes"))
+        try await capture("notes", ProjectNoteLibrary(server: fixture.server), 620, 460, store: store)
         let stats = ProjectNoteStatsView(server: fixture.server, project: 7) { _, _ in }
-        try await capture("stats", stats.padding().background(AppColor.panel), 820, 620)
+        try await capture("stats", stats.padding().background(AppColor.panel), 820, 620, store: store)
         for loading in [false, true] {
             let state = ServerFixture { _ in
                 if loading { return (200, MockHTTPProtocol.PendingResponse()) }
                 return (200, [])
             }
-            let notes = ProjectNoteLibrary(server: state.server).environmentObject(state.store)
-            try await capture(loading ? "loading" : "empty", notes, 620, 460)
+            let notes = ProjectNoteLibrary(server: state.server)
+            try await capture(loading ? "loading" : "empty", notes, 620, 460, store: state.store)
         }
     }
 }

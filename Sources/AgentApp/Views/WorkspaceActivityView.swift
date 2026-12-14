@@ -267,12 +267,8 @@ struct WorkspaceActivityView: View {
     }
 
     @ViewBuilder private var coverageStatus: some View {
-        if let detail = coverage.detail {
-            if coverage == .checking {
-                WorkspaceStatus(title: detail)
-            } else {
-                Text(detail).font(WorkspaceType.detail).foregroundStyle(AppColor.secondaryText).padding(.top, 6)
-            }
+        if coverage == .checking, let detail = coverage.detail {
+            WorkspaceStatus(title: detail)
         }
         ForEach(inboxes.values.filter(\.unavailable).map(\.server).sorted { $0.id < $1.id }) { server in
             Label("Can’t check approvals on \(server.name)", systemImage: "exclamationmark.triangle")
@@ -432,6 +428,14 @@ struct WorkspaceActivityView: View {
                 .padding()
                 Divider()
             }
+            if coverage != .checking, let detail = coverage.detail {
+                Label(detail, systemImage: "exclamationmark.triangle")
+                    .font(WorkspaceType.detail)
+                    .foregroundStyle(AppColor.secondaryText)
+                    .padding(.horizontal)
+                    .padding(.vertical, 6)
+                    .accessibilityIdentifier("workspace.coverage.warning")
+            }
             Group {
                 if cleared && receipts.isEmpty && samples.isEmpty && confirmed.isEmpty {
                     WorkspaceStatus(title: attentionOnly ? "No pending items" : "No chat activity",
@@ -553,6 +557,7 @@ struct WorkspaceActivityView: View {
                             }
                         }.padding(.horizontal).padding(.bottom)
                     }
+                    .accessibilityIdentifier("workspace.activity.scroll")
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }.frame(width: attentionOnly ? nil : 440, height: attentionOnly ? nil : 420)
