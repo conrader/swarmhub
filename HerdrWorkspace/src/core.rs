@@ -871,7 +871,7 @@ impl Core {
             return Err(Failure::Uncertain);
         }
         // A direct program has no Core template body or first message. Wait
-        // for its own idle report, then submit once with the idle condition.
+        // for its own idle report and guard submission with the idle condition.
         if let Some((_program, task)) = astra {
             if !terminal.managed() || terminal.launch_key() != Some(env.key)
                 || terminal.template.as_deref() != Some(template.as_str())
@@ -901,11 +901,32 @@ impl Core {
         }
     }
 
-    // Once Core has created the terminal, every outcome belongs to that
-    // launch. Only status reads are safe to repeat. A lost send response
-    // stays unconfirmed until a reply proves delivery.
+    // A direct Codex launch can report idle before its composer has settled.
+    // Only the untouched welcome screen on the same initial turn allows a retry.
+    // A warning in the footer is normal and does not require confirmation.
+    async fn review_at_welcome(&self, original: &Terminal) -> bool {
+        sleep(Duration::from_secs(1)).await;
+        let Ok(screen) = self.read_screen(original).await else {
+            return false;
+        };
+        if !screen.is_complete() || !codex_welcome(&screen.text) {
+            return false;
+        }
+        // Check identity and turn again after reading the screen. Core checks
+        // idle once more at the write boundary, including during a draft wait.
+        self.agent(&original.address, original.created_ms).await.is_ok_and(|current| {
+            current.require_live().is_ok()
+                && current.launch_key() == original.launch_key()
+                && current.template == original.template
+                && current.first_message.is_none()
+                && current.turn() == 0
+                && current.status.is_some_and(|s| s.app == "codex" && s.state == "idle")
+        })
+    }
+
     async fn deliver_review(&self, terminal: &mut Terminal, task: &str) {
         let until = Instant::now() + Duration::from_secs(75);
+        let mut settled = false;
         let mut failures = 0;
         let reason = loop {
             if terminal.first_message.is_some() {
@@ -914,8 +935,32 @@ impl Core {
             if terminal.require_live().is_err() {
                 break "The review process exited before delivery.";
             }
-            if terminal.retry_state().is_some() {
-                terminal.first_message = match self.send_terminal(terminal, task, Some("idle")).await {
+            // The first idle report can precede Codex finishing startup.
+            // Recheck the launch after a short settling interval before typing.
+            let codex_idle = terminal.status.as_ref().is_some_and(|s| s.app == "codex" && s.state == "idle");
+            if terminal.retry_state().is_some() && (!codex_idle || settled) {
+                let mut result = self.send_terminal(terminal, task, Some("idle")).await;
+                // A disconnected RPC may still be in flight. Never replay a
+                // lost receipt or type through a blocked/auth dialog.
+                let retry = match &result {
+                    Ok(sent) => sent.delivery.started == Some(false) && sent.turn.unwrap_or(0) == 0,
+                    Err(Failure::Rejected(kind, _)) => matches!(
+                        kind.as_str(), "cancelled" | "unavailable" | "status_mismatch"
+                    ),
+                    _ => false,
+                };
+                if retry && terminal.turn() == 0 && terminal.launch_key().is_some()
+                    && terminal.status.as_ref().is_some_and(|s| s.app == "codex")
+                    && self.review_at_welcome(terminal).await
+                {
+                    result = self.send_terminal(terminal, task, Some("idle")).await;
+                    if result.is_err() {
+                        // A refused retry cannot settle the original attempt.
+                        return;
+                    }
+                }
+                terminal.first_message = match result {
+                    Ok(sent) if sent.delivery.started == Some(false) => None,
                     Ok(_) => Some(FirstMessage { sent: true, reason: None }),
                     Err(error) => match crate::delivery_failure(&error) {
                         (crate::history::State::NotSent, detail) => Some(FirstMessage {
@@ -937,10 +982,11 @@ impl Core {
             if Instant::now() >= until {
                 break "The review terminal did not become ready.";
             }
-            sleep(Duration::from_millis(150)).await;
+            sleep(Duration::from_millis(if codex_idle { 600 } else { 150 })).await;
             match self.agent(&terminal.address, terminal.created_ms).await {
                 Ok(current) if current.launch_key() == terminal.launch_key()
                     && current.template == terminal.template => {
+                    settled = codex_idle && current.turn() == terminal.turn();
                     *terminal = current;
                     failures = 0;
                 }
@@ -1551,6 +1597,26 @@ pub(crate) fn is_background_task_banner(line: &str) -> bool {
         .any(|word| matches!(word, "running" | "background"))
 }
 
+fn codex_welcome(screen: &str) -> bool {
+    let mut lines = screen.lines().map(str::trim).filter(|line| !line.is_empty());
+    if !lines.next().is_some_and(|line| line.starts_with(">_ OpenAI Codex")) {
+        return false;
+    }
+    // Require the last onboarding command immediately before the blank
+    // composer. A chat history, pasted input, or dialog must fail closed.
+    let mut previous = "";
+    for line in lines.by_ref() {
+        if line == "› Ask Codex to do anything" && previous.starts_with("/review ") {
+            let footer: Vec<_> = lines.collect();
+            return matches!(footer.as_slice(), [model, .., shortcuts]
+                if model.starts_with("GPT-") && shortcuts.contains("? for shortcuts")
+                    && footer.len() <= 3 && !footer.iter().any(|line| line.contains('›')));
+        }
+        previous = line;
+    }
+    false
+}
+
 pub(crate) fn is_composer_footer(line: &str) -> bool {
     if line.starts_with(['>', '❯', '$']) {
         return false;
@@ -1984,6 +2050,84 @@ mod tests {
                 assert!(core.escape_antigravity(&other).await.is_err());
             }).await;
             assert_eq!(server.await.unwrap(), expected_keys);
+        }
+    }
+
+    const CODEX_WELCOME: &str = "
+  >_ OpenAI Codex (v0.177.3)
+     ~/.local/state/swarmhub-herdr/reviews/review-1234
+  To get started, describe a task or try one of these commands:
+  /review - review any changes and find issues
+
+› Ask Codex to do anything
+
+  GPT-6.3-Astra default · /Users/example/.local/state/swarmhub-herdr/reviews/review-
+  1234
+  ← for agents · ? for shortcuts                 ⚠ 1 warning · f2 to view";
+
+    #[tokio::test(start_paused = true)]
+    async fn review_retries_only_an_untouched_codex_welcome_once() {
+        for (mode, expected) in [
+            ("cancelled", 2), ("no-start", 2), ("twice", 2), ("lost", 1),
+            ("changed", 1), ("working", 1), ("advanced", 1), ("draft", 1),
+            ("dialog", 1), ("partial", 1),
+        ] {
+            let mut initial = terminal("idle", 0);
+            initial["template"] = json!("codex");
+            initial["labels"][LAUNCH_LABEL] = json!("review-key");
+            initial["status"]["app"] = json!("codex");
+            let mut agent: Terminal = serde_json::from_value(initial.clone()).unwrap();
+            let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+            let server = tokio::spawn(async move {
+                let mut sends = 0;
+                while let Some(stream) = connections.recv().await {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let call: Value = serde_json::from_str(&line).unwrap();
+                    let mut reply = json!({"jsonrpc":"2.0","id":1});
+                    match call["method"].as_str().unwrap() {
+                        "terminal.send" => {
+                            sends += 1;
+                            assert!(sends <= expected);
+                            assert_eq!(call["params"], json!({"terminal":"t7","if":"idle","text":PROMPT}));
+                            if mode == "lost" {
+                                continue;
+                            }
+                            if sends == 1 && mode != "no-start" {
+                                reply["error"] = json!({"message":"send cancelled before typing","data":{"kind":"cancelled"}});
+                            } else {
+                                reply["result"] = json!({"turn":0,"started":sends == 2 && mode != "twice"});
+                            }
+                        }
+                        "terminal.read" => {
+                            let text = match mode {
+                                "draft" => CODEX_WELCOME.replace("Ask Codex to do anything", "[Pasted Content]"),
+                                "dialog" => format!("{CODEX_WELCOME}\nDo you trust this folder?"),
+                                _ => CODEX_WELCOME.to_owned(),
+                            };
+                            reply["result"] = json!({"text":text,"complete":mode != "partial"});
+                        }
+                        "terminal.get" if sends == 0 => reply["result"] = initial.clone(),
+                        "terminal.get" => {
+                            match mode {
+                                "changed" => initial["labels"][LAUNCH_LABEL] = json!("replacement"),
+                                "advanced" => initial["turn"] = json!(1),
+                                "working" => initial["status"]["state"] = json!("working"),
+                                _ => {}
+                            }
+                            reply["result"] = initial.clone();
+                        }
+                        _ => panic!("unexpected RPC"),
+                    }
+                    stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+                sends
+            });
+            CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_review(&mut agent, PROMPT)).await;
+            assert_eq!(server.await.unwrap(), expected, "{mode}");
+            assert_eq!(agent.first_message.map(|m| m.sent),
+                matches!(mode, "cancelled" | "no-start").then_some(true), "{mode}");
         }
     }
 
