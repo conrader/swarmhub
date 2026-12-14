@@ -47,3 +47,31 @@ import Testing
     #expect(store.herdrModelRecord(by: jarvis, on: server)?.notFresh == 3)
     try await render("2-some-still-answering", height: 150)
 }
+
+@MainActor @Test func doneDismissesMountedModelChangeCard() async throws {
+    let fixture = ServerFixture { _ in (503, [:]) }
+    let store = fixture.store
+    let manager = Bot(name: "Jarvis", backend: .herdr)
+    store.bots = [manager, Bot(name: "Writer", backend: .herdr)]
+    store.setCanManageBots(manager, true)
+    let changes = store.bots.map {
+        HerdrModelPlan.Change(bot: $0.id, name: $0.name, template: "tpl-codex", model: "sol", beforeTemplate: "", beforeModel: "")
+    }
+    let record = AppStore.HerdrModelRecord(manager: manager.id, server: store.herdrServer(for: manager).id,
+                                          label: "Codex", changes: changes, at: Date())
+    store.herdrModelRecords = [record]
+    let relay = StoreRelay(store: store, bot: manager)
+    let card = HerdrModelChangeCard(manager: manager).environment(\.storeRelay, relay).frame(height: 150)
+    try await withMountedBlock(card, fixture: fixture, size: CGSize(width: 820, height: 150)) { host in
+        let before = try await mountedText(host)
+        try #require(before.contains("switched") && before.contains("Done"))
+
+        store.doneWithHerdrModels(record)
+        let after = try await mountedText(host)
+        #expect(!after.contains("switched") && !after.contains("Done"))
+
+        relay.objectWillChange.send()
+        let refreshed = try await mountedText(host)
+        #expect(!refreshed.contains("switched") && !refreshed.contains("Done"))
+    }
+}

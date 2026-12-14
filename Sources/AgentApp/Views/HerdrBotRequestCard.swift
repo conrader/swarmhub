@@ -21,13 +21,14 @@ struct HerdrBotRequestCard: View {
 
     var body: some View {
         BotStoreAware(bot: manager) { relay in
-            HerdrBotRequestCardBody(store: relay.store, manager: manager, showsCreatedBots: showsCreatedBots, inInbox: inInbox, proposals: proposals)
+            HerdrBotRequestCardBody(relay: relay, manager: manager, showsCreatedBots: showsCreatedBots, inInbox: inInbox, proposals: proposals)
         }
     }
 }
 
 private struct HerdrBotRequestCardBody: View {
-    let store: AppStore
+    @ObservedObject var relay: StoreRelay
+    private var store: AppStore { relay.store }
     let manager: Bot
     let showsCreatedBots: Bool
     let inInbox: Bool

@@ -8,13 +8,14 @@ struct HerdrAboutYouCard: View {
 
     var body: some View {
         BotStoreAware(bot: bot) { relay in
-            HerdrAboutYouCardBody(store: relay.store, bot: bot)
+            HerdrAboutYouCardBody(relay: relay, bot: bot)
         }
     }
 }
 
 private struct HerdrAboutYouCardBody: View {
-    let store: AppStore
+    @ObservedObject var relay: StoreRelay
+    private var store: AppStore { relay.store }
     let bot: Bot
     @State private var problem = ""
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -49,13 +50,14 @@ struct HerdrIntroOffer: View {
 
     var body: some View {
         BotStoreAware(bot: bot) { relay in
-            HerdrIntroOfferBody(store: relay.store, bot: bot)
+            HerdrIntroOfferBody(relay: relay, bot: bot)
         }
     }
 }
 
 private struct HerdrIntroOfferBody: View {
-    let store: AppStore
+    @ObservedObject var relay: StoreRelay
+    private var store: AppStore { relay.store }
     let bot: Bot
 
     var body: some View {

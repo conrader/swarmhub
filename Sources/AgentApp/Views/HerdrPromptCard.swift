@@ -12,13 +12,14 @@ struct HerdrPromptCard: View {
 
     var body: some View {
         BotStoreAware(bot: bot) { relay in
-            HerdrPromptCardBody(store: relay.store, bot: bot, group: group, refreshesPrompt: refreshesPrompt)
+            HerdrPromptCardBody(relay: relay, bot: bot, group: group, refreshesPrompt: refreshesPrompt)
         }
     }
 }
 
 private struct HerdrPromptCardBody: View {
-    let store: AppStore
+    @ObservedObject var relay: StoreRelay
+    private var store: AppStore { relay.store }
     let bot: Bot
     var group: GroupChat? = nil
     let refreshesPrompt: Bool

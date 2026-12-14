@@ -9,13 +9,14 @@ struct HerdrModelChangeCard: View {
 
     var body: some View {
         BotStoreAware(bot: manager) { relay in
-            HerdrModelChangeCardBody(store: relay.store, manager: manager, proposals: proposals)
+            HerdrModelChangeCardBody(relay: relay, manager: manager, proposals: proposals)
         }
     }
 }
 
 private struct HerdrModelChangeCardBody: View {
-    let store: AppStore
+    @ObservedObject var relay: StoreRelay
+    private var store: AppStore { relay.store }
     let manager: Bot
     var proposals: [AppStore.PendingHerdrModel]?
     @State private var applying: Set<String> = []
