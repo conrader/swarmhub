@@ -523,6 +523,14 @@ pub(crate) fn stock_ai_environment(template: &str) -> Option<(String, &'static s
 
 pub(crate) fn agent_command(name: &str, setting_name: &str) -> std::process::Command {
     let mut command = found_agent_command(name, setting_name);
+    if name == "opencode" && env::var_os("SWARMHUB_MANAGED_OPENCODE_HOME").is_some() {
+        // Provider plugins can introduce additional keys after template creation.
+        for (key, _) in env::vars_os() {
+            if key.as_encoded_bytes().ends_with(b"_API_KEY") {
+                command.env_remove(key);
+            }
+        }
+    }
     crate::no_token(&mut command);
     command
 }

@@ -144,7 +144,10 @@ pub(crate) fn quota_event(template: &str, text: &str, now_ms: i64) -> Option<Quo
 /// quota error counts.
 pub(crate) fn status_event(db: &Connection, template: &str, msg: &str, now_ms: i64) -> Option<QuotaEvent> {
     quota_event(template, msg, now_ms).or_else(|| {
-        let name = quota_scope(template).filter(|name| *name != "Claude")?;
+        if program(template)? == ModelAgent::Claude {
+            return None;
+        }
+        let name = quota_scope(template)?;
         let (_, until) = crate::ai_quota::exhausted(db, now_ms).ok()?.into_iter().find(|(out, _)| out == name)?;
         Some(QuotaEvent { provider: name.to_owned(), until_ms: until.min(now_ms.saturating_add(MAX_MS)), stated: true })
     })

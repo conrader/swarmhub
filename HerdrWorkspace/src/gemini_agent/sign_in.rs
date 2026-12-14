@@ -37,11 +37,8 @@ fn decide(env: &dyn Fn(&str) -> Option<String>, files: &[PathBuf]) -> bool {
         Some("vertex-ai") => {
             set("GOOGLE_API_KEY") || (set("GOOGLE_CLOUD_PROJECT") && set("GOOGLE_CLOUD_LOCATION"))
         }
-        Some("oauth-personal") => {
-            let expired = gemini_home(env)
-                .is_some_and(|home| oauth_expired(&home, crate::history::now()));
-            !expired
-        }
+        Some("oauth-personal") => gemini_home(env)
+            .is_some_and(|home| crate::ai_accounts::gemini_signed_in(&home)),
         Some(_) => true,
     }
 }
@@ -51,30 +48,6 @@ fn gemini_home(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
         .or_else(|| env("HOME"))
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
-}
-
-/// Returns true when `~/.gemini/oauth_creds.json` exists, carries a past `expiry_date` (ms),
-/// and has no `refresh_token` to renew it automatically.
-pub(crate) fn oauth_expired(home: &Path, now_ms: i64) -> bool {
-    let creds_path = home.join(".gemini/oauth_creds.json");
-    let mut text = String::new();
-    let Ok(file) = File::open(&creds_path) else {
-        return false;
-    };
-    if file.take(64 * 1024).read_to_string(&mut text).is_err() {
-        return false;
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    let Some(expiry_ms) = value.get("expiry_date").and_then(serde_json::Value::as_i64) else {
-        return false;
-    };
-    let has_refresh = value
-        .get("refresh_token")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|token| !token.trim().is_empty());
-    expiry_ms <= now_ms && !has_refresh
 }
 
 /// Detects an expired sign-in or authentication prompt visible on a live Gemini CLI screen.
@@ -254,7 +227,7 @@ mod tests {
             r#"{"security":{"auth":{"selectedType":"oauth-personal"}}}"#,
         )
         .unwrap();
-        assert!(decide(&none, &files));
+        assert!(!decide(&none, &files));
 
         // Vertex AI needs its project and place, or a key, every time.
         std::fs::write(
@@ -278,21 +251,28 @@ mod tests {
     }
 
     #[test]
-    fn expired_oauth_creds_and_terminal_screens_are_detected() {
+    fn oauth_checks_only_nonempty_regular_file_in_selected_home() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(".gemini");
         std::fs::create_dir(&dir).unwrap();
         let creds = dir.join("oauth_creds.json");
-        // Expired with no refresh token -> expired.
-        std::fs::write(&creds, r#"{"expiry_date":1000}"#).unwrap();
-        assert!(oauth_expired(home.path(), 2000));
-        // Expired WITH refresh token -> can refresh automatically.
-        std::fs::write(&creds, r#"{"expiry_date":1000,"refresh_token":"tok"}"#).unwrap();
-        assert!(!oauth_expired(home.path(), 2000));
-        // Still valid -> not expired.
-        std::fs::write(&creds, r#"{"expiry_date":5000}"#).unwrap();
-        assert!(!oauth_expired(home.path(), 2000));
+        let files = [dir.join("settings.json")];
+        std::fs::write(&files[0], r#"{"selectedAuthType":"oauth-personal"}"#).unwrap();
+        let env = |name: &str| (name == "GEMINI_CLI_HOME").then(|| home.path().display().to_string());
+        assert!(!decide(&env, &files));
+        std::fs::write(&creds, b"").unwrap();
+        assert!(!decide(&env, &files));
+        std::fs::write(&creds, r#"{"expiry_date":1}"#).unwrap();
+        assert!(decide(&env, &files));
+        std::fs::write(&creds, [0xff]).unwrap();
+        assert!(decide(&env, &files));
+        std::fs::remove_file(&creds).unwrap();
+        std::os::unix::fs::symlink(&files[0], &creds).unwrap();
+        assert!(!decide(&env, &files));
+    }
 
+    #[test]
+    fn terminal_screens_are_detected() {
         assert!(screen_auth_expired("Error: invalid_grant: Token has been expired or revoked").is_some());
         assert!(screen_auth_expired("Please visit the following URL to authorize the application:\nhttps://x\nEnter the authorization code:").is_some());
         assert!(screen_auth_expired("API key not valid. Please pass a valid API key.").is_some());

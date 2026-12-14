@@ -148,7 +148,12 @@ pub(crate) async fn cli(command: &str) -> Result<(), Box<dyn std::error::Error>>
         "codex-account" => crate::codex_agent::account().unwrap_or_default(),
         "opencode-account" => tokio::time::timeout(Duration::from_secs(6), opencode_status())
             .await.ok().flatten().unwrap_or_default(),
-        "gemini-account" => Account::gemini(crate::gemini_agent::sign_in::chosen()),
+        "gemini-account" => Account::gemini(if std::env::var_os("SWARMHUB_MANAGED_GEMINI_HOME").is_some() {
+            std::env::var_os("GEMINI_CLI_HOME").map(std::path::PathBuf::from)
+                .is_some_and(|home| home.is_absolute() && crate::ai_accounts::gemini_signed_in(&home))
+        } else {
+            crate::gemini_agent::sign_in::chosen()
+        }),
         "antigravity-account" => {
             Account::antigravity(std::env::var_os("SWARMHUB_AGY_ROOT").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).as_deref())
         }

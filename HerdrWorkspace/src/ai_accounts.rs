@@ -63,11 +63,11 @@ const GEMINI: Supplier = Supplier {
     stock_template: "swarmhub-gemini",
     agent: crate::runtimes::ModelAgent::Gemini,
     template_home: "SWARMHUB_MANAGED_GEMINI_HOME",
-    signed_in: |dir| present(&dir.join(".gemini/oauth_creds.json")),
+    signed_in: gemini_signed_in,
     config: "",
     config_name: ".swarmhub-gemini",
     home_variables: &["GEMINI_CLI_HOME"],
-    cleared_variables: &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_CLI_USE_COMPUTE_ADC", "GOOGLE_GENAI_USE_VERTEXAI"],
+    cleared_variables: &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC", "GOOGLE_GENAI_USE_VERTEXAI"],
 };
 
 const ANTIGRAVITY: Supplier = Supplier {
@@ -93,10 +93,19 @@ const OPENCODE: Supplier = Supplier {
     config: "",
     config_name: ".swarmhub-opencode",
     home_variables: &["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"],
-    cleared_variables: &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_API_KEY", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"],
+    cleared_variables: &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_API_KEY",
+        "OPENCODE_ZEN_API_KEY", "OPENCODE_GO_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY",
+        "DEEPSEEK_API_KEY", "MISTRAL_API_KEY", "XAI_API_KEY", "AZURE_OPENAI_API_KEY",
+        "GOOGLE_GENERATIVE_AI_API_KEY", "GITHUB_COPILOT_TOKEN", "CEREBRAS_API_KEY",
+        "TOGETHER_API_KEY", "FIREWORKS_API_KEY", "DEEPINFRA_API_KEY", "PERPLEXITY_API_KEY",
+        "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"],
 };
 
-fn present(path: &FilePath) -> bool {
+pub(crate) fn gemini_signed_in(home: &FilePath) -> bool {
+    present(&home.join(".gemini/oauth_creds.json"))
+}
+
+pub(crate) fn present(path: &FilePath) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
@@ -118,7 +127,8 @@ fn parse_template(template: &str) -> Option<(&'static Supplier, &str)> {
     {
         return None;
     }
-    Some((supplier(program)?, id))
+    // Keep recognizing earlier projections, even though Core rejects the long name.
+    Some((supplier(if program == "agy" { "antigravity" } else { program })?, id))
 }
 
 pub(crate) fn managed_id(template: &str) -> Option<&str> {
@@ -156,14 +166,49 @@ pub(crate) fn apply_template_home(program: &str) -> io::Result<()> {
     Ok(())
 }
 
+const BWRAP: &str = "/usr/bin/bwrap";
+
+fn bind_command(binary: &FilePath, source: &FilePath, target: &FilePath) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    command.args(["--bind", "/", "/", "--bind"]).arg(source).arg(target).arg("--");
+    command
+}
+
+// A packaged bwrap may still be unusable under the host's namespace policy.
+// Exercise the same bind in a disposable tree and verify the mounted inode.
+fn mount_available(binary: &FilePath) -> io::Result<bool> {
+    use std::process::Stdio;
+    if !cfg!(target_os = "linux") || !binary.is_file() {
+        return Ok(false);
+    }
+    let source = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    Ok(bind_command(binary, source.path(), target.path())
+        .arg("/usr/bin/test").arg(source.path()).arg("-ef").arg(target.path())
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status()?.success())
+}
+
+fn supports_accounts(program: &str) -> bool {
+    supplier(program).is_some()
+        && (program != "antigravity" || mount_available(FilePath::new(BWRAP)).unwrap_or(false))
+}
+
 /// agy ignores ANTIGRAVITY_APP_DATA_DIR for OAuth. Mount this account's private
 /// .gemini tree in the CLI and its descendants, leaving HOME, Git and SSH intact.
 /// Re-exec before hooks are installed. Never fall back to the host's credentials.
 pub(crate) fn isolate_agy() -> io::Result<()> {
-    use std::os::unix::{fs::{DirBuilderExt, MetadataExt}, process::CommandExt};
+    use std::os::unix::process::CommandExt;
     let Some(root) = std::env::var_os("SWARMHUB_AGY_ROOT").map(PathBuf::from) else {
         return Ok(());
     };
+    let Some(mut command) = agy_mount(&root)? else { return Ok(()) };
+    Err(command.arg(std::env::current_exe()?).args(std::env::args_os().skip(1))
+        .env("SWARMHUB_AGY_MOUNTED", "1").exec())
+}
+
+pub(crate) fn agy_mount(root: &FilePath) -> io::Result<Option<std::process::Command>> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let home = std::env::var_os("HOME").map(PathBuf::from)
         .filter(|p| p.is_absolute()).ok_or_else(|| io::Error::other("Missing HOME"))?;
     let source = root.join(".gemini");
@@ -179,14 +224,11 @@ pub(crate) fn isolate_agy() -> io::Result<()> {
     if !to.is_dir() {
         return Err(io::Error::other("Managed Antigravity requires a real ~/.gemini directory"));
     }
-    if (from.dev(), from.ino()) == (to.dev(), to.ino()) { return Ok(()); }
+    if (from.dev(), from.ino()) == (to.dev(), to.ino()) { return Ok(None); }
     if std::env::var_os("SWARMHUB_AGY_MOUNTED").is_some() {
         return Err(io::Error::other("Antigravity account mount failed"));
     }
-    Err(std::process::Command::new("/usr/bin/bwrap")
-        .args(["--bind", "/", "/", "--bind"]).arg(source).arg(target)
-        .arg("--").arg(std::env::current_exe()?).args(std::env::args_os().skip(1))
-        .env("SWARMHUB_AGY_MOUNTED", "1").exec())
+    Ok(Some(bind_command(FilePath::new(BWRAP), &source, &target)))
 }
 
 pub(crate) fn credential_dir(journal: &FilePath, template: &str) -> Option<PathBuf> {
@@ -208,6 +250,12 @@ pub(crate) fn environment(
 }
 
 impl Supplier {
+    fn template_name(&self, id: &str) -> String {
+        // Core accepts at most 32 bytes. Keep all 12 hex digits of the account ID.
+        let prefix = if self.program == "antigravity" { "swarmhub-agy" } else { self.stock_template };
+        format!("{prefix}-{id}")
+    }
+
     fn environment(&self, dir: &FilePath) -> impl Iterator<Item = (&'static str, String)> + use<> {
         let path = dir.to_string_lossy().into_owned();
         let extra = match self.program {
@@ -286,7 +334,7 @@ pub(crate) fn add_inventory(journal: &FilePath, inventory: &mut Value) -> rusqli
     if let Some(programs) = inventory["programs"].as_array_mut() {
         for program in programs {
             let id = program["id"].as_str().unwrap_or_default();
-            let supports = supplier(id).is_some() && (id != "antigravity" || FilePath::new("/usr/bin/bwrap").is_file());
+            let supports = supports_accounts(id);
             let rows = accounts(&db, id)?;
             program["supports_multiple_accounts"] = json!(supports);
             program["accounts"] = json!(rows);
@@ -380,7 +428,7 @@ async fn list(
     sweep_credentials(&db, journal);
     let rows = accounts(&db, &program)?;
     Ok(Json(
-        json!({"supports_multiple_accounts": supplier(&program).is_some(), "accounts": rows}),
+        json!({"supports_multiple_accounts": supports_accounts(&program), "accounts": rows}),
     ))
 }
 
@@ -562,8 +610,8 @@ async fn create(
 ) -> Result<(StatusCode, Json<Account>), Error> {
     let supplier =
         supplier(&program).ok_or_else(|| input("This AI does not support additional accounts."))?;
-    if program == "antigravity" && !FilePath::new("/usr/bin/bwrap").is_file() {
-        return Err(input("Managed Antigravity accounts require bubblewrap on Linux."));
+    if !supports_accounts(&program) {
+        return Err(input("Managed Antigravity accounts require working bubblewrap mounts on Linux."));
     }
     let label = label.checked()?;
     let _guard = MUTATION.lock().await;
@@ -572,7 +620,7 @@ async fn create(
     sweep_credentials(&history::connection(journal)?, journal);
     let id = service::random_hex(6).map_err(|error| failed(error.message))?;
     let account = Account {
-        template_name: format!("swarmhub-{program}-{id}"),
+        template_name: supplier.template_name(&id),
         cred_dir: journal.with_file_name("ai-accounts").join(&id),
         program,
         id,
@@ -835,6 +883,30 @@ mod tests {
     }
 
     #[test]
+    fn managed_logins_clear_alternate_authentication() {
+        for (supplier, keys) in [
+            (&GEMINI, &["CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC"][..]),
+            (&OPENCODE, &["OPENROUTER_API_KEY", "GROQ_API_KEY", "OPENCODE_GO_API_KEY"][..]),
+        ] {
+            let env: std::collections::HashMap<_, _> = supplier.environment(FilePath::new("/account")).collect();
+            for key in keys { assert_eq!(env[key], ""); }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_probe_requires_execution_and_successful_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("bwrap");
+        fs::write(&binary, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(!mount_available(&binary).unwrap_or(false));
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!mount_available(&binary).unwrap());
+        fs::write(&binary, "#!/bin/sh\nshift 7\nexec \"$@\"\n").unwrap();
+        assert!(!mount_available(&binary).unwrap(), "executing test without mounting fails");
+    }
+
+    #[test]
     fn every_supplier_projects_an_isolated_literal_launch_and_login() {
         use crate::runtimes::{Catalog, ModelTarget, model_discovery::Probe};
         for supplier in SUPPLIERS {
@@ -842,7 +914,9 @@ mod tests {
             let journal = history.file();
             let mut account = fixture(journal);
             account.program = supplier.program.into();
-            account.template_name = format!("{}-{}", supplier.stock_template, account.id);
+            account.template_name = supplier.template_name(&account.id);
+            assert!(crate::core::valid_name(&account.template_name));
+            assert_eq!(managed_id(&account.template_name), Some(account.id.as_str()));
             create_credentials(&account.cred_dir, supplier).unwrap();
             let mut projection = Projection::new(&scratch.path().join("templates"), journal, &account.template_name).unwrap();
             projection.write(FilePath::new("/usr/bin/swarmhub-herdr"), supplier, &account).unwrap();

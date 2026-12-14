@@ -825,6 +825,24 @@ mod tests {
     }
 
     #[test]
+    fn managed_claude_still_requires_an_explicit_quota_error() {
+        use crate::bots::quota_fallback::{is_out, status_event};
+        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let launch = crate::bots::testing::session(&history, "Agent", "t1");
+        let db = history.db().unwrap();
+        let template = "swarmhub-claude-123456abcdef";
+        db.execute("UPDATE journal SET launch_template=? WHERE launch_key=?", params![template, launch]).unwrap();
+        let full = json!({"rate_limits":{"seven_day":{"used_percentage":100,"resets_at":4_000_000_000_i64}}});
+        save_claude(history.file(), &launch, &full, &who("A", false)).unwrap();
+        let now = crate::history::now();
+        assert!(is_out(&exhausted(&db, now).unwrap(), template));
+        assert_eq!(status_event(&db, template, "stream disconnected", now), None);
+        assert_eq!(status_event(&db, template, "Claude usage limit reached", now).unwrap().provider, template);
+        save_claude(history.file(), &launch, &full, &who("A", true)).unwrap();
+        assert!(!is_out(&exhausted(&db, now).unwrap(), template));
+    }
+
+    #[test]
     fn claude_is_out_only_when_every_account_is_full_and_none_buys_extra_usage() {
         use crate::bots::quota_fallback::{is_out, out_of_quota, status_event};
         let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
