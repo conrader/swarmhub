@@ -953,9 +953,13 @@ impl Core {
                     && terminal.status.as_ref().is_some_and(|s| s.app == "codex")
                     && self.review_at_welcome(terminal).await
                 {
+                    // A refused retry only settles delivery if Core also
+                    // conclusively rejected the first send before typing.
+                    let first_refused = result.as_ref().is_err_and(|error| {
+                        matches!(crate::delivery_failure(error).0, crate::history::State::NotSent)
+                    });
                     result = self.send_terminal(terminal, task, Some("idle")).await;
-                    if result.is_err() {
-                        // A refused retry cannot settle the original attempt.
+                    if result.is_err() && !first_refused {
                         return;
                     }
                 }
@@ -1598,23 +1602,39 @@ pub(crate) fn is_background_task_banner(line: &str) -> bool {
 }
 
 fn codex_welcome(screen: &str) -> bool {
-    let mut lines = screen.lines().map(str::trim).filter(|line| !line.is_empty());
-    if !lines.next().is_some_and(|line| line.starts_with(">_ OpenAI Codex")) {
+    let lines: Vec<_> = screen.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let [title, directory, "To get started, describe a task or try one of these commands:", rest @ ..] =
+        lines.as_slice() else {
+        return false;
+    };
+    if !title.starts_with(">_ OpenAI Codex (v") || !title.ends_with(')') {
         return false;
     }
-    // Require the last onboarding command immediately before the blank
-    // composer. A chat history, pasted input, or dialog must fail closed.
-    let mut previous = "";
-    for line in lines.by_ref() {
-        if line == "› Ask Codex to do anything" && previous.starts_with("/review ") {
-            let footer: Vec<_> = lines.collect();
-            return matches!(footer.as_slice(), [model, .., shortcuts]
-                if model.starts_with("GPT-") && shortcuts.contains("? for shortcuts")
-                    && footer.len() <= 3 && !footer.iter().any(|line| line.contains('›')));
-        }
-        previous = line;
+    let Some((_, id)) = directory.rsplit_once("/review-") else {
+        return false;
+    };
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
     }
-    false
+    // Only onboarding commands may precede /review. Never skip a dialog.
+    let commands = rest.iter().take_while(|line| matches!(line.split_once(" - "),
+        Some(("/init" | "/status" | "/permissions" | "/approvals" | "/model", _))
+    )).count();
+    let ["/review - review any changes and find issues", "› Ask Codex to do anything",
+        model, wrap @ .., shortcuts] = &rest[commands..] else {
+        return false;
+    };
+    if !model.starts_with("GPT-") || !shortcuts.contains("? for shortcuts")
+        || shortcuts.contains('›') || model.contains('›') || wrap.len() > 1 {
+        return false;
+    }
+    // A long absolute path can wrap once. Its continuation must complete
+    // the same review directory shown in the welcome header.
+    let Some((_, path)) = model.split_once(" · ") else {
+        return false;
+    };
+    let path = format!("{path}{}", wrap.first().copied().unwrap_or_default());
+    path.ends_with(directory.strip_prefix('~').unwrap_or(directory))
 }
 
 pub(crate) fn is_composer_footer(line: &str) -> bool {
@@ -2065,12 +2085,22 @@ mod tests {
   1234
   ← for agents · ? for shortcuts                 ⚠ 1 warning · f2 to view";
 
+    #[test]
+    fn review_welcome_allows_onboarding_commands_and_unwrapped_path() {
+        let screen = CODEX_WELCOME
+            .replace("/review -", "/status - show current session configuration\n/review -")
+            .replace("review-\n  1234", "review-1234");
+        assert!(codex_welcome(&screen));
+        assert!(!codex_welcome(&screen.replace("← for agents", "Confirm access?\n← for agents")));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn review_retries_only_an_untouched_codex_welcome_once() {
         for (mode, expected) in [
             ("cancelled", 2), ("no-start", 2), ("twice", 2), ("lost", 1),
             ("changed", 1), ("working", 1), ("advanced", 1), ("draft", 1),
-            ("dialog", 1), ("partial", 1),
+            ("dialog", 1), ("partial", 1), ("before-review", 1), ("footer", 1),
+            ("both-refused", 2), ("uncertain-first", 2), ("lost-retry", 2),
         ] {
             let mut initial = terminal("idle", 0);
             initial["template"] = json!("codex");
@@ -2091,10 +2121,14 @@ mod tests {
                             sends += 1;
                             assert!(sends <= expected);
                             assert_eq!(call["params"], json!({"terminal":"t7","if":"idle","text":PROMPT}));
-                            if mode == "lost" {
+                            if mode == "lost" || (mode == "lost-retry" && sends == 2) {
                                 continue;
                             }
-                            if sends == 1 && mode != "no-start" {
+                            if sends == 1 && matches!(mode, "both-refused" | "lost-retry") {
+                                reply["error"] = json!({"message":"not idle","data":{"kind":"status_mismatch"}});
+                            } else if sends == 2 && matches!(mode, "both-refused" | "uncertain-first") {
+                                reply["error"] = json!({"message":"approval required","data":{"kind":"blocked"}});
+                            } else if sends == 1 && mode != "no-start" {
                                 reply["error"] = json!({"message":"send cancelled before typing","data":{"kind":"cancelled"}});
                             } else {
                                 reply["result"] = json!({"turn":0,"started":sends == 2 && mode != "twice"});
@@ -2102,6 +2136,8 @@ mod tests {
                         }
                         "terminal.read" => {
                             let text = match mode {
+                                "before-review" => CODEX_WELCOME.replace("/review -", "Do you trust this folder?\n/review -"),
+                                "footer" => CODEX_WELCOME.replace("  1234", "  ⚠ Sign in to continue"),
                                 "draft" => CODEX_WELCOME.replace("Ask Codex to do anything", "[Pasted Content]"),
                                 "dialog" => format!("{CODEX_WELCOME}\nDo you trust this folder?"),
                                 _ => CODEX_WELCOME.to_owned(),
@@ -2126,8 +2162,14 @@ mod tests {
             });
             CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_review(&mut agent, PROMPT)).await;
             assert_eq!(server.await.unwrap(), expected, "{mode}");
-            assert_eq!(agent.first_message.map(|m| m.sent),
-                matches!(mode, "cancelled" | "no-start").then_some(true), "{mode}");
+            if mode == "both-refused" {
+                let receipt = agent.first_message.unwrap();
+                assert!(!receipt.sent);
+                assert_eq!(receipt.reason.as_deref(), Some("approval required"));
+            } else {
+                assert_eq!(agent.first_message.map(|m| m.sent),
+                    matches!(mode, "cancelled" | "no-start").then_some(true), "{mode}");
+            }
         }
     }
 
