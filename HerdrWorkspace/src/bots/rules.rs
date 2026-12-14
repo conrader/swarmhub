@@ -1112,6 +1112,13 @@ pub(crate) fn close(
     via: &str,
 ) -> rusqlite::Result<Result<String, String>> {
     let cmd = ctx.cmd;
+    if let Some(outbox) = ctx.db.query_row(
+        "SELECT id FROM bot_outbox WHERE cause='message' AND message=?1 AND bot=?2
+         AND state IN ('pending','typing') AND give_up_ms<=?3",
+        params![id, bot.id, ctx.now], |r| r.get(0),
+    ).optional()? {
+        if !reconcile_pending(ctx, outbox)? { reconcile_delivery(ctx, outbox)?; }
+    }
     let Some(about) = message(ctx.db, id)?
         .filter(|m| m.receiver == bot.id && matches!(m.kind.as_str(), "ask" | "handoff"))
     else {
@@ -1516,34 +1523,76 @@ pub(super) fn retry_unavailable(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> 
     Ok(())
 }
 
+// A dispatch gets its own receipt budget, even if it spent almost the whole
+// delivery window waiting for a terminal. A refusal restores the original
+// cutoff so repeated attempts cannot renew the dispatch budget.
+const CONFIRM_MS: i64 = 10 * 60 * 1_000;
+
+pub(super) fn begin_confirmation(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
+    ctx.db.execute(
+        "INSERT OR REPLACE INTO bot_state(key,value)
+         SELECT 'dispatch_until:'||id,give_up_ms FROM bot_outbox WHERE id=?1 AND state='typing'",
+        [id],
+    )?;
+    ctx.db.execute(
+        "UPDATE bot_outbox SET give_up_ms=?2,detail=NULL WHERE id=?1 AND state='typing'",
+        params![id, ctx.now.saturating_add(CONFIRM_MS)],
+    )?;
+    Ok(())
+}
+
+// The retry slot keeps the previous task even after the outbox releases its
+// unique task column. Recheck under the same writer lock as claim or expiry.
+// Only an exact task reference counts. A later reply in the same session does not.
+pub(super) fn reconcile_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
+    let found = ctx.db.execute(
+        "UPDATE bot_outbox AS o SET state='typing',task=j.id,delivery_receipt='uncertain'
+         FROM journal j WHERE o.id=?1 AND o.state='pending' AND o.cause IN ('message','outcome','checkin')
+           AND j.id=coalesce(o.task,(SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='retry_task:'||o.id))
+           AND (j.state!='not_sent' OR EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=j.id)
+                OR EXISTS(SELECT 1 FROM journal_reply_links WHERE task_id=j.id)
+                OR EXISTS(SELECT 1 FROM journal WHERE answers_task=j.id))",
+        [id],
+    )?;
+    if found == 0 { return Ok(false); }
+    reconcile_delivery(ctx, id)?;
+    Ok(true)
+}
+
 /// Resolve the same durable outbox ID from its exact journal attempt. Only proof of
 /// non-delivery allows a new attempt. A crash with no result is ambiguous.
 pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
-    let result: Option<(Option<String>, i64, bool, Option<i64>)> = ctx.db.query_row(
+    let result: Option<(Option<String>, i64, bool, Option<i64>, bool)> = ctx.db.query_row(
         "SELECT j.state,o.give_up_ms,
-                EXISTS(SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task),
-                o.task
+                EXISTS(SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task)
+                OR EXISTS(SELECT 1 FROM journal_reply_links WHERE task_id=o.task)
+                OR EXISTS(SELECT 1 FROM journal WHERE answers_task=o.task),
+                o.task,o.state='typing'
          FROM bot_outbox o LEFT JOIN journal j ON j.id=o.task
          WHERE o.id=? AND o.cause IN ('message','outcome','checkin')
-           AND (o.state='typing' OR (o.state IN ('typed','failed') AND o.delivery_receipt='uncertain'
-             AND (j.state='sent' OR EXISTS(SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task))))",
-        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
-    let Some((state, deadline, has_receipt, task_id)) = result else { return Ok(false); };
+           AND (o.state='typing' OR (o.state IN ('typed','failed') AND o.delivery_receipt='uncertain'))",
+        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?;
+    let Some((state, deadline, has_receipt, task_id, typing)) = result else { return Ok(false); };
+    if !typing && !has_receipt && state.as_deref() != Some("sent") { return Ok(false); }
     if has_receipt && state.as_deref() != Some("sent")
         && let Some(task_id) = task_id
     {
         ctx.db.execute(
-            "UPDATE journal SET state='sent' WHERE id=?1 AND state IN ('pending','start_not_observed','unconfirmed')",
+            "UPDATE journal SET state='sent' WHERE id=?1 AND state IN ('pending','start_not_observed','unconfirmed','not_sent')",
             [task_id],
         )?;
     }
     match if has_receipt { Some("sent") } else { state.as_deref() } {
         Some("not_sent") => {
-            let reachable: bool = ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM bot_outbox_busy b
-                JOIN bot_outbox o ON o.id=b.outbox WHERE o.id=? AND b.refused_task=o.task)", [id], |r| r.get(0))?;
+            ctx.db.execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('retry_task:'||?1,?2)",
+                params![id, task_id],
+            )?;
             ctx.db.execute("UPDATE bot_outbox SET state='pending',task=NULL,delivery_receipt='unsent',
-                retry_after_ms=?2+5000 WHERE id=?1", params![id, ctx.now])?;
-            if !reachable { retry_unavailable(ctx, id)?; }
+                give_up_ms=coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='dispatch_until:'||?1),give_up_ms),
+                retry_after_ms=?2+5000,detail=NULL WHERE id=?1", params![id, ctx.now])?;
+            ctx.db.execute("UPDATE bot_messages SET deadline_ms=NULL WHERE delivered_ms IS NULL AND state='open'
+                AND id=(SELECT message FROM bot_outbox WHERE id=?1 AND cause='message')", [id])?;
             if ctx.db.query_row("SELECT give_up_ms<=?2 FROM bot_outbox WHERE id=?1", params![id,ctx.now], |r| r.get(0))?
                 && expire_pending(ctx, id)?
             {
@@ -1700,11 +1749,81 @@ const SETTLED_ATTEMPTS: &str =
          WHERE o.id IN (SELECT id FROM bot_outbox WHERE state='typing'
                         UNION ALL SELECT id FROM bot_outbox WHERE state IN ('typed','failed') AND delivery_receipt='uncertain')
            AND o.cause IN ('message','outcome','checkin')
-           AND ((o.state='typing' AND (j.state IN ('sent','not_sent')
-                  OR EXISTS (SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task)))
-             OR (o.state IN ('typed','failed') AND o.delivery_receipt='uncertain'
-                  AND (j.state='sent' OR EXISTS (SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task))))
+           AND (j.state='sent' OR (o.state='typing' AND j.state='not_sent')
+                OR EXISTS (SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task)
+                OR EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=o.task)
+                OR EXISTS (SELECT 1 FROM journal WHERE answers_task=o.task))
            AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)";
+
+// A warning belongs to the outbox row, independent of how often the desk
+// restarts or retries. Never send a second agent task as a warning.
+fn warn_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
+    let rows = ctx.db.prepare_cached(
+        "SELECT o.id,o.bot,m.id,m.sender,m.receiver,o.created_ms,o.state,
+                EXISTS(SELECT 1 FROM person_pending p JOIN journal j ON j.id=p.task
+                       WHERE p.bot=o.bot AND p.state IN ('pending','delivering')
+                         AND j.detail LIKE 'Model switch%'),
+                o.retry_after_ms>0 OR EXISTS(SELECT 1 FROM person_pending p
+                       WHERE p.bot=o.bot AND p.state IN ('pending','delivering'))
+         FROM bot_outbox o JOIN bot_messages m ON m.id=o.message
+         WHERE o.state IN ('pending','typing') AND o.cause IN ('message','outcome')
+           AND o.created_ms+min(90000,(o.give_up_ms-o.created_ms)/2)<=?1 AND o.give_up_ms>?1
+           AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='delivery_warned:'||o.id)
+           AND NOT EXISTS(SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
+         ORDER BY o.id LIMIT 50",
+    )?.query_map([ctx.now], |r| Ok((
+        r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,i64>(2)?,
+        r.get::<_,String>(3)?, r.get::<_,String>(4)?, r.get::<_,i64>(5)?,
+        r.get::<_,String>(6)?, r.get::<_,bool>(7)?, r.get::<_,bool>(8)?,
+    )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, bot, message, sender, receiver, created, state, switching, blocked) in rows {
+        if reconcile_pending(ctx, id)? { continue; }
+        let sender = if sender == bot { receiver } else { sender };
+        let age = notes::span(ctx.now.saturating_sub(created).max(0) as u64 / 1000);
+        let name = notes::line(&super::name_of(ctx.db, &bot));
+        let reason = if state == "typing" { "waiting for delivery confirmation" }
+            else if switching { "waiting for a model switch" }
+            else { "waiting for the agent to be available" };
+        let line = format!("Message #{message} to {name} has been queued for {age}, {reason}. No resend is needed.");
+        entry(ctx, &sender, "notice", &line, About {
+            code: Some("delivery_wait"), message: Some(message), ..About::default()
+        }, true, true)?;
+        ctx.db.execute("INSERT INTO bot_state(key,value) VALUES('delivery_warned:'||?1,?2)",
+            params![id, ctx.now])?;
+        // Allow one more dispatch window for an actively blocked peer. Do
+        // not extend an in-flight receipt or the answer deadline.
+        if blocked && state == "pending" {
+            ctx.db.execute(
+                "UPDATE bot_outbox SET give_up_ms=max(give_up_ms,min(created_ms+?2,give_up_ms+?3))
+                 WHERE id=?1 AND state='pending'",
+                params![id, SESSION_REPLACE_CAP_MS, seconds(ctx.set.deliver_seconds)],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn defer_sleeping_outcomes(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
+    // A reply may be actionable, so keep its original ID and standalone
+    // delivery semantics. Do not mix it into an unrelated person's turn.
+    ctx.db.execute(
+        "UPDATE bot_outbox SET state='deferred',detail='Waiting for the bot to wake.',retry_after_ms=0
+         WHERE state='pending' AND cause='outcome' AND give_up_ms<=?1 AND task IS NULL
+           AND goal IS NULL AND mission IS NULL
+           AND EXISTS(SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)
+           AND NOT EXISTS(SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)
+           AND NOT EXISTS(SELECT 1 FROM bot_handoff_resume WHERE outbox=bot_outbox.id)
+           AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)",
+        [ctx.now],
+    )?;
+    ctx.db.execute(
+        "UPDATE bot_outbox SET state='pending',detail=NULL,give_up_ms=?1
+         WHERE state='deferred' AND cause='outcome' AND detail='Waiting for the bot to wake.'
+           AND EXISTS(SELECT 1 FROM bots WHERE id=bot_outbox.bot AND NOT sleeping)",
+        [ctx.now.saturating_add(seconds(ctx.set.deliver_seconds).max(MIN_WAKE_GRACE_MS))],
+    )?;
+    Ok(())
+}
 
 /// Gives up what has waited too long to be typed.
 pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
@@ -1722,6 +1841,8 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         SETTLED_ATTEMPTS,
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
     for id in settled { reconcile_delivery(ctx, id)?; }
+    defer_sleeping_outcomes(ctx)?;
+    warn_waiting(ctx)?;
     // A transport call may still be returning when its cutoff arrives. Arm the associated
     // answer timer even if reconcile_delivery has not yet observed the ambiguous journal row.
     ctx.db.execute("UPDATE bot_messages AS m SET deadline_ms=o.give_up_ms FROM bot_outbox AS o
@@ -1785,6 +1906,13 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
          WHERE id=CAST(substr(bot_state.key,14) AS INTEGER) AND state IN ('pending','typing','deferred'))",
         [],
     )?;
+    ctx.db.execute(
+        "DELETE FROM bot_state WHERE (key GLOB 'dispatch_until:*' OR key GLOB 'retry_task:*'
+             OR key GLOB 'delivery_warned:*') AND NOT EXISTS (
+             SELECT 1 FROM bot_outbox WHERE id=CAST(substr(bot_state.key,instr(bot_state.key,':')+1) AS INTEGER)
+               AND state IN ('pending','typing','deferred'))",
+        [],
+    )?;
     Ok(jobs + uncertain + expired_late + spent.len() + sleeping_dropped)
 }
 
@@ -1823,7 +1951,7 @@ fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
          LEFT JOIN bot_outbox_busy b ON b.outbox=o.id WHERE o.id=?1",
         [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
     )?;
-    if state != "pending" {
+    if state != "pending" || reconcile_pending(ctx, id)? {
         return Ok(false);
     }
     if result && (held || matches!(reason.as_deref(), Some("working" | "ready" | "prompt"))) {
@@ -3346,6 +3474,82 @@ mod tests {
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='failed' AND outcome IS NULL
             AND delivery_receipt='uncertain' AND typed_ms IS NULL"), 1);
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='typed' AND outcome='replied'"), 1);
+    }
+
+    #[test]
+    fn late_dispatch_has_a_separate_confirmation_clock_and_no_replay() {
+        let (_dir, history) = testing::journal(&["A", "B"]);
+        let set = Settings::default();
+        let ask = sent(&history, T0, &set, "A", Kind::Handoff, "B", "status").unwrap();
+        let cutoff = T0 + seconds(set.deliver_seconds);
+        let id = count(&history, "SELECT id FROM bot_outbox");
+        let db = crate::history::connection(history.file()).unwrap();
+        let task: i64 = db.query_row("INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+            VALUES('fixture','b','task','unconfirmed','delivery',?1) RETURNING id",
+            [cutoff-1], |r| r.get(0)).unwrap();
+        testing::at(&history, cutoff-1, &set, |ctx| {
+            ctx.db.execute("UPDATE bot_outbox SET task=?1,state='typing',delivery_receipt='uncertain'", [task])?;
+            begin_confirmation(ctx, id)?;
+            reconcile_delivery(ctx, id)
+        });
+        testing::at(&history, cutoff, &set, |ctx| { give_up(ctx)?; expire(ctx) });
+        assert_eq!(state(&history, ask), "open");
+        assert_eq!(count(&history, "SELECT give_up_ms FROM bot_outbox"), cutoff-1+CONFIRM_MS);
+        db.execute("INSERT INTO journal(core_id,agent,kind,state,text,at_ms,reply_to_id)
+            VALUES('fixture','b','reply','received','ok',?1,?2)", params![cutoff+1,task]).unwrap();
+        db.execute("INSERT INTO journal_reply_links VALUES(last_insert_rowid(),?1)", [task]).unwrap();
+        for at in [cutoff+2, cutoff+3] { testing::at(&history, at, &set, give_up); }
+        assert_eq!(count(&history, "SELECT typed_ms FROM bot_outbox WHERE delivery_receipt='acknowledged'"), cutoff+2);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox_undelivered"), 0);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 1);
+    }
+
+    #[test]
+    fn late_receipt_cancels_retry_before_claim_or_expiry() {
+        for expire in [false, true] {
+            let (_dir, history) = testing::journal(&["A", "B"]);
+            let set = Settings::default();
+            let ask = sent(&history, T0, &set, "A", Kind::Ask, "B", "status").unwrap();
+            let id = count(&history, "SELECT id FROM bot_outbox");
+            let cutoff = T0 + seconds(set.deliver_seconds);
+            testing::at(&history, T0+10, &set, |ctx| {
+                ctx.db.execute("INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+                    VALUES('fixture','b','task','not_sent','delivery',1)", [])?;
+                let task = ctx.db.last_insert_rowid();
+                ctx.db.execute("UPDATE bot_outbox SET task=?1,state='typing',delivery_receipt='uncertain'", [task])?;
+                begin_confirmation(ctx, id)?;
+                assert!(reconcile_delivery(ctx, id)?);
+                ctx.db.execute("INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+                    VALUES('fixture','b','reply','received','ok',2)", [])?;
+                ctx.db.execute("INSERT INTO task_reply_receipts VALUES(?1,last_insert_rowid())", [task])?;
+                Ok(())
+            });
+            assert_eq!(count(&history, "SELECT give_up_ms FROM bot_outbox"), cutoff);
+            if expire {
+                testing::at(&history, cutoff, &set, give_up);
+            } else {
+                assert!(testing::at(&history, T0+6000, &set, |ctx| reconcile_pending(ctx,id)));
+            }
+            assert_eq!(state(&history, ask), "open");
+            assert_eq!(count(&history, "SELECT id FROM bot_outbox WHERE state='typed'"), id);
+            assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox_undelivered"), 0);
+        }
+    }
+
+    #[test]
+    fn retry_warning_is_once_and_only_grants_one_window() {
+        let (_dir, history) = testing::journal(&["A", "B"]);
+        let set = Settings::default();
+        sent(&history, T0, &set, "A", Kind::Ask, "B", "status").unwrap();
+        let id = count(&history, "SELECT id FROM bot_outbox");
+        for at in [T0+90001, T0+180000] {
+            testing::at(&history, at, &set, |ctx| {
+                retry_unavailable(ctx,id)?;
+                give_up(ctx)
+            });
+        }
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_history WHERE bot='a-id' AND code='delivery_wait'"), 1);
+        assert_eq!(count(&history, "SELECT give_up_ms FROM bot_outbox"), T0+2*seconds(set.deliver_seconds));
     }
 
     #[test]
@@ -6539,6 +6743,14 @@ mod tests {
             post(ctx, Post { bot: &sleeper.id, text: "Another note while sleeping", cause: "note", ..Default::default() })
         });
         assert_eq!(state_of(skipped_note), "dropped");
+        let later = T0 + 17 * 3600_000;
+        testing::at(&history, later, &set, give_up);
+        assert_eq!(state_of(outcome_id), "deferred");
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox_undelivered"), 0);
+        testing::set_sleeping(&history.db().unwrap(), &sleeper, false, later+1).unwrap();
+        testing::at(&history, later+2, &set, give_up);
+        assert_eq!(state_of(outcome_id), "pending");
+        assert_eq!(count(&history, "SELECT id FROM bot_outbox_undelivered"), outcome_id);
     }
 
     #[test]
