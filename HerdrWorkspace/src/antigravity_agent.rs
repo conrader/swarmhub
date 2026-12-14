@@ -13,6 +13,7 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 type Error = Box<dyn std::error::Error>;
@@ -1244,9 +1245,15 @@ impl Dispatch {
         // another USER_INPUT can hide the last reply from a late Stop.
         if let Some(id) = conversation.as_deref()
             && let Some(path) = compact_path(&home, id)
-            && let Ok(Some(log)) = Transcript::read(&path, STEPS_READ_LIMIT)
+            && let Err(err) = Transcript::read(&path, STEPS_READ_LIMIT).and_then(|log| {
+                let log = log.ok_or("Antigravity transcript is unavailable.")?;
+                recover_replies(history.file(), key, id, &path, &log)
+            })
         {
-            let _ = recover_replies(history.file(), key, id, &path, &log);
+            // Keep the dispatch boundary, but invalidate cached scans even if
+            // only the full transcript changes before the next poll.
+            RECOVERY_RETRY.fetch_add(1, Ordering::Relaxed);
+            eprintln!("Antigravity reply recovery before dispatch will retry on poll: {err}");
         }
         let hash = format!("{:x}", Sha256::digest(prompt));
         let at_ms = history::now();
@@ -1530,7 +1537,7 @@ fn capture_stop(
     let Some(found) = final_step(transcript.lines().rev()) else {
         return Ok(());
     };
-    save_final(db, launch, id, &expected_real, &transcript, found, false)
+    save_final(db, launch, id, &expected_real, &transcript, found, None)
 }
 
 // Stop can run while the last visible planner step still has tool calls.
@@ -1546,7 +1553,7 @@ fn recover_replies(
     let conn = history::connection(db)?;
     let mut existing = conn.prepare("SELECT 1 FROM journal WHERE reply_for=? AND event_key=?")?;
     let mut expanded = None;
-    let mut retry = false;
+    let mut failure: Option<Error> = None;
     let lines: Vec<_> = log.lines().filter(|line| !line.is_empty()).collect();
     for turn in lines.split(|line| {
         serde_json::from_slice::<Value>(line).is_ok_and(|s| s["type"] == "USER_INPUT")
@@ -1560,20 +1567,19 @@ fn recover_replies(
         }
         let transcript = expanded.as_ref().unwrap_or(log);
         let Some(input) = turn_input(transcript, i64::try_from(found.index)?, path) else {
+            // The compact input can precede its full, untruncated record.
+            failure.get_or_insert_with(|| format!("Missing Antigravity input for step {}.", found.index).into());
             continue;
         };
         // Avoid usage scans and write transactions for unrelated history.
         if matching_dispatch(&conn, launch, id, &input)?.is_none() {
             continue;
         }
-        if save_final(db, launch, id.to_owned(), path, transcript, found, true).is_err() {
-            retry = true;
+        if let Err(err) = save_final(db, launch, id.to_owned(), path, transcript, found, Some(input)) {
+            failure.get_or_insert(err);
         }
     }
-    if retry {
-        return Err("Antigravity reply recovery incomplete.".into());
-    }
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 // Stop can precede the transport result or be replayed days later. Bind
@@ -1585,10 +1591,13 @@ fn matching_dispatch(
     input: &Input,
 ) -> rusqlite::Result<Option<i64>> {
     conn.query_row(
-        "SELECT min(task) FROM antigravity_dispatches
+        "SELECT min(d.task) FROM antigravity_dispatches d
          WHERE launch=?1 AND prompt_hash=?2 AND (conversation IS NULL OR conversation=?3)
            AND dispatched_ms BETWEEN ?4-135000 AND ?4+999
            AND ((after_step IS NULL AND dispatched_ms<=?4) OR after_step<?5)
+           AND NOT EXISTS (SELECT 1 FROM task_reply_receipts WHERE task=d.task)
+           AND NOT EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=d.task)
+           AND NOT EXISTS (SELECT 1 FROM journal WHERE answers_task=d.task)
          HAVING count(*)=1",
         params![launch, input.hash, id, input.at_ms, input.index],
         |r| r.get(0),
@@ -1602,8 +1611,9 @@ fn save_final(
     expected_real: &Path,
     transcript: &Transcript,
     mut found: FinalStep,
-    recovery: bool,
+    recovered_input: Option<Input>,
 ) -> Result<(), Error> {
+    let recovery = recovered_input.is_some();
     let compact_log = expected_real.file_name().is_some_and(|n| n == "transcript.jsonl");
     if found.truncated && compact_log {
         let full_real = expected_real.with_file_name("transcript_full.jsonl");
@@ -1658,7 +1668,9 @@ fn save_final(
         tx.commit()?;
         return Ok(());
     }
-    let input = usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, expected_real));
+    let input = recovered_input.or_else(|| {
+        usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, expected_real))
+    });
     let mut conn = history::connection(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if !is_helper && !conversation_allowed_for_stop(&tx, launch, &id, input.as_ref())? {
@@ -2536,12 +2548,36 @@ fn reconcile_dispatches_in(history: &crate::History, home: &Path) {
     }
 }
 
+// A failed pre-dispatch drain forces a fresh scan on the next poll.
+static RECOVERY_RETRY: AtomicU64 = AtomicU64::new(0);
+type SeenTranscripts = std::collections::HashMap<String, (u64, Option<std::time::SystemTime>, u64)>;
+
+fn poll_transcript(
+    db: &Path,
+    key: &str,
+    conversation: &str,
+    path: &Path,
+    seen: &mut SeenTranscripts,
+    update_steps: impl FnOnce(&Transcript),
+) -> Result<(), Error> {
+    let meta = fs::metadata(path)?;
+    let stamp = (meta.len(), meta.modified().ok(), RECOVERY_RETRY.load(Ordering::Relaxed));
+    if seen.get(key) == Some(&stamp) {
+        return Ok(());
+    }
+    if let Some(log) = Transcript::read(path, STEPS_READ_LIMIT)? {
+        update_steps(&log);
+        recover_replies(db, key, conversation, path, &log)?;
+        seen.insert(key.to_owned(), stamp);
+    }
+    Ok(())
+}
+
 /// Polls active Antigravity transcripts for `update_steps` tool calls and publishes them
 /// into `w.drafts` so `/draft` and `/api/fleet/todos` stream live checklists.
 pub(crate) fn start_step_polling(w: crate::Workspace) {
     tokio::spawn(async move {
-        let mut seen: std::collections::HashMap<String, (u64, Option<std::time::SystemTime>)> =
-            std::collections::HashMap::new();
+        let mut seen = SeenTranscripts::new();
         let mut tick = tokio::time::interval(STEPS_POLL_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -2583,22 +2619,13 @@ pub(crate) fn start_step_polling(w: crate::Workspace) {
                     let Some(path) = compact_path(&home, &conversation) else {
                         continue;
                     };
-                    let Ok(meta) = fs::metadata(&path) else {
-                        continue;
-                    };
-                    let stamp = (meta.len(), meta.modified().ok());
-                    if seen.get(&key) == Some(&stamp) {
-                        continue;
-                    }
-                    if let Ok(Some(log)) = Transcript::read(&path, STEPS_READ_LIMIT) {
-                        match latest_transcript_steps(&log) {
+                    // On failure the stamp remains stale for the next tick.
+                    let _ = poll_transcript(history.file(), &key, &conversation, &path, &mut seen, |log| {
+                        match latest_transcript_steps(log) {
                             Some(steps) => drafts.apply_steps(&key, steps),
                             None => drafts.clear_steps(&key),
                         }
-                        if recover_replies(history.file(), &key, &conversation, &path, &log).is_ok() {
-                            seen.insert(key, stamp);
-                        }
-                    }
+                    });
                 }
                 seen
             })
@@ -2843,6 +2870,96 @@ mod tests {
             "SELECT event_key FROM journal JOIN task_reply_receipts ON reply=id WHERE task=?",
             [task], |r| r.get::<_, String>(0),
         ).unwrap(), format!("agy:{CONVERSATION}:57"));
+    }
+
+    fn audit_turn(index: i64, at: i64) -> String {
+        let reply = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "step_index":index + 1,"content":"Finished."});
+        format!("{}{reply}\n", input_line("Audit", index, at))
+    }
+
+    #[test]
+    fn identical_inputs_only_recover_once_per_unanswered_dispatch() {
+        let (tmp, db, first, probe, file) = dispatch_fixture();
+        let mut seen = SeenTranscripts::new();
+        let turns = format!("{}{}", audit_turn(5, probe.at_ms), audit_turn(7, probe.at_ms));
+        fs::write(&file, &turns).unwrap();
+        poll_transcript(db.file(), &probe.launch, CONVERSATION, &file, &mut seen, |_| {}).unwrap();
+        let replies = || {
+            let conn = db.db().unwrap();
+            let mut query = conn.prepare(
+                "SELECT j.event_key,r.task FROM journal j LEFT JOIN task_reply_receipts r ON r.reply=j.id
+                 WHERE j.kind='reply' ORDER BY j.id",
+            ).unwrap();
+            query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))
+                .unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let mut expected = vec![(format!("agy:{CONVERSATION}:6"), Some(first))];
+        assert_eq!(replies(), expected);
+
+        let terminal = serde_json::from_value(
+            json!({"address":"t1","state":"live","created_ms":1}),
+        ).unwrap();
+        let (second, _) = db.start_task("core", &terminal, "Audit", None, false, &[]).unwrap();
+        let next = Dispatch::begin_at(&db, &probe.launch, Some(second), "Audit", tmp.path().into()).unwrap();
+        assert_eq!(next.after_step, Some(8));
+        fs::write(&file, format!("{turns}{}", audit_turn(9, next.at_ms))).unwrap();
+        poll_transcript(db.file(), &probe.launch, CONVERSATION, &file, &mut seen, |_| {}).unwrap();
+        expected.push((format!("agy:{CONVERSATION}:10"), Some(second)));
+        assert_eq!(replies(), expected);
+    }
+
+    #[test]
+    fn missing_full_input_keeps_compact_stamp_retryable() {
+        let (_tmp, db, task, probe, file) = dispatch_fixture();
+        let mut seen = SeenTranscripts::new();
+        let full = audit_turn(5, probe.at_ms);
+        let (input, rest) = full.split_once('\n').unwrap();
+        let mut clipped: Value = serde_json::from_str(input).unwrap();
+        clipped["truncated_fields"] = json!(["content"]);
+        clipped["content"] = json!("Au");
+        fs::write(&file, format!("{clipped}\n{rest}")).unwrap();
+        let poll = |seen: &mut SeenTranscripts| {
+            poll_transcript(db.file(), &probe.launch, CONVERSATION, &file, seen, |_| {})
+        };
+        assert!(poll(&mut seen).is_err());
+        assert!(!seen.contains_key(&probe.launch));
+        fs::write(file.with_file_name("transcript_full.jsonl"), full).unwrap();
+        poll(&mut seen).unwrap();
+        assert!(seen.contains_key(&probe.launch));
+        assert_eq!(db.db().unwrap().query_row(
+            "SELECT task FROM task_reply_receipts", [], |r| r.get::<_, i64>(0),
+        ).unwrap(), task);
+    }
+
+    #[test]
+    fn failed_pre_dispatch_save_retries_unchanged_transcript_once() {
+        let (tmp, db, task, probe, file) = dispatch_fixture();
+        fs::write(&file, audit_turn(5, probe.at_ms)).unwrap();
+        let mut seen = SeenTranscripts::new();
+        let conn = db.db().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_reply BEFORE INSERT ON journal WHEN NEW.kind='reply'
+             BEGIN SELECT RAISE(ABORT,'transient failure'); END;",
+        ).unwrap();
+        let poll = |seen: &mut SeenTranscripts| {
+            poll_transcript(db.file(), &probe.launch, CONVERSATION, &file, seen, |_| {})
+        };
+        assert!(poll(&mut seen).is_err());
+        assert!(seen.is_empty());
+        // Even a previously cached stamp must be invalidated by a failed drain.
+        let meta = fs::metadata(&file).unwrap();
+        seen.insert(probe.launch.clone(), (meta.len(), meta.modified().ok(), RECOVERY_RETRY.load(Ordering::Relaxed)));
+        let next = Dispatch::begin_at(&db, &probe.launch, None, "Next", tmp.path().into()).unwrap();
+        assert_eq!(next.after_step, Some(6));
+        assert!(poll(&mut seen).is_err());
+        conn.execute_batch("DROP TRIGGER fail_reply").unwrap();
+        poll(&mut seen).unwrap();
+        poll(&mut seen).unwrap();
+        assert_eq!(conn.query_row(
+            "SELECT count(*),min(r.task) FROM journal j LEFT JOIN task_reply_receipts r ON r.reply=j.id
+             WHERE j.kind='reply'", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        ).unwrap(), (1, task));
     }
 
     #[test]
