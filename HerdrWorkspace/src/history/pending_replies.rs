@@ -180,21 +180,46 @@ pub(super) fn publish(tx: &Connection, data: Pending) -> Result<bool, StoreError
     )
 }
 
-fn replay(path: &Path, record: &Path, data: Pending) -> Result<(), StoreError> {
-    let mut db = connect(path, Duration::from_millis(500))?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+fn age_ms(at: Option<SystemTime>, now: SystemTime) -> u128 {
+    at.and_then(|at| now.duration_since(at).ok())
+        .unwrap_or_default()
+        .as_millis()
+}
+
+pub(super) fn finish(record: &Path, at: Option<SystemTime>) {
+    // A competing drain can commit and unlink the same event first.
+    let outcome = match fs::remove_file(record) {
+        Ok(()) => "published",
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(_) => "cleanup_failed",
+    };
+    eprintln!(
+        "journal.pending_reply outcome={outcome} queue_age_ms={}",
+        age_ms(at, SystemTime::now())
+    );
+}
+
+// False means the database-wide writer stayed busy for the entire budget.
+fn replay(path: &Path, record: &Path, data: Pending) -> Result<bool, StoreError> {
+    let Some(mut db) = defer_if_busy(queued_writer(path))? else {
+        return Ok(false);
+    };
     let launch = data.launch.clone();
+    let at = data.captured_at;
+    let Some(tx) = background_write(&mut db)? else {
+        return Ok(false);
+    };
     if !publish(&tx, data)? {
         return Err(StoreError);
     }
     tx.commit()?;
     // Retrying after a crash here is harmless: (reply_for,event_key) is unique.
-    fs::remove_file(record).map_err(|_| StoreError)?;
+    finish(record, at);
     crate::live_reply::notify_reply(path, &launch);
-    Ok(())
+    Ok(true)
 }
 
-type Queued = (Option<SystemTime>, PathBuf, Pending);
+pub(super) type Queued = (Option<SystemTime>, PathBuf, Pending);
 
 fn records(path: &Path) -> Result<Vec<Queued>, StoreError> {
     let dir = match fs::read_dir(folder(path)) {
@@ -226,24 +251,13 @@ fn sort_records(queued: &mut [Queued]) {
     queued.sort_by(|(at, path, _), (other, other_path, _)| (at, path).cmp(&(other, other_path)));
 }
 
-// Publish already visible older records in
-// the live writer's transaction and leave their files intact until commit.
-pub(super) fn publish_before(
-    tx: &Connection,
-    path: &Path,
-    live: &Pending,
-) -> Result<Vec<PathBuf>, StoreError> {
+// A later arrival still carries its capture boundary and timestamp. The
+// unique event key makes this snapshot safe to race with a concurrent drain.
+pub(super) fn before(path: &Path, live: &Pending) -> Result<Vec<Queued>, StoreError> {
     let mut queued = records(path)?;
     queued.retain(|(at, _, data)| data.launch == live.launch && *at <= live.captured_at);
     sort_records(&mut queued);
-    let mut committed = Vec::new();
-    for (_, record, data) in queued {
-        if !publish(tx, data)? {
-            return Err(StoreError);
-        }
-        committed.push(record);
-    }
-    Ok(committed)
+    Ok(queued)
 }
 
 fn drain(path: &Path) {
@@ -255,14 +269,28 @@ fn drain(path: &Path) {
 fn replay_in_order(path: &Path, mut queued: Vec<Queued>) {
     sort_records(&mut queued);
     let mut blocked = std::collections::HashSet::new();
-    for (_, record, data) in queued {
+    for (at, record, data) in queued {
         if blocked.contains(&data.launch) {
             continue;
         }
         let launch = data.launch.clone();
-        if replay(path, &record, data).is_err() {
-            eprintln!("A queued Codex reply is still waiting for the journal.");
-            blocked.insert(launch);
+        match replay(path, &record, data) {
+            Ok(true) => continue,
+            // One database-wide wait per pass, even with many launches.
+            Ok(false) => {
+                eprintln!(
+                    "journal.pending_reply outcome=busy queue_age_ms={}",
+                    age_ms(at, SystemTime::now())
+                );
+                break;
+            }
+            Err(_) => {
+                eprintln!(
+                    "journal.pending_reply outcome=failed queue_age_ms={}",
+                    age_ms(at, SystemTime::now())
+                );
+                blocked.insert(launch);
+            }
         }
     }
 }
@@ -283,6 +311,41 @@ mod tests {
 
     fn save(path: &Path, launch: &str, event: &str, text: &str) -> Result<bool, StoreError> {
         persist(path, capture(path, launch, event, text)?.unwrap())
+    }
+
+    #[test]
+    fn stalled_drain_preserves_capture_age_and_retries_once_after_unlock() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let path = history.file();
+        let (task, key) = history
+            .start_launch("core", "bot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let mut db = history.db().unwrap();
+        set_active_task_on(&db, &key, task, true).unwrap();
+        let mut data = capture(path, &key, "codex:stall", "answer").unwrap().unwrap();
+        let at = SystemTime::now();
+        data.captured_at = Some(at - Duration::from_secs(61));
+        persist(path, data).unwrap();
+        let writer = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        let record = file(path, &key, "codex:stall");
+        assert!(!replay(path, &record, read(path, &record).unwrap()).unwrap());
+        let queued = records(path).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(age_ms(queued[0].0, at), 61_000);
+        assert_eq!(age_ms(Some(at), at - Duration::from_secs(1)), 0);
+        writer.commit().unwrap();
+        drain(path);
+        // Replay the snapshot a competing drain took before the unlink.
+        replay_in_order(path, queued);
+        assert!(!record.exists());
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM journal j JOIN journal_reply_links l ON l.reply_id=j.id
+             WHERE j.event_key='codex:stall' AND l.task_id=?1",
+            [task], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

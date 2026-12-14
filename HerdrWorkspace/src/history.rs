@@ -1544,9 +1544,35 @@ pub(crate) fn connection(path: &Path) -> rusqlite::Result<Connection> {
     connect(path, Duration::from_secs(3))
 }
 
-fn connect(path: &Path, wait: Duration) -> rusqlite::Result<Connection> {
+pub(crate) fn connect(path: &Path, wait: Duration) -> rusqlite::Result<Connection> {
+    writer_connection(path, |db| db.busy_timeout(wait))
+}
+
+// Dedicated blocking writers in different agent processes can wake in lockstep
+// with SQLite's fixed busy_timeout schedule. Replace that handler (including
+// during setup) with at most 64 sleeps of 1..96 ms, under 6 s total per lock.
+// SQLite retries the lock itself, never a transaction body or commit.
+pub(crate) fn queued_writer(path: &Path) -> rusqlite::Result<Connection> {
+    writer_connection(path, |db| db.busy_handler(Some(writer_backoff)))
+}
+
+fn writer_backoff(attempt: i32) -> bool {
+    use std::hash::{BuildHasher, RandomState};
+    if !(0..64).contains(&attempt) {
+        return false;
+    }
+    let base = 1_u64 << attempt.min(6);
+    let jitter = RandomState::new().hash_one(attempt) % (base / 2 + 1);
+    std::thread::sleep(Duration::from_millis(base + jitter));
+    true
+}
+
+fn writer_connection(
+    path: &Path,
+    configure: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    db.busy_timeout(wait)?;
+    configure(&db)?;
     db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
     Ok(db)
 }
@@ -2070,7 +2096,19 @@ pub fn publish_reply(
         Some(_) => Duration::from_secs(4),
         None => Duration::from_secs(u64::from(crate::agent::REPLY_HOOK_SECONDS).saturating_sub(10)),
     };
-    let mut db = connect(path, wait)?;
+    // Directory enumeration, JSON decoding and quarantine can block on I/O
+    // or a directory lock. Never do them while holding the WAL writer.
+    let older = match &captured {
+        Some(data) => pending_replies::before(path, data)?,
+        None => Vec::new(),
+    };
+    let mut db = match connect(path, wait) {
+        Ok(db) => db,
+        Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && captured.is_some() => {
+            return pending_replies::persist(path, captured.unwrap());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let tx = match db.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && captured.is_some() => {
@@ -2078,18 +2116,20 @@ pub fn publish_reply(
         }
         Err(e) => return Err(e.into()),
     };
-    let mut replayed = Vec::new();
-    let saved = match captured {
-        Some(data) => {
-            replayed = pending_replies::publish_before(&tx, path, &data)?;
-            pending_replies::publish(&tx, data)?
+    let mut replayed = Vec::with_capacity(older.len());
+    for (at, record, data) in older {
+        if !pending_replies::publish(&tx, data)? {
+            return Err(StoreError);
         }
+        replayed.push((at, record));
+    }
+    let saved = match captured {
+        Some(data) => pending_replies::publish(&tx, data)?,
         None => publish_reply_on(&tx, launch_key, source, text, event_key)?,
     };
     tx.commit()?;
-    for record in replayed {
-        // A concurrent drain may already have removed the deduplicated event.
-        let _ = fs::remove_file(record);
+    for (at, record) in replayed {
+        pending_replies::finish(&record, at);
     }
     if saved {
         crate::live_reply::notify_reply(path, launch_key);

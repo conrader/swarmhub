@@ -127,7 +127,7 @@ pub(crate) fn save_codex_for_core(journal: &Path, core: &str, result: &Value) ->
 
 pub(crate) fn save_codex_for_template(journal: &Path, core: &str, result: &Value, template: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let (key, merge) = codex_update(result, template, crate::history::now());
-    upsert_for_core(&mut crate::history::connection(journal)?, core, &key, merge)
+    upsert_for_core(&mut crate::history::queued_writer(journal)?, core, &key, merge)
 }
 
 fn codex_update<'a>(result: &'a Value, template: Option<&'a str>, now: i64)
@@ -157,19 +157,7 @@ fn key(provider: &str, account: Option<&str>) -> String {
 /// the one to save, or `None` to leave the row as it is.
 fn upsert(journal: &Path, launch: &str, key: &str, update: impl Fn(Option<&Quota>) -> Option<Quota>)
     -> Result<(), Box<dyn std::error::Error>> {
-    upsert_on(&mut crate::history::connection(journal)?, launch, key, false, update)
-}
-
-fn saved_for_core(db: &Connection, core: &str, key: &str) -> Result<Option<Quota>, Box<dyn std::error::Error>> {
-    let previous: Option<String> = db.query_row(
-        "SELECT reading FROM codex_quota WHERE core_id=?1 AND account_id=?2", params![core, key], |r| r.get(0)
-    ).optional()?;
-    Ok(previous.as_deref().map(serde_json::from_str).transpose()?)
-}
-
-fn saved(db: &Connection, launch: &str, key: &str) -> Result<(String, Option<Quota>), Box<dyn std::error::Error>> {
-    let core: String = db.query_row("SELECT core_id FROM journal WHERE launch_key=?1", [launch], |r| r.get(0))?;
-    Ok((core.clone(), saved_for_core(db, &core, key)?))
+    upsert_on(&mut crate::history::queued_writer(journal)?, launch, key, update)
 }
 
 fn upsert_for_core(
@@ -178,32 +166,52 @@ fn upsert_for_core(
     key: &str,
     update: impl Fn(Option<&Quota>) -> Option<Quota>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let current = saved_for_core(&tx, core, key)?;
-    if let Some(quota) = update(current.as_ref()) {
-        tx.execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES(?1,?2,?3)
-            ON CONFLICT(core_id,account_id) DO UPDATE SET reading=excluded.reading",
-            params![core, key, serde_json::to_string(&quota)?])?;
-    }
-    tx.commit()?;
-    Ok(())
+    merge_reading(db, key, |_| Ok(core.to_owned()), update)
 }
 
-/// `read_first`: look without a transaction and take the write lock only when there is something to save (the
-/// status line runs often and must not queue behind the journal's writers for an unchanged reading). The merge
-/// is redone under the lock, so a reading another process saved meanwhile is not lost.
-fn upsert_on(db: &mut Connection, launch: &str, key: &str, read_first: bool, update: impl Fn(Option<&Quota>) -> Option<Quota>)
+fn upsert_on(db: &mut Connection, launch: &str, key: &str, update: impl Fn(Option<&Quota>) -> Option<Quota>)
     -> Result<(), Box<dyn std::error::Error>> {
-    if read_first && update(saved(db, launch, key)?.1.as_ref()).is_none() {
+    merge_reading(db, key, |db| {
+        db.query_row("SELECT core_id FROM journal WHERE launch_key=?1", [launch], |r| r.get(0))
+    }, update)
+}
+
+// Parse and serialize before writer admission. Unchanged status lines and
+// irrelevant buckets never queue for the lock. Recheck both the launch binding
+// and raw reading under BEGIN IMMEDIATE so concurrent sparse updates compose.
+fn merge_reading(
+    db: &mut Connection,
+    key: &str,
+    resolve: impl Fn(&Connection) -> rusqlite::Result<String>,
+    update: impl Fn(Option<&Quota>) -> Option<Quota>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let read = |db: &Connection| -> rusqlite::Result<(String, Option<String>)> {
+        let core = resolve(db)?;
+        let reading = db.query_row(
+            "SELECT reading FROM codex_quota WHERE core_id=?1 AND account_id=?2",
+            params![core, key], |r| r.get(0),
+        ).optional()?;
+        Ok((core, reading))
+    };
+    let merge = |raw: Option<&str>| -> serde_json::Result<Option<String>> {
+        let current = raw.map(serde_json::from_str).transpose()?;
+        update(current.as_ref()).as_ref().map(serde_json::to_string).transpose()
+    };
+    let previous = read(db)?;
+    let Some(mut reading) = merge(previous.1.as_deref())? else {
         return Ok(());
-    }
+    };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (core, current) = saved(&tx, launch, key)?;
-    if let Some(quota) = update(current.as_ref()) {
-        tx.execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES(?1,?2,?3)
-            ON CONFLICT(core_id,account_id) DO UPDATE SET reading=excluded.reading",
-            params![core, key, serde_json::to_string(&quota)?])?;
+    let current = read(&tx)?;
+    if current != previous {
+        let Some(updated) = merge(current.1.as_deref())? else {
+            return Ok(());
+        };
+        reading = updated;
     }
+    tx.execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES(?1,?2,?3)
+        ON CONFLICT(core_id,account_id) DO UPDATE SET reading=excluded.reading",
+        params![current.0, key, reading])?;
     tx.commit()?;
     Ok(())
 }
@@ -311,10 +319,9 @@ pub(crate) fn save_claude(journal: &Path, launch: &str, status: &Value, who: &Cl
     if !limits.is_object() {
         return Ok(());
     }
-    let mut db = crate::history::connection(journal)?;
-    db.busy_timeout(STATUS_LINE_WAIT)?;
+    let mut db = crate::history::connect(journal, STATUS_LINE_WAIT)?;
     let now = crate::history::now();
-    upsert_on(&mut db, launch, &key("Claude", who.account.as_deref()), true, |current| merge_claude(current, who, limits, now))
+    upsert_on(&mut db, launch, &key("Claude", who.account.as_deref()), |current| merge_claude(current, who, limits, now))
 }
 
 /// "5-hour 12% · weekly 48%": what SwarmHub's Claude status line shows when the person has none of their own.
@@ -749,6 +756,36 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_sparse_quota_saves_merge_after_writer_admission() {
+        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let launch = crate::bots::testing::session(&history, "Agent", "t1");
+        let path = history.file();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for field in ["primary", "secondary"] {
+                let (launch, barrier) = (&launch, &barrier);
+                scope.spawn(move || {
+                    let mut db = crate::history::queued_writer(path).unwrap();
+                    let snapshot = json!({(field): {"usedPercent": 33}});
+                    let first = std::cell::Cell::new(true);
+                    upsert_on(&mut db, launch, "account", |current| {
+                        if first.replace(false) {
+                            // Both writers observed the same empty row.
+                            assert!(current.is_none());
+                            barrier.wait();
+                        }
+                        merge_codex(current, Some("account"), &snapshot, 1)
+                    }).unwrap();
+                });
+            }
+        });
+        let saved = readings(&history.db().unwrap(), "core").unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].primary.as_ref().unwrap().used_percent, 33);
+        assert_eq!(saved[0].secondary.as_ref().unwrap().used_percent, 33);
+    }
+
+    #[test]
     fn an_unchanged_status_line_reading_takes_no_write_lock() {
         let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
         let launch = crate::bots::testing::session(&history, "Agent", "t1");
@@ -789,10 +826,10 @@ mod tests {
         // An account not read for over a week does not keep Claude working; one read lately does.
         let mut db_rw = crate::history::connection(history.file()).unwrap();
         let mut stale = merge_claude(None, &who("B", false), &full(40)["rate_limits"], now - CLAUDE_STALE_MS - 1).unwrap();
-        upsert_on(&mut db_rw, &launch, &key("Claude", Some("B")), false, |_| Some(stale.clone())).unwrap();
+        upsert_on(&mut db_rw, &launch, &key("Claude", Some("B")), |_| Some(stale.clone())).unwrap();
         assert!(is_out(&out_of_quota(&db, now).unwrap(), "swarmhub-claude"), "stale non-full B, current full A");
         stale.updated_ms = now - 1;
-        upsert_on(&mut db_rw, &launch, &key("Claude", Some("B")), false, |_| Some(stale.clone())).unwrap();
+        upsert_on(&mut db_rw, &launch, &key("Claude", Some("B")), |_| Some(stale.clone())).unwrap();
         assert!(!is_out(&out_of_quota(&db, now).unwrap(), "swarmhub-claude"), "fresh non-full B");
         // Extra usage keeps a full account working.
         save_claude(history.file(), &launch, &full(100), &who("B", true)).unwrap();
