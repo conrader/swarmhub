@@ -1652,21 +1652,58 @@ pub(crate) fn rode(ctx: &Ctx<'_>, rows: &[i64], carrier: Option<i64>, task: i64)
     Ok(())
 }
 
-/// Notices typed as sections of `carrier`'s task are typed with that task, once the journal confirms it was sent.
-/// A row that is no longer waiting, or whose text changed meanwhile (a main note took new flags), is left as it
-/// is and typed on its own: a repeat is better than a notice that is lost.
-pub(crate) fn merged(ctx: &Ctx<'_>, rows: &[(i64, &str)], carrier: i64, task: i64) -> rusqlite::Result<()> {
-    if !task_sent(ctx, task)? {
-        return Ok(());
-    }
-    for (row, text) in rows {
-        if ctx.db.execute(
-            "INSERT INTO bot_outbox_rides(outbox,carrier,task)
-             SELECT id,?2,?3 FROM bot_outbox WHERE id=?1 AND state='pending' AND text=?4",
-            params![row, carrier, task, text],
-        )? == 1 {
-            typed(ctx, *row)?;
+/// A merged notice or deferred tell has no task column of its own. Fence
+/// its outbox ID in the carrier claim transaction, before crossing the
+/// transport boundary. Only a proven refusal releases it for another turn.
+pub(super) fn reserve_section(
+    ctx: &Ctx<'_>, id: i64, carrier: i64, task: i64, text: Option<&str>,
+) -> rusqlite::Result<()> {
+    let saved = ctx.db.execute(
+        "INSERT INTO bot_state(key,value)
+         SELECT 'section:'||id,json_array(?2,?3,state,give_up_ms) FROM bot_outbox
+         WHERE id=?1 AND task IS NULL AND
+           ((?4 IS NULL AND state='deferred') OR
+            (?4=text AND state='pending' AND give_up_ms>?5 AND retry_after_ms<=?5))",
+        params![id, carrier, task, text, ctx.now],
+    )?;
+    if saved != 1 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+    ctx.db.execute(
+        "UPDATE bot_outbox SET state='typing',delivery_receipt='uncertain',give_up_ms=?2 WHERE id=?1",
+        params![id, ctx.now.saturating_add(CONFIRM_MS)],
+    )?;
+    Ok(())
+}
+
+pub(super) fn settle_sections(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
+    let rows = ctx.db.prepare_cached(
+        "SELECT o.id,s.value,j.state='sent' OR EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=j.id)
+              OR EXISTS(SELECT 1 FROM journal_reply_links WHERE task_id=j.id)
+              OR EXISTS(SELECT 1 FROM journal WHERE answers_task=j.id),j.state='not_sent',o.state
+         FROM bot_state s CROSS JOIN bot_outbox o ON o.id=CAST(substr(s.key,9) AS INTEGER)
+         LEFT JOIN journal j ON j.id=json_extract(s.value,'$[1]') WHERE s.key GLOB 'section:*'",
+    )?.query_map([], |r| Ok((
+        r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<bool>>(2)?,
+        r.get::<_,Option<bool>>(3)?, r.get::<_,String>(4)?,
+    )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, value, sent, refused, state) in rows {
+        if matches!(state.as_str(), "typing" | "failed") {
+            if sent == Some(true) {
+                ctx.db.execute(
+                    "INSERT INTO bot_outbox_rides(outbox,carrier,task)
+                     VALUES(?1,json_extract(?2,'$[0]'),json_extract(?2,'$[1]'))", params![id, value],
+                )?;
+                typed(ctx, id)?;
+            } else if refused == Some(true) {
+                ctx.db.execute(
+                    "UPDATE bot_outbox SET state=json_extract(?2,'$[2]'),give_up_ms=json_extract(?2,'$[3]'),
+                     delivery_receipt=CASE WHEN cause IN ('message','outcome') THEN 'unsent' END,
+                     detail=NULL WHERE id=?1", params![id, value],
+                )?;
+            } else {
+                continue;
+            }
         }
+        ctx.db.execute("DELETE FROM bot_state WHERE key IN ('section:'||?1,'riding:'||?1)", [id])?;
     }
     Ok(())
 }
@@ -1766,9 +1803,9 @@ fn warn_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
                 o.retry_after_ms>0 OR EXISTS(SELECT 1 FROM person_pending p
                        WHERE p.bot=o.bot AND p.state IN ('pending','delivering'))
          FROM bot_outbox o JOIN bot_messages m ON m.id=o.message
-         WHERE o.state IN ('pending','typing') AND o.cause IN ('message','outcome')
+         WHERE o.state IN ('pending','typing') AND o.cause IN ('message','outcome') AND o.message IS NOT NULL
            AND o.created_ms+min(90000,(o.give_up_ms-o.created_ms)/2)<=?1 AND o.give_up_ms>?1
-           AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='delivery_warned:'||o.id)
+           AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key IN ('delivery_warned:'||o.id,'section:'||o.id))
            AND NOT EXISTS(SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
          ORDER BY o.id LIMIT 50",
     )?.query_map([ctx.now], |r| Ok((
@@ -1808,7 +1845,7 @@ fn defer_sleeping_outcomes(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
     // delivery semantics. Do not mix it into an unrelated person's turn.
     ctx.db.execute(
         "UPDATE bot_outbox SET state='deferred',detail='Waiting for the bot to wake.',retry_after_ms=0
-         WHERE state='pending' AND cause='outcome' AND give_up_ms<=?1 AND task IS NULL
+         WHERE state='pending' AND cause='outcome' AND (give_up_ms<=?1 OR created_ms<=?1-3600000) AND task IS NULL
            AND goal IS NULL AND mission IS NULL
            AND EXISTS(SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)
            AND NOT EXISTS(SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)
@@ -1841,6 +1878,7 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         SETTLED_ATTEMPTS,
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
     for id in settled { reconcile_delivery(ctx, id)?; }
+    settle_sections(ctx)?;
     defer_sleeping_outcomes(ctx)?;
     warn_waiting(ctx)?;
     // A transport call may still be returning when its cutoff arrives. Arm the associated
@@ -1851,7 +1889,7 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         [ctx.now])?;
     // Close ambiguous attempts at their cutoff without replaying or claiming delivery.
     let uncertain = ctx.db.execute("UPDATE bot_outbox SET state='failed',detail='The delivery deadline passed without confirmation.'
-        WHERE cause IN ('message','outcome','checkin') AND state='typing' AND delivery_receipt='uncertain' AND give_up_ms<=?1
+        WHERE state='typing' AND delivery_receipt='uncertain' AND give_up_ms<=?1
           AND NOT EXISTS(SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)", [ctx.now])?;
     let late: Vec<i64> = ctx
         .db
@@ -1952,6 +1990,21 @@ fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
         [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
     )?;
     if state != "pending" || reconcile_pending(ctx, id)? {
+        return Ok(false);
+    }
+    // The person queue owns this terminal until the model switch can
+    // safely finish. Recheck at most once per wake window, up to the
+    // same hard lifetime used for other session replacements.
+    if ctx.now < created_ms.saturating_add(SESSION_REPLACE_CAP_MS)
+        && ctx.db.execute(
+            "UPDATE bot_outbox SET give_up_ms=min(created_ms+?2,?3)
+             WHERE id=?1 AND cause IN ('message','outcome') AND message IS NOT NULL
+               AND EXISTS(SELECT 1 FROM person_pending p JOIN journal j ON j.id=p.task
+                 WHERE p.bot=bot_outbox.bot AND p.state IN ('pending','delivering')
+                   AND j.detail LIKE 'Model switch%')",
+            params![id, SESSION_REPLACE_CAP_MS, ctx.now.saturating_add(MIN_WAKE_GRACE_MS)],
+        )? == 1
+    {
         return Ok(false);
     }
     if result && (held || matches!(reason.as_deref(), Some("working" | "ready" | "prompt"))) {
@@ -3474,6 +3527,32 @@ mod tests {
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='failed' AND outcome IS NULL
             AND delivery_receipt='uncertain' AND typed_ms IS NULL"), 1);
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='typed' AND outcome='replied'"), 1);
+    }
+
+    #[test]
+    fn ambiguous_sections_wait_for_the_carrier_receipt_across_recovery() {
+        let (_dir, history) = testing::journal(&["A", "B"]);
+        let set = Settings::default();
+        let db = crate::history::connection(history.file()).unwrap();
+        let (task, section) = testing::at(&history, T0, &set, |ctx| {
+            let post_wake = || post(ctx, Post { bot: "b-id", cause: "outcome", text: "wake", ..Default::default() });
+            let carrier = post_wake()?;
+            let other = post_wake()?;
+            ctx.db.execute("INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+                VALUES('fixture','b','task','unconfirmed','delivery',1)", [])?;
+            let task = ctx.db.last_insert_rowid();
+            ctx.db.execute("UPDATE bot_outbox SET task=?2,state='typing',delivery_receipt='uncertain'
+                WHERE id=?1", params![carrier,task])?;
+            reserve_section(ctx, other, carrier, task, Some("wake"))?;
+            Ok((task,other))
+        });
+        crate::bots::desk::recover_outbox(&history);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='typing'"), 2);
+        db.execute("UPDATE journal SET state='sent' WHERE id=?1", [task]).unwrap();
+        for at in [T0+1,T0+2] { testing::at(&history, at, &set, give_up); }
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='typed'"), 2);
+        assert_eq!(count(&history, "SELECT outbox FROM bot_outbox_rides"), section);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_state WHERE key GLOB 'section:*'"), 0);
     }
 
     #[test]

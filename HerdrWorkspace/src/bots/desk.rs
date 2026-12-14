@@ -537,13 +537,15 @@ pub(crate) fn recover_outbox(history: &crate::History) {
             AND NOT EXISTS(SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)")?
             .query_map([], |r| r.get(0))?.collect::<Result<Vec<i64>,_>>()?;
         for id in ids { rules::reconcile_delivery(ctx,id)?; }
-        Ok(())
+        rules::settle_sections(ctx)
     });
     if let Ok(db) = history.db() {
         let _ = db.execute(
             "UPDATE bot_outbox SET state='typed',typed_ms=coalesce(typed_ms,?1),
                     detail='The workspace restarted while this was being typed.'
-             WHERE state='typing' AND cause NOT IN ('message','outcome','checkin') AND NOT EXISTS (
+             WHERE state='typing' AND cause NOT IN ('message','outcome','checkin')
+               AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='section:'||bot_outbox.id)
+               AND NOT EXISTS (
                 SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id
              )",
             [now()],
@@ -2610,6 +2612,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         if item.recoverable && rules::reconcile_pending(ctx, item.id)? {
             return Ok(false);
         }
+        for (row, _) in &merging {
+            if rules::reconcile_pending(ctx, *row)? { return Ok(false); }
+        }
         let changed = ctx.db.execute(
             &format!(
                 "UPDATE bot_outbox SET state='typing',task=?2,delivery_receipt=CASE WHEN ?4 THEN 'uncertain' END WHERE id=?1 AND state='pending' AND give_up_ms>?3 AND retry_after_ms<=?3
@@ -2621,8 +2626,14 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             // A main note that took new flags since it was read is read again (a mission's request was resized).
             params![item.id, record, ctx.now, item.recoverable, item.mission.is_none().then_some(&item.text)],
         )?;
-        if changed == 1 && item.recoverable {
-            rules::begin_confirmation(ctx, item.id)?;
+        if changed == 1 {
+            if item.recoverable { rules::begin_confirmation(ctx, item.id)?; }
+            for (row, text) in &merging {
+                rules::reserve_section(ctx, *row, item.id, record, Some(text))?;
+            }
+            for row in &riding {
+                rules::reserve_section(ctx, *row, item.id, record, None)?;
+            }
         }
         Ok(changed == 1)
     }).unwrap_or(false);
@@ -2647,11 +2658,8 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     if sent.is_ok() && carry.is_some() {
         let _ = w.history.db().map(|db| super::quota_fallback::carried(&db, &bot.id));
     }
-    if sent.is_ok() && !merging.is_empty() {
-        let _ = super::write(&w.history, |ctx| rules::merged(ctx, &merging, item.id, record));
-    }
-    if sent.is_ok() && !riding.is_empty() {
-        let _ = super::write(&w.history, |ctx| rules::rode(ctx, &riding, Some(item.id), record));
+    if !merging.is_empty() || !riding.is_empty() {
+        let _ = super::write(&w.history, rules::settle_sections);
     }
     if item.recoverable {
         let settled = super::write(&w.history, |ctx| {
