@@ -2937,8 +2937,7 @@ mod tests {
         let (tmp, db, task, probe, file) = dispatch_fixture();
         fs::write(&file, audit_turn(5, probe.at_ms)).unwrap();
         let mut seen = SeenTranscripts::new();
-        let conn = db.db().unwrap();
-        conn.execute_batch(
+        db.db().unwrap().execute_batch(
             "CREATE TRIGGER fail_reply BEFORE INSERT ON journal WHEN NEW.kind='reply'
              BEGIN SELECT RAISE(ABORT,'transient failure'); END;",
         ).unwrap();
@@ -2953,10 +2952,10 @@ mod tests {
         let next = Dispatch::begin_at(&db, &probe.launch, None, "Next", tmp.path().into()).unwrap();
         assert_eq!(next.after_step, Some(6));
         assert!(poll(&mut seen).is_err());
-        conn.execute_batch("DROP TRIGGER fail_reply").unwrap();
+        db.db().unwrap().execute_batch("DROP TRIGGER fail_reply").unwrap();
         poll(&mut seen).unwrap();
         poll(&mut seen).unwrap();
-        assert_eq!(conn.query_row(
+        assert_eq!(db.db().unwrap().query_row(
             "SELECT count(*),min(r.task) FROM journal j LEFT JOIN task_reply_receipts r ON r.reply=j.id
              WHERE j.kind='reply'", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         ).unwrap(), (1, task));
