@@ -2008,6 +2008,19 @@ pub(crate) fn migrate(
              lead INTEGER NOT NULL REFERENCES journal(id) ON DELETE CASCADE
          );
          CREATE INDEX IF NOT EXISTS person_turn_members_by_lead ON person_turn_members(lead);
+         CREATE TABLE IF NOT EXISTS user_link_repairs (
+             reply INTEGER PRIMARY KEY REFERENCES journal(id) ON DELETE CASCADE
+         );
+         CREATE TRIGGER IF NOT EXISTS repair_receipt_link AFTER INSERT ON task_reply_receipts
+         BEGIN
+             INSERT OR IGNORE INTO user_link_repairs VALUES(NEW.reply);
+         END;
+         CREATE TRIGGER IF NOT EXISTS repair_turn_links AFTER INSERT ON person_turn_members
+         BEGIN
+             INSERT OR IGNORE INTO user_link_repairs
+             SELECT reply_id FROM journal_reply_links WHERE task_id IN
+                 (SELECT task FROM person_turn_members WHERE lead=NEW.lead);
+         END;
          CREATE INDEX IF NOT EXISTS helper_followups_by_bot ON helper_followups(bot, launch);
          CREATE INDEX IF NOT EXISTS journal_nudge_tasks ON journal(core_id,address,created_ms,id)
              WHERE kind='task' AND task_origin='user' AND state IN ('sent','unconfirmed') AND in_reply_to IS NULL;
@@ -2077,6 +2090,10 @@ pub fn publish_reply(
     // A keyed Codex event can survive a longer writer stall outside the
     // journal. Unkeyed hooks cannot be retried safely, so keep their full wait.
     let durable = event_key.filter(|key| source == "Codex" && key.starts_with("codex:"));
+    // Serialize keyed hooks from capture through commit or durable fallback.
+    // Charge time behind another publisher to the same SQLite wait budget.
+    let started = std::time::Instant::now();
+    let _publication = durable.map(|_| pending_replies::publication_lock(path)).transpose()?;
     if let Some(event) = durable
         && pending_replies::exists(path, launch_key, event)
     {
@@ -2093,7 +2110,7 @@ pub fn publish_reply(
         None
     };
     let wait = match durable {
-        Some(_) => Duration::from_secs(4),
+        Some(_) => Duration::from_secs(4).saturating_sub(started.elapsed()),
         None => Duration::from_secs(u64::from(crate::agent::REPLY_HOOK_SECONDS).saturating_sub(10)),
     };
     // Directory enumeration, JSON decoding and quarantine can block on I/O

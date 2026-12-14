@@ -565,12 +565,22 @@ fn sync_user_links(db: &rusqlite::Connection) -> rusqlite::Result<()> {
         "SELECT max(id) FROM (SELECT id FROM journal WHERE id>?1 ORDER BY id LIMIT 500)",
         [cursor], |r| r.get(0),
     )?;
-    let Some(end) = end else { return Ok(()) };
+    // A receipt can arrive after the journal cursor passed its reply. A new
+    // member can also expand an already linked turn. Consume one bounded
+    // batch of trigger-enqueued IDs in the same transaction as the links.
+    let repair_end: Option<i64> = db.query_row(
+        "SELECT max(reply) FROM (SELECT reply FROM user_link_repairs ORDER BY reply LIMIT 500)",
+        [], |r| r.get(0),
+    )?;
+    if end.is_none() && repair_end.is_none() { return Ok(()); }
     db.execute(
         "WITH exact(reply,task) AS (
              SELECT j.id,coalesce(j.answers_task,r.task,j.reply_to_id)
              FROM journal j LEFT JOIN task_reply_receipts r ON r.reply=j.id
-             WHERE j.id>?1 AND j.id<=?2 AND j.kind='reply' AND j.detail IS NOT 'fast_desk'
+             WHERE j.id IN (
+                 SELECT id FROM journal WHERE id>?1 AND id<=?2
+                 UNION ALL SELECT reply FROM user_link_repairs WHERE reply<=?3
+             ) AND j.kind='reply' AND j.detail IS NOT 'fast_desk'
          )
          INSERT OR IGNORE INTO journal_reply_links(reply_id,task_id)
          SELECT e.reply,coalesce(member.task,t.id) FROM exact e
@@ -578,26 +588,42 @@ fn sync_user_links(db: &rusqlite::Connection) -> rusqlite::Result<()> {
          LEFT JOIN person_turn_members own ON own.task=t.id
          LEFT JOIN person_turn_members member ON member.lead=own.lead
          WHERE t.id<e.reply AND t.state!='not_sent'",
-        params![cursor, end],
+        params![cursor, end, repair_end],
     )?;
-    db.execute(
-        "INSERT OR REPLACE INTO bot_state(key,value) VALUES('user_link_cursor',?1)", [end],
-    )?;
+    if let Some(last) = repair_end {
+        db.execute("DELETE FROM user_link_repairs WHERE reply<=?1", [last])?;
+    }
+    if let Some(end) = end {
+        db.execute(
+            "INSERT OR REPLACE INTO bot_state(key,value) VALUES('user_link_cursor',?1)", [end],
+        )?;
+    }
     Ok(())
+}
+
+const WAITING_PEOPLE: &str = "FROM person_pending p JOIN journal j ON j.id=p.task
+         WHERE p.state='pending' AND p.created_at_ms<?1-90000 AND j.state='pending'
+           AND NOT EXISTS(SELECT 1 FROM journal_reply_links WHERE task_id=p.task)
+           AND NOT EXISTS(SELECT 1 FROM bot_history WHERE journal=p.task AND code='queue_wait')
+           AND (p.bot IS NOT NULL OR j.detail IS NULL OR j.detail NOT LIKE 'Queued for %')";
+
+fn needs_person_work(db: &rusqlite::Connection, at: i64) -> rusqlite::Result<bool> {
+    db.prepare_cached(&format!(
+        "SELECT coalesce((SELECT max(id) FROM journal),0)>
+                coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='user_link_cursor'),0)
+             OR EXISTS(SELECT 1 FROM user_link_repairs)
+             OR EXISTS(SELECT 1 {WAITING_PEOPLE})"
+    ))?.query_row([at], |r| r.get(0))
 }
 
 // The notice is queue metadata, never a synthetic agent reply. Deduplicate
 // against the durable task ID so a restart or release cannot post it twice.
 fn notice_queued_people(ctx: &super::Ctx<'_>) -> rusqlite::Result<()> {
-    let waiting = ctx.db.prepare_cached(
+    let waiting = ctx.db.prepare_cached(&format!(
         "SELECT p.task,p.bot,p.created_at_ms,coalesce(j.detail,'')
-         FROM person_pending p JOIN journal j ON j.id=p.task
-         WHERE p.state='pending' AND p.created_at_ms<?1-90000 AND j.state='pending'
-           AND NOT EXISTS(SELECT 1 FROM journal_reply_links WHERE task_id=p.task)
-           AND NOT EXISTS(SELECT 1 FROM bot_history WHERE journal=p.task AND code='queue_wait')
-           AND (p.bot IS NOT NULL OR j.detail IS NULL OR j.detail NOT LIKE 'Queued for %')
+         {WAITING_PEOPLE}
          ORDER BY p.id LIMIT 50",
-    )?.query_map([ctx.now], |r| Ok((
+    ))?.query_map([ctx.now], |r| Ok((
         r.get::<_,i64>(0)?, r.get::<_,Option<String>>(1)?, r.get::<_,i64>(2)?, r.get::<_,String>(3)?,
     )))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (task, bot, created, detail) in waiting {
@@ -623,12 +649,7 @@ fn notice_queued_people(ctx: &super::Ctx<'_>) -> rusqlite::Result<()> {
 async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::JoinHandle<()>>) {
     w.parks.retry_reconciliation(&w.history).await;
     // Person queues also exist in workspaces without registered bots.
-    if w.history.reader().is_ok_and(|db| db.query_row(
-        "SELECT coalesce((SELECT max(id) FROM journal),0)>
-                coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='user_link_cursor'),0)
-             OR EXISTS(SELECT 1 FROM person_pending WHERE state='pending' AND created_at_ms<?1-90000)",
-        [now()], |r| r.get::<_,bool>(0),
-    ).unwrap_or(false)) {
+    if w.history.reader().is_ok_and(|db| needs_person_work(&db, now()).unwrap_or(false)) {
         let _ = super::write(&w.history, |ctx| {
             sync_user_links(ctx.db)?;
             notice_queued_people(ctx)
@@ -1483,7 +1504,21 @@ pub(crate) fn with_person_riders(history: &crate::history::History, agent: &Term
         Ok::<_, crate::StoreError>(warm::person_task_fits(history, key, composed)?.then(|| composed.to_owned()))
     });
     match fitted {
-        Ok(Some((riding, text))) => (text, riding),
+        Ok(Some((riding, text))) => {
+            // A person turn can also reclaim a refused deferred section.
+            let claimed = super::write(history, |ctx| {
+                for id in &riding {
+                    if rules::reconcile_pending(ctx, *id)? || !ctx.db.query_row(
+                        "SELECT state='deferred' FROM bot_outbox WHERE id=?1", [id], |r| r.get::<_,bool>(0),
+                    )? { return Ok(false); }
+                }
+                for id in &riding {
+                    ctx.db.execute("DELETE FROM bot_state WHERE key='section:'||?1", [id])?;
+                }
+                Ok(true)
+            });
+            if matches!(claimed, Ok(true)) { (text, riding) } else { (prompt, Vec::new()) }
+        },
         _ => (prompt, Vec::new()),
     }
 }
@@ -2609,10 +2644,10 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     };
     let blocked = lane_blocked_sql("bot_outbox", "?3");
     let claimed = super::write(&w.history, |ctx| {
-        if item.recoverable && rules::reconcile_pending(ctx, item.id)? {
+        if rules::reconcile_pending(ctx, item.id)? {
             return Ok(false);
         }
-        for (row, _) in &merging {
+        for row in merging.iter().map(|(id, _)| id).chain(&riding) {
             if rules::reconcile_pending(ctx, *row)? { return Ok(false); }
         }
         let changed = ctx.db.execute(
@@ -2627,6 +2662,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             params![item.id, record, ctx.now, item.recoverable, item.mission.is_none().then_some(&item.text)],
         )?;
         if changed == 1 {
+            ctx.db.execute("DELETE FROM bot_state WHERE key='section:'||?1", [item.id])?;
             if item.recoverable { rules::begin_confirmation(ctx, item.id)?; }
             for (row, text) in &merging {
                 rules::reserve_section(ctx, *row, item.id, record, Some(text))?;
@@ -3356,6 +3392,50 @@ mod tests {
 
     use super::*;
     use crate::bots::{Settings, plans::When, testing};
+
+    #[test]
+    fn late_receipt_and_membership_repair_links_without_new_journal_rows() {
+        let (_dir, history) = testing::journal(&["Alpha"]);
+        let db = history.db().unwrap();
+        db.execute_batch("INSERT INTO journal(core_id,agent,kind,state,text,at_ms,task_origin)
+            VALUES('core','a','task','sent','first',1,'user'),
+                  ('core','a','task','sent','second',2,'user'),
+                  ('core','a','reply','received','answer',3,NULL);").unwrap();
+        let reply = db.last_insert_rowid();
+        let links = || db.query_row("SELECT count(*) FROM journal_reply_links WHERE reply_id=?1",
+            [reply], |r| r.get::<_,i64>(0)).unwrap();
+        sync_user_links(&db).unwrap();
+        assert_eq!(links(), 0);
+        assert!(!needs_person_work(&db, 4).unwrap());
+        db.execute("INSERT INTO task_reply_receipts VALUES(?1-2,?1)", [reply]).unwrap();
+        assert!(needs_person_work(&db, 5).unwrap());
+        sync_user_links(&db).unwrap();
+        assert_eq!(links(), 1);
+        db.execute("INSERT INTO person_turn_members(task,lead) VALUES(?1-2,?1-2),(?1-1,?1-2)", [reply]).unwrap();
+        assert!(needs_person_work(&db, 6).unwrap());
+        sync_user_links(&db).unwrap();
+        assert_eq!(links(), 2);
+        assert!(!needs_person_work(&db, 7).unwrap());
+    }
+
+    #[test]
+    fn noticed_queues_do_not_request_another_writer() {
+        let (_dir, history) = testing::journal(&["Alpha"]);
+        let db = crate::history::connection(history.file()).unwrap();
+        db.execute_batch("INSERT INTO journal(core_id,agent,kind,state,text,at_ms,task_origin)
+            VALUES('core','a','task','pending','bot',1,'user'),
+                  ('core','b','task','pending','plain',1,'user');
+            INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms)
+            SELECT CASE WHEN text='bot' THEN 'alpha-id' END,'core','',0,id,text,1
+            FROM journal WHERE text IN ('bot','plain');").unwrap();
+        sync_user_links(&db).unwrap();
+        assert!(!needs_person_work(&db, 90001).unwrap());
+        assert!(needs_person_work(&db, 90002).unwrap());
+        testing::at(&history, 90002, &Settings::default(), notice_queued_people);
+        for at in [90003, 120000, 900000] {
+            assert!(!needs_person_work(&db, at).unwrap());
+        }
+    }
 
     #[test]
     fn queued_turn_has_one_wait_notice_and_only_real_answers_link_the_burst() {

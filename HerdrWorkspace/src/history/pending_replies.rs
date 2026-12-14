@@ -19,6 +19,14 @@ pub(super) struct Pending {
     after: Option<i64>,
 }
 
+// Separate from the directory lock used to quarantine invalid records.
+// Hook processes and the background drain must take this before scanning.
+pub(super) fn publication_lock(path: &Path) -> Result<File, StoreError> {
+    let lock = private_file(&path.with_extension("pending-replies.lock")).map_err(|_| StoreError)?;
+    lock.lock().map_err(|_| StoreError)?;
+    Ok(lock)
+}
+
 fn folder(path: &Path) -> PathBuf {
     path.with_extension("pending-replies")
 }
@@ -251,8 +259,7 @@ fn sort_records(queued: &mut [Queued]) {
     queued.sort_by(|(at, path, _), (other, other_path, _)| (at, path).cmp(&(other, other_path)));
 }
 
-// A later arrival still carries its capture boundary and timestamp. The
-// unique event key makes this snapshot safe to race with a concurrent drain.
+// The publication lock keeps the snapshot stable through writer admission.
 pub(super) fn before(path: &Path, live: &Pending) -> Result<Vec<Queued>, StoreError> {
     let mut queued = records(path)?;
     queued.retain(|(at, _, data)| data.launch == live.launch && *at <= live.captured_at);
@@ -261,6 +268,8 @@ pub(super) fn before(path: &Path, live: &Pending) -> Result<Vec<Queued>, StoreEr
 }
 
 fn drain(path: &Path) {
+    if !folder(path).is_dir() { return; }
+    let Ok(_publication) = publication_lock(path) else { return };
     if let Ok(queued) = records(path) {
         replay_in_order(path, queued);
     }
@@ -633,6 +642,35 @@ mod tests {
                 .unwrap(),
             3
         );
+    }
+
+    #[test]
+    fn publisher_waits_for_older_fallback_before_scanning() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let path = history.file();
+        let (_, key) = history.start_launch("core", "bot", "Boot", None, "{}", "").unwrap().unwrap();
+        let guard = publication_lock(path).unwrap();
+        let old = capture(path, &key, "codex:first", "first").unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let (done, result) = std::sync::mpsc::channel();
+            let launch = &key;
+            scope.spawn(move || {
+                done.send(publish_reply(path, launch, "Codex", "second", Some("codex:second"))).unwrap();
+            });
+            assert!(matches!(result.recv_timeout(Duration::from_millis(200)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            // The newer hook cannot own the SQLite writer while awaiting the fence.
+            history.db().unwrap().execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+            persist(path, old).unwrap();
+            drop(guard);
+            assert!(result.recv().unwrap().unwrap());
+        });
+        let answers = history.db().unwrap().prepare(
+            "SELECT text FROM journal WHERE kind='reply' ORDER BY id"
+        ).unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(answers, ["first", "second"]);
     }
 
     #[test]

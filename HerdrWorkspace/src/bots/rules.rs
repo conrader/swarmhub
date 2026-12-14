@@ -1545,6 +1545,13 @@ pub(super) fn begin_confirmation(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()>
 // unique task column. Recheck under the same writer lock as claim or expiry.
 // Only an exact task reference counts. A later reply in the same session does not.
 pub(super) fn reconcile_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
+    if ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM bot_state WHERE key='section:'||?1)",
+        [id], |r| r.get(0))?
+    {
+        settle_matching_sections(ctx, &format!("section:{id}"))?;
+        return ctx.db.query_row("SELECT state NOT IN ('pending','deferred') FROM bot_outbox WHERE id=?1",
+            [id], |r| r.get(0));
+    }
     let found = ctx.db.execute(
         "UPDATE bot_outbox AS o SET state='typing',task=j.id,delivery_receipt='uncertain'
          FROM journal j WHERE o.id=?1 AND o.state='pending' AND o.cause IN ('message','outcome','checkin')
@@ -1659,7 +1666,7 @@ pub(super) fn reserve_section(
     ctx: &Ctx<'_>, id: i64, carrier: i64, task: i64, text: Option<&str>,
 ) -> rusqlite::Result<()> {
     let saved = ctx.db.execute(
-        "INSERT INTO bot_state(key,value)
+        "INSERT OR REPLACE INTO bot_state(key,value)
          SELECT 'section:'||id,json_array(?2,?3,state,give_up_ms) FROM bot_outbox
          WHERE id=?1 AND task IS NULL AND
            ((?4 IS NULL AND state='deferred') OR
@@ -1675,30 +1682,43 @@ pub(super) fn reserve_section(
 }
 
 pub(super) fn settle_sections(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
+    settle_matching_sections(ctx, "section:*")
+}
+
+fn settle_matching_sections(ctx: &Ctx<'_>, pattern: &str) -> rusqlite::Result<()> {
     let rows = ctx.db.prepare_cached(
         "SELECT o.id,s.value,j.state='sent' OR EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=j.id)
               OR EXISTS(SELECT 1 FROM journal_reply_links WHERE task_id=j.id)
-              OR EXISTS(SELECT 1 FROM journal WHERE answers_task=j.id),j.state='not_sent',o.state
+              OR EXISTS(SELECT 1 FROM journal WHERE answers_task=j.id),j.state='not_sent',o.state,
+              json_array_length(s.value)>4
          FROM bot_state s CROSS JOIN bot_outbox o ON o.id=CAST(substr(s.key,9) AS INTEGER)
-         LEFT JOIN journal j ON j.id=json_extract(s.value,'$[1]') WHERE s.key GLOB 'section:*'",
-    )?.query_map([], |r| Ok((
+         LEFT JOIN journal j ON j.id=json_extract(s.value,'$[1]') WHERE s.key GLOB ?1",
+    )?.query_map([pattern], |r| Ok((
         r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<bool>>(2)?,
-        r.get::<_,Option<bool>>(3)?, r.get::<_,String>(4)?,
+        r.get::<_,Option<bool>>(3)?, r.get::<_,String>(4)?, r.get::<_,bool>(5)?,
     )))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, value, sent, refused, state) in rows {
-        if matches!(state.as_str(), "typing" | "failed") {
+    for (id, value, sent, refused, state, restored) in rows {
+        if matches!(state.as_str(), "typing" | "failed" | "pending" | "deferred") {
             if sent == Some(true) {
                 ctx.db.execute(
                     "INSERT INTO bot_outbox_rides(outbox,carrier,task)
                      VALUES(?1,json_extract(?2,'$[0]'),json_extract(?2,'$[1]'))", params![id, value],
                 )?;
                 typed(ctx, id)?;
+            } else if restored {
+                // A later expiry must not restore the same refusal again.
+                if state != "failed" { continue; }
             } else if refused == Some(true) {
                 ctx.db.execute(
                     "UPDATE bot_outbox SET state=json_extract(?2,'$[2]'),give_up_ms=json_extract(?2,'$[3]'),
                      delivery_receipt=CASE WHEN cause IN ('message','outcome') THEN 'unsent' END,
                      detail=NULL WHERE id=?1", params![id, value],
                 )?;
+                // Keep the exact carrier and task until a new claim replaces them.
+                ctx.db.execute("UPDATE bot_state SET value=json_insert(value,'$[4]',1)
+                    WHERE key='section:'||?1", [id])?;
+                ctx.db.execute("DELETE FROM bot_state WHERE key='riding:'||?1", [id])?;
+                continue;
             } else {
                 continue;
             }
@@ -3527,6 +3547,41 @@ mod tests {
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='failed' AND outcome IS NULL
             AND delivery_receipt='uncertain' AND typed_ms IS NULL"), 1);
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='typed' AND outcome='replied'"), 1);
+    }
+
+    #[test]
+    fn refused_sections_recheck_the_carrier_before_reclaim() {
+        let (_dir, history) = testing::journal(&["A", "B"]);
+        testing::at(&history, T0, &Settings::default(), |ctx| {
+            let wake = |deferred| post(ctx, Post {
+                bot: "b-id", cause: "outcome", text: "wake", deferred, ..Default::default()
+            });
+            let carrier = wake(false)?;
+            let merged = wake(false)?;
+            let rider = wake(true)?;
+            ctx.db.execute("INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+                VALUES('fixture','b','task','not_sent','delivery',1)", [])?;
+            let task = ctx.db.last_insert_rowid();
+            ctx.db.execute("UPDATE bot_outbox SET task=?2,state='typing' WHERE id=?1", params![carrier,task])?;
+            reserve_section(ctx, merged, carrier, task, Some("wake"))?;
+            reserve_section(ctx, rider, carrier, task, None)?;
+            assert!(reconcile_delivery(ctx, carrier)?);
+            settle_sections(ctx)?;
+            for (id, state) in [(merged, "pending"), (rider, "deferred")] {
+                assert!(!reconcile_pending(ctx, id)?);
+                assert_eq!(ctx.db.query_row("SELECT state FROM bot_outbox WHERE id=?", [id],
+                    |r| r.get::<_,String>(0))?, state);
+            }
+            ctx.db.execute("INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+                VALUES('fixture','b','reply','received','ok',2)", [])?;
+            ctx.db.execute("INSERT INTO task_reply_receipts VALUES(?1,last_insert_rowid())", [task])?;
+            for id in [merged, rider, carrier] { assert!(reconcile_pending(ctx, id)?); }
+            settle_sections(ctx)?;
+            assert_eq!(ctx.db.query_row("SELECT count(*) FROM bot_outbox_rides r JOIN bot_outbox o
+                ON o.id=r.outbox WHERE o.state='typed' AND r.carrier=?1 AND r.task=?2",
+                params![carrier,task], |r| r.get::<_,i64>(0))?, 2);
+            Ok(())
+        });
     }
 
     #[test]
