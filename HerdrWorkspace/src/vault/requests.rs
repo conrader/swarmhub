@@ -171,10 +171,10 @@ impl Desk {
         if !local::env_name(name) {
             return Ok("unavailable");
         }
+        let mut records = self.records.lock().map_err(|_| StoreError)?;
         if grants::authorized(db, vault, session.owner.as_deref(), name)?.is_some() {
             return Ok("approved");
         }
-        let mut records = self.records.lock().map_err(|_| StoreError)?;
         records.retain(|_, record| record.expires > at);
         let key = (session.launch.clone(), name.to_ascii_lowercase());
         if let Some(record) = records.get(&key) {
@@ -229,13 +229,24 @@ impl Desk {
         if !local::env_name(name) {
             return Ok("unavailable");
         }
+        let records = self.records.lock().map_err(|_| StoreError)?;
         if grants::authorized(db, vault, session.owner.as_deref(), name)?.is_some() {
             return Ok("approved");
         }
-        let records = self.records.lock().map_err(|_| StoreError)?;
         records
             .get(&(session.launch.clone(), name.to_ascii_lowercase()))
             .map_or(Ok("unavailable"), |record| record.status(db, name, at))
+    }
+
+    pub(super) fn revoke(&self, db: &mut Connection, vault: &Vault, id: &str) -> Result<(), ApiError> {
+        let _records = self.records.lock().map_err(|_| StoreError)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        vault.check(&tx)?;
+        grants::remove(&tx, vault, id)?;
+        tx.commit().map_err(StoreError::from)?;
+        Ok(())
     }
 
     fn resolve(
@@ -382,7 +393,7 @@ fn wake(db: &Connection, bot: &str, name: &str, approved: bool, at: i64) -> Resu
 
 impl Record {
     fn status(&self, db: &Connection, name: &str, at: i64) -> Result<&'static str, StoreError> {
-        if self.expires <= at || self.request.name != name {
+        if self.expires <= at || !self.request.name.eq_ignore_ascii_case(name) {
             return Ok("unavailable");
         }
         Ok(match &self.grant {
@@ -563,10 +574,17 @@ mod tests {
         vault.requests.authenticate(&token).unwrap()
     }
 
+    fn file_vault(dir: &tempfile::TempDir) -> Vault {
+        let path = dir.path().join("vault-key");
+        std::fs::write(&path, "ab".repeat(32)).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        Vault::from_file(&path).unwrap()
+    }
+
     #[test]
     fn permanent_access_survives_restart_but_not_revocation_or_forgery() {
         let (dir, history) = crate::bots::testing::journal(&["Research", "Other"]);
-        let vault = Vault::fixture();
+        let vault = file_vault(&dir);
         let owner = registered(&vault, "first", "research-id");
         let mut db = history.db().unwrap();
         let pending = request(&vault, &db, &owner, AT);
@@ -576,7 +594,7 @@ mod tests {
         drop(db);
         drop(history);
         let history = History::open_at(&dir.path().join("workspace")).unwrap();
-        let vault = Vault::fixture();
+        let vault = Vault::from_file(&dir.path().join("vault-key")).unwrap();
         let desk = &vault.requests;
         let mut db = history.db().unwrap();
         let next = registered(&vault, "second", "research-id");
@@ -592,9 +610,97 @@ mod tests {
         assert!(desk.take(&mut db, &vault, &other, &[NAME.into()], later).is_err());
         db.execute("UPDATE vault_bot_grants SET bot='research-id'", []).unwrap();
         let grant = grants::list(&db).unwrap().pop().unwrap();
-        grants::remove(&db, &vault, &grant.id).unwrap();
+        desk.revoke(&mut db, &vault, &grant.id).unwrap();
         assert!(desk.take(&mut db, &vault, &next, &[NAME.into()], later).is_err());
         assert_eq!(desk.status(&db, &vault, &next, NAME, later).unwrap(), "unavailable");
+    }
+
+    #[test]
+    fn replay_after_revoke_is_denied_on_both_backends() {
+        use super::super::{Backend, keychain::Keychain};
+        for keychain in [false, true] {
+            let (dir, history) = crate::bots::testing::journal(&["Research"]);
+            let mut vault = file_vault(&dir);
+            if keychain {
+                vault.backend = Backend::Keychain(Keychain::fixture(history.file()));
+            }
+            let mut db = history.db().unwrap();
+            let owner = registered(&vault, "first", "research-id");
+            let desk = &vault.requests;
+            let pending = request(&vault, &db, &owner, AT);
+            desk.resolve(&mut db, &vault, &pending.id, Action::AllowPermanently, Some(VALUE.into()), AT).unwrap();
+            let grant = grants::list(&db).unwrap().pop().unwrap();
+            assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT).is_ok());
+            db.execute_batch("CREATE TEMP TABLE snapshot AS SELECT * FROM vault_bot_grants").unwrap();
+            desk.revoke(&mut db, &vault, &grant.id).unwrap();
+            db.execute_batch("INSERT INTO vault_bot_grants SELECT * FROM snapshot").unwrap();
+            if keychain {
+                vault.requests = Desk::new().unwrap();
+            } else {
+                vault = Vault::from_file(&dir.path().join("vault-key")).unwrap();
+            }
+            let next = registered(&vault, "second", "research-id");
+            assert!(vault.requests.take(&mut db, &vault, &next, &[NAME.into()], AT).is_err());
+        }
+    }
+
+    #[test]
+    fn permanent_names_match_vault_nocase_and_preserve_requested_environment_spelling() {
+        let (_dir, history) = crate::bots::testing::journal(&["Research"]);
+        let vault = Vault::fixture();
+        let desk = &vault.requests;
+        vault.put_connector(&history, "Fixture_Token", VALUE.into()).unwrap();
+        let owner = registered(&vault, "first", "research-id");
+        let mut db = history.db().unwrap();
+        let pending = request(&vault, &db, &owner, AT);
+        desk.resolve(&mut db, &vault, &pending.id, Action::AllowPermanently, None, AT).unwrap();
+        let lower = NAME.to_ascii_lowercase();
+        assert_eq!(desk.request(&db, &vault, &owner, &lower, "Reports", "Read", AT).unwrap(), "approved");
+        assert_eq!(desk.status(&db, &vault, &owner, &lower, AT).unwrap(), "approved");
+        assert_eq!(desk.take(&mut db, &vault, &owner, std::slice::from_ref(&lower), AT).unwrap(), [(lower, VALUE.into())]);
+        assert!(desk.list(AT).unwrap().is_empty());
+        let grant = grants::list(&db).unwrap().pop().unwrap();
+        desk.revoke(&mut db, &vault, &grant.id).unwrap();
+        assert_eq!(desk.status(&db, &vault, &owner, NAME, AT).unwrap(), "unavailable");
+    }
+
+    #[test]
+    fn concurrent_requests_serialize_with_permanent_approval_and_revocation() {
+        use std::{sync::Barrier, thread};
+        let (_dir, history) = crate::bots::testing::journal(&["Research"]);
+        let vault = Vault::fixture();
+        let desk = &vault.requests;
+        let owner = registered(&vault, "first", "research-id");
+        let peer = registered(&vault, "second", "research-id");
+        let mut db = history.db().unwrap();
+        let pending = request(&vault, &db, &owner, AT);
+        let race = |decision: &mut dyn FnMut()| {
+            let barrier = Barrier::new(2);
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let other = Connection::open(history.file()).unwrap();
+                    barrier.wait();
+                    desk.request(&other, &vault, &peer, NAME, "Reports", "Read", AT).unwrap()
+                });
+                barrier.wait();
+                decision();
+                worker.join().unwrap()
+            })
+        };
+        let status = race(&mut || {
+            desk.resolve(&mut db, &vault, &pending.id, Action::AllowPermanently, Some(VALUE.into()), AT).unwrap();
+        });
+        assert!(matches!(status, "pending" | "approved"));
+        assert!(desk.records.lock().unwrap().is_empty());
+        assert!(desk.resolve(&mut db, &vault, &pending.id, Action::Save, None, AT).is_err());
+        let grant = grants::list(&db).unwrap().pop().unwrap();
+        let status = race(&mut || desk.revoke(&mut db, &vault, &grant.id).unwrap());
+        // A request serialized after revocation is a genuine new pending request.
+        assert!(matches!(status, "pending" | "approved"));
+        assert_eq!(desk.records.lock().unwrap().len(), usize::from(status == "pending"));
+        assert_eq!(desk.list(AT).unwrap().len(), usize::from(status == "pending"));
+        assert!(desk.take(&mut db, &vault, &peer, &[NAME.into()], AT).is_err());
+        assert_eq!(db.query_row("SELECT count(*) FROM bot_outbox", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
 
     #[test]

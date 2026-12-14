@@ -1,12 +1,16 @@
 //! SQLite is agent-writable. A standing grant needs a Vault-authenticated
 //! proof bound to the owner and the exact sealed entry, including its nonce.
-use super::{ApiError, DISABLED, Sealed, StoreError, Stored, Vault, Workspace, saved};
+use super::{ApiError, DISABLED, StoreError, Stored, Vault, Workspace, grant_keys, saved};
 use axum::{
     Json, Router,
     extract::{Path, State},
     routing::post,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -32,13 +36,23 @@ pub(super) fn list(db: &Connection) -> Result<Vec<Grant>, StoreError> {
         .collect::<Result<_, _>>()?)
 }
 
-// Separate namespace from hex secret IDs. The binding is authenticated
-// associated data on disk and part of the checked payload in Keychain.
-fn binding(bot: &str, name: &str, entry: &Stored) -> Result<String, StoreError> {
-    serde_json::to_string(&(
+// SQLite NOCASE folds ASCII only. Authenticate the same logical name while
+// retaining the exact stored name in the sealed entry's identity.
+fn binding(
+    id: &str,
+    nonce: &[u8],
+    bot: &str,
+    name: &str,
+    entry: &Stored,
+) -> Result<Vec<u8>, StoreError> {
+    serde_json::to_vec(&(
+        "swarmhub-grant/v2",
+        id,
+        nonce,
         bot,
-        name,
+        name.to_ascii_lowercase(),
         &entry.id,
+        entry.revision,
         &entry.name,
         &entry.nonce,
         ring::digest::digest(&ring::digest::SHA256, &entry.bytes).as_ref(),
@@ -46,37 +60,36 @@ fn binding(bot: &str, name: &str, entry: &Stored) -> Result<String, StoreError> 
     .map_err(|_| StoreError)
 }
 
-pub(super) fn create(
+pub(super) fn create<'a>(
     db: &Connection,
-    vault: &Vault,
+    vault: &'a Vault,
     bot: &str,
     name: &str,
     entry: &Stored,
-) -> Result<Sealed, ApiError> {
-    let id: String = db
-        .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))
-        .map_err(StoreError::from)?;
-    let proof = vault.seal(
-        &format!("grant-{id}"),
-        entry.revision,
-        &binding(bot, name, entry)?,
-        "approved".into(),
-    )?;
+) -> Result<grant_keys::Pending<'a>, ApiError> {
+    let mut random = [0; 28];
+    SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| StoreError)?;
+    let (id, nonce) = random.split_at(16);
+    let id = id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let (pending, key) = grant_keys::Pending::create(vault, id.clone())?;
+    let proof = hmac::sign(&key, &binding(&id, nonce, bot, name, entry)?);
     db.execute(
         "INSERT INTO vault_bot_grants(id,bot,name,entry_id,revision,nonce,proof)
          VALUES (?1,?2,?3,?4,?5,?6,?7)",
         params![
             id,
             bot,
-            name,
+            entry.name,
             entry.id,
             entry.revision,
-            proof.nonce.as_slice(),
-            proof.bytes
+            nonce,
+            proof.as_ref()
         ],
     )
     .map_err(StoreError::from)?;
-    Ok(proof)
+    Ok(pending)
 }
 
 pub(super) fn authorized(
@@ -89,43 +102,46 @@ pub(super) fn authorized(
     if super::workload::reserved_name(name) {
         return Ok(None);
     }
-    let Some((id, entry_id, revision, nonce, bytes)) = db.query_row(
-        "SELECT g.id,g.entry_id,g.revision,g.nonce,g.proof FROM vault_bot_grants g
-         JOIN bots b ON b.id=g.bot WHERE g.bot=?1 AND g.name=?2 COLLATE BINARY AND b.removed_ms IS NULL",
-        [bot,name], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, i64>(2)?,
-            r.get::<_, Vec<u8>>(3)?,r.get::<_, Vec<u8>>(4)?)),
-    ).optional()? else { return Ok(None) };
+    let Some((id, entry_id, revision, nonce, bytes)) = db
+        .query_row(
+            "SELECT g.id,g.entry_id,g.revision,g.nonce,g.proof FROM vault_bot_grants g
+         JOIN bots b ON b.id=g.bot WHERE g.bot=?1 AND g.name=?2 AND b.removed_ms IS NULL",
+            [bot, name],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
     let Some(entry) = saved(db, name)? else {
         return Ok(None);
     };
-    if entry.id != entry_id
+    if !entry.name.eq_ignore_ascii_case(name)
+        || entry.id != entry_id
         || entry.revision != revision
         || super::workload::reserved_name(&entry.name)
     {
         return Ok(None);
     }
-    let proof = Stored {
-        id: format!("grant-{id}"),
-        name: binding(bot, name, &entry)?,
-        revision,
-        nonce,
-        bytes,
-    };
-    vault.check_exec_entry(&proof).map_err(|_| StoreError)?;
+    let key = grant_keys::read(vault, &id)?;
+    hmac::verify(&key, &binding(&id, &nonce, bot, name, &entry)?, &bytes)
+        .map_err(|_| StoreError)?;
     Ok(Some(entry))
 }
 
 pub(super) fn remove(db: &Connection, vault: &Vault, id: &str) -> Result<(), StoreError> {
-    let nonce = db
-        .query_row(
-            "DELETE FROM vault_bot_grants WHERE id=?1 RETURNING nonce",
-            [id],
-            |r| r.get::<_, Vec<u8>>(0),
-        )
-        .optional()?;
-    if let Some(nonce) = nonce {
-        vault.retire_account(db, &format!("grant-{id}"), &nonce)?;
-    }
+    // Even if the journal row disappeared or was edited, revoke by the ID
+    // selected in the UI. A failed SQL commit can only leave a dead grant.
+    grant_keys::delete(vault, id)?;
+    db.execute("DELETE FROM vault_bot_grants WHERE id=?1", [id])?;
     Ok(())
 }
 
@@ -150,12 +166,6 @@ async fn revoke(
 ) -> Result<Json<bool>, ApiError> {
     let vault = w.vault.ok_or(DISABLED)?;
     let mut db = w.history.db()?;
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(StoreError::from)?;
-    vault.check(&tx)?;
-    remove(&tx, &vault, &id)?;
-    tx.commit().map_err(StoreError::from)?;
-    vault.finish_retirements(&db);
+    vault.requests.revoke(&mut db, &vault, &id)?;
     Ok(Json(true))
 }

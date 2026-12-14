@@ -27,6 +27,7 @@ use std::{
 mod keychain;
 mod requests;
 mod grants;
+mod grant_keys;
 pub(crate) mod workload;
 pub(crate) use requests::{NOTE, SESSION_ENV, USAGE, cli, listen};
 
@@ -34,7 +35,7 @@ pub(crate) const KEY_FILE: &str = "SWARMHUB_VAULT_KEY_FILE";
 
 #[derive(Clone)]
 enum Backend {
-    File(Arc<aead::LessSafeKey>),
+    File(Arc<aead::LessSafeKey>, grant_keys::Directory),
     #[cfg(any(target_os = "macos", test))]
     Keychain(keychain::Keychain),
 }
@@ -62,7 +63,7 @@ impl Vault {
     fn fixture_with_key(raw: [u8; 32]) -> Self {
         let key = aead::UnboundKey::new(&aead::AES_256_GCM, &raw).expect("fixture key");
         Self {
-            backend: Backend::File(Arc::new(aead::LessSafeKey::new(key))),
+            backend: Backend::File(Arc::new(aead::LessSafeKey::new(key)), grant_keys::Directory::fixture()),
             fingerprint: digest::digest(&digest::SHA256, &raw),
             requests: requests::Desk::new().expect("fixture Vault requests"),
         }
@@ -114,7 +115,7 @@ impl Vault {
         let fingerprint = digest::digest(&digest::SHA256, &raw);
         let key = aead::UnboundKey::new(&aead::AES_256_GCM, &raw).map_err(|_| MASTER_HINT)?;
         Ok(Self {
-            backend: Backend::File(Arc::new(aead::LessSafeKey::new(key))),
+            backend: Backend::File(Arc::new(aead::LessSafeKey::new(key)), grant_keys::Directory::beside(path)),
             fingerprint,
             requests: requests::Desk::new()?,
         })
@@ -158,7 +159,7 @@ impl Vault {
             .fill(&mut nonce)
             .map_err(|_| StoreError)?;
         match &self.backend {
-            Backend::File(key) => {
+            Backend::File(key, _) => {
                 let mut bytes = value.into_bytes();
                 key.seal_in_place_append_tag(
                     aead::Nonce::assume_unique_for_key(nonce),
@@ -183,7 +184,7 @@ impl Vault {
 
     fn open(&self, stored: &Stored) -> Result<String, StoreError> {
         match &self.backend {
-            Backend::File(key) => {
+            Backend::File(key, _) => {
                 let mut bytes = stored.bytes.clone();
                 let nonce = aead::Nonce::try_assume_unique_for_key(&stored.nonce)
                     .map_err(|_| StoreError)?;
