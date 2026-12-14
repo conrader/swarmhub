@@ -1240,6 +1240,14 @@ impl Dispatch {
             .ok()??;
         drop(db);
         let after_step = conversation.as_deref().and_then(|id| snapshot(&home,id)).map(|(index,_)| index);
+        // after_step proves input ordering only. Drain completed turns before
+        // another USER_INPUT can hide the last reply from a late Stop.
+        if let Some(id) = conversation.as_deref()
+            && let Some(path) = compact_path(&home, id)
+            && let Ok(Some(log)) = Transcript::read(&path, STEPS_READ_LIMIT)
+        {
+            let _ = recover_replies(history.file(), key, id, &path, &log);
+        }
         let hash = format!("{:x}", Sha256::digest(prompt));
         let at_ms = history::now();
         if let Some(task) = task {
@@ -1519,18 +1527,91 @@ fn capture_stop(
     let Some(transcript) = Transcript::read(&expected_real, if name == "transcript.jsonl" { USAGE_LIMIT } else { REPLY_LIMIT })? else {
         return Ok(());
     };
-    let Some(mut found) = final_step(transcript.lines().rev()) else {
+    let Some(found) = final_step(transcript.lines().rev()) else {
         return Ok(());
     };
-    if found.truncated && name == "transcript.jsonl" {
-        let full_real = brain_real
-            .join(&id)
-            .join(LOGS)
-            .join("transcript_full.jsonl");
+    save_final(db, launch, id, &expected_real, &transcript, found, false)
+}
+
+// Stop can run while the last visible planner step still has tool calls.
+// Check completed turns independently, even if a later input has already
+// arrived. Only an exact dispatch match can authorize hookless publication.
+fn recover_replies(
+    db: &Path,
+    launch: &str,
+    id: &str,
+    path: &Path,
+    log: &Transcript,
+) -> Result<(), Error> {
+    let conn = history::connection(db)?;
+    let mut existing = conn.prepare("SELECT 1 FROM journal WHERE reply_for=? AND event_key=?")?;
+    let mut expanded = None;
+    let mut retry = false;
+    let lines: Vec<_> = log.lines().filter(|line| !line.is_empty()).collect();
+    for turn in lines.split(|line| {
+        serde_json::from_slice::<Value>(line).is_ok_and(|s| s["type"] == "USER_INPUT")
+    }) {
+        let Some(found) = final_step(turn.iter().rev().copied()) else { continue };
+        if existing.exists(params![launch, format!("agy:{id}:{}", found.index)])? {
+            continue;
+        }
+        if log.partial && expanded.is_none() {
+            expanded = Transcript::read(path, USAGE_LIMIT)?;
+        }
+        let transcript = expanded.as_ref().unwrap_or(log);
+        let Some(input) = turn_input(transcript, i64::try_from(found.index)?, path) else {
+            continue;
+        };
+        // Avoid usage scans and write transactions for unrelated history.
+        if matching_dispatch(&conn, launch, id, &input)?.is_none() {
+            continue;
+        }
+        if save_final(db, launch, id.to_owned(), path, transcript, found, true).is_err() {
+            retry = true;
+        }
+    }
+    if retry {
+        return Err("Antigravity reply recovery incomplete.".into());
+    }
+    Ok(())
+}
+
+// Stop can precede the transport result or be replayed days later. Bind
+// only a unique dispatch of this exact input in this launch and time window.
+fn matching_dispatch(
+    conn: &rusqlite::Connection,
+    launch: &str,
+    id: &str,
+    input: &Input,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT min(task) FROM antigravity_dispatches
+         WHERE launch=?1 AND prompt_hash=?2 AND (conversation IS NULL OR conversation=?3)
+           AND dispatched_ms BETWEEN ?4-135000 AND ?4+999
+           AND ((after_step IS NULL AND dispatched_ms<=?4) OR after_step<?5)
+         HAVING count(*)=1",
+        params![launch, input.hash, id, input.at_ms, input.index],
+        |r| r.get(0),
+    ).optional()
+}
+
+fn save_final(
+    db: &Path,
+    launch: &str,
+    id: String,
+    expected_real: &Path,
+    transcript: &Transcript,
+    mut found: FinalStep,
+    recovery: bool,
+) -> Result<(), Error> {
+    let compact_log = expected_real.file_name().is_some_and(|n| n == "transcript.jsonl");
+    if found.truncated && compact_log {
+        let full_real = expected_real.with_file_name("transcript_full.jsonl");
         if full_real.canonicalize().ok().as_ref() == Some(&full_real)
             && let Ok(Some(full_log)) = Transcript::read(&full_real, REPLY_LIMIT)
-            && let Some(full) = final_step(full_log.lines().rev())
-            && full.index == found.index
+            && let Some(full) = full_log.lines().rev()
+                .filter_map(|line| final_step(std::iter::once(line)))
+                .find(|step| step.index == found.index)
             && !full.truncated
         {
             found = full;
@@ -1538,8 +1619,8 @@ fn capture_stop(
     }
     let key = format!("agy:{id}:{}", found.index);
     let compact;
-    let usage_log = if name == "transcript.jsonl" {
-        Some(&transcript)
+    let usage_log = if compact_log {
+        Some(transcript)
     } else {
         let path = expected_real.with_file_name("transcript.jsonl");
         compact = if path.canonicalize().ok().as_ref() == Some(&path) {
@@ -1547,10 +1628,14 @@ fn capture_stop(
         } else { None };
         compact.as_ref()
     };
+    if recovery && found.truncated {
+        // Wait for the full transcript instead of winning the event key with a clipped reply.
+        return Err("Full Antigravity reply is not available yet.".into());
+    }
     let (session, turn) = usage_log.map(|log| log.usage(found.index)).unwrap_or_default();
     let is_helper = is_helper_launch(db, launch)?;
     if is_helper
-        && has_active_background_tasks(usage_log.unwrap_or(&transcript), found.index)
+        && has_active_background_tasks(usage_log.unwrap_or(transcript), found.index)
     {
         let mut conn = history::connection(db)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1573,7 +1658,7 @@ fn capture_stop(
         tx.commit()?;
         return Ok(());
     }
-    let input = usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, &expected_real));
+    let input = usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, expected_real));
     let mut conn = history::connection(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if !is_helper && !conversation_allowed_for_stop(&tx, launch, &id, input.as_ref())? {
@@ -1581,22 +1666,25 @@ fn capture_stop(
     }
     let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=? AND event_key=?)",
         params![launch,key], |r| r.get(0))?;
-    if !history::publish_reply_on(&tx, launch, "Antigravity CLI", &found.text, Some(&key))
-        .map_err(|_| "Could not save the reply.")?
-    {
+    if recovery && existing {
+        return Ok(());
+    }
+    let task = input.as_ref().map(|input| matching_dispatch(&tx, launch, &id, input))
+        .transpose()?.flatten();
+    let published = if recovery {
+        let Some(task) = task else { return Ok(()) };
+        history::publish_recovered_reply_on(&tx, launch, "Antigravity CLI", &found.text, &key, task)
+    } else {
+        history::publish_reply_on(&tx, launch, "Antigravity CLI", &found.text, Some(&key))
+    };
+    if !published.map_err(|_| "Could not save the reply.")? {
         return Err("Unknown bot launch.".into());
     }
-    if !existing && let Some(input) = input {
-        // A Stop can precede the transport result or be replayed days later. Bind
-        // only a unique dispatch of this exact input in this launch and time window.
+    if !existing && let Some(task) = task {
         tx.execute(
             "INSERT OR IGNORE INTO task_reply_receipts(task,reply)
-             SELECT min(d.task),r.id FROM antigravity_dispatches d JOIN journal r ON r.reply_for=d.launch
-             WHERE d.launch=?1 AND r.event_key=?2 AND d.prompt_hash=?3 AND (d.conversation IS NULL OR d.conversation=?4)
-               AND d.dispatched_ms BETWEEN ?5-135000 AND ?5+999
-               AND ((d.after_step IS NULL AND d.dispatched_ms<=?5) OR d.after_step<?6)
-             HAVING count(*)=1",
-            params![launch,key,input.hash,id,input.at_ms,input.index],
+             SELECT ?1,id FROM journal WHERE reply_for=?2 AND event_key=?3",
+            params![task, launch, key],
         )?;
     }
     if let Some(report) = turn {
@@ -2507,7 +2595,9 @@ pub(crate) fn start_step_polling(w: crate::Workspace) {
                             Some(steps) => drafts.apply_steps(&key, steps),
                             None => drafts.clear_steps(&key),
                         }
-                        seen.insert(key, stamp);
+                        if recover_replies(history.file(), &key, &conversation, &path, &log).is_ok() {
+                            seen.insert(key, stamp);
+                        }
                     }
                 }
                 seen
@@ -2680,6 +2770,79 @@ mod tests {
             )
             .unwrap();
         assert!(!probe.observed(&db));
+    }
+
+    #[test]
+    fn early_stop_after_generic_error_recovers_step_57_once_before_next_dispatch() {
+        let (tmp, db, task, probe, file) = dispatch_fixture();
+        let workspace = tmp.path().join("bot");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+        db.db().unwrap().execute(
+            "UPDATE antigravity_dispatches SET after_step=53 WHERE task=?", [task],
+        ).unwrap();
+        let tool = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "step_index":55,"tool_calls":[{"name":"browser_snapshot"}]});
+        let error = json!({"type":"GENERIC","source":"MODEL","status":"ERROR",
+            "step_index":56,"content":"waiting_for_person"});
+        let partial = format!("{}{tool}\n{error}\n", input_line("Audit", 54, probe.at_ms));
+        fs::write(&file, &partial).unwrap();
+        let hook = json!({"workspacePaths":[workspace],"conversationId":CONVERSATION,
+            "transcriptPath":file,"terminationReason":"model_stop"}).to_string();
+        let stop = || capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &hook).unwrap();
+        let poll = || {
+            let log = Transcript::read(&file, STEPS_READ_LIMIT).unwrap().unwrap();
+            recover_replies(db.file(), &probe.launch, CONVERSATION, &file, &log).unwrap();
+        };
+        let count = || db.db().unwrap().query_row(
+            "SELECT count(*) FROM journal WHERE kind='reply'", [], |r| r.get::<_, i64>(0),
+        ).unwrap();
+        stop();
+        poll();
+        assert_eq!(count(), 0);
+
+        let reply = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "step_index":57,"content":"Please finish signing in."});
+        fs::write(&file, format!("{partial}{reply}\n")).unwrap();
+        let terminal = serde_json::from_value(
+            json!({"address":"t1","state":"live","created_ms":1}),
+        ).unwrap();
+        let (next, _) = db.start_task("core", &terminal, "Next", None, false, &[]).unwrap();
+        let dispatch = Dispatch::begin_at(
+            &db, &probe.launch, Some(next), "Next", tmp.path().to_owned(),
+        ).unwrap();
+        assert_eq!(dispatch.after_step, Some(57));
+        assert_eq!(count(), 1);
+        poll();
+        stop();
+        assert_eq!(count(), 1);
+        let saved = db.db().unwrap().query_row(
+            "SELECT j.text,j.reply_to_id,r.task FROM journal j
+             JOIN task_reply_receipts r ON r.reply=j.id WHERE j.reply_for=? AND j.event_key=?",
+            params![probe.launch, format!("agy:{CONVERSATION}:57")],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+        ).unwrap();
+        assert_eq!(saved, ("Please finish signing in.".to_owned(), task, task));
+    }
+
+    #[test]
+    fn poll_recovers_completed_turn_even_after_new_input_and_ignores_unmatched_turns() {
+        let (_tmp, db, task, probe, file) = dispatch_fixture();
+        let reply = |index| json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "step_index":index,"content":"Finished."});
+        fs::write(&file, format!("{}{}\n{}{}\n", input_line("Audit", 54, probe.at_ms),
+            reply(57), input_line("Unrelated", 58, probe.at_ms), reply(61))).unwrap();
+        let log = Transcript::read(&file, STEPS_READ_LIMIT).unwrap().unwrap();
+        for _ in 0..2 {
+            recover_replies(db.file(), &probe.launch, CONVERSATION, &file, &log).unwrap();
+        }
+        let conn = db.db().unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM journal WHERE kind='reply'", [],
+            |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(conn.query_row(
+            "SELECT event_key FROM journal JOIN task_reply_receipts ON reply=id WHERE task=?",
+            [task], |r| r.get::<_, String>(0),
+        ).unwrap(), format!("agy:{CONVERSATION}:57"));
     }
 
     #[test]

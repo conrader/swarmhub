@@ -2466,6 +2466,29 @@ pub(crate) fn publish_reply_on(
     publish_reply_with_links(db, launch_key, source, text, event_key, ReplyLinks::Live)
 }
 
+/// A delayed transcript reply must never answer a newer active task.
+pub(crate) fn publish_recovered_reply_on(
+    db: &Connection,
+    launch: &str,
+    source: &str,
+    text: &str,
+    event: &str,
+    task: i64,
+) -> Result<bool, StoreError> {
+    let newer: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM journal t JOIN journal l ON l.launch_key=?1
+         WHERE t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
+           AND t.kind='task' AND t.id>?2 AND t.state!='not_sent')",
+        params![launch, task], |r| r.get(0),
+    )?;
+    let links = if newer {
+        ReplyLinks::Captured { tasks: vec![task], after: task, captured_ns: None }
+    } else {
+        ReplyLinks::Live
+    };
+    publish_reply_with_links(db, launch, source, text, Some(event), links)
+}
+
 /// An interim reply leaves the queued task awaiting the main bot's answer.
 pub(crate) fn publish_interim_reply_on(
     db: &Connection,
