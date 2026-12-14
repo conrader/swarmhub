@@ -395,19 +395,21 @@ fn cleanup_start_waits_for_a_busy_workspace_writer() {
     let scratch = tempfile::tempdir().unwrap();
     let data = scratch.path().join("workspace");
     let history = crate::history::History::open_at(&data).unwrap();
-    let mut conn = history.db().unwrap();
-    let writer = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-    let (started, ready) = std::sync::mpsc::channel();
-    let target = data.clone();
-    let start = std::thread::spawn(move || {
-        started.send(()).unwrap();
-        begin(&target, "operator", "daemon", true, false)
+    let (locked, ready) = std::sync::mpsc::sync_channel(0);
+    let writer = std::thread::spawn(move || {
+        let mut conn = history.db().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        locked.send(()).unwrap();
+        // Keep the lock beyond the normal history connection's three-second budget.
+        std::thread::sleep(Duration::from_millis(3400));
+        tx.commit().unwrap();
     });
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
-    // Keep the lock beyond the normal history connection's three-second budget.
-    std::thread::sleep(Duration::from_millis(3400));
-    writer.commit().unwrap();
-    start.join().unwrap().unwrap();
+    let started = std::time::Instant::now();
+    begin(&data, "operator", "daemon", true, false).unwrap();
+    let waited = started.elapsed();
+    writer.join().unwrap();
+    assert!(waited >= Duration::from_secs(3), "cleanup only waited {waited:?}");
     let row = record(&data, "operator").unwrap().unwrap();
     assert!(row.pending && row.network && !row.profile);
     assert_eq!(row.daemon, "daemon");
