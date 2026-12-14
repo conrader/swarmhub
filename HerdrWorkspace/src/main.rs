@@ -1,6 +1,10 @@
 // The bot MCP tool list in bots/mcp.rs is one large json! literal.
 #![recursion_limit = "256"]
 
+// Keep the daemon's descriptors intact for subprocesses and in-place update execs.
+#[macro_use]
+mod daemon_log;
+
 mod activity;
 mod ai_accounts;
 mod ai_quota;
@@ -219,7 +223,21 @@ impl Workspace {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
+    use std::process::Termination;
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_none_or(|cmd| cmd == "service" && args.next().is_some_and(|verb| verb == "run")) {
+        daemon_log::enable();
+        if let Err(error) = run() {
+            eprintln!("Error: {error:?}");
+            return std::process::ExitCode::FAILURE;
+        }
+        return std::process::ExitCode::SUCCESS;
+    }
+    run().report()
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Run synchronous CLI commands (especially `update-watch`, which forks via `platform::detach`)
     // and `service::prepare_run` (which mutates process env) before creating any multi-threaded
     // Tokio worker pool: calling `fork()` or `setenv()` in a multi-threaded macOS process is UB

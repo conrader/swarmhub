@@ -357,10 +357,14 @@ struct Running {
     generation: u64,
 }
 
-const CLEANUP_BACKOFF: [Duration; 4] = [
-    Duration::from_secs(30), Duration::from_secs(120),
-    Duration::from_secs(600), Duration::from_secs(1800),
-];
+// A single startup or sweep may cross several lifecycle locks. Re-read settings
+// and the workspace marker under each lock. Runtime still checks daemon identity
+// on every command and the transport authenticates every connection.
+#[derive(Default)]
+struct CleanupPass {
+    ready: Option<(Settings, String, Runtime)>,
+}
+
 const CLEANUP_DEFERRED: &str = "Browser cleanup is waiting for Docker to return.";
 
 #[derive(Default)]
@@ -375,15 +379,28 @@ impl CleanupRetry {
         self.retry_at.is_some_and(|at| tokio::time::Instant::now() < at)
     }
 
+    fn defer(&mut self, error: &str) {
+        if !self.deferred() && self.failed(tokio::time::Instant::now(), error) {
+            eprintln!("Browser box and legacy Chrome cleanup are pending: {error}");
+        }
+    }
+
     fn failed(&mut self, now: tokio::time::Instant, error: &str) -> bool {
-        self.retry_at = Some(now + CLEANUP_BACKOFF[self.failures]);
-        self.failures = (self.failures + 1).min(CLEANUP_BACKOFF.len() - 1);
+        let seconds = (30_u64 << self.failures).min(1800);
+        self.retry_at = Some(now + Duration::from_secs(seconds));
+        self.failures = (self.failures + 1).min(6);
         self.last_error.replace(error.to_owned()).as_deref() != Some(error)
     }
 }
 
 fn daemon_unavailable(error: &str) -> bool {
-    error.contains("daemon is not running")
+    let lower = error.to_ascii_lowercase();
+    lower.contains("daemon is not running")
+        || lower.contains("cannot connect to the docker daemon")
+        || lower.contains("docker command timed out")
+        || lower.contains("docker context inspection")
+        || lower.contains("saved docker cli is unavailable")
+        || lower.contains("permission to access the docker socket")
         || error.contains("Docker daemon info probe")
         || error == runtime::DAEMON_HINT
 }
@@ -812,7 +829,7 @@ impl Boxes {
         runtime::find(&self.folders()).await
     }
 
-    async fn runtime_for_cleanup(&self, data: &Path) -> Result<Option<Runtime>, String> {
+    async fn runtime_for_cleanup(&self, data: &Path, pass: &mut CleanupPass) -> Result<Option<Runtime>, String> {
         let set = read_settings(data).map_err(|why| why.to_string())?;
         let marker = runtime::workspace_marker(data)?;
         if !setup::has_binding(&set) {
@@ -822,37 +839,44 @@ impl Boxes {
                 Err(setup::LEGACY_MIGRATION.into())
             };
         }
-        let runtime = cleanup_runtime(&self.folders(), &set).await?;
-        if marker.is_none() {
-            return Err(format!("{} Restore the original workspace ID from backup.", setup::LEGACY_MIGRATION));
+        let marker = marker.ok_or_else(|| format!("{} Restore the original workspace ID from backup.", setup::LEGACY_MIGRATION))?;
+        if let Some((saved, id, runtime)) = &pass.ready && *saved == set && *id == marker {
+            return Ok(Some(runtime.clone()));
         }
+        let runtime = cleanup_runtime(&self.folders(), &set).await?;
+        pass.ready = Some((set, marker, runtime.clone()));
         Ok(Some(runtime))
     }
 
-    async fn cleanup_probe(&self, data: &Path, automatic: bool) -> Result<Option<Runtime>, String> {
-        if !automatic {
-            let result = self.runtime_for_cleanup(data).await;
-            if result.is_ok() {
-                *self.cleanup_retry.lock().await = CleanupRetry::default();
-            }
-            return result;
-        }
+    async fn cleanup_probe(&self, data: &Path, pass: Option<&mut CleanupPass>) -> Result<Option<Runtime>, String> {
         let mut retry = self.cleanup_retry.lock().await;
-        if retry.deferred() {
+        if pass.is_some() && retry.deferred() {
             return Err(CLEANUP_DEFERRED.into());
         }
-        match self.runtime_for_cleanup(data).await {
-            Err(error) if daemon_unavailable(&error) => {
-                if retry.failed(tokio::time::Instant::now(), &error) {
-                    eprintln!("Browser box and legacy Chrome cleanup are pending: {error}");
-                }
-                Err(CLEANUP_DEFERRED.into())
-            }
-            result => {
-                *retry = CleanupRetry::default();
-                result
+        let automatic = pass.is_some();
+        let result = self.runtime_for_cleanup(data, pass.unwrap_or(&mut CleanupPass::default())).await;
+        if let Err(error) = &result && daemon_unavailable(error) {
+            retry.defer(error);
+            if automatic {
+                return Err(CLEANUP_DEFERRED.into());
             }
         }
+        result
+    }
+
+    // Docker can answer info and then hang on ps, inspect or remove. Keep the
+    // outage streak until real work succeeds, even when discovery succeeded.
+    async fn cleanup_result<T>(&self, result: Result<T, String>) -> Result<T, String> {
+        let mut retry = self.cleanup_retry.lock().await;
+        match &result {
+            Err(error) if daemon_unavailable(error) => {
+                retry.defer(error);
+                return Err(CLEANUP_DEFERRED.into());
+            }
+            Ok(_) => *retry = CleanupRetry::default(),
+            _ => {}
+        }
+        result
     }
 
     /// The box's door port and secrets, starting the box first when it is not running.
@@ -1240,7 +1264,7 @@ impl Boxes {
             if cleanup::handoff(data, bot)?.is_some() {
                 return Err(HELD_UNAVAILABLE.into());
             }
-            self.stop_on_binding(data, bot, false, false).await?;
+            self.stop_on_binding(data, bot, false, None).await?;
         }
         Ok(())
     }
@@ -1423,7 +1447,7 @@ impl Boxes {
                 if cleanup::handoff(data, bot)?.is_some() {
                     return Err("Hand Browser Box back before importing passwords. The import stops Chrome.".into());
                 }
-                self.stop_on_binding(data, bot, false, false).await?;
+                self.stop_on_binding(data, bot, false, None).await?;
                 let runtime = configured_runtime(&self.folders(), &settings(data)).await?;
                 let owner = runtime::Owner::existing(data, bot)?;
                 if runtime.volume_exists(&owner).await? {
@@ -1608,10 +1632,11 @@ impl Boxes {
     pub(crate) async fn stop(&self, data: &Path, bot: &str, remove_volume: bool) -> Result<(), String> {
         runtime::valid_bot(bot)?;
         let _stopping = self.lock_lifecycle_and_bot(data, bot).await?;
-        self.stop_on_binding(data, bot, remove_volume, false).await
+        self.stop_on_binding(data, bot, remove_volume, None).await
     }
 
-    async fn stop_on_binding(&self, data: &Path, bot: &str, remove_volume: bool, automatic: bool) -> Result<(), String> {
+    async fn stop_on_binding(&self, data: &Path, bot: &str, remove_volume: bool, pass: Option<&mut CleanupPass>) -> Result<(), String> {
+        let automatic = pass.is_some();
         // The per-bot start lock serializes this final check with handoff publication,
         // including idle, holder changes and pending cleanup retries.
         if let Some(wait) = cleanup::handoff(data, bot)? {
@@ -1624,7 +1649,7 @@ impl Boxes {
         let row = cleanup::record(data, bot)?;
         let set = read_settings(data).map_err(|why| why.to_string())?;
         if row.is_none() && !setup::has_binding(&set) {
-            return match self.cleanup_probe(data, automatic).await? {
+            return match self.cleanup_probe(data, pass).await? {
                 None => Ok(()),
                 Some(_) => Err("The browser Docker binding changed during cleanup.".into()),
             };
@@ -1634,7 +1659,7 @@ impl Boxes {
         if let Some(id) = prior_daemon {
             cleanup::begin(data, bot, id, remove_volume, remove_volume)?;
         }
-        let runtime = self.cleanup_probe(data, automatic).await?.ok_or(runtime::DAEMON_HINT)?;
+        let runtime = self.cleanup_probe(data, pass).await?.ok_or(runtime::DAEMON_HINT)?;
         if prior_daemon.is_none() {
             cleanup::begin(
                 data,
@@ -1644,7 +1669,11 @@ impl Boxes {
                 remove_volume,
             )?;
         }
-        self.reconcile(data, bot, &runtime, remove_volume).await
+        let result = self.reconcile(data, bot, &runtime, remove_volume).await;
+        if automatic || result.is_ok() {
+            return self.cleanup_result(result).await;
+        }
+        result
     }
 
     /// The caller holds the bot lock. Verify against the original daemon before releasing state.
@@ -1657,7 +1686,7 @@ impl Boxes {
         Ok(())
     }
 
-    async fn retry_pending(&self, data: &Path) {
+    async fn retry_pending(&self, data: &Path, pass: &mut CleanupPass) {
         if self.cleanup_retry.lock().await.deferred() {
             return;
         }
@@ -1679,7 +1708,7 @@ impl Boxes {
             if !matches!(cleanup::record(data, &bot), Ok(Some(r)) if r.pending) {
                 continue;
             }
-            match self.stop_on_binding(data, &bot, false, true).await {
+            match self.stop_on_binding(data, &bot, false, Some(pass)).await {
                 Err(error) if error == CLEANUP_DEFERRED => break,
                 Err(error) => eprintln!("Browser box cleanup for {bot} is pending: {error}"),
                 Ok(()) => {}
@@ -1687,8 +1716,8 @@ impl Boxes {
         }
     }
 
-    async fn retry_chrome(&self, data: &Path, only_bot: Option<&str>) {
-        if only_bot.is_none() && self.cleanup_retry.lock().await.deferred() {
+    async fn retry_chrome(&self, data: &Path, only_bot: Option<&str>, pass: &mut CleanupPass) {
+        if self.cleanup_retry.lock().await.deferred() {
             return;
         }
         let jobs = match cleanup::chrome_jobs(data) {
@@ -1706,10 +1735,10 @@ impl Boxes {
                 {
                     return Ok(None);
                 }
-                let runtime = self.cleanup_probe(data, only_bot.is_none()).await?.ok_or(runtime::DAEMON_HINT)?;
+                let runtime = self.cleanup_probe(data, Some(pass)).await?.ok_or(runtime::DAEMON_HINT)?;
                 cleanup::reconcile_chrome(data, &runtime, &job).await
             }.await;
-            match result {
+            match self.cleanup_result(result).await {
                 Err(error) if error == CLEANUP_DEFERRED => break,
                 Err(error) => eprintln!("Chrome tool cleanup for {} is pending: {error}", job.bot),
                 Ok(_) => {}
@@ -1719,10 +1748,10 @@ impl Boxes {
 
     /// Legacy Chrome creates were never journaled. Even a successful empty
     /// listing can precede a delayed create, so keep looking on the saved daemon.
-    async fn retry_legacy_chrome(&self, data: &Path) -> Result<(), String> {
+    async fn retry_legacy_chrome(&self, data: &Path, pass: &mut CleanupPass) -> Result<(), String> {
         let (runtime, bots) = {
             let _setup = setup::lifecycle_guard(data, false).await?;
-            let Some(runtime) = self.cleanup_probe(data, true).await? else {
+            let Some(runtime) = self.cleanup_probe(data, Some(pass)).await? else {
                 return Ok(());
             };
             let bots = runtime.owned_chrome_bots(data).await?;
@@ -1743,6 +1772,9 @@ impl Boxes {
                 runtime.remove_chrome_tool(&owner).await
             }.await;
             if let Err(why) = result {
+                if daemon_unavailable(&why) {
+                    return Err(why);
+                }
                 eprintln!("Legacy Chrome tool cleanup for {bot} is pending: {why}");
             }
         }
@@ -1753,10 +1785,11 @@ impl Boxes {
         if let Err(e) = cleanup::recover_bridge(data) {
             eprintln!("Browser box recovery: {e}");
         }
-        self.retry_pending(data).await;
-        self.retry_chrome(data, None).await;
+        let mut pass = CleanupPass::default();
+        self.retry_pending(data, &mut pass).await;
+        self.retry_chrome(data, None, &mut pass).await;
         let result = async {
-            let Some(runtime) = self.cleanup_probe(data, true).await? else {
+            let Some(runtime) = self.cleanup_probe(data, Some(&mut pass)).await? else {
                 return Ok(());
             };
             for bot in runtime.owned_bots(data).await? {
@@ -1775,6 +1808,9 @@ impl Boxes {
                 }
                 .await;
                 if let Err(why) = chrome {
+                    if daemon_unavailable(&why) {
+                        return Err(why);
+                    }
                     eprintln!("Browser box startup cleanup for {bot}: {why}");
                 }
                 let result = async {
@@ -1793,13 +1829,16 @@ impl Boxes {
                 }
                 .await;
                 if let Err(why) = result {
+                    if daemon_unavailable(&why) {
+                        return Err(why);
+                    }
                     eprintln!("Browser box startup cleanup for {bot}: {why}");
                 }
             }
             Ok::<_, String>(())
         }
         .await;
-        if let Err(e) = result && e != CLEANUP_DEFERRED {
+        if let Err(e) = self.cleanup_result(result).await && e != CLEANUP_DEFERRED {
             eprintln!("Browser box startup cleanup: {e}");
         }
     }
@@ -1817,9 +1856,11 @@ impl Boxes {
     /// Stops unheld boxes nobody watches after 15 minutes without use.
     pub(crate) async fn sweep(&self, data: &Path) {
         // Turned off elsewhere: every record goes, whatever its viewers (the containers were stopped).
-        self.retry_pending(data).await;
-        self.retry_chrome(data, None).await;
-        if let Err(why) = self.retry_legacy_chrome(data).await && why != CLEANUP_DEFERRED {
+        let mut pass = CleanupPass::default();
+        self.retry_pending(data, &mut pass).await;
+        self.retry_chrome(data, None, &mut pass).await;
+        let legacy = self.retry_legacy_chrome(data, &mut pass).await;
+        if let Err(why) = self.cleanup_result(legacy).await && why != CLEANUP_DEFERRED {
             eprintln!("Legacy Chrome tool cleanup is pending: {why}");
         }
         let off = !enabled(data);
@@ -1857,7 +1898,7 @@ impl Boxes {
             // Earlier stops took time: a box that got a viewer or a use meanwhile stays.
             let still = self.running.lock().unwrap().get(&bot).map(|r| quiet(&bot, r));
             if (still == Some(true) || (still.is_some() && lost(&bot)))
-                && let Err(e) = self.stop_on_binding(data, &bot, false, true).await
+                && let Err(e) = self.stop_on_binding(data, &bot, false, Some(&mut pass)).await
                 && e != CLEANUP_DEFERRED
             {
                 eprintln!("Browser box stop for {bot} is pending: {e}");
@@ -1990,7 +2031,7 @@ impl Drop for ChromeTool {
                 if finished && let Err(why) = cleanup::chrome_create_finished(&data, &bot, &session) {
                     eprintln!("Could not record Chrome tool completion for {bot}: {why}");
                 }
-                boxes.retry_chrome(&data, Some(&bot)).await;
+                boxes.retry_chrome(&data, Some(&bot), &mut CleanupPass::default()).await;
             }
         });
     }
@@ -2241,7 +2282,8 @@ pub(crate) fn finish_bot_removal(w: Workspace, bot: String) {
         };
         // A re-registered bot may already have drained this exact obligation and started afresh.
         if matches!(cleanup::record(data, &bot), Ok(Some(r)) if r.pending && r.deleted)
-            && let Err(why) = boxes.stop_on_binding(data, &bot, true, false).await
+            && let Err(why) = boxes.stop_on_binding(data, &bot, true, Some(&mut CleanupPass::default())).await
+            && why != CLEANUP_DEFERRED
         {
             eprintln!("Browser profile cleanup for {bot} is pending: {why}");
         }
@@ -2714,7 +2756,7 @@ exec python3 -S '{fixture}' "$@"
         // about whether Docker will materialize the create.
         cleanup::remember_binding(&data, "ana", daemon).unwrap();
         cleanup::begin_chrome(&data, "ana", old, daemon).unwrap();
-        f.boxes.retry_chrome(&data, None).await;
+        f.boxes.retry_chrome(&data, None, &mut CleanupPass::default()).await;
         assert_eq!(cleanup::chrome_jobs(&data).unwrap().len(), 1);
         assert!(setup::stop_all(&data, &f.boxes.folders()).await.is_err());
 
@@ -2751,13 +2793,52 @@ exec python3 -S '{fixture}' "$@"
     fn cleanup_retry_caps_delays_and_deduplicates_an_outage() {
         let mut retry = CleanupRetry::default();
         let start = tokio::time::Instant::now();
-        for (index, seconds) in [30, 120, 600, 1800, 1800].into_iter().enumerate() {
+        for (index, seconds) in [30, 60, 120, 240, 480, 960, 1800, 1800].into_iter().enumerate() {
             let now = retry.retry_at.unwrap_or(start);
             assert_eq!(retry.failed(now, "daemon down"), index == 0);
             assert_eq!(retry.retry_at, Some(now + Duration::from_secs(seconds)));
         }
         assert!(retry.failed(start, "daemon unreachable at a different socket"));
         assert!(!retry.failed(start, "daemon unreachable at a different socket"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_pass_shares_discovery_across_boxes_chrome_and_legacy() {
+        let f = fake(true, "").await;
+        let data = f.data();
+        let daemon = runtime::fixture_daemon().unwrap();
+        for bot in ["ana", "bea"] {
+            cleanup::begin(&data, bot, &daemon, false, false).unwrap();
+        }
+        cleanup::begin_chrome(&data, "ana", "old", &daemon).unwrap();
+        f.boxes.sweep(&data).await;
+        let log = fs::read_to_string(f.dir.path().join("log")).unwrap();
+        assert_eq!(log.lines().filter(|l| l.starts_with("context inspect")).count(), 1, "{log}");
+        assert!(log.lines().any(|l| l.starts_with("ps ")), "{log}");
+        assert!(cleanup::pending(&data).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleanup_command_timeout_after_info_backs_off_until_real_recovery() {
+        let f = fake(true, r#"if [ "$1" = ps ] && [ -f "$(dirname "$0")/hang" ]; then
+            echo 'Docker command timed out after 30 seconds.' >&2; exit 1
+        fi"#).await;
+        let data = f.data();
+        let hang = f.dir.path().join("bin/hang");
+        let log = f.dir.path().join("log");
+        fs::write(&hang, "").unwrap();
+        for failures in 1..=2 {
+            f.boxes.sweep(&data).await;
+            let calls = fs::read_to_string(&log).unwrap();
+            f.boxes.sweep(&data).await;
+            assert_eq!(fs::read_to_string(&log).unwrap(), calls);
+            let mut retry = f.boxes.cleanup_retry.lock().await;
+            assert_eq!(retry.failures, failures);
+            retry.retry_at = Some(tokio::time::Instant::now());
+        }
+        fs::remove_file(hang).unwrap();
+        f.boxes.sweep(&data).await;
+        assert!(f.boxes.cleanup_retry.lock().await.retry_at.is_none());
     }
 
     #[tokio::test]
@@ -3842,7 +3923,7 @@ exec python3 -S '{fixture}' "$@"
         let f = fake(true, "").await;
         let data = f.data();
         f.boxes.ensure(&data, "ana").await.unwrap();
-        let runtime = f.boxes.runtime_for_cleanup(&data).await.unwrap().unwrap();
+        let runtime = f.boxes.runtime_for_cleanup(&data, &mut CleanupPass::default()).await.unwrap().unwrap();
         let cli = f.boxes.folders()[0].join("docker");
         let script = fs::read_to_string(&cli).unwrap();
         fs::write(&cli, script.replace(r"fixture\n[]", r"replacement\n[]")).unwrap();
@@ -3889,7 +3970,7 @@ exec python3 -S '{fixture}' "$@"
             let refusal = f.boxes.ensure(&data, bot).await.unwrap_err();
             assert!(refusal.contains("Reconnect the original daemon"), "{refusal}");
         }
-        assert!(f.boxes.runtime_for_cleanup(&data).await.is_err());
+        assert!(f.boxes.runtime_for_cleanup(&data, &mut CleanupPass::default()).await.is_err());
         assert_eq!(f.log().len(), before);
         let refused = setup::enable(&data, &folders, f.boxes.image(), true, &mut |_| {})
             .await.unwrap_err();
