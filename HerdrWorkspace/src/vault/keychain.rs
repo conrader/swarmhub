@@ -67,7 +67,7 @@ impl Keychain {
         Self {
             service: format!("com.swarmhub.herdr.vault.{}", hex(hash.as_ref())),
             #[cfg(test)]
-            fixture: None,
+            fixture: Some(Arc::default()),
         }
     }
 
@@ -81,22 +81,33 @@ impl Keychain {
         }
     }
 
+    pub(super) fn sessions(&self) -> Self {
+        Self {
+            service: format!("{}.sessions", self.service),
+            #[cfg(test)]
+            fixture: self.fixture.clone(),
+        }
+    }
+
     pub(super) fn service(&self) -> &str {
         &self.service
     }
 
     #[cfg(test)]
     pub(super) fn fixture(journal: &Path) -> Self {
-        let mut keychain = Self::for_workspace(journal);
-        keychain.fixture = Some(Arc::default());
-        keychain
+        Self::for_workspace(journal)
     }
 
     pub(super) fn add(&self, id: &str, nonce: &[u8], value: &str) -> Result<String, StoreError> {
         let account = account(id, nonce);
         #[cfg(test)]
         if let Some(items) = &self.fixture {
-            items.lock().map_err(|_| StoreError)?.insert(account.clone(), value.into());
+            let mut items = items.lock().map_err(|_| StoreError)?;
+            let slot = format!("{}/{}", self.service, account);
+            if items.contains_key(&slot) {
+                return Err(StoreError);
+            }
+            items.insert(slot, value.into());
             return Ok(account);
         }
         #[cfg(target_os = "macos")]
@@ -135,7 +146,7 @@ impl Keychain {
         let account = account(id, nonce);
         #[cfg(test)]
         if let Some(items) = &self.fixture {
-            return Ok(items.lock().map_err(|_| StoreError)?.get(&account).cloned());
+            return Ok(items.lock().map_err(|_| StoreError)?.get(&format!("{}/{}", self.service, account)).cloned());
         }
         #[cfg(target_os = "macos")]
         return self.read_native(&account);
@@ -189,10 +200,11 @@ impl Keychain {
         #[cfg(test)]
         if let Some(items) = &self.fixture {
             let mut items = items.lock().map_err(|_| StoreError)?;
+            let slot = format!("{}/{}", self.service, account);
             if let Some(value) = value {
-                *items.get_mut(account).ok_or(StoreError)? = value.to_owned();
+                *items.get_mut(&slot).ok_or(StoreError)? = value.to_owned();
             } else {
-                items.remove(account);
+                items.remove(&slot);
             }
             return Ok(());
         }

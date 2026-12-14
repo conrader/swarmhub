@@ -28,6 +28,7 @@ mod keychain;
 mod requests;
 mod grants;
 mod grant_keys;
+mod session_key;
 pub(crate) mod workload;
 pub(crate) use requests::{NOTE, SESSION_ENV, USAGE, cli, listen};
 
@@ -62,22 +63,27 @@ impl Vault {
     #[cfg(test)]
     fn fixture_with_key(raw: [u8; 32]) -> Self {
         let key = aead::UnboundKey::new(&aead::AES_256_GCM, &raw).expect("fixture key");
-        Self {
-            backend: Backend::File(Arc::new(aead::LessSafeKey::new(key)), grant_keys::Directory::fixture()),
-            fingerprint: digest::digest(&digest::SHA256, &raw),
-            requests: requests::Desk::new().expect("fixture Vault requests"),
-        }
+        let backend = Backend::File(Arc::new(aead::LessSafeKey::new(key)), grant_keys::Directory::fixture());
+        Self::new(backend, digest::digest(&digest::SHA256, &raw)).expect("fixture Vault requests")
     }
+
+    fn new(backend: Backend, fingerprint: digest::Digest) -> Result<Self, &'static str> {
+        let requests = requests::Desk::new(&backend)?;
+        Ok(Self { backend, fingerprint, requests })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn from_keychain(chain: keychain::Keychain) -> Result<Self, &'static str> {
+        let fingerprint = digest::digest(&digest::SHA256, chain.service().as_bytes());
+        Self::new(Backend::Keychain(chain), fingerprint)
+    }
+
     pub fn configured(_journal: &FilePath) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Some(path) = std::env::var_os(KEY_FILE).filter(|path| !path.is_empty()) else {
             #[cfg(target_os = "macos")]
             {
                 let keychain = keychain::Keychain::for_workspace(_journal);
-                return Ok(Some(Self {
-                    fingerprint: digest::digest(&digest::SHA256, keychain.service().as_bytes()),
-                    backend: Backend::Keychain(keychain),
-                    requests: requests::Desk::new()?,
-                }));
+                return Ok(Some(Self::from_keychain(keychain)?));
             }
             #[cfg(not(target_os = "macos"))]
             return Ok(None);
@@ -114,11 +120,8 @@ impl Vault {
         }
         let fingerprint = digest::digest(&digest::SHA256, &raw);
         let key = aead::UnboundKey::new(&aead::AES_256_GCM, &raw).map_err(|_| MASTER_HINT)?;
-        Ok(Self {
-            backend: Backend::File(Arc::new(aead::LessSafeKey::new(key)), grant_keys::Directory::beside(path)),
-            fingerprint,
-            requests: requests::Desk::new()?,
-        })
+        let backend = Backend::File(Arc::new(aead::LessSafeKey::new(key)), grant_keys::Directory::beside(path));
+        Ok(Self::new(backend, fingerprint)?)
     }
 
     pub(crate) fn session(&self, launch: &str, bot: &str) -> Option<String> {
@@ -857,11 +860,7 @@ mod tests {
         let history = History::open_at(dir.path()).unwrap();
         let keychain = keychain::Keychain::fixture(history.file());
         assert_ne!(keychain.service(), keychain::Keychain::for_workspace(&other.path().join("workspace.sqlite3")).service());
-        let vault = Vault {
-            fingerprint: digest::digest(&digest::SHA256, keychain.service().as_bytes()),
-            backend: Backend::Keychain(keychain.clone()),
-            requests: requests::Desk::new().unwrap(),
-        };
+        let vault = Vault::from_keychain(keychain.clone()).unwrap();
         let value = "synthetic-keychain-value";
         vault.put_connector(&history, "Example", value.into()).unwrap();
         let mut old = saved(&history.db().unwrap(), "Example").unwrap().unwrap();

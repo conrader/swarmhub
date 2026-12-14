@@ -55,7 +55,7 @@ impl Directory {
             .map_err(|_| StoreError)
     }
 
-    fn write(&self, id: &str, key: &[u8]) -> Result<(), StoreError> {
+    fn stage(&self, key: &[u8]) -> Result<tempfile::NamedTempFile, StoreError> {
         match DirBuilder::new().mode(0o700).create(&self.path) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
@@ -66,11 +66,20 @@ impl Directory {
         file.write_all(key)
             .and_then(|_| file.as_file().sync_all())
             .map_err(|_| StoreError)?;
-        file.persist(dir.join(id)).map_err(|_| StoreError)?;
+        Ok(file)
+    }
+
+    fn write(&self, id: &str, key: &[u8]) -> Result<(), StoreError> {
+        self.stage(key)?.persist(self.checked()?.join(id)).map_err(|_| StoreError)?;
         self.sync()
     }
 
-    fn read(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    pub(super) fn create(&self, id: &str, key: &[u8]) -> Result<(), StoreError> {
+        self.stage(key)?.persist_noclobber(self.checked()?.join(id)).map_err(|_| StoreError)?;
+        self.sync()
+    }
+
+    pub(super) fn read(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
         if matches!(fs::symlink_metadata(&self.path), Err(e) if e.kind() == ErrorKind::NotFound) {
             return Ok(None);
         }
@@ -80,7 +89,16 @@ impl Directory {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.checked()?.join(id))
         {
-            Ok(f) => f.take(1024 * 1024).read_to_end(&mut bytes).map_err(|_| StoreError)?,
+            Ok(f) => {
+                let meta = f.metadata().map_err(|_| StoreError)?;
+                if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+                    return Err(StoreError);
+                }
+                f.take(1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| StoreError)?;
+                if bytes.len() > 1024 * 1024 {
+                    return Err(StoreError);
+                }
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(StoreError),
         };
