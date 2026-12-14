@@ -1,6 +1,6 @@
 //! SQLite is agent-writable. A standing grant needs a Vault-authenticated
 //! proof bound to the owner and the exact sealed entry, including its nonce.
-use super::{ApiError, DISABLED, StoreError, Stored, Vault, Workspace, grant_keys, saved};
+use super::{ApiError, DISABLED, StoreError, Stored, Vault, Workspace, grant_keys};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -20,37 +20,79 @@ pub(super) struct Grant {
     name: String,
 }
 
-pub(super) fn list(db: &Connection) -> Result<Vec<Grant>, StoreError> {
-    let mut statement = db.prepare(
-        "SELECT g.id,b.name,g.name FROM vault_bot_grants g JOIN bots b ON b.id=g.bot
-         ORDER BY b.name COLLATE NOCASE,g.name",
-    )?;
-    Ok(statement
-        .query_map([], |r| {
-            Ok(Grant {
-                id: r.get(0)?,
-                bot: r.get(1)?,
-                name: r.get(2)?,
-            })
-        })?
-        .collect::<Result<_, _>>()?)
+// Every consumer verifies the exact same row, including the labels shown
+// to the operator. Require the exact stored spelling even for NOCASE lookups.
+const SELECT: &str = "SELECT g.id,g.bot,b.name,g.nonce,g.proof,
+       s.id,s.name,s.revision,s.nonce,s.ciphertext
+    FROM vault_bot_grants g JOIN bots b ON b.id=g.bot
+    JOIN vault_secrets s ON s.id=g.entry_id AND s.revision=g.revision
+        AND s.name=g.name COLLATE BINARY
+    WHERE b.removed_ms IS NULL";
+
+struct Candidate {
+    id: String,
+    bot: String,
+    label: String,
+    nonce: Vec<u8>,
+    proof: Vec<u8>,
+    entry: Stored,
 }
 
-// SQLite NOCASE folds ASCII only. Authenticate the same logical name while
-// retaining the exact stored name in the sealed entry's identity.
+fn candidate(r: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
+    Ok(Candidate {
+        id: r.get(0)?,
+        bot: r.get(1)?,
+        label: r.get(2)?,
+        nonce: r.get(3)?,
+        proof: r.get(4)?,
+        entry: Stored {
+            id: r.get(5)?,
+            name: r.get(6)?,
+            revision: r.get(7)?,
+            nonce: r.get(8)?,
+            bytes: r.get(9)?,
+        },
+    })
+}
+
+impl Candidate {
+    fn verify(&self, vault: &Vault) -> Result<(), StoreError> {
+        if super::workload::reserved_name(&self.entry.name) {
+            return Err(StoreError);
+        }
+        let key = grant_keys::read(vault, &self.entry.id, &self.bot, &self.id)?;
+        let data = binding(&self.id, &self.nonce, &self.bot, &self.label, &self.entry)?;
+        hmac::verify(&key, &data, &self.proof).map_err(|_| StoreError)
+    }
+}
+
+pub(super) fn list(db: &Connection, vault: &Vault) -> Result<Vec<Grant>, StoreError> {
+    let mut statement = db.prepare(&format!("{SELECT} ORDER BY b.name COLLATE NOCASE,g.name"))?;
+    let mut rows = statement.query([])?;
+    let mut grants = Vec::new();
+    while let Some(row) = rows.next()? {
+        // A forged or malformed row must not hide unrelated valid grants.
+        let Ok(item) = candidate(row) else { continue };
+        if item.verify(vault).is_ok() {
+            grants.push(Grant { id: item.id, bot: item.label, name: item.entry.name });
+        }
+    }
+    Ok(grants)
+}
+
 fn binding(
     id: &str,
     nonce: &[u8],
     bot: &str,
-    name: &str,
+    label: &str,
     entry: &Stored,
 ) -> Result<Vec<u8>, StoreError> {
     serde_json::to_vec(&(
-        "swarmhub-grant/v2",
+        "swarmhub-grant/v3",
         id,
         nonce,
         bot,
-        name.to_ascii_lowercase(),
+        label,
         &entry.id,
         entry.revision,
         &entry.name,
@@ -64,7 +106,7 @@ pub(super) fn create<'a>(
     db: &Connection,
     vault: &'a Vault,
     bot: &str,
-    name: &str,
+    label: &str,
     entry: &Stored,
 ) -> Result<grant_keys::Pending<'a>, ApiError> {
     let mut random = [0; 28];
@@ -73,11 +115,13 @@ pub(super) fn create<'a>(
         .map_err(|_| StoreError)?;
     let (id, nonce) = random.split_at(16);
     let id = id.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let (pending, key) = grant_keys::Pending::create(vault, id.clone())?;
-    let proof = hmac::sign(&key, &binding(&id, nonce, bot, name, entry)?);
+    let (pending, key) = grant_keys::Pending::create(vault, &entry.id, bot, id.clone())?;
+    let proof = hmac::sign(&key, &binding(&id, nonce, bot, label, entry)?);
     db.execute(
         "INSERT INTO vault_bot_grants(id,bot,name,entry_id,revision,nonce,proof)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+         VALUES (?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(bot,name) DO UPDATE SET id=excluded.id,name=excluded.name,
+            entry_id=excluded.entry_id,revision=excluded.revision,nonce=excluded.nonce,proof=excluded.proof",
         params![
             id,
             bot,
@@ -102,57 +146,31 @@ pub(super) fn authorized(
     if super::workload::reserved_name(name) {
         return Ok(None);
     }
-    let Some((id, entry_id, revision, nonce, bytes)) = db
-        .query_row(
-            "SELECT g.id,g.entry_id,g.revision,g.nonce,g.proof FROM vault_bot_grants g
-         JOIN bots b ON b.id=g.bot WHERE g.bot=?1 AND g.name=?2 AND b.removed_ms IS NULL",
-            [bot, name],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                    r.get::<_, Vec<u8>>(4)?,
-                ))
-            },
-        )
-        .optional()?
-    else {
+    let Some(item) = db.query_row(
+        &format!("{SELECT} AND g.bot=?1 AND g.name=?2"),
+        [bot, name],
+        candidate,
+    ).optional()? else {
         return Ok(None);
     };
-    let Some(entry) = saved(db, name)? else {
-        return Ok(None);
-    };
-    if !entry.name.eq_ignore_ascii_case(name)
-        || entry.id != entry_id
-        || entry.revision != revision
-        || super::workload::reserved_name(&entry.name)
-    {
+    if item.bot != bot || !item.entry.name.eq_ignore_ascii_case(name) {
         return Ok(None);
     }
-    let key = grant_keys::read(vault, &id)?;
-    hmac::verify(&key, &binding(&id, &nonce, bot, name, &entry)?, &bytes)
-        .map_err(|_| StoreError)?;
-    Ok(Some(entry))
+    // Stale or pre-v3 approvals need a fresh operator decision.
+    Ok(item.verify(vault).is_ok().then_some(item.entry))
 }
 
 pub(super) fn remove(db: &Connection, vault: &Vault, id: &str) -> Result<(), StoreError> {
-    // Even if the journal row disappeared or was edited, revoke by the ID
-    // selected in the UI. A failed SQL commit can only leave a dead grant.
-    grant_keys::delete(vault, id)?;
+    let item = db.query_row(&format!("{SELECT} AND g.id=?1"), [id], candidate)?;
+    item.verify(vault)?;
+    grant_keys::delete(vault, &item.entry.id, &item.bot, id)?;
     db.execute("DELETE FROM vault_bot_grants WHERE id=?1", [id])?;
     Ok(())
 }
 
 pub(super) fn invalidate(db: &Connection, vault: &Vault, entry: &str) -> Result<(), StoreError> {
-    let ids = db
-        .prepare("SELECT id FROM vault_bot_grants WHERE entry_id=?1")?
-        .query_map([entry], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for id in ids {
-        remove(db, vault, &id)?;
-    }
+    grant_keys::invalidate(vault, entry)?;
+    db.execute("DELETE FROM vault_bot_grants WHERE entry_id=?1", [entry])?;
     Ok(())
 }
 

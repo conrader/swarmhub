@@ -35,6 +35,12 @@ unsafe extern "C" {
         item: *mut *mut c_void,
     ) -> i32;
     fn SecKeychainItemFreeContent(attributes: *const c_void, data: *mut c_void) -> i32;
+    fn SecKeychainItemModifyAttributesAndData(
+        item: *const c_void,
+        attributes: *const c_void,
+        len: u32,
+        data: *const u8,
+    ) -> i32;
     fn SecKeychainItemDelete(item: *const c_void) -> i32;
 }
 
@@ -62,6 +68,16 @@ impl Keychain {
             service: format!("com.swarmhub.herdr.vault.{}", hex(hash.as_ref())),
             #[cfg(test)]
             fixture: None,
+        }
+    }
+
+    // Keep signing material unreachable via journal-controlled secret accounts,
+    // including legacy Keychain lookups and queued retirements.
+    pub(super) fn grants(&self) -> Self {
+        Self {
+            service: format!("{}.grants", self.service),
+            #[cfg(test)]
+            fixture: self.fixture.clone(),
         }
     }
 
@@ -112,10 +128,14 @@ impl Keychain {
     }
 
     pub(super) fn read(&self, id: &str, nonce: &[u8]) -> Result<String, StoreError> {
+        self.find(id, nonce)?.ok_or(StoreError)
+    }
+
+    pub(super) fn find(&self, id: &str, nonce: &[u8]) -> Result<Option<String>, StoreError> {
         let account = account(id, nonce);
         #[cfg(test)]
         if let Some(items) = &self.fixture {
-            return items.lock().map_err(|_| StoreError)?.get(&account).cloned().ok_or(StoreError);
+            return Ok(items.lock().map_err(|_| StoreError)?.get(&account).cloned());
         }
         #[cfg(target_os = "macos")]
         return self.read_native(&account);
@@ -124,7 +144,7 @@ impl Keychain {
     }
 
     #[cfg(target_os = "macos")]
-    fn read_native(&self, account: &str) -> Result<String, StoreError> {
+    fn read_native(&self, account: &str) -> Result<Option<String>, StoreError> {
         let mut len = 0;
         let mut data = ptr::null_mut();
         let status = unsafe {
@@ -139,6 +159,10 @@ impl Keychain {
                 ptr::null_mut(),
             )
         };
+        const ITEM_NOT_FOUND: i32 = -25300;
+        if status == ITEM_NOT_FOUND {
+            return Ok(None);
+        }
         if status != 0 || data.is_null() {
             return Err(StoreError);
         }
@@ -149,24 +173,37 @@ impl Keychain {
                 .map(str::to_owned)
                 .map_err(|_| StoreError);
             SecKeychainItemFreeContent(ptr::null(), data);
-            decoded
+            decoded.map(Some)
         }
     }
 
+    pub(super) fn replace(&self, account: &str, value: &str) -> Result<(), StoreError> {
+        self.modify(account, Some(value))
+    }
+
     pub(super) fn remove(&self, account: &str) -> Result<(), StoreError> {
+        self.modify(account, None)
+    }
+
+    fn modify(&self, account: &str, value: Option<&str>) -> Result<(), StoreError> {
         #[cfg(test)]
         if let Some(items) = &self.fixture {
-            items.lock().map_err(|_| StoreError)?.remove(account);
+            let mut items = items.lock().map_err(|_| StoreError)?;
+            if let Some(value) = value {
+                *items.get_mut(account).ok_or(StoreError)? = value.to_owned();
+            } else {
+                items.remove(account);
+            }
             return Ok(());
         }
         #[cfg(target_os = "macos")]
-        return self.remove_native(account);
+        return self.modify_native(account, value);
         #[cfg(not(target_os = "macos"))]
         Err(StoreError)
     }
 
     #[cfg(target_os = "macos")]
-    fn remove_native(&self, account: &str) -> Result<(), StoreError> {
+    fn modify_native(&self, account: &str, value: Option<&str>) -> Result<(), StoreError> {
         let mut item = ptr::null_mut();
         unsafe {
             let status = SecKeychainFindGenericPassword(
@@ -180,15 +217,20 @@ impl Keychain {
                 &mut item,
             );
             const ITEM_NOT_FOUND: i32 = -25300;
-            if status == ITEM_NOT_FOUND {
+            if status == ITEM_NOT_FOUND && value.is_none() {
                 return Ok(());
             }
             if status != 0 || item.is_null() {
                 return Err(StoreError);
             }
-            let status = SecKeychainItemDelete(item);
+            let status = match value {
+                Some(data) => SecKeychainItemModifyAttributesAndData(
+                    item, ptr::null(), data.len() as u32, data.as_ptr(),
+                ),
+                None => SecKeychainItemDelete(item),
+            };
             CFRelease(item);
-            if status == 0 || status == ITEM_NOT_FOUND {
+            if status == 0 || (status == ITEM_NOT_FOUND && value.is_none()) {
                 Ok(())
             } else {
                 Err(StoreError)

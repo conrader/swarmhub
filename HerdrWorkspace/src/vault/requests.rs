@@ -190,7 +190,7 @@ impl Desk {
             return Ok("busy");
         }
         let owner = match &session.owner {
-            Some(id) if crate::bots::one(db, id)?.is_some() => Some(id.clone()),
+            Some(id) => crate::bots::one(db, id)?,
             _ => None,
         };
         let entry = saved(db, name)?;
@@ -203,14 +203,14 @@ impl Desk {
             Record {
                 request: Request {
                     id,
-                    bot: session.bot.clone(),
+                    bot: owner.as_ref().map_or_else(|| session.bot.clone(), |bot| bot.name.clone()),
                     name: name.into(),
                     label: label.into(),
                     description: description.into(),
                     needs_value: entry.is_none(),
                     can_allow_permanently: owner.is_some(),
                 },
-                owner,
+                owner: owner.map(|bot| bot.id),
                 expires: at + PENDING_MS,
                 grant: Grant::Pending(entry),
             },
@@ -276,7 +276,8 @@ impl Desk {
         let owner_id = record.owner.clone();
         let owner = owner_id.as_deref();
         if let Some(bot) = owner {
-            if crate::bots::one(&tx, bot).map_err(StoreError::from)?.is_none() {
+            let current = crate::bots::one(&tx, bot).map_err(StoreError::from)?.ok_or(STALE)?;
+            if matches!(action, Action::AllowPermanently) && current.name != record.request.bot {
                 return Err(STALE);
             }
             // Only a pending record can reach this point. Queue the notice
@@ -315,7 +316,7 @@ impl Desk {
             _ => return Err(Failure::Input("Choose the requested Vault action.").into()),
         };
         let proof = if limits.is_none() {
-            Some(grants::create(&tx, vault, owner.ok_or(STALE)?, &name, &entry)?)
+            Some(grants::create(&tx, vault, owner.ok_or(STALE)?, &record.request.bot, &entry)?)
         } else {
             None
         };
@@ -393,7 +394,7 @@ fn wake(db: &Connection, bot: &str, name: &str, approved: bool, at: i64) -> Resu
 
 impl Record {
     fn status(&self, db: &Connection, name: &str, at: i64) -> Result<&'static str, StoreError> {
-        if self.expires <= at || !self.request.name.eq_ignore_ascii_case(name) {
+        if self.expires <= at || self.request.name != name {
             return Ok("unavailable");
         }
         Ok(match &self.grant {
@@ -504,6 +505,9 @@ mod tests {
         desk.resolve(&mut db, &vault, &pending.id, Action::Save, Some(VALUE.into()), AT).unwrap();
         assert!(desk.list(AT).unwrap().is_empty());
         assert_eq!(desk.status(&db, &vault, &owner, NAME, AT).unwrap(), "approved");
+        let lower = NAME.to_ascii_lowercase();
+        assert_eq!(desk.status(&db, &vault, &owner, &lower, AT).unwrap(), "unavailable");
+        assert!(desk.take(&mut db, &vault, &owner, &[lower], AT).is_err());
         assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT + ONCE_MS).is_err());
         assert_eq!(desk.status(&db, &vault, &peer, NAME, AT).unwrap(), "unavailable");
         assert!(desk.take(&mut db, &vault, &peer, &[NAME.into()], AT).is_err());
@@ -609,7 +613,7 @@ mod tests {
         db.execute("UPDATE vault_bot_grants SET bot='other-id'", []).unwrap();
         assert!(desk.take(&mut db, &vault, &other, &[NAME.into()], later).is_err());
         db.execute("UPDATE vault_bot_grants SET bot='research-id'", []).unwrap();
-        let grant = grants::list(&db).unwrap().pop().unwrap();
+        let grant = grants::list(&db, &vault).unwrap().pop().unwrap();
         desk.revoke(&mut db, &vault, &grant.id).unwrap();
         assert!(desk.take(&mut db, &vault, &next, &[NAME.into()], later).is_err());
         assert_eq!(desk.status(&db, &vault, &next, NAME, later).unwrap(), "unavailable");
@@ -629,7 +633,7 @@ mod tests {
             let desk = &vault.requests;
             let pending = request(&vault, &db, &owner, AT);
             desk.resolve(&mut db, &vault, &pending.id, Action::AllowPermanently, Some(VALUE.into()), AT).unwrap();
-            let grant = grants::list(&db).unwrap().pop().unwrap();
+            let grant = grants::list(&db, &vault).unwrap().pop().unwrap();
             assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT).is_ok());
             db.execute_batch("CREATE TEMP TABLE snapshot AS SELECT * FROM vault_bot_grants").unwrap();
             desk.revoke(&mut db, &vault, &grant.id).unwrap();
@@ -641,6 +645,99 @@ mod tests {
             }
             let next = registered(&vault, "second", "research-id");
             assert!(vault.requests.take(&mut db, &vault, &next, &[NAME.into()], AT).is_err());
+        }
+    }
+
+    #[test]
+    fn hidden_grants_cannot_be_replayed_after_secret_changes_on_either_backend() {
+        use super::super::{Backend, grant_keys, keychain::Keychain};
+        for keychain in [false, true] {
+            for delete in [false, true] {
+                let (dir, history) = crate::bots::testing::journal(&["Research", "Other"]);
+                let mut vault = file_vault(&dir);
+                if keychain {
+                    vault.backend = Backend::Keychain(Keychain::fixture(history.file()));
+                }
+                let desk = &vault.requests;
+                let owners = [registered(&vault, "first", "research-id"), registered(&vault, "second", "other-id")];
+                vault.put_connector(&history, NAME, VALUE.into()).unwrap();
+                let mut db = history.db().unwrap();
+                for owner in &owners {
+                    let pending = request(&vault, &db, owner, AT);
+                    desk.resolve(&mut db, &vault, &pending.id, Action::AllowPermanently, None, AT).unwrap();
+                    assert!(desk.take(&mut db, &vault, owner, &[NAME.into()], AT).is_ok());
+                }
+                let entry = saved(&db, NAME).unwrap().unwrap();
+                let grants = grants::list(&db, &vault).unwrap();
+                assert_eq!(grants.len(), 2);
+                // Persist the snapshot across separate history connections.
+                db.execute_batch("CREATE TABLE old_entries AS SELECT * FROM vault_secrets;
+                    CREATE TABLE old_grants AS SELECT * FROM vault_bot_grants;
+                    DELETE FROM vault_bot_grants;").unwrap();
+                drop(db);
+                if delete {
+                    vault.remove_connector(&history, NAME).unwrap();
+                } else {
+                    vault.put_connector(&history, NAME, "replacement".into()).unwrap();
+                }
+                let mut db = history.db().unwrap();
+                db.execute_batch("DELETE FROM vault_secrets;
+                    INSERT INTO vault_secrets SELECT * FROM old_entries;
+                    INSERT INTO vault_bot_grants SELECT * FROM old_grants;").unwrap();
+                assert!(grants::list(&db, &vault).unwrap().is_empty());
+                for owner in &owners {
+                    let bot = owner.owner.as_deref().unwrap();
+                    let id: String = db.query_row("SELECT id FROM old_grants WHERE bot=?1", [bot], |r| r.get(0)).unwrap();
+                    assert!(grant_keys::read(&vault, &entry.id, bot, &id).is_err());
+                    assert!(desk.take(&mut db, &vault, owner, &[NAME.into()], AT).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_authenticated_grants_can_be_displayed_and_revoked() {
+        use super::super::{Backend, grant_keys, keychain::Keychain};
+        for keychain in [false, true] {
+            let (dir, history) = crate::bots::testing::journal(&["Research", "Other"]);
+            let mut vault = file_vault(&dir);
+            if keychain {
+                vault.backend = Backend::Keychain(Keychain::fixture(history.file()));
+            }
+            let desk = &vault.requests;
+            vault.put_connector(&history, NAME, VALUE.into()).unwrap();
+            let mut db = history.db().unwrap();
+            let owner = registered(&vault, "first", "research-id");
+            let other = registered(&vault, "second", "other-id");
+            for session in [&owner, &other] {
+                let pending = request(&vault, &db, session, AT);
+                desk.resolve(&mut db, &vault, &pending.id, Action::AllowPermanently, None, AT).unwrap();
+            }
+            let entry = saved(&db, NAME).unwrap().unwrap();
+            let grant = grants::list(&db, &vault).unwrap().pop().unwrap(); // Research sorts last.
+            let fake = "0".repeat(32);
+            db.execute("UPDATE vault_bot_grants SET id=?1 WHERE bot='research-id'", [&fake]).unwrap();
+            assert_eq!(grants::list(&db, &vault).unwrap().len(), 1);
+            assert!(desk.revoke(&mut db, &vault, &fake).is_err());
+            assert!(desk.revoke(&mut db, &vault, &grant.id).is_err());
+            db.execute("UPDATE vault_bot_grants SET id=?1 WHERE bot='research-id'", [&grant.id]).unwrap();
+            db.execute("UPDATE bots SET name='Forged' WHERE id='research-id'", []).unwrap();
+            assert_eq!(grants::list(&db, &vault).unwrap().len(), 1);
+            assert!(desk.revoke(&mut db, &vault, &grant.id).is_err());
+            db.execute("UPDATE bots SET name='Research' WHERE id='research-id'", []).unwrap();
+            db.execute_batch("CREATE TEMP TABLE snapshot AS SELECT * FROM vault_bot_grants WHERE bot='research-id';
+                UPDATE vault_bot_grants SET proof=zeroblob(32) WHERE bot='research-id';").unwrap();
+            assert_eq!(grants::list(&db, &vault).unwrap().len(), 1);
+            assert!(desk.revoke(&mut db, &vault, &grant.id).is_err());
+            db.execute_batch("INSERT OR REPLACE INTO vault_bot_grants SELECT * FROM snapshot").unwrap();
+            let displayed = grants::list(&db, &vault).unwrap().pop().unwrap();
+            assert_eq!(displayed.id, grant.id);
+            assert!(grant_keys::read(&vault, &entry.id, "research-id", &displayed.id).is_ok());
+            desk.revoke(&mut db, &vault, &displayed.id).unwrap();
+            assert!(grant_keys::read(&vault, &entry.id, "research-id", &displayed.id).is_err());
+            db.execute_batch("INSERT INTO vault_bot_grants SELECT * FROM snapshot").unwrap();
+            assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT).is_err());
+            assert!(desk.take(&mut db, &vault, &other, &[NAME.into()], AT).is_ok());
         }
     }
 
@@ -659,7 +756,7 @@ mod tests {
         assert_eq!(desk.status(&db, &vault, &owner, &lower, AT).unwrap(), "approved");
         assert_eq!(desk.take(&mut db, &vault, &owner, std::slice::from_ref(&lower), AT).unwrap(), [(lower, VALUE.into())]);
         assert!(desk.list(AT).unwrap().is_empty());
-        let grant = grants::list(&db).unwrap().pop().unwrap();
+        let grant = grants::list(&db, &vault).unwrap().pop().unwrap();
         desk.revoke(&mut db, &vault, &grant.id).unwrap();
         assert_eq!(desk.status(&db, &vault, &owner, NAME, AT).unwrap(), "unavailable");
     }
@@ -693,7 +790,7 @@ mod tests {
         assert!(matches!(status, "pending" | "approved"));
         assert!(desk.records.lock().unwrap().is_empty());
         assert!(desk.resolve(&mut db, &vault, &pending.id, Action::Save, None, AT).is_err());
-        let grant = grants::list(&db).unwrap().pop().unwrap();
+        let grant = grants::list(&db, &vault).unwrap().pop().unwrap();
         let status = race(&mut || desk.revoke(&mut db, &vault, &grant.id).unwrap());
         // A request serialized after revocation is a genuine new pending request.
         assert!(matches!(status, "pending" | "approved"));
@@ -728,7 +825,7 @@ mod tests {
             }
             vault.put_connector(&history, NAME, "replacement".into()).unwrap();
             db = history.db().unwrap();
-            assert!(grants::list(&db).unwrap().is_empty());
+            assert!(grants::list(&db, &vault).unwrap().is_empty());
             assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT).is_err());
         }
     }

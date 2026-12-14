@@ -662,7 +662,7 @@ async fn list(State(w): State<Workspace>) -> Result<Json<serde_json::Value>, Api
         }
     }
     Ok(Json(
-        serde_json::json!({"configured":true,"entries":values,"bindings":bindings,"grants":grants::list(&db)?}),
+        serde_json::json!({"configured":true,"entries":values,"bindings":bindings,"grants":grants::list(&db, &vault)?}),
     ))
 }
 

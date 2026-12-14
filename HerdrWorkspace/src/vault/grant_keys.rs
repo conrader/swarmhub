@@ -1,7 +1,8 @@
-//! One independent signing key per approval. Only its random ID crosses the
-//! journal boundary. Deletion must succeed before revocation can commit.
+//! One external key set per secret. The SQLite IMMEDIATE transaction serializes
+//! writers, but only the Vault determines which keys exist. Destroying the set
+//! invalidates every revision even if the journal hides all its grant rows.
 use super::{Backend, StoreError, Vault};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use std::collections::BTreeMap;
 use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
@@ -60,27 +61,30 @@ impl Directory {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(_) => return Err(StoreError),
         }
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(self.checked()?.join(id))
-            .map_err(|_| StoreError)?;
+        let dir = self.checked()?;
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| StoreError)?;
         file.write_all(key)
-            .and_then(|_| file.sync_all())
+            .and_then(|_| file.as_file().sync_all())
             .map_err(|_| StoreError)?;
+        file.persist(dir.join(id)).map_err(|_| StoreError)?;
         self.sync()
     }
 
-    fn read(&self, id: &str) -> Result<Vec<u8>, StoreError> {
+    fn read(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        if matches!(fs::symlink_metadata(&self.path), Err(e) if e.kind() == ErrorKind::NotFound) {
+            return Ok(None);
+        }
         let mut bytes = Vec::new();
-        OpenOptions::new()
+        match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.checked()?.join(id))
-            .and_then(|f| f.take(128).read_to_end(&mut bytes))
-            .map_err(|_| StoreError)?;
-        Ok(bytes)
+        {
+            Ok(f) => f.take(1024 * 1024).read_to_end(&mut bytes).map_err(|_| StoreError)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(StoreError),
+        };
+        Ok(Some(bytes))
     }
 
     fn delete(&self, id: &str) -> Result<(), StoreError> {
@@ -95,25 +99,29 @@ impl Directory {
     }
 }
 
-fn validate(id: &str) -> Result<(), StoreError> {
-    if id.len() != 32
-        || !id
-            .bytes()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-    {
-        return Err(StoreError);
-    }
-    Ok(())
+// One current approval per bot. Re-approval also retires a hidden older key.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SigningKey {
+    id: String,
+    bytes: [u8; 32],
 }
 
-pub(super) fn read(vault: &Vault, id: &str) -> Result<hmac::Key, StoreError> {
-    validate(id)?;
+type Keys = BTreeMap<String, SigningKey>;
+
+fn slot(entry: &str) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let hash = ring::digest::digest(&ring::digest::SHA256, entry.as_bytes());
+    format!("entry-{}", URL_SAFE_NO_PAD.encode(hash))
+}
+
+fn load(vault: &Vault, entry: &str) -> Result<Keys, StoreError> {
+    let id = slot(entry);
     let encoded = match &vault.backend {
         Backend::File(_, dir) => {
-            let sealed = dir.read(id)?;
+            let Some(sealed) = dir.read(&id)? else { return Ok(Keys::new()) };
             let (nonce, bytes) = sealed.split_at_checked(12).ok_or(StoreError)?;
             vault.open(&super::Stored {
-                id: format!("grant-key-{id}"),
+                id,
                 name: "signing".into(),
                 revision: 1,
                 nonce: nonce.to_vec(),
@@ -121,56 +129,76 @@ pub(super) fn read(vault: &Vault, id: &str) -> Result<hmac::Key, StoreError> {
             })?
         }
         #[cfg(any(target_os = "macos", test))]
-        Backend::Keychain(chain) => chain.read("grant-key", id.as_bytes())?,
+        Backend::Keychain(chain) => {
+            let Some(data) = chain.grants().find(&id, &[])? else { return Ok(Keys::new()) };
+            data
+        }
     };
-    let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| StoreError)?;
-    if bytes.len() != 32 {
-        return Err(StoreError);
-    }
-    Ok(hmac::Key::new(hmac::HMAC_SHA256, &bytes))
+    serde_json::from_str(&encoded).map_err(|_| StoreError)
 }
 
-pub(super) fn delete(vault: &Vault, id: &str) -> Result<(), StoreError> {
-    validate(id)?;
-    match &vault.backend {
-        Backend::File(_, dir) => dir.delete(id),
-        #[cfg(any(target_os = "macos", test))]
-        Backend::Keychain(chain) => {
-            chain.remove(&super::keychain::account("grant-key", id.as_bytes()))
-        }
+fn save(vault: &Vault, entry: &str, keys: &Keys, _new: bool) -> Result<(), StoreError> {
+    if keys.is_empty() {
+        return invalidate(vault, entry);
     }
+    let id = slot(entry);
+    let encoded = serde_json::to_string(keys).map_err(|_| StoreError)?;
+    if encoded.len() + 28 > 1024 * 1024 {
+        return Err(StoreError);
+    }
+    match &vault.backend {
+        Backend::File(_, dir) => {
+            let sealed = vault.seal(&id, 1, "signing", encoded)?;
+            dir.write(&id, &[sealed.nonce.as_slice(), &sealed.bytes].concat())
+        }
+        #[cfg(any(target_os = "macos", test))]
+        Backend::Keychain(chain) if _new => chain.grants().add(&id, &[], &encoded).map(drop),
+        #[cfg(any(target_os = "macos", test))]
+        Backend::Keychain(chain) => chain.grants().replace(&super::keychain::account(&id, &[]), &encoded),
+    }
+}
+
+pub(super) fn invalidate(vault: &Vault, entry: &str) -> Result<(), StoreError> {
+    let id = slot(entry);
+    match &vault.backend {
+        Backend::File(_, dir) => dir.delete(&id),
+        #[cfg(any(target_os = "macos", test))]
+        Backend::Keychain(chain) => chain.grants().remove(&super::keychain::account(&id, &[])),
+    }
+}
+
+pub(super) fn read(vault: &Vault, entry: &str, bot: &str, id: &str) -> Result<hmac::Key, StoreError> {
+    let keys = load(vault, entry)?;
+    let key = keys.get(bot).filter(|key| key.id == id).ok_or(StoreError)?;
+    Ok(hmac::Key::new(hmac::HMAC_SHA256, &key.bytes))
+}
+
+pub(super) fn delete(vault: &Vault, entry: &str, bot: &str, id: &str) -> Result<(), StoreError> {
+    let mut keys = load(vault, entry)?;
+    keys.remove(bot).filter(|key| key.id == id).ok_or(StoreError)?;
+    save(vault, entry, &keys, false)
 }
 
 pub(super) struct Pending<'a> {
     vault: &'a Vault,
+    entry: String,
+    bot: String,
     id: Option<String>,
 }
 
 impl<'a> Pending<'a> {
-    pub(super) fn create(vault: &'a Vault, id: String) -> Result<(Self, hmac::Key), StoreError> {
-        validate(&id)?;
+    pub(super) fn create(vault: &'a Vault, entry: &str, bot: &str, id: String) -> Result<(Self, hmac::Key), StoreError> {
+        let mut keys = load(vault, entry)?;
+        let new = keys.is_empty();
         let mut bytes = [0; 32];
-        SystemRandom::new()
-            .fill(&mut bytes)
-            .map_err(|_| StoreError)?;
-        match &vault.backend {
-            Backend::File(_, dir) => {
-                let sealed = vault.seal(
-                    &format!("grant-key-{id}"),
-                    1,
-                    "signing",
-                    URL_SAFE_NO_PAD.encode(bytes),
-                )?;
-                dir.write(&id, &[sealed.nonce.as_slice(), &sealed.bytes].concat())?;
-            }
-            #[cfg(any(target_os = "macos", test))]
-            Backend::Keychain(chain) => {
-                chain.add("grant-key", id.as_bytes(), &URL_SAFE_NO_PAD.encode(bytes))?;
-            }
-        }
+        SystemRandom::new().fill(&mut bytes).map_err(|_| StoreError)?;
+        keys.insert(bot.into(), SigningKey { id: id.clone(), bytes });
+        save(vault, entry, &keys, new)?;
         Ok((
             Self {
                 vault,
+                entry: entry.into(),
+                bot: bot.into(),
                 id: Some(id),
             },
             hmac::Key::new(hmac::HMAC_SHA256, &bytes),
@@ -185,7 +213,7 @@ impl<'a> Pending<'a> {
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
         if let Some(id) = &self.id {
-            let _ = delete(self.vault, id);
+            let _ = delete(self.vault, &self.entry, &self.bot, id);
         }
     }
 }
