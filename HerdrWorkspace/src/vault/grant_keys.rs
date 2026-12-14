@@ -167,10 +167,11 @@ pub(super) fn invalidate(vault: &Vault, entry: &str) -> Result<(), StoreError> {
     }
 }
 
-pub(super) fn read(vault: &Vault, entry: &str, bot: &str, id: &str) -> Result<hmac::Key, StoreError> {
+pub(super) fn read(vault: &Vault, entry: &str, bot: &str, id: &str) -> Result<Option<hmac::Key>, StoreError> {
     let keys = load(vault, entry)?;
-    let key = keys.get(bot).filter(|key| key.id == id).ok_or(StoreError)?;
-    Ok(hmac::Key::new(hmac::HMAC_SHA256, &key.bytes))
+    Ok(keys.get(bot)
+        .filter(|key| key.id == id)
+        .map(|key| hmac::Key::new(hmac::HMAC_SHA256, &key.bytes)))
 }
 
 pub(super) fn delete(vault: &Vault, entry: &str, bot: &str, id: &str) -> Result<(), StoreError> {

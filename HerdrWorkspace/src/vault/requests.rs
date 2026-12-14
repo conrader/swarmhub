@@ -102,6 +102,11 @@ pub(super) struct Desk {
     records: Arc<Mutex<SessionRequests>>,
 }
 
+fn clear_for_grant(records: &mut SessionRequests, owner: Option<&str>, name: &str) {
+    records.retain(|_, record| record.owner.as_deref() != owner
+        || !record.request.name.eq_ignore_ascii_case(name));
+}
+
 impl Desk {
     pub(super) fn new() -> Result<Self, &'static str> {
         Ok(Self {
@@ -239,13 +244,15 @@ impl Desk {
     }
 
     pub(super) fn revoke(&self, db: &mut Connection, vault: &Vault, id: &str) -> Result<(), ApiError> {
-        let _records = self.records.lock().map_err(|_| StoreError)?;
+        let mut records = self.records.lock().map_err(|_| StoreError)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
         vault.check(&tx)?;
-        grants::remove(&tx, vault, id)?;
+        let (bot, name) = grants::remove(&tx, vault, id)?;
         tx.commit().map_err(StoreError::from)?;
+        // A hidden grant may have allowed a new temporary approval.
+        clear_for_grant(&mut records, Some(&bot), &name);
         Ok(())
     }
 
@@ -330,8 +337,7 @@ impl Desk {
         } else {
             if let Some(proof) = proof { proof.commit(); }
             // No launch-local fallback after a permanent grant is revoked.
-            records.retain(|_, other| other.owner.as_deref() != owner
-                || !other.request.name.eq_ignore_ascii_case(&name));
+            clear_for_grant(&mut records, owner, &name);
         }
         Ok(name)
     }
@@ -620,6 +626,48 @@ mod tests {
     }
 
     #[test]
+    fn revoking_restored_grant_clears_temporary_access_approved_while_hidden() {
+        let (_dir, history) = crate::bots::testing::journal(&["Research"]);
+        let vault = Vault::fixture();
+        let desk = &vault.requests;
+        let mut db = history.db().unwrap();
+        let owner = registered(&vault, "first", "research-id");
+        let pending = request(&vault, &db, &owner, AT);
+        desk.resolve(&mut db, &vault, &pending.id, Action::AllowPermanently, Some(VALUE.into()), AT).unwrap();
+        let grant = grants::list(&db, &vault).unwrap().pop().unwrap();
+
+        db.execute_batch("CREATE TEMP TABLE snapshot AS SELECT * FROM vault_bot_grants;
+            DELETE FROM vault_bot_grants;").unwrap();
+        let peer = registered(&vault, "second", "research-id");
+        let pending = request(&vault, &db, &peer, AT);
+        desk.resolve(&mut db, &vault, &pending.id, Action::AllowRepeated, None, AT).unwrap();
+        assert_eq!(desk.status(&db, &vault, &peer, NAME, AT).unwrap(), "approved");
+
+        db.execute_batch("INSERT INTO vault_bot_grants SELECT * FROM snapshot").unwrap();
+        desk.revoke(&mut db, &vault, &grant.id).unwrap();
+        assert_eq!(desk.status(&db, &vault, &peer, NAME, AT).unwrap(), "unavailable");
+        assert!(desk.take(&mut db, &vault, &peer, &[NAME.into()], AT).is_err());
+    }
+
+    #[test]
+    fn listing_propagates_external_grant_key_read_failure() {
+        let (dir, history) = crate::bots::testing::journal(&["Research"]);
+        let vault = file_vault(&dir);
+        let mut db = history.db().unwrap();
+        let owner = registered(&vault, "first", "research-id");
+        let pending = request(&vault, &db, &owner, AT);
+        vault.requests.resolve(&mut db, &vault, &pending.id, Action::AllowPermanently, Some(VALUE.into()), AT).unwrap();
+        assert_eq!(grants::list(&db, &vault).unwrap().len(), 1);
+
+        // Reading a directory as a key file fails even when tests run as root.
+        let keys = std::fs::read_dir(dir.path().join("vault-key.grants")).unwrap();
+        let key = keys.into_iter().next().unwrap().unwrap().path();
+        std::fs::remove_file(&key).unwrap();
+        std::fs::create_dir(key).unwrap();
+        assert!(grants::list(&db, &vault).is_err());
+    }
+
+    #[test]
     fn replay_after_revoke_is_denied_on_both_backends() {
         use super::super::{Backend, keychain::Keychain};
         for keychain in [false, true] {
@@ -688,7 +736,7 @@ mod tests {
                 for owner in &owners {
                     let bot = owner.owner.as_deref().unwrap();
                     let id: String = db.query_row("SELECT id FROM old_grants WHERE bot=?1", [bot], |r| r.get(0)).unwrap();
-                    assert!(grant_keys::read(&vault, &entry.id, bot, &id).is_err());
+                    assert!(grant_keys::read(&vault, &entry.id, bot, &id).unwrap().is_none());
                     assert!(desk.take(&mut db, &vault, owner, &[NAME.into()], AT).is_err());
                 }
             }
@@ -732,9 +780,9 @@ mod tests {
             db.execute_batch("INSERT OR REPLACE INTO vault_bot_grants SELECT * FROM snapshot").unwrap();
             let displayed = grants::list(&db, &vault).unwrap().pop().unwrap();
             assert_eq!(displayed.id, grant.id);
-            assert!(grant_keys::read(&vault, &entry.id, "research-id", &displayed.id).is_ok());
+            assert!(grant_keys::read(&vault, &entry.id, "research-id", &displayed.id).unwrap().is_some());
             desk.revoke(&mut db, &vault, &displayed.id).unwrap();
-            assert!(grant_keys::read(&vault, &entry.id, "research-id", &displayed.id).is_err());
+            assert!(grant_keys::read(&vault, &entry.id, "research-id", &displayed.id).unwrap().is_none());
             db.execute_batch("INSERT INTO vault_bot_grants SELECT * FROM snapshot").unwrap();
             assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT).is_err());
             assert!(desk.take(&mut db, &vault, &other, &[NAME.into()], AT).is_ok());

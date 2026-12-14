@@ -56,13 +56,17 @@ fn candidate(r: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
 }
 
 impl Candidate {
-    fn verify(&self, vault: &Vault) -> Result<(), StoreError> {
+    // Stale or forged rows are ordinary misses. A failed key lookup must
+    // surface to the operator because we cannot tell which grants are valid.
+    fn verify(&self, vault: &Vault) -> Result<bool, StoreError> {
         if super::workload::reserved_name(&self.entry.name) {
-            return Err(StoreError);
+            return Ok(false);
         }
-        let key = grant_keys::read(vault, &self.entry.id, &self.bot, &self.id)?;
+        let Some(key) = grant_keys::read(vault, &self.entry.id, &self.bot, &self.id)? else {
+            return Ok(false);
+        };
         let data = binding(&self.id, &self.nonce, &self.bot, &self.label, &self.entry)?;
-        hmac::verify(&key, &data, &self.proof).map_err(|_| StoreError)
+        Ok(hmac::verify(&key, &data, &self.proof).is_ok())
     }
 }
 
@@ -73,7 +77,7 @@ pub(super) fn list(db: &Connection, vault: &Vault) -> Result<Vec<Grant>, StoreEr
     while let Some(row) = rows.next()? {
         // A forged or malformed row must not hide unrelated valid grants.
         let Ok(item) = candidate(row) else { continue };
-        if item.verify(vault).is_ok() {
+        if item.verify(vault)? {
             grants.push(Grant { id: item.id, bot: item.label, name: item.entry.name });
         }
     }
@@ -157,15 +161,17 @@ pub(super) fn authorized(
         return Ok(None);
     }
     // Stale or pre-v3 approvals need a fresh operator decision.
-    Ok(item.verify(vault).is_ok().then_some(item.entry))
+    Ok(item.verify(vault)?.then_some(item.entry))
 }
 
-pub(super) fn remove(db: &Connection, vault: &Vault, id: &str) -> Result<(), StoreError> {
+pub(super) fn remove(db: &Connection, vault: &Vault, id: &str) -> Result<(String, String), StoreError> {
     let item = db.query_row(&format!("{SELECT} AND g.id=?1"), [id], candidate)?;
-    item.verify(vault)?;
+    if !item.verify(vault)? {
+        return Err(StoreError);
+    }
     grant_keys::delete(vault, &item.entry.id, &item.bot, id)?;
     db.execute("DELETE FROM vault_bot_grants WHERE id=?1", [id])?;
-    Ok(())
+    Ok((item.bot, item.entry.name))
 }
 
 pub(super) fn invalidate(db: &Connection, vault: &Vault, entry: &str) -> Result<(), StoreError> {
