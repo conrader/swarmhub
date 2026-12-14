@@ -3221,6 +3221,68 @@ async fn hand_to_person_locks_mutations_and_tab_switches_while_allowing_tabs_lis
     assert!(text_of(&bad_reason).contains("must be a string"), "{bad_reason}");
 }
 
+fn queue_older_chat(history: &crate::History, id: &str) -> i64 {
+    let task = crate::bot_messages::admit(history, id, serde_json::from_value(json!({
+        "text":"continue", "client_message_id":"older", "requested_template":"codex"
+    })).unwrap(), &[]).unwrap();
+    // Keep the send strictly before the next browser action even on a fast clock.
+    let created = crate::history::now() - 1000;
+    assert_eq!(history.db().unwrap().execute(
+        "UPDATE person_pending SET created_at_ms=?1 WHERE task=?2 AND state='pending'",
+        rusqlite::params![created, task],
+    ).unwrap(), 1);
+    created
+}
+
+#[tokio::test]
+async fn chat_delivered_after_take_control_cannot_override_it() {
+    use crate::{bots, browser_box, desktop};
+
+    let name = "ChatControl";
+    let id = "chatcontrol-id";
+    let (_scratch, history) = bots::testing::journal(&[name]);
+    let bot = bots::testing::bot(&history, name);
+    let r = rig(id).await;
+    r.boxes.set_asked(browser_box::asked(history.clone()));
+    let mut c = r.open().await;
+    c.start().await;
+    let created = queue_older_chat(&history, id);
+    let key = desktop::Screen::Box { bot: id.into() }.key();
+    let _held = desktop::acquire(key.clone()).unwrap();
+    let since = desktop::controlled_since(&key).unwrap();
+    assert!(created < since);
+
+    bots::desk::deliver_test_chat(&history, name).await;
+    assert_eq!(browser_box::PERSON_WROTE.lock().unwrap().get(&bot.agent_name), Some(&created));
+    c.send(call(2, TAKE_BACK, "blocked")).await;
+    assert_eq!(text_of(&c.recv().await), PAUSED);
+    assert_eq!(desktop::controlled_since(&key), Some(since));
+}
+
+#[tokio::test]
+async fn hand_to_person_stays_locked_when_older_queued_chat_is_delivered() {
+    use crate::{bots, browser_box};
+
+    let name = "ChatOlder";
+    let id = "chatolder-id";
+    let (_scratch, history) = bots::testing::journal(&[name]);
+    let r = rig(id).await;
+    r.boxes.set_asked(browser_box::asked(history.clone()));
+    let mut c = r.open().await;
+    c.start().await;
+    let created = queue_older_chat(&history, id);
+    c.send(hand_to_person_call(2, Some("login"), None)).await;
+    let ack: Value = serde_json::from_str(text_of(&c.recv().await)).unwrap();
+    assert_eq!(ack["waiting_for_person"], true);
+    let hold = cleanup::handoff(&r.data(), id).unwrap().unwrap();
+    assert!(created < hold.since_ms);
+
+    bots::desk::deliver_test_chat(&history, name).await;
+    c.send(call(3, "browser_type", "blocked")).await;
+    assert_eq!(text_of(&c.recv().await), waiting_for_person_error(&hold));
+    assert_eq!(cleanup::handoff(&r.data(), id).unwrap(), Some(hold));
+}
+
 #[tokio::test]
 async fn hand_to_person_resumes_only_after_desk_delivers_chat() {
     use crate::{bot_messages, bots, browser_box};
@@ -3258,16 +3320,16 @@ async fn hand_to_person_resumes_only_after_desk_delivers_chat() {
         assert_eq!(cleanup::handoff(&r.data(), id).unwrap().as_ref(), Some(&hold));
 
         bots::desk::deliver_test_chat(&history, name).await;
-        // Simulate losing the in-memory marker on restart. The exact delivery
-        // instant qualifies, but a later Take Control must still be respected.
+        // After restart, SQLite must use the same inclusive send-time cutoff.
         let cached = browser_box::PERSON_WROTE.lock().unwrap().remove(&bot.agent_name).unwrap();
-        assert!(cached >= hold.since_ms);
-        let finished: i64 = history.db().unwrap().query_row(
-            "SELECT finished_ms FROM person_pending WHERE task=?1 AND state='delivered'",
+        let created: i64 = history.db().unwrap().query_row(
+            "SELECT created_at_ms FROM person_pending WHERE task=?1 AND state='delivered'",
             [task], |row| row.get(0),
         ).unwrap();
-        assert!(asked(id, finished).1);
-        assert!(!asked(id, finished + 1).1);
+        assert_eq!(cached, created);
+        assert!(created >= hold.since_ms);
+        assert!(asked(id, created).1);
+        assert!(!asked(id, created + 1).1);
 
         c.send(call(4, tool, "resumed")).await;
         let reply = c.recv().await;

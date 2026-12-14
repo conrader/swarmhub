@@ -1871,13 +1871,14 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     if History::finish_person_burst(&mut db, &batch, queue_state, state, detail).is_err() {
         return false;
     }
-    // Only a committed bot chat delivery can release Browser Box. An older
-    // turn may still be using the browser while this message is queued.
-    if sent.is_ok() && durable.is_some()
+    // Publish only after delivery commits. A handoff or Take Control may
+    // have started while this message was queued.
+    if sent.is_ok()
+        && let Some(request) = &durable
         && let Some(id) = item.bot.as_deref()
         && let Ok(Some(bot)) = super::one(&db, id)
     {
-        crate::browser_box::person_wrote(&bot.agent_name);
+        crate::browser_box::person_wrote_at(&bot.agent_name, request.created_at_ms);
     }
     drop(db);
     if sent.is_ok() {

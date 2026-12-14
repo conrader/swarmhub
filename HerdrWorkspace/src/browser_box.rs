@@ -2322,8 +2322,14 @@ static PERSON_WROTE: std::sync::LazyLock<std::sync::Mutex<std::collections::Hash
 /// The person sent `agent` a message. Nothing else marks this: a routine's run, a launch,
 /// a bot's own message, a goal or plan step all write tasks too, and none of them is the person asking.
 pub(crate) fn person_wrote(agent: &str) {
+    person_wrote_at(agent, crate::history::now());
+}
+
+/// A delayed delivery must not overwrite a newer send.
+pub(crate) fn person_wrote_at(agent: &str, created_at_ms: i64) {
     if let Ok(mut wrote) = PERSON_WROTE.lock() {
-        wrote.insert(agent.to_owned(), crate::history::now());
+        let latest = wrote.entry(agent.to_owned()).or_insert(created_at_ms);
+        *latest = (*latest).max(created_at_ms);
     }
 }
 
@@ -2339,7 +2345,7 @@ pub(crate) fn asked(history: crate::history::History) -> Asked {
         // Compare with the caller's own cutoff (handoff or Take Control).
         let asked = wrote || db.query_row(
             "SELECT EXISTS(SELECT 1 FROM person_pending
-             WHERE bot=?1 AND bot_message=1 AND state='delivered' AND finished_ms>=?2)",
+             WHERE bot=?1 AND bot_message=1 AND state='delivered' AND created_at_ms>=?2)",
             rusqlite::params![found.id, since_ms],
             |row| row.get::<_, bool>(0),
         ).unwrap_or(false);
@@ -2497,6 +2503,7 @@ mod tests {
         drop(db);
         assert_eq!(asked(&id, since), ("Visor".into(), false));
         person_wrote(&agent);
+        person_wrote_at(&agent, since - 1);
         assert_eq!(asked(&id, since), ("Visor".into(), true));
         // Only since the take-over began.
         assert!(!asked(&id, crate::history::now() + 1).1);

@@ -4,6 +4,7 @@ use rusqlite::{OptionalExtension, params};
 
 pub(super) struct Request {
     owner: String,
+    pub(super) created_at_ms: i64,
     template: Option<String>,
     model: Option<String>,
 }
@@ -44,8 +45,8 @@ pub(super) fn files(w: &Workspace, task: i64) -> Result<Vec<Upload>, StoreError>
 impl Request {
     pub(super) fn load(w: &Workspace, task: i64) -> Result<Option<Self>, StoreError> {
         Ok(w.history.reader()?.query_row(
-            "SELECT bot,requested_template,requested_model FROM person_pending WHERE task=?1 AND bot_message=1",
-            [task], |r| Ok(Self { owner:r.get(0)?, template:r.get(1)?, model:r.get(2)? }),
+            "SELECT bot,requested_template,requested_model,created_at_ms FROM person_pending WHERE task=?1 AND bot_message=1",
+            [task], |r| Ok(Self { owner:r.get(0)?, template:r.get(1)?, model:r.get(2)?, created_at_ms:r.get(3)? }),
         ).optional()?)
     }
 
