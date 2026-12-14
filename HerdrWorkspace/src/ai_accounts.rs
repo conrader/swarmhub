@@ -23,7 +23,6 @@ struct Supplier {
     name: &'static str,
     stock_template: &'static str,
     agent: crate::runtimes::ModelAgent,
-    provider: &'static str,
     template_home: &'static str,
     signed_in: fn(&FilePath) -> bool,
     config: &'static str,
@@ -37,7 +36,6 @@ const CODEX: Supplier = Supplier {
     name: "Codex",
     stock_template: "swarmhub-codex",
     agent: crate::runtimes::ModelAgent::Codex,
-    provider: "OpenAI",
     template_home: "SWARMHUB_MANAGED_CODEX_HOME",
     signed_in: |dir| crate::codex_agent::has_codex_auth(&dir.join("auth.json")),
     config: "cli_auth_credentials_store = \"file\"\n",
@@ -46,7 +44,63 @@ const CODEX: Supplier = Supplier {
     cleared_variables: &["OPENAI_API_KEY", "CODEX_API_KEY"],
 };
 
-const SUPPLIERS: &[&Supplier] = &[&CODEX];
+const CLAUDE: Supplier = Supplier {
+    program: "claude",
+    name: "Claude Code",
+    stock_template: "swarmhub-claude",
+    agent: crate::runtimes::ModelAgent::Claude,
+    template_home: "SWARMHUB_MANAGED_CLAUDE_HOME",
+    signed_in: |dir| present(&dir.join(".credentials.json")),
+    config: "",
+    config_name: ".swarmhub-claude",
+    home_variables: &["CLAUDE_CONFIG_DIR"],
+    cleared_variables: &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"],
+};
+
+const GEMINI: Supplier = Supplier {
+    program: "gemini",
+    name: "Gemini CLI",
+    stock_template: "swarmhub-gemini",
+    agent: crate::runtimes::ModelAgent::Gemini,
+    template_home: "SWARMHUB_MANAGED_GEMINI_HOME",
+    signed_in: |dir| present(&dir.join(".gemini/oauth_creds.json")),
+    config: "",
+    config_name: ".swarmhub-gemini",
+    home_variables: &["GEMINI_CLI_HOME"],
+    cleared_variables: &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_CLI_USE_COMPUTE_ADC", "GOOGLE_GENAI_USE_VERTEXAI"],
+};
+
+const ANTIGRAVITY: Supplier = Supplier {
+    program: "antigravity",
+    name: "Antigravity CLI",
+    stock_template: "swarmhub-antigravity",
+    agent: crate::runtimes::ModelAgent::Antigravity,
+    template_home: "SWARMHUB_MANAGED_ANTIGRAVITY_HOME",
+    signed_in: |dir| present(&dir.join(".gemini/antigravity-cli/antigravity-oauth-token")),
+    config: "",
+    config_name: ".swarmhub-antigravity",
+    home_variables: &["SWARMHUB_AGY_ROOT"],
+    cleared_variables: &["GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_LLM_GATEWAY_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"],
+};
+
+const OPENCODE: Supplier = Supplier {
+    program: "opencode",
+    name: "OpenCode",
+    stock_template: "swarmhub-opencode",
+    agent: crate::runtimes::ModelAgent::OpenCode,
+    template_home: "SWARMHUB_MANAGED_OPENCODE_HOME",
+    signed_in: |dir| present(&dir.join("opencode/auth.json")),
+    config: "",
+    config_name: ".swarmhub-opencode",
+    home_variables: &["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"],
+    cleared_variables: &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_API_KEY", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"],
+};
+
+fn present(path: &FilePath) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+const SUPPLIERS: &[&Supplier] = &[&CODEX, &CLAUDE, &ANTIGRAVITY, &GEMINI, &OPENCODE];
 
 fn supplier(program: &str) -> Option<&'static Supplier> {
     SUPPLIERS
@@ -80,25 +134,59 @@ pub(crate) fn model_agent(template: &str) -> Option<crate::runtimes::ModelAgent>
 }
 
 /// Core versions without a template environment map still execute literal assignment prefixes.
-/// Decode the path before Codex or a Tokio runtime starts, including when Core was invoked directly.
+/// Decode the path before the CLI or a Tokio runtime starts, including when Core was invoked directly.
 pub(crate) fn apply_template_home() -> io::Result<()> {
     use std::os::unix::ffi::OsStringExt;
-    let Some(encoded) = std::env::var_os(CODEX.template_home) else {
+    let Some((supplier, encoded)) = SUPPLIERS.iter().find_map(|s|
+        std::env::var_os(s.template_home).map(|encoded| (*s, encoded))) else {
         return Ok(());
     };
-    let invalid = || io::Error::other("The managed Codex credential directory is unavailable.");
+    let invalid = || io::Error::other("The managed AI credential directory is unavailable.");
     let dir = URL_SAFE_NO_PAD
         .decode(encoded.as_encoded_bytes())
         .map_err(|_| invalid())?;
     let dir = PathBuf::from(std::ffi::OsString::from_vec(dir));
-    if !dir.is_absolute() || !dir.join(CODEX.config_name).is_file() {
+    if !dir.is_absolute() || !dir.join(supplier.config_name).is_file() {
         return Err(invalid());
     }
     // Called only by the single-threaded CLI entry point before any worker pool starts.
-    for (name, value) in CODEX.environment(&dir) {
+    for (name, value) in supplier.environment(&dir) {
         unsafe { std::env::set_var(name, value) };
     }
     Ok(())
+}
+
+/// agy ignores ANTIGRAVITY_APP_DATA_DIR for OAuth. Mount this account's private
+/// .gemini tree in the CLI and its descendants, leaving HOME, Git and SSH intact.
+/// Re-exec before hooks are installed. Never fall back to the host's credentials.
+pub(crate) fn isolate_agy() -> io::Result<()> {
+    use std::os::unix::{fs::{DirBuilderExt, MetadataExt}, process::CommandExt};
+    let Some(root) = std::env::var_os("SWARMHUB_AGY_ROOT").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let home = std::env::var_os("HOME").map(PathBuf::from)
+        .filter(|p| p.is_absolute()).ok_or_else(|| io::Error::other("Missing HOME"))?;
+    let source = root.join(".gemini");
+    let target = home.join(".gemini");
+    if !root.is_absolute() || !root.join(ANTIGRAVITY.config_name).is_file()
+        || !source.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other("Invalid managed Antigravity account"));
+    }
+    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&target)
+        && e.kind() != io::ErrorKind::AlreadyExists { return Err(e); }
+    let from = source.metadata()?;
+    let to = target.symlink_metadata()?;
+    if !to.is_dir() {
+        return Err(io::Error::other("Managed Antigravity requires a real ~/.gemini directory"));
+    }
+    if (from.dev(), from.ino()) == (to.dev(), to.ino()) { return Ok(()); }
+    if std::env::var_os("SWARMHUB_AGY_MOUNTED").is_some() {
+        return Err(io::Error::other("Antigravity account mount failed"));
+    }
+    Err(std::process::Command::new("/usr/bin/bwrap")
+        .args(["--bind", "/", "/", "--bind"]).arg(source).arg(target)
+        .arg("--").arg(std::env::current_exe()?).args(std::env::args_os().skip(1))
+        .env("SWARMHUB_AGY_MOUNTED", "1").exec())
 }
 
 pub(crate) fn credential_dir(journal: &FilePath, template: &str) -> Option<PathBuf> {
@@ -122,12 +210,21 @@ pub(crate) fn environment(
 impl Supplier {
     fn environment(&self, dir: &FilePath) -> impl Iterator<Item = (&'static str, String)> + use<> {
         let path = dir.to_string_lossy().into_owned();
+        let extra = match self.program {
+            "opencode" => Some(("OPENCODE_DB", dir.join("opencode.db").to_string_lossy().into_owned())),
+            "antigravity" => Some(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1".into())),
+            "gemini" => Some(("GEMINI_FORCE_FILE_STORAGE", "true".into())),
+            _ => None,
+        };
         let homes = self.home_variables;
         let cleared = self.cleared_variables;
         homes
             .iter()
             .map(move |&key| (key, path.clone()))
-            .chain(cleared.iter().map(|&key| (key, String::new())))
+            .chain(extra)
+            .chain(cleared.iter().map(|&key| (key, if key == "OPENCODE_CONFIG_CONTENT" {
+                "{}".to_owned()
+            } else { String::new() })))
     }
 }
 
@@ -161,7 +258,7 @@ fn accounts(db: &Connection, program: &str) -> rusqlite::Result<Vec<Account>> {
                 program: row.get(1)?,
                 label: row.get(2)?,
                 template_name: row.get(3)?,
-                sign_in_status: signed_in(program, &cred_dir),
+                sign_in_status: if program == "opencode" { "unreported" } else { signed_in(program, &cred_dir) },
                 cred_dir,
                 created_ms: row.get(5)?,
             })
@@ -189,7 +286,7 @@ pub(crate) fn add_inventory(journal: &FilePath, inventory: &mut Value) -> rusqli
     if let Some(programs) = inventory["programs"].as_array_mut() {
         for program in programs {
             let id = program["id"].as_str().unwrap_or_default();
-            let supports = supplier(id).is_some();
+            let supports = supplier(id).is_some() && (id != "antigravity" || FilePath::new("/usr/bin/bwrap").is_file());
             let rows = accounts(&db, id)?;
             program["supports_multiple_accounts"] = json!(supports);
             program["accounts"] = json!(rows);
@@ -360,9 +457,9 @@ impl Projection {
             .as_object_mut()
             .ok_or_else(|| input("The runtime catalog must contain an object."))?;
         if let Some((supplier, display)) = display {
-            let entry = entries.entry(account.template_name.clone()).or_insert_with(
-                || json!({"harness":supplier.name, "provider":supplier.provider, "discover_models":true}),
-            );
+            let starter: Value = serde_json::from_str(service::STARTER_CATALOG)?;
+            let entry = entries.entry(account.template_name.clone())
+                .or_insert_with(|| starter[supplier.stock_template].clone());
             let entry = entry.as_object_mut().ok_or_else(|| {
                 input("The account's runtime catalog entry must contain an object.")
             })?;
@@ -449,6 +546,12 @@ fn create_credentials(dir: &FilePath, supplier: &Supplier) -> io::Result<()> {
         let _ = fs::remove_dir_all(dir);
         return Err(error);
     }
+    if supplier.program == "antigravity" {
+        if let Err(error) = service::private_folder(&dir.join(".gemini")) {
+            let _ = fs::remove_dir_all(dir);
+            return Err(error);
+        }
+    }
     Ok(())
 }
 
@@ -459,6 +562,9 @@ async fn create(
 ) -> Result<(StatusCode, Json<Account>), Error> {
     let supplier =
         supplier(&program).ok_or_else(|| input("This AI does not support additional accounts."))?;
+    if program == "antigravity" && !FilePath::new("/usr/bin/bwrap").is_file() {
+        return Err(input("Managed Antigravity accounts require bubblewrap on Linux."));
+    }
     let label = label.checked()?;
     let _guard = MUTATION.lock().await;
     let places = places()?;
@@ -729,6 +835,38 @@ mod tests {
     }
 
     #[test]
+    fn every_supplier_projects_an_isolated_literal_launch_and_login() {
+        use crate::runtimes::{Catalog, ModelTarget, model_discovery::Probe};
+        for supplier in SUPPLIERS {
+            let (scratch, history) = crate::bots::testing::journal(&[]);
+            let journal = history.file();
+            let mut account = fixture(journal);
+            account.program = supplier.program.into();
+            account.template_name = format!("{}-{}", supplier.stock_template, account.id);
+            create_credentials(&account.cred_dir, supplier).unwrap();
+            let mut projection = Projection::new(&scratch.path().join("templates"), journal, &account.template_name).unwrap();
+            projection.write(FilePath::new("/usr/bin/swarmhub-herdr"), supplier, &account).unwrap();
+            let text = fs::read_to_string(&projection.template).unwrap();
+            let template = crate::core::Template {
+                name: account.template_name.clone(), description: String::new(), error: None,
+                command: text.lines().find_map(|line| line.strip_prefix("command: ")).unwrap().into(),
+            };
+            let catalog = Catalog::load(journal);
+            assert!(!catalog.retired(&template));
+            assert!(matches!(catalog.model_target(&template), Some(ModelTarget::Builtin(a)) if a == supplier.agent));
+            assert!(crate::ai_sign_in::can_sign_in(&catalog, &template), "{}", supplier.program);
+            let probe = Probe::literal(&template, supplier.agent).unwrap();
+            assert!(probe.env.contains_key(supplier.template_home));
+            let env: std::collections::HashMap<_, _> = environment(&template.name, &account.cred_dir).collect();
+            assert!(!env.contains_key("HOME"));
+            for key in supplier.home_variables { assert_eq!(env[key], account.cred_dir.to_string_lossy()); }
+            for key in supplier.cleared_variables { assert!(env[key].is_empty() || env[key] == "{}"); }
+            assert_eq!(stock_template(&template.name), Some(supplier.stock_template));
+            assert_eq!(signed_in(supplier.program, &account.cred_dir), "signed_out");
+        }
+    }
+
+    #[test]
     fn managed_account_storage_and_projection() {
         let (scratch, history) = crate::bots::testing::journal(&[]);
         let journal = history.file();
@@ -784,7 +922,7 @@ mod tests {
         assert_eq!(inventory["programs"][0]["accounts"][0]["label"], "Work 2");
         assert_eq!(
             inventory["programs"][1]["supports_multiple_accounts"],
-            false
+            true
         );
         assert!(
             inventory["programs"][0]["accounts"][0]

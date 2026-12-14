@@ -437,20 +437,20 @@ func savedWizardValidatesTheExplicitProviderAndAdditionalChoices(state: HerdrAIR
     #expect(oneClick.first?.state == .notInstalled(canInstall: true, how: "Get Gemini."))
 }
 
-@Test func managedAccountInventoryAndRequestPayload() throws {
+@Test(arguments: ["codex", "claude", "antigravity", "gemini", "opencode"]) func managedAccountInventoryAndRequestPayload(provider: String) throws {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let body = Data("""
-    {"programs":[{"id":"codex","name":"Codex","installed":true,"how":"",
-      "supports_multiple_accounts":true,"accounts":[{"id":"123456abcdef","program":"codex",
-      "label":"Work","template_name":"swarmhub-codex-123456abcdef","sign_in_status":"signed_out"}]}]}
+    {"programs":[{"id":"\(provider)","name":"\(provider)","installed":true,"how":"",
+      "supports_multiple_accounts":true,"accounts":[{"id":"123456abcdef","program":"\(provider)",
+      "label":"Work","template_name":"swarmhub-\(provider)-123456abcdef","sign_in_status":"signed_out"}]}]}
     """.utf8)
     let inventory = try decoder.decode(HerdrClient.ServerAIs.self, from: body)
     let program = try #require(inventory.programs.first)
     let account = try #require(program.accounts?.first)
     #expect(program.supportsMultipleAccounts == true)
     #expect(account.label == "Work")
-    #expect(account.templateName == "swarmhub-codex-123456abcdef")
+    #expect(account.templateName == "swarmhub-\(provider)-123456abcdef")
     #expect(account.signInStatus == "signed_out")
     let payload = try JSONEncoder().encode(HerdrClient.ServerAIs.AccountLabel(label: "Work 2"))
     #expect(try JSONDecoder().decode([String: String].self, from: payload) == ["label": "Work 2"])

@@ -238,7 +238,7 @@ struct HerdrServerAIsBlock: View {
                 }
                 if let inventory {
                     let programs = inventory.programs.filter {
-                        $0.id != "gemini" && !HerdrRetiredProgram.isRetired(name: $0.template ?? "")
+                        $0.supportsMultipleAccounts == true || ($0.id != "gemini" && !HerdrRetiredProgram.isRetired(name: $0.template ?? ""))
                     }
                     if programs.isEmpty {
                         Text("This workspace reported no supported AI programs.").foregroundStyle(.secondary)
@@ -248,7 +248,7 @@ struct HerdrServerAIsBlock: View {
                             HStack {
                                 Text(program.name).font(.headline)
                                 Spacer()
-                                action(for: program).disabled(!inventoryCurrent)
+                                if program.id != "gemini" { action(for: program).disabled(!inventoryCurrent) }
                             }
                             if !program.installed && !canInstall(program) {
                                 manualInstallation(for: program)
@@ -268,7 +268,7 @@ struct HerdrServerAIsBlock: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                     .textSelection(.enabled)
                             }
-                            if program.installed {
+                            if program.installed && program.id != "gemini" {
                                 if let note = program.firstTime,
                                    !steps.contains(where: \.done) {
                                     Text(note).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
@@ -377,7 +377,7 @@ struct HerdrServerAIsBlock: View {
             HStack {
                 VStack(alignment: .leading) {
                     Text(account.label)
-                    if status?.state == .signedIn {
+                    if status?.state == .signedIn || (status == nil && account.signInStatus == "signed_in") {
                         Label(status?.billing.map { "Signed in · \($0)" } ?? "Signed in", systemImage: "checkmark.circle.fill")
                             .font(.callout).foregroundStyle(AppColor.good)
                     } else {

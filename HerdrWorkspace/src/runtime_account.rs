@@ -146,9 +146,11 @@ pub(crate) async fn cli(command: &str) -> Result<(), Box<dyn std::error::Error>>
     }
     let account = match command {
         "codex-account" => crate::codex_agent::account().unwrap_or_default(),
+        "opencode-account" => tokio::time::timeout(Duration::from_secs(6), opencode_status())
+            .await.ok().flatten().unwrap_or_default(),
         "gemini-account" => Account::gemini(crate::gemini_agent::sign_in::chosen()),
         "antigravity-account" => {
-            Account::antigravity(std::env::var_os("HOME").map(std::path::PathBuf::from).as_deref())
+            Account::antigravity(std::env::var_os("SWARMHUB_AGY_ROOT").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).as_deref())
         }
         _ => tokio::time::timeout(Duration::from_secs(6), claude_status())
             .await
@@ -158,6 +160,27 @@ pub(crate) async fn cli(command: &str) -> Result<(), Box<dyn std::error::Error>>
     };
     println!("{}", serde_json::to_string(&account)?);
     Ok(())
+}
+
+// OpenCode v2 owns its credential database. Only the CLI's count leaves this process.
+fn opencode_count(line: &str) -> Option<Account> {
+    let mut fields = line.split_whitespace().rev();
+    if !matches!(fields.next()?, "credential" | "credentials") { return None; }
+    match fields.next()?.parse::<usize>().ok()? {
+        0 => Some(Account::signed_out()),
+        _ => Some(Account::signed_in(None)),
+    }
+}
+
+async fn opencode_status() -> Option<Account> {
+    let output = tokio::process::Command::from(crate::service::agent_command("opencode", "SWARMHUB_OPENCODE_BIN"))
+        .args(["auth", "list"]).env("NO_COLOR", "1")
+        .stdin(Stdio::null()).kill_on_drop(true).output().await.ok()?;
+    if !output.status.success() { return None; }
+    let result = [&output.stdout, &output.stderr].into_iter().find_map(|bytes| {
+        std::str::from_utf8(bytes).ok()?.lines().find_map(opencode_count)
+    });
+    result
 }
 
 async fn claude_status() -> Option<Account> {
@@ -243,7 +266,10 @@ async fn lookup(w: Workspace, name: Option<String>) -> Result<Json<Reply>, ApiEr
     let Some(ModelTarget::Builtin(agent)) = catalog.model_target(template) else {
         return reply(Account::default());
     };
-    let Some(command) = account_command(agent) else {
+    let command = if agent == ModelAgent::OpenCode && sign_in {
+        Some("opencode-account")
+    } else { account_command(agent) };
+    let Some(command) = command else {
         return reply(Account::default());
     };
     let Some(probe) = Probe::literal(template, agent) else {
@@ -326,6 +352,14 @@ mod tests {
         assert_eq!(account_command(ModelAgent::OpenCode), None);
         assert_eq!(account_command(ModelAgent::Antigravity), Some("antigravity-account"));
         assert_eq!(account_command(ModelAgent::Claude), Some("claude-account"));
+    }
+
+    #[test]
+    fn managed_opencode_recognizes_only_the_cli_count() {
+        assert_eq!(opencode_count("└  0 credentials"), Some(Account::signed_out()));
+        assert_eq!(opencode_count("└  1 credential"), Some(Account::signed_in(None)));
+        assert_eq!(opencode_count("└  2 credentials"), Some(Account::signed_in(None)));
+        assert_eq!(opencode_count("unknown credentials"), None);
     }
 
     #[test]

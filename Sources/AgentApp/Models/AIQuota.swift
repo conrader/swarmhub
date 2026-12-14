@@ -14,6 +14,8 @@ struct AIQuota: Decodable, Sendable, Equatable {
     }
 
     let provider: String
+    var template: String? = nil
+    var managedAccountId: String? = nil
     var accountId: String? = nil
     var plan: String? = nil
     /// The shorter rolling window and the longer one, as the program names them.
@@ -65,13 +67,14 @@ struct AIQuota: Decodable, Sendable, Equatable {
             let core: String?
             let provider: String
             let account: String?
+            var template: String? = nil
         }
         let id: ID
         let workspaceName: String
         let quota: AIQuota
 
         var sourceLabel: String {
-            [workspaceName, id.account].compactMap { $0 }.joined(separator: " · ")
+            [workspaceName, quota.managedAccountId ?? id.account].compactMap { $0 }.joined(separator: " · ")
         }
     }
 
@@ -80,7 +83,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
     static func rows(_ readings: [AIQuota], server: HerdrServer, core: String?) -> [Row] {
         var newest: [Row.ID: Row] = [:]
         for quota in readings {
-            let id = Row.ID(server: server.id, core: core, provider: quota.provider, account: quota.accountId)
+            let id = Row.ID(server: server.id, core: core, provider: quota.provider, account: quota.accountId, template: quota.template)
             if let prior = newest[id], prior.quota.updatedMs >= quota.updatedMs { continue }
             newest[id] = Row(id: id, workspaceName: server.name, quota: quota)
         }
@@ -104,7 +107,12 @@ struct AIQuota: Decodable, Sendable, Equatable {
         modelID: String?,
         modelLabel: String?
     ) -> Row? {
-        let scoped = rows.filter { $0.id.server == serverID }
+        let managed = template.flatMap { name in
+            name.range(of: #"^swarmhub-(codex|claude|gemini|opencode|antigravity)-[0-9a-f]{12}$"#,
+                       options: .regularExpression) == nil ? nil : name
+        }
+        let scoped = rows.filter { $0.id.server == serverID && $0.quota.template == managed }
+        if managed?.hasPrefix("swarmhub-gemini-") == true { return nil }
         guard !scoped.isEmpty else { return nil }
 
         let prog = [program, harness].compactMap { $0 }.joined(separator: " ").lowercased()

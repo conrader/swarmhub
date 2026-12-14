@@ -852,6 +852,20 @@ mod tests {
     }
 
     #[test]
+    fn managed_quota_errors_never_disable_a_sibling_or_default() {
+        for program in ["codex", "claude", "antigravity", "gemini", "opencode"] {
+            let stock = format!("swarmhub-{program}");
+            let a = format!("{stock}-123456abcdef");
+            let b = format!("{stock}-abcdef123456");
+            let error = event(&a, "429 Too Many Requests");
+            let out = vec![(error.provider, error.until_ms)];
+            assert!(is_out(&out, &a));
+            assert!(!is_out(&out, &b));
+            assert!(!is_out(&out, &stock));
+        }
+    }
+
+    #[test]
     fn managed_codex_quota_stays_with_its_template() {
         let fixture = Fixture::new();
         let db = fixture.db();

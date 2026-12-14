@@ -166,13 +166,13 @@ fn upsert_for_core(
     key: &str,
     update: impl Fn(Option<&Quota>) -> Option<Quota>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    merge_reading(db, key, |_| Ok(core.to_owned()), update)
+    merge_reading(db, key, |_| Ok((core.to_owned(), None)), update)
 }
 
 fn upsert_on(db: &mut Connection, launch: &str, key: &str, update: impl Fn(Option<&Quota>) -> Option<Quota>)
     -> Result<(), Box<dyn std::error::Error>> {
     merge_reading(db, key, |db| {
-        db.query_row("SELECT core_id FROM journal WHERE launch_key=?1", [launch], |r| r.get(0))
+        db.query_row("SELECT core_id, launch_template FROM journal WHERE launch_key=?1", [launch], |r| Ok((r.get(0)?, r.get(1)?)))
     }, update)
 }
 
@@ -182,36 +182,48 @@ fn upsert_on(db: &mut Connection, launch: &str, key: &str, update: impl Fn(Optio
 fn merge_reading(
     db: &mut Connection,
     key: &str,
-    resolve: impl Fn(&Connection) -> rusqlite::Result<String>,
+    resolve: impl Fn(&Connection) -> rusqlite::Result<(String, Option<String>)>,
     update: impl Fn(Option<&Quota>) -> Option<Quota>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let read = |db: &Connection| -> rusqlite::Result<(String, Option<String>)> {
-        let core = resolve(db)?;
-        let reading = db.query_row(
+    let read = |db: &Connection| -> rusqlite::Result<_> {
+        // Hooks can run outside the template shell. Recheck the journal binding under the lock.
+        let (core, template) = resolve(db)?;
+        let managed = template.filter(|t| matches!(crate::ai_accounts::stock_template(t),
+            Some("swarmhub-claude" | "swarmhub-antigravity")));
+        let key = match &managed {
+            Some(t) => format!("managed:{t}:{}", key.split_once(':').map_or(key, |(provider, _)| provider)),
+            None => key.to_owned(),
+        };
+        let reading: Option<String> = db.query_row(
             "SELECT reading FROM codex_quota WHERE core_id=?1 AND account_id=?2",
             params![core, key], |r| r.get(0),
         ).optional()?;
-        Ok((core, reading))
+        Ok((core, key, managed, reading))
     };
-    let merge = |raw: Option<&str>| -> serde_json::Result<Option<String>> {
+    let merge = |raw: Option<&str>, managed: Option<&str>| -> serde_json::Result<Option<String>> {
         let current = raw.map(serde_json::from_str).transpose()?;
-        update(current.as_ref()).as_ref().map(serde_json::to_string).transpose()
+        let Some(mut quota) = update(current.as_ref()) else { return Ok(None) };
+        if let Some(template) = managed {
+            quota.template = Some(template.to_owned());
+            quota.managed_account_id = crate::ai_accounts::managed_id(template).map(str::to_owned);
+        }
+        serde_json::to_string(&quota).map(Some)
     };
     let previous = read(db)?;
-    let Some(mut reading) = merge(previous.1.as_deref())? else {
+    let Some(mut reading) = merge(previous.3.as_deref(), previous.2.as_deref())? else {
         return Ok(());
     };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current = read(&tx)?;
     if current != previous {
-        let Some(updated) = merge(current.1.as_deref())? else {
+        let Some(updated) = merge(current.3.as_deref(), current.2.as_deref())? else {
             return Ok(());
         };
         reading = updated;
     }
     tx.execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES(?1,?2,?3)
         ON CONFLICT(core_id,account_id) DO UPDATE SET reading=excluded.reading",
-        params![current.0, key, reading])?;
+        params![current.0, current.1, reading])?;
     tx.commit()?;
     Ok(())
 }
@@ -499,7 +511,7 @@ pub(crate) fn antigravity_claude_tight(db: &Connection, now_ms: i64) -> rusqlite
     for json in &readings {
         let Ok(quota) = serde_json::from_str::<Quota>(json) else { continue };
         let lower = quota.provider.to_ascii_lowercase();
-        if !lower.starts_with("antigravity ") || !lower.contains("claude") {
+        if quota.template.is_some() || !lower.starts_with("antigravity ") || !lower.contains("claude") {
             continue;
         }
         let weekly_tight = quota.secondary.as_ref().is_some_and(|w| {
@@ -538,11 +550,18 @@ pub(crate) fn exhausted(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(S
             if now_ms - quota.updated_ms > CLAUDE_STALE_MS {
                 continue;
             }
+            if let Some(template) = &quota.template {
+                if let Some(until) = until { out.push((template.clone(), until)); }
+                continue;
+            }
             let both = claude.unwrap_or(Some(i64::MAX));
             claude = Some(match (both, until) {
                 (Some(earliest), Some(until)) => Some(earliest.min(until)),
                 _ => None,
             });
+        } else if quota.provider.starts_with("Antigravity ") && quota.template.is_some() {
+            // Exhausting one model group does not exhaust the account.
+            continue;
         } else if let Some(until) = until {
             out.push((quota.template.clone().unwrap_or_else(|| quota.provider.clone()), until));
         }
@@ -861,6 +880,30 @@ mod tests {
           {"name":"Claude and GPT models","buckets":[
             {"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
             {"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#;
+
+    #[test]
+    fn managed_hooks_keep_each_group_and_claude_window_separate() {
+        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let launch = crate::bots::testing::session(&history, "Agent", "t1");
+        let db = history.db().unwrap();
+        let usage: Value = serde_json::from_str(AGY_USAGE).unwrap();
+        for id in ["123456abcdef", "abcdef123456"] {
+            for program in ["claude", "antigravity"] {
+                let template = format!("swarmhub-{program}-{id}");
+                db.execute("UPDATE journal SET launch_template=? WHERE launch_key=?", params![template, launch]).unwrap();
+                if program == "claude" {
+                    save_claude(history.file(), &launch, &json!({"rate_limits":{"five_hour":{"used_percentage":35}}}), &who("same", false)).unwrap();
+                } else {
+                    save_antigravity(history.file(), &launch, &usage).unwrap();
+                }
+            }
+        }
+        let rows = readings(&db, "core").unwrap();
+        assert_eq!(rows.len(), 6);
+        for id in ["123456abcdef", "abcdef123456"] {
+            assert_eq!(rows.iter().filter(|q| q.managed_account_id.as_deref() == Some(id)).count(), 3);
+        }
+    }
 
     #[test]
     fn antigravity_usage_gives_one_reading_per_quota_group() {

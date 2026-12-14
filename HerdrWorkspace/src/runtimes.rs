@@ -51,7 +51,7 @@ pub(crate) fn is_banned_model(id: &str) -> bool {
 }
 const BETA_NOTE: &str = "Gemini is in beta: a reply arrives all at once, it asks for permission in its terminal and not in the chat, and a model change applies the next time it starts.";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ModelAgent {
     Claude,
     Codex,
@@ -465,7 +465,9 @@ impl Catalog {
     /// Whether the template starts Gemini CLI, which is retired: it is listed nowhere a program is chosen and starts
     /// no new agent (`GEMINI`).
     pub(crate) fn retired(&self, template: &Template) -> bool {
-        self.runtime(template).harness == GEMINI || retired_name(&template.name)
+        (self.runtime(template).harness == GEMINI
+            && crate::ai_accounts::model_agent(&template.name) != Some(ModelAgent::Gemini))
+            || retired_name(&template.name)
     }
 
     /// The choices a client may offer: every template but the retired ones.

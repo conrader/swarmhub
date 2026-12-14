@@ -23,7 +23,8 @@ enum HerdrRetiredProgram {
 
     /// The template starts Gemini CLI.
     static func isRetired(_ template: HerdrClient.Template) -> Bool {
-        template.runtime?.harness?.caseInsensitiveCompare(harness) == .orderedSame || isRetired(name: template.name)
+        if template.runtime?.managedAccountId != nil && template.name.hasPrefix("swarmhub-gemini-") { return false }
+        return template.runtime?.harness?.caseInsensitiveCompare(harness) == .orderedSame || isRetired(name: template.name)
     }
 
     /// A request names Gemini CLI itself ("Gemini CLI", "gemini-cli", "swarmhub-gemini"). A plain "Gemini" is the

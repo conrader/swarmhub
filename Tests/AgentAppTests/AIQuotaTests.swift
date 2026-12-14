@@ -210,3 +210,28 @@ import Testing
     store.selectedGroup = GroupChat(name: "Ops", memberIDs: [bot.id])
     #expect(store.selectedBotQuota(in: rows) == nil)
 }
+
+@Test(arguments: ["codex", "claude", "antigravity", "gemini", "opencode"])
+func managedQuotaNeverUsesAnotherAccount(program: String) throws {
+    let server = HerdrServer(id: "one", name: "Studio", kind: .local, address: "")
+    let provider = program == "antigravity" ? "Antigravity Gemini" : program.capitalized
+    let template = "swarmhub-\(program)-123456abcdef"
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let feed = Data("""
+    [{"provider":"\(provider)","updated_ms":5},
+     {"provider":"\(provider)","updated_ms":1,"template":"\(template)","managed_account_id":"123456abcdef"}]
+    """.utf8)
+    let rows = AIQuota.rows(try decoder.decode([AIQuota].self, from: feed), server: server, core: "core")
+    #expect(rows.count == 2)
+    func match(_ name: String) -> AIQuota.Row? {
+        AIQuota.matching(in: rows, serverID: server.id, program: program, template: name, modelID: nil, modelLabel: nil)
+    }
+    #expect(match("swarmhub-\(program)-0123456789ab") == nil)
+    if program == "opencode" || program == "gemini" {
+        #expect(match(template) == nil)
+    } else {
+        #expect(match(template)?.quota.managedAccountId == "123456abcdef")
+        #expect(match("swarmhub-\(program)")?.quota.updatedMs == 5)
+    }
+}
