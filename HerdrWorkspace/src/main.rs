@@ -251,8 +251,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut service_cli = false;
     let mut async_command: Option<std::ffi::OsString> = None;
     if let Some(command) = std::env::args_os().nth(1) {
-        if command.to_string_lossy().starts_with("run-") {
-            ai_accounts::apply_template_home()?;
+        if let Some(program) = command.to_str().and_then(|s| s.strip_prefix("run-")) {
+            ai_accounts::apply_template_home(program)?;
         }
         if command == "run-antigravity" || command == "antigravity-models"
             || command == "antigravity-usage"

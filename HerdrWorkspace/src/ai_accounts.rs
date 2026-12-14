@@ -135,10 +135,10 @@ pub(crate) fn model_agent(template: &str) -> Option<crate::runtimes::ModelAgent>
 
 /// Core versions without a template environment map still execute literal assignment prefixes.
 /// Decode the path before the CLI or a Tokio runtime starts, including when Core was invoked directly.
-pub(crate) fn apply_template_home() -> io::Result<()> {
+pub(crate) fn apply_template_home(program: &str) -> io::Result<()> {
     use std::os::unix::ffi::OsStringExt;
-    let Some((supplier, encoded)) = SUPPLIERS.iter().find_map(|s|
-        std::env::var_os(s.template_home).map(|encoded| (*s, encoded))) else {
+    let Some(supplier) = supplier(program) else { return Ok(()) };
+    let Some(encoded) = std::env::var_os(supplier.template_home) else {
         return Ok(());
     };
     let invalid = || io::Error::other("The managed AI credential directory is unavailable.");

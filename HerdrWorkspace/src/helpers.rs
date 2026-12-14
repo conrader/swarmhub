@@ -525,7 +525,7 @@ async fn enforce_antigravity_budgets(
     for item in live_agy {
         let metrics = match item.conversation_id.as_deref() {
             Some(conv_id) => crate::antigravity_agent::helper_budget_metrics(
-                &home,
+                &crate::antigravity_agent::account_home(w.history.file(), item.terminal.template.as_deref(), &home),
                 conv_id,
                 item.session_usage_ctx,
             ),

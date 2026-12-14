@@ -262,8 +262,8 @@ fn merge_claude(current: Option<&Quota>, who: &ClaudeAccount, limits: &Value, no
     let quota = Quota {
         provider: "Claude".into(),
         account_id: account.map(str::to_owned),
-        template: None,
-        managed_account_id: None,
+        template: earlier.and_then(|q| q.template.clone()),
+        managed_account_id: earlier.and_then(|q| q.managed_account_id.clone()),
         plan: who.plan.clone().or_else(|| earlier.and_then(|q| q.plan.clone())),
         primary: primary.or_else(|| still(earlier.and_then(|q| q.primary.as_ref()))),
         secondary: secondary.or_else(|| still(earlier.and_then(|q| q.secondary.as_ref()))),

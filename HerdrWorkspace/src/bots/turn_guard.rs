@@ -773,8 +773,11 @@ fn observe_bots(
             let metrics = if is_antigravity {
                 match (home, conversation_id.as_deref()) {
                     (Some(home_dir), Some(conv_id)) => {
+                        let account = db.path().map(|journal| crate::antigravity_agent::account_home(
+                            Path::new(journal), terminal.template.as_deref(), home_dir,
+                        ));
                         crate::antigravity_agent::main_turn_metrics(
-                            home_dir,
+                            account.as_deref().unwrap_or(home_dir),
                             conv_id,
                             session_usage_ctx,
                         )
