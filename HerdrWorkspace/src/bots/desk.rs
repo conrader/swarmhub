@@ -1871,6 +1871,14 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     if History::finish_person_burst(&mut db, &batch, queue_state, state, detail).is_err() {
         return false;
     }
+    // Only a committed bot chat delivery can release Browser Box. An older
+    // turn may still be using the browser while this message is queued.
+    if sent.is_ok() && durable.is_some()
+        && let Some(id) = item.bot.as_deref()
+        && let Ok(Some(bot)) = super::one(&db, id)
+    {
+        crate::browser_box::person_wrote(&bot.agent_name);
+    }
     drop(db);
     if sent.is_ok() {
         person_rode(&w.history, &riding, item.task);
@@ -3378,7 +3386,29 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
 }
 
 #[cfg(test)]
+pub(crate) use tests::deliver_test_chat;
+
+#[cfg(test)]
 mod tests {
+    /// Run one queued chat through the real desk with an idle Core terminal.
+    pub(crate) async fn deliver_test_chat(history: &crate::History, name: &str) {
+        use std::sync::{Arc, Mutex};
+        let launch = testing::session(history, name, "t1");
+        let bot = testing::bot(history, name);
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address":"t1","created_ms":42,"name":bot.agent_name,"state":"live","template":"codex",
+            "status":{"state":"idle"},"labels":{"swarmhub.workspace":"agent","swarmhub.launch":launch}
+        })]));
+        let socket = history.file().with_file_name("chat.sock");
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let server = spawn_mock_error_core(socket.clone(), terminals, Arc::default(), sends.clone());
+        let w = test_workspace(history, socket);
+        let head = crate::History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+        assert!(deliver_person(&w, &head).await);
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
     #[test]
     fn failed_acquisition_does_not_release_the_busy_bot() {
         let dir = tempfile::tempdir().unwrap();

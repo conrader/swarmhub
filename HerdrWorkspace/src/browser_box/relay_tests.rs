@@ -3222,6 +3222,62 @@ async fn hand_to_person_locks_mutations_and_tab_switches_while_allowing_tabs_lis
 }
 
 #[tokio::test]
+async fn hand_to_person_resumes_only_after_desk_delivers_chat() {
+    use crate::{bot_messages, bots, browser_box};
+
+    for (name, id, tool) in [
+        ("ChatSnap", "chatsnap-id", "browser_snapshot"),
+        ("ChatType", "chattype-id", "browser_type"),
+        ("ChatBack", "chatback-id", TAKE_BACK),
+    ] {
+        let (_scratch, history) = bots::testing::journal(&[name]);
+        let bot = bots::testing::bot(&history, name);
+        let r = rig(id).await;
+        let asked = browser_box::asked(history.clone());
+        r.boxes.set_asked(asked.clone());
+        let mut c = r.open().await;
+        c.start().await;
+        c.send(hand_to_person_call(2, Some("login"), None)).await;
+        assert!(c.recv().await["result"].get("isError").is_none());
+        let hold = cleanup::handoff(&r.data(), id).unwrap().unwrap();
+
+        let submit = |key: &str| bot_messages::admit(&history, id, serde_json::from_value(json!({
+            "text":"done", "client_message_id":key, "requested_template":"codex"
+        })).unwrap(), &[]).unwrap();
+        let cancelled = submit("cancel");
+        assert!(bot_messages::cancel_pending(&history, id, cancelled).unwrap());
+        history.db().unwrap().execute(
+            "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,typed_ms,give_up_ms)
+             VALUES(?1,'message','From another bot','typed',?2,?2,?2)",
+            rusqlite::params![id, crate::history::now()],
+        ).unwrap();
+        let task = submit("reply");
+        c.send(call(3, tool, "blocked")).await;
+        let denied = c.recv().await;
+        assert_eq!(text_of(&denied), waiting_for_person_error(&hold));
+        assert_eq!(cleanup::handoff(&r.data(), id).unwrap().as_ref(), Some(&hold));
+
+        bots::desk::deliver_test_chat(&history, name).await;
+        // Simulate losing the in-memory marker on restart. The exact delivery
+        // instant qualifies, but a later Take Control must still be respected.
+        let cached = browser_box::PERSON_WROTE.lock().unwrap().remove(&bot.agent_name).unwrap();
+        assert!(cached >= hold.since_ms);
+        let finished: i64 = history.db().unwrap().query_row(
+            "SELECT finished_ms FROM person_pending WHERE task=?1 AND state='delivered'",
+            [task], |row| row.get(0),
+        ).unwrap();
+        assert!(asked(id, finished).1);
+        assert!(!asked(id, finished + 1).1);
+
+        c.send(call(4, tool, "resumed")).await;
+        let reply = c.recv().await;
+        assert!(reply["result"].get("isError").is_none(), "{reply}");
+        assert_eq!(text_of(&reply), if tool == TAKE_BACK { WAITING_CLEARED } else { "resumed" });
+        assert!(cleanup::handoff(&r.data(), id).unwrap().is_none());
+    }
+}
+
+#[tokio::test]
 async fn hand_to_person_cannot_be_bypassed_prematurely_and_clears_on_person_reply() {
     let r = rig("relay-hand-reply").await;
     let replied_at = Arc::new(std::sync::atomic::AtomicI64::new(0));

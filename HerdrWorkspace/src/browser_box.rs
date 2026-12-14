@@ -2315,12 +2315,11 @@ pub(crate) fn present(history: crate::history::History, folder: PathBuf) -> Pres
     })
 }
 
-/// When the person last wrote to each agent (by its name), from the app's send route only (`person_wrote`).
-/// Kept in memory like a take-over itself (`desktop`), which is all it is asked about.
+/// Last direct send or delivered bot chat per agent. Durable handoffs can outlive this cache.
 static PERSON_WROTE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// The person sent `agent` a message (`send_message`). Nothing else marks this: a routine's run, a launch,
+/// The person sent `agent` a message. Nothing else marks this: a routine's run, a launch,
 /// a bot's own message, a goal or plan step all write tasks too, and none of them is the person asking.
 pub(crate) fn person_wrote(agent: &str) {
     if let Ok(mut wrote) = PERSON_WROTE.lock() {
@@ -2336,7 +2335,15 @@ pub(crate) fn asked(history: crate::history::History) -> Asked {
         let wrote = PERSON_WROTE
             .lock()
             .is_ok_and(|wrote| wrote.get(&found.agent_name).is_some_and(|at| *at >= since_ms));
-        (found.name, wrote)
+        // A restart loses the cache but keeps both the handoff and the delivery.
+        // Compare with the caller's own cutoff (handoff or Take Control).
+        let asked = wrote || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM person_pending
+             WHERE bot=?1 AND bot_message=1 AND state='delivered' AND finished_ms>=?2)",
+            rusqlite::params![found.id, since_ms],
+            |row| row.get::<_, bool>(0),
+        ).unwrap_or(false);
+        (found.name, asked)
     })
 }
 
