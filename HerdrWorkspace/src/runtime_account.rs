@@ -112,13 +112,15 @@ impl Account {
         if chosen { Self::signed_in(None) } else { Self::signed_out() }
     }
 
-    /// Antigravity CLI keeps its sign-in in a 0600 token file; only whether it is a non-empty regular file is
-    /// checked, the contents are never read.
+    /// Newer agy releases use the unified token name. Check only file metadata in
+    /// the selected home, including when a legacy file was left empty during migration.
     fn antigravity(home: Option<&std::path::Path>) -> Self {
-        let present = home
-            .map(|h| h.join(".gemini/antigravity-cli/antigravity-oauth-token"))
-            .and_then(|path| std::fs::metadata(path).ok())
-            .is_some_and(|m| m.is_file() && m.len() > 0);
+        let present = home.is_some_and(|home| {
+            let cli = home.join(".gemini/antigravity-cli");
+            ["antigravity-oauth-token-unified", "antigravity-oauth-token"]
+                .iter()
+                .any(|name| cli.join(name).metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
+        });
         if present { Self::signed_in(None) } else { Self::signed_out() }
     }
 
@@ -326,23 +328,34 @@ mod tests {
         assert_eq!(account_command(ModelAgent::Claude), Some("claude-account"));
     }
 
-    fn token_path(home: &std::path::Path) -> std::path::PathBuf {
-        home.join(".gemini/antigravity-cli/antigravity-oauth-token")
+    #[test]
+    fn antigravity_is_signed_in_only_with_a_non_empty_token_file() {
+        assert_eq!(Account::antigravity(None), Account::signed_out());
+        for name in ["antigravity-oauth-token-unified", "antigravity-oauth-token"] {
+            let home = tempfile::tempdir().unwrap();
+            let probe = || Account::antigravity(Some(home.path()));
+            assert_eq!(probe(), Account::signed_out());
+            let cli = home.path().join(".gemini/antigravity-cli");
+            std::fs::create_dir_all(&cli).unwrap();
+            let path = cli.join(name);
+            std::fs::write(&path, b"").unwrap();
+            assert_eq!(probe(), Account::signed_out());
+            std::fs::write(&path, b"x").unwrap();
+            assert_eq!(probe(), Account::signed_in(None));
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            assert_eq!(probe(), Account::signed_out());
+        }
     }
 
     #[test]
-    fn antigravity_is_signed_in_only_with_a_non_empty_token_file() {
+    fn antigravity_detects_a_unified_token_alongside_an_empty_legacy_file() {
         let home = tempfile::tempdir().unwrap();
-        assert_eq!(Account::antigravity(Some(home.path())), Account::signed_out());
-        assert_eq!(Account::antigravity(None), Account::signed_out());
-        let path = token_path(home.path());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"").unwrap();
-        assert_eq!(Account::antigravity(Some(home.path())), Account::signed_out());
-        std::fs::write(&path, b"x").unwrap();
+        let cli = home.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&cli).unwrap();
+        std::fs::write(cli.join("antigravity-oauth-token"), b"").unwrap();
+        let unified = cli.join("antigravity-oauth-token-unified");
+        std::fs::write(unified, b"x").unwrap();
         assert_eq!(Account::antigravity(Some(home.path())), Account::signed_in(None));
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        assert_eq!(Account::antigravity(Some(home.path())), Account::signed_out());
     }
 }
