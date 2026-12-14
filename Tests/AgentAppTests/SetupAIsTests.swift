@@ -455,3 +455,20 @@ func savedWizardValidatesTheExplicitProviderAndAdditionalChoices(state: HerdrAIR
     let payload = try JSONEncoder().encode(HerdrClient.ServerAIs.AccountLabel(label: "Work 2"))
     #expect(try JSONDecoder().decode([String: String].self, from: payload) == ["label": "Work 2"])
 }
+
+@Test func managedAccountPickerPreservesLabelsAndKeepsLegacyGeminiRetired() throws {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    for (program, harness) in [("gemini", "Gemini CLI"), ("antigravity", "Antigravity CLI"),
+                               ("opencode", "OpenCode"), ("claude", "Claude Code"), ("codex", "Codex")] {
+        let data = Data("""
+        [{"name":"swarmhub-\(program)","runtime":{"harness":"\(harness)"}},
+         {"name":"swarmhub-\(program)-123456abcdef","runtime":{"harness":"\(harness)",
+         "display_name":"\(harness) (Work)","managed_account_id":"123456abcdef"}}]
+        """.utf8)
+        let templates = try decoder.decode([HerdrClient.Template].self, from: data)
+        let offered = HerdrRetiredProgram.offered(templates)
+        #expect(offered.count == (program == "gemini" ? 1 : 2))
+        #expect(offered.last?.programName == "\(harness) (Work)")
+    }
+}

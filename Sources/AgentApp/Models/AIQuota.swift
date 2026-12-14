@@ -107,9 +107,13 @@ struct AIQuota: Decodable, Sendable, Equatable {
         modelID: String?,
         modelLabel: String?
     ) -> Row? {
-        let managed = template.flatMap { name in
-            name.range(of: #"^swarmhub-(codex|claude|gemini|opencode|antigravity)-[0-9a-f]{12}$"#,
-                       options: .regularExpression) == nil ? nil : name
+        guard !rows.isEmpty else { return nil }
+        let managed = template.flatMap { name -> String? in
+            guard name.hasPrefix("swarmhub-"), let dash = name.lastIndex(of: "-"),
+                  ["swarmhub-codex", "swarmhub-claude", "swarmhub-antigravity", "swarmhub-gemini", "swarmhub-opencode"]
+                    .contains(String(name[..<dash])) else { return nil }
+            let id = name[name.index(after: dash)...].utf8
+            return id.count == 12 && id.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } ? name : nil
         }
         let scoped = rows.filter { $0.id.server == serverID && $0.quota.template == managed }
         if managed?.hasPrefix("swarmhub-gemini-") == true { return nil }
