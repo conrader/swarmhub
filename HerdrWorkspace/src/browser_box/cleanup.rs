@@ -1,7 +1,7 @@
 //! Durable cleanup obligations. Bot deletion promotes the same row inside its journal transaction.
 use super::runtime::{self, Runtime};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 pub(super) struct Record {
     pub daemon: String,
@@ -13,7 +13,20 @@ pub(super) struct Record {
 }
 
 fn db(data: &Path) -> Result<Connection, String> {
-    crate::history::connection(&data.join("workspace.sqlite3")).map_err(error)
+    // History enables WAL at initialization. Reuse its connection settings, but
+    // allow one more attempt if contention hits the opening PRAGMAs themselves.
+    let path = data.join("workspace.sqlite3");
+    let conn = crate::history::connection(&path).or_else(|err| {
+        if err.sqlite_error_code() != Some(rusqlite::ErrorCode::DatabaseBusy) {
+            return Err(err);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        crate::history::connection(&path)
+    }).map_err(error)?;
+    // SQLite retries the individual statement while another writer commits.
+    // Never replay the Docker operation or a partially completed transaction.
+    conn.busy_timeout(Duration::from_secs(6)).map_err(error)?;
+    Ok(conn)
 }
 
 fn error(e: rusqlite::Error) -> String {
@@ -375,4 +388,27 @@ pub(super) async fn reconcile(
         return Err("The cleanup request changed. The workspace will retry.".into());
     }
     Ok(Some(count))
+}
+
+#[test]
+fn cleanup_start_waits_for_a_busy_workspace_writer() {
+    let scratch = tempfile::tempdir().unwrap();
+    let data = scratch.path().join("workspace");
+    let history = crate::history::History::open_at(&data).unwrap();
+    let mut conn = history.db().unwrap();
+    let writer = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let (started, ready) = std::sync::mpsc::channel();
+    let target = data.clone();
+    let start = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        begin(&target, "operator", "daemon", true, false)
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Keep the lock beyond the normal history connection's three-second budget.
+    std::thread::sleep(Duration::from_millis(3400));
+    writer.commit().unwrap();
+    start.join().unwrap().unwrap();
+    let row = record(&data, "operator").unwrap().unwrap();
+    assert!(row.pending && row.network && !row.profile);
+    assert_eq!(row.daemon, "daemon");
 }
