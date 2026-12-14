@@ -110,12 +110,18 @@ struct AIQuota: Decodable, Sendable, Equatable {
         guard !rows.isEmpty else { return nil }
         let managed = template.flatMap { name -> String? in
             guard name.hasPrefix("swarmhub-"), let dash = name.lastIndex(of: "-"),
-                  ["swarmhub-codex", "swarmhub-claude", "swarmhub-antigravity", "swarmhub-gemini", "swarmhub-opencode"]
+                  ["swarmhub-codex", "swarmhub-claude", "swarmhub-agy", "swarmhub-antigravity", "swarmhub-gemini", "swarmhub-opencode"]
                     .contains(String(name[..<dash])) else { return nil }
             let id = name[name.index(after: dash)...].utf8
             return id.count == 12 && id.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } ? name : nil
         }
-        let scoped = rows.filter { $0.id.server == serverID && $0.quota.template == managed }
+        // A malformed managed name must never fall back to the server's default quota.
+        if template?.hasPrefix("swarmhub-agy-") == true && managed == nil { return nil }
+        let scoped = rows.filter { row in
+            guard row.id.server == serverID, row.quota.template == managed else { return false }
+            guard let id = row.quota.managedAccountId else { return true }
+            return managed.map { String($0.suffix(12)) == id } ?? false
+        }
         if managed?.hasPrefix("swarmhub-gemini-") == true { return nil }
         guard !scoped.isEmpty else { return nil }
 
@@ -140,7 +146,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
 
         // Antigravity CLI advertises display_name "Gemini" on up-to-date servers.
         let isAntigravity = prog.contains("antigravity") || prog.contains("gemini")
-            || tmpl.contains("antigravity") || tmpl.contains("gemini")
+            || tmpl.hasPrefix("swarmhub-agy-") || tmpl.contains("antigravity") || tmpl.contains("gemini")
         if isAntigravity {
             let agRows = scoped.filter {
                 let p = $0.id.provider.lowercased()

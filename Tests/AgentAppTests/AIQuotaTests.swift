@@ -215,7 +215,8 @@ import Testing
 func managedQuotaNeverUsesAnotherAccount(program: String) throws {
     let server = HerdrServer(id: "one", name: "Studio", kind: .local, address: "")
     let provider = program == "antigravity" ? "Antigravity Gemini" : program.capitalized
-    let template = "swarmhub-\(program)-123456abcdef"
+    let prefix = program == "antigravity" ? "swarmhub-agy" : "swarmhub-\(program)"
+    let template = "\(prefix)-123456abcdef"
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let feed = Data("""
@@ -227,11 +228,28 @@ func managedQuotaNeverUsesAnotherAccount(program: String) throws {
     func match(_ name: String) -> AIQuota.Row? {
         AIQuota.matching(in: rows, serverID: server.id, program: program, template: name, modelID: nil, modelLabel: nil)
     }
-    #expect(match("swarmhub-\(program)-0123456789ab") == nil)
+    #expect(match("\(prefix)-0123456789ab") == nil)
     if program == "opencode" || program == "gemini" {
         #expect(match(template) == nil)
     } else {
         #expect(match(template)?.quota.managedAccountId == "123456abcdef")
         #expect(match("swarmhub-\(program)")?.quota.updatedMs == 5)
     }
+}
+
+@Test func agyQuotaRequiresTheExactManagedTemplateEvenWithoutProgramMetadata() {
+    let server = HerdrServer(id: "one", name: "Studio", kind: .local, address: "")
+    let template = "swarmhub-agy-123456abcdef"
+    let fallback = AIQuota(provider: "Antigravity Gemini", updatedMs: 99)
+    let managed = AIQuota(provider: fallback.provider, template: template, managedAccountId: "123456abcdef", updatedMs: 1)
+    func match(_ name: String, _ readings: [AIQuota]) -> AIQuota.Row? {
+        AIQuota.matching(in: AIQuota.rows(readings, server: server, core: nil), serverID: server.id,
+                         program: nil, template: name, modelID: "gemini-4-neon", modelLabel: nil)
+    }
+    #expect(match(template, [fallback, managed])?.quota == managed)
+    #expect(match(template, [fallback]) == nil)
+    #expect(match("swarmhub-agy-incorrect", [fallback]) == nil)
+    var inconsistent = managed
+    inconsistent.managedAccountId = "0123456789ab"
+    #expect(match(template, [inconsistent]) == nil)
 }

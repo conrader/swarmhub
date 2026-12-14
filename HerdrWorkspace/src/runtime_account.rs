@@ -106,10 +106,9 @@ impl Account {
         }
     }
 
-    /// Gemini CLI says nothing about its account without a model call: a way to sign in that it will start
-    /// with, without asking, counts as signed in (`gemini_agent::sign_in::chosen`).
-    fn gemini(chosen: bool) -> Self {
-        if chosen { Self::signed_in(None) } else { Self::signed_out() }
+    /// Gemini offers no verification here without a model call or reading secrets.
+    pub(crate) fn gemini(configured: bool) -> Self {
+        if configured { Self::default() } else { Self::signed_out() }
     }
 
     /// Newer agy releases use the unified token name. Check only file metadata in
@@ -150,7 +149,7 @@ pub(crate) async fn cli(command: &str) -> Result<(), Box<dyn std::error::Error>>
             .await.ok().flatten().unwrap_or_default(),
         "gemini-account" => Account::gemini(if std::env::var_os("SWARMHUB_MANAGED_GEMINI_HOME").is_some() {
             std::env::var_os("GEMINI_CLI_HOME").map(std::path::PathBuf::from)
-                .is_some_and(|home| home.is_absolute() && crate::ai_accounts::gemini_signed_in(&home))
+                .is_some_and(|home| home.is_absolute() && crate::ai_accounts::gemini_oauth_present(&home))
         } else {
             crate::gemini_agent::sign_in::chosen()
         }),
@@ -358,8 +357,8 @@ mod tests {
     }
 
     #[test]
-    fn gemini_counts_a_chosen_way_to_sign_in_and_opencode_reports_nothing() {
-        assert_eq!(Account::gemini(true), Account::signed_in(None));
+    fn gemini_configuration_is_unverified_and_opencode_reports_nothing() {
+        assert_eq!(Account::gemini(true).state, SignIn::Unreported);
         assert_eq!(Account::gemini(false), Account::signed_out());
         assert_eq!(account_command(ModelAgent::Gemini), Some("gemini-account"));
         assert_eq!(account_command(ModelAgent::OpenCode), None);

@@ -14,7 +14,7 @@ use std::{
 
 const MAX_SETTINGS: u64 = 1024 * 1024;
 
-/// Whether Gemini CLI will start without asking how to sign in.
+/// SessionStart prompt heuristic only. Even a configured CLI has unverified account status.
 pub(crate) fn chosen() -> bool {
     decide(
         &|name| env::var(name).ok().filter(|value| !value.is_empty()),
@@ -38,7 +38,7 @@ fn decide(env: &dyn Fn(&str) -> Option<String>, files: &[PathBuf]) -> bool {
             set("GOOGLE_API_KEY") || (set("GOOGLE_CLOUD_PROJECT") && set("GOOGLE_CLOUD_LOCATION"))
         }
         Some("oauth-personal") => gemini_home(env)
-            .is_some_and(|home| crate::ai_accounts::gemini_signed_in(&home)),
+            .is_some_and(|home| crate::ai_accounts::gemini_oauth_present(&home)),
         Some(_) => true,
     }
 }
@@ -154,6 +154,9 @@ fn settings_files() -> Vec<PathBuf> {
 
 /// The chosen way to sign in that a settings file names, if it names one. The file is only read.
 fn selected(file: &Path) -> Option<String> {
+    if !file.symlink_metadata().ok()?.is_file() || file.parent()?.is_symlink() {
+        return None;
+    }
     let mut text = String::new();
     File::open(file)
         .ok()?
@@ -251,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn oauth_checks_only_nonempty_regular_file_in_selected_home() {
+    fn oauth_configuration_never_proves_account_validity() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(".gemini");
         std::fs::create_dir(&dir).unwrap();
@@ -262,10 +265,11 @@ mod tests {
         assert!(!decide(&env, &files));
         std::fs::write(&creds, b"").unwrap();
         assert!(!decide(&env, &files));
-        std::fs::write(&creds, r#"{"expiry_date":1}"#).unwrap();
-        assert!(decide(&env, &files));
-        std::fs::write(&creds, [0xff]).unwrap();
-        assert!(decide(&env, &files));
+        for data in [br#"{"expiry_date":1}"#.as_slice(), &[0xff]] {
+            std::fs::write(&creds, data).unwrap();
+            let account = crate::runtime_account::Account::gemini(decide(&env, &files));
+            assert_eq!(serde_json::to_value(account).unwrap()["state"], "unreported");
+        }
         std::fs::remove_file(&creds).unwrap();
         std::os::unix::fs::symlink(&files[0], &creds).unwrap();
         assert!(!decide(&env, &files));

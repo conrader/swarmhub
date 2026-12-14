@@ -24,7 +24,7 @@ struct Supplier {
     stock_template: &'static str,
     agent: crate::runtimes::ModelAgent,
     template_home: &'static str,
-    signed_in: fn(&FilePath) -> bool,
+    credentials_present: fn(&FilePath) -> bool,
     config: &'static str,
     config_name: &'static str,
     home_variables: &'static [&'static str],
@@ -37,7 +37,7 @@ const CODEX: Supplier = Supplier {
     stock_template: "swarmhub-codex",
     agent: crate::runtimes::ModelAgent::Codex,
     template_home: "SWARMHUB_MANAGED_CODEX_HOME",
-    signed_in: |dir| crate::codex_agent::has_codex_auth(&dir.join("auth.json")),
+    credentials_present: |dir| crate::codex_agent::has_codex_auth(&dir.join("auth.json")),
     config: "cli_auth_credentials_store = \"file\"\n",
     config_name: "config.toml",
     home_variables: &["CODEX_HOME", "CODEX_SQLITE_HOME"],
@@ -50,7 +50,7 @@ const CLAUDE: Supplier = Supplier {
     stock_template: "swarmhub-claude",
     agent: crate::runtimes::ModelAgent::Claude,
     template_home: "SWARMHUB_MANAGED_CLAUDE_HOME",
-    signed_in: |dir| present(&dir.join(".credentials.json")),
+    credentials_present: |dir| present(&dir.join(".credentials.json")),
     config: "",
     config_name: ".swarmhub-claude",
     home_variables: &["CLAUDE_CONFIG_DIR"],
@@ -63,7 +63,7 @@ const GEMINI: Supplier = Supplier {
     stock_template: "swarmhub-gemini",
     agent: crate::runtimes::ModelAgent::Gemini,
     template_home: "SWARMHUB_MANAGED_GEMINI_HOME",
-    signed_in: gemini_signed_in,
+    credentials_present: gemini_oauth_present,
     config: "",
     config_name: ".swarmhub-gemini",
     home_variables: &["GEMINI_CLI_HOME"],
@@ -76,7 +76,7 @@ const ANTIGRAVITY: Supplier = Supplier {
     stock_template: "swarmhub-antigravity",
     agent: crate::runtimes::ModelAgent::Antigravity,
     template_home: "SWARMHUB_MANAGED_ANTIGRAVITY_HOME",
-    signed_in: agy_signed_in,
+    credentials_present: agy_signed_in,
     config: "",
     config_name: ".swarmhub-antigravity",
     home_variables: &["SWARMHUB_AGY_ROOT"],
@@ -89,7 +89,7 @@ const OPENCODE: Supplier = Supplier {
     stock_template: "swarmhub-opencode",
     agent: crate::runtimes::ModelAgent::OpenCode,
     template_home: "SWARMHUB_MANAGED_OPENCODE_HOME",
-    signed_in: |dir| present(&dir.join("opencode/auth.json")),
+    credentials_present: |dir| present(&dir.join("opencode/auth.json")),
     config: "",
     config_name: ".swarmhub-opencode",
     home_variables: &["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"],
@@ -101,8 +101,12 @@ const OPENCODE: Supplier = Supplier {
         "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"],
 };
 
-pub(crate) fn gemini_signed_in(home: &FilePath) -> bool {
-    present(&home.join(".gemini/oauth_creds.json"))
+pub(crate) fn gemini_oauth_present(home: &FilePath) -> bool {
+    let dir = home.join(".gemini");
+    home.is_absolute()
+        && home.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && present(&dir.join("oauth_creds.json"))
 }
 
 pub(crate) fn present(path: &FilePath) -> bool {
@@ -197,13 +201,37 @@ fn supports_accounts(program: &str) -> bool {
     }
 }
 
-pub(crate) fn agy_signed_in(home: &FilePath) -> bool {
+const AGY_TOKENS: [&str; 2] = ["antigravity-oauth-token-unified", "antigravity-oauth-token"];
+
+/// Missing entries are normal before login. Reject redirects or unexpected types
+/// even if the other token filename is valid. Never open either file.
+fn check_agy_storage(home: &FilePath) -> io::Result<bool> {
+    let invalid = || io::Error::other("Unsafe managed Antigravity storage");
     let gemini = home.join(".gemini");
+    if !home.is_absolute() || !home.symlink_metadata()?.is_dir() || !gemini.symlink_metadata()?.is_dir() {
+        return Err(invalid());
+    }
     let cli = gemini.join("antigravity-cli");
-    home.symlink_metadata().is_ok_and(|m| m.is_dir())
-        && gemini.symlink_metadata().is_ok_and(|m| m.is_dir())
-        && cli.symlink_metadata().is_ok_and(|m| m.is_dir())
-        && present(&cli.join("antigravity-oauth-token"))
+    match cli.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(invalid()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let mut found = false;
+    for name in AGY_TOKENS {
+        match cli.join(name).symlink_metadata() {
+            Ok(meta) if meta.is_file() => found |= meta.len() > 0,
+            Ok(_) => return Err(invalid()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn agy_signed_in(home: &FilePath) -> bool {
+    check_agy_storage(home).unwrap_or(false)
 }
 
 pub(crate) fn agy_real_home() -> io::Result<PathBuf> {
@@ -246,10 +274,7 @@ pub(crate) fn prepare_agy_home(root: &FilePath, home: &FilePath) -> io::Result<(
             return Err(invalid());
         }
     }
-    let cli = gemini.join("antigravity-cli");
-    if cli.is_symlink() || cli.join("antigravity-oauth-token").is_symlink() {
-        return Err(invalid());
-    }
+    check_agy_storage(root)?;
     let host_gemini = home.join(".gemini").canonicalize().ok();
     for name in SHARED_HOME_ENTRIES {
         let source = home.join(name);
@@ -302,13 +327,17 @@ pub(crate) fn isolate_agy() -> io::Result<()> {
 }
 
 pub(crate) fn agy_mount(root: &FilePath) -> io::Result<Option<std::process::Command>> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let home = std::env::var_os("HOME").map(PathBuf::from)
         .filter(|p| p.is_absolute()).ok_or_else(|| io::Error::other("Missing HOME"))?;
+    agy_mount_in(root, &home)
+}
+
+fn agy_mount_in(root: &FilePath, home: &FilePath) -> io::Result<Option<std::process::Command>> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let source = root.join(".gemini");
     let target = home.join(".gemini");
-    if !root.is_absolute() || !root.join(ANTIGRAVITY.config_name).is_file()
-        || !source.symlink_metadata()?.is_dir() {
+    check_agy_storage(root)?;
+    if !root.join(ANTIGRAVITY.config_name).symlink_metadata()?.is_file() {
         return Err(io::Error::other("Invalid managed Antigravity account"));
     }
     if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&target)
@@ -383,11 +412,11 @@ pub(crate) struct Account {
 }
 
 fn signed_in(program: &str, dir: &FilePath) -> &'static str {
-    if supplier(program).is_some_and(|supplier| (supplier.signed_in)(dir)) {
-        "signed_in"
-    } else {
-        "signed_out"
+    if !supplier(program).is_some_and(|supplier| (supplier.credentials_present)(dir)) {
+        return "signed_out";
     }
+    // OAuth metadata cannot establish validity without a provider check.
+    if program == "gemini" { "unreported" } else { "signed_in" }
 }
 
 fn accounts(db: &Connection, program: &str) -> rusqlite::Result<Vec<Account>> {
@@ -994,6 +1023,66 @@ mod tests {
         ] {
             let env: std::collections::HashMap<_, _> = supplier.environment(FilePath::new("/account")).collect();
             for key in keys { assert_eq!(env[key], ""); }
+        }
+    }
+
+    #[test]
+    fn managed_gemini_metadata_cannot_confirm_login() {
+        use std::os::unix::fs::symlink;
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("account");
+        let dir = root.join(".gemini");
+        service::private_folder(&dir).unwrap();
+        let creds = dir.join("oauth_creds.json");
+        for data in [br#"{"expiry_date":1}"#.as_slice(), &[0xff]] {
+            fs::write(&creds, data).unwrap();
+            assert_eq!(signed_in("gemini", &root), "unreported");
+        }
+        let other = scratch.path().join("other");
+        fs::rename(&dir, &other).unwrap();
+        symlink(&other, &dir).unwrap();
+        assert_eq!(signed_in("gemini", &root), "signed_out");
+    }
+
+    #[test]
+    fn both_agy_token_names_are_private_and_redirects_block_both_launch_paths() {
+        use std::os::unix::fs::symlink;
+        for (name, sibling) in [
+            ("antigravity-oauth-token-unified", "antigravity-oauth-token"),
+            ("antigravity-oauth-token", "antigravity-oauth-token-unified"),
+        ] {
+            let scratch = tempfile::tempdir().unwrap();
+            let home = scratch.path().join("host");
+            let root = scratch.path().join("account");
+            let outside = home.join(".gemini/antigravity-cli");
+            service::private_folder(&outside).unwrap();
+            fs::write(outside.join(name), "stock").unwrap();
+            service::private_folder(&root.join(".gemini")).unwrap();
+            fs::write(root.join(ANTIGRAVITY.config_name), "").unwrap();
+            let cli = root.join(".gemini/antigravity-cli");
+            let rejected = || {
+                assert!(!agy_signed_in(&root));
+                assert!(prepare_agy_home(&root, &home).is_err());
+                assert!(agy_mount_in(&root, &home).is_err());
+            };
+            symlink(&outside, &cli).unwrap();
+            rejected();
+            fs::remove_file(&cli).unwrap();
+            fs::create_dir(&cli).unwrap();
+            let token = cli.join(name);
+            fs::write(&token, "").unwrap();
+            assert!(!agy_signed_in(&root));
+            fs::write(&token, "synthetic").unwrap();
+            assert_eq!(signed_in("antigravity", &root), "signed_in");
+            prepare_agy_home(&root, &home).unwrap();
+            assert!(agy_mount_in(&root, &home).unwrap().is_some());
+            fs::remove_file(&token).unwrap();
+            fs::write(cli.join(sibling), "synthetic").unwrap();
+            symlink(outside.join(name), &token).unwrap();
+            rejected();
+            fs::remove_file(&token).unwrap();
+            symlink(outside.join("missing"), &token).unwrap();
+            rejected();
         }
     }
 
