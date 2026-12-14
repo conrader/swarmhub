@@ -6882,6 +6882,8 @@ mod tests {
         assert_eq!(state_of(outcome_id), "deferred");
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox_undelivered"), 0);
         testing::set_sleeping(&history.db().unwrap(), &sleeper, false, later+1).unwrap();
+        assert_eq!(state_of(outcome_id), "pending");
+        assert_eq!(count(&history, "SELECT wake_ms FROM bot_outbox_wake"), later + 1);
         testing::at(&history, later+2, &set, give_up);
         assert_eq!(state_of(outcome_id), "pending");
         assert_eq!(count(&history, "SELECT id FROM bot_outbox_undelivered"), outcome_id);

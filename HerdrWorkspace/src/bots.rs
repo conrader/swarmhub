@@ -789,6 +789,11 @@ pub(crate) fn register(
     let bot = one(db, &bot.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     if !bot.sleeping && before.as_ref().is_some_and(|b| b.sleeping) {
         crate::routines::skip_sleeping_interval(db, &bot, at)?;
+        // Restore sleep-deferred outcomes before the desk can observe a busy agent.
+        // They need the same wake timestamp and delivery window as pending work.
+        db.execute("UPDATE bot_outbox SET state='pending',detail=NULL
+            WHERE bot=?1 AND state='deferred' AND cause='outcome'
+              AND detail='Waiting for the bot to wake.'", [&bot.id])?;
         // Pending work held by sleep gets a normal delivery window when its recipient returns.
         let window = rules::seconds(Settings::load(db)?.deliver_seconds).max(rules::MIN_WAKE_GRACE_MS);
         db.execute("INSERT INTO bot_outbox_wake(outbox,wake_ms)

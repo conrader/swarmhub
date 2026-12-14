@@ -948,14 +948,23 @@ fn ai_program(id: &str) -> Result<&'static Program, Stop> {
     Ok(program)
 }
 
-fn lock_ai(places: &Places, program: &Program) -> Result<fs::File, Stop> {
+struct AiOperation(fs::File);
+
+impl Drop for AiOperation {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a copy until exec. Release the lock when setup ends.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_ai(places: &Places, program: &Program) -> Result<AiOperation, Stop> {
     private_folder(&places.data).map_err(|error| Stop::failed(error.to_string()))?;
     let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
         .open(places.data.join(format!("install-ai-{}.lock", program.id)))
         .map_err(|error| Stop::failed(error.to_string()))?;
     lock.try_lock().map_err(|_| Stop::new("install_busy",
         "Another setup attempt may still be running. Scan again before retrying."))?;
-    Ok(lock)
+    Ok(AiOperation(lock))
 }
 
 fn supported_ai_version(output: &str, id: &str) -> bool {
@@ -2440,7 +2449,9 @@ mod tests {
         let operation = lock_ai(&places, program).unwrap();
         assert_eq!(add_ai(&places, "codex", &[]).unwrap_err().kind, "install_busy");
         assert_eq!(install_ai(&places, "codex").unwrap_err().kind, "install_busy");
+        let _inherited = operation.0.try_clone().unwrap();
         drop(operation);
+        drop(lock_ai(&places, program).unwrap());
         assert_eq!(install_ai_at(&places, program, &[]).unwrap_err().kind, "manual_install");
         assert!(!places.templates.exists());
     }

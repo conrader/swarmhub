@@ -56,7 +56,8 @@ pub(super) async fn rig(names: &[&str]) -> Rig {
         github_project: None,
         vault: None,
         slack: None,
-        browser_boxes: Arc::new(Boxes::default()),
+        // Holder changes and disable return box status. Keep those probes off the host Docker daemon.
+        browser_boxes: Arc::new(Boxes::with_folders(Vec::new())),
         port,
         token: TOKEN.into(),
     };
