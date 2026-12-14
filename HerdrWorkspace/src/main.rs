@@ -1367,7 +1367,7 @@ impl<'a> AgentView<'a> {
         Self {
             terminal,
             vault_session_stale: terminal.state == "live" && terminal.launch_key().is_some()
-                && w.vault.as_ref().is_some_and(|v| v.predates_session_credentials(terminal.created_ms)),
+                && w.vault.as_ref().is_some_and(|v| v.session_credentials_stale(terminal.created_ms, terminal.vault_kid())),
             launch_status: codex_agent::stream::launch_status(history, terminal.launch_key()),
             reviewed_role: hello.supports_reviewed_role()
                 .then(|| bot_agent_settings::delivery(w, terminal, Some(&hello.core.id), None).ok().flatten())
@@ -1954,7 +1954,9 @@ async fn launch_agent(
         } else {
             None
         };
-        let vault_session = w.vault.as_ref().and_then(|vault| vault.bot_session(&key, &body.name, vault_owner.as_deref()));
+        let vault_session = w.vault.as_ref().and_then(|vault| {
+            vault.bot_session(&key, &body.name, vault_owner.as_deref()).map(|token| (token, vault.session_key_id()))
+        });
         gemini_agent::startup::watch(&w.core, w.history.file(), &key, &template);
         match w
             .core
@@ -1980,7 +1982,7 @@ async fn launch_agent(
                     review_every_tool,
                     journal,
                     approval_socket: approval_socket.to_str().unwrap_or_default(),
-                    vault_session: vault_session.as_deref(),
+                    vault_session,
                     model: model.as_ref(),
                     effort: effective_effort.map(fast_desk::EffortHint::as_str),
                     results: results.as_deref().and_then(std::path::Path::to_str),

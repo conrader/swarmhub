@@ -2494,7 +2494,9 @@ async fn start(
         let approval_socket = crate::approvals::socket_path(&w.history);
         let is_review_helper = review_file.is_some();
         let vault_session = (!is_review_helper)
-            .then(|| w.vault.as_ref().and_then(|vault| vault.session(&helper_key, &terminal_name)))
+            .then(|| w.vault.as_ref().and_then(|vault| {
+                vault.session(&helper_key, &terminal_name).map(|token| (token, vault.session_key_id()))
+            }))
             .flatten();
         let launched = w
             .core
@@ -2510,7 +2512,7 @@ async fn start(
                     review_every_tool,
                     journal,
                     approval_socket: approval_socket.to_str().unwrap_or_default(),
-                    vault_session: vault_session.as_deref(),
+                    vault_session,
                     model: Some(&model),
                     effort: None,
                     results: None,

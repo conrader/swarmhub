@@ -64,34 +64,36 @@ impl Vault {
     fn fixture_with_key(raw: [u8; 32]) -> Self {
         let key = aead::UnboundKey::new(&aead::AES_256_GCM, &raw).expect("fixture key");
         let backend = Backend::File(Arc::new(aead::LessSafeKey::new(key)), grant_keys::Directory::fixture());
-        Self::new(backend, digest::digest(&digest::SHA256, &raw)).expect("fixture Vault requests")
+        let dir = tempfile::tempdir().unwrap();
+        Self::new(backend, digest::digest(&digest::SHA256, &raw), &dir.path().join("workspace.sqlite3"))
+            .expect("fixture Vault requests")
     }
 
-    fn new(backend: Backend, fingerprint: digest::Digest) -> Result<Self, &'static str> {
-        let requests = requests::Desk::new(&backend)?;
+    fn new(backend: Backend, fingerprint: digest::Digest, journal: &FilePath) -> Result<Self, &'static str> {
+        let requests = requests::Desk::new(&backend, journal, &fingerprint)?;
         Ok(Self { backend, fingerprint, requests })
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn from_keychain(chain: keychain::Keychain) -> Result<Self, &'static str> {
+    fn from_keychain(chain: keychain::Keychain, journal: &FilePath) -> Result<Self, &'static str> {
         let fingerprint = digest::digest(&digest::SHA256, chain.service().as_bytes());
-        Self::new(Backend::Keychain(chain), fingerprint)
+        Self::new(Backend::Keychain(chain), fingerprint, journal)
     }
 
-    pub fn configured(_journal: &FilePath) -> Result<Option<Self>, Box<dyn std::error::Error>> {
+    pub fn configured(journal: &FilePath) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Some(path) = std::env::var_os(KEY_FILE).filter(|path| !path.is_empty()) else {
             #[cfg(target_os = "macos")]
             {
-                let keychain = keychain::Keychain::for_workspace(_journal);
-                return Ok(Some(Self::from_keychain(keychain)?));
+                let keychain = keychain::Keychain::for_workspace(journal);
+                return Ok(Some(Self::from_keychain(keychain, journal)?));
             }
             #[cfg(not(target_os = "macos"))]
             return Ok(None);
         };
-        Self::from_file(FilePath::new(&path)).map(Some)
+        Self::from_file(FilePath::new(&path), journal).map(Some)
     }
 
-    fn from_file(path: &FilePath) -> Result<Self, Box<dyn std::error::Error>> {
+    fn from_file(path: &FilePath, journal: &FilePath) -> Result<Self, Box<dyn std::error::Error>> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
@@ -121,7 +123,7 @@ impl Vault {
         let fingerprint = digest::digest(&digest::SHA256, &raw);
         let key = aead::UnboundKey::new(&aead::AES_256_GCM, &raw).map_err(|_| MASTER_HINT)?;
         let backend = Backend::File(Arc::new(aead::LessSafeKey::new(key)), grant_keys::Directory::beside(path));
-        Ok(Self::new(backend, fingerprint)?)
+        Ok(Self::new(backend, fingerprint, journal)?)
     }
 
     pub(crate) fn session(&self, launch: &str, bot: &str) -> Option<String> {
@@ -132,19 +134,19 @@ impl Vault {
         self.requests.issue(launch, bot, owner)
     }
 
-    fn check(&self, db: &Connection) -> Result<(), ApiError> {
+    fn fingerprint_matches(db: &Connection, fingerprint: &digest::Digest) -> rusqlite::Result<bool> {
         let saved = db
             .query_row(
                 "SELECT fingerprint FROM vault_key WHERE singleton=1",
                 [],
                 |row| row.get::<_, Vec<u8>>(0),
             )
-            .optional()
-            .map_err(StoreError::from)?;
-        if saved
-            .as_deref()
-            .is_some_and(|saved| saved != self.fingerprint.as_ref())
-        {
+            .optional()?;
+        Ok(saved.as_deref().is_none_or(|saved| saved == fingerprint.as_ref()))
+    }
+
+    fn check(&self, db: &Connection) -> Result<(), ApiError> {
+        if !Self::fingerprint_matches(db, &self.fingerprint).map_err(StoreError::from)? {
             return Err(LOCKED);
         }
         Ok(())
@@ -562,8 +564,15 @@ struct Recovery {
 }
 
 impl Vault {
-    pub(crate) fn predates_session_credentials(&self, created_ms: u64) -> bool {
-        created_ms < self.requests.started_ms.max(0) as u64
+    pub(crate) fn session_key_id(&self) -> &str {
+        &self.requests.kid
+    }
+
+    pub(crate) fn session_credentials_stale(&self, created_ms: u64, vault_kid: Option<&str>) -> bool {
+        match vault_kid {
+            Some(kid) => kid != self.session_key_id(),
+            None => created_ms < self.requests.started_ms.max(0) as u64,
+        }
     }
 }
 
@@ -584,7 +593,6 @@ async fn recover_session(State(w): State<Workspace>, body: Result<Json<Recovery>
     let body = secret_body(body)?;
     let vault = w.vault.as_ref().ok_or(DISABLED)?;
     let conflict = || ApiError::Conflict("The Vault session changed or is busy. Refresh the bot’s Details and try again when its helpers finish.");
-    if !vault.predates_session_credentials(body.target.created_ms) { return Err(conflict()); }
     let _turn = crate::task_turn(&w,&body.target.address,body.target.created_ms).await;
     let core = w.core.identify().await?.core.id;
     if core != body.core { return Err(conflict()); }
@@ -596,7 +604,8 @@ async fn recover_session(State(w): State<Workspace>, body: Result<Json<Recovery>
     }
     let agent = w.core.agent(&body.target.address,body.target.created_ms).await?;
     agent.require_live()?;
-    if !agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(),"idle"|"done"))
+    if !vault.session_credentials_stale(agent.created_ms, agent.vault_kid())
+        || !agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(),"idle"|"done"))
         || agent.first_message.as_ref().is_some_and(|f| !f.sent) { return Err(conflict()); }
     {
         let db = w.history.db()?;
@@ -860,7 +869,7 @@ mod tests {
         let history = History::open_at(dir.path()).unwrap();
         let keychain = keychain::Keychain::fixture(history.file());
         assert_ne!(keychain.service(), keychain::Keychain::for_workspace(&other.path().join("workspace.sqlite3")).service());
-        let vault = Vault::from_keychain(keychain.clone()).unwrap();
+        let vault = Vault::from_keychain(keychain.clone(), history.file()).unwrap();
         let value = "synthetic-keychain-value";
         vault.put_connector(&history, "Example", value.into()).unwrap();
         let mut old = saved(&history.db().unwrap(), "Example").unwrap().unwrap();
@@ -890,15 +899,16 @@ mod tests {
     #[test]
     fn key_file_rejects_public_modes_and_symlinks() {
         let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("workspace.sqlite3");
         let path = dir.path().join("fixture-key");
         let key = "00".repeat(32);
         std::fs::write(&path, key).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(Vault::from_file(&path).is_err());
+        assert!(Vault::from_file(&path, &journal).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(Vault::from_file(&path).is_ok());
+        assert!(Vault::from_file(&path, &journal).is_ok());
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&path, &alias).unwrap();
-        assert!(Vault::from_file(&alias).is_err());
+        assert!(Vault::from_file(&alias, &journal).is_err());
     }
 }

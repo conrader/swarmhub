@@ -98,6 +98,7 @@ type SessionRequests = HashMap<(String, String), Record>;
 #[derive(Clone)]
 pub(super) struct Desk {
     pub(super) started_ms: i64,
+    pub(super) kid: String,
     signing: Arc<hmac::Key>,
     records: Arc<Mutex<SessionRequests>>,
 }
@@ -108,12 +109,13 @@ fn clear_for_grant(records: &mut SessionRequests, owner: Option<&str>, name: &st
 }
 
 impl Desk {
-    pub(super) fn new(backend: &super::Backend) -> Result<Self, &'static str> {
-        let key = super::session_key::load_or_create(backend)
+    pub(super) fn new(backend: &super::Backend, journal: &std::path::Path, fingerprint: &ring::digest::Digest) -> Result<Self, &'static str> {
+        let key = super::session_key::load_or_create(backend, journal, fingerprint)
             .or_else(|_| super::session_key::SigningKey::generate())
             .map_err(|_| "Could not initialize Vault session credentials.")?;
         Ok(Self {
             started_ms: key.created_ms,
+            kid: key.id(),
             signing: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &key.bytes)),
             records: Arc::default(),
         })
@@ -584,11 +586,15 @@ mod tests {
         vault.requests.authenticate(&token).unwrap()
     }
 
+    fn reload_file(dir: &tempfile::TempDir) -> Result<Vault, Box<dyn std::error::Error>> {
+        Vault::from_file(&dir.path().join("vault-key"), &dir.path().join("workspace/workspace.sqlite3"))
+    }
+
     fn file_vault(dir: &tempfile::TempDir) -> Vault {
         let path = dir.path().join("vault-key");
         std::fs::write(&path, "ab".repeat(32)).unwrap();
         std::fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
-        Vault::from_file(&path).unwrap()
+        reload_file(dir).unwrap()
     }
 
     #[test]
@@ -599,11 +605,52 @@ mod tests {
         let created = vault.requests.started_ms as u64;
         drop(vault);
         std::thread::sleep(std::time::Duration::from_millis(5));
-        let restored = Vault::from_file(&dir.path().join("vault-key")).unwrap();
+        let restored = reload_file(&dir).unwrap();
         assert_eq!(restored.requests.authenticate(&token).unwrap().launch, "launch");
-        assert!(restored.predates_session_credentials(created - 1));
-        assert!(!restored.predates_session_credentials(created));
-        assert!(!restored.predates_session_credentials(created + 1));
+        assert!(restored.session_credentials_stale(created - 1, None));
+        assert!(!restored.session_credentials_stale(created, None));
+        assert!(!restored.session_credentials_stale(created + 1, None));
+    }
+
+    #[test]
+    fn wrong_master_cannot_claim_missing_session_slot_on_upgrade() {
+        let (dir, history) = crate::bots::testing::journal(&["Research"]);
+        let vault = file_vault(&dir);
+        vault.put_connector(&history, NAME, VALUE.into()).unwrap();
+        drop(vault);
+        let slot = dir.path().join("vault-key.grants/session-signing-v1");
+        std::fs::remove_file(&slot).unwrap();
+
+        std::fs::write(dir.path().join("vault-key"), "cd".repeat(32)).unwrap();
+        let wrong = reload_file(&dir).unwrap();
+        assert!(wrong.check(&history.db().unwrap()).is_err());
+        assert!(!slot.try_exists().unwrap());
+
+        let restored = file_vault(&dir);
+        assert!(slot.is_file());
+        let token = restored.session("launch", "Research").unwrap();
+        assert!(reload_file(&dir).unwrap().requests.authenticate(&token).is_some());
+    }
+
+    #[test]
+    fn restored_key_marks_newer_outage_sessions_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = file_vault(&dir);
+        let token = original.session("original", "Research").unwrap();
+        let later = original.requests.started_ms as u64 + 1;
+        let slot = dir.path().join("vault-key.grants/session-signing-v1");
+        std::fs::set_permissions(&slot, Permissions::from_mode(0o644)).unwrap();
+        let outage = reload_file(&dir).unwrap();
+        let temporary = outage.session("outage", "Research").unwrap();
+        assert!(outage.requests.authenticate(&temporary).is_some());
+
+        std::fs::set_permissions(&slot, Permissions::from_mode(0o600)).unwrap();
+        let restored = reload_file(&dir).unwrap();
+        assert!(restored.requests.authenticate(&temporary).is_none());
+        assert!(restored.session_credentials_stale(later, Some(outage.session_key_id())));
+        assert!(restored.requests.authenticate(&token).is_some());
+        assert!(!restored.session_credentials_stale(later, Some(original.session_key_id())));
+        assert!(!restored.session_credentials_stale(0, Some(original.session_key_id())));
     }
 
     #[test]
@@ -614,7 +661,7 @@ mod tests {
         let token = vault.session("launch", "Research").unwrap();
         let path = dir.path().join("vault-key");
         std::fs::write(&path, "cd".repeat(32)).unwrap();
-        let wrong = Vault::from_file(&path).unwrap();
+        let wrong = reload_file(&dir).unwrap();
         assert!(wrong.check(&history.db().unwrap()).is_err());
         assert!(wrong.requests.authenticate(&token).is_none());
         let other = wrong.session("launch", "Research").unwrap();
@@ -633,7 +680,7 @@ mod tests {
         let path = keys.join("session-signing-v1");
         assert_eq!(fs::metadata(&keys).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        let reload = || Vault::from_file(&dir.path().join("vault-key")).unwrap();
+        let reload = || reload_file(&dir).unwrap();
         fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
         assert!(reload().requests.authenticate(&token).is_none());
         fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
@@ -657,7 +704,7 @@ mod tests {
     fn keychain_session_keeps_permanent_access_after_reload() {
         let (_dir, history) = crate::bots::testing::journal(&["Research"]);
         let chain = super::super::keychain::Keychain::fixture(history.file());
-        let vault = Vault::from_keychain(chain.clone()).unwrap();
+        let vault = Vault::from_keychain(chain.clone(), history.file()).unwrap();
         let token = vault.bot_session("first", "Research", Some("research-id")).unwrap();
         let owner = vault.requests.authenticate(&token).unwrap();
         let mut db = history.db().unwrap();
@@ -666,7 +713,7 @@ mod tests {
         drop(vault);
         assert!(chain.find("session-signing-v1", &[]).unwrap().is_none());
         assert!(chain.grants().find("session-signing-v1", &[]).unwrap().is_none());
-        let restored = Vault::from_keychain(chain).unwrap();
+        let restored = Vault::from_keychain(chain, history.file()).unwrap();
         let desk = &restored.requests;
         let session = desk.authenticate(&token).unwrap();
         assert_eq!(desk.status(&db, &restored, &session, NAME, AT).unwrap(), "approved");
@@ -688,7 +735,7 @@ mod tests {
         drop(db);
         drop(history);
         let history = History::open_at(&dir.path().join("workspace")).unwrap();
-        let vault = Vault::from_file(&dir.path().join("vault-key")).unwrap();
+        let vault = reload_file(&dir).unwrap();
         let desk = &vault.requests;
         let mut db = history.db().unwrap();
         let next = registered(&vault, "second", "research-id");
@@ -772,9 +819,9 @@ mod tests {
             desk.revoke(&mut db, &vault, &grant.id).unwrap();
             db.execute_batch("INSERT INTO vault_bot_grants SELECT * FROM snapshot").unwrap();
             if keychain {
-                vault.requests = Desk::new(&vault.backend).unwrap();
+                vault.requests = Desk::new(&vault.backend, history.file(), &vault.fingerprint).unwrap();
             } else {
-                vault = Vault::from_file(&dir.path().join("vault-key")).unwrap();
+                vault = reload_file(&dir).unwrap();
             }
             let next = registered(&vault, "second", "research-id");
             assert!(vault.requests.take(&mut db, &vault, &next, &[NAME.into()], AT).is_err());

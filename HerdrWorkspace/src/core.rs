@@ -11,6 +11,7 @@ use tokio::{
 
 const LABEL: &str = "swarmhub.workspace";
 const LABEL_VALUE: &str = "agent";
+const VAULT_KID_LABEL: &str = "swarmhub.vault_kid";
 const LAUNCH_LABEL: &str = "swarmhub.launch";
 const ASTRA_TEMPLATE: &str = "swarmhub.astra-template";
 const TEMPLATE_LABEL: &str = "swarmhub.direct-template";
@@ -175,7 +176,7 @@ pub struct LaunchEnv<'a> {
     pub key: &'a str,
     pub journal: &'a str,
     pub approval_socket: &'a str,
-    pub vault_session: Option<&'a str>,
+    pub vault_session: Option<(String, &'a str)>,
     pub model: Option<&'a crate::runtimes::LaunchModel>,
     pub effort: Option<&'a str>,
     pub results: Option<&'a str>,
@@ -788,7 +789,8 @@ impl Core {
         }
         // Mask a key path even if a manually started Core inherited it.
         params["env"][crate::vault::KEY_FILE] = "".into();
-        if let Some(session) = env.vault_session {
+        if let Some((session, kid)) = env.vault_session {
+            params["labels"][VAULT_KID_LABEL] = kid.into();
             params["env"][crate::vault::SESSION_ENV] = session.into();
         }
         // Started by `service run`, the server knows the PATH the person's own shell has. Core may have been
@@ -1788,6 +1790,10 @@ impl Terminal {
         self.labels.get(REVIEWED_LABEL).map(String::as_str)
     }
 
+    pub fn vault_kid(&self) -> Option<&str> {
+        self.labels.get(VAULT_KID_LABEL).map(String::as_str)
+    }
+
     pub fn launch_key(&self) -> Option<&str> {
         self.labels.get(LAUNCH_LABEL).map(String::as_str)
     }
@@ -2230,13 +2236,15 @@ mod tests {
                 stream.read_line(&mut line).await.unwrap();
                 let call: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(call["method"], REVIEWED_RUN);
+                assert_eq!(call["params"]["env"][crate::vault::SESSION_ENV], "token");
+                assert_eq!(call["params"]["labels"]["swarmhub.vault_kid"], "0123456789abcdef");
                 assert_eq!(call["params"]["expected_core"], "approved-core");
                 assert_eq!(call["params"]["expected_command_sha256"], "a".repeat(64));
                 assert_eq!(call["params"]["env"][crate::agent::TOOL_REVIEW_ENV], "1");
                 assert_eq!(call["params"]["env"][crate::bot_agent_settings::AUTO_ENV], "");
                 let mut agent = terminal("idle", 1);
                 agent["template"] = json!("reviewed");
-                agent["labels"][LAUNCH_LABEL] = json!("fixture");
+                agent["labels"] = call["params"]["labels"].clone();
                 agent["labels"][REVIEWED_LABEL] = json!(proof);
                 let reply = json!({"jsonrpc":"2.0","id":1,"result":agent});
                 stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
@@ -2245,10 +2253,14 @@ mod tests {
             let result = CONNECTIONS.scope(connect, core.launch("approved".into(),
                 LaunchSource::Reviewed { role: role.clone(), task: None }, LaunchEnv {
                     auto_mode: false, review_every_tool: true, key: "fixture", journal: "/fixture/journal",
-                    approval_socket: "/fixture/socket", vault_session: None, model: None, effort: None, results: None,
+                    approval_socket: "/fixture/socket", vault_session: Some(("token".into(), "0123456789abcdef")),
+                    model: None, effort: None, results: None,
                     opencode_first_task: None, helper: None, workspace: Some("/fixture"),
                 })).await;
             assert_eq!(result.is_ok(), accepted);
+            if let Ok(agent) = result {
+                assert_eq!(agent.vault_kid(), Some("0123456789abcdef"));
+            }
             server.await.unwrap();
         }
     }

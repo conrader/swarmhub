@@ -1,7 +1,7 @@
 //! The journal cannot select the signing account or supply ciphertext for it.
 use super::{Backend, StoreError, now};
 use ring::{
-    aead,
+    aead, digest,
     rand::{SecureRandom, SystemRandom},
 };
 
@@ -16,6 +16,13 @@ pub(super) struct SigningKey {
 }
 
 impl SigningKey {
+    pub(super) fn id(&self) -> String {
+        let mut hash = digest::Context::new(&digest::SHA256);
+        hash.update(b"swarmhub-vault/session-kid/v1");
+        hash.update(&self.bytes);
+        hash.finish().as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     pub(super) fn generate() -> Result<Self, StoreError> {
         let mut bytes = [0; 32];
         SystemRandom::new().fill(&mut bytes).map_err(|_| StoreError)?;
@@ -41,11 +48,26 @@ fn load(backend: &Backend) -> Result<Option<SigningKey>, StoreError> {
     serde_json::from_slice(&encoded).map(Some).map_err(|_| StoreError)
 }
 
-pub(super) fn load_or_create(backend: &Backend) -> Result<SigningKey, StoreError> {
-    // Never overwrite an unreadable key. The master may be wrong and Vault::check
-    // has not yet compared its fingerprint with the journal.
+pub(super) fn load_or_create(
+    backend: &Backend,
+    journal: &std::path::Path,
+    fingerprint: &digest::Digest,
+) -> Result<SigningKey, StoreError> {
+    // Never overwrite an unreadable key.
     if let Some(key) = load(backend)? {
         return Ok(key);
+    }
+    // A first launch after upgrading must not seal the slot with a wrong master.
+    // Only a missing journal, table or row may bypass the fingerprint comparison.
+    if journal.try_exists().map_err(|_| StoreError)? {
+        let db = rusqlite::Connection::open_with_flags(journal, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let migrated: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='vault_key' COLLATE NOCASE)",
+            [], |row| row.get(0),
+        )?;
+        if migrated && !super::Vault::fingerprint_matches(&db, fingerprint)? {
+            return Err(StoreError);
+        }
     }
     let key = SigningKey::generate()?;
     let encoded = serde_json::to_string(&key).map_err(|_| StoreError)?;
