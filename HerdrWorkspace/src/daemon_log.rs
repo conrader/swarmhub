@@ -77,6 +77,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn daemon_streams_are_prefixed_and_child_output_is_unchanged() {
+        use std::process::Command;
+        const CHILD: &str = "SWARMHUB_TEST_LOG_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            enable();
+            println!("daemon stdout");
+            eprintln!("daemon stderr\nsecond");
+            assert!(Command::new("sh").args(["-c", "echo inherited >&2"]).status().unwrap().success());
+            return;
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon_log::tests::daemon_streams_are_prefixed_and_child_output_is_unchanged", "--nocapture"])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        let tag = format!(" v{} [pid={}] ", env!("CARGO_PKG_VERSION"), child.id());
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("{tag}daemon stdout")));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let mut lines = stderr.lines();
+        for message in ["daemon stderr", "second"] {
+            let line = lines.next().unwrap();
+            assert!(line.ends_with(&format!("{tag}{message}")), "{line}");
+            assert!(chrono::DateTime::parse_from_rfc3339(&line[..20]).is_ok());
+        }
+        assert_eq!(lines.next(), Some("inherited"));
+    }
+
+    #[test]
     fn prefixes_multiline_partial_writes_and_empty_lines() {
         struct Fragments;
         impl std::fmt::Display for Fragments {
