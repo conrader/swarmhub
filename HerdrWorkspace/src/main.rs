@@ -1673,7 +1673,7 @@ async fn launch_agent(
     let project_hint = projects::launch_hint(&launch_projects);
     // The agent of a registered bot reads the workspace's notes for bots with its first task (`bots`).
     let bot_note = bots::launch_note_for(&w, &body.name, &connected_ais)?;
-    let (owner, settings, effective_effort) = {
+    let (owner, vault_owner, settings, effective_effort) = {
         let db = w.history.db()?;
         let owner = resolve_launch_owner(
             &db,
@@ -1709,11 +1709,14 @@ async fn launch_agent(
         }
         if let Some(role) = &settings.reviewed_role
             && (body.workspace_id.as_deref() != Some(role.bot.as_str())
-                || named.is_none_or(|bot| bot.id != role.bot || bot.agent_name != body.name || bot.template != role.template))
+                || named.as_ref().is_none_or(|bot| bot.id != role.bot || bot.agent_name != body.name || bot.template != role.template))
         {
             return Err(ApiError::Conflict(bot_agent_settings::ROLE_UNAVAILABLE));
         }
-        (owner, settings, effective_effort)
+        // Historical journal associations alone cannot grant Vault authority.
+        let vault_owner = owner.clone().filter(|id| body.workspace_id.is_some()
+            || named.as_ref().is_some_and(|bot| bot.id == *id));
+        (owner, vault_owner, settings, effective_effort)
     };
     let auto_mode = settings.auto_mode;
     let review_every_tool = settings.review_every_tool;
@@ -1951,7 +1954,7 @@ async fn launch_agent(
         } else {
             None
         };
-        let vault_session = w.vault.as_ref().and_then(|vault| vault.session(&key, &body.name));
+        let vault_session = w.vault.as_ref().and_then(|vault| vault.bot_session(&key, &body.name, vault_owner.as_deref()));
         gemini_agent::startup::watch(&w.core, w.history.file(), &key, &template);
         match w
             .core

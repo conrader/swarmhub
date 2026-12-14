@@ -26,6 +26,7 @@ use std::{
 #[cfg(any(target_os = "macos", test))]
 mod keychain;
 mod requests;
+mod grants;
 pub(crate) mod workload;
 pub(crate) use requests::{NOTE, SESSION_ENV, USAGE, cli, listen};
 
@@ -120,7 +121,11 @@ impl Vault {
     }
 
     pub(crate) fn session(&self, launch: &str, bot: &str) -> Option<String> {
-        self.requests.issue(launch, bot)
+        self.bot_session(launch, bot, None)
+    }
+
+    pub(crate) fn bot_session(&self, launch: &str, bot: &str, owner: Option<&str>) -> Option<String> {
+        self.requests.issue(launch, bot, owner)
     }
 
     fn check(&self, db: &Connection) -> Result<(), ApiError> {
@@ -219,12 +224,16 @@ impl Vault {
         self.open(stored).map(drop).map_err(ApiError::from)
     }
 
-    fn schedule_retirement(&self, _db: &Connection, _stored: &Stored) -> Result<(), StoreError> {
+    fn schedule_retirement(&self, db: &Connection, stored: &Stored) -> Result<(), StoreError> {
+        self.retire_account(db, &stored.id, &stored.nonce)
+    }
+
+    fn retire_account(&self, _db: &Connection, _id: &str, _nonce: &[u8]) -> Result<(), StoreError> {
         #[cfg(any(target_os = "macos", test))]
         if matches!(&self.backend, Backend::Keychain(_)) {
             _db.execute(
                 "INSERT OR IGNORE INTO vault_keychain_retirements (account) VALUES (?1)",
-                [keychain::account(&_stored.id, &_stored.nonce)],
+                [keychain::account(_id, _nonce)],
             )?;
         }
         Ok(())
@@ -322,6 +331,7 @@ impl Vault {
         self.check(&tx)?;
         let old = saved(&tx, name)?;
         if let Some(old) = &old {
+            grants::invalidate(&tx, self, &old.id)?;
             tx.execute("DELETE FROM vault_secrets WHERE id=?1", [&old.id])
                 .map_err(StoreError::from)?;
             self.schedule_retirement(&tx, old)?;
@@ -367,6 +377,7 @@ impl Vault {
         if saved(db, name)?.is_some_and(|existing| existing.id != old.id) {
             return Err(ApiError::Conflict("That name is already in the vault."));
         }
+        grants::invalidate(db, self, &old.id)?;
         let revision = old.revision.checked_add(1).ok_or(StoreError)?;
         let sealed = self.seal(&old.id, revision, name, value)?;
         let row = db.query_row(
@@ -534,6 +545,7 @@ pub fn routes() -> Router<Workspace> {
         .route("/api/vault/{id}/rename", post(rename))
         .route("/api/vault/{id}/remove", post(remove))
         .merge(requests::routes())
+        .merge(grants::routes())
         .layer(DefaultBodyLimit::max(32 * 1024))
 }
 
@@ -649,7 +661,7 @@ async fn list(State(w): State<Workspace>) -> Result<Json<serde_json::Value>, Api
         }
     }
     Ok(Json(
-        serde_json::json!({"configured":true,"entries":values,"bindings":bindings}),
+        serde_json::json!({"configured":true,"entries":values,"bindings":bindings,"grants":grants::list(&db)?}),
     ))
 }
 
@@ -759,6 +771,7 @@ async fn remove(
         .map_err(StoreError::from)?;
     vault.check(&tx)?;
     let old = version(&tx, &id, body.revision)?;
+    grants::invalidate(&tx, &vault, &old.id)?;
     tx.execute("DELETE FROM vault_secrets WHERE id=?1", [&id])
         .map_err(StoreError::from)?;
     vault.schedule_retirement(&tx, &old)?;

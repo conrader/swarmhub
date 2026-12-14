@@ -1,4 +1,4 @@
-use super::{DISABLED, Entry, Vault, saved, secret_body, validate_value, version};
+use super::{grants, DISABLED, Entry, Vault, saved, secret_body, validate_value, version};
 use crate::{
     ApiError, Workspace,
     core::Failure,
@@ -42,6 +42,7 @@ struct Request {
     label: String,
     description: String,
     needs_value: bool,
+    can_allow_permanently: bool,
 }
 
 #[derive(Deserialize)]
@@ -56,6 +57,7 @@ struct Decision {
 enum Action {
     Save,
     AllowRepeated,
+    AllowPermanently,
     Cancel,
 }
 
@@ -67,6 +69,7 @@ struct Status<'a, N> {
 
 #[derive(Serialize, Deserialize)]
 struct Session {
+    owner: Option<String>,
     launch: String,
     bot: String,
 }
@@ -82,6 +85,7 @@ enum Grant {
 }
 
 struct Record {
+    owner: Option<String>,
     request: Request,
     expires: i64,
     grant: Grant,
@@ -110,8 +114,9 @@ impl Desk {
         })
     }
 
-    pub(super) fn issue(&self, launch: &str, bot: &str) -> Option<String> {
+    pub(super) fn issue(&self, launch: &str, bot: &str, owner: Option<&str>) -> Option<String> {
         let claims = serde_json::to_vec(&Session {
+            owner: owner.map(str::to_owned),
             launch: launch.into(),
             bot: bot.into(),
         }).ok()?;
@@ -156,14 +161,18 @@ impl Desk {
     fn request(
         &self,
         db: &Connection,
+        vault: &Vault,
         session: &Session,
         name: &str,
         label: &str,
         description: &str,
         at: i64,
     ) -> Result<&'static str, StoreError> {
-        if super::workload::reserved_name(name) {
+        if !local::env_name(name) {
             return Ok("unavailable");
+        }
+        if grants::authorized(db, vault, session.owner.as_deref(), name)?.is_some() {
+            return Ok("approved");
         }
         let mut records = self.records.lock().map_err(|_| StoreError)?;
         records.retain(|_, record| record.expires > at);
@@ -180,6 +189,10 @@ impl Desk {
         if records.len() >= 1024 || pending >= 64 {
             return Ok("busy");
         }
+        let owner = match &session.owner {
+            Some(id) if crate::bots::one(db, id)?.is_some() => Some(id.clone()),
+            _ => None,
+        };
         let entry = saved(db, name)?;
         let mut id = [0; 16];
         SystemRandom::new().fill(&mut id).map_err(|_| StoreError)?;
@@ -195,7 +208,9 @@ impl Desk {
                     label: label.into(),
                     description: description.into(),
                     needs_value: entry.is_none(),
+                    can_allow_permanently: owner.is_some(),
                 },
+                owner,
                 expires: at + PENDING_MS,
                 grant: Grant::Pending(entry),
             },
@@ -206,12 +221,16 @@ impl Desk {
     fn status(
         &self,
         db: &Connection,
+        vault: &Vault,
         session: &Session,
         name: &str,
         at: i64,
     ) -> Result<&'static str, StoreError> {
-        if super::workload::reserved_name(name) {
+        if !local::env_name(name) {
             return Ok("unavailable");
+        }
+        if grants::authorized(db, vault, session.owner.as_deref(), name)?.is_some() {
+            return Ok("approved");
         }
         let records = self.records.lock().map_err(|_| StoreError)?;
         records
@@ -240,19 +259,31 @@ impl Desk {
         if super::workload::reserved_name(&name) {
             return Err(STALE);
         }
-        let (duration, remaining) = match action {
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        let owner_id = record.owner.clone();
+        let owner = owner_id.as_deref();
+        if let Some(bot) = owner {
+            if crate::bots::one(&tx, bot).map_err(StoreError::from)?.is_none() {
+                return Err(STALE);
+            }
+            // Only a pending record can reach this point. Queue the notice
+            // under the same lock and transaction as the decision.
+            wake(&tx, bot, &name, !matches!(action, Action::Cancel), at)?;
+        }
+        let limits = match action {
             Action::Cancel if value.is_none() => {
+                tx.commit().map_err(StoreError::from)?;
                 record.grant = Grant::Cancelled;
                 record.expires = at + ONCE_MS;
                 return Ok(name);
             }
             Action::Cancel => return Err(Failure::Input("Choose the requested Vault action.").into()),
-            Action::Save => (ONCE_MS, 1),
-            Action::AllowRepeated => (REUSABLE_MS, REUSABLE_USES),
+            Action::Save => Some((ONCE_MS, 1)),
+            Action::AllowRepeated => Some((REUSABLE_MS, REUSABLE_USES)),
+            Action::AllowPermanently => None,
         };
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StoreError::from)?;
         let mut sealed = None;
         let entry = match (value, entry) {
             (None, Some(entry)) => {
@@ -272,12 +303,24 @@ impl Desk {
             }
             _ => return Err(Failure::Input("Choose the requested Vault action.").into()),
         };
+        let proof = if limits.is_none() {
+            Some(grants::create(&tx, vault, owner.ok_or(STALE)?, &name, &entry)?)
+        } else {
+            None
+        };
         tx.commit().map_err(StoreError::from)?;
         if let Some(sealed) = sealed {
             sealed.commit();
         }
-        record.grant = Grant::Approved { entry, remaining };
-        record.expires = at + duration;
+        if let Some((duration, remaining)) = limits {
+            record.grant = Grant::Approved { entry, remaining };
+            record.expires = at + duration;
+        } else {
+            if let Some(proof) = proof { proof.commit(); }
+            // No launch-local fallback after a permanent grant is revoked.
+            records.retain(|_, other| other.owner.as_deref() != owner
+                || !other.request.name.eq_ignore_ascii_case(&name));
+        }
         Ok(name)
     }
 
@@ -295,8 +338,12 @@ impl Desk {
         let mut values = Vec::with_capacity(names.len());
         let mut keys = Vec::with_capacity(names.len());
         for name in names {
-            if super::workload::reserved_name(name) {
+            if !local::env_name(name) {
                 return Err(StoreError);
+            }
+            if let Some(entry) = grants::authorized(&tx, vault, session.owner.as_deref(), name)? {
+                values.push((name.clone(), vault.open(&entry)?));
+                continue;
             }
             let key = (session.launch.clone(), name.to_ascii_lowercase());
             let record = records.get(&key).ok_or(StoreError)?;
@@ -320,6 +367,17 @@ impl Desk {
         }
         Ok(values)
     }
+}
+
+fn wake(db: &Connection, bot: &str, name: &str, approved: bool, at: i64) -> Result<(), StoreError> {
+    use crate::bots::{Ctx, Settings, rules::{Post, post}};
+    let set = Settings::load(db)?;
+    let ctx = Ctx { db, now: at, set: &set, zone: set.zone(), cmd: &crate::bots::command() };
+    let outcome = if approved { "approved. Resume the task and check Vault status before use" }
+        else { "denied. Continue without this secret" };
+    let text = format!("[SwarmHub] Vault request {name} was {outcome}.");
+    post(&ctx, Post { bot, text: &text, cause: "outcome", ..Default::default() })?;
+    Ok(())
 }
 
 impl Record {
@@ -390,8 +448,9 @@ mod tests {
         (dir, history, vault, owner)
     }
 
-    fn request(desk: &Desk, db: &Connection, session: &Session, at: i64) -> Request {
-        assert_eq!(desk.request(db, session, NAME, "Reports", "Read reports", at).unwrap(), "pending");
+    fn request(vault: &Vault, db: &Connection, session: &Session, at: i64) -> Request {
+        let desk = &vault.requests;
+        assert_eq!(desk.request(db, vault, session, NAME, "Reports", "Read reports", at).unwrap(), "pending");
         desk.list(at).unwrap().pop().unwrap()
     }
 
@@ -414,7 +473,7 @@ mod tests {
         ).unwrap();
         assert!(desk.authenticate(&owner.launch).is_none());
         assert!(Desk::new().unwrap().authenticate(&vault.session(&owner.launch, "Research").unwrap()).is_none());
-        assert_eq!(desk.status(&db, &owner, NAME, AT).unwrap(), "unavailable");
+        assert_eq!(desk.status(&db, &vault, &owner, NAME, AT).unwrap(), "unavailable");
         assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT).is_err());
         assert!(desk.resolve(&mut db, &vault, "forged", Action::Save, None, AT).is_err());
         assert!(desk.list(AT).unwrap().is_empty());
@@ -426,20 +485,20 @@ mod tests {
         let desk = &vault.requests;
         let peer = desk.authenticate(&vault.session("other-launch", "Research").unwrap()).unwrap();
         let mut db = history.db().unwrap();
-        let pending = request(desk, &db, &owner, AT);
+        let pending = request(&vault, &db, &owner, AT);
         assert!(pending.needs_value);
         assert_eq!(pending.bot, "Research");
-        assert_eq!(request(desk, &db, &owner, AT).id, pending.id);
+        assert_eq!(request(&vault, &db, &owner, AT).id, pending.id);
         assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT).is_err());
         desk.resolve(&mut db, &vault, &pending.id, Action::Save, Some(VALUE.into()), AT).unwrap();
         assert!(desk.list(AT).unwrap().is_empty());
-        assert_eq!(desk.status(&db, &owner, NAME, AT).unwrap(), "approved");
+        assert_eq!(desk.status(&db, &vault, &owner, NAME, AT).unwrap(), "approved");
         assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT + ONCE_MS).is_err());
-        assert_eq!(desk.status(&db, &peer, NAME, AT).unwrap(), "unavailable");
+        assert_eq!(desk.status(&db, &vault, &peer, NAME, AT).unwrap(), "unavailable");
         assert!(desk.take(&mut db, &vault, &peer, &[NAME.into()], AT).is_err());
         assert!(desk.take(&mut db, &vault, &owner, &[NAME.into(), "OTHER".into()], AT).is_err());
         assert_eq!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT).unwrap(), [(NAME.into(), VALUE.into())]);
-        assert_eq!(desk.status(&db, &owner, NAME, AT).unwrap(), "used");
+        assert_eq!(desk.status(&db, &vault, &owner, NAME, AT).unwrap(), "used");
         assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT).is_err());
     }
 
@@ -449,21 +508,21 @@ mod tests {
         let desk = &vault.requests;
         vault.put_connector(&history, NAME, VALUE.into()).unwrap();
         let mut db = history.db().unwrap();
-        let pending = request(desk, &db, &owner, AT);
+        let pending = request(&vault, &db, &owner, AT);
         assert!(!pending.needs_value);
         desk.resolve(&mut db, &vault, &pending.id, Action::AllowRepeated, None, AT).unwrap();
         assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT + REUSABLE_MS).is_err());
         for _ in 0..REUSABLE_USES {
             assert_eq!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT + REUSABLE_MS - 1).unwrap().len(), 1);
         }
-        assert_eq!(desk.status(&db, &owner, NAME, AT + 1).unwrap(), "used");
+        assert_eq!(desk.status(&db, &vault, &owner, NAME, AT + 1).unwrap(), "used");
         assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT + 1).is_err());
-        let pending = request(desk, &db, &owner, AT + 1);
+        let pending = request(&vault, &db, &owner, AT + 1);
         desk.resolve(&mut db, &vault, &pending.id, Action::AllowRepeated, None, AT + 1).unwrap();
         drop(db);
         vault.put_connector(&history, NAME, "new-synthetic-value".into()).unwrap();
         let mut db = history.db().unwrap();
-        assert_eq!(desk.status(&db, &owner, NAME, AT + 2).unwrap(), "unavailable");
+        assert_eq!(desk.status(&db, &vault, &owner, NAME, AT + 2).unwrap(), "unavailable");
         assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT + 2).is_err());
     }
 
@@ -472,13 +531,13 @@ mod tests {
         let (_dir, history, vault, owner) = setup();
         let desk = &vault.requests;
         let mut db = history.db().unwrap();
-        let pending = request(desk, &db, &owner, AT);
+        let pending = request(&vault, &db, &owner, AT);
         let value = super::super::workload::sentinel(&super::super::workload::random::<32>().unwrap());
         desk.resolve(&mut db, &vault, &pending.id, Action::AllowRepeated, Some(value), AT).unwrap();
         let reserved = "swarmhub_workload_fixture";
-        assert_eq!(desk.request(&db, &owner, reserved, "Fixture", "Fixture", AT).unwrap(), "unavailable");
+        assert_eq!(desk.request(&db, &vault, &owner, reserved, "Fixture", "Fixture", AT).unwrap(), "unavailable");
         assert!(desk.take(&mut db, &vault, &owner, &[NAME.into(), reserved.into()], AT).is_err());
-        assert_eq!(desk.status(&db, &owner, NAME, AT).unwrap(), "approved");
+        assert_eq!(desk.status(&db, &vault, &owner, NAME, AT).unwrap(), "approved");
         let grants: i64 = db.query_row("SELECT count(*) FROM vault_workload_grants", [], |row| row.get(0)).unwrap();
         assert_eq!(grants, 0);
     }
@@ -488,14 +547,109 @@ mod tests {
         let (_dir, history, vault, owner) = setup();
         let desk = &vault.requests;
         let mut db = history.db().unwrap();
-        let pending = request(desk, &db, &owner, AT);
+        let pending = request(&vault, &db, &owner, AT);
         let later = AT + PENDING_MS;
         assert!(desk.resolve(&mut db, &vault, &pending.id, Action::Save, Some(VALUE.into()), later).is_err());
         assert!(desk.list(later).unwrap().is_empty());
-        let pending = request(desk, &db, &owner, later);
+        let pending = request(&vault, &db, &owner, later);
         assert!(desk.resolve(&mut db, &vault, &pending.id, Action::Cancel, Some(VALUE.into()), later).is_err());
         desk.resolve(&mut db, &vault, &pending.id, Action::Cancel, None, later).unwrap();
-        assert_eq!(desk.status(&db, &owner, NAME, later).unwrap(), "cancelled");
+        assert_eq!(desk.status(&db, &vault, &owner, NAME, later).unwrap(), "cancelled");
         assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], later).is_err());
+    }
+
+    fn registered(vault: &Vault, launch: &str, id: &str) -> Session {
+        let token = vault.bot_session(launch, "Research", Some(id)).unwrap();
+        vault.requests.authenticate(&token).unwrap()
+    }
+
+    #[test]
+    fn permanent_access_survives_restart_but_not_revocation_or_forgery() {
+        let (dir, history) = crate::bots::testing::journal(&["Research", "Other"]);
+        let vault = Vault::fixture();
+        let owner = registered(&vault, "first", "research-id");
+        let mut db = history.db().unwrap();
+        let pending = request(&vault, &db, &owner, AT);
+        assert!(pending.can_allow_permanently);
+        vault.requests.resolve(&mut db, &vault, &pending.id, Action::AllowPermanently, Some(VALUE.into()), AT).unwrap();
+        assert!(vault.requests.list(AT).unwrap().is_empty());
+        drop(db);
+        drop(history);
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        let desk = &vault.requests;
+        let mut db = history.db().unwrap();
+        let next = registered(&vault, "second", "research-id");
+        let other = registered(&vault, "third", "other-id");
+        let later = AT + REUSABLE_MS * 10;
+        assert_eq!(desk.request(&db, &vault, &next, NAME, "Reports", "Read", later).unwrap(), "approved");
+        assert_eq!(desk.status(&db, &vault, &next, NAME, later).unwrap(), "approved");
+        for _ in 0..=REUSABLE_USES {
+            assert_eq!(desk.take(&mut db, &vault, &next, &[NAME.into()], later).unwrap().len(), 1);
+        }
+        assert!(desk.take(&mut db, &vault, &other, &[NAME.into()], later).is_err());
+        db.execute("UPDATE vault_bot_grants SET bot='other-id'", []).unwrap();
+        assert!(desk.take(&mut db, &vault, &other, &[NAME.into()], later).is_err());
+        db.execute("UPDATE vault_bot_grants SET bot='research-id'", []).unwrap();
+        let grant = grants::list(&db).unwrap().pop().unwrap();
+        grants::remove(&db, &vault, &grant.id).unwrap();
+        assert!(desk.take(&mut db, &vault, &next, &[NAME.into()], later).is_err());
+        assert_eq!(desk.status(&db, &vault, &next, NAME, later).unwrap(), "unavailable");
+    }
+
+    #[test]
+    fn permanent_access_is_invalidated_by_changes_and_never_granted_to_helpers_or_reserved_names() {
+        let (_dir, history) = crate::bots::testing::journal(&["Research"]);
+        let vault = Vault::fixture();
+        let desk = &vault.requests;
+        let owner = registered(&vault, "first", "research-id");
+        let helper = desk.authenticate(&vault.session("helper", "Research").unwrap()).unwrap();
+        vault.put_connector(&history, NAME, VALUE.into()).unwrap();
+        let mut db = history.db().unwrap();
+        for name in ["gmail account", "GOOGLE_OAUTH_TOKEN", "gdrive_oauth_token", "SWARMHUB_WORKLOAD_FIXTURE"] {
+            assert_eq!(desk.request(&db, &vault, &owner, name, "Label", "Desc", AT).unwrap(), "unavailable");
+        }
+        let pending = request(&vault, &db, &helper, AT);
+        assert!(!pending.can_allow_permanently);
+        assert!(desk.resolve(&mut db, &vault, &pending.id, Action::AllowPermanently, None, AT).is_err());
+        desk.resolve(&mut db, &vault, &pending.id, Action::Cancel, None, AT).unwrap();
+        for delete in [false, true] {
+            let pending = request(&vault, &db, &owner, AT);
+            desk.resolve(&mut db, &vault, &pending.id, Action::AllowPermanently, None, AT).unwrap();
+            drop(db);
+            if delete {
+                vault.remove_connector(&history, NAME).unwrap();
+            }
+            vault.put_connector(&history, NAME, "replacement".into()).unwrap();
+            db = history.db().unwrap();
+            assert!(grants::list(&db).unwrap().is_empty());
+            assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT).is_err());
+        }
+    }
+
+    #[test]
+    fn decisions_wake_only_the_requesting_bot_once_without_values() {
+        let (_dir, history) = crate::bots::testing::journal(&["Research", "Other"]);
+        let vault = Vault::fixture();
+        let desk = &vault.requests;
+        let owner = registered(&vault, "launch", "research-id");
+        let mut db = history.db().unwrap();
+        let pending = request(&vault, &db, &owner, AT);
+        assert!(desk.resolve(&mut db, &vault, &pending.id, Action::Save, None, AT).is_err());
+        desk.resolve(&mut db, &vault, &pending.id, Action::Save, Some(VALUE.into()), AT).unwrap();
+        assert!(desk.resolve(&mut db, &vault, &pending.id, Action::Cancel, None, AT).is_err());
+        let later = AT + ONCE_MS;
+        let pending = request(&vault, &db, &owner, later);
+        desk.resolve(&mut db, &vault, &pending.id, Action::Cancel, None, later).unwrap();
+        assert!(desk.resolve(&mut db, &vault, &pending.id, Action::Cancel, None, later).is_err());
+        let rows = db.prepare("SELECT bot,state,text FROM bot_outbox ORDER BY id").unwrap()
+            .query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))
+            .unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(rows.len(), 2);
+        for ((bot,state,text), outcome) in rows.iter().zip(["approved", "denied"]) {
+            assert_eq!(bot, "research-id");
+            assert_eq!(state, "pending");
+            assert!(text.contains(NAME) && text.contains(outcome) && !text.contains(VALUE));
+        }
     }
 }

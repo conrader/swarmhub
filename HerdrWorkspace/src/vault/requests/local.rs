@@ -137,10 +137,10 @@ fn handle(w: Workspace, session: Session, action: Action) -> Reply {
         Action::Request { name, label, description } => vault
             .check(&db)
             .ok()
-            .and_then(|_| vault.requests.request(&db, &session, &name, &label, &description, at).ok())
+            .and_then(|_| vault.requests.request(&db, &vault, &session, &name, &label, &description, at).ok())
             .map_or(Reply::Unavailable, |state| Reply::Status(state.into())),
         Action::Status { name } => vault.requests
-            .status(&db, &session, &name, at)
+            .status(&db, &vault, &session, &name, at)
             .map_or(Reply::Unavailable, |state| Reply::Status(state.into())),
         Action::Exec { names } => vault.requests
             .take(&mut db, &vault, &session, &names, at)
@@ -148,7 +148,7 @@ fn handle(w: Workspace, session: Session, action: Action) -> Reply {
     }
 }
 
-fn env_name(name: &str) -> bool {
+pub(super) fn env_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 80
         && name.as_bytes().first().is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
