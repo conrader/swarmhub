@@ -214,7 +214,7 @@ fn secret(name: &str) -> bool {
 }
 
 /// The whole environment the child gets (USER too: macOS Claude looks its keychain sign-in up by account name). Claude keeps the real HOME (its subscription sign-in lives there; its tools
-/// are off), and so does stock Antigravity. Managed Antigravity uses a private HOME and mount.
+/// are off), and so does stock Antigravity. Managed Antigravity uses a private HOME, plus a bind mount on Linux.
 pub(crate) fn environment(
     runner: Runner,
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
@@ -348,9 +348,14 @@ pub(crate) async fn run(
                 }
                 (Runner::Antigravity, ModelAgent::Antigravity) => {
                     let root = Path::new(env.get("SWARMHUB_AGY_ROOT")?);
-                    let mut mount = crate::ai_accounts::agy_mount(root).ok()??;
-                    mount.arg(command.as_std().get_program()).args(command.as_std().get_args());
-                    command = Command::from(mount);
+                    if cfg!(target_os = "macos") {
+                        let home = crate::ai_accounts::agy_real_home().ok()?;
+                        crate::ai_accounts::prepare_agy_home(root, &home).ok()?;
+                    } else {
+                        let mut mount = crate::ai_accounts::agy_mount(root).ok()??;
+                        mount.arg(command.as_std().get_program()).args(command.as_std().get_args());
+                        command = Command::from(mount);
+                    }
                 }
                 _ => return None,
             }
@@ -382,6 +387,7 @@ pub(crate) async fn run(
                 }
                 Runner::Antigravity => {
                     vars.insert("HOME".into(), (*env.get("SWARMHUB_AGY_ROOT")?).into());
+                    vars.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into());
                 }
                 Runner::Claude => return None,
             }
@@ -834,6 +840,23 @@ mod tests {
         assert_eq!(Runner::for_target(Some(ModelTarget::Builtin(ModelAgent::Antigravity))), Some(Runner::Antigravity));
         assert_eq!(Runner::for_target(Some(ModelTarget::Builtin(ModelAgent::Codex))), Some(Runner::Codex));
         assert_eq!(Runner::for_target(Some(ModelTarget::Builtin(ModelAgent::Gemini))), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn managed_agy_quick_ack_uses_shadow_home_without_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("account");
+        crate::service::private_folder(&root.join(".gemini")).unwrap();
+        std::fs::write(root.join(".swarmhub-antigravity"), "").unwrap();
+        let env = BTreeMap::from([
+            ("SWARMHUB_AI_ACCOUNT_TEMPLATE", "swarmhub-agy-123456abcdef"),
+            ("SWARMHUB_AGY_ROOT", root.to_str().unwrap()),
+        ]);
+        let p = script(dir.path(), r#"[ -f "$HOME/.swarmhub-antigravity" ] &&
+            [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] && echo isolated"#);
+        let got = run(p, Runner::Antigravity, vec![], &env, "", Duration::from_secs(5)).await;
+        assert_eq!(got.as_deref(), Some("isolated"));
     }
 
     #[tokio::test]

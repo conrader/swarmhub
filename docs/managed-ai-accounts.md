@@ -15,13 +15,17 @@ Each account has a private directory beside the journal under
 | Claude Code | CLAUDE_CONFIG_DIR, claude auth login |
 | Gemini CLI | GEMINI_CLI_HOME, interactive login for installations that still support it. Only explicitly managed templates opt in. Legacy templates stay retired. |
 | OpenCode | XDG_DATA_HOME, XDG_CONFIG_HOME, XDG_STATE_HOME and OPENCODE_DB, opencode auth login |
-| Antigravity | Linux only. Requires /usr/bin/bwrap, working mount namespaces and a non-symlink ~/.gemini directory. The CLI prompts for login on first use. |
+| Antigravity | Available on macOS and Linux. Linux requires /usr/bin/bwrap, working mount namespaces and a non-symlink ~/.gemini directory. The CLI prompts for login on first use. |
 
 Antigravity CLI uses a fixed path inside ~/.gemini even when
-ANTIGRAVITY_APP_DATA_DIR is set. SwarmHub mounts the account’s private
-.gemini directory there for that process and its descendants. This also
-separates hooks, settings, and conversation files. A mount failure stops
-the launch. The normal account remains available outside that mount.
+ANTIGRAVITY_APP_DATA_DIR is set. Each account keeps its own private
+`.gemini` directory (mode 0700) for tokens, hooks, settings and conversations.
+On Linux, SwarmHub bind-mounts it over the normal directory for the process
+and its descendants. On macOS, the account directory becomes HOME for the
+managed process. Existing `.ssh`, `.gitconfig`, `.config`, `.local`, `.cargo`,
+`.rustup`, `.cache` and `Library` entries link back to the real home, so
+changes to those files are shared. SwarmHub never links `.gemini`. If
+isolation fails, the managed launch stops.
 
 These settings separate CLI profiles for the same operating system user.
 They do not restrict access to the rest of the user's files. Project settings,

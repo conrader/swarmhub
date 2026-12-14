@@ -667,3 +667,62 @@ fn run_antigravity_sets_root_pid_to_execd_process_and_child_hooks_with_wrong_roo
         .unwrap();
     assert_eq!(reply_count, 0, "mismatched child reply hook must be ignored");
 }
+
+#[test]
+fn managed_agy_status_never_reads_the_host_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = dir.path().join("host");
+    let account = dir.path().join("account");
+    let token = ".gemini/antigravity-cli/antigravity-oauth-token";
+    fs::create_dir_all(host.join(".gemini/antigravity-cli")).unwrap();
+    fs::write(host.join(token), "stock").unwrap();
+    fs::create_dir_all(account.join(".gemini/antigravity-cli")).unwrap();
+    fs::write(account.join(".swarmhub-antigravity"), "").unwrap();
+    let status = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+            .env_clear()
+            .env("HOME", &host)
+            .env("SWARMHUB_AGY_ROOT", &account)
+            .arg("antigravity-account")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["state"].clone()
+    };
+    assert_eq!(status(), "signed_out");
+    std::os::unix::fs::symlink(host.join(token), account.join(token)).unwrap();
+    assert_eq!(status(), "signed_out");
+    fs::remove_file(account.join(token)).unwrap();
+    fs::write(account.join(token), "managed").unwrap();
+    assert_eq!(status(), "signed_in");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn managed_agy_model_probe_switches_home_before_exec() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = dir.path().join("host");
+    let account = dir.path().join("account");
+    fs::create_dir_all(host.join(".local/bin")).unwrap();
+    fs::create_dir_all(account.join(".gemini")).unwrap();
+    for path in [&account, &account.join(".gemini")] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(account.join(".swarmhub-antigravity"), "").unwrap();
+    let agy = host.join(".local/bin/agy");
+    fs::write(&agy, r#"#!/bin/sh
+[ "$HOME" = "$SWARMHUB_AGY_ROOT" ] && [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] &&
+[ "$1" = models ] && echo managed > "$HOME/.gemini/probe"
+"#).unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+        .env_clear()
+        .env("HOME", &host)
+        .env("SWARMHUB_AGY_ROOT", &account)
+        .arg("antigravity-models")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(account.join(".gemini/probe").is_file());
+    assert!(!host.join(".gemini").exists());
+}

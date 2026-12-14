@@ -155,7 +155,15 @@ pub(crate) async fn cli(command: &str) -> Result<(), Box<dyn std::error::Error>>
             crate::gemini_agent::sign_in::chosen()
         }),
         "antigravity-account" => {
-            Account::antigravity(std::env::var_os("SWARMHUB_AGY_ROOT").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).as_deref())
+            if let Some(root) = std::env::var_os("SWARMHUB_AGY_ROOT").map(std::path::PathBuf::from) {
+                if root.is_absolute() && crate::ai_accounts::agy_signed_in(&root) {
+                    Account::signed_in(None)
+                } else {
+                    Account::signed_out()
+                }
+            } else {
+                Account::antigravity(std::env::var_os("HOME").map(std::path::PathBuf::from).as_deref())
+            }
         }
         _ => tokio::time::timeout(Duration::from_secs(6), claude_status())
             .await

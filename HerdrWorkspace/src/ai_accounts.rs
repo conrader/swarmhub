@@ -76,7 +76,7 @@ const ANTIGRAVITY: Supplier = Supplier {
     stock_template: "swarmhub-antigravity",
     agent: crate::runtimes::ModelAgent::Antigravity,
     template_home: "SWARMHUB_MANAGED_ANTIGRAVITY_HOME",
-    signed_in: |dir| present(&dir.join(".gemini/antigravity-cli/antigravity-oauth-token")),
+    signed_in: agy_signed_in,
     config: "",
     config_name: ".swarmhub-antigravity",
     home_variables: &["SWARMHUB_AGY_ROOT"],
@@ -190,18 +190,112 @@ fn mount_available(binary: &FilePath) -> io::Result<bool> {
 }
 
 fn supports_accounts(program: &str) -> bool {
-    supplier(program).is_some()
-        && (program != "antigravity" || mount_available(FilePath::new(BWRAP)).unwrap_or(false))
+    match program {
+        "antigravity" if cfg!(target_os = "macos") => shadow_available().is_ok(),
+        "antigravity" => mount_available(FilePath::new(BWRAP)).unwrap_or(false),
+        _ => supplier(program).is_some(),
+    }
 }
 
-/// agy ignores ANTIGRAVITY_APP_DATA_DIR for OAuth. Mount this account's private
-/// .gemini tree in the CLI and its descendants, leaving HOME, Git and SSH intact.
-/// Re-exec before hooks are installed. Never fall back to the host's credentials.
+pub(crate) fn agy_signed_in(home: &FilePath) -> bool {
+    let gemini = home.join(".gemini");
+    let cli = gemini.join("antigravity-cli");
+    home.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && gemini.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && cli.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && present(&cli.join("antigravity-oauth-token"))
+}
+
+pub(crate) fn agy_real_home() -> io::Result<PathBuf> {
+    // Usage helpers can inherit an already switched HOME from the agent.
+    std::env::var_os("SWARMHUB_AGY_REAL_HOME")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .ok_or_else(|| io::Error::other("Missing HOME"))
+}
+
+fn shadow_available() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path().join("account");
+    create_credentials(&root, &ANTIGRAVITY)
+}
+
+const SHARED_HOME_ENTRIES: &[&str] = &[
+    ".ssh", ".gitconfig", ".config", ".local", ".cargo", ".rustup", ".cache", "Library",
+];
+
+/// Link only known tools and settings. Never replace a file or redirect an existing link.
+pub(crate) fn prepare_agy_home(root: &FilePath, home: &FilePath) -> io::Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let invalid = || io::Error::other("Unsafe managed Antigravity home");
+    if !root.is_absolute() || !home.is_absolute() || !home.is_dir()
+        || !root.symlink_metadata()?.is_dir()
+        || !root.join(ANTIGRAVITY.config_name).symlink_metadata()?.is_file()
+    {
+        return Err(invalid());
+    }
+    let canonical_root = root.canonicalize()?;
+    if canonical_root == home.canonicalize()? {
+        return Err(invalid());
+    }
+    let gemini = root.join(".gemini");
+    for dir in [root, &gemini] {
+        let meta = dir.symlink_metadata()?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o700 {
+            return Err(invalid());
+        }
+    }
+    let cli = gemini.join("antigravity-cli");
+    if cli.is_symlink() || cli.join("antigravity-oauth-token").is_symlink() {
+        return Err(invalid());
+    }
+    let host_gemini = home.join(".gemini").canonicalize().ok();
+    for name in SHARED_HOME_ENTRIES {
+        let source = home.join(name);
+        let link = root.join(name);
+        match source.canonicalize() {
+            Ok(path) => {
+                if host_gemini.as_ref().is_some_and(|g| path.starts_with(g))
+                    || path.starts_with(&canonical_root)
+                {
+                    return Err(invalid());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if link.is_symlink() && link.read_link()? != source {
+                    return Err(invalid());
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        match symlink(&source, &link) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && link.read_link()? == source => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// agy ignores ANTIGRAVITY_APP_DATA_DIR for OAuth. Isolate before installing hooks.
 pub(crate) fn isolate_agy() -> io::Result<()> {
     use std::os::unix::process::CommandExt;
     let Some(root) = std::env::var_os("SWARMHUB_AGY_ROOT").map(PathBuf::from) else {
         return Ok(());
     };
+    if cfg!(target_os = "macos") {
+        let home = agy_real_home()?;
+        prepare_agy_home(&root, &home)?;
+        // Single-threaded CLI entry point, before Tokio or any other workers start.
+        unsafe {
+            std::env::set_var("SWARMHUB_AGY_REAL_HOME", home);
+            std::env::set_var("HOME", root);
+            std::env::set_var("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        }
+        return Ok(());
+    }
     let Some(mut command) = agy_mount(&root)? else { return Ok(()) };
     Err(command.arg(std::env::current_exe()?).args(std::env::args_os().skip(1))
         .env("SWARMHUB_AGY_MOUNTED", "1").exec())
@@ -595,7 +689,13 @@ fn create_credentials(dir: &FilePath, supplier: &Supplier) -> io::Result<()> {
         return Err(error);
     }
     if supplier.program == "antigravity" {
-        if let Err(error) = service::private_folder(&dir.join(".gemini")) {
+        let setup = service::private_folder(&dir.join(".gemini")).and_then(|_| {
+            if cfg!(target_os = "macos") {
+                prepare_agy_home(dir, &agy_real_home()?)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = setup {
             let _ = fs::remove_dir_all(dir);
             return Err(error);
         }
@@ -611,7 +711,11 @@ async fn create(
     let supplier =
         supplier(&program).ok_or_else(|| input("This AI does not support additional accounts."))?;
     if !supports_accounts(&program) {
-        return Err(input("Managed Antigravity accounts require working bubblewrap mounts on Linux."));
+        return Err(input(if cfg!(target_os = "macos") {
+            "Cannot prepare a private Antigravity home."
+        } else {
+            "Managed Antigravity accounts require working bubblewrap mounts on Linux."
+        }));
     }
     let label = label.checked()?;
     let _guard = MUTATION.lock().await;
@@ -891,6 +995,63 @@ mod tests {
             let env: std::collections::HashMap<_, _> = supplier.environment(FilePath::new("/account")).collect();
             for key in keys { assert_eq!(env[key], ""); }
         }
+    }
+
+    #[test]
+    fn shadow_home_shares_only_essentials_and_keeps_tokens_private() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("real home");
+        fs::create_dir(&home).unwrap();
+        for name in SHARED_HOME_ENTRIES {
+            fs::create_dir(home.join(name)).unwrap();
+        }
+        fs::write(home.join(".secret"), "private").unwrap();
+        let token = ".gemini/antigravity-cli/antigravity-oauth-token";
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        fs::write(home.join(token), "stock").unwrap();
+        for name in ["one", "two"] {
+            let root = scratch.path().join(name);
+            service::private_folder(&root.join(".gemini")).unwrap();
+            fs::write(root.join(ANTIGRAVITY.config_name), "").unwrap();
+            prepare_agy_home(&root, &home).unwrap();
+            prepare_agy_home(&root, &home).unwrap();
+            for entry in SHARED_HOME_ENTRIES {
+                assert_eq!(root.join(entry).read_link().unwrap(), home.join(entry));
+            }
+            assert!(!root.join(".secret").exists());
+            assert!(!root.join(".gemini").is_symlink());
+            assert!(!agy_signed_in(&root));
+            fs::create_dir(root.join(".gemini/antigravity-cli")).unwrap();
+            fs::write(root.join(token), name).unwrap();
+            assert!(agy_signed_in(&root));
+        }
+        assert_eq!(fs::read_to_string(home.join(token)).unwrap(), "stock");
+        assert_eq!(fs::read_to_string(scratch.path().join("one").join(token)).unwrap(), "one");
+    }
+
+    #[test]
+    fn shadow_home_rejects_redirects_and_never_overwrites_files() {
+        use std::os::unix::fs::symlink;
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("host");
+        let root = scratch.path().join("account");
+        service::private_folder(&home.join(".gemini")).unwrap();
+        service::private_folder(&root).unwrap();
+        fs::write(root.join(ANTIGRAVITY.config_name), "").unwrap();
+        symlink(home.join(".gemini"), root.join(".gemini")).unwrap();
+        assert!(prepare_agy_home(&root, &home).is_err());
+        fs::remove_file(root.join(".gemini")).unwrap();
+        service::private_folder(&root.join(".gemini")).unwrap();
+        symlink(home.join(".gemini"), home.join(".ssh")).unwrap();
+        assert!(prepare_agy_home(&root, &home).is_err());
+        fs::remove_file(home.join(".ssh")).unwrap();
+        fs::write(home.join(".gitconfig"), "host").unwrap();
+        fs::write(root.join(".gitconfig"), "local").unwrap();
+        assert!(prepare_agy_home(&root, &home).is_err());
+        assert_eq!(fs::read_to_string(root.join(".gitconfig")).unwrap(), "local");
+        fs::remove_file(root.join(".gitconfig")).unwrap();
+        symlink(&home, root.join(".gitconfig")).unwrap();
+        assert!(prepare_agy_home(&root, &home).is_err());
     }
 
     #[cfg(target_os = "linux")]
