@@ -440,17 +440,18 @@ func savedWizardValidatesTheExplicitProviderAndAdditionalChoices(state: HerdrAIR
 @Test(arguments: ["codex", "claude", "antigravity", "gemini", "opencode"]) func managedAccountInventoryAndRequestPayload(provider: String) throws {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let prefix = provider == "antigravity" ? "agy" : provider
     let body = Data("""
     {"programs":[{"id":"\(provider)","name":"\(provider)","installed":true,"how":"",
       "supports_multiple_accounts":true,"accounts":[{"id":"123456abcdef","program":"\(provider)",
-      "label":"Work","template_name":"swarmhub-\(provider)-123456abcdef","sign_in_status":"signed_out"}]}]}
+      "label":"Work","template_name":"swarmhub-\(prefix)-123456abcdef","sign_in_status":"signed_out"}]}]}
     """.utf8)
     let inventory = try decoder.decode(HerdrClient.ServerAIs.self, from: body)
     let program = try #require(inventory.programs.first)
     let account = try #require(program.accounts?.first)
     #expect(program.supportsMultipleAccounts == true)
     #expect(account.label == "Work")
-    #expect(account.templateName == "swarmhub-\(provider)-123456abcdef")
+    #expect(account.templateName == "swarmhub-\(prefix)-123456abcdef")
     #expect(account.signInStatus == "signed_out")
     let payload = try JSONEncoder().encode(HerdrClient.ServerAIs.AccountLabel(label: "Work 2"))
     #expect(try JSONDecoder().decode([String: String].self, from: payload) == ["label": "Work 2"])
@@ -461,9 +462,10 @@ func savedWizardValidatesTheExplicitProviderAndAdditionalChoices(state: HerdrAIR
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     for (program, harness) in [("gemini", "Gemini CLI"), ("antigravity", "Antigravity CLI"),
                                ("opencode", "OpenCode"), ("claude", "Claude Code"), ("codex", "Codex")] {
+        let prefix = program == "antigravity" ? "agy" : program
         let data = Data("""
         [{"name":"swarmhub-\(program)","runtime":{"harness":"\(harness)"}},
-         {"name":"swarmhub-\(program)-123456abcdef","runtime":{"harness":"\(harness)",
+         {"name":"swarmhub-\(prefix)-123456abcdef","runtime":{"harness":"\(harness)",
          "display_name":"\(harness) (Work)","managed_account_id":"123456abcdef"}}]
         """.utf8)
         let templates = try decoder.decode([HerdrClient.Template].self, from: data)
