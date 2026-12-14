@@ -37,3 +37,17 @@ import Testing
     #expect(cancel["action"] as? String == "cancel")
     #expect(cancel["value"] == nil)
 }
+
+@Test func vaultPermanentAccessUsesMetadataOnlyForExistingEntries() throws {
+    let decision = HerdrVault.Decision.allowPermanently(nil).body
+    #expect(decision["action"] as? String == "allow_permanently")
+    #expect(decision["value"] == nil)
+    #expect(HerdrVault.Decision.allowPermanently("fixture").body["value"] as? String == "fixture")
+    let json = """
+    {"configured":true,"entries":[],"grants":[{"id":"00112233445566778899aabbccddeeff","bot":"Research","name":"TOKEN"}]}
+    """
+    let listing = try JSONDecoder().decode(HerdrVault.Listing.self, from: Data(json.utf8))
+    let grant = try #require(listing.grants?.first)
+    #expect(grant.bot == "Research" && grant.name == "TOKEN")
+    #expect(try HerdrVault.path(grant.id, under: "/api/vault/grants") == "/api/vault/grants/00112233445566778899aabbccddeeff")
+}

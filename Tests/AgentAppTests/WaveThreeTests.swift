@@ -256,12 +256,25 @@ import Testing
         let fixture = offline()
         for needsValue in [false, true] {
             let request = HerdrVault.Request(id: "fixture", bot: "Bot", name: "Example", label: "Example value",
-                                             description: "Test request", needsValue: needsValue)
+                                             description: "Test request", needsValue: needsValue, canAllowPermanently: true)
             try await withAccessibleBlock(HerdrVaultRequestSheet(server: fixture.server, request: request, done: {}), fixture: fixture) { host in
                 #expect(try await mountedText(host).contains(needsValue ? "Save and allow once" : "Allow once"))
                 try await press("Allow up to 10 commands in 30 minutes", in: host)
                 #expect(try await mountedText(host).contains(needsValue ? "Save and allow repeated use" : "Allow repeated use"))
+                try await press("Allow permanently for this bot", in: host)
+                #expect(try await mountedText(host).contains(needsValue ? "Save and allow permanently" : "Allow permanently"))
             }
+        }
+    }
+
+    @Test func vaultPermanentGrantRevoke() async throws {
+        let grant = HerdrVault.Grant(id: "fixture", bot: "Research", name: "REPORT_TOKEN")
+        var revoked = 0
+        try await withAccessibleBlock(HerdrVaultGrantRow(grant: grant) { revoked += 1 }, fixture: offline()) { host in
+            let text = try await mountedText(host)
+            #expect(text.contains(grant.bot) && text.contains(grant.name))
+            try await press("Revoke", in: host)
+            #expect(revoked == 1)
         }
     }
 

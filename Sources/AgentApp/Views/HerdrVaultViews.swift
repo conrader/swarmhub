@@ -124,7 +124,8 @@ struct HerdrVaultRequestSheet: View {
     @FocusState private var focused: Bool
     @State private var value = ""
     @State private var saving = false
-    @State private var allowRepeated = false
+    private enum Access { case once, repeated, permanent }
+    @State private var access = Access.once
     @State private var error: String?
     let server: HerdrServer
     let request: HerdrVault.Request
@@ -142,15 +143,30 @@ struct HerdrVaultRequestSheet: View {
                     .focused($focused)
                     .disabled(saving)
             }
-            Toggle("Allow up to 10 commands in 30 minutes", isOn: $allowRepeated)
-                .disabled(saving)
+            Picker("Access", selection: $access) {
+                Text("One command").tag(Access.once)
+                Text("Allow up to 10 commands in 30 minutes").tag(Access.repeated)
+                if request.canAllowPermanently == true {
+                    Text("Allow permanently for this bot").tag(Access.permanent)
+                }
+            }
+            .pickerStyle(.radioGroup)
+            .disabled(saving)
+            if access == .permanent {
+                Text("Applies to future sessions. Revoke anytime in Settings → Vault.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             if let error { Text(error).foregroundStyle(.secondary) }
             HStack {
                 Spacer()
                 Button("Cancel") { decide(.cancel) }.keyboardShortcut(.cancelAction)
-                Button(Self.approvalLabel(needsValue: request.needsValue, repeated: allowRepeated)) {
+                Button(approvalLabel) {
                     let secret = request.needsValue ? value : nil
-                    decide(allowRepeated ? .allowRepeated(secret) : .save(secret))
+                    switch access {
+                    case .once: decide(.save(secret))
+                    case .repeated: decide(.allowRepeated(secret))
+                    case .permanent: decide(.allowPermanently(secret))
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(request.needsValue && value.isEmpty)
@@ -165,9 +181,12 @@ struct HerdrVaultRequestSheet: View {
         .onDisappear { value = "" }
     }
 
-    static func approvalLabel(needsValue: Bool, repeated: Bool) -> String {
-        if needsValue { return repeated ? "Save and allow repeated use" : "Save and allow once" }
-        return repeated ? "Allow repeated use" : "Allow once"
+    private var approvalLabel: String {
+        switch access {
+        case .once: request.needsValue ? "Save and allow once" : "Allow once"
+        case .repeated: request.needsValue ? "Save and allow repeated use" : "Allow repeated use"
+        case .permanent: request.needsValue ? "Save and allow permanently" : "Allow permanently"
+        }
     }
 
     private func decide(_ decision: HerdrVault.Decision) {
@@ -194,11 +213,27 @@ struct HerdrVaultRequestSheet: View {
 }
 
 @MainActor
+struct HerdrVaultGrantRow: View {
+    let grant: HerdrVault.Grant
+    let revoke: () -> Void
+
+    var body: some View {
+        HStack {
+            Text(verbatim: grant.bot)
+            Text(verbatim: grant.name).monospaced()
+            Spacer()
+            Button("Revoke", role: .destructive, action: revoke)
+        }
+    }
+}
+
+@MainActor
 struct HerdrVaultSettings: View {
     @EnvironmentObject private var store: AppStore
     @State private var listing: HerdrVault.Listing?
     @State private var error: String?
     @State private var edit: Edit?
+    @State private var revoking = false
 
     private enum Edit: Identifiable {
         case add, rename(HerdrVault.Entry), remove(HerdrVault.Entry)
@@ -239,6 +274,25 @@ struct HerdrVaultSettings: View {
                 if let error { Text(error).foregroundStyle(.secondary) }
                 Button("Refresh") {
                     if let server { Task { await refresh(server) } }
+                }
+            }
+            if let grants = listing?.grants, let server {
+                Section("Permanent access") {
+                    if grants.isEmpty { Text("No permanent access granted.").foregroundStyle(.secondary) }
+                    ForEach(grants) { grant in
+                        HerdrVaultGrantRow(grant: grant) {
+                            revoking = true
+                            Task {
+                                defer { revoking = false }
+                                do {
+                                    try await mutate(server) { try await $0.vaultRevoke(grant) }
+                                } catch {
+                                    if self.server == server { self.error = error.localizedDescription }
+                                }
+                            }
+                        }
+                        .disabled(revoking)
+                    }
                 }
             }
         }

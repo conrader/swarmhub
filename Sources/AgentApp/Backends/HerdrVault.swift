@@ -13,6 +13,13 @@ enum HerdrVault {
     struct Listing: Decodable, Sendable {
         let configured: Bool
         let entries: [Entry]
+        let grants: [Grant]?
+    }
+
+    struct Grant: Decodable, Identifiable, Sendable {
+        let id: String
+        let bot: String
+        let name: String
     }
 
     struct Request: Decodable, Identifiable, Sendable {
@@ -22,11 +29,13 @@ enum HerdrVault {
         let label: String
         let description: String
         let needsValue: Bool
+        var canAllowPermanently: Bool?
     }
 
     enum Decision: Sendable {
         case save(String?)
         case allowRepeated(String?)
+        case allowPermanently(String?)
         case cancel
 
         var body: [String: Any] {
@@ -35,6 +44,8 @@ enum HerdrVault {
             case .save(nil): ["action": "save"]
             case .allowRepeated(let value?): ["action": "allow_repeated", "value": value]
             case .allowRepeated(nil): ["action": "allow_repeated"]
+            case .allowPermanently(let value?): ["action": "allow_permanently", "value": value]
+            case .allowPermanently(nil): ["action": "allow_permanently"]
             case .cancel: ["action": "cancel"]
             }
         }
@@ -66,6 +77,11 @@ extension HerdrClient {
     func vaultDecide(_ pending: HerdrVault.Request, _ decision: HerdrVault.Decision) async throws {
         let path = try HerdrVault.path(pending.id, under: "/api/vault/requests")
         try await vaultWrite(path, decision.body)
+    }
+
+    func vaultRevoke(_ grant: HerdrVault.Grant) async throws {
+        let path = try HerdrVault.path(grant.id, under: "/api/vault/grants")
+        try await vaultWrite(path + "/revoke", [:])
     }
 
     func vaultAdd(name: String, value: String) async throws {
