@@ -2080,3 +2080,27 @@ mod tests {
         );
     }
 }
+
+#[test]
+fn codex_disposable_contract() {
+    use crate::dispatch::structured::{Event, Protocol};
+    let p=Protocol::Codex;
+    assert_eq!(p.open(2,"/tmp",Some("model"))["method"],"thread/start");
+    for id in 3..1003 {
+        let frame=p.prompt(id,"root","file\n/tmp/a");
+        assert_eq!(frame["params"]["threadId"],"root");
+        assert_eq!(frame["params"]["input"][0]["text"],"file\n/tmp/a");
+        assert_eq!(frame["method"],"turn/start");
+        let turn=json!({"id":format!("turn{id}"),"status":"inProgress"});
+        let reply=json!({"id":id,"result":{"turn":turn}});
+        assert_eq!(p.event(&reply,"root",id),Event::Accepted(format!("turn{id}")));
+        let mut note=json!({"method":"turn/started","params":{"threadId":"root","turn":turn}});
+        assert_eq!(p.event(&note,"child",id),Event::Ignore);
+        assert_eq!(p.event(&note,"root",id),Event::Started(format!("turn{id}")));
+        note["method"]=json!("turn/completed");
+        assert_eq!(p.event(&note,"root",id),Event::Completed(format!("turn{id}")));
+    }
+    assert_eq!(p.cancel(4,"root","t")["params"],json!({"threadId":"root","turnId":"t"}));
+    assert_eq!(p.deny(&json!({"id":3,"method":"item/commandExecution/requestApproval"}))["result"]["decision"],"decline");
+    assert_eq!(p.event(&json!({"id":3,"error":{"code":-1}}),"root",3),Event::Failed);
+}

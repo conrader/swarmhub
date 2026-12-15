@@ -1,5 +1,6 @@
 //! Antigravity's terminal reports its status to Core. Its workspace Stop hook identifies the
 //! transcript and completed conversation so the final model response can also reach the chat.
+mod acp;
 use crate::{agent, history, session_usage::{Change, SessionUsage}};
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
