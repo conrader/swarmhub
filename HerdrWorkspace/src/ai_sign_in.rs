@@ -70,7 +70,7 @@ pub(crate) async fn cli() -> Result<(), Box<dyn std::error::Error>> {
         "antigravity" => {
             let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
             let mut command = crate::antigravity_agent::agy_command(home.as_deref());
-            if crate::antigravity_agent::supports_login_flag(home.as_deref(), "--no-browser").await {
+            if crate::antigravity_agent::supports_login_flag(home.as_deref(), "--no-browser").await == Some(true) {
                 command.args(["login", "--no-browser"]);
             }
             command

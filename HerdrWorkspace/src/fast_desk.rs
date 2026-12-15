@@ -1138,10 +1138,24 @@ pub(crate) async fn stream_triage(
     triage.finish(&config.api_key)
 }
 
-fn subscription_login(home: &Path) -> Option<&'static str> {
-    crate::antigravity_agent::LOGIN_FILES.into_iter().find(|name| {
-        home.join(name).symlink_metadata().is_ok_and(|meta| meta.is_file() && (1..=64 * 1024).contains(&meta.len()))
-    })
+// Copy both formats when present so each agy version can use its own login
+// without loading the real home's hooks, plugins, MCP servers, or instructions.
+fn subscription_home(home: &Path) -> Option<tempfile::TempDir> {
+    let private_home = tempfile::tempdir().ok()?;
+    let mut copied = false;
+    for name in crate::antigravity_agent::LOGIN_FILES {
+        let source = home.join(name);
+        if !source.symlink_metadata().is_ok_and(|meta| {
+            meta.is_file() && (1..=64 * 1024).contains(&meta.len())
+        }) {
+            continue;
+        }
+        let token = private_home.path().join(name);
+        std::fs::create_dir_all(token.parent()?).ok()?;
+        std::fs::copy(source, token).ok()?;
+        copied = true;
+    }
+    copied.then_some(private_home)
 }
 
 /// Run only the subscription CLI. The empty workspace and tool denial apply even
@@ -1158,14 +1172,7 @@ async fn subscription_text(config: &FastDeskConfig, system: &str, user: &str) ->
     let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
     let configured = std::env::var_os("SWARMHUB_ANTIGRAVITY_BIN");
     let binary = crate::service::subscription_antigravity(&home, configured.as_deref().map(Path::new))?;
-    let oauth = subscription_login(&home)?;
-    let source = home.join(oauth);
-    let private_home = tempfile::tempdir().ok()?;
-    let token = private_home.path().join(oauth);
-    std::fs::create_dir_all(token.parent()?).ok()?;
-    // Give agy the subscription login without loading the real home's hooks,
-    // plugins, MCP servers, or workspace instructions.
-    std::fs::copy(source, token).ok()?;
+    let private_home = subscription_home(&home)?;
     let hooks = private_home.path().join(".gemini/config/hooks.json");
     std::fs::create_dir_all(hooks.parent()?).ok()?;
     std::fs::write(hooks, json!({
@@ -2705,21 +2712,32 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_subscription_prefers_unified_login_and_skips_unsafe_files() {
+    fn antigravity_subscription_copies_both_login_formats() {
+        let home = tempfile::tempdir().unwrap();
+        let [unified, legacy] = crate::antigravity_agent::LOGIN_FILES;
+        std::fs::create_dir_all(home.path().join(unified).parent().unwrap()).unwrap();
+        std::fs::write(home.path().join(unified), b"new").unwrap();
+        std::fs::write(home.path().join(legacy), b"old").unwrap();
+
+        let isolated = subscription_home(home.path()).unwrap();
+        assert_eq!(std::fs::read(isolated.path().join(unified)).unwrap(), b"new");
+        assert_eq!(std::fs::read(isolated.path().join(legacy)).unwrap(), b"old");
+    }
+
+    #[test]
+    fn antigravity_subscription_skips_unsafe_files() {
         let home = tempfile::tempdir().unwrap();
         let [unified, legacy] = crate::antigravity_agent::LOGIN_FILES;
         let path = home.path().join(unified);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let login = || subscription_login(home.path());
         std::fs::write(&path, b"").unwrap();
-        assert_eq!(login(), None);
+        assert!(subscription_home(home.path()).is_none());
         std::fs::write(home.path().join(legacy), b"x").unwrap();
-        assert_eq!(login(), Some(legacy));
-        std::fs::write(&path, b"x").unwrap();
-        assert_eq!(login(), Some(unified));
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(home.path().join(legacy), &path).unwrap();
-        assert_eq!(login(), Some(legacy));
+        let isolated = subscription_home(home.path()).unwrap();
+        assert!(!isolated.path().join(unified).exists());
+        assert_eq!(std::fs::read(isolated.path().join(legacy)).unwrap(), b"x");
     }
 
     #[tokio::test]

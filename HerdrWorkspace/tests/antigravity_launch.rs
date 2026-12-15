@@ -760,3 +760,31 @@ esac
     run(&["sign-in", "antigravity"]);
     assert_eq!(account(), json!({"state":"signed_in"}));
 }
+
+#[test]
+fn antigravity_account_requires_successful_help_before_trusting_a_stale_token() {
+    let home = tempfile::tempdir().unwrap();
+    let cli = home.path().join(".gemini/antigravity-cli");
+    fs::create_dir_all(&cli).unwrap();
+    fs::write(cli.join("antigravity-oauth-token"), b"stale").unwrap();
+    let agy = home.path().join("agy");
+    let account = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("SWARMHUB_ANTIGRAVITY_BIN", &agy)
+            .arg("antigravity-account")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(account(), json!({"state":"unreported"}));
+    fs::write(&agy, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(account(), json!({"state":"unreported"}));
+    fs::write(&agy, "#!/bin/sh\nexec /bin/sleep 5\n").unwrap();
+    assert_eq!(account(), json!({"state":"unreported"}));
+    fs::write(&agy, "#!/bin/sh\necho 'Usage: agy login'\n").unwrap();
+    assert_eq!(account(), json!({"state":"signed_in"}));
+}

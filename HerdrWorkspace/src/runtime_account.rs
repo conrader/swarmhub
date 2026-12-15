@@ -188,8 +188,10 @@ async fn opencode_status() -> Option<Account> {
 }
 
 async fn antigravity_status(home: Option<&std::path::Path>) -> Account {
-    if !crate::antigravity_agent::supports_login_flag(home, "--status").await {
-        return Account::antigravity(home);
+    match crate::antigravity_agent::supports_login_flag(home, "--status").await {
+        None => return Account::default(),
+        Some(false) => return Account::antigravity(home),
+        Some(true) => {}
     }
     // The CLI knows which session is active. Discard all account details.
     let mut command = tokio::process::Command::from(crate::antigravity_agent::agy_command(home));
@@ -399,7 +401,10 @@ mod tests {
         let check = || cell("agy-login-test", &template, ModelAgent::Antigravity);
         let pending = check();
         assert!(Arc::ptr_eq(&pending, &check()));
-        pending.set(Account::signed_out()).unwrap();
+        pending.set(Account::default()).unwrap();
+        let after_failure = check();
+        assert!(after_failure.get().is_none());
+        after_failure.set(Account::signed_out()).unwrap();
         let retry = check();
         assert!(retry.get().is_none());
         retry.set(Account::signed_in(None)).unwrap();
