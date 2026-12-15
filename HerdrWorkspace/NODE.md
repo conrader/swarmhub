@@ -14,7 +14,9 @@ or restarted by these commands.
    needs local Tailscale status and whois access via `/usr/bin/tailscale` on
    Linux. On macOS it uses the first executable file in this order
    `/Applications/Tailscale.app/Contents/MacOS/Tailscale`,
-   `/opt/homebrew/bin/tailscale`, `/usr/local/bin/tailscale`. It never searches `PATH`.
+   `/usr/local/bin/tailscale`. The resolved executable and its immediate parent
+   directory must be root-owned and neither group- nor world-writable.
+   It never searches `PATH`.
 2. Run `swarmhub-herdr-node node init` as that account. Pin the printed
    base64 Ed25519 public key in the collector. Keep
    `~/.local/state/swarmhub-herdr-node` private (0700). Preserve the signing

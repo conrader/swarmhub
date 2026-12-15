@@ -68,23 +68,60 @@ openssl x509 -req -in req -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -out 
 }
 
 #[test]
-fn tailscale_path_prefers_first_executable_file() {
+fn tailscale_requires_root_ownership_without_group_or_world_write() {
+    assert!(auth::trusted_owner_and_mode(0, 0o755));
+    assert!(!auth::trusted_owner_and_mode(501, 0o755));
+    assert!(!auth::trusted_owner_and_mode(0, 0o775));
+    assert!(!auth::trusted_owner_and_mode(0, 0o757));
+}
+
+#[test]
+fn tailscale_path_prefers_first_trusted_executable_file() {
     let dir = tempfile::tempdir().unwrap();
     let app = dir.path().join("app");
-    let brew = dir.path().join("brew");
-    let local = dir.path().join("local");
-    let paths = [app, brew, local];
-    let candidates = paths.each_ref().map(|p| p.to_str().unwrap());
-    fs::create_dir(&paths[0]).unwrap();
-    fs::write(&paths[1], "").unwrap();
-    fs::set_permissions(&paths[1], fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(auth::first_executable(&candidates), None);
-    fs::write(&paths[2], "").unwrap();
-    fs::remove_dir(&paths[0]).unwrap();
-    fs::write(&paths[0], "").unwrap();
-    for i in [2, 1, 0] {
-        fs::set_permissions(&paths[i], fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(auth::first_executable(&candidates), Some(candidates[i]));
+    fs::write(&app, "").unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o777)).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&app, &link).unwrap();
+    let candidates = [
+        "tailscale",
+        "/bin",
+        "/etc/hosts",
+        link.to_str().unwrap(),
+        "/bin/sh",
+        "/bin/ls",
+    ];
+    assert_eq!(auth::first_executable(&candidates[..4]), None);
+    assert_eq!(
+        auth::first_executable(&candidates),
+        Some(fs::canonicalize("/bin/sh").unwrap())
+    );
+}
+
+#[tokio::test]
+async fn coordinator_and_rsi_pins_must_be_disjoint_during_rotation() {
+    let dir = fixture();
+    let path = dir.path();
+    let file = path.join("policy.json");
+    let mut policy: Value = serde_json::from_slice(&read(&file).unwrap()).unwrap();
+    policy["rsi"]["node_id"] = json!("remote");
+    for (role, pin) in [("coordinator", "aa"), ("rsi", "bb")] {
+        policy[role]["previous"] = json!({"sha256":pin.repeat(32),"until":now()+60});
+    }
+    fs::write(&file, policy.to_string()).unwrap();
+    Node::load(path).await.unwrap();
+
+    for coordinator in ["/sha256", "/previous/sha256"] {
+        for rsi in ["/sha256", "/previous/sha256"] {
+            let mut changed = policy.clone();
+            *changed["rsi"].pointer_mut(rsi).unwrap() =
+                policy["coordinator"].pointer(coordinator).unwrap().clone();
+            fs::write(&file, changed.to_string()).unwrap();
+            assert!(
+                Node::load(path).await.is_err(),
+                "coordinator{coordinator} overlaps rsi{rsi}"
+            );
+        }
     }
 }
 

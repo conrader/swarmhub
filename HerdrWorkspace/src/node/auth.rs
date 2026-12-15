@@ -58,7 +58,8 @@ impl Policy {
         {
             return Err("invalid or expired Tailscale enrollment".into());
         }
-        let mut pins = std::collections::HashSet::from([&self.server_sha256]);
+        // All roles share one uniqueness check, including both rotation slots.
+        let mut role_pins = std::collections::HashSet::from([&self.server_sha256]);
         for peer in std::iter::once(&self.coordinator).chain(&self.rsi) {
             if !valid_id(&peer.node_id) {
                 return Err("invalid node identity".into());
@@ -74,7 +75,7 @@ impl Policy {
                     || !pin
                         .bytes()
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                    || !pins.insert(pin)
+                    || !role_pins.insert(pin)
                 {
                     return Err("invalid or duplicate node certificate pin".into());
                 }
@@ -243,11 +244,27 @@ impl Node {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(super) fn first_executable<'a>(paths: &[&'a str]) -> Option<&'a str> {
+pub(super) fn trusted_owner_and_mode(uid: u32, mode: u32) -> bool {
+    uid == 0 && mode & 0o022 == 0
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn first_executable(paths: &[&str]) -> Option<PathBuf> {
     use rustix::fs::{Access, access};
-    paths.iter().copied().find(|path| {
+    paths.iter().find_map(|path| {
         let path = Path::new(path);
-        path.is_absolute() && path.is_file() && access(path, Access::EXEC_OK).is_ok()
+        if !path.is_absolute() {
+            return None;
+        }
+        // Check and execute the same resolved path, including its containing directory.
+        let resolved = path.canonicalize().ok()?;
+        let file = resolved.metadata().ok()?;
+        let parent = resolved.parent()?.metadata().ok()?;
+        (file.is_file()
+            && trusted_owner_and_mode(file.uid(), file.mode())
+            && trusted_owner_and_mode(parent.uid(), parent.mode())
+            && access(&resolved, Access::EXEC_OK).is_ok())
+        .then_some(resolved)
     })
 }
 
@@ -255,7 +272,6 @@ async fn tailscale(args: &[&str]) -> Result<Value> {
     #[cfg(target_os = "macos")]
     let cli = first_executable(&[
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        "/opt/homebrew/bin/tailscale",
         "/usr/local/bin/tailscale",
     ])
     .ok_or("no executable Tailscale CLI in trusted locations")?;
