@@ -1401,7 +1401,7 @@ fn available(db: &Connection, bot: &str, own: Option<i64>) -> rusqlite::Result<b
                      AND launch_key IS NOT NULL ORDER BY id DESC LIMIT 1),a.launch_key)
                  AND NOT EXISTS (SELECT 1 FROM journal r WHERE r.reply_for=a.launch_key
                      AND r.kind='reply' AND r.detail IS NOT 'fast_desk' AND r.id>a.task_id
-                     AND (r.at_ms>=a.dispatched_ms OR r.reply_to_id=a.task_id)))
+                     AND (r.reply_to_id=a.task_id OR (r.reply_to_id IS NULL AND r.at_ms>=a.dispatched_ms))))
            AND NOT EXISTS (
                SELECT 1 FROM journal p CROSS JOIN helpers h ON h.parent_key=p.launch_key
                CROSS JOIN journal j ON j.id=h.launch
@@ -1457,16 +1457,24 @@ fn prompt(db: &Connection, todo: &BotTodo) -> rusqlite::Result<String> {
 
 /// A queued prompt may become obsolete while a terminal starts.
 pub(crate) fn delivery_ready(db: &Connection, outbox: i64) -> rusqlite::Result<bool> {
-    let receipt: Option<(String, i64, i64)> = db
-        .prepare_cached("SELECT bot,todo_id,seen_updated_ms FROM bot_todo_nudges WHERE outbox=?1")?
-        .query_row([outbox], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let receipt: Option<(String, i64, i64, String)> = db
+        .prepare_cached(
+            "SELECT n.bot,n.todo_id,n.seen_updated_ms,o.text
+             FROM bot_todo_nudges n JOIN bot_outbox o ON o.id=n.outbox WHERE n.outbox=?1",
+        )?
+        .query_row([outbox], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?;
-    let Some((bot, id, seen)) = receipt else {
+    let Some((bot, id, seen, queued)) = receipt else {
         return Ok(true);
     };
-    Ok(available(db, &bot, Some(outbox))?
-        && head(db, &bot)? == Some(id)
-        && one(db, &bot, id)?.is_some_and(|t| t.updated_ms == seen))
+    if !available(db, &bot, Some(outbox))? || head(db, &bot)? != Some(id) {
+        return Ok(false);
+    }
+    let Some(todo) = one(db, &bot, id)? else {
+        return Ok(false);
+    };
+    // Renaming the parent changes the prompt without touching the child's timestamp.
+    Ok(todo.updated_ms == seen && prompt(db, &todo)? == queued)
 }
 
 fn next_count(
@@ -1695,6 +1703,70 @@ mod tests {
                 .unwrap(),
             "dropped"
         );
+    }
+
+    #[test]
+    fn follower_replaces_pending_child_wake_after_parent_rename() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let ids = plan(
+            &db,
+            serde_json::json!([
+                {"key":"parent","title":"Original"},
+                {"key":"child","title":"Build","parent":"parent"}
+            ]),
+        )
+        .unwrap()
+        .keys;
+        drop(db);
+        assert_eq!(tick(&history, 100_000), 1);
+        let db = history.db().unwrap();
+        let outbox: i64 = db.query_row("SELECT id FROM bot_outbox", [], |r| r.get(0)).unwrap();
+        assert!(delivery_ready(&db, outbox).unwrap());
+        db.execute(
+            "UPDATE bot_todos SET title='Renamed',updated_ms=100001 WHERE id=?1",
+            [ids["parent"]],
+        )
+        .unwrap();
+        assert!(!delivery_ready(&db, outbox).unwrap());
+        drop(db);
+        assert_eq!(tick(&history, 100_002), 1);
+        let db = history.db().unwrap();
+        let state: String = db
+            .query_row("SELECT state FROM bot_outbox WHERE id=?1", [outbox], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "dropped");
+        let text: String = db
+            .query_row("SELECT text FROM bot_outbox WHERE state='pending'", [], |r| r.get(0))
+            .unwrap();
+        assert!(text.contains(&format!("Parent #todo-{} Renamed", ids["parent"])));
+    }
+
+    #[test]
+    fn follower_ignores_late_reply_to_previous_task() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        plan(&db, serde_json::json!([{"title":"Ready"}])).unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES
+                (1,'key','c','alpha-1','task','sent','previous',10000),
+                (2,NULL,'c','alpha-1','task','sent','current',20000);
+             INSERT INTO session_active_task VALUES ('key',2,0,20000);
+             INSERT INTO journal(reply_for,reply_to_id,core_id,agent,kind,state,text,at_ms)
+                VALUES('key',1,'c','alpha-1','reply','received','late',30000);",
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(tick(&history, 100_000), 0);
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO journal(reply_for,reply_to_id,core_id,agent,kind,state,text,at_ms)
+                 VALUES('key',2,'c','alpha-1','reply','received','finished',101000)",
+            )
+            .unwrap();
+        assert_eq!(tick(&history, 161_000), 1);
     }
 
     #[test]
