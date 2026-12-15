@@ -254,6 +254,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(program) = command.to_str().and_then(|s| s.strip_prefix("run-")) {
             ai_accounts::apply_template_home(program)?;
         }
+        // Both login help and status execute agy. Never probe the host on isolation failure.
+        if command == "antigravity-account" && ai_accounts::isolate_agy().is_err() {
+            println!("{}", serde_json::to_string(&runtime_account::Account::default())?);
+            return Ok(());
+        }
         if command == "run-antigravity" || command == "antigravity-models"
             || command == "antigravity-usage"
             || (command == "sign-in" && std::env::args_os().nth(2).is_some_and(|p| p == "antigravity"))

@@ -15,7 +15,13 @@ Each account has a private directory beside the journal under
 | Claude Code | CLAUDE_CONFIG_DIR, claude auth login |
 | Gemini CLI | GEMINI_CLI_HOME, interactive login for installations that still support it. Only explicitly managed templates opt in. Legacy templates stay retired. |
 | OpenCode | XDG_DATA_HOME, XDG_CONFIG_HOME, XDG_STATE_HOME and OPENCODE_DB, opencode auth login |
-| Antigravity | Available on macOS and Linux. Linux requires /usr/bin/bwrap, working mount namespaces and a non-symlink ~/.gemini directory. The CLI prompts for login on first use. |
+| Antigravity | Available on macOS and Linux. Linux requires /usr/bin/bwrap, working mount namespaces and a non-symlink ~/.gemini directory. Sign In runs `agy login --no-browser` when supported and opens the interactive CLI on older versions. |
+
+The Antigravity account check runs `agy login --status` in the same isolated
+environment as sign-in. If the CLI confirms it lacks that option, SwarmHub
+checks the managed account's unified and legacy token files. A failed probe
+leaves status unavailable. The next check retries after an unavailable or
+signed-out result.
 
 Antigravity CLI uses a fixed path inside ~/.gemini even when
 ANTIGRAVITY_APP_DATA_DIR is set. Each account keeps its own private

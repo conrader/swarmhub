@@ -678,10 +678,19 @@ fn managed_agy_status_never_reads_the_host_token() {
     fs::write(host.join(token), "stock").unwrap();
     fs::create_dir_all(account.join(".gemini/antigravity-cli")).unwrap();
     fs::write(account.join(".swarmhub-antigravity"), "").unwrap();
+    for path in [&account, &account.join(".gemini")] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let agy = dir.path().join("agy");
+    fs::write(&agy, "#!/bin/sh\necho 'Usage: agy login'\n").unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
     let status = || {
+        // Simulate the already-mounted Linux child without requiring namespaces in CI.
+        let home = if cfg!(target_os = "macos") { &host } else { &account };
         let out = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
             .env_clear()
-            .env("HOME", &host)
+            .env("HOME", home)
+            .env("SWARMHUB_ANTIGRAVITY_BIN", &agy)
             .env("SWARMHUB_AGY_ROOT", &account)
             .arg("antigravity-account")
             .output()
@@ -691,10 +700,21 @@ fn managed_agy_status_never_reads_the_host_token() {
     };
     assert_eq!(status(), "signed_out");
     std::os::unix::fs::symlink(host.join(token), account.join(token)).unwrap();
-    assert_eq!(status(), "signed_out");
+    assert_eq!(status(), "unreported");
     fs::remove_file(account.join(token)).unwrap();
     fs::write(account.join(token), "managed").unwrap();
     assert_eq!(status(), "signed_in");
+    fs::write(&agy, r#"#!/bin/sh
+[ "$HOME" = "$SWARMHUB_AGY_ROOT" ] || exit 2
+case "$*" in
+    "help login") echo --status ;;
+    "login --status") exit 1 ;;
+    *) exit 2 ;;
+esac
+"#).unwrap();
+    assert_eq!(status(), "signed_out");
+    fs::write(&agy, "#!/bin/sh\nexit 2\n").unwrap();
+    assert_eq!(status(), "unreported");
 }
 
 #[cfg(target_os = "macos")]

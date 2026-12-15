@@ -190,7 +190,16 @@ async fn opencode_status() -> Option<Account> {
 async fn antigravity_status(home: Option<&std::path::Path>) -> Account {
     match crate::antigravity_agent::supports_login_flag(home, "--status").await {
         None => return Account::default(),
-        Some(false) => return Account::antigravity(home),
+        Some(false) => {
+            if let Some(root) = std::env::var_os("SWARMHUB_AGY_ROOT") {
+                return if crate::ai_accounts::agy_signed_in(std::path::Path::new(&root)) {
+                    Account::signed_in(None)
+                } else {
+                    Account::signed_out()
+                };
+            }
+            return Account::antigravity(home);
+        }
         Some(true) => {}
     }
     // The CLI knows which session is active. Discard all account details.
