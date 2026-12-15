@@ -1964,7 +1964,9 @@ async fn browser_cli(args: Vec<String>, json: bool) -> Result<(), Failed> {
     };
     let folders = search_folders(&places.home);
     let mut say = |line: &str| if json { eprintln!("{line}") } else { println!("{line}") };
-    let result = browser(&places, &folders, crate::browser_box::IMAGE, &args, &mut say).await;
+    let result = browser(
+        &places, &folders, crate::browser_box::IMAGE, &args, crate::browser_box::host_addresses, &mut say,
+    ).await;
     print(json, result)
 }
 
@@ -1974,6 +1976,7 @@ async fn browser(
     folders: &[PathBuf],
     image: &str,
     args: &[String],
+    host_addresses: fn() -> Vec<String>,
     say: &mut (dyn FnMut(&str) + Send),
 ) -> Result<Value, Stop> {
     let mut words = args.iter().filter(|a| a.as_str() != "--json");
@@ -1983,7 +1986,7 @@ async fn browser(
         if words.next().is_some() {
             return Err(Stop::failed(BROWSER_USAGE));
         }
-        return crate::browser_box::set_lan(&places.data, folders, list).await.map_err(Stop::failed);
+        return crate::browser_box::set_lan(&places.data, folders, list, host_addresses).await.map_err(Stop::failed);
     }
     use crate::browser_box::{RootfulApproval, runtime::DockerTarget};
     let mut allow_rootful = false;
@@ -2328,10 +2331,18 @@ mod tests {
 
     async fn browser_run(root: &Path, folders: &[PathBuf], image: &str, args: &[&str]) -> Result<Value, Stop> {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        browser(&places(root), folders, image, &args, &mut |_| {}).await
+        browser(&places(root), folders, image, &args, || vec!["192.168.0.42".into()], &mut |_| {}).await
     }
 
     const PUBLISHED: &str = "registry.example/swarmhub-browser@sha256:abc";
+
+    #[tokio::test]
+    async fn browser_lan_cli_rejects_a_locally_assigned_ip() {
+        let root = tempfile::tempdir().unwrap();
+        let err = browser_run(root.path(), &[], PUBLISHED, &["set-lan", "192.168.0.42:80"]).await.unwrap_err();
+        assert_eq!(err.message, "Browser Box cannot access this server's addresses.");
+        assert!(crate::browser_box::settings(&places(root.path()).data).allow_lan_endpoints.is_empty());
+    }
 
     #[tokio::test]
     async fn browser_lan_cli_replaces_only_while_disabled_and_reports_saved_list() {

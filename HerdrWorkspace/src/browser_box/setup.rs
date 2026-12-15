@@ -328,12 +328,17 @@ pub(crate) async fn enable_selected(
 
 /// Local workspace administrator only. Ensure a failed disable did not leave
 /// a door running with the previous permissions before recording a replacement.
-pub(crate) async fn set_lan(data: &Path, folders: &[PathBuf], list: &str) -> Result<Value, String> {
+pub(crate) async fn set_lan(
+    data: &Path,
+    folders: &[PathBuf],
+    list: &str,
+    host_addresses: fn() -> Vec<String>,
+) -> Result<Value, String> {
     let _setup = lifecycle_guard(data, true).await?;
     if read_settings(data).map_err(|why| why.to_string())?.enabled {
         return Err("Disable Browser Box before changing LAN access.".into());
     }
-    super::validate_lan(list, &super::deny_list(&super::host_addresses()))?;
+    super::validate_lan(list, &super::deny_list(&host_addresses()))?;
     stop_all_locked(data, folders).await?;
     update_settings(data, |set| {
         set.allow_lan_endpoints = list.to_owned();
