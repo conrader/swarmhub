@@ -1,3 +1,17 @@
+-- Installed in history::migrate's metadata transaction. No layout bump or
+-- triggers on legacy tables. A rollback can keep writing the old journal.
+CREATE TABLE IF NOT EXISTS session_launches (
+    workspace_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    backend TEXT NOT NULL,
+    launch_key TEXT NOT NULL CHECK (launch_key <> ''),
+    address TEXT NOT NULL,
+    provider_session TEXT,
+    PRIMARY KEY (workspace_id, session_id, created_ms),
+    UNIQUE (workspace_id, launch_key)
+);
+
 -- Stable logical membership across attempts. No cascading deletion of evidence
 -- on journal/outbox cleanup. Position zero is the carrier (or a direct task).
 CREATE TABLE IF NOT EXISTS dispatch_sections (
@@ -34,8 +48,8 @@ CREATE TABLE IF NOT EXISTS dispatch_attempts (
     PRIMARY KEY(logical_delivery, attempt)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS dispatch_active ON dispatch_attempts(logical_delivery)
-    WHERE phase IN ('queued','reserved','submitting','accepted','uncertain');
-CREATE UNIQUE INDEX IF NOT EXISTS dispatch_request ON dispatch_attempts(launch_key,client_request_id)
+    WHERE phase <> 'not_sent';
+CREATE UNIQUE INDEX IF NOT EXISTS dispatch_request ON dispatch_attempts(client_request_id)
     WHERE attempt=1 AND client_request_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS dispatch_turn ON dispatch_attempts(launch_key,provider_session,provider_turn)
     WHERE provider_turn IS NOT NULL;

@@ -79,6 +79,12 @@ pub(crate) fn sections(db: &Connection, logical: &str) -> rusqlite::Result<Vec<S
     .collect()
 }
 
+pub(crate) fn phase_counts(db: &Connection) -> rusqlite::Result<Vec<(String, i64)>> {
+    db.prepare("SELECT phase,count(*) FROM dispatch_attempts GROUP BY phase ORDER BY phase")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Admission {
     Created,
@@ -99,13 +105,15 @@ pub(crate) fn enqueue(
     let id = tx
         .query_row(
             "SELECT logical_delivery FROM dispatch_attempts WHERE attempt=1 AND
-        (logical_delivery=?1 OR (launch_key=?2 AND client_request_id=?3))
-        ORDER BY logical_delivery=?1 DESC LIMIT 1",
-            params![req.logical, req.launch, req.client_id],
+        (logical_delivery=?1 OR client_request_id=?2)",
+            params![req.logical, req.client_id],
             |r| r.get::<_, String>(0),
         )
         .optional()?;
     if let Some(id) = id {
+        if id != req.logical {
+            return Ok(Admission::Conflict);
+        }
         let same: bool = tx.query_row(
             "SELECT payload_digest=?2 AND launch_key=?3 AND client_request_id IS ?4
             AND address=?5 AND created_ms=?6 AND backend=?7 AND provider_session=?8
@@ -239,9 +247,9 @@ pub(crate) fn advance(
                 launch_key,backend,address,created_ms,writer_epoch,payload_digest,provider_session,phase,queued_ms,updated_ms,deadline_ms)
                 SELECT logical_delivery,attempt+1,task,outbox,client_request_id,launch_key,backend,address,created_ms,
                     ?5,payload_digest,provider_session,'queued',?6,?6,deadline_ms FROM dispatch_attempts
-                WHERE logical_delivery=?1 AND attempt=?2 AND writer_epoch=?3 AND revision=?4 AND phase='not_sent'
+                WHERE logical_delivery=?1 AND attempt=?2 AND writer_epoch=?3 AND revision=?4 AND phase='not_sent' AND payload_digest=?7
                 AND NOT EXISTS(SELECT 1 FROM dispatch_attempts WHERE logical_delivery=?1 AND attempt>?2)",
-                params![r.logical,r.attempt,r.epoch,r.revision,new,now])?==1);
+                params![r.logical,r.attempt,r.epoch,r.revision,new,now,r.digest])?==1);
         }
         ("submitting" | "accepted" | "uncertain" | "unconfirmed", Evidence(e)) => {
             if e.logical != r.logical
@@ -286,10 +294,10 @@ pub(crate) fn advance(
     if sp.execute("UPDATE dispatch_attempts SET phase=?6,reason=?7,updated_ms=?8,revision=revision+1,
         writer_epoch=?9,provider_turn=COALESCE(?10,provider_turn),evidence_cursor=evidence_cursor+(?10 IS NOT NULL)
         WHERE logical_delivery=?1 AND attempt=?2 AND writer_epoch=?3 AND revision=?4 AND phase=?5
-        AND launch_key=?11 AND provider_session=?12 AND provider_turn IS ?13 AND evidence_cursor=?14
+        AND launch_key=?11 AND provider_session=?12 AND provider_turn IS ?13 AND evidence_cursor=?14 AND payload_digest=?15
         AND NOT EXISTS(SELECT 1 FROM dispatch_attempts WHERE logical_delivery=?1 AND attempt>?2)",
         params![r.logical, r.attempt, r.epoch, r.revision, r.phase, phase, reason, updated, epoch,
-            turn, r.launch, r.session, r.turn, r.cursor],
+            turn, r.launch, r.session, r.turn, r.cursor, r.digest],
     )? == 0 {
         return Ok(false);
     }

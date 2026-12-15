@@ -2,8 +2,9 @@
 use super::*;
 use crate::{
     core::{FileLines, LaunchEnv, LaunchSource, Output, Program, Ran, StagedFile, Written},
+    history,
     machines::transport::ProjectTransport,
-    sessions::SessionBackend,
+    sessions::{Launch, SessionBackend},
 };
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap};
@@ -385,12 +386,17 @@ fn client_replay_conflict_and_atomic_rider_membership() {
         .unwrap();
     let mut tx = db.transaction().unwrap();
     let mut req = request();
-    req.logical = "second";
     assert_eq!(
         enqueue(&mut tx, &req, 1).unwrap(),
         Admission::Existing("first".into())
     );
     req.payload = b"different";
+    assert_eq!(enqueue(&mut tx, &req, 1).unwrap(), Admission::Conflict);
+    req.payload = request().payload;
+    req.client_id = None;
+    assert_eq!(enqueue(&mut tx, &req, 1).unwrap(), Admission::Conflict);
+    req.logical = "second";
+    req.client_id = Some("client");
     assert_eq!(enqueue(&mut tx, &req, 1).unwrap(), Admission::Conflict);
     req.client_id = None;
     req.sections = &[
@@ -407,6 +413,58 @@ fn client_replay_conflict_and_atomic_rider_membership() {
     assert!(latest(&tx, "second").unwrap().is_none());
     assert!(sections(&tx, "second").unwrap().is_empty());
     assert_eq!(sections(&tx, "first").unwrap(), request().sections);
+}
+
+#[test]
+fn crossed_identifiers_cannot_replay_or_reassign_a_request() {
+    let mut db = queued();
+    let mut tx = db.transaction().unwrap();
+    let mut second = Request {
+        logical: "second",
+        client_id: Some("other"),
+        sections: &[Section {
+            task: 3,
+            outbox: None,
+        }],
+        ..request()
+    };
+    assert_eq!(enqueue(&mut tx, &second, 0).unwrap(), Admission::Created);
+    second.client_id = Some("client");
+    assert_eq!(enqueue(&mut tx, &second, 1).unwrap(), Admission::Conflict);
+    second.logical = "third";
+    second.launch = "other-launch";
+    second.payload = b"changed";
+    assert_eq!(enqueue(&mut tx, &second, 1).unwrap(), Admission::Conflict);
+    assert!(latest(&tx, "third").unwrap().is_none());
+}
+
+#[test]
+fn active_and_closed_claims_block_fallback_even_at_the_schema_boundary() {
+    let mut db = queued();
+    let fallback = |db: &Connection| {
+        let err = db
+            .execute(
+                "INSERT INTO dispatch_attempts(logical_delivery,attempt,task,outbox,launch_key,
+                backend,address,created_ms,writer_epoch,payload_digest,provider_session,
+                phase,queued_ms,updated_ms,deadline_ms)
+             SELECT logical_delivery,2,task,outbox,launch_key,'fallback',address,created_ms,
+                writer_epoch,payload_digest,provider_session,'queued',0,0,deadline_ms
+             FROM dispatch_attempts WHERE attempt=1",
+                [],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+    };
+    fallback(&db);
+    step(&mut db, Change::Reserve, 1);
+    step(&mut db, Change::Intent, 2);
+    step(&mut db, Change::Lost, 3);
+    fallback(&db);
+    step(&mut db, Change::Cutoff, 10000);
+    fallback(&db);
 }
 
 #[test]
@@ -751,4 +809,105 @@ fn shadow_does_not_infer_consumption_from_ambiguous_results() {
             "reconcile"
         );
     }
+}
+
+#[test]
+fn legacy_layout_reopens_with_both_writers_and_no_journal_projection() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("db");
+    let mut db = Connection::open(&path).unwrap();
+    for sql in history::migrations() {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch(
+        "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+         VALUES(1,'launch','core','t1',1,'bot','task','sent','first',1)",
+    )
+    .unwrap();
+    let schema = |db: &Connection| {
+        db.query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='journal'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let original = schema(&db);
+    history::migrate(&db, None).unwrap();
+    assert!(attempts::phase_counts(&db).unwrap().is_empty());
+    let direct = Request {
+        sections: &[Section {
+            task: 1,
+            outbox: None,
+        }],
+        ..request()
+    };
+    let mut tx = db.transaction().unwrap();
+    assert_eq!(enqueue(&mut tx, &direct, 0).unwrap(), Admission::Created);
+    tx.commit().unwrap();
+    step(&mut db, Change::Reserve, 1);
+    step(&mut db, Change::Intent, 2);
+    drop(db);
+    let mut db = Connection::open(path).unwrap();
+    history::migrate(&db, None).unwrap();
+    assert_eq!(schema(&db), original);
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0))
+            .unwrap(),
+        history::latest_version()
+    );
+    assert_eq!(sections(&db, "first").unwrap(), direct.sections);
+    assert_eq!(read(&db).phase, "submitting");
+    step(&mut db, Change::Lost, 3);
+    assert_eq!(
+        db.query_row("SELECT state FROM journal WHERE id=1", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "sent"
+    );
+    assert_eq!(
+        db.execute("UPDATE journal SET text='legacy' WHERE id=1", [])
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        attempts::phase_counts(&db).unwrap(),
+        vec![("uncertain".into(), 1)]
+    );
+}
+
+#[test]
+fn launch_identity_never_falls_back_from_a_new_namespace() {
+    let db = database();
+    let legacy = Launch::resolve(&db, "w", "t1", 5).unwrap().unwrap();
+    assert_eq!(legacy.session_id().as_deref(), Some("t1"));
+    assert_eq!(legacy.launch_key, None);
+    let mut core = Launch {
+        launch_key: Some("old".into()),
+        ..legacy
+    };
+    assert!(core.record(&db, "w").unwrap());
+    core.provider_session = Some("session".into());
+    assert!(core.record(&db, "w").unwrap());
+    let replacement = Launch {
+        provider_session: Some("other-session".into()),
+        ..core.clone()
+    };
+    assert!(!replacement.record(&db, "w").unwrap());
+    assert_eq!(Launch::resolve(&db, "w", "t1", 5).unwrap(), Some(core));
+    let mut other = Launch {
+        backend: "core".into(),
+        launch_key: Some("new".into()),
+        address: "t1".into(),
+        created_ms: 5,
+        provider_session: None,
+    };
+    assert!(!other.record(&db, "w").unwrap());
+    other.backend = "holder".into();
+    assert!(other.record(&db, "w").unwrap());
+    let id = other.session_id().unwrap();
+    assert_eq!(id, "holder:new");
+    assert!(Launch::resolve(&db, "w", &id, 6).unwrap().is_none());
+    assert!(Launch::resolve(&db, "other", &id, 5).unwrap().is_none());
+    assert_eq!(Launch::resolve(&db, "w", &id, 5).unwrap(), Some(other));
 }
