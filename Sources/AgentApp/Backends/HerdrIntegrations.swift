@@ -142,6 +142,13 @@ struct IntegrationDraftDecisions {
 
 struct IntegrationListing: Sendable {
     let ready: Bool
+    var oauthMode: String?
+
+    static func googleReady(mode: String?, legacy: Bool) -> Bool {
+        guard let mode else { return legacy }
+        return mode == "custom" || mode == "broker"
+    }
+
     var vaultReady = true
     var redirectURI: String?
     var bots: [String] = []
@@ -159,7 +166,8 @@ extension HerdrClient {
         switch provider {
         case .gmail:
             let listing = try await gmailAccounts()
-            return IntegrationListing(ready: listing.oauthConfigured, vaultReady: listing.vaultConfigured,
+            return IntegrationListing(ready: IntegrationListing.googleReady(mode: listing.oauthMode, legacy: listing.oauthConfigured),
+                                      oauthMode: listing.oauthMode, vaultReady: listing.vaultConfigured,
                                       redirectURI: listing.redirectUri, accounts: listing.accounts.map { account in
                 IntegrationAccount(id: account.id, name: account.email, enabled: account.enabled,
                                    updatedMs: account.updatedMs, elevatedAccess: false,
@@ -169,7 +177,8 @@ extension HerdrClient {
             })
         case .drive:
             let listing = try await gdriveAccounts()
-            return IntegrationListing(ready: listing.oauthConfigured, vaultReady: listing.vaultConfigured,
+            return IntegrationListing(ready: IntegrationListing.googleReady(mode: listing.oauthMode, legacy: listing.oauthConfigured),
+                                      oauthMode: listing.oauthMode, vaultReady: listing.vaultConfigured,
                                       redirectURI: listing.redirectUri, bots: listing.bots.map(\.name),
                                       accounts: listing.accounts.map { account in
                 IntegrationAccount(id: account.id, name: account.email, enabled: account.enabled,
@@ -179,7 +188,8 @@ extension HerdrClient {
             })
         case .calendar:
             let listing = try await gcalAccounts()
-            return IntegrationListing(ready: listing.oauthConfigured, vaultReady: listing.vaultConfigured,
+            return IntegrationListing(ready: IntegrationListing.googleReady(mode: listing.oauthMode, legacy: listing.oauthConfigured),
+                                      oauthMode: listing.oauthMode, vaultReady: listing.vaultConfigured,
                                       redirectURI: listing.redirectUri, bots: listing.bots.map(\.name),
                                       accounts: listing.accounts.map { account in
                 IntegrationAccount(id: account.id, name: account.email, enabled: account.enabled,

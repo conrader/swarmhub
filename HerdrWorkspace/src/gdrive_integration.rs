@@ -117,6 +117,7 @@ struct BotSummary {
 #[derive(Debug, Clone, Serialize)]
 struct AccountsResponse {
     oauth_configured: bool,
+    oauth_mode: &'static str,
     vault_configured: bool,
     redirect_uri: String,
     bots: Vec<BotSummary>,
@@ -266,7 +267,7 @@ pub(crate) fn routes() -> Router<Workspace> {
 }
 
 async fn list_accounts(State(w): State<Workspace>) -> Result<impl IntoResponse, ApiError> {
-    let oauth_configured = resolve_credentials(&w.history, w.vault.as_ref())?.is_some();
+    let creds = resolve_credentials(&w.history, w.vault.as_ref())?;
     let db = w.history.db()?;
     let rows = load_all_accounts(&db)?;
     let mut accounts = Vec::with_capacity(rows.len());
@@ -282,7 +283,8 @@ async fn list_accounts(State(w): State<Workspace>) -> Result<impl IntoResponse, 
         })
         .collect();
     Ok(Json(AccountsResponse {
-        oauth_configured,
+        oauth_configured: creds.is_some(),
+        oauth_mode: crate::google_oauth_broker::mode(creds.as_ref()),
         vault_configured: w.vault.is_some(),
         redirect_uri: redirect_uri_for_port(w.port),
         bots,
@@ -694,16 +696,8 @@ impl DriveApiClient {
             }
         }
 
-        let form = [
-            ("client_id", creds.client_id.as_str()),
-            ("client_secret", creds.client_secret.as_str()),
-            ("refresh_token", stored.refresh_token.as_str()),
-            ("grant_type", "refresh_token"),
-        ];
-        let resp = self
-            .client
-            .post(self.token_url.clone())
-            .form(&form)
+        let resp = creds.refresh(&self.client, self.token_url.as_str(),
+            &stored.broker_origin, &stored.refresh_token)?
             .send()
             .await
             .map_err(|_| "Could not reach Google OAuth token endpoint.".to_owned())?;
@@ -741,6 +735,7 @@ impl DriveApiClient {
         }
         let rotated = rotation.is_some();
         let mut next_payload = VaultTokenPayload {
+            broker_origin: stored.broker_origin,
             refresh_token: rotation.unwrap_or(stored.refresh_token),
             access_token: consent.is_ok().then(|| refreshed.access_token.clone()),
             expires_at_ms: Some(now() + (ttl_secs as i64) * 1000),
@@ -2012,6 +2007,7 @@ mod tests {
             history,
             &token_key,
             &VaultTokenPayload {
+                broker_origin: None,
                 refresh_token: format!("1//refresh-{id}"),
                 access_token: None,
                 expires_at_ms: None,
@@ -2287,7 +2283,8 @@ mod tests {
         });
 
         let api = DriveApiClient::for_test(&format!("http://{addr}"));
-        let creds = OAuthClientCredentials {
+        let creds = OAuthClientCredentials::Custom {
+            source: "vault",
             client_id: "cid".into(),
             client_secret: "csecret".into(),
         };
@@ -2951,4 +2948,26 @@ mod tests {
 
         server.abort();
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn google_oauth_broker_gdrive_exchange_and_refresh() {
+    use crate::google_oauth_broker::{Credentials, fixture::*};
+    let temp = tempfile::tempdir().unwrap();
+    let history = History::open_at(&temp.path().join("workspace")).unwrap();
+    let vault = Vault::fixture();
+    let base = mock(gdrive_oauth::oauth_scope_string(true).into()).await;
+    let creds = Credentials::Broker(base.clone());
+    let store = gdrive_oauth::FlowStore::default();
+    let url = store.begin(&creds, REDIRECT.into(), "Drive".into(), true, None).unwrap();
+    let (state, code) = params(&base, url);
+    let flow = store.take(&state).unwrap().unwrap();
+    let api = DriveApiClient::for_test(&base);
+    let profile = Url::parse(&format!("{base}/profile")).unwrap();
+    let (id, _) = gdrive_oauth::complete_exchange(
+        &history, &vault, &creds, flow, &code, &api.client, &api.token_url, &profile,
+    ).await.unwrap();
+    let account = load_account(&history.db().unwrap(), &id).unwrap().unwrap();
+    assert_eq!(api.obtain_access_token(&history, &vault, &creds, &account, true).await.unwrap(), "fresh");
 }

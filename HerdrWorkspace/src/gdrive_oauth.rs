@@ -27,9 +27,6 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
-    fs::OpenOptions,
-    io::Read,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -52,14 +49,12 @@ pub(crate) const VAULT_CLIENT_SECRET: &str = "google_oauth_client_secret";
 const FLOW_TTL: Duration = Duration::from_secs(600);
 const MAX_PENDING_FLOWS: usize = 32;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OAuthClientCredentials {
-    pub(crate) client_id: String,
-    pub(crate) client_secret: String,
-}
+pub(crate) use crate::google_oauth_broker::Credentials as OAuthClientCredentials;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct VaultTokenPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_origin: Option<String>,
     pub(crate) refresh_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) access_token: Option<String>,
@@ -69,6 +64,7 @@ pub(crate) struct VaultTokenPayload {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingFlow {
+    broker_origin: Option<String>,
     pub(crate) state: String,
     pub(crate) verifier: String,
     pub(crate) label: String,
@@ -135,7 +131,8 @@ pub(crate) fn parse_oauth_client_json(raw: &str) -> Option<OAuthClientCredential
     let id = obj.get("client_id")?.as_str()?.trim().to_owned();
     let secret = obj.get("client_secret")?.as_str()?.trim().to_owned();
     if valid_credential(&id) && valid_credential(&secret) {
-        Some(OAuthClientCredentials {
+        Some(OAuthClientCredentials::Custom {
+            source: "vault",
             client_id: id,
             client_secret: secret,
         })
@@ -150,27 +147,10 @@ pub(crate) fn resolve_credentials(
     history: &History,
     vault: Option<&Vault>,
 ) -> Result<Option<OAuthClientCredentials>, ApiError> {
-    for (id_env, secret_env) in [
-        ("SWARMHUB_GOOGLE_OAUTH_CLIENT_ID", "SWARMHUB_GOOGLE_OAUTH_CLIENT_SECRET"),
-        ("SWARMHUB_GDRIVE_CLIENT_ID", "SWARMHUB_GDRIVE_CLIENT_SECRET"),
-    ] {
-        if let (Ok(id), Ok(secret)) = (env::var(id_env), env::var(secret_env)) {
-            let id = id.trim().to_owned();
-            let secret = secret.trim().to_owned();
-            if valid_credential(&id) && valid_credential(&secret) {
-                return Ok(Some(OAuthClientCredentials {
-                    client_id: id,
-                    client_secret: secret,
-                }));
-            }
-        }
-    }
-
     if let Some(vault) = vault {
         if let Some(raw) = vault.lookup(history, VAULT_OAUTH_CLIENT_JSON)? {
-            if let Some(creds) = parse_oauth_client_json(&raw) {
-                return Ok(Some(creds));
-            }
+            return parse_oauth_client_json(&raw).map(Some)
+                .ok_or_else(|| Failure::Input("Invalid Google OAuth client in Vault.").into());
         }
         for (id_key, secret_key) in [
             (VAULT_CLIENT_ID, VAULT_CLIENT_SECRET),
@@ -183,7 +163,8 @@ pub(crate) fn resolve_credentials(
                 let id = id.trim().to_owned();
                 let secret = secret.trim().to_owned();
                 if valid_credential(&id) && valid_credential(&secret) {
-                    return Ok(Some(OAuthClientCredentials {
+                    return Ok(Some(OAuthClientCredentials::Custom {
+                        source: "vault",
                         client_id: id,
                         client_secret: secret,
                     }));
@@ -192,34 +173,32 @@ pub(crate) fn resolve_credentials(
         }
     }
 
-    if let Some(path) = env::var_os("SWARMHUB_DRIVE_CREDENTIALS_FILE") {
-        if let Ok(file) = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
-            if let Ok(meta) = file.metadata() {
-                if meta.is_file() && meta.permissions().mode() & 0o077 == 0 {
-                    let mut data = Vec::new();
-                    if file.take(16_385).read_to_end(&mut data).is_ok() && data.len() <= 16_384 {
-                        if let Ok(raw) = std::str::from_utf8(&data) {
-                            if let Some(creds) = parse_oauth_client_json(raw) {
-                                return Ok(Some(creds));
-                            }
-                        }
-                    }
-                }
+    for (id_env, secret_env) in [
+        ("SWARMHUB_GOOGLE_OAUTH_CLIENT_ID", "SWARMHUB_GOOGLE_OAUTH_CLIENT_SECRET"),
+        ("SWARMHUB_GDRIVE_CLIENT_ID", "SWARMHUB_GDRIVE_CLIENT_SECRET"),
+    ] {
+        if let (Ok(id), Ok(secret)) = (env::var(id_env), env::var(secret_env)) {
+            let id = id.trim().to_owned();
+            let secret = secret.trim().to_owned();
+            if valid_credential(&id) && valid_credential(&secret) {
+                return Ok(Some(OAuthClientCredentials::Custom {
+                    source: "env",
+                    client_id: id,
+                    client_secret: secret,
+                }));
             }
         }
     }
 
-    Ok(None)
+    crate::gmail_oauth::load_credentials_file(&[
+        "SWARMHUB_GDRIVE_CREDENTIALS_FILE", "SWARMHUB_DRIVE_CREDENTIALS_FILE", "SWARMHUB_GOOGLE_CREDENTIALS_FILE",
+    ])
 }
 
 impl FlowStore {
     pub(crate) fn begin(
         &self,
-        client_id: &str,
+        creds: &OAuthClientCredentials,
         redirect_uri: String,
         label: String,
         write: bool,
@@ -234,17 +213,7 @@ impl FlowStore {
         let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
         let challenge = URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()).as_ref());
 
-        let mut url = Url::parse(AUTH_URL).expect("fixed Google OAuth URL");
-        url.query_pairs_mut()
-            .append_pair("client_id", client_id)
-            .append_pair("redirect_uri", &redirect_uri)
-            .append_pair("response_type", "code")
-            .append_pair("access_type", "offline")
-            .append_pair("prompt", "consent")
-            .append_pair("state", &state)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("scope", oauth_scope_string(write));
+        let url = creds.authorize(AUTH_URL, &redirect_uri, &state, &challenge, oauth_scope_string(write))?;
 
         let mut pending = self.pending.lock().map_err(|_| StoreError)?;
         let now_instant = Instant::now();
@@ -253,6 +222,7 @@ impl FlowStore {
             pending.remove(0);
         }
         pending.push(PendingFlow {
+            broker_origin: creds.origin(),
             state,
             verifier,
             label,
@@ -283,6 +253,7 @@ pub(crate) fn parse_vault_token(raw: &str) -> Option<VaultTokenPayload> {
     }
     if valid_credential(raw) {
         return Some(VaultTokenPayload {
+            broker_origin: None,
             refresh_token: raw.to_owned(),
             access_token: None,
             expires_at_ms: None,
@@ -373,17 +344,8 @@ pub(crate) async fn complete_exchange(
     if !valid_credential(code) {
         return Err("Google returned an invalid authorization code.".into());
     }
-    let form = [
-        ("client_id", creds.client_id.as_str()),
-        ("client_secret", creds.client_secret.as_str()),
-        ("redirect_uri", flow.redirect_uri.as_str()),
-        ("code_verifier", flow.verifier.as_str()),
-        ("code", code),
-        ("grant_type", "authorization_code"),
-    ];
-    let resp = client
-        .post(token_url.clone())
-        .form(&form)
+    let resp = creds.exchange(client, token_url.as_str(), &flow.broker_origin,
+        &flow.redirect_uri, code, &flow.verifier)?
         .send()
         .await
         .map_err(|_| "Could not reach Google OAuth token endpoint.".to_owned())?;
@@ -464,6 +426,7 @@ pub(crate) async fn complete_exchange(
         Some(rt) => rt,
         None if is_existing => load_vault_token(vault, history, &token_key)
             .map_err(|_| "Could not read existing Google Drive token from Vault.".to_owned())?
+            .filter(|b| b.broker_origin == creds.origin())
             .map(|existing_tok| existing_tok.refresh_token)
             .ok_or_else(|| {
                 "Google did not return a refresh token. Revoke app access in your Google Account and reconnect."
@@ -478,6 +441,7 @@ pub(crate) async fn complete_exchange(
     };
 
     let payload = VaultTokenPayload {
+        broker_origin: creds.origin(),
         refresh_token,
         access_token: Some(token.access_token),
         expires_at_ms,
@@ -624,7 +588,7 @@ async fn oauth_start(
 
     let redirect_uri = redirect_uri_for_port(w.port);
     let url = global_flows().begin(
-        &creds.client_id,
+        &creds,
         redirect_uri.clone(),
         label,
         write,
@@ -756,7 +720,7 @@ mod tests {
         // Readonly flow
         let ro_url = store
             .begin(
-                "client-123",
+                &OAuthClientCredentials::fixture("client-123"),
                 "http://127.0.0.1:8787/api/integrations/google/oauth/callback".into(),
                 "Work".into(),
                 false,
@@ -793,7 +757,7 @@ mod tests {
         // Write flow + expiry
         let rw_url = store
             .begin(
-                "client-123",
+                &OAuthClientCredentials::fixture("client-123"),
                 "http://127.0.0.1:8787/api/integrations/google/oauth/callback".into(),
                 "".into(),
                 true,
@@ -857,7 +821,7 @@ mod tests {
         let store = FlowStore::default();
         let url = store
             .begin(
-                "cid",
+                &OAuthClientCredentials::fixture("cid"),
                 "http://127.0.0.1:8787/api/integrations/google/oauth/callback".into(),
                 "Work Drive".into(),
                 true,
@@ -871,7 +835,8 @@ mod tests {
             .1
             .into_owned();
         let flow = store.take(&state).unwrap().unwrap();
-        let creds = OAuthClientCredentials {
+        let creds = OAuthClientCredentials::Custom {
+            source: "vault",
             client_id: "cid".into(),
             client_secret: "csecret".into(),
         };
@@ -988,8 +953,8 @@ mod tests {
             .put_connector(&history, "gdrive_oauth_client_secret", "fallback-secret".into())
             .unwrap();
         let creds = resolve_credentials(&history, Some(&vault)).unwrap().unwrap();
-        assert_eq!(creds.client_id, "fallback-id");
-        assert_eq!(creds.client_secret, "fallback-secret");
+        assert_eq!(creds.id(), "fallback-id");
+        assert_eq!(creds.secret(), "fallback-secret");
 
         // Shared "google oauth client" takes precedence (installed format).
         vault
@@ -1000,8 +965,8 @@ mod tests {
             )
             .unwrap();
         let creds = resolve_credentials(&history, Some(&vault)).unwrap().unwrap();
-        assert_eq!(creds.client_id, "installed-id");
-        assert_eq!(creds.client_secret, "installed-secret");
+        assert_eq!(creds.id(), "installed-id");
+        assert_eq!(creds.secret(), "installed-secret");
 
         // Also supports web format and flat format.
         vault
@@ -1012,8 +977,8 @@ mod tests {
             )
             .unwrap();
         let creds = resolve_credentials(&history, Some(&vault)).unwrap().unwrap();
-        assert_eq!(creds.client_id, "web-id");
-        assert_eq!(creds.client_secret, "web-secret");
+        assert_eq!(creds.id(), "web-id");
+        assert_eq!(creds.secret(), "web-secret");
 
         vault
             .put_connector(
@@ -1023,7 +988,7 @@ mod tests {
             )
             .unwrap();
         let creds = resolve_credentials(&history, Some(&vault)).unwrap().unwrap();
-        assert_eq!(creds.client_id, "flat-id");
-        assert_eq!(creds.client_secret, "flat-secret");
+        assert_eq!(creds.id(), "flat-id");
+        assert_eq!(creds.secret(), "flat-secret");
     }
 }

@@ -1852,14 +1852,12 @@ pub(crate) fn routes() -> Router<Workspace> {
 
 async fn list_accounts_route(State(w): State<Workspace>) -> Result<impl IntoResponse, ApiError> {
     let vault_configured = w.vault.is_some();
-    let oauth_configured = gmail_oauth::load_client_config(&w.history, w.vault.as_ref())
-        .ok()
-        .flatten()
-        .is_some();
+    let creds = gmail_oauth::load_client_config(&w.history, w.vault.as_ref()).ok().flatten();
     let db = w.history.db()?;
     let accounts = list_account_views(&db)?;
     Ok(Json(json!({
-        "oauth_configured": oauth_configured,
+        "oauth_configured": creds.is_some(),
+        "oauth_mode": crate::google_oauth_broker::mode(creds.as_ref()),
         "vault_configured": vault_configured,
         "oauth_vault_key": gmail_oauth::OAUTH_CLIENT_VAULT_KEY,
         "redirect_uri": format!("http://127.0.0.1:{}{}", w.port, gmail_oauth::CALLBACK_PATH),
@@ -2507,6 +2505,7 @@ mod tests {
             history,
             &token_key,
             &TokenBundle {
+                broker_origin: None,
                 refresh_token: format!("refresh-{id}"),
                 access_token: Some(format!("access-{id}")),
                 expires_at_ms: ts + 3_600_000,

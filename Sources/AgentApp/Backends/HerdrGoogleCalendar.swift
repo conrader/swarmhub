@@ -75,6 +75,7 @@ struct GcalAccount: Codable, Sendable, Equatable, Identifiable {
 
 struct GcalAccountsResponse: Codable, Sendable, Equatable {
     let oauthConfigured: Bool
+    let oauthMode: String?
     let oauthSource: String?
     let vaultConfigured: Bool
     let redirectUri: String

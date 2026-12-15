@@ -216,6 +216,10 @@ private struct IntegrationsHubContent: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(provider.name).font(.headline)
                     Text(provider.summary).font(.callout).foregroundStyle(.secondary)
+                    if let mode = listings[provider]?.oauthMode, mode == "custom" || mode == "broker" {
+                        Text(mode == "custom" ? "Custom Google OAuth" : "One-click with SwarmHub")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer(minLength: 0)
             }
