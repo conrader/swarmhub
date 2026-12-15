@@ -109,7 +109,8 @@ impl Launch {
              VALUES (?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(workspace_id,session_id,created_ms) DO UPDATE SET provider_session=?7
              WHERE backend=?4 AND launch_key=?5 AND address=?6
-               AND (provider_session IS NULL OR provider_session=?7)",
+               AND (provider_session IS NULL OR provider_session=?7)
+             ON CONFLICT(workspace_id,launch_key) DO NOTHING",
             params![
                 workspace,
                 id,

@@ -911,3 +911,69 @@ fn launch_identity_never_falls_back_from_a_new_namespace() {
     assert!(Launch::resolve(&db, "other", &id, 5).unwrap().is_none());
     assert_eq!(Launch::resolve(&db, "w", &id, 5).unwrap(), Some(other));
 }
+
+#[test]
+fn provider_turn_cannot_be_claimed_by_another_delivery() {
+    let mut db = queued();
+    let mut tx = db.transaction().unwrap();
+    let second = Request {
+        logical: "second",
+        client_id: None,
+        sections: &[Section {
+            task: 2,
+            outbox: Some(20),
+        }],
+        ..request()
+    };
+    assert_eq!(enqueue(&mut tx, &second, 0).unwrap(), Admission::Created);
+    for logical in ["first", "second"] {
+        let queued = latest(&tx, logical).unwrap().unwrap();
+        assert!(advance(&mut tx, &queued, Change::Reserve, 1).unwrap());
+        let reserved = latest(&tx, logical).unwrap().unwrap();
+        assert!(advance(&mut tx, &reserved, Change::Intent, 2).unwrap());
+    }
+    let digest = Sha256::digest(request().payload);
+    let first = read(&tx);
+    let acceptance = event(&digest, EvidenceKind::Acceptance);
+    assert!(advance(&mut tx, &first, Change::Evidence(acceptance), 3).unwrap());
+
+    let pending = latest(&tx, "second").unwrap().unwrap();
+    let claim = |turn| {
+        Change::Evidence(Evidence {
+            logical: "second",
+            event: "e2",
+            turn,
+            ..event(&digest, EvidenceKind::Acceptance)
+        })
+    };
+    assert!(!advance(&mut tx, &pending, claim("turn"), 4).unwrap());
+    assert!(advance(&mut tx, &pending, claim("other"), 5).unwrap());
+    tx.commit().unwrap();
+    assert_eq!(read(&db).turn.as_deref(), Some("turn"));
+    let accepted = latest(&db, "second").unwrap().unwrap();
+    assert_eq!(accepted.turn.as_deref(), Some("other"));
+    assert_eq!(accepted.cursor, 1);
+}
+
+#[test]
+fn sessions_reject_launch_key_reuse_across_identities() {
+    let db = database();
+    let original = Launch {
+        backend: "core".into(),
+        launch_key: Some("key".into()),
+        address: "t1".into(),
+        created_ms: 5,
+        provider_session: Some("session".into()),
+    };
+    assert!(original.record(&db, "w").unwrap());
+    for (address, created_ms) in [("t2", 5), ("t1", 6), ("t2", 6)] {
+        let replacement = Launch {
+            address: address.into(),
+            created_ms,
+            ..original.clone()
+        };
+        assert!(!replacement.record(&db, "w").unwrap());
+    }
+    assert!(original.record(&db, "w").unwrap());
+    assert_eq!(Launch::resolve(&db, "w", "t1", 5).unwrap(), Some(original));
+}

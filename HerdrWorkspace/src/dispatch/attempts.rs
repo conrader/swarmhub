@@ -295,6 +295,9 @@ pub(crate) fn advance(
         writer_epoch=?9,provider_turn=COALESCE(?10,provider_turn),evidence_cursor=evidence_cursor+(?10 IS NOT NULL)
         WHERE logical_delivery=?1 AND attempt=?2 AND writer_epoch=?3 AND revision=?4 AND phase=?5
         AND launch_key=?11 AND provider_session=?12 AND provider_turn IS ?13 AND evidence_cursor=?14 AND payload_digest=?15
+        AND (?10 IS NULL OR ?13 IS NOT NULL OR NOT EXISTS(
+            SELECT 1 FROM dispatch_attempts WHERE launch_key=?11 AND provider_session=?12 AND provider_turn=?10
+        ))
         AND NOT EXISTS(SELECT 1 FROM dispatch_attempts WHERE logical_delivery=?1 AND attempt>?2)",
         params![r.logical, r.attempt, r.epoch, r.revision, r.phase, phase, reason, updated, epoch,
             turn, r.launch, r.session, r.turn, r.cursor, r.digest],
