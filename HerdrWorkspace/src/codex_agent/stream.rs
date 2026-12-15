@@ -140,15 +140,15 @@ pub(crate) fn whole_reason(journal: &Path, key: &str) -> Option<String> {
     (!reason.is_empty()).then_some(reason)
 }
 
+fn prepare_folder(path: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    // Recursive creation leaves an existing directory's permissions unchanged.
+    crate::dispatch::structured::private_dir(path)
+}
+
 /// Leaves the reason where the workspace finds it, and in the log when there is one.
 pub(super) fn starts_whole(journal: &Path, key: &str, reason: &str) {
-    let folder = folder(journal);
-    if DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&folder)
-        .is_ok()
-    {
+    if prepare_folder(&folder(journal)).is_ok() {
         let _ = fs::OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -175,18 +175,24 @@ fn logged(text: &str) {
     }
 }
 
-fn secure_socket(socket: &Path) -> io::Result<()> {
+fn secure_socket(socket: &Path) -> io::Result<PathBuf> {
+    use crate::dispatch::structured;
     use std::os::unix::fs::PermissionsExt;
     let resolved = fs::canonicalize(socket)?;
-    crate::dispatch::structured::private_socket(&resolved)?;
-    fs::set_permissions(resolved, fs::Permissions::from_mode(0o600))
+    // bind(2) can leave a 0755 socket under umask 022. Only its private parent
+    // and ownership can be relied on until we tighten the socket itself.
+    structured::owned_socket(&resolved)?;
+    fs::set_permissions(&resolved, fs::Permissions::from_mode(0o600))?;
+    structured::private_socket(&resolved)?;
+    Ok(resolved)
 }
 
-/// Whether the app server takes connections at this path yet. Codex leaves a link there to the socket itself.
-fn listening(socket: &Path) -> bool {
-    fs::canonicalize(socket)
-        .and_then(std::os::unix::net::UnixStream::connect)
-        .is_ok()
+fn listening(socket: &Path) -> io::Result<bool> {
+    match secure_socket(socket) {
+        Ok(path) => Ok(std::os::unix::net::UnixStream::connect(path).is_ok()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Starts the app server and this follower for a session. Returns the address the terminal UI connects to,
@@ -216,12 +222,7 @@ fn start_with_wait(
         None
     };
     let folder = folder(journal);
-    if DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&folder)
-        .is_err()
-    {
+    if prepare_folder(&folder).is_err() {
         return fail("the workspace's data folder could not hold the app server's socket.");
     }
     let launcher = std::process::id();
@@ -251,15 +252,16 @@ fn start_with_wait(
     };
     // The terminal UI only needs the server to listen. The follower joins on its own, a moment later.
     let reason = loop {
-        if listening(&socket) {
-            if secure_socket(&socket).is_err() {
-                break "Codex's app server socket is not private.".to_owned();
+        match listening(&socket) {
+            Ok(true) => {
+                logged(&format!(
+                    "the app server listened after {} ms",
+                    begun.elapsed().as_millis()
+                ));
+                return Some(address(&socket));
             }
-            logged(&format!(
-                "the app server listened after {} ms",
-                begun.elapsed().as_millis()
-            ));
-            return Some(address(&socket));
+            Ok(false) => {}
+            Err(_) => break "Codex's app server socket is not private.".to_owned(),
         }
         if !matches!(follower.try_wait(), Ok(None)) {
             break "Codex's app server ended before it listened.".to_owned();
@@ -357,6 +359,7 @@ pub async fn run() -> Result<(), Failed> {
     if orphaned() || !socket.is_absolute() {
         return Err(USAGE.into());
     }
+    crate::dispatch::structured::private_dir(socket.parent().ok_or(USAGE)?)?;
     let _ = fs::remove_file(&socket);
     let mut command = super::executable();
     command
@@ -525,7 +528,9 @@ async fn connect(socket: &Path) -> Option<Connection> {
 async fn connect_with_settings(socket: &Path, experimental: bool) -> Option<Connection> {
     let hello = async {
         // Codex puts the socket itself under a short name and leaves a link at the path it was given.
-        let stream = UnixStream::connect(fs::canonicalize(socket)?).await?;
+        let resolved = fs::canonicalize(socket)?;
+        crate::dispatch::structured::private_socket(&resolved)?;
+        let stream = UnixStream::connect(resolved).await?;
         let (mut connection, _) =
             tokio_tungstenite::client_async("ws://localhost/", stream).await?;
         // A server that does not know one of the names to leave out still gets a client: ask again without them.
@@ -1649,10 +1654,14 @@ mod tests {
         assert_eq!(current.codex_review_event.as_deref(), Some("human_requested"));
         let (next, _) = crate::codex_agent::auto_configs(true, &[]);
         assert!(next.iter().any(|setting| setting == r#"approvals_reviewer="auto_review""#));
-        let short = tempfile::tempdir_in("/tmp").unwrap();
+        let short = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
         let path = short.path().join("test.sock");
         let socket = tokio::net::UnixListener::bind(&path).unwrap();
-        fs::create_dir_all(folder(history.file())).unwrap();
+        secure_socket(&path).unwrap();
+        prepare_folder(&folder(history.file())).unwrap();
         std::os::unix::fs::symlink(&path, note_path(history.file(), &key).with_extension("sock")).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = socket.accept().await.unwrap();
@@ -2022,7 +2031,7 @@ mod tests {
         // The launch key is not in the file's name.
         let name = note_path(&journal, key);
         assert!(!name.to_str().unwrap().contains(key) && name.ends_with(name.file_name().unwrap()));
-        assert!(!listening(&folder(&journal).join("1.sock")));
+        assert!(!listening(&folder(&journal).join("1.sock")).unwrap());
     }
 
     #[test]
@@ -2234,6 +2243,51 @@ pub(super) fn direct(
         })
 }
 
+#[test]
+fn secure_socket_tightens_default_umask_in_private_launch_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("codex-stream");
+    prepare_folder(&dir).unwrap();
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    let socket = dir.join("test.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o755)).unwrap();
+    secure_socket(&socket).unwrap();
+    assert_eq!(socket.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn secure_socket_rejects_public_targets_and_regular_files_before_chmod() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let public = temp.path().join("public");
+    fs::create_dir(&public).unwrap();
+    fs::set_permissions(&public, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        prepare_folder(&public).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let socket = public.join("test.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let link = temp.path().join("codex.sock");
+    symlink(&socket, &link).unwrap();
+    let file = temp.path().join("file");
+    fs::write(&file, b"").unwrap();
+    for path in [&socket, &link, &file] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            secure_socket(path).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    assert_eq!(public.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+}
+
 #[tokio::test]
 async fn disposable_websocket_initializes_and_opens_one_root() {
     use crate::dispatch::structured::{self, Protocol};
@@ -2246,9 +2300,11 @@ async fn disposable_websocket_initializes_and_opens_one_root() {
     use std::os::unix::fs::PermissionsExt;
     for mode in [0o660, 0o601, 0o755] {
         fs::set_permissions(&socket, fs::Permissions::from_mode(mode)).unwrap();
-        assert_eq!(secure_socket(&socket).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            structured::private_socket(&socket).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
-    fs::set_permissions(&socket, fs::Permissions::from_mode(0o700)).unwrap();
     let link = temp.path().join("codex.sock");
     std::os::unix::fs::symlink(&socket, &link).unwrap();
     secure_socket(&link).unwrap();

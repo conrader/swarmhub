@@ -183,19 +183,25 @@ impl Protocol {
         Ok(())
     }
 }
-pub(crate) fn private_socket(path: &Path) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or(io::ErrorKind::InvalidInput)?
-        .metadata()?;
+pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
+    let dir = path.symlink_metadata()?;
+    if !dir.is_dir() || dir.uid() != unsafe { libc::geteuid() } || dir.mode() & 0o077 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn owned_socket(path: &Path) -> io::Result<std::fs::Metadata> {
+    private_dir(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     let file = path.symlink_metadata()?;
-    let uid = unsafe { libc::geteuid() };
-    if dir.uid() != uid
-        || dir.mode() & 0o077 != 0
-        || !file.file_type().is_socket()
-        || file.uid() != uid
-        || file.mode() & 0o077 != 0
-    {
+    if !file.file_type().is_socket() || file.uid() != unsafe { libc::geteuid() } {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
+pub(crate) fn private_socket(path: &Path) -> io::Result<()> {
+    if owned_socket(path)?.mode() & 0o077 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(())
