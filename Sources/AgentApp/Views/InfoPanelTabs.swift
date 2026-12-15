@@ -16,6 +16,7 @@ extension AgentInfoTab: InspectorTabItem {
         case .model: "cpu"
         case .skills: "puzzlepiece.extension"
         case .media: "photo.on.rectangle"
+        case .routines: "clock.arrow.2.circlepath"
         case .desktop: "macwindow"
         }
     }
@@ -41,7 +42,7 @@ enum GroupInfoTab: String, CaseIterable, InspectorTabItem {
 
 extension AppStore {
     func infoTabs(for bot: Bot) -> [AgentInfoTab] {
-        if bot.sampleProfile != nil { return [.overview, .todos, .approvals, .model, .media] }
+        if bot.sampleProfile != nil { return [.overview, .routines, .approvals, .model, .media] }
         guard bot.backend == .herdr else { return [.overview, .media] }
         return hasBrowserBox(bot) ? AgentInfoTab.allCases : AgentInfoTab.allCases.filter { $0 != .desktop }
     }

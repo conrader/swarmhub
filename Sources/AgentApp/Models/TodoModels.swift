@@ -89,14 +89,7 @@ struct FleetTodosResponse: Codable, Sendable, Equatable {
     /// Older workspace servers also return internal helper lifecycle records.
     var trackedTodos: [FleetBotTodo] { todos.filter { $0.parsedSource != .helper } }
 
-    /// Open-count badge: open bot todos (failed + in_progress + queued) + open promises + active handoffs + active goals + non-empty live checklists.
-    var openBadgeCount: Int {
-        trackedTodos.filter(\.isOpen).count
-            + promises.count
-            + handoffs.count
-            + goals.count
-            + liveChecklists.filter { !$0.steps.isEmpty }.count
-    }
+    var openBadgeCount: Int { trackedTodos.filter(\.isOpen).count }
 
     var isEmpty: Bool {
         todos.isEmpty

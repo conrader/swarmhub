@@ -55,7 +55,7 @@ import Observation
         var requestsByServer: [String: HerdrServer] = [:]
     }
 
-    /// Scoped observable state for `/api/fleet/todos` snapshots and live checklist badges.
+    /// Scoped observable state for `/api/fleet/todos` snapshots and the open todo badge.
     /// `openBadgeCount` is separated so `SidebarView`'s Todos badge only invalidates when the count changes,
     /// and `byServer` ignores `generatedMs`-only poll ticks so unchanged 15s polls cause zero invalidations.
     @Observable @MainActor final class TodosBox {
@@ -253,12 +253,7 @@ import Observation
     }
 
     private func recomputeTodoBadgeCount() {
-        let next: Int
-        if !todos.byServer.isEmpty {
-            next = todos.byServer.values.reduce(0) { $0 + $1.openBadgeCount }
-        } else {
-            next = liveSteps.values.filter { !$0.isEmpty }.count
-        }
+        let next = todos.byServer.values.reduce(0) { $0 + $1.openBadgeCount }
         if todos.openBadgeCount != next {
             todos.openBadgeCount = next
         }
@@ -283,9 +278,6 @@ import Observation
             todoMentionCache.removeValue(forKey: id)
         }
         todos.liveStepsRevision &+= 1
-        if todos.byServer.isEmpty {
-            recomputeTodoBadgeCount()
-        }
     }
 
     func setFleetTodos(_ newValue: [String: FleetTodosResponse]) {

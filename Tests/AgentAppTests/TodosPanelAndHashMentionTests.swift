@@ -129,18 +129,18 @@ import Testing
         #expect(defaults.string(forKey: AppStore.inspectorTabKey) == AgentInfoTab.todos.rawValue)
     }
 
-    @Test func legacyPersistedRoutinesTabMigratesCleanlyToTodos() {
+    @Test func persistedRoutinesTabReopensSeparatelyFromTodos() {
         let file = temporaryStore()
         let defaults = isolatedDefaults()
         defaults.set("Routines", forKey: AppStore.inspectorTabKey)
 
-        #expect(AgentInfoTab.fromPersisted("Routines") == .todos)
+        #expect(AgentInfoTab.fromPersisted("Routines") == .routines)
         #expect(AgentInfoTab.fromPersisted("Todos") == .todos)
         #expect(AgentInfoTab.fromPersisted("Skills") == .skills)
         #expect(AgentInfoTab.fromPersisted("UnknownTab") == nil)
 
         let reopened = makeStore(file: file, defaults: defaults)
-        #expect(reopened.infoTab == .todos)
+        #expect(reopened.infoTab == .routines)
     }
 
     // MARK: - 2. AgentInfoTab.todos & AppCommand.todos
@@ -179,8 +179,7 @@ import Testing
         store.selectedGroup = group
         #expect(AppCommand.todos.isEnabled(in: store))
 
-        // AppCommand.routines (⌘8) maps cleanly to .todos without a separate tab.
-        #expect(AppCommand.routines.infoTab == .todos)
+        #expect(AppCommand.routines.infoTab == .routines)
         #expect(AppCommand.routines.shortcutText == "⌘8")
         store.selectedGroup = nil
         store.selectedBot = herdrBot
@@ -188,7 +187,7 @@ import Testing
         store.showInfo = false
         #expect(AppCommand.routines.isEnabled(in: store))
         AppCommand.routines.performWorkspaceAction(in: store)
-        #expect(store.showInfo && store.infoTab == .todos)
+        #expect(store.showInfo && store.infoTab == .routines)
 
         store.selectedBot = mockBot
         #expect(!AppCommand.routines.isEnabled(in: store))
@@ -405,7 +404,7 @@ import Testing
         #expect(store.composerFocus == botA.id)
     }
 
-    @Test func botTodosPanelExcludesHandoffsFromRenderingAndCounts() async throws {
+    @Test func todosPanelsAndBadgeOnlyIncludeOpenTrackedTodos() async throws {
         let botA = Bot(name: "Jarvis", backend: .herdr)
         let botB = Bot(name: "Builder", backend: .herdr)
         let fixture = ServerFixture { _ in (404, [:]) }
@@ -414,7 +413,9 @@ import Testing
         store.saveHerdrServers([fixture.server])
         store.bots = [botA, botB]
 
-        // Populate server snapshot containing ONLY a handoff (plus one promise on botB).
+        store.liveSteps[botA.id] = [HerdrTodoStep(title: "Streaming step", status: "in_progress")]
+        #expect(store.fleetTodoOpenCount == 0)
+        let builder = botB.id.uuidString.lowercased()
         store.fleetTodosByServer[fixture.server.id] = FleetTodosResponse(
             generatedMs: 1_745_000_000_000,
             promises: [
@@ -423,12 +424,21 @@ import Testing
             handoffs: [
                 FleetHandoffTodo(id: 8, kind: "handoff", state: "open", senderID: botA.id.uuidString.lowercased(), senderName: "Jarvis", receiverID: botB.id.uuidString.lowercased(), receiverName: "Builder", text: "Secret handoff ask", createdMs: 200, deadlineMs: nil)
             ],
-            goals: [],
-            checkins: [],
-            liveChecklists: []
+            goals: [
+                FleetGoalTodo(id: 5, botID: builder, botName: "Builder", objective: "Keep CI green", state: "running", pause: nil, detail: "", updatedMs: 200)
+            ],
+            checkins: [
+                FleetCheckinTodo(id: 66, botID: builder, botName: "Builder", text: "Morning standup", schedule: "daily", nextMs: nil)
+            ],
+            liveChecklists: [
+                FleetLiveChecklist(botID: builder, botName: "Builder", launchKey: "k1", steps: [.init(title: "Compile release", status: "in_progress")])
+            ],
+            todos: [
+                FleetBotTodo(id: 1, botID: builder, botName: "Builder", title: "Test release", status: "queued", source: "bot", createdMs: 100, updatedMs: 100),
+                FleetBotTodo(id: 2, botID: builder, botName: "Builder", title: "Hidden helper", status: "in_progress", source: "helper", createdMs: 100, updatedMs: 100)
+            ]
         )
-
-        // In "This bot" scope for botA, handoffs are excluded so botA has no todos (and fleet switch link counts 1, not 2).
+        #expect(store.fleetTodoOpenCount == 1)
         store.inspectorTodosScope = .currentBot
         try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 280), fixture: fixture, size: .init(width: 280, height: 320)) { host in
             let text = try await mountedText(host)
@@ -438,18 +448,26 @@ import Testing
             #expect(!text.contains("Secret handoff ask"))
         }
 
-        // In "All fleet" scope, only the actual promise is shown and counted (1 open), never the handoff.
+        let excluded = ["Streaming step", "Cut release tag", "Secret handoff ask", "Keep CI green", "Morning standup",
+                        "Compile release", "Hidden helper", "Live Steps", "Promises", "Hand-offs", "Goals", "Check-ins"]
         store.inspectorTodosScope = .allFleet
         try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 280), fixture: fixture, size: .init(width: 280, height: 320)) { host in
             let text = try await mountedText(host)
             #expect(text.contains("1 open"))
-            #expect(text.contains("Cut release tag"))
-            #expect(!text.contains("Hand-offs"))
-            #expect(!text.contains("Secret handoff ask"))
+            #expect(text.contains("Test release"))
+            for title in excluded { #expect(!text.contains(title)) }
         }
+
+        try await withAccessibleBlock(FleetTodosView(), fixture: fixture) { host in
+            let text = try await mountedText(host)
+            #expect(text.contains("Test release"))
+            for title in excluded { #expect(!text.contains(title)) }
+        }
+        store.fleetTodosByServer = [:]
+        #expect(store.fleetTodoOpenCount == 0)
     }
 
-    @Test func botTodosPanelOmitsDuplicateCheckinsInThisBotScopeWhileKeepingHashMentions() async throws {
+    @Test func botTodosPanelOmitsCheckinsInBothScopesWhileKeepingHashMentions() async throws {
         let botA = Bot(name: "Jarvis", backend: .herdr)
         let fixture = ServerFixture { _ in (404, [:]) }
         let store = fixture.store
@@ -472,7 +490,6 @@ import Testing
         let mentions = store.todoMentionItems(for: botA)
         #expect(mentions.contains { $0.token == "#checkin-66" && $0.title == "Daily check-in #66" })
 
-        // "This bot" scope omits Scheduled Check-ins because Routines sits right below with toggle controls.
         store.inspectorTodosScope = .currentBot
         try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 280), fixture: fixture, size: .init(width: 280, height: 320)) { host in
             let text = try await mountedText(host)
@@ -482,12 +499,12 @@ import Testing
             #expect(!text.contains("check-in #66"))
         }
 
-        // "All fleet" scope still shows Scheduled Check-ins across the fleet.
         store.inspectorTodosScope = .allFleet
         try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 280), fixture: fixture, size: .init(width: 280, height: 320)) { host in
             let text = try await mountedText(host)
-            #expect(text.contains("Scheduled Check-ins"))
-            #expect(text.contains("check-in #66"))
+            #expect(text.contains("No open todos across the fleet."))
+            #expect(!text.contains("Scheduled Check-ins"))
+            #expect(!text.contains("check-in #66"))
         }
     }
 
@@ -598,7 +615,7 @@ import Testing
             ]
         )
 
-        #expect(store.fleetTodosByServer[fixture.server.id]?.openBadgeCount == 5)
+        #expect(store.fleetTodosByServer[fixture.server.id]?.openBadgeCount == 4)
         store.inspectorTodosScope = .currentBot
         try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 300), fixture: fixture, size: .init(width: 300, height: 640)) { host in
             let text = try await mountedText(host)
@@ -608,11 +625,11 @@ import Testing
             #expect(text.contains("1 failed"))
             #expect(text.contains("4 open"))
             #expect(text.contains("Add todo"))
-            #expect(text.contains("Failed / Needs Attention"))
+            #expect(text.contains("Failed"))
             #expect(text.contains("Timed out after 30m without answering"))
-            #expect(text.contains("In Review"))
+            #expect(text.contains("Needs review"))
             #expect(text.contains("Awaiting review"))
-            #expect(text.contains("In Progress"))
+            #expect(text.contains("In progress"))
             #expect(text.contains("Queued"))
             #expect(text.contains("ETA ~10m"))
             #expect(text.contains("Completed today (1)"))
