@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::Notify;
 
@@ -497,9 +497,10 @@ pub(crate) fn start_serving(w: Workspace) {
     let clock = w.clone();
     tokio::spawn(async move {
         let mut subscriptions = BTreeMap::new();
+        let mut core_retry = None;
         loop {
             let _ = tokio::time::timeout(TICK, WAKE.notified()).await;
-            tick(&clock, &mut subscriptions).await;
+            tick(&clock, &mut subscriptions, &mut core_retry).await;
         }
     });
     tokio::spawn(async move {
@@ -658,8 +659,42 @@ fn notice_queued_people(ctx: &super::Ctx<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Drop the reader before Core I/O. During an outage keep checking host load,
+/// pending helpers and jobs, even though live terminals are unavailable.
+async fn mission_agents(w: &Workspace, core_retry: &mut Option<Instant>) -> Option<Vec<Terminal>> {
+    use std::io::Write;
+    match w.history.reader().and_then(|db| super::missions::needs_capacity(&db, now())) {
+        Ok(false) => return None,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "Mission pressure database check failed: {error}");
+            return None;
+        }
+        Ok(true) => {}
+    }
+    if core_retry.is_some_and(|until| Instant::now() < until) {
+        return Some(Vec::new());
+    }
+    match w.core.agents().await {
+        Ok(agents) => {
+            *core_retry = None;
+            Some(agents)
+        }
+        Err(error) => {
+            let delay = Duration::from_millis(super::missions::PRESSURE_RETRY_MS as u64);
+            *core_retry = Some(Instant::now() + delay);
+            let _ = writeln!(std::io::stderr(),
+                "Mission pressure Core sample failed ({error:?}), using host and database load for {delay:?}");
+            Some(Vec::new())
+        }
+    }
+}
+
 /// One look: replies, clocks, then the outbox.
-async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::JoinHandle<()>>) {
+async fn tick(
+    w: &Workspace,
+    subscriptions: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
+    core_retry: &mut Option<Instant>,
+) {
     // Reserve the per-bot delivery slots before any background maintenance or Core probes.
     drain_people(w);
     w.parks.retry_reconciliation(&w.history).await;
@@ -678,10 +713,8 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             crate::antigravity_agent::reconcile_dispatches(&history);
         })
         .await;
-        // Listing terminals is read-only. Never start an agent to measure load or hold a DB lock across Core I/O.
-        let due = w.history.reader().is_ok_and(|db| super::missions::needs_capacity(&db, now()).unwrap_or(false));
-        let agents = if due { w.core.agents().await.ok() } else { None };
-        let overloaded = due && crate::one_minute_load().zip(std::thread::available_parallelism().ok())
+        let agents = mission_agents(w, core_retry).await;
+        let overloaded = agents.is_some() && crate::one_minute_load().zip(std::thread::available_parallelism().ok())
             .is_some_and(|(load, cpus)| load >= 1.5 * cpus.get() as f64);
         let _ = super::write(&w.history, |ctx| {
             rules::give_up(ctx)?;
@@ -3539,6 +3572,26 @@ mod tests {
 
     use super::*;
     use crate::bots::{Settings, plans::When, testing};
+
+    #[tokio::test]
+    async fn failed_core_sample_backs_off_without_blocking_due_missions() {
+        use crate::bots::missions;
+        let (dir, history) = testing::journal(&["Alpha"]);
+        let w = test_workspace(&history, dir.path().join("missing.sock"));
+        let bot = testing::bot(&history, "Alpha");
+        crate::bots::write(&history, |ctx| {
+            missions::set(ctx, &bot, "Check sources", &missions::Options::default(), missions::Author::Person)
+        }).unwrap().unwrap();
+
+        let mut retry = None;
+        let before = Instant::now();
+        assert!(mission_agents(&w, &mut retry).await.unwrap().is_empty());
+        let deadline = retry.unwrap();
+        assert!(deadline >= before + Duration::from_secs(60));
+        let fallback = mission_agents(&w, &mut retry).await;
+        assert_eq!(retry, Some(deadline), "another Core failure would reset the deadline");
+        assert_eq!(crate::bots::write(&history, |ctx| missions::advance(ctx, fallback.as_deref(), false)).unwrap(), 1);
+    }
 
     #[test]
     fn late_receipt_and_membership_repair_links_without_new_journal_rows() {

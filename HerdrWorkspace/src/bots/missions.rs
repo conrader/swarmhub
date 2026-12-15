@@ -931,7 +931,7 @@ pub(crate) fn stop(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Mission>
     one(ctx.db, mission.id)
 }
 
-/// One cutover per workspace, in the same transaction as admission. Keep due order,
+/// One cutover per workspace, in the same transaction as admission. Within each collision group,
 /// never advance a deadline or reschedule a running, suspended or over-budget cycle.
 fn spread_four_hour_missions(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
     if ctx.db.execute("INSERT OR IGNORE INTO bot_state(key,value) VALUES('mission_spread_v1',?1)", [ctx.now])? == 0 {
@@ -945,21 +945,24 @@ fn spread_four_hour_missions(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
          ORDER BY m.next_ms,m.id",
     )?.query_map([DEFAULT_INTERVAL], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if rows.len() < 2 { return Ok(()); }
-    let spacing = DEFAULT_INTERVAL * 1_000 / rows.len() as i64;
-    let mut slot = ctx.now;
-    for (id, due) in rows {
-        slot = slot.max(due);
-        if slot > due {
-            ctx.db.execute("UPDATE bot_missions SET next_ms=?2,updated_ms=?3 WHERE id=?1", params![id, slot, ctx.now])?;
+    // Adjacent starts exactly one pacing interval apart already fit.
+    for group in rows.chunk_by(|a, b| b.1.saturating_sub(a.1) < START_SPACING_MS) {
+        if group.len() < 2 { continue; }
+        let spacing = DEFAULT_INTERVAL * 1_000 / group.len() as i64;
+        let mut slot = ctx.now;
+        for &(id, due) in group {
+            slot = slot.max(due);
+            if slot > due {
+                ctx.db.execute("UPDATE bot_missions SET next_ms=?2,updated_ms=?3 WHERE id=?1", params![id, slot, ctx.now])?;
+            }
+            slot = slot.saturating_add(spacing);
         }
-        slot += spacing;
     }
     Ok(())
 }
 
 const START_SPACING_MS: i64 = 60_000;
-const PRESSURE_RETRY_MS: i64 = 60_000;
+pub(super) const PRESSURE_RETRY_MS: i64 = 60_000;
 
 /// Keep the oldest due time intact during pressure. A cancelled, untyped cycle
 /// releases its pacing window immediately (sleep and initiative toggles).
@@ -1551,6 +1554,21 @@ mod tests {
         f.at(NOON + MINUTE, |ctx| run_now(ctx, &testing::id_of("L")));
         assert_eq!(f.at(NOON + MINUTE, advance), 1);
         assert!(f.mission("L").running);
+    }
+
+    #[test]
+    fn cutover_keeps_minute_apart_starts_and_spreads_only_the_collision() {
+        let f = Fixture::new(&["A", "B", "C", "D"]);
+        for (name, offset) in [("A", MINUTE), ("B", 2 * MINUTE), ("C", 5 * MINUTE), ("D", 6 * MINUTE - 1)] {
+            let mission = person(&f, name, "Check sources", Options::default());
+            f.history.db().unwrap().execute("UPDATE bot_missions SET next_ms=?1 WHERE id=?2",
+                params![NOON + offset, mission.id]).unwrap();
+        }
+        assert_eq!(f.at(NOON, advance), 0);
+        assert_eq!(f.mission("A").next_ms, NOON + MINUTE);
+        assert_eq!(f.mission("B").next_ms, NOON + 2 * MINUTE);
+        assert_eq!(f.mission("C").next_ms, NOON + 5 * MINUTE);
+        assert_eq!(f.mission("D").next_ms, NOON + 5 * MINUTE + 2 * HOUR);
     }
 
     #[test]
