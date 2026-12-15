@@ -102,8 +102,8 @@ impl Default for OAuthEndpoints {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct TokenBundle {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub broker_origin: Option<String>,
+    #[serde(flatten)]
+    pub issuer: crate::google_oauth_broker::Issuer,
     pub refresh_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
@@ -114,7 +114,7 @@ pub(crate) struct TokenBundle {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingAttempt {
-    broker_origin: Option<String>,
+    issuer: crate::google_oauth_broker::Issuer,
     pub state: String,
     pub verifier: String,
     pub label: String,
@@ -153,7 +153,7 @@ impl PendingStore {
             guard.remove(0);
         }
         guard.push(PendingAttempt {
-            broker_origin: creds.origin(),
+            issuer: creds.issuer(),
             state: state.clone(),
             verifier,
             label,
@@ -287,6 +287,19 @@ pub(crate) fn load_client_credentials(
     history: &History,
     vault: Option<&Vault>,
 ) -> Result<Option<ClientCredentials>, ApiError> {
+    if let Some(creds) = load_env_pair("SWARMHUB_GCAL_CLIENT_ID", "SWARMHUB_GCAL_CLIENT_SECRET") {
+        return Ok(Some(creds));
+    }
+    if let Some(creds) = load_env_pair(
+        "SWARMHUB_GOOGLE_OAUTH_CLIENT_ID",
+        "SWARMHUB_GOOGLE_OAUTH_CLIENT_SECRET",
+    ) {
+        return Ok(Some(creds));
+    }
+    if let Some(creds) = load_env_pair("SWARMHUB_GOOGLE_CLIENT_ID", "SWARMHUB_GOOGLE_CLIENT_SECRET")
+    {
+        return Ok(Some(creds));
+    }
     if let Some(vault) = vault {
         if let Some(raw) = vault.lookup(history, "google oauth client")? {
             return parse_google_oauth_client_json(&raw, "vault").map(Some)
@@ -308,19 +321,6 @@ pub(crate) fn load_client_credentials(
                 }
             }
         }
-    }
-    if let Some(creds) = load_env_pair("SWARMHUB_GCAL_CLIENT_ID", "SWARMHUB_GCAL_CLIENT_SECRET") {
-        return Ok(Some(creds));
-    }
-    if let Some(creds) = load_env_pair(
-        "SWARMHUB_GOOGLE_OAUTH_CLIENT_ID",
-        "SWARMHUB_GOOGLE_OAUTH_CLIENT_SECRET",
-    ) {
-        return Ok(Some(creds));
-    }
-    if let Some(creds) = load_env_pair("SWARMHUB_GOOGLE_CLIENT_ID", "SWARMHUB_GOOGLE_CLIENT_SECRET")
-    {
-        return Ok(Some(creds));
     }
     crate::gmail_oauth::load_credentials_file(&[
         "SWARMHUB_GCAL_CREDENTIALS_FILE", "SWARMHUB_DRIVE_CREDENTIALS_FILE", "SWARMHUB_GOOGLE_CREDENTIALS_FILE",
@@ -554,7 +554,7 @@ async fn exchange_attempt(
     code: &str,
 ) -> Result<String, String> {
 
-    let token_resp = creds.exchange(http, endpoints.token_url.as_str(), &attempt.broker_origin,
+    let token_resp = creds.exchange(http, endpoints.token_url.as_str(), &attempt.issuer,
         &attempt.redirect_uri, code, &attempt.verifier)?
         .send()
         .await
@@ -659,7 +659,7 @@ async fn exchange_attempt(
         None => read_token_bundle(vault, history, &token_key)
             .ok()
             .flatten()
-            .filter(|b| b.broker_origin == creds.origin())
+            .filter(|b| b.issuer == creds.issuer())
             .map(|b| b.refresh_token)
             .filter(|tok| valid_credential(tok))
             .ok_or_else(|| {
@@ -668,7 +668,7 @@ async fn exchange_attempt(
     };
 
     let bundle = TokenBundle {
-        broker_origin: creds.origin(),
+        issuer: creds.issuer(),
         refresh_token,
         access_token: Some(exchanged.access_token),
         expires_at_ms,

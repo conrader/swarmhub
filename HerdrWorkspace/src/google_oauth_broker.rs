@@ -6,6 +6,16 @@ use serde_json::json;
 
 const DEFAULT: &str = "https://oauth.swarmhub.org";
 
+// Flatten into Vault bundles to preserve the existing broker_origin field.
+// Both fields absent means a legacy direct grant with an unknown client ID.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Issuer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    broker_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Credentials {
     Custom {
@@ -64,10 +74,16 @@ impl Credentials {
         }
     }
 
-    pub fn origin(&self) -> Option<String> {
+    pub fn issuer(&self) -> Issuer {
         match self {
-            Self::Custom { .. } => None,
-            Self::Broker(origin) => Some(origin.clone()),
+            Self::Custom { client_id, .. } => Issuer {
+                client_id: Some(client_id.clone()),
+                broker_origin: None,
+            },
+            Self::Broker(origin) => Issuer {
+                client_id: None,
+                broker_origin: Some(origin.clone()),
+            },
         }
     }
 
@@ -104,12 +120,12 @@ impl Credentials {
         &self,
         http: &Client,
         direct: &str,
-        origin: &Option<String>,
+        issuer: &Issuer,
         redirect: &str,
         code: &str,
         verifier: &str,
     ) -> Result<RequestBuilder, &'static str> {
-        if &self.origin() != origin {
+        if &self.issuer() != issuer {
             return Err("Google OAuth configuration changed. Reconnect this account.");
         }
         Ok(match self {
@@ -139,10 +155,13 @@ impl Credentials {
         &self,
         http: &Client,
         direct: &str,
-        origin: &Option<String>,
+        issuer: &Issuer,
         token: &str,
     ) -> Result<RequestBuilder, &'static str> {
-        if &self.origin() != origin {
+        // Only Google can validate a legacy direct grant. Bind its client ID
+        // after successful refresh, and never inherit it on reconnect.
+        let legacy_direct = matches!(self, Self::Custom { .. }) && issuer == &Issuer::default();
+        if !legacy_direct && &self.issuer() != issuer {
             return Err("Google OAuth configuration changed. Reconnect this account.");
         }
         Ok(match self {
@@ -213,10 +232,10 @@ mod tests {
     fn never_forward_custom_or_foreign_tokens() {
         let http = Client::new();
         let broker = resolve(DEFAULT).unwrap().unwrap();
-        assert!(broker.refresh(&http, "", &None, "private").is_err());
+        assert!(broker.refresh(&http, "", &Issuer::default(), "private").is_err());
         assert!(
             broker
-                .refresh(&http, "", &Some("https://other.example".into()), "private")
+                .refresh(&http, "", &Credentials::Broker("https://other.example".into()).issuer(), "private")
                 .is_err()
         );
     }
@@ -273,6 +292,10 @@ pub(crate) mod fixture {
     // Run credential discovery in a clean child process. Mutating the parent
     // environment would race parallel tests and could expose real credentials.
     fn isolated() -> bool {
+        isolated_with_env(&[])
+    }
+
+    fn isolated_with_env(vars: &[(&str, &str)]) -> bool {
         const CHILD: &str = "SWARMHUB_BROKER_FIXTURE_CHILD";
         if std::env::var_os(CHILD).is_some() {
             return true;
@@ -282,6 +305,7 @@ pub(crate) mod fixture {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--nocapture"])
             .env_clear()
+            .envs(vars.iter().copied())
             .env("HOME", home.path())
             .env(CHILD, "1")
             .env(
@@ -337,6 +361,33 @@ pub(crate) mod fixture {
             } else {
                 assert_eq!(body["oauth_mode"], "broker");
             }
+        }
+    }
+
+    #[test]
+    fn gdrive_gcal_env_precedes_vault_and_broker() {
+        if !isolated_with_env(&[
+            ("SWARMHUB_GOOGLE_OAUTH_CLIENT_ID", "env-client"),
+            ("SWARMHUB_GOOGLE_OAUTH_CLIENT_SECRET", "env-secret"),
+        ]) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        vault.put_connector(
+            &history,
+            "google oauth client",
+            json!({"client_id":"vault-client","client_secret":"vault-secret"}).to_string(),
+        ).unwrap();
+        for creds in [
+            gdrive_oauth::resolve_credentials(&history, Some(&vault)),
+            gcal_oauth::load_client_credentials(&history, Some(&vault)),
+        ] {
+            let creds = creds.unwrap().unwrap();
+            assert_eq!(creds.source(), "env");
+            assert_eq!(creds.id(), "env-client");
+            assert_eq!(creds.secret(), "env-secret");
         }
     }
 

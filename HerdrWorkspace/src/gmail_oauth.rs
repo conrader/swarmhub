@@ -62,8 +62,8 @@ pub(crate) use crate::google_oauth_broker::Credentials as ClientConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct TokenBundle {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub broker_origin: Option<String>,
+    #[serde(flatten)]
+    pub issuer: crate::google_oauth_broker::Issuer,
     pub refresh_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
@@ -94,7 +94,7 @@ impl Default for OAuthEndpoints {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingAuth {
-    broker_origin: Option<String>,
+    issuer: crate::google_oauth_broker::Issuer,
     pub workspace_path: PathBuf,
     pub state: String,
     pub verifier: String,
@@ -123,6 +123,11 @@ impl PendingStore {
         send: bool,
         auth_base: &str,
     ) -> Result<(Url, String), ApiError> {
+        if send && matches!(config, ClientConfig::Broker(_)) {
+            return Err(ApiError::Conflict(
+                "Hosted one-click sign-in supports read-only Gmail access. Gmail send access requires custom Google OAuth credentials. Go to Settings → Integrations → … → Use custom Google OAuth.",
+            ));
+        }
         let label = sanitize_label(label)?;
         let state = random_token_32()?;
         let verifier = random_token_32()?;
@@ -143,7 +148,7 @@ impl PendingStore {
         map.insert(
             state.clone(),
             PendingAuth {
-                broker_origin: config.origin(),
+                issuer: config.issuer(),
                 workspace_path: workspace_path.to_path_buf(),
                 state: state.clone(),
                 verifier,
@@ -343,7 +348,7 @@ pub(crate) fn save_token_bundle(
     let mut encoded = serde_json::to_string(bundle).map_err(|_| StoreError)?;
     if encoded.len() > VAULT_BUNDLE_LIMIT {
         let minimal = TokenBundle {
-            broker_origin: bundle.broker_origin.clone(),
+            issuer: bundle.issuer.clone(),
             refresh_token: bundle.refresh_token.clone(),
             access_token: None,
             expires_at_ms: 0,
@@ -370,7 +375,7 @@ pub(crate) fn load_token_bundle(
     let trimmed = raw.trim();
     if !trimmed.is_empty() && !trimmed.starts_with('{') {
         return Ok(Some(TokenBundle {
-            broker_origin: None,
+            issuer: Default::default(),
             refresh_token: trimmed.to_owned(),
             access_token: None,
             expires_at_ms: 0,
@@ -431,7 +436,7 @@ pub(crate) async fn refresh_access_token(
         |row| row.get(0),
     ).map_err(StoreError::from)?;
     let client = http_client(endpoints.https_only)?;
-    let response = config.refresh(&client, &endpoints.token_url, &bundle.broker_origin, &bundle.refresh_token)
+    let response = config.refresh(&client, &endpoints.token_url, &bundle.issuer, &bundle.refresh_token)
         .map_err(ApiError::ConnectedFiles)?
         .send()
         .await
@@ -463,6 +468,7 @@ pub(crate) async fn refresh_access_token(
         }
         bundle.refresh_token = new_refresh;
     }
+    bundle.issuer = config.issuer();
     let ttl_secs = refreshed.expires_in.clamp(60, 86_400);
     bundle.access_token = consent.is_ok().then(|| refreshed.access_token.clone());
     bundle.expires_at_ms = now() + (ttl_secs as i64) * 1000;
@@ -516,7 +522,7 @@ pub(crate) async fn complete_pending_with_endpoints(
     let client = http_client(endpoints.https_only)?;
 
     // 1. Exchange authorization code with PKCE code_verifier.
-    let token_res = config.exchange(&client, &endpoints.token_url, &pending.broker_origin,
+    let token_res = config.exchange(&client, &endpoints.token_url, &pending.issuer,
         &pending.redirect_uri, code, &pending.verifier).map_err(ApiError::ConnectedFiles)?
         .send()
         .await
@@ -578,14 +584,14 @@ pub(crate) async fn complete_pending_with_endpoints(
     let refresh_token = grant
         .refresh_token
         .filter(|v| !v.is_empty())
-        .or_else(|| previous_bundle.as_ref().filter(|b| b.broker_origin == config.origin()).map(|b| b.refresh_token.clone()))
+        .or_else(|| previous_bundle.as_ref().filter(|b| b.issuer == config.issuer()).map(|b| b.refresh_token.clone()))
         .ok_or(ApiError::ConnectedFiles(
             "Google did not return a refresh token. Revoke SwarmHub in Google Account permissions and connect again.",
         ))?;
 
     let ttl_secs = grant.expires_in.clamp(60, 86_400);
     let bundle = TokenBundle {
-        broker_origin: config.origin(),
+        issuer: config.issuer(),
         refresh_token,
         access_token: Some(grant.access_token),
         expires_at_ms: ts + (ttl_secs as i64) * 1000,
@@ -750,22 +756,20 @@ async fn oauth_start(
     let config = load_client_config(&w.history, Some(vault))?.ok_or(ApiError::Conflict(
         "Google OAuth client credentials are not configured. Save {\"client_id\":\"...\",\"client_secret\":\"...\"} in Vault under \"google oauth client\".",
     ))?;
-    if parse_send_flag(query.send.as_deref())? {
-        return Err(ApiError::Conflict("Native Gmail access is read-only."));
-    }
+    let send = parse_send_flag(query.send.as_deref())?;
     let redirect_uri = format!("http://127.0.0.1:{}{CALLBACK_PATH}", w.port);
     let (url, _state) = global_pending().begin(
         w.history.file(),
         &config,
         &redirect_uri,
         &query.label,
-        false,
+        send,
         GOOGLE_AUTH_URL,
     )?;
     Ok(Json(serde_json::json!({
         "url": url.as_str(),
         "redirect_uri": redirect_uri,
-        "scopes": SCOPE_READONLY,
+        "scopes": if send { SCOPE_READ_SEND } else { SCOPE_READONLY },
     })))
 }
 
@@ -946,6 +950,85 @@ mod tests {
             .unwrap()
             .until = Instant::now() - Duration::from_secs(1);
         assert!(store.take(&workspace, &state_send).unwrap().is_none());
+    }
+
+    #[test]
+    fn gmail_broker_rejects_send_before_creating_pending_authorization() {
+        let store = PendingStore::new();
+        let config = ClientConfig::Broker("https://broker.example".into());
+        let result = store.begin(
+            Path::new("workspace"), &config, crate::google_oauth_broker::fixture::REDIRECT,
+            "", true, GOOGLE_AUTH_URL,
+        );
+        assert!(matches!(result, Err(ApiError::Conflict(message))
+            if message.contains("read-only Gmail")
+                && message.contains("Gmail send access requires custom Google OAuth credentials")
+                && message.contains("Settings → Integrations → … → Use custom Google OAuth")));
+        assert!(store.entries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gmail_reconnect_only_reuses_refresh_token_for_same_custom_client() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        let store = PendingStore::new();
+        let app = Router::new()
+            .route("/token", post(|Form(form): Form<HashMap<String, String>>| async move {
+                assert_eq!(form["grant_type"], "authorization_code");
+                Json(json!({
+                    "access_token": "access",
+                    "refresh_token": (form["code"] == "first").then_some("original"),
+                    "expires_in": 3600
+                }))
+            }))
+            .route("/profile", get(|| async { Json(json!({"emailAddress":"alice@example.org"})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let endpoints = OAuthEndpoints {
+            https_only: false,
+            token_url: format!("{base}/token"),
+            profile_url: format!("{base}/profile"),
+            ..Default::default()
+        };
+        let select = |id: &str| {
+            vault.put_connector(&history, OAUTH_CLIENT_VAULT_KEY,
+                json!({"client_id":id,"client_secret":"secret"}).to_string()).unwrap();
+            load_client_config(&history, Some(&vault)).unwrap().unwrap()
+        };
+        let begin = |config: &ClientConfig| {
+            store.begin(history.file(), config, crate::google_oauth_broker::fixture::REDIRECT,
+                "", false, GOOGLE_AUTH_URL).unwrap().1
+        };
+        let original = select("original-client");
+        let account = complete_callback_with_endpoints(
+            &history, &vault, &store, &endpoints, &begin(&original), "first",
+        ).await.unwrap();
+        let key = format!("gmail token {}", account.id);
+        complete_callback_with_endpoints(
+            &history, &vault, &store, &endpoints, &begin(&original), "reconnect",
+        ).await.unwrap();
+        let before = load_token_bundle(&vault, &history, &key).unwrap().unwrap();
+        assert_eq!(before.issuer, original.issuer());
+        assert_eq!(before.refresh_token, "original");
+
+        let pending = begin(&original);
+        let changed = select("changed-client");
+        assert!(matches!(
+            complete_callback_with_endpoints(&history, &vault, &store, &endpoints, &pending, "stale").await,
+            Err(ApiError::ConnectedFiles(msg)) if msg.contains("configuration changed")
+        ));
+        assert!(matches!(
+            refresh_access_token(&history, &vault, &endpoints, &key, true).await,
+            Err(ApiError::ConnectedFiles(msg)) if msg.contains("configuration changed")
+        ));
+        assert!(matches!(
+            complete_callback_with_endpoints(&history, &vault, &store, &endpoints, &begin(&changed), "reconnect").await,
+            Err(ApiError::ConnectedFiles(msg)) if msg.contains("did not return a refresh token")
+        ));
+        assert_eq!(load_token_bundle(&vault, &history, &key).unwrap().unwrap(), before);
+        server.abort();
     }
 
     #[tokio::test]

@@ -53,8 +53,8 @@ pub(crate) use crate::google_oauth_broker::Credentials as OAuthClientCredentials
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct VaultTokenPayload {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub broker_origin: Option<String>,
+    #[serde(flatten)]
+    pub issuer: crate::google_oauth_broker::Issuer,
     pub(crate) refresh_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) access_token: Option<String>,
@@ -64,7 +64,7 @@ pub(crate) struct VaultTokenPayload {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingFlow {
-    broker_origin: Option<String>,
+    issuer: crate::google_oauth_broker::Issuer,
     pub(crate) state: String,
     pub(crate) verifier: String,
     pub(crate) label: String,
@@ -147,6 +147,23 @@ pub(crate) fn resolve_credentials(
     history: &History,
     vault: Option<&Vault>,
 ) -> Result<Option<OAuthClientCredentials>, ApiError> {
+    for (id_env, secret_env) in [
+        ("SWARMHUB_GOOGLE_OAUTH_CLIENT_ID", "SWARMHUB_GOOGLE_OAUTH_CLIENT_SECRET"),
+        ("SWARMHUB_GDRIVE_CLIENT_ID", "SWARMHUB_GDRIVE_CLIENT_SECRET"),
+    ] {
+        if let (Ok(id), Ok(secret)) = (env::var(id_env), env::var(secret_env)) {
+            let id = id.trim().to_owned();
+            let secret = secret.trim().to_owned();
+            if valid_credential(&id) && valid_credential(&secret) {
+                return Ok(Some(OAuthClientCredentials::Custom {
+                    source: "env",
+                    client_id: id,
+                    client_secret: secret,
+                }));
+            }
+        }
+    }
+
     if let Some(vault) = vault {
         if let Some(raw) = vault.lookup(history, VAULT_OAUTH_CLIENT_JSON)? {
             return parse_oauth_client_json(&raw).map(Some)
@@ -169,23 +186,6 @@ pub(crate) fn resolve_credentials(
                         client_secret: secret,
                     }));
                 }
-            }
-        }
-    }
-
-    for (id_env, secret_env) in [
-        ("SWARMHUB_GOOGLE_OAUTH_CLIENT_ID", "SWARMHUB_GOOGLE_OAUTH_CLIENT_SECRET"),
-        ("SWARMHUB_GDRIVE_CLIENT_ID", "SWARMHUB_GDRIVE_CLIENT_SECRET"),
-    ] {
-        if let (Ok(id), Ok(secret)) = (env::var(id_env), env::var(secret_env)) {
-            let id = id.trim().to_owned();
-            let secret = secret.trim().to_owned();
-            if valid_credential(&id) && valid_credential(&secret) {
-                return Ok(Some(OAuthClientCredentials::Custom {
-                    source: "env",
-                    client_id: id,
-                    client_secret: secret,
-                }));
             }
         }
     }
@@ -222,7 +222,7 @@ impl FlowStore {
             pending.remove(0);
         }
         pending.push(PendingFlow {
-            broker_origin: creds.origin(),
+            issuer: creds.issuer(),
             state,
             verifier,
             label,
@@ -253,7 +253,7 @@ pub(crate) fn parse_vault_token(raw: &str) -> Option<VaultTokenPayload> {
     }
     if valid_credential(raw) {
         return Some(VaultTokenPayload {
-            broker_origin: None,
+            issuer: Default::default(),
             refresh_token: raw.to_owned(),
             access_token: None,
             expires_at_ms: None,
@@ -344,7 +344,7 @@ pub(crate) async fn complete_exchange(
     if !valid_credential(code) {
         return Err("Google returned an invalid authorization code.".into());
     }
-    let resp = creds.exchange(client, token_url.as_str(), &flow.broker_origin,
+    let resp = creds.exchange(client, token_url.as_str(), &flow.issuer,
         &flow.redirect_uri, code, &flow.verifier)?
         .send()
         .await
@@ -426,7 +426,7 @@ pub(crate) async fn complete_exchange(
         Some(rt) => rt,
         None if is_existing => load_vault_token(vault, history, &token_key)
             .map_err(|_| "Could not read existing Google Drive token from Vault.".to_owned())?
-            .filter(|b| b.broker_origin == creds.origin())
+            .filter(|b| b.issuer == creds.issuer())
             .map(|existing_tok| existing_tok.refresh_token)
             .ok_or_else(|| {
                 "Google did not return a refresh token. Revoke app access in your Google Account and reconnect."
@@ -441,7 +441,7 @@ pub(crate) async fn complete_exchange(
     };
 
     let payload = VaultTokenPayload {
-        broker_origin: creds.origin(),
+        issuer: creds.issuer(),
         refresh_token,
         access_token: Some(token.access_token),
         expires_at_ms,

@@ -2505,7 +2505,7 @@ mod tests {
             history,
             &token_key,
             &TokenBundle {
-                broker_origin: None,
+                issuer: Default::default(),
                 refresh_token: format!("refresh-{id}"),
                 access_token: Some(format!("access-{id}")),
                 expires_at_ms: ts + 3_600_000,

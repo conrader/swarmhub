@@ -697,7 +697,7 @@ impl DriveApiClient {
         }
 
         let resp = creds.refresh(&self.client, self.token_url.as_str(),
-            &stored.broker_origin, &stored.refresh_token)?
+            &stored.issuer, &stored.refresh_token)?
             .send()
             .await
             .map_err(|_| "Could not reach Google OAuth token endpoint.".to_owned())?;
@@ -735,7 +735,7 @@ impl DriveApiClient {
         }
         let rotated = rotation.is_some();
         let mut next_payload = VaultTokenPayload {
-            broker_origin: stored.broker_origin,
+            issuer: creds.issuer(),
             refresh_token: rotation.unwrap_or(stored.refresh_token),
             access_token: consent.is_ok().then(|| refreshed.access_token.clone()),
             expires_at_ms: Some(now() + (ttl_secs as i64) * 1000),
@@ -2007,7 +2007,7 @@ mod tests {
             history,
             &token_key,
             &VaultTokenPayload {
-                broker_origin: None,
+                issuer: Default::default(),
                 refresh_token: format!("1//refresh-{id}"),
                 access_token: None,
                 expires_at_ms: None,

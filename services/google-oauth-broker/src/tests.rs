@@ -171,12 +171,14 @@ async fn oauth_roundtrip() {
             assert_eq!(back[field], val);
         }
     }
+    let gmail_send = format!("{GMAIL} https://www.googleapis.com/auth/gmail.send");
     for (index, bad) in [
         (0, "https://evil.org"),
         (1, ""),
         (2, "short"),
         (3, "plain"),
         (4, "https://www.googleapis.com/auth/gmail.send"),
+        (4, gmail_send.as_str()),
         (5, "gdrive"),
     ] {
         let old = q[index].1;
