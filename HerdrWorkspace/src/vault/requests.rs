@@ -291,7 +291,7 @@ impl Desk {
             }
             // Only a pending record can reach this point. Queue the notice
             // under the same lock and transaction as the decision.
-            wake(&tx, bot, &name, !matches!(action, Action::Cancel), at)?;
+            wake(&tx, bot, id, &name, &action, at)?;
         }
         let limits = match action {
             Action::Cancel if value.is_none() => {
@@ -389,14 +389,25 @@ impl Desk {
     }
 }
 
-fn wake(db: &Connection, bot: &str, name: &str, approved: bool, at: i64) -> Result<(), StoreError> {
+fn wake(db: &Connection, bot: &str, id: &str, name: &str, action: &Action, at: i64) -> Result<(), StoreError> {
     use crate::bots::{Ctx, Settings, rules::{Post, post}};
     let set = Settings::load(db)?;
     let ctx = Ctx { db, now: at, set: &set, zone: set.zone(), cmd: &crate::bots::command() };
-    let outcome = if approved { "approved. Resume the task and check Vault status before use" }
-        else { "denied. Continue without this secret" };
-    let text = format!("[SwarmHub] Vault request {name} was {outcome}.");
-    post(&ctx, Post { bot, text: &text, cause: "outcome", ..Default::default() })?;
+    // Only the generated request ID and validated environment name enter the journal.
+    let approved = |scope: &str| {
+        format!("approved ({scope}). Resume the blocked task now. Check Vault status before use and report if access is unavailable.")
+    };
+    let outcome = match action {
+        Action::Save => approved(&format!("one command within {} minutes", ONCE_MS / 60_000)),
+        Action::AllowRepeated => approved(&format!(
+            "up to {REUSABLE_USES} commands within {} minutes", REUSABLE_MS / 60_000
+        )),
+        Action::AllowPermanently => approved("permanent access for this bot until revoked"),
+        Action::Cancel => "denied. Continue without this secret.".into(),
+    };
+    let text = format!("[SwarmHub] Vault request {id} for {name} was {outcome}");
+    let outbox = post(&ctx, Post { bot, text: &text, cause: "outcome", ..Default::default() })?;
+    db.execute("INSERT INTO vault_wakes(outbox) VALUES(?1)", [outbox])?;
     Ok(())
 }
 
@@ -440,6 +451,8 @@ async fn decide(
     let name = vault
         .requests
         .resolve(&mut db, &vault, &id, action, value, now())?;
+    // The decision and its outbox row are now visible to the delivery loop.
+    crate::bots::desk::kick();
     Ok(Json(Status {
         status: "resolved",
         name,
@@ -1010,29 +1023,62 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn every_decision_queues_one_immediate_metadata_only_wake_for_its_owner() {
+        for (action, outcome) in [
+            (Action::Save, "approved (one command within 5 minutes)"),
+            (Action::AllowRepeated, "approved (up to 10 commands within 30 minutes)"),
+            (Action::AllowPermanently, "approved (permanent access for this bot until revoked)"),
+            (Action::Cancel, "denied"),
+        ] {
+            let (dir, history) = crate::bots::testing::journal(&["Research", "Other"]);
+            let vault = Vault::fixture();
+            let desk = &vault.requests;
+            let owner = registered(&vault, "launch", "research-id");
+            let mut workspace = crate::steer_turn_tests::test_workspace(dir.path().join("unused.sock"), history.clone());
+            workspace.vault = Some(vault.clone());
+            let at = now();
+            desk.request(&history.db().unwrap(), &vault, &owner, NAME, VALUE, VALUE, at).unwrap();
+            let pending = desk.list(at).unwrap().pop().unwrap();
+            let value = (!matches!(action, Action::Cancel)).then(|| VALUE.into());
+            let before = crate::bots::desk::kick_count();
+            let path = Path(pending.id.clone());
+            let Json(response) = decide(State(workspace.clone()), path, Ok(Json(Decision { action, value })))
+                .await.unwrap();
+            assert_eq!(response.status, "resolved");
+            assert!(crate::bots::desk::kick_count() > before);
+            let duplicate = Decision { action: Action::Cancel, value: None };
+            assert!(decide(State(workspace), Path(pending.id.clone()), Ok(Json(duplicate))).await.is_err());
+            let db = history.db().unwrap();
+            assert_eq!(db.query_row("SELECT count(*) FROM bot_outbox", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+            let text: String = db.query_row(
+                "SELECT text FROM bot_outbox o JOIN vault_wakes v ON v.outbox=o.id
+                 WHERE bot='research-id' AND cause='outcome' AND state='pending'
+                   AND created_ms>=?1 AND retry_after_ms<=created_ms AND give_up_ms>created_ms",
+                [at], |r| r.get(0),
+            ).unwrap();
+            assert!(text.contains(&pending.id) && text.contains(NAME) && text.contains(outcome));
+            assert!(!text.contains(VALUE));
+        }
+    }
+
     #[test]
-    fn decisions_wake_only_the_requesting_bot_once_without_values() {
-        let (_dir, history) = crate::bots::testing::journal(&["Research", "Other"]);
+    fn permanent_decision_and_wake_commit_together() {
+        let (_dir, history) = crate::bots::testing::journal(&["Research"]);
         let vault = Vault::fixture();
         let desk = &vault.requests;
         let owner = registered(&vault, "launch", "research-id");
         let mut db = history.db().unwrap();
         let pending = request(&vault, &db, &owner, AT);
-        assert!(desk.resolve(&mut db, &vault, &pending.id, Action::Save, None, AT).is_err());
-        desk.resolve(&mut db, &vault, &pending.id, Action::Save, Some(VALUE.into()), AT).unwrap();
-        assert!(desk.resolve(&mut db, &vault, &pending.id, Action::Cancel, None, AT).is_err());
-        let later = AT + ONCE_MS;
-        let pending = request(&vault, &db, &owner, later);
-        desk.resolve(&mut db, &vault, &pending.id, Action::Cancel, None, later).unwrap();
-        assert!(desk.resolve(&mut db, &vault, &pending.id, Action::Cancel, None, later).is_err());
-        let rows = db.prepare("SELECT bot,state,text FROM bot_outbox ORDER BY id").unwrap()
-            .query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))
-            .unwrap().collect::<Result<Vec<_>,_>>().unwrap();
-        assert_eq!(rows.len(), 2);
-        for ((bot,state,text), outcome) in rows.iter().zip(["approved", "denied"]) {
-            assert_eq!(bot, "research-id");
-            assert_eq!(state, "pending");
-            assert!(text.contains(NAME) && text.contains(outcome) && !text.contains(VALUE));
-        }
+        assert!(desk.resolve(&mut db, &vault, &pending.id, Action::AllowPermanently, None, AT).is_err());
+        assert_eq!(db.query_row("SELECT count(*) FROM bot_outbox", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        desk.resolve(&mut db, &vault, &pending.id, Action::AllowPermanently, Some(VALUE.into()), AT).unwrap();
+        let grant = grants::list(&db, &vault).unwrap().pop().unwrap();
+        assert!(!serde_json::to_string(&grant).unwrap().contains(VALUE));
+        let next = registered(&vault, "next", "research-id");
+        assert!(desk.take(&mut db, &vault, &next, &[NAME.into()], AT + REUSABLE_MS).is_ok());
+        desk.revoke(&mut db, &vault, &grant.id).unwrap();
+        assert!(desk.take(&mut db, &vault, &next, &[NAME.into()], AT + REUSABLE_MS).is_err());
+        assert!(grants::list(&db, &vault).unwrap().is_empty());
     }
 }

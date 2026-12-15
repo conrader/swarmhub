@@ -51,3 +51,24 @@ import Testing
     #expect(grant.bot == "Research" && grant.name == "TOKEN")
     #expect(try HerdrVault.path(grant.id, under: "/api/vault/grants") == "/api/vault/grants/00112233445566778899aabbccddeeff")
 }
+
+@Test func vaultPermanentApprovalRequiresExplicitBridgeSupport() async throws {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let client = HerdrClient(baseURL: URL(string: "http://example.invalid")!, token: "fixture")
+    for capability in ["", #","can_allow_permanently":false"#, #","can_allow_permanently":true"#] {
+        let json = """
+        {"id":"00112233445566778899aabbccddeeff","bot":"Research","name":"TOKEN",
+         "label":"Reports","description":"Read reports","needs_value":false\(capability)}
+        """
+        let request = try decoder.decode(HerdrVault.Request.self, from: Data(json.utf8))
+        if capability.hasSuffix("true") {
+            #expect(request.accessOptions == [.once, .repeated, .permanent])
+        } else {
+            #expect(request.accessOptions == [.once, .repeated])
+            await #expect(throws: HerdrClient.Failure.http(0, "Permanent access is unavailable for this request.")) {
+                try await client.vaultDecide(request, .allowPermanently(nil))
+            }
+        }
+    }
+}

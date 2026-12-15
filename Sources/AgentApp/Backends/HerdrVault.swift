@@ -22,6 +22,12 @@ enum HerdrVault {
         let name: String
     }
 
+    enum Access: String, Sendable {
+        case once = "One command within 5 minutes"
+        case repeated = "Allow up to 10 commands in 30 minutes"
+        case permanent = "Allow permanently for this bot"
+    }
+
     struct Request: Decodable, Identifiable, Sendable {
         let id: String
         let bot: String
@@ -30,6 +36,10 @@ enum HerdrVault {
         let description: String
         let needsValue: Bool
         var canAllowPermanently: Bool?
+
+        var accessOptions: [Access] {
+            canAllowPermanently == true ? [.once, .repeated, .permanent] : [.once, .repeated]
+        }
     }
 
     enum Decision: Sendable {
@@ -75,6 +85,9 @@ extension HerdrClient {
     }
 
     func vaultDecide(_ pending: HerdrVault.Request, _ decision: HerdrVault.Decision) async throws {
+        if case .allowPermanently = decision, !pending.accessOptions.contains(.permanent) {
+            throw Failure.http(0, "Permanent access is unavailable for this request.")
+        }
         let path = try HerdrVault.path(pending.id, under: "/api/vault/requests")
         try await vaultWrite(path, decision.body)
     }
