@@ -1,7 +1,7 @@
 import test, { mock } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
-import { gate, allowedAddress, startProxy, privatePair, parseDenyList, REFUSAL_PAGE } from "../door.mjs";
+import { gate, allowedAddress, startProxy, privatePair, parseDenyList, parseLanEndpoints, REFUSAL_PAGE } from "../door.mjs";
 
 const localPair = { host: "127.0.0.1", peer: "127.0.0.1" };
 const secrets = { view: "a".repeat(64), control: "b".repeat(64), tool: "c".repeat(64) };
@@ -249,5 +249,75 @@ test("proxy binds only the selected address and drops connections from another p
 test("proxy refuses a missing or wildcard bind or peer address", () => {
   for (const pair of [undefined, {}, { host: "0.0.0.0", peer: "127.0.0.1" }, { host: "127.0.0.1", peer: "0.0.0.0" }]) {
     assert.throws(() => startProxy(0, pair), /requires explicit/);
+  }
+});
+
+const lan = "192.168.0.1:80,192.168.0.1:8443,192.168.0.140:8006";
+const get = (endpoint, host = endpoint) => `GET http://${endpoint}/ HTTP/1.1\r\nHost: ${host}\r\n\r\n`;
+const tunnel = (endpoint) => `CONNECT ${endpoint} HTTP/1.1\r\nHost: ${endpoint}\r\n\r\n`;
+
+test("LAN exceptions require an entire list of canonical RFC1918 IPv4 endpoints", () => {
+  assert.deepEqual([...parseLanEndpoints(lan)], lan.split(","));
+  assert.equal(parseLanEndpoints("10.0.0.1:1,172.31.0.1:65535").size, 2);
+  for (const bad of [
+    "", "router.local:80", "*:80", "10.0.0.*:80", "10.0.0.1/24:80", "10.0.0.1",
+    "10.0.0.1:80-81", "10.0.0.1:080", "10.0.0.1:0", "10.0.0.1:65536", "10.0.0.1:80:81",
+    " 10.0.0.1:80", "010.0.0.1:80", "127.0.0.1:80", "0.0.0.0:80", "169.254.169.254:80",
+    "100.64.1.1:80", "224.1.1.1:80", "192.168.0.255:80", "255.255.255.255:80", "8.8.8.8:8080",
+    "[::]:80", "[::1]:80", "[fe80::1]:80", "[fd00:ec2::254]:80", "[::ffff:10.0.0.1]:80",
+  ]) assert.equal(parseLanEndpoints(`${lan},${bad}`).size, 0, bad);
+});
+
+test("no LAN configuration leaves HTTP and CONNECT closed", async (t) => {
+  assert.equal(parseLanEndpoints(undefined).size, 0);
+  const proxy = await startProxy(0, localPair, undefined, { lan: "" });
+  t.after(() => proxy.close());
+  for (const endpoint of [...lan.split(","), "192.168.0.1:443", "93.184.216.34:8006"]) {
+    for (const method of [get, tunnel]) assert.match(await request(proxy.address().port, method(endpoint)), /^HTTP\/1.1 403/);
+  }
+});
+
+test("door environment allows only listed sockets and rechecks redirect destinations", async (t) => {
+  const origin = await listen((s) => {
+    s.on("error", () => {});
+    s.end("HTTP/1.1 302 Found\r\nLocation: http://192.168.0.2/\r\nContent-Length: 0\r\n\r\n");
+  });
+  t.after(() => origin.close());
+  const connect = net.connect;
+  const hits = [];
+  t.mock.method(net, "connect", (port, ip) => {
+    if (ip === localPair.host) return connect(port, ip);
+    hits.push(`${ip}:${port}`);
+    return connect(origin.address().port, localPair.host);
+  });
+  const previous = process.env.SWARMHUB_ALLOW_LAN_ENDPOINTS;
+  process.env.SWARMHUB_ALLOW_LAN_ENDPOINTS = lan;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SWARMHUB_ALLOW_LAN_ENDPOINTS;
+    else process.env.SWARMHUB_ALLOW_LAN_ENDPOINTS = previous;
+  });
+  const proxy = await startProxy(0, localPair, async (host) => net.isIP(host) ? [host] : ["192.168.0.1"], { deny: [] });
+  t.after(() => proxy.close());
+  const send = (msg) => request(proxy.address().port, msg);
+  for (const endpoint of lan.split(",")) {
+    assert.match(await send(get(endpoint)), /^HTTP\/1.1 302.*Location: http:\/\/192\.168\.0\.2\//s);
+    assert.match(await send(tunnel(endpoint)), /^HTTP\/1.1 200 Connection Established/);
+  }
+  assert.match(await send(get("192.168.0.1")), /^HTTP\/1.1 302/);
+  for (const endpoint of ["192.168.0.2:80", "192.168.0.1:22", "192.168.0.1:443", "192.168.0.1:8006",
+    "192.168.0.140:8443", "93.184.216.34:8443", "router.local:80", "router.local:8443"]) {
+    for (const method of [get, tunnel]) assert.match(await send(method(endpoint)), /^HTTP\/1.1 403/);
+  }
+  assert.match(await send(get("192.168.0.1", "192.168.0.2")), /^HTTP\/1.1 403/);
+  assert.match(await send(get("0xc0a80001")), /^HTTP\/1.1 403/);
+  assert.deepEqual(hits, [...lan.split(",").flatMap((ep) => [ep, ep]), "192.168.0.1:80"]);
+});
+
+test("host and Docker gateway denies always override LAN exceptions", async (t) => {
+  for (const deny of ["192.168.0.1", "::ffff:192.168.0.1", "192.168.0.0/24"]) {
+    const proxy = await startProxy(0, localPair, undefined, { lan, deny: parseDenyList(deny) });
+    t.after(() => proxy.close());
+    assert.match(await request(proxy.address().port, get("192.168.0.1")), /^HTTP\/1.1 403/);
+    assert.match(await request(proxy.address().port, tunnel("192.168.0.1:8443")), /^HTTP\/1.1 403/);
   }
 });

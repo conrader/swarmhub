@@ -1270,7 +1270,7 @@ struct Asked {
 }
 
 fn asked(arguments: impl Iterator<Item = OsString>) -> Result<Asked, Stop> {
-    const USAGE: &str = "Usage: swarmhub-herdr service status|install|run|remove|prepare|add-ai PROGRAM|browser enable|disable|status [--port N] [--label NAME] [--answer-first-time] [--undo] [--allow-rootful] [--json]";
+    const USAGE: &str = "Usage: swarmhub-herdr service status|install|run|remove|prepare|add-ai PROGRAM|browser enable|disable|status|set-lan [--port N] [--label NAME] [--answer-first-time] [--undo] [--allow-rootful] [--json]";
     let mut asked = Asked {
         json: false,
         answer: false,
@@ -1948,13 +1948,13 @@ pub(crate) async fn cli() -> Result<(), Failed> {
             Ok(json!({"first_time": said, "did": did_lines(&said)}))
         }
         _ => Err(Stop::failed(
-            "Usage: swarmhub-herdr service status|install|run|remove|prepare|add-ai PROGRAM|browser enable|disable|status [--port N] [--label NAME] [--answer-first-time] [--undo] [--allow-rootful] [--json]",
+            "Usage: swarmhub-herdr service status|install|run|remove|prepare|add-ai PROGRAM|browser enable|disable|status|set-lan [--port N] [--label NAME] [--answer-first-time] [--undo] [--allow-rootful] [--json]",
         )),
     };
     print(json, result)
 }
 
-const BROWSER_USAGE: &str = "Usage: swarmhub-herdr service browser enable [--docker-context NAME | --docker-host unix:///PATH] [--allow-rootful] | disable | status [--json]";
+const BROWSER_USAGE: &str = "Usage: swarmhub-herdr service browser enable [--docker-context NAME | --docker-host unix:///PATH] [--allow-rootful] | disable | status | set-lan IP:PORT,... [--json]";
 
 /// `service browser ...` from the command line: progress lines of `enable` go to stdout, or to stderr under `--json`.
 async fn browser_cli(args: Vec<String>, json: bool) -> Result<(), Failed> {
@@ -1978,6 +1978,13 @@ async fn browser(
 ) -> Result<Value, Stop> {
     let mut words = args.iter().filter(|a| a.as_str() != "--json");
     let verb = words.next().map(String::as_str).unwrap_or_default();
+    if verb == "set-lan" {
+        let list = words.next().ok_or_else(|| Stop::failed(BROWSER_USAGE))?;
+        if words.next().is_some() {
+            return Err(Stop::failed(BROWSER_USAGE));
+        }
+        return crate::browser_box::set_lan(&places.data, folders, list).await.map_err(Stop::failed);
+    }
     use crate::browser_box::{RootfulApproval, runtime::DockerTarget};
     let mut allow_rootful = false;
     let mut requested = None;
@@ -2327,6 +2334,28 @@ mod tests {
     const PUBLISHED: &str = "registry.example/swarmhub-browser@sha256:abc";
 
     #[tokio::test]
+    async fn browser_lan_cli_replaces_only_while_disabled_and_reports_saved_list() {
+        let root = tempfile::tempdir().unwrap();
+        let data = places(root.path()).data;
+        let list = "192.168.0.1:80,192.168.0.1:8443,192.168.0.140:8006";
+        browser_run(root.path(), &[], PUBLISHED, &["set-lan", list]).await.unwrap();
+        for args in [vec!["set-lan"], vec!["set-lan", "10.0.0.2:80,*"], vec!["set-lan", list, "extra"]] {
+            assert!(browser_run(root.path(), &[], PUBLISHED, &args).await.is_err());
+        }
+        let status = browser_run(root.path(), &[], PUBLISHED, &["status"]).await.unwrap();
+        assert_eq!(status["allow_lan_endpoints"], list);
+        let mut set = crate::browser_box::settings(&data);
+        set.enabled = true;
+        crate::browser_box::save(&data, &set).unwrap();
+        assert!(browser_run(root.path(), &[], PUBLISHED, &["set-lan", ""]).await.is_err());
+        assert_eq!(crate::browser_box::settings(&data), set);
+        set.enabled = false;
+        crate::browser_box::save(&data, &set).unwrap();
+        browser_run(root.path(), &[], PUBLISHED, &["set-lan", ""]).await.unwrap();
+        assert!(crate::browser_box::settings(&data).allow_lan_endpoints.is_empty());
+    }
+
+    #[tokio::test]
     async fn browser_setup_finds_docker_from_the_service_path_without_a_login_shell() {
         let root = tempfile::tempdir().unwrap();
         let folders = fake_runtime(root.path(), "docker", "");
@@ -2442,7 +2471,7 @@ mod tests {
         let owner = Owner::new(&places(root).data, "ab").unwrap();
         runtime.prepare_resources(&owner).await.unwrap();
         runtime.exec(runtime.create_box(&owner, PUBLISHED, &crate::browser_box::runtime::Locale::default())).await.unwrap();
-        runtime.exec(runtime.create_door(&owner, PUBLISHED, &[])).await.unwrap();
+        runtime.exec(runtime.create_door(&owner, PUBLISHED, &[], "")).await.unwrap();
     }
 
     #[tokio::test]

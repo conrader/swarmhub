@@ -139,6 +139,47 @@ when applying the approval. Docker retains its usual registry authentication
 through the saved config directory. Credential helpers must be available to the
 service account.
 
+### Browser Box LAN access
+
+By default the door permits only public destinations on ports 80 and 443.
+To let the browser bot reach specific admin panels, use a workspace binary
+and a Browser Box image that both support LAN access. An older pinned image
+ignores the new setting and continues blocking private destinations.
+
+On the bridge machine, use the service account and workspace data directory
+described above. Finish active browser sessions first. Disabling stops all
+boxes and preserves their profiles.
+
+```sh
+swarmhub-herdr service browser disable
+swarmhub-herdr service browser set-lan '192.168.0.1:80,192.168.0.1:8443,192.168.0.140:8006'
+swarmhub-herdr service browser status --json
+swarmhub-herdr service browser enable
+```
+
+Check each command succeeds before continuing. Use the usual Docker approval
+options when enabling. To revoke all LAN access, repeat with `set-lan ''`.
+The command replaces the whole list while disabled. It saves
+`allow_lan_endpoints` in `browser-box.json`. Both status and
+`GET /api/browser-box` report the saved list. Only the server CLI changes it.
+The Mac switch retains the list across off/on cycles.
+
+Use comma-separated RFC1918 IPv4 literals with decimal ports 1–65535 and no
+spaces or leading zeroes. Addresses ending in .0 or .255 are reserved here.
+Names, IPv6, Tailscale, loopback, metadata, ranges and wildcards are excluded.
+The workspace rechecks host addresses when creating each door and passes
+`SWARMHUB_ALLOW_LAN_ENDPOINTS` only to that container. Any invalid or denied
+entry disables all exceptions in the door. `SWARMHUB_DENY_ADDRESSES` always
+wins, including Docker gateway addresses in that list.
+
+Use literal IPs in URLs. Each redirect destination needs its own permission.
+The grant covers both HTTP and TCP tunnels via CONNECT. Any page in any
+Browser Box on this workspace can attempt to use these endpoints. Approve
+only trusted services, avoid forwarding proxies, and review the list when
+devices or networks change. The setting does not affect paired Mac Chrome.
+
+### Browser Box cookie prompts
+
 Browser Box automatically dismisses recognized cookie prompts while a bot is
 browsing or a person is watching or controlling the browser. The service uses
 its existing browser-level DevTools connection to install an isolated script in

@@ -13,7 +13,7 @@ mod setup;
 pub(crate) mod watch;
 
 pub(crate) use routes::known;
-pub(crate) use setup::{RootfulApproval, disable, enable_selected, status as setup_status, stop_all};
+pub(crate) use setup::{RootfulApproval, disable, enable_selected, set_lan, status as setup_status, stop_all};
 
 use crate::Workspace;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -54,6 +54,8 @@ pub(crate) struct Secrets {
 #[serde(default)]
 pub(crate) struct Settings {
     pub enabled: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub allow_lan_endpoints: String,
     /// A disable invalidates outstanding Chrome invitations, including across CLI and bridge processes.
     #[serde(skip_serializing_if = "zero_revision")]
     pub(crate) pairing_revision: u64,
@@ -618,6 +620,30 @@ pub(crate) fn deny_list(addresses: &[String]) -> Vec<String> {
     deny
 }
 
+/// Keep in sync with parseLanEndpoints in door.mjs. The workspace generates
+/// exact IPv4 denies and IPv6 prefixes. Only RFC1918 IPv4 literals can opt in.
+fn validate_lan(text: &str, deny: &[String]) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    if deny.is_empty() {
+        return Err("Cannot verify the host addresses for LAN access.".into());
+    }
+    for item in text.split(',') {
+        let invalid = || "Use comma-separated private IPv4:port endpoints, for example 192.168.0.1:80.".to_string();
+        let addr = item.parse::<std::net::SocketAddrV4>().map_err(|_| invalid())?;
+        if addr.to_string() != item || addr.port() == 0 || !addr.ip().is_private()
+            || matches!(addr.ip().octets()[3], 0 | 255)
+        {
+            return Err(invalid());
+        }
+        if deny.iter().any(|entry| entry.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical() == IpAddr::V4(*addr.ip()))) {
+            return Err("Browser Box cannot access this server's addresses.".into());
+        }
+    }
+    Ok(())
+}
+
 /// Opens the door's port and passes its gate: `SWARMHUB <secret>\n`, answered `OK\n`.
 async fn knock(port: u16, secret: &str) -> Result<TcpStream, String> {
     let attempt = async {
@@ -954,7 +980,7 @@ impl Boxes {
             cleanup::begin(data, bot, daemon, true, !existing_profile)?;
             let started = async {
                 self.check_present(bot)?;
-                let result = self.start(&runtime, &owner).await?;
+                let result = self.start(&runtime, &owner, &set.allow_lan_endpoints).await?;
                 cleanup::started(data, bot)?;
                 Ok::<_, String>(result)
             }
@@ -1179,7 +1205,7 @@ impl Boxes {
         Ok(())
     }
 
-    async fn start(&self, runtime: &Runtime, owner: &runtime::Owner) -> Result<(u16, Secrets), String> {
+    async fn start(&self, runtime: &Runtime, owner: &runtime::Owner, lan: &str) -> Result<(u16, Secrets), String> {
         let stage = |label: &'static str| move |why: String| could_not_start(format!("{label}: {why}"));
         runtime
             .cleanup(owner, true, false, false)
@@ -1190,7 +1216,9 @@ impl Boxes {
             .await
             .map_err(stage("preparing private network and profile"))?;
         let secrets = Secrets::generate()?;
-        let door = runtime.create_door(owner, &self.image, &deny_list(&host_addresses()));
+        let deny = deny_list(&host_addresses());
+        validate_lan(lan, &deny)?;
+        let door = runtime.create_door(owner, &self.image, &deny, lan);
         let door_id = runtime
             .exec_with_env(door, Runtime::door_env(&secrets))
             .await
@@ -2408,6 +2436,22 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn lan_requires_canonical_private_endpoints_and_excludes_the_host() {
+        let deny = deny_list(&["192.168.0.2".into(), "::ffff:10.0.0.1".into()]);
+        validate_lan("", &[]).unwrap();
+        validate_lan("192.168.0.1:80,172.16.0.1:65535,10.1.1.1:1", &deny).unwrap();
+        assert!(validate_lan("192.168.0.1:80", &[]).is_err());
+        for bad in [
+            "192.168.0.2:80", "10.0.0.1:80", "127.0.0.1:80", "0.0.0.0:80", "169.254.169.254:80",
+            "100.64.0.1:80", "224.1.1.1:80", "192.168.0.255:80", "8.8.8.8:443", "[::1]:80",
+            "[fd00:ec2::254]:80", "router:80", "10.0.0.*:80", "10.0.0.1/24:80", "10.0.0.2",
+            "10.0.0.2:0", "10.0.0.2:080", "10.0.0.2:65536", "10.0.0.2:80-81", "10.0.0.2:80,",
+        ] {
+            assert!(validate_lan(bad, &deny).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn settings_default_off_and_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         assert!(!enabled(dir.path()));
@@ -2421,6 +2465,7 @@ mod tests {
             bot: Some("ana".into()),
             bot_by: Some("the person".into()),
             bot_at_ms: Some(5),
+            allow_lan_endpoints: String::new(),
             pairing_revision: 0,
         };
         save(dir.path(), &saved).unwrap();
@@ -3775,6 +3820,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                allow_lan_endpoints: String::new(),
                 pairing_revision: 0,
             },
         )
@@ -3808,6 +3854,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                allow_lan_endpoints: String::new(),
                 pairing_revision: 0,
             },
         )
@@ -4078,6 +4125,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                allow_lan_endpoints: String::new(),
                 pairing_revision: 0,
             },
         )

@@ -124,7 +124,7 @@ pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Val
         let diagnosis = if has_saved { "unavailable" } else { "not_installed" };
         let prep_command = prep_command_for(diagnosis, None, user.as_deref());
         return json!({
-            "enabled": set.enabled, "runtime": null, "rootless": null,
+            "enabled": set.enabled, "allow_lan_endpoints": set.allow_lan_endpoints, "runtime": null, "rootless": null,
             "isolates": if has_saved {
                 runtime_unavailable(&set)
             } else {
@@ -169,7 +169,7 @@ pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Val
     let socket = host.and_then(standard_docker_socket);
     let prep_command = prep_command_for(diagnosis, host, user.as_deref());
     json!({
-        "enabled": set.enabled, "runtime": name(found.kind), "rootless": found.known.then_some(found.rootless),
+        "enabled": set.enabled, "allow_lan_endpoints": set.allow_lan_endpoints, "runtime": name(found.kind), "rootless": found.known.then_some(found.rootless),
         "isolates": isolates, "image": image, "install": null, "workspace_data": data, "legacy_recovery": legacy_recovery,
         "daemon": found.daemon, "docker_target": found.selection.as_ref().map(|selection| selection.description()),
         "diagnosis": diagnosis, "user": user, "socket": socket, "prep_command": prep_command,
@@ -324,6 +324,22 @@ pub(crate) async fn enable_selected(
     }
     say("The browser box is on.");
     Ok(status(data, folders, image).await)
+}
+
+/// Local workspace administrator only. Ensure a failed disable did not leave
+/// a door running with the previous permissions before recording a replacement.
+pub(crate) async fn set_lan(data: &Path, folders: &[PathBuf], list: &str) -> Result<Value, String> {
+    let _setup = lifecycle_guard(data, true).await?;
+    if read_settings(data).map_err(|why| why.to_string())?.enabled {
+        return Err("Disable Browser Box before changing LAN access.".into());
+    }
+    super::validate_lan(list, &super::deny_list(&super::host_addresses()))?;
+    stop_all_locked(data, folders).await?;
+    update_settings(data, |set| {
+        set.allow_lan_endpoints = list.to_owned();
+        true
+    }).map_err(|why| why.to_string())?;
+    Ok(json!({"allow_lan_endpoints": list}))
 }
 
 /// Saves `enabled: false` and advances the revision watched by the bridge's Chrome socket,

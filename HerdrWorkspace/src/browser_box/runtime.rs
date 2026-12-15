@@ -666,7 +666,7 @@ impl Runtime {
     }
 
     /// Step 1 of a start: the door on the default network, publishing only loopback.
-    pub(crate) fn create_door(&self, owner: &Owner, image: &str, deny: &[String]) -> Vec<OsString> {
+    pub(crate) fn create_door(&self, owner: &Owner, image: &str, deny: &[String], lan: &str) -> Vec<OsString> {
         let mut args = os(&["create", "--name"]);
         args.push(owner.door_name().into());
         args.extend(owner.labels("door"));
@@ -692,6 +692,9 @@ impl Runtime {
         ];
         if !deny.is_empty() {
             env.push(format!("SWARMHUB_DENY_ADDRESSES={}", deny.join(",")));
+        }
+        if !lan.is_empty() {
+            env.push(format!("SWARMHUB_ALLOW_LAN_ENDPOINTS={lan}"));
         }
         for item in env {
             args.push("-e".into());
@@ -1248,12 +1251,13 @@ mod tests {
 
     #[test]
     fn door_publishes_only_loopback() {
-        let a = strs(&rt(Kind::Docker).create_door(&owner(), IMG, &[]));
+        let a = strs(&rt(Kind::Docker).create_door(&owner(), IMG, &[], ""));
         assert!(has_pair(&a, "-p", "127.0.0.1::7000"));
         assert_eq!(a.iter().filter(|x| *x == "-p").count(), 1);
         assert!(has_pair(&a, "--network", "bridge"));
         assert!(has_pair(&a, "-e", "SWARMHUB_BOX_HOST=box"));
         assert!(!a.iter().any(|x| x.starts_with("SWARMHUB_DENY_ADDRESSES")));
+        assert!(!a.iter().any(|x| x.starts_with("SWARMHUB_ALLOW_LAN_ENDPOINTS")));
         assert_eq!(
             a[a.len() - 3..],
             [
@@ -1268,7 +1272,8 @@ mod tests {
     fn door_passes_deny_list_and_connects_with_alias() {
         let owner = owner();
         let deny = vec!["192.168.1.5".to_string(), "10.0.0.2".to_string()];
-        let a = strs(&rt(Kind::Docker).create_door(&owner, IMG, &deny));
+        let a = strs(&rt(Kind::Docker).create_door(&owner, IMG, &deny, "192.168.0.1:80,192.168.0.1:8443"));
+        assert!(has_pair(&a, "-e", "SWARMHUB_ALLOW_LAN_ENDPOINTS=192.168.0.1:80,192.168.0.1:8443"));
         assert!(has_pair(&a, "-e", "SWARMHUB_DENY_ADDRESSES=192.168.1.5,10.0.0.2"));
         let c = strs(&rt(Kind::Docker).connect_door(&owner));
         assert_eq!(
@@ -1288,7 +1293,7 @@ mod tests {
     fn secrets_are_not_in_argv_at_all() {
         let owner = owner();
         let s = secrets();
-        let a = strs(&rt(Kind::Docker).create_door(&owner, IMG, &[]));
+        let a = strs(&rt(Kind::Docker).create_door(&owner, IMG, &[], ""));
         for secret in [&s.view, &s.control, &s.tool] {
             assert!(!a.iter().any(|x| x.contains(secret.as_str())));
         }
@@ -1339,7 +1344,7 @@ mod tests {
     fn podman_uses_its_default_network_name() {
         assert_eq!(rt(Kind::Podman).default_network(), "podman");
         assert_eq!(rt(Kind::Docker).default_network(), "bridge");
-        let a = strs(&rt(Kind::Podman).create_door(&owner(), IMG, &[]));
+        let a = strs(&rt(Kind::Podman).create_door(&owner(), IMG, &[], ""));
         assert!(has_pair(&a, "--network", "podman"));
     }
 

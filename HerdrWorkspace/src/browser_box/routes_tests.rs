@@ -351,6 +351,14 @@ async fn the_server_setting_turns_on_and_off() {
     let rig = rig("ab", false).await;
     let (code, status) = rig.get("/api/browser-box").await;
     assert_eq!((code, status["enabled"].clone(), status["runtime"].clone()), (200, json!(false), json!("docker")));
+    assert_eq!(status["allow_lan_endpoints"], "");
+    let list = "192.168.0.1:8443";
+    let data = crate::browser_box::data(&rig.w);
+    let mut set = crate::browser_box::settings(data);
+    set.allow_lan_endpoints = list.into();
+    crate::browser_box::save(data, &set).unwrap();
+    assert_eq!(rig.get("/api/browser-box").await.1["allow_lan_endpoints"], list);
+    assert_eq!(rig.post("/api/browser-box", json!({"enabled":false,"allow_lan_endpoints":""})).await.0, 422);
     // The fake Docker is not rootless: the flag is needed, and the refusal is a 409 with the sentence.
     let (code, refused) = rig.post("/api/browser-box", json!({"enabled":true,"allow_rootful":false})).await;
     assert_eq!(code, 409);
@@ -368,6 +376,7 @@ async fn the_server_setting_turns_on_and_off() {
     assert_eq!(rig.get(&format!("/api/browser-boxes/{}", rig.bot)).await.1["state"], "stopped");
     let (code, off) = rig.post("/api/browser-box", json!({"enabled":false})).await;
     assert_eq!((code, off["enabled"].clone()), (200, json!(false)));
+    assert_eq!(off["allow_lan_endpoints"], list);
     assert_eq!(rig.get(&format!("/api/browser-boxes/{}", rig.bot)).await.1["state"], "off");
 }
 

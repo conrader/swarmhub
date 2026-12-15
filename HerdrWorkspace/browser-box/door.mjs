@@ -1,6 +1,6 @@
 // The door: the only way into and out of a browser box.
 //  - gate (port 7000): one secret line picks the VNC view / VNC control / tool service in the box.
-//  - proxy (port 3128): the box's only route to the internet; refuses private addresses.
+//  - proxy (port 3128): the box's only route to the internet; refuses private addresses except approved LAN endpoints.
 // Node built-ins only.
 import net from "node:net";
 import dns from "node:dns/promises";
@@ -217,6 +217,34 @@ function parseHostPort(text, defaultPort) {
   return { host: m[1], port: m[2] ? Number(m[2]) : defaultPort };
 }
 
+// Keep in sync with validate_lan in browser_box.rs. Invalid configuration
+// disables the whole exception list. Never use a DNS answer to grant LAN access.
+export function parseLanEndpoints(text, deny = []) {
+  const endpoints = new Set();
+  if (!text) return endpoints;
+  for (const item of text.split(",")) {
+    const [ip, port, extra] = item.split(":");
+    if (extra !== undefined || !net.isIPv4(ip) || !/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) return new Set();
+    const bytes = bytesOf(ip);
+    const [a, b, , d] = bytes;
+    const privateV4 = a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+    if (!privateV4 || d === 0 || d === 255 || deny.some((entry) => inEntry(bytes, entry))) return new Set();
+    endpoints.add(item);
+  }
+  return endpoints;
+}
+
+function matchesLanAuthority(method, target, headers, host, port) {
+  const endpoint = `${host}:${port}`;
+  if (method === "CONNECT") return target === endpoint;
+  // URL normalizes alternate numeric spellings. Require a literal authority
+  // and a matching Host so the origin receives only the approved destination.
+  const authority = target.match(/^http:\/\/([^/?#]+)/i)?.[1];
+  const matches = (value) => value === endpoint || (port === 80 && value === host);
+  const hosts = headers.filter((line) => /^host\s*:/i.test(line));
+  return matches(authority) && hosts.length === 1 && matches(hosts[0].slice(5).trim());
+}
+
 async function checked(resolve, host, port, options) {
   if (!options.ports.has(port)) return null;
   let addresses;
@@ -271,6 +299,7 @@ export function startProxy(port, pair, resolve = defaultResolve, opts = {}) {
   }
   const deny = opts.deny ?? parseDenyList(process.env.SWARMHUB_DENY_ADDRESSES);
   const options = {
+    lan: parseLanEndpoints(opts.lan ?? process.env.SWARMHUB_ALLOW_LAN_ENDPOINTS, deny),
     ports: opts.ports ?? new Set([80, 443]),
     allowed: opts.allowed ?? ((a) => allowedAddress(a, deny)),
   };
@@ -321,7 +350,15 @@ export function startProxy(port, pair, resolve = defaultResolve, opts = {}) {
         ]);
         bodyLeft -= Math.min(bodyLeft, body.length);
       }
-      const address = await checked(resolve, host, targetPort, options);
+      // Pin the socket to the literal. Location is passed back to Chrome,
+      // which must ask the proxy again for each new destination.
+      let address;
+      if (options.lan.has(`${host}:${targetPort}`)) {
+        if (!matchesLanAuthority(method, target, headerLines, host, targetPort)) return refuse(client);
+        address = host;
+      } else {
+        address = await checked(resolve, host, targetPort, options);
+      }
       if (address === undefined) return refuse(client, 502, "Bad Gateway");
       if (address === null) return refuse(client, 403);
       const upstream = net.connect(targetPort, address);
