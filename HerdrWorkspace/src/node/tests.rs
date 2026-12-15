@@ -1,0 +1,193 @@
+use super::*;
+use auth::Node;
+use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
+
+#[test]
+fn address_boundaries() {
+    for ip in [
+        "0.0.0.0",
+        "::",
+        "192.168.1.1",
+        "10.0.0.1",
+        "100.63.255.255",
+        "100.128.0.0",
+        "8.8.8.8",
+        "fd7a:115c:a1e1::1",
+        "::ffff:100.64.1.1",
+        "127.0.0.1",
+        "::1",
+    ] {
+        assert!(!auth::tailnet(ip.parse().unwrap()), "{ip}");
+    }
+    for ip in ["100.64.0.0", "100.127.255.255", "fd7a:115c:a1e0::1"] {
+        assert!(auth::tailnet(ip.parse().unwrap()), "{ip}");
+    }
+}
+
+fn fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    init(path).unwrap();
+    // Fresh throwaway CA, same-CA unpinned leaf, and an unrelated client root.
+    let output=std::process::Command::new("sh").current_dir(path).arg("-ec").arg(r#"
+umask 077
+for ca in ca rogue; do
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=$ca -keyout $ca.key -out $ca.pem
+done
+for name in server client other rsi untrusted; do
+    ca=ca
+    if [ "$name" = untrusted ]; then ca=rogue; fi
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=$name -keyout $name.key -out req
+    printf "subjectAltName=IP:127.0.0.1\n" > ext
+    openssl x509 -req -in req -CA $ca.pem -CAkey $ca.key -CAcreateserial -days 1 -extfile ext -out $name.pem
+done
+"#).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let pin = |name: &str| {
+        digest(
+            CertificateDer::from_pem_file(path.join(name))
+                .unwrap()
+                .as_ref(),
+        )
+    };
+    let policy = json!({"bind":"127.0.0.1","node_id":"test","expires_at":now()+3600,
+        "server_sha256":pin("server.pem"),"coordinator":{"node_id":"fixture","sha256":pin("client.pem")},
+        "rsi":{"node_id":"fixture","sha256":pin("rsi.pem")}});
+    let file = path.join("policy.json");
+    fs::write(&file, policy.to_string()).unwrap();
+    fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+    dir
+}
+
+#[test]
+fn enrollment_fails_closed() {
+    let dir = fixture();
+    let path = dir.path();
+    let file = path.join("policy.json");
+    let policy: Value = serde_json::from_slice(&read(&file).unwrap()).unwrap();
+    for (field, bad) in [
+        ("bind", json!("0.0.0.0")),
+        ("bind", json!("192.168.0.1")),
+        ("expires_at", json!(now())),
+        ("server_sha256", json!("ff".repeat(32))),
+        ("unexpected", json!(true)),
+        ("rsi", policy["coordinator"].clone()),
+    ] {
+        let mut changed = policy.clone();
+        changed[field] = bad;
+        fs::write(&file, changed.to_string()).unwrap();
+        assert!(Node::load(path).is_err(), "{field}");
+    }
+    let mut rotated = policy.clone();
+    rotated["coordinator"]["previous"] = json!({"sha256":"aa".repeat(32),"until":now()+90000});
+    fs::write(&file, rotated.to_string()).unwrap();
+    assert!(Node::load(path).is_err());
+    fs::write(&file, policy.to_string()).unwrap();
+    fs::set_permissions(path.join("server.key"), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(Node::load(path).is_err());
+}
+
+#[tokio::test]
+async fn loopback_mtls() {
+    let dir = fixture();
+    let path = dir.path();
+    let node = Node::load(path).unwrap();
+    let public = node.signing.public_key().as_ref().to_vec();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("https://{}/v1", listener.local_addr().unwrap());
+    let task = tokio::spawn(api::serve(listener, node));
+    let client = |name: &str| {
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(&read(&path.join("ca.pem")).unwrap()).unwrap(),
+            );
+        if !name.is_empty() {
+            let mut pem = read(&path.join(format!("{name}.pem"))).unwrap();
+            pem.extend(read(&path.join(format!("{name}.key"))).unwrap());
+            builder = builder.identity(reqwest::Identity::from_pem(&pem).unwrap());
+        }
+        builder.build().unwrap()
+    };
+    let health = format!("{base}/health");
+    for name in ["", "untrusted"] {
+        assert!(client(name).get(&health).send().await.is_err(), "{name}");
+    }
+    assert_eq!(
+        client("other").get(&health).send().await.unwrap().status(),
+        403
+    );
+    let coordinator = client("client");
+    for endpoint in ["hello", "health"] {
+        let res = coordinator
+            .get(format!("{base}/{endpoint}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let value: Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+        assert_eq!(value["node_id"], "test");
+        assert_eq!(value["ready"], true);
+        assert_eq!(
+            value["capabilities"],
+            json!(["hello", "health", "telemetry"])
+        );
+        assert_eq!(value["protocol_max"], 1);
+    }
+    for name in ["projects", "jobs", "leases"] {
+        assert_eq!(
+            coordinator
+                .get(format!("{base}/{name}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+    assert_eq!(
+        coordinator.post(&health).send().await.unwrap().status(),
+        405
+    );
+    assert_eq!(
+        coordinator
+            .get(&health)
+            .body("bad")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let rsi = client("rsi");
+    for sequence in 1..=2 {
+        let res = rsi.get(format!("{base}/telemetry")).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        let value: Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+        let sample = &value["sample"];
+        assert_eq!(sample["sequence"], sequence);
+        assert_eq!(sample["stale_after_seconds"], 90);
+        assert_eq!(sample["capacity"]["heavy_slots"], 0);
+        let sig = STANDARD
+            .decode(value["signature"].as_str().unwrap())
+            .unwrap();
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &public)
+            .verify(&serde_json::to_vec(sample).unwrap(), &sig)
+            .unwrap();
+    }
+    assert_eq!(
+        Node::load(path).unwrap().sample().unwrap()["sample"]["sequence"],
+        3
+    );
+    fs::remove_file(path.join("policy.json")).unwrap();
+    assert_eq!(rsi.get(&health).send().await.unwrap().status(), 403);
+    task.abort();
+    let _ = task.await;
+}

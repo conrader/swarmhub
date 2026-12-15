@@ -1,5 +1,7 @@
 # SwarmHub for Herdr Core
 
+For the independent read-only Tailscale daemon, see [Node enrollment and updates](NODE.md).
+
 This browser preview brings SwarmHub’s agent roster, task composer, and details panel to a Herdr Core workspace. The Rust service talks to the Core’s Unix socket using its generation 1 JSON-RPC protocol. The SwarmHub Mac app talks to the same service ([Use the Mac app](#use-the-mac-app)).
 
 Agents and groups stay near the top of the roster. Open **Workspace tools** below them for Library, routines, skills, connections, approvals, and imports. Search and **Needs attention** stay visible above the roster.

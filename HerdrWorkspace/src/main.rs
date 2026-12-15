@@ -69,6 +69,7 @@ mod launch_capacity;
 mod linked_files;
 mod live_reply;
 mod machines;
+mod node;
 mod markdown;
 mod meetings;
 mod memory_proposals;
@@ -259,6 +260,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut service_cli = false;
     let mut async_command: Option<std::ffi::OsString> = None;
     if let Some(command) = std::env::args_os().nth(1) {
+        if command == "node" {
+            return node::cli();
+        }
         if let Some(program) = command.to_str().and_then(|s| s.strip_prefix("run-")) {
             ai_accounts::apply_template_home(program)?;
         }

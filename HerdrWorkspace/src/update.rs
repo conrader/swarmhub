@@ -394,6 +394,37 @@ impl Staging {
     }
 }
 
+/// Use the release trust root and streaming checks without entering the workspace updater.
+pub(crate) fn stage_node(manifest: &Path, signature: &Path, binary: &Path, staged: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let bounded = |path: &Path| -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        fs::File::open(path).and_then(|file| file.take(MAX_MANIFEST as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_MANIFEST { return Err("Oversized node manifest or signature".into()); }
+        Ok(bytes)
+    };
+    let signed = verified(&bounded(manifest)?, &String::from_utf8_lossy(&bounded(signature)?), RELEASE_KEY)
+        .map_err(|e| e.message)?;
+    stage_node_asset(signed, binary, staged)
+}
+
+fn stage_node_asset(signed: Manifest, binary: &Path, staged: &Path) -> Result<String, String> {
+    use std::io::Read;
+    if !newer(&signed.version, VERSION) { return Err("Node update must be newer".into()); }
+    let asset = signed.asset().ok_or("Missing node architecture")?;
+    let mut file = fs::File::open(binary).map_err(|e| e.to_string())?;
+    let mut stage = Staging::begin(staged).map_err(|e| e.message)?;
+    let mut buf = [0; 65536];
+    loop {
+        let len = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if len == 0 { break; }
+        stage.add(&buf[..len], asset).map_err(|e| e.message)?;
+    }
+    stage.finish(asset).map_err(|e| e.message)?;
+    Ok(signed.version)
+}
+
 fn mismatch() -> Stop {
     Stop::new(
         StatusCode::BAD_GATEWAY,
@@ -1395,6 +1426,34 @@ mod tests {
             "ftp://x",
         ] {
             assert!(feed_from(Some(odd)).is_err(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn node_stage_requires_signed_newer_matching_architecture_and_bytes() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("input");
+        let staged = folder.path().join("output");
+        fs::write(&file, b"abc").unwrap();
+        assert!(stage_node(&file, &file, &file, &staged).is_err());
+        let signer = pair();
+        let key = encode(signer.public_key().as_ref());
+        let check = |version: &str, arch: &str| {
+            let mut body: Value = serde_json::from_slice(&manifest(version, "node")).unwrap();
+            body["assets"][0]["target"] = json!(arch);
+            body["assets"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(b"abc")));
+            let bytes = body.to_string();
+            let signature = encode(signer.sign(bytes.as_bytes()).as_ref());
+            let signed = verified(bytes.as_bytes(), &signature, &key).unwrap();
+            stage_node_asset(signed, &file, &staged)
+        };
+        assert!(check(VERSION, &target()).is_err());
+        assert!(check("9.9.9", "other").is_err());
+        assert_eq!(check("9.9.9", &target()).unwrap(), "9.9.9");
+        assert_eq!(fs::read(&staged).unwrap(), b"abc");
+        for bad in ["abd", "ab", "abcd"] {
+            fs::write(&file, bad).unwrap();
+            assert!(check("9.9.9", &target()).is_err());
         }
     }
 
