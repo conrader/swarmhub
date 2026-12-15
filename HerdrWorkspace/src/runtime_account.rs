@@ -119,7 +119,7 @@ impl Account {
                 .iter()
                 .any(|name| home.join(name).metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
         });
-        if present { Self::signed_in(None) } else { Self::signed_out() }
+        if present { Self::default() } else { Self::signed_out() }
     }
 
     fn signed_out() -> Self {
@@ -193,7 +193,7 @@ async fn antigravity_status(home: Option<&std::path::Path>) -> Account {
         Some(false) => {
             if let Some(root) = std::env::var_os("SWARMHUB_AGY_ROOT") {
                 return if crate::ai_accounts::agy_signed_in(std::path::Path::new(&root)) {
-                    Account::signed_in(None)
+                    Account::default()
                 } else {
                     Account::signed_out()
                 };
@@ -433,7 +433,7 @@ mod tests {
             std::fs::write(&path, b"").unwrap();
             assert_eq!(probe(), Account::signed_out());
             std::fs::write(&path, b"x").unwrap();
-            assert_eq!(probe(), Account::signed_in(None));
+            assert_eq!(probe(), Account::default());
             std::fs::remove_file(&path).unwrap();
             std::fs::create_dir(&path).unwrap();
             assert_eq!(probe(), Account::signed_out());
@@ -448,6 +448,6 @@ mod tests {
         std::fs::write(cli.join("antigravity-oauth-token"), b"").unwrap();
         let unified = cli.join("antigravity-oauth-token-unified");
         std::fs::write(unified, b"x").unwrap();
-        assert_eq!(Account::antigravity(Some(home.path())), Account::signed_in(None));
+        assert_eq!(Account::antigravity(Some(home.path())), Account::default());
     }
 }

@@ -474,3 +474,13 @@ func savedWizardValidatesTheExplicitProviderAndAdditionalChoices(state: HerdrAIR
         #expect(offered.last?.programName == "\(harness) (Work)")
     }
 }
+
+@Test func managedAccountNeedsLiveConfirmationOfSignIn() {
+    let account = HerdrClient.ServerAIs.ManagedAccount(
+        id: "123456abcdef", program: "claude", label: "Work",
+        templateName: "swarmhub-claude-123456abcdef", signInStatus: "signed_in")
+    #expect(account.displayState(live: nil) == .unreported)
+    #expect(account.displayState(live: .init(state: .unreported)) == .unreported)
+    #expect(account.displayState(live: .init(state: .signedOut)) == .signedOut)
+    #expect(account.displayState(live: .init(state: .signedIn)) == .signedIn)
+}

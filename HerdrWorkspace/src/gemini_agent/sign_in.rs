@@ -15,14 +15,24 @@ use std::{
 const MAX_SETTINGS: u64 = 1024 * 1024;
 
 /// SessionStart prompt heuristic only. Even a configured CLI has unverified account status.
+pub(crate) fn ready() -> bool {
+    configured_with(oauth_ready)
+}
+
+/// Account reporting only checks for configuration, without opening OAuth credentials.
 pub(crate) fn chosen() -> bool {
+    configured_with(crate::ai_accounts::gemini_oauth_present)
+}
+
+fn configured_with(oauth: fn(&Path) -> bool) -> bool {
     decide(
         &|name| env::var(name).ok().filter(|value| !value.is_empty()),
         &settings_files(),
+        oauth,
     )
 }
 
-fn decide(env: &dyn Fn(&str) -> Option<String>, files: &[PathBuf]) -> bool {
+fn decide(env: &dyn Fn(&str) -> Option<String>, files: &[PathBuf], oauth: fn(&Path) -> bool) -> bool {
     let set = |name: &str| env(name).is_some();
     // On these machines Gemini CLI chooses for itself.
     if ["CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC"]
@@ -38,9 +48,29 @@ fn decide(env: &dyn Fn(&str) -> Option<String>, files: &[PathBuf]) -> bool {
             set("GOOGLE_API_KEY") || (set("GOOGLE_CLOUD_PROJECT") && set("GOOGLE_CLOUD_LOCATION"))
         }
         Some("oauth-personal") => gemini_home(env)
-            .is_some_and(|home| crate::ai_accounts::gemini_oauth_present(&home)),
+            .is_some_and(|home| oauth(&home)),
         Some(_) => true,
     }
+}
+
+fn oauth_ready(home: &Path) -> bool {
+    const LIMIT: u64 = 64 * 1024;
+    if !crate::ai_accounts::gemini_oauth_present(home) {
+        return false;
+    }
+    let Ok(file) = File::open(home.join(".gemini/oauth_creds.json")) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(LIMIT + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > LIMIT {
+        return false;
+    }
+    let Ok(creds) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let token = |name: &str| creds[name].as_str().is_some_and(|s| !s.trim().is_empty());
+    token("refresh_token") || (token("access_token")
+        && creds["expiry_date"].as_i64().is_some_and(|expiry| expiry > crate::history::now()))
 }
 
 fn gemini_home(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
@@ -222,15 +252,15 @@ mod tests {
         let file = folder.path().join("settings.json");
         let files = [folder.path().join("missing.json"), file.clone()];
         let none = |_: &str| None;
-        assert!(!decide(&none, &files));
+        assert!(!decide(&none, &files, oauth_ready));
         std::fs::write(&file, r#"{"ui":{}}"#).unwrap();
-        assert!(!decide(&none, &files));
+        assert!(!decide(&none, &files, oauth_ready));
         std::fs::write(
             &file,
             r#"{"security":{"auth":{"selectedType":"oauth-personal"}}}"#,
         )
         .unwrap();
-        assert!(!decide(&none, &files));
+        assert!(!decide(&none, &files, oauth_ready));
 
         // Vertex AI needs its project and place, or a key, every time.
         std::fs::write(
@@ -238,23 +268,23 @@ mod tests {
             r#"{"security":{"auth":{"selectedType":"vertex-ai"}}}"#,
         )
         .unwrap();
-        assert!(!decide(&none, &files));
+        assert!(!decide(&none, &files, oauth_ready));
         let project = |name: &str| (name == "GOOGLE_CLOUD_PROJECT").then(|| "example".to_owned());
-        assert!(!decide(&project, &files));
+        assert!(!decide(&project, &files, oauth_ready));
         let both = |name: &str| {
             matches!(name, "GOOGLE_CLOUD_PROJECT" | "GOOGLE_CLOUD_LOCATION")
                 .then(|| "example".to_owned())
         };
-        assert!(decide(&both, &files));
+        assert!(decide(&both, &files, oauth_ready));
 
         // A machine where Gemini CLI chooses for itself.
         let shell = |name: &str| (name == "CLOUD_SHELL").then(|| "true".to_owned());
-        assert!(decide(&shell, &[]));
-        assert!(!decide(&none, &[]));
+        assert!(decide(&shell, &[], oauth_ready));
+        assert!(!decide(&none, &[], oauth_ready));
     }
 
     #[test]
-    fn oauth_configuration_never_proves_account_validity() {
+    fn oauth_readiness_is_separate_from_account_reporting() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(".gemini");
         std::fs::create_dir(&dir).unwrap();
@@ -262,17 +292,29 @@ mod tests {
         let files = [dir.join("settings.json")];
         std::fs::write(&files[0], r#"{"selectedAuthType":"oauth-personal"}"#).unwrap();
         let env = |name: &str| (name == "GEMINI_CLI_HOME").then(|| home.path().display().to_string());
-        assert!(!decide(&env, &files));
+        assert!(!decide(&env, &files, oauth_ready));
         std::fs::write(&creds, b"").unwrap();
-        assert!(!decide(&env, &files));
-        for data in [br#"{"expiry_date":1}"#.as_slice(), &[0xff]] {
+        assert!(!decide(&env, &files, oauth_ready));
+        for data in [
+            br#"{"access_token":"x","expiry_date":1}"#.as_slice(),
+            br#"{"expiry_date":1,"refresh_token":" "}"#,
+            br#"{"refresh_token":"x""#,
+            &[0xff],
+        ] {
             std::fs::write(&creds, data).unwrap();
-            let account = crate::runtime_account::Account::gemini(decide(&env, &files));
-            assert_eq!(serde_json::to_value(account).unwrap()["state"], "unreported");
+            assert!(!decide(&env, &files, oauth_ready));
+            assert!(decide(&env, &files, crate::ai_accounts::gemini_oauth_present));
+        }
+        for data in [
+            r#"{"expiry_date":1,"refresh_token":"renew"}"#,
+            r#"{"access_token":"x","expiry_date":4102444800000}"#,
+        ] {
+            std::fs::write(&creds, data).unwrap();
+            assert!(decide(&env, &files, oauth_ready));
         }
         std::fs::remove_file(&creds).unwrap();
         std::os::unix::fs::symlink(&files[0], &creds).unwrap();
-        assert!(!decide(&env, &files));
+        assert!(!decide(&env, &files, oauth_ready));
     }
 
     #[test]

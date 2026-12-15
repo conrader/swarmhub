@@ -705,7 +705,7 @@ fn managed_agy_status_never_reads_the_host_token() {
     assert_eq!(status(), "unreported");
     fs::remove_file(account.join(token)).unwrap();
     fs::write(account.join(token), "managed").unwrap();
-    assert_eq!(status(), "signed_in");
+    assert_eq!(status(), "unreported");
     fs::write(&agy, r#"#!/bin/sh
 [ "$HOME" = "$SWARMHUB_AGY_ROOT" ] || exit 2
 case "$*" in
@@ -808,5 +808,5 @@ fn antigravity_account_requires_successful_help_before_trusting_a_stale_token() 
     fs::write(&agy, "#!/bin/sh\nexec /bin/sleep 5\n").unwrap();
     assert_eq!(account(), json!({"state":"unreported"}));
     fs::write(&agy, "#!/bin/sh\necho 'Usage: agy login'\n").unwrap();
-    assert_eq!(account(), json!({"state":"signed_in"}));
+    assert_eq!(account(), json!({"state":"unreported"}));
 }

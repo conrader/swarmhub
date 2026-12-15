@@ -180,23 +180,32 @@ fn bind_command(binary: &FilePath, source: &FilePath, target: &FilePath) -> std:
 
 // A packaged bwrap may still be unusable under the host's namespace policy.
 // Exercise the same bind in a disposable tree and verify the mounted inode.
-fn mount_available(binary: &FilePath) -> io::Result<bool> {
+async fn mount_available(binary: &FilePath) -> io::Result<bool> {
     use std::process::Stdio;
     if !cfg!(target_os = "linux") || !binary.is_file() {
         return Ok(false);
     }
     let source = tempfile::tempdir()?;
     let target = tempfile::tempdir()?;
-    Ok(bind_command(binary, source.path(), target.path())
+    let mut child = tokio::process::Command::from(bind_command(binary, source.path(), target.path()))
         .arg("/usr/bin/test").arg(source.path()).arg("-ef").arg(target.path())
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .status()?.success())
+        .kill_on_drop(true).spawn()?;
+    match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+        Ok(status) => Ok(status?.success()),
+        Err(_) => {
+            child.kill().await?;
+            Ok(false)
+        }
+    }
 }
 
-fn supports_accounts(program: &str) -> bool {
+async fn supports_accounts(program: &str) -> bool {
     match program {
-        "antigravity" if cfg!(target_os = "macos") => shadow_available().is_ok(),
-        "antigravity" => mount_available(FilePath::new(BWRAP)).unwrap_or(false),
+        "antigravity" if cfg!(target_os = "macos") => {
+            tokio::task::spawn_blocking(shadow_available).await.is_ok_and(|result| result.is_ok())
+        }
+        "antigravity" => mount_available(FilePath::new(BWRAP)).await.unwrap_or(false),
         _ => supplier(program).is_some(),
     }
 }
@@ -411,12 +420,12 @@ pub(crate) struct Account {
     sign_in_status: &'static str,
 }
 
-fn signed_in(program: &str, dir: &FilePath) -> &'static str {
+fn inventory_status(program: &str, dir: &FilePath) -> &'static str {
     if !supplier(program).is_some_and(|supplier| (supplier.credentials_present)(dir)) {
         return "signed_out";
     }
-    // OAuth metadata cannot establish validity without a provider check.
-    if program == "gemini" { "unreported" } else { "signed_in" }
+    // A nonempty file cannot establish validity without a provider check.
+    "unreported"
 }
 
 fn accounts(db: &Connection, program: &str) -> rusqlite::Result<Vec<Account>> {
@@ -429,7 +438,7 @@ fn accounts(db: &Connection, program: &str) -> rusqlite::Result<Vec<Account>> {
                 program: row.get(1)?,
                 label: row.get(2)?,
                 template_name: row.get(3)?,
-                sign_in_status: if program == "opencode" { "unreported" } else { signed_in(program, &cred_dir) },
+                sign_in_status: if program == "opencode" { "unreported" } else { inventory_status(program, &cred_dir) },
                 cred_dir,
                 created_ms: row.get(5)?,
             })
@@ -452,14 +461,21 @@ pub(crate) fn codex_accounts(journal: &FilePath) -> rusqlite::Result<Vec<Account
     accounts(&history::connection(journal)?, CODEX.program)
 }
 
+pub(crate) async fn add_account_support(inventory: &mut Value) {
+    if let Some(programs) = inventory["programs"].as_array_mut() {
+        for program in programs {
+            let id = program["id"].as_str().unwrap_or_default();
+            program["supports_multiple_accounts"] = json!(supports_accounts(id).await);
+        }
+    }
+}
+
 pub(crate) fn add_inventory(journal: &FilePath, inventory: &mut Value) -> rusqlite::Result<()> {
     let db = history::connection(journal)?;
     if let Some(programs) = inventory["programs"].as_array_mut() {
         for program in programs {
             let id = program["id"].as_str().unwrap_or_default();
-            let supports = supports_accounts(id);
             let rows = accounts(&db, id)?;
-            program["supports_multiple_accounts"] = json!(supports);
             program["accounts"] = json!(rows);
         }
     }
@@ -545,13 +561,14 @@ async fn list(
     State(w): State<Workspace>,
     Path(program): Path<String>,
 ) -> Result<Json<Value>, Error> {
+    let supports = supports_accounts(&program).await;
     let _guard = MUTATION.lock().await;
     let journal = w.history.file();
     let db = history::connection(journal)?;
     sweep_credentials(&db, journal);
     let rows = accounts(&db, &program)?;
     Ok(Json(
-        json!({"supports_multiple_accounts": supports_accounts(&program), "accounts": rows}),
+        json!({"supports_multiple_accounts": supports, "accounts": rows}),
     ))
 }
 
@@ -739,7 +756,7 @@ async fn create(
 ) -> Result<(StatusCode, Json<Account>), Error> {
     let supplier =
         supplier(&program).ok_or_else(|| input("This AI does not support additional accounts."))?;
-    if !supports_accounts(&program) {
+    if !supports_accounts(&program).await {
         return Err(input(if cfg!(target_os = "macos") {
             "Cannot prepare a private Antigravity home."
         } else {
@@ -1027,6 +1044,15 @@ mod tests {
     }
 
     #[test]
+    fn inventory_cannot_confirm_login_from_local_files() {
+        let root = tempfile::tempdir().unwrap();
+        for (program, file) in [("codex", "auth.json"), ("claude", ".credentials.json")] {
+            fs::write(root.path().join(file), "stale").unwrap();
+            assert_eq!(inventory_status(program, root.path()), "unreported");
+        }
+    }
+
+    #[test]
     fn managed_gemini_metadata_cannot_confirm_login() {
         use std::os::unix::fs::symlink;
         let scratch = tempfile::tempdir().unwrap();
@@ -1036,12 +1062,12 @@ mod tests {
         let creds = dir.join("oauth_creds.json");
         for data in [br#"{"expiry_date":1}"#.as_slice(), &[0xff]] {
             fs::write(&creds, data).unwrap();
-            assert_eq!(signed_in("gemini", &root), "unreported");
+            assert_eq!(inventory_status("gemini", &root), "unreported");
         }
         let other = scratch.path().join("other");
         fs::rename(&dir, &other).unwrap();
         symlink(&other, &dir).unwrap();
-        assert_eq!(signed_in("gemini", &root), "signed_out");
+        assert_eq!(inventory_status("gemini", &root), "signed_out");
     }
 
     #[test]
@@ -1073,7 +1099,7 @@ mod tests {
             fs::write(&token, "").unwrap();
             assert!(!agy_signed_in(&root));
             fs::write(&token, "synthetic").unwrap();
-            assert_eq!(signed_in("antigravity", &root), "signed_in");
+            assert_eq!(inventory_status("antigravity", &root), "unreported");
             prepare_agy_home(&root, &home).unwrap();
             assert!(agy_mount_in(&root, &home).unwrap().is_some());
             fs::remove_file(&token).unwrap();
@@ -1144,16 +1170,30 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn mount_probe_requires_execution_and_successful_bind() {
+    #[tokio::test]
+    async fn mount_probe_times_out_and_reaps_a_stalled_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("bwrap");
+        fs::write(&binary, "#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(!mount_available(&binary).await.unwrap());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let pid = fs::read_to_string(binary.with_extension("pid")).unwrap();
+        assert!(!FilePath::new("/proc").join(pid.trim()).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mount_probe_requires_execution_and_successful_bind() {
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("bwrap");
         fs::write(&binary, "#!/bin/sh\nexit 1\n").unwrap();
-        assert!(!mount_available(&binary).unwrap_or(false));
+        assert!(!mount_available(&binary).await.unwrap_or(false));
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(!mount_available(&binary).unwrap());
+        assert!(!mount_available(&binary).await.unwrap());
         fs::write(&binary, "#!/bin/sh\nshift 7\nexec \"$@\"\n").unwrap();
-        assert!(!mount_available(&binary).unwrap(), "executing test without mounting fails");
+        assert!(!mount_available(&binary).await.unwrap(), "executing test without mounting fails");
     }
 
     #[test]
@@ -1186,12 +1226,12 @@ mod tests {
             for key in supplier.home_variables { assert_eq!(env[key], account.cred_dir.to_string_lossy()); }
             for key in supplier.cleared_variables { assert!(env[key].is_empty() || env[key] == "{}"); }
             assert_eq!(stock_template(&template.name), Some(supplier.stock_template));
-            assert_eq!(signed_in(supplier.program, &account.cred_dir), "signed_out");
+            assert_eq!(inventory_status(supplier.program, &account.cred_dir), "signed_out");
         }
     }
 
-    #[test]
-    fn managed_account_storage_and_projection() {
+    #[tokio::test]
+    async fn managed_account_storage_and_projection() {
         let (scratch, history) = crate::bots::testing::journal(&[]);
         let journal = history.file();
         let db = history::connection(journal).unwrap();
@@ -1243,6 +1283,7 @@ mod tests {
         assert_eq!(found.cred_dir, account.cred_dir);
         let mut inventory = json!({"programs":[{"id":"codex"},{"id":"claude"}]});
         add_inventory(journal, &mut inventory).unwrap();
+        add_account_support(&mut inventory).await;
         assert_eq!(inventory["programs"][0]["accounts"][0]["label"], "Work 2");
         assert_eq!(
             inventory["programs"][1]["supports_multiple_accounts"],

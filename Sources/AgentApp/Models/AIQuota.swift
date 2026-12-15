@@ -108,15 +108,15 @@ struct AIQuota: Decodable, Sendable, Equatable {
         modelLabel: String?
     ) -> Row? {
         guard !rows.isEmpty else { return nil }
-        let managed = template.flatMap { name -> String? in
-            guard name.hasPrefix("swarmhub-"), let dash = name.lastIndex(of: "-"),
-                  ["swarmhub-codex", "swarmhub-claude", "swarmhub-agy", "swarmhub-antigravity", "swarmhub-gemini", "swarmhub-opencode"]
-                    .contains(String(name[..<dash])) else { return nil }
-            let id = name[name.index(after: dash)...].utf8
-            return id.count == 12 && id.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } ? name : nil
+        let prefixes = ["swarmhub-codex-", "swarmhub-claude-", "swarmhub-agy-",
+                        "swarmhub-antigravity-", "swarmhub-gemini-", "swarmhub-opencode-"]
+        var managed: String?
+        if let template, let prefix = prefixes.first(where: { template.hasPrefix($0) }) {
+            // A malformed managed name must never fall back to the server's default quota.
+            let id = template.utf8.dropFirst(prefix.utf8.count)
+            guard id.count == 12, id.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+            managed = template
         }
-        // A malformed managed name must never fall back to the server's default quota.
-        if template?.hasPrefix("swarmhub-agy-") == true && managed == nil { return nil }
         let scoped = rows.filter { row in
             guard row.id.server == serverID, row.quota.template == managed else { return false }
             guard let id = row.quota.managedAccountId else { return true }

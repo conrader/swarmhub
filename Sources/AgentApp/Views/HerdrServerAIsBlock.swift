@@ -8,6 +8,11 @@ extension HerdrClient {
             let label: String
             let templateName: String
             let signInStatus: String
+
+            func displayState(live: RuntimeAccount?) -> RuntimeAccount.State {
+                // Older inventories inferred signed_in from a credential file alone.
+                live?.state ?? (signInStatus == "signed_out" ? .signedOut : .unreported)
+            }
         }
 
         struct AccountLabel: Encodable {
@@ -374,14 +379,15 @@ struct HerdrServerAIsBlock: View {
     @ViewBuilder private func managedAccounts(for program: HerdrClient.ServerAIs.Program) -> some View {
         ForEach(program.accounts ?? []) { account in
             let status = accounts[account.templateName]
+            let state = account.displayState(live: status)
             HStack {
                 VStack(alignment: .leading) {
                     Text(account.label)
-                    if status?.state == .signedIn || (status == nil && account.signInStatus == "signed_in") {
+                    if state == .signedIn {
                         Label(status?.billing.map { "Signed in · \($0)" } ?? "Signed in", systemImage: "checkmark.circle.fill")
                             .font(.callout).foregroundStyle(AppColor.good)
                     } else {
-                        Text(status?.state == .signedOut || account.signInStatus == "signed_out" ? "Signed out" : "Sign-in status unavailable")
+                        Text(state == .signedOut ? "Signed out" : "Sign-in status unavailable")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                 }

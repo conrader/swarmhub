@@ -1877,12 +1877,15 @@ fn ai_answer(result: Result<Value, Stop>) -> axum::response::Response {
 
 async fn ai_inventory_route(axum::extract::State(w): axum::extract::State<crate::Workspace>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let result = tokio::task::spawn_blocking(move || {
+    let mut result = tokio::task::spawn_blocking(move || {
         let mut inventory = ai_inventory()?;
         crate::ai_accounts::add_inventory(w.history.file(), &mut inventory)
             .map_err(|error| Stop::failed(error.to_string()))?;
         Ok(inventory)
     }).await.unwrap_or_else(|_| Err(Stop::failed("The server could not look.")));
+    if let Ok(inventory) = &mut result {
+        crate::ai_accounts::add_account_support(inventory).await;
+    }
     ai_answer(result).into_response()
 }
 

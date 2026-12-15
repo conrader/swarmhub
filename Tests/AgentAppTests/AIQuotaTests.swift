@@ -253,3 +253,15 @@ func managedQuotaNeverUsesAnotherAccount(program: String) throws {
     inconsistent.managedAccountId = "0123456789ab"
     #expect(match(template, [inconsistent]) == nil)
 }
+
+@Test(arguments: ["codex", "claude", "agy", "antigravity", "gemini", "opencode"])
+func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
+    let server = HerdrServer(id: "one", name: "Studio", kind: .local, address: "")
+    let readings = ["Codex", "Claude", "Antigravity Gemini"].map { AIQuota(provider: $0, updatedMs: 1) }
+    let rows = AIQuota.rows(readings, server: server, core: nil)
+    for id in ["", "123456abcde", "123456abcdef0", "123456abcdeG", "123456ABCDEF", "extra-123456abcdef"] {
+        let template = "swarmhub-\(prefix)-\(id)"
+        #expect(AIQuota.matching(in: rows, serverID: server.id, program: prefix, template: template,
+                                 modelID: nil, modelLabel: nil) == nil)
+    }
+}

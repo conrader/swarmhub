@@ -310,7 +310,7 @@ fn handle() -> Result<(), ()> {
         _ => (),
     }
     // The reply is saved before the turn reads as done.
-    let auth_configured = event.hook_event_name != "SessionStart" || sign_in::chosen();
+    let auth_configured = event.hook_event_name != "SessionStart" || sign_in::ready();
     if let Some((state, kind)) = reported(&event, auth_configured) {
         status::report(state, kind);
     }
