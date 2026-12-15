@@ -1634,6 +1634,7 @@ pub(crate) fn typed(ctx: &Ctx<'_>, outbox: i64) -> rusqlite::Result<()> {
             seconds(ctx.set.handoff_accept_seconds)
         ],
     )?;
+    super::todos::delivered(ctx.db, outbox)?;
     crate::triggers::batch_typed(ctx, outbox)?;
     Ok(())
 }

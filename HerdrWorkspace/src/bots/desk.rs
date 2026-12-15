@@ -537,6 +537,19 @@ pub(crate) fn recover_outbox(history: &crate::History) {
             AND NOT EXISTS(SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)")?
             .query_map([], |r| r.get(0))?.collect::<Result<Vec<i64>,_>>()?;
         for id in ids { rules::reconcile_delivery(ctx,id)?; }
+        // Resolve Todo receipts before the generic interrupted-notice fallback.
+        let todos = ctx.db.prepare(
+            "SELECT o.id,j.state='sent' FROM bot_outbox o JOIN bot_todo_nudges n ON n.outbox=o.id
+             JOIN journal j ON j.id=o.task WHERE o.state='typing' AND j.state IN ('sent','not_sent')",
+        )?.query_map([], |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, sent) in todos {
+            if sent {
+                rules::typed(ctx, id)?;
+            } else {
+                ctx.db.execute("UPDATE bot_outbox SET state='dropped' WHERE id=?1", [id])?;
+            }
+        }
         rules::settle_sections(ctx)
     });
     if let Ok(db) = history.db() {

@@ -1365,7 +1365,7 @@ fn head(db: &Connection, bot: &str) -> rusqlite::Result<Option<i64>> {
 }
 
 /// A person can request an immediate look, but cannot bypass another turn or
-/// reorder the queue. Consume the request only when a wake is actually posted.
+/// reorder the queue. Consume the request only when a wake is delivered.
 pub(super) fn user_wake(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
     if head(ctx.db, bot)?.is_some() {
         ctx.db.execute(
@@ -1398,7 +1398,7 @@ fn available(db: &Connection, bot: &str, own: Option<i64>) -> rusqlite::Result<b
                WHERE (t.agent=b.agent_name OR a.launch_key=b.noted_launch)
                  AND t.state!='not_sent' AND a.task_id IS NOT (SELECT task FROM bot_outbox WHERE id=?2)
                  AND a.launch_key=coalesce((SELECT launch_key FROM journal WHERE agent=b.agent_name
-                     AND launch_key IS NOT NULL ORDER BY id DESC LIMIT 1),a.launch_key)
+                     AND launch_key IS NOT NULL AND state='sent' ORDER BY id DESC LIMIT 1),a.launch_key)
                  AND NOT EXISTS (SELECT 1 FROM journal r WHERE r.reply_for=a.launch_key
                      AND r.kind='reply' AND r.detail IS NOT 'fast_desk' AND r.id>a.task_id
                      AND (r.reply_to_id=a.task_id OR (r.reply_to_id IS NULL AND r.at_ms>=a.dispatched_ms))))
@@ -1477,6 +1477,25 @@ pub(crate) fn delivery_ready(db: &Connection, outbox: i64) -> rusqlite::Result<b
     Ok(todo.updated_ms == seen && prompt(db, &todo)? == queued)
 }
 
+/// Commit the reservation at the outbox's first confirmed delivery time.
+/// A later request must survive replay of an older delivery receipt.
+pub(super) fn delivered(db: &Connection, outbox: i64) -> rusqlite::Result<()> {
+    if let Some((bot, at)) = db
+        .prepare_cached(
+            "UPDATE bot_todo_nudges SET last_nudged_ms=(SELECT typed_ms FROM bot_outbox WHERE id=?1)
+             WHERE outbox=?1 RETURNING bot,last_nudged_ms",
+        )?
+        .query_row([outbox], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .optional()?
+    {
+        db.execute(
+            "DELETE FROM bot_todo_wakes WHERE bot=?1 AND user_wake_ms<=?2",
+            params![bot, at],
+        )?;
+    }
+    Ok(())
+}
+
 fn next_count(
     ctx: &super::Ctx<'_>,
     todo: &BotTodo,
@@ -1489,9 +1508,9 @@ fn next_count(
     let previous: Option<(i64, i64, i64, i64)> = ctx
         .db
         .prepare_cached(
-            "SELECT todo_id,seen_updated_ms,last_nudged_ms,nudge_count FROM bot_todo_nudges
-         WHERE bot=?1 AND NOT EXISTS (SELECT 1 FROM bot_outbox o WHERE o.id=outbox AND o.state='dropped')
-         ORDER BY outbox DESC LIMIT 1",
+            "SELECT n.todo_id,n.seen_updated_ms,coalesce(o.typed_ms,n.last_nudged_ms),n.nudge_count
+             FROM bot_todo_nudges n JOIN bot_outbox o ON o.id=n.outbox
+             WHERE n.bot=?1 AND o.state='typed' ORDER BY n.outbox DESC LIMIT 1",
         )?
         .query_row([&todo.bot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?;
@@ -1554,8 +1573,13 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
             )?;
         }
     }
+    // Pending reservations pace enqueue bursts. Dropped or failed attempts release
+    // their slots immediately and never enter the delivered retry history.
     let recent: usize = db
-        .prepare_cached("SELECT count(*) FROM bot_todo_nudges WHERE last_nudged_ms>?1")?
+        .prepare_cached(
+            "SELECT count(*) FROM bot_todo_nudges n JOIN bot_outbox o ON o.id=n.outbox
+             WHERE n.last_nudged_ms>?1 AND o.state IN ('pending','typing','typed')",
+        )?
         .query_row([ctx.now - 30_000], |r| r.get(0))?;
     if recent >= 2 {
         return Ok(0);
@@ -1600,7 +1624,6 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
              VALUES (?1,?2,?3,?4,?5,?6)",
             params![outbox, bot, id, todo.updated_ms, ctx.now, count],
         )?;
-        db.execute("DELETE FROM bot_todo_wakes WHERE bot=?1", [&bot])?;
         posted += 1;
         if posted + recent == 2 {
             break;
@@ -1743,6 +1766,31 @@ mod tests {
     }
 
     #[test]
+    fn follower_failed_launch_does_not_hide_unanswered_task() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        plan(&db, serde_json::json!([{"title":"Ready"}])).unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES
+                (1,'live','c','alpha-1','task','sent','working',10000),
+                (2,'failed','c','alpha-1','task','not_sent','failed launch',20000);
+             INSERT INTO session_active_task VALUES ('live',1,0,10000)",
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(tick(&history, 100_000), 0);
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO journal(reply_for,reply_to_id,core_id,agent,kind,state,text,at_ms)
+             VALUES('live',1,'c','alpha-1','reply','received','finished',101000)",
+            )
+            .unwrap();
+        assert_eq!(tick(&history, 161_000), 1);
+    }
+
+    #[test]
     fn follower_ignores_late_reply_to_previous_task() {
         let (_dir, history) = setup();
         let db = history.db().unwrap();
@@ -1861,6 +1909,124 @@ mod tests {
             });
         }
         assert_eq!(tick(&history, 100_000), 1);
+    }
+
+    #[test]
+    fn follower_retries_from_delivery_after_long_wait() {
+        let (_dir, history) = setup();
+        plan(&history.db().unwrap(), serde_json::json!([{"title":"Ready"}])).unwrap();
+        assert_eq!(tick(&history, 100_000), 1);
+        assert_eq!(tick(&history, 1_100_000), 0);
+        let id: i64 = history
+            .db()
+            .unwrap()
+            .query_row("UPDATE bot_outbox SET state='typing' RETURNING id", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tick(&history, 1_100_001), 0);
+        crate::bots::testing::at(&history, 1_200_000, &crate::bots::Settings::default(), |ctx| {
+            crate::bots::rules::typed(ctx, id)
+        });
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+             VALUES('c','alpha-1','reply','received','ok',1201000)",
+            )
+            .unwrap();
+        assert_eq!(tick(&history, 1_261_000), 0);
+        assert_eq!(tick(&history, 2_099_999), 0);
+        assert_eq!(tick(&history, 2_100_000), 1);
+    }
+
+    #[test]
+    fn follower_restart_only_consumes_confirmed_wake() {
+        let (_dir, history) = setup();
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO bot_todos(bot,title,status,source,created_ms,updated_ms)
+             SELECT id,'Ready','queued','user',1,1 FROM bots;
+             INSERT INTO bot_todo_wakes VALUES('alpha',100000),('beta',100000)",
+            )
+            .unwrap();
+        assert_eq!(tick(&history, 100_000), 2);
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO journal(id,core_id,agent,kind,state,text,at_ms) VALUES
+                (1,'c','alpha-1','task','sent','ready',100001),
+                (2,'c','beta-2','task','not_sent','ready',100001);
+             UPDATE bot_outbox SET state='typing',task=CASE bot WHEN 'alpha' THEN 1 ELSE 2 END",
+            )
+            .unwrap();
+        crate::bots::desk::recover_outbox(&history);
+        let db = history.db().unwrap();
+        let remaining: String = db
+            .query_row("SELECT group_concat(bot) FROM bot_todo_wakes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, "beta");
+        let dropped: String = db
+            .query_row("SELECT bot FROM bot_outbox WHERE state='dropped'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dropped, "beta");
+    }
+
+    #[test]
+    fn follower_displaced_person_wake_retains_request_and_releases_slot() {
+        let (_dir, history) = setup();
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO bot_todos(bot,title,status,source,created_ms,updated_ms)
+             SELECT id,'Ready','queued','user',1,1 FROM bots;
+             INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+             VALUES('c','alpha-1','reply','received','recent',99999);
+             INSERT INTO bot_todo_wakes VALUES('alpha',100000)",
+            )
+            .unwrap();
+        assert_eq!(tick(&history, 100_000), 2);
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+             VALUES('alpha','note','priority','pending',100001,200000)",
+            )
+            .unwrap();
+        assert_eq!(tick(&history, 100_001), 0);
+        let db = history.db().unwrap();
+        assert_eq!(
+            db.query_row("SELECT user_wake_ms FROM bot_todo_wakes WHERE bot='alpha'", [], |r| r
+                .get::<_, i64>(
+                0
+            ),)
+                .unwrap(),
+            100_000
+        );
+        db.execute("UPDATE bot_outbox SET state='typed' WHERE cause='note'", [])
+            .unwrap();
+        drop(db);
+        // Beta still occupies one slot. Alpha needs both the freed slot and
+        // the person's override of the normal quiet period.
+        assert_eq!(tick(&history, 100_002), 1);
+        crate::bots::testing::at(&history, 100_003, &crate::bots::Settings::default(), |ctx| {
+            let id = ctx.db.query_row(
+                "SELECT id FROM bot_outbox WHERE bot='alpha' AND state='pending'",
+                [],
+                |r| r.get(0),
+            )?;
+            crate::bots::rules::typed(ctx, id)?;
+            assert!(
+                !ctx.db
+                    .query_row("SELECT EXISTS(SELECT 1 FROM bot_todo_wakes)", [], |r| r
+                        .get::<_, bool>(0))?
+            );
+            Ok(())
+        });
     }
 
     #[test]
