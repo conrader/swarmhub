@@ -81,6 +81,11 @@ impl Wait {
                 rusqlite::params![task,agent.address,agent.created_ms], |r| r.get::<_,bool>(0)));
             if !current.unwrap_or(false) { return Err(not_ready()); }
         }
+        match self {
+            Self::Background { .. } => crate::bots::desk::check_background(history, agent, None)?,
+            Self::Outbox { id, .. } => crate::bots::desk::check_background(history, agent, Some(id))?,
+            _ => {}
+        }
         if matches!(self, Self::Background { .. }) {
             let db = history.db().map_err(|_| Failure::Input("Could not read the bot state."))?;
             let sleeping = db.query_row("SELECT b.sleeping FROM journal j JOIN bots b ON b.id=j.parent_bot_id
@@ -462,13 +467,16 @@ async fn ready_with_mcp_timeout(
     mcp_timeout: Duration,
     home: Option<&std::path::Path>,
 ) -> Result<Terminal, Failure> {
-    let wait = start_wait(std::env::var(START_WAIT).ok().as_deref(), wait);
+    let budget = start_wait(std::env::var(START_WAIT).ok().as_deref(), wait);
     let age = Duration::from_millis((now().max(0) as u64).saturating_sub(agent.created_ms));
-    let until = Instant::now() + wait.saturating_sub(age);
+    let until = Instant::now() + budget.saturating_sub(age);
     let mut mcp_deadline: Option<Instant> = None;
     let mut listed_at: Option<Instant> = None;
     let mut prev_fresh_count: usize = 0;
     loop {
+        if matches!(wait, Wait::Background { .. } | Wait::Outbox { .. }) {
+            wait.check_delivery(&w.history, agent)?;
+        }
         let current = w.core.agent(&agent.address, agent.created_ms).await?;
         if current.launch_key() != agent.launch_key() {
             return Err(Failure::Missing);
@@ -729,6 +737,7 @@ pub(crate) async fn send_completion(
     let prompt = crate::bots::with_live_todos(&w.history, agent.display_name(), prompt);
     let crate::person_profile::Prompt { text: prompt, shown } =
         crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
+    Wait::Background { queued: false }.before_write(w, agent)?;
     let probe = crate::antigravity_agent::Dispatch::begin(&w.history, agent, Some(record), &prompt);
     let mut delivery = if let Some(role) = reviewed {
         w.core.send_reviewed(&role, agent, &prompt, Some("idle")).await?

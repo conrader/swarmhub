@@ -647,6 +647,8 @@ fn notice_queued_people(ctx: &super::Ctx<'_>) -> rusqlite::Result<()> {
 
 /// One look: replies, clocks, then the outbox.
 async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::JoinHandle<()>>) {
+    // Reserve the per-bot delivery slots before any background maintenance or Core probes.
+    drain_people(w);
     w.parks.retry_reconciliation(&w.history).await;
     // Person queues also exist in workspaces without registered bots.
     if w.history.reader().is_ok_and(|db| needs_person_work(&db, now()).unwrap_or(false)) {
@@ -686,7 +688,7 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             Ok(())
         });
     }
-    drain(w);
+    drain_background(w);
 }
 
 const BUSY_WINDOW_MS: i64 = 30 * 60 * 1_000;
@@ -1496,6 +1498,11 @@ pub(crate) fn with_person_riders(history: &crate::history::History, agent: &Term
     let Some(key) = agent.launch_key() else { return (prompt, Vec::new()) };
     let deferred = history.db().ok().and_then(|db| {
         let Ok(Who::Bot(bot)) = super::of_launch(&db, key) else { return None };
+        if crate::History::has_person_pending_for_bot(&db, &bot.id).ok()?
+            || agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running" | "blocked"))
+        {
+            return None;
+        }
         take_deferred(&db, &bot.id).ok()
     }).unwrap_or_default();
     let room = crate::core::MAX_TASK_BYTES.saturating_sub(prompt.len());
@@ -1530,36 +1537,12 @@ pub(crate) fn person_rode(history: &crate::history::History, rows: &[i64], task:
     }
 }
 
-/// Starts typing the oldest waiting message of every bot that has none on its way.
-pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
-    let Ok(mut db) = w.history.db() else {
-        return Vec::new();
-    };
-    // An old deferred row goes alone, with a fresh delivery window of its own.
-    // Ride-only tells stay deferred (zero cold wakes unless sent with --wake/--urgent/--alert);
-    // hand-offs given back and held outcomes also never auto-wake.
-    let _ = db.execute(
-        "UPDATE bot_outbox SET state='pending',give_up_ms=?1+(give_up_ms-created_ms)
-         WHERE state='deferred' AND created_ms<=?1-?2
-           AND detail IS NOT 'Waiting for the bot to wake.'
-           AND NOT EXISTS (SELECT 1 FROM bot_handoff_resume WHERE outbox=bot_outbox.id)
-           AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)
-           AND NOT (cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id=bot_outbox.message AND m.kind='tell'))",
-        params![now(), DEFERRED_MS],
-    );
-    if completions::has_unstaged(&db).unwrap_or(false) {
-        drop(db);
-        let _ = super::write(&w.history, completions::stage_waiting);
-        let Ok(reopened) = w.history.db() else {
-            return Vec::new();
-        };
-        db = reopened;
-    }
+fn drain_people(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
+    let Ok(db) = w.history.db() else { return Vec::new() };
     let _ = crate::history::History::expire_stale_person_pending(&db);
     let person_waiting = crate::history::History::pending_person_messages(&db).unwrap_or_default();
-    let waiting: Vec<Waiting> = ready_outbox(&db);
     drop(db);
-    let mut handles: Vec<tokio::task::JoinHandle<()>> = person_waiting
+    person_waiting
         .into_iter()
         .filter_map(|item| {
             let key_slot = item.bot.clone().unwrap_or_else(|| {
@@ -1577,7 +1560,39 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                 }
             }))
         })
-        .collect();
+        .collect()
+}
+
+/// Starts typing the oldest waiting message of every bot that has none on its way.
+pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut handles = drain_people(w);
+    handles.extend(drain_background(w));
+    handles
+}
+
+fn drain_background(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
+    let Ok(db) = w.history.db() else {
+        return Vec::new();
+    };
+    // An old deferred row goes alone, with a fresh delivery window of its own.
+    // Ride-only tells stay deferred (zero cold wakes unless sent with --wake/--urgent/--alert);
+    // hand-offs given back and held outcomes also never auto-wake.
+    let _ = db.execute(
+        "UPDATE bot_outbox SET state='pending',give_up_ms=?1+(give_up_ms-created_ms)
+         WHERE state='deferred' AND created_ms<=?1-?2
+           AND detail IS NOT 'Waiting for the bot to wake.'
+           AND NOT EXISTS (SELECT 1 FROM bot_handoff_resume WHERE outbox=bot_outbox.id)
+           AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)
+           AND NOT (cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id=bot_outbox.message AND m.kind='tell'))",
+        params![now(), DEFERRED_MS],
+    );
+    let unstaged = completions::has_unstaged(&db).unwrap_or(false);
+    drop(db);
+    if unstaged {
+        let _ = super::write(&w.history, completions::stage_waiting);
+    }
+    let mut handles = Vec::new();
+    let waiting = w.history.db().map(|db| ready_outbox(&db)).unwrap_or_default();
     handles.extend(
         waiting.into_iter().filter_map(|item| {
             let busy_key = (w.history.file().to_owned(), item.bot.clone());
@@ -1603,7 +1618,10 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                     }
                 };
                 drop(_guard);
-                if wake {
+                // An admission kick may have found this slot busy during startup or a refusal.
+                if wake || w.history.reader().is_ok_and(|db| {
+                    crate::History::has_person_pending_for_bot(&db, &item.bot).unwrap_or(false)
+                }) {
                     kick();
                 }
             }))
@@ -1816,8 +1834,11 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     } else { None };
     if let Some(request) = &durable {
         let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else { return waiting("Waiting for the current launch.") };
-        if current.launch_key() != agent.launch_key() || request.ready(w, &hello.core.id, &current, item.task).await.is_err() {
-            return waiting("Waiting for the bot to be free.");
+        if current.launch_key() != agent.launch_key() {
+            return waiting("Waiting for the current launch.");
+        }
+        if let Err(reason) = request.ready(w, &hello.core.id, &current, item.task).await {
+            return waiting(reason);
         }
     }
     let starting = warm::starting(&w.history, &agent);
@@ -1847,7 +1868,8 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         }
         return false;
     }
-    let (prompt, riding) = with_person_riders(&w.history, &agent, staged.unwrap_or(prompt));
+    // Deferred rows retain their own receipts until a background carrier can take them.
+    let prompt = staged.unwrap_or(prompt);
     let wait = if durable.is_some() { warm::Wait::BotMessage { task: item.task } } else if starting { warm::Wait::Queued } else { warm::Wait::Held };
     let sent = w.send_to_agent_waiting(&agent, prompt, None, Some(item.task), wait).await;
     let Ok(mut db) = w.history.db() else { return false };
@@ -1879,10 +1901,6 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         && let Ok(Some(bot)) = super::one(&db, id)
     {
         crate::browser_box::person_wrote_at(&bot.agent_name, request.created_at_ms);
-    }
-    drop(db);
-    if sent.is_ok() {
-        person_rode(&w.history, &riding, item.task);
     }
     true
 }
@@ -2050,11 +2068,46 @@ async fn completion_command(
     .map_err(|_| STORAGE.to_owned())?
 }
 
+pub(crate) const PERSON_FIRST: &str = "Waiting for the person's message to go first.";
+
+// Called during startup, immediately before dispatch, and before any recovery write.
+pub(crate) fn check_background(history: &crate::History, agent: &Terminal, outbox: Option<i64>) -> Result<(), crate::Failure> {
+    let clear = history.reader().and_then(|db| {
+        let owner = if let Some(id) = outbox {
+            Some(db.query_row("SELECT bot FROM bot_outbox WHERE id=?1", [id], |r| r.get::<_, String>(0))?)
+        } else {
+            // Use the stable owner first. Older launches may only have a runtime name,
+            // including the suffix retained across a bot rename.
+            let saved = db.query_row(
+                "SELECT parent_bot_id FROM journal WHERE launch_key=?1", [agent.launch_key()],
+                |r| r.get::<_, Option<String>>(0),
+            ).optional()?.flatten();
+            match (saved, agent.launch_key()) {
+                (Some(id), _) => Some(id),
+                (None, Some(key)) => match super::of_launch(&db, key)? {
+                    Who::Bot(bot) => Some(bot.id),
+                    Who::Helper => None,
+                    Who::Nobody => super::of_agent(&db, agent.display_name())?.map(|bot| bot.id),
+                },
+                _ => super::of_agent(&db, agent.display_name())?.map(|bot| bot.id),
+            }
+        };
+        match owner {
+            Some(id) => crate::History::has_person_pending_for_bot(&db, &id).map(|pending| !pending),
+            None => Ok(true),
+        }
+    }).unwrap_or(false);
+    if clear { Ok(()) } else { Err(crate::Failure::Input(PERSON_FIRST)) }
+}
+
+fn background_clear(w: &Workspace, bot: &str) -> bool {
+    w.history.db().is_ok_and(|db| {
+        matches!(crate::History::has_person_pending_for_bot(&db, bot), Ok(false))
+    })
+}
+
 async fn deliver_completion(w: &Workspace, item: &Waiting) {
-    if w.history.db().is_ok_and(|db| {
-        let _ = crate::history::History::expire_stale_person_pending(&db);
-        crate::history::History::has_person_pending_for_bot(&db, &item.bot).unwrap_or(false)
-    }) {
+    if !background_clear(w, &item.bot) {
         return;
     }
     let defer = |blocker| {
@@ -2083,6 +2136,7 @@ async fn deliver_completion(w: &Workspace, item: &Waiting) {
     let Ok(mut agents) = w.core.agents().await else {
         return defer(Blocker::Core);
     };
+    if !background_clear(w, &item.bot) { return; }
     let agent = match completion_launch(w, &hello.core.id, &agents, &bot.id) {
         Ok(CompletionLaunch::Current(index)) => agents.swap_remove(index),
         Ok(CompletionLaunch::Unmapped) => return defer(Blocker::Unmapped),
@@ -2392,10 +2446,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     };
     if bot.sleeping { return Outcome::Later; }
     // A waiting person-priority message always preempts background/bot outbox delivery.
-    if w.history.db().is_ok_and(|db| {
-        let _ = crate::history::History::expire_stale_person_pending(&db);
-        crate::history::History::has_person_pending_for_bot(&db, &item.bot).unwrap_or(false)
-    }) {
+    if !background_clear(w, &item.bot) {
         return Outcome::Preempted;
     }
     // Its provider and every fallback are out of quota: it waits for the quota to reset.
@@ -2407,6 +2458,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let (Ok(hello), Ok(mut agents)) = (w.core.identify().await, w.core.agents().await) else {
         return Outcome::Later;
     };
+    if !background_clear(w, &item.bot) { return Outcome::Preempted; }
     let agent = match agent_of(&w.history, &hello.core.id, &agents, &bot) {
         Some(index) => agents.swap_remove(index),
         None => match start(w, &bot, None).await {
@@ -2456,6 +2508,12 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         let _ = super::write(&w.history, |ctx| defer_busy(ctx, &item.bot));
         return Outcome::Deferred;
     }
+    if working && w.history.db().ok().and_then(|db| {
+        super::turn_guard::active_turn_kind(&db, &hello.core.id, &agent.address, agent.created_ms, Some(launch)).ok()
+    }).is_none_or(|(_, _, kind)| !kind.is_background_outbox()) {
+        return Outcome::Deferred;
+    }
+    if !background_clear(w, &item.bot) { return Outcome::Preempted; }
     if super::rotation::ready(&agent)
         && matches!(
             super::rotation::rotate_if_due(w, &hello.core.id, &agent).await,
@@ -2733,7 +2791,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             }
             Outcome::Typed
         }
-        Err(crate::core::Failure::Input(warm::SLEEPING)) => {
+        Err(crate::core::Failure::Input(warm::SLEEPING | PERSON_FIRST)) => {
             let _ = super::write(&w.history, |ctx| {
                 ctx.db.execute("UPDATE bot_outbox SET state='pending',task=NULL
                     WHERE id=?1 AND task=?2 AND state='typing'", params![item.id, record])?;
@@ -2929,6 +2987,16 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
     watch_at(w, seen, now()).await;
 }
 
+// A later urgent arrival cannot override the head's queue-only or triage hold.
+fn due_people(db: &rusqlite::Connection, at: i64) -> rusqlite::Result<std::collections::HashSet<String>> {
+    db.prepare_cached(
+        "SELECT p.bot FROM person_pending p
+         WHERE p.state='pending' AND p.bot IS NOT NULL AND p.preempt_after_ms<=?1
+           AND NOT EXISTS (SELECT 1 FROM person_pending earlier WHERE earlier.bot=p.bot
+               AND earlier.id<p.id AND earlier.state IN ('pending','delivering'))"
+    )?.query_map([at], |row| row.get(0))?.collect()
+}
+
 async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     seen.round = seen.round.wrapping_add(1);
     let mut recovered_any =
@@ -2939,19 +3007,8 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         }
         return;
     };
-    let person_waiting_bots: std::collections::HashSet<String> = w
-        .history
-        .db()
-        .ok()
-        .and_then(|db| {
-            db.prepare_cached("SELECT DISTINCT bot FROM person_pending WHERE state='pending' AND bot IS NOT NULL AND preempt_after_ms<=?1")
-                .ok()?
-                .query_map([at], |row| row.get(0))
-                .ok()?
-                .collect::<rusqlite::Result<std::collections::HashSet<String>>>()
-                .ok()
-        })
-        .unwrap_or_default();
+    let person_waiting_bots = w.history.db().ok()
+        .and_then(|db| due_people(&db, at).ok()).unwrap_or_default();
     let _ = super::turn_guard::tick_and_steer(
         w,
         &mut seen.turn_guard,
@@ -5173,6 +5230,10 @@ Started the background server.\n\
                                     continue;
                                 }
                                 send_calls.lock().unwrap().push(req["params"].clone());
+                                if terminals.lock().unwrap().iter().any(|t| t["test_lost_reply"] == true) {
+                                    // Core received the write, but the client never learned its result.
+                                    return;
+                                }
                                 serde_json::json!({"status": "working", "started": true, "turn": 1})
                             }
                             other => panic!("unexpected mock core method: {other}"),
@@ -5352,15 +5413,44 @@ Started the background server.\n\
             assert!(!warm::Start::of(&history, &terminal).warm);
             let remaining = take_deferred(&history.db().unwrap(), &bot.id).unwrap();
             let end = notices.len() - remaining.len();
-            assert!(end > delivered);
-            assert_eq!(end < notices.len(), turn == 0);
+            if person {
+                assert_eq!(end, 0, "queued people never carry unrelated notices");
+            } else {
+                assert!(end > delivered);
+                assert_eq!(end < notices.len(), turn == 0);
+            }
             assert!(remaining.iter().map(|(_, text)| text).eq(&notices[end..]));
             for (i, notice) in notices.iter().enumerate() {
                 assert_eq!(wire.matches(notice).count(), usize::from((delivered..end).contains(&i)));
             }
             delivered = end;
         }
+        if person {
+            // Later outbox carriers settle the untouched notices once, including oversized backlogs.
+            for turn in 0..2 {
+                history.db().unwrap().execute(
+                    "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+                     VALUES(?1,'note','Next background turn','pending',?2,?3)",
+                    params![bot.id, now(), now()+600_000],
+                ).unwrap();
+                let waiting = ready_outbox(&history.db().unwrap());
+                assert!(matches!(deliver(&w, &waiting[0]).await, Outcome::Typed));
+                let remaining = take_deferred(&history.db().unwrap(), &bot.id).unwrap();
+                let end = notices.len() - remaining.len();
+                assert!(end > delivered);
+                let sends = calls.lock().unwrap();
+                let wire = sends[turn+2]["text"].as_str().unwrap();
+                for (i, notice) in notices.iter().enumerate() {
+                    assert_eq!(wire.matches(notice).count(), usize::from((delivered..end).contains(&i)));
+                }
+                delivered = end;
+                if remaining.is_empty() { break; }
+            }
+        }
         assert_eq!(delivered, notices.len());
+        assert_eq!(history.db().unwrap().query_row(
+            "SELECT count(*) FROM bot_outbox_rides WHERE carrier IS NOT NULL", [],
+            |r| r.get::<_,usize>(0)).unwrap(), count);
         assert!(crate::history::History::pending_person_messages(&history.db().unwrap()).unwrap().is_empty());
         assert!(ready_outbox(&history.db().unwrap()).is_empty());
         for (task, request) in tasks.into_iter().zip(requests) {
@@ -5855,6 +5945,89 @@ Started the background server.\n\
         assert!(!delivered);
         assert_eq!(head().task, third);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn durable_fifo_yields_once_only_for_a_due_head_and_preserves_approval() {
+        use std::sync::{Arc, Mutex};
+        use serde_json::json;
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let key = testing::session(&history, "Alpha", "t1");
+        let bot = testing::bot(&history, "Alpha");
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address":"t1","created_ms":42,"name":bot.agent_name,"state":"live","template":"codex",
+            "status":{"state":"working"},"turn":1,
+            "labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
+        })]));
+        let socket = scratch.path().join("yield.sock");
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), Default::default(), sends.clone());
+        let w = test_workspace(&history, socket);
+        let submit = |body| crate::bot_messages::admit(&history, &bot.id,
+            serde_json::from_value(body).unwrap(), &[]).unwrap();
+        let queued = submit(json!({"text":"first","client_message_id":"1","queue_only":true}));
+        let due = submit(json!({"text":"next","client_message_id":"2"}));
+        let head = || crate::History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+        {
+            let db = history.db().unwrap();
+            db.execute("UPDATE journal SET task_origin='system' WHERE launch_key=?1", [&key]).unwrap();
+            assert!(due_people(&db, now()).unwrap().is_empty());
+            assert_eq!(db.query_row("SELECT preempt_after_ms FROM person_pending WHERE task=?1",
+                [queued], |r| r.get::<_, i64>(0)).unwrap(), i64::MAX);
+            assert!(db.query_row("SELECT preempt_after_ms=created_at_ms FROM person_pending WHERE task=?1",
+                [due], |r| r.get::<_, bool>(0)).unwrap());
+        }
+        assert!(!deliver_person(&w, &head()).await);
+        assert!(sends.lock().unwrap().is_empty());
+        assert!(crate::bot_messages::cancel_pending(&history, &bot.id, queued).unwrap());
+        assert!(due_people(&history.db().unwrap(), now()).unwrap().contains(&bot.id));
+        terminals.lock().unwrap()[0]["status"]["state"] = json!("blocked");
+        assert!(!deliver_person(&w, &head()).await);
+        assert!(history.db().unwrap().query_row("SELECT detail FROM journal WHERE id=?1", [due],
+            |r| r.get::<_, String>(0)).unwrap().contains("approval"));
+        assert!(sends.lock().unwrap().is_empty());
+        terminals.lock().unwrap()[0]["status"]["state"] = json!("working");
+        history.db().unwrap().execute("UPDATE journal SET task_origin='user' WHERE launch_key=?1", [&key]).unwrap();
+        assert!(!deliver_person(&w, &head()).await);
+        assert!(sends.lock().unwrap().is_empty());
+        history.db().unwrap().execute("UPDATE journal SET task_origin='system' WHERE launch_key=?1", [&key]).unwrap();
+        terminals.lock().unwrap()[0]["test_lost_reply"] = json!(true);
+        for _ in 0..2 { assert!(!deliver_person(&w, &head()).await); }
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        assert_eq!(sends.lock().unwrap()[0]["if"], "working");
+        assert_eq!(head().task, due);
+        server.abort();
+    }
+
+    #[test]
+    fn human_admitted_after_background_claim_blocks_every_write_without_settling_receipts() {
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let key = testing::session(&history, "Alpha", "t1");
+        let bot = testing::bot(&history, "Alpha");
+        let w = test_workspace(&history, scratch.path().join("unused.sock"));
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "address":"t1","created_ms":42,"name":bot.agent_name,"state":"live","template":"codex",
+            "status":{"state":"idle"},"labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
+        })).unwrap();
+        let (id, task) = {
+            let db = history.db().unwrap();
+            let task: i64 = db.query_row("SELECT id FROM journal WHERE launch_key=?1", [&key], |r| r.get(0)).unwrap();
+            let id = db.query_row("INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms,delivery_receipt)
+                VALUES(?1,'outcome','Background','typing',?2,1,?3,'uncertain') RETURNING id",
+                params![bot.id, task, now()+600_000], |r| r.get(0)).unwrap();
+            (id, task)
+        };
+        let modes = [warm::Wait::Background { queued: true }, warm::Wait::Background { queued: false },
+                     warm::Wait::Outbox { id, task }];
+        for mode in modes { mode.before_write(&w, &agent).unwrap(); }
+        crate::bot_messages::admit(&history, &bot.id, serde_json::from_value(
+            serde_json::json!({"text":"hello","client_message_id":"1"})).unwrap(), &[]).unwrap();
+        for mode in modes {
+            assert!(matches!(mode.before_write(&w, &agent), Err(crate::Failure::Input(PERSON_FIRST))));
+        }
+        assert!(history.db().unwrap().query_row(
+            "SELECT state='typing' AND delivery_receipt='uncertain' FROM bot_outbox WHERE id=?1",
+            [id], |r| r.get::<_, bool>(0)).unwrap());
     }
 
     #[tokio::test]

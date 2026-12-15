@@ -279,7 +279,7 @@ impl Steer {
             && obs.started_ms == self.started_ms
             && match self.reason {
                 NudgeReason::BackgroundPersonWaiting | NudgeReason::HumanPreemptBackground => {
-                    obs.background_outbox && obs.person_waiting
+                    obs.background_outbox && obs.person_waiting && !obs.already_preempted
                 }
                 NudgeReason::MarathonCeiling => obs.tool_running(drafts),
                 NudgeReason::HeavyInlineTools | NudgeReason::MarathonSoftWarn => {
@@ -455,7 +455,7 @@ impl TurnGuard {
 
             let age_ms = now_ms.saturating_sub(entry.first_seen_ms);
             if obs.is_main_bot && !entry.inline_or_waiting_nudged && obs.background_outbox
-                && obs.person_waiting
+                && obs.person_waiting && !obs.already_preempted
                 && age_ms >= BACKGROUND_PERSON_WAITING_MS
             {
                 steers.push((obs, Steer {
@@ -910,7 +910,7 @@ pub(crate) async fn tick_and_steer(
                 agent.address == terminal.address && agent.created_ms == terminal.created_ms
                     && agent.launch_key() == terminal.launch_key() && agent.turn() == terminal.turn()
             }) else { continue };
-            if !super::desk::effectively_working(w, current).await {
+            if !approval_clear(w, current) || !super::desk::effectively_working(w, current).await {
                 continue;
             }
             let fresh = w.history.db().ok().and_then(|db| {
@@ -948,6 +948,7 @@ pub(crate) async fn interrupt_fast_desk_turn(
     if current.launch_key() != original.launch_key()
         || current.turn() != original.turn()
         || current.require_live().is_err()
+        || !approval_clear(w, &current)
         || !current.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
         || !w.history.reader().is_ok_and(|db| {
             active_turn_kind(&db, core_id, &current.address, current.created_ms, current.launch_key())
@@ -970,7 +971,45 @@ pub(crate) async fn interrupt_fast_desk_turn(
     w.core.interrupt(&current).await.is_ok_and(|outcome| outcome == "stopped")
 }
 
-/// Revalidate both the journal turn and the waiting human lane under the terminal task gate.
+/// Re-read the FIFO head under the turn gate, including at the delayed Escape.
+/// A cancelled waiter, a different Core or a replaced launch cannot authorize a yield.
+pub(super) fn due_waiter(
+    db: &Connection, core: &str, bot: &str, agent: &Terminal,
+) -> rusqlite::Result<Option<(i64, i64)>> {
+    let Some(key) = agent.launch_key() else { return Ok(None) };
+    due_waiter_for_launch(db, core, bot, agent, key)
+}
+
+fn due_waiter_for_launch(
+    db: &Connection, core: &str, bot: &str, agent: &Terminal, key: &str,
+) -> rusqlite::Result<Option<(i64, i64)>> {
+    let head = db.query_row(
+        "SELECT p.task,p.created_at_ms,p.bot_message FROM person_pending p
+         JOIN bots b ON b.id=p.bot
+         WHERE p.id=(SELECT min(id) FROM person_pending WHERE bot=?1 AND state IN ('pending','delivering'))
+           AND p.state='pending' AND p.preempt_after_ms<=?2 AND b.removed_ms IS NULL AND NOT b.sleeping
+           AND p.core_id IN ('',?3)
+           AND (p.bot_message OR p.address='' OR (p.address=?4 AND p.created_ms=?5))
+           AND NOT EXISTS (SELECT 1 FROM session_active_task WHERE launch_key=?6 AND is_user=1)",
+        params![bot, crate::history::now(), core, agent.address, agent.created_ms, key],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
+    ).optional()?;
+    let Some((task, at, durable)) = head else { return Ok(None) };
+    if durable && (agent.launch_key() != Some(key)
+        || super::completions::owner_launch(db, core, key, bot)?.is_none()
+        || !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM journal WHERE launch_key=?1 AND address=?2 AND created_ms=?3)",
+            params![key, agent.address, agent.created_ms], |r| r.get::<_, bool>(0))?)
+    {
+        return Ok(None);
+    }
+    Ok(Some((task, at)))
+}
+
+fn approval_clear(w: &Workspace, agent: &Terminal) -> bool {
+    agent.launch_key().is_some_and(|key| matches!(w.approvals.waits_on(key), Ok(false)))
+}
+
 fn interruptible_agy_turn(
     db: &Connection,
     core_id: &str,
@@ -980,7 +1019,7 @@ fn interruptible_agy_turn(
     if !crate::antigravity_agent::working(agent) || agent.launch_key().is_none() {
         return Ok(None);
     }
-    if History::waiting_to_preempt(db, bot_id)?.is_none() {
+    if due_waiter(db, core_id, bot_id, agent)?.is_none() {
         return Ok(None);
     }
     let (id, _, kind) =
@@ -1014,7 +1053,7 @@ pub(crate) async fn preempt_antigravity_background_turn(
     let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else {
         return;
     };
-    if current.launch_key() != agent.launch_key() || current.turn() != agent.turn() {
+    if current.launch_key() != agent.launch_key() || current.turn() != agent.turn() || !approval_clear(w, &current) {
         return;
     }
     let (turn_id, message, waiting_since) = {
@@ -1028,7 +1067,7 @@ pub(crate) async fn preempt_antigravity_background_turn(
             return;
         }
         let message = (!is_turn_already_preempted(&db, turn_id)).then_some(AGY_PREEMPT_STEER);
-        let waiting_since = History::waiting_to_preempt(&db, bot_id).ok().flatten();
+        let waiting_since = due_waiter(&db, core_id, bot_id, &current).ok().flatten().map(|(_, at)| at);
         (turn_id, message, waiting_since)
     };
     let waited = waiting_since.map_or(0, |at| crate::history::now().saturating_sub(at).max(0) as u64);
@@ -1068,7 +1107,7 @@ async fn finish_agy_preemption(
     let Ok(current) = w.core.agent(&original.address, original.created_ms).await else {
         return;
     };
-    if current.launch_key() != original.launch_key() || current.turn() != original.turn() {
+    if current.launch_key() != original.launch_key() || current.turn() != original.turn() || !approval_clear(w, &current) {
         return;
     }
     let still_waiting = w.history.db().is_ok_and(|db| {
@@ -1114,37 +1153,54 @@ async fn preempt_background_turn(
         return false;
     }
     let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
-    let (turn_id, turn_kind, already_preempted) = match w.history.db().and_then(|db| {
-        let (turn_id, _, kind) = active_turn_kind(
-            &db,
-            core_id,
-            &agent.address,
-            agent.created_ms,
-            agent.launch_key(),
-        )
-        .map_err(|_| crate::history::StoreError)?;
-        let preempted = is_turn_already_preempted(&db, turn_id);
-        Ok((turn_id, kind, preempted))
-    }) {
-        Ok(info) => info,
-        Err(_) => return false,
-    };
-    if already_preempted || expected_turn.is_some_and(|expected| expected != turn_id) {
-        return false;
-    }
-    let Some(message) = preemption_steer_message(turn_kind) else {
-        return false;
-    };
-    if w.core.send_if_working(agent, message).await
-        .is_ok_and(|sent| sent.delivery.started != Some(false))
+    let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else { return false };
+    if current.launch_key() != agent.launch_key() || current.turn() != agent.turn()
+        || !current.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
     {
-        if let Ok(db) = w.history.db() {
-            mark_turn_preempted(&db, turn_id);
-        }
-        true
-    } else {
-        false
+        return false;
     }
+    let message = {
+        let Ok(db) = w.history.db() else { return false };
+        // Legacy Core can omit the label. Permit a nudge only for a unique journal
+        // incarnation and a session-bound waiter. Never use this fallback for Escape.
+        let saved: Option<String>;
+        let key = if let Some(key) = current.launch_key() {
+            key
+        } else {
+            saved = db.query_row(
+                "SELECT CASE WHEN count(*)=1 THEN min(launch_key) END FROM journal
+                 WHERE core_id=?1 AND address=?2 AND created_ms=?3 AND launch_key IS NOT NULL",
+                params![core_id, current.address, current.created_ms], |r| r.get(0),
+            ).ok().flatten();
+            let Some(key) = saved.as_deref() else { return false };
+            key
+        };
+        if w.approvals.waits_on(key).unwrap_or(true) { return false; }
+        let Ok(super::Who::Bot(bot)) = super::of_launch(&db, key) else { return false };
+        if !matches!(due_waiter_for_launch(&db, core_id, &bot.id, &current, key), Ok(Some(_))) {
+            return false;
+        }
+        let Ok((turn_id, _, kind)) = active_turn_kind(
+            &db, core_id, &current.address, current.created_ms, Some(key),
+        ) else { return false };
+        let Some(message) = preemption_steer_message(kind) else { return false };
+        if expected_turn.is_some_and(|expected| expected != turn_id) {
+            return false;
+        }
+        // Claim before the RPC. A timeout or crash after the write cannot prove
+        // non-delivery, so never retry that signal on this turn.
+        if db.execute(
+            "INSERT OR IGNORE INTO bot_state(key,value) SELECT ?1,'1'
+             WHERE NOT EXISTS(SELECT 1 FROM bot_state WHERE key IN (?2,?3))",
+            params![bg_preempt_state_key(turn_id), format!("person_steered:{turn_id}"),
+                    format!("agy_preempt:{turn_id}")],
+        ).ok() != Some(1) {
+            return false;
+        }
+        message
+    };
+    w.core.send_if_working(&current, message).await
+        .is_ok_and(|sent| sent.delivery.started != Some(false))
 }
 
 #[cfg(test)]
@@ -1278,8 +1334,11 @@ mod tests {
         bg.person_waiting = true;
         bg.transcript_running = Some(false);
         bg.helpers_enabled = false;
+        // The desk already claimed this turn. A fresh watchdog must not send a second yield.
+        assert!(TurnGuard::new().tick(&[bg.clone()], &drafts, 16_000).is_empty());
+        bg.already_preempted = false;
         let steers = TurnGuard::new().tick(&[bg.clone()], &drafts, 16_000);
-        assert_eq!(steers[0].reason, NudgeReason::BackgroundPersonWaiting);
+        assert_eq!(steers[0].reason, NudgeReason::HumanPreemptBackground);
         assert!(steers[0].still_applicable(&bg, &drafts));
         bg.person_waiting = false;
         assert!(!steers[0].still_applicable(&bg, &drafts));
@@ -2212,7 +2271,7 @@ mod tests {
             "address": "t1",
             "name": bot.agent_name,
             "state": "live",
-            "created_ms": 100,
+            "created_ms": 100, "turn": 1,
             "status": { "state": "working" },
             "labels": { "swarmhub.launch": MAIN_KEY }
         }))

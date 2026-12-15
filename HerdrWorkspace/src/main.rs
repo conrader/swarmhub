@@ -2108,6 +2108,8 @@ struct Message {
     #[serde(default)]
     queue_if_busy: bool,
     #[serde(default)]
+    queue_only: bool,
+    #[serde(default)]
     async_accept: bool,
 }
 
@@ -2641,6 +2643,9 @@ async fn send_message(
     mut body: Message,
     files: Vec<groups::Upload>,
 ) -> Result<Response, ApiError> {
+    if body.queue_only {
+        return Err(Failure::Input("Send queue-only messages to the bot message endpoint.").into());
+    }
     if body.requested_model.is_some() || body.requested_template.is_some() || body.legacy_task_id.is_some() || body.legacy_created_ms.is_some() || body.reconcile_only {
         return Err(Failure::Input("Send model selections to the bot message endpoint.").into());
     }

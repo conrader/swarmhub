@@ -144,6 +144,28 @@ impl Request {
             }
             CompletionLaunch::Current(i) => {
                 let agent = agents.swap_remove(i);
+                let Some(key) = agent.launch_key() else {
+                    return Err(hold("Waiting for the launch identity."));
+                };
+                if w.approvals.waits_on(key).unwrap_or(true)
+                    || agent.status.as_ref().is_some_and(|s| s.state == "blocked")
+                {
+                    return Err(hold("Waiting for approval or a terminal decision."));
+                }
+                // Signal on the desk kick, before taking the delivery gate (the guard
+                // takes that gate itself). A requested model switch can also be waiting.
+                if agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
+                    && w.history.reader().is_ok_and(|db| {
+                        super::super::turn_guard::due_waiter(&db, core, &bot.id, &agent)
+                            .is_ok_and(|head| head.is_some_and(|(id, _)| id == task))
+                    })
+                {
+                    if crate::antigravity_agent::working(&agent) {
+                        super::super::turn_guard::preempt_antigravity_background_turn(w, core, &bot.id, &agent).await;
+                    } else {
+                        super::super::turn_guard::preempt_background_turn_if_working(w, core, &agent).await;
+                    }
+                }
                 if self.matches(w, &agent)? {
                     return Ok(agent);
                 }

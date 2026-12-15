@@ -283,11 +283,13 @@ pub(crate) fn admit(
         )
         .map_err(StoreError::from)?;
     }
+    // This is eligibility only. The desk validates the current launch before signalling it.
+    let preempt_after = if body.queue_only { i64::MAX } else { at };
     tx.execute(
         "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms,preempt_after_ms,
                                    bot_message,client_id,requested_template,requested_model)
-         VALUES(?1,?2,'',0,?3,?4,?5,9223372036854775807,1,?6,?7,?8)",
-        params![bot.id,expected_core,task,prompt,at,key,body.requested_template,body.requested_model]).map_err(StoreError::from)?;
+         VALUES(?1,?2,'',0,?3,?4,?5,?9,1,?6,?7,?8)",
+        params![bot.id,expected_core,task,prompt,at,key,body.requested_template,body.requested_model,preempt_after]).map_err(StoreError::from)?;
     tx.commit().map_err(StoreError::from)?;
     bots::desk::kick();
     Ok(task)
