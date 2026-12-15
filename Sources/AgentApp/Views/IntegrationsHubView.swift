@@ -508,7 +508,7 @@ private struct IntegrationsHubContent: View {
                     .padding(14).background(.white, in: RoundedRectangle(cornerRadius: 8))
                     .accessibilityLabel("WhatsApp pairing QR code")
             } else {
-                ProgressView("Preparing QR code…").controlSize(.small)
+                ProgressView(listings[.whatsapp]?.bridgeHint ?? "Preparing QR code…").controlSize(.small)
             }
             Button("Stop waiting") { flow = nil }
         }
@@ -589,7 +589,7 @@ private struct IntegrationsHubContent: View {
                 }
                 guard listing.ready else {
                     notices[provider] = provider == .whatsapp
-                        ? "WhatsApp pairing is unavailable on this server."
+                        ? (listing.bridgeHint ?? "WhatsApp pairing is unavailable on this server.")
                         : "Google OAuth isn’t enabled on this server yet."
                     return
                 }
@@ -680,8 +680,10 @@ private struct IntegrationsHubContent: View {
                             flow = nil
                             return
                         }
-                        if account.lastError != nil && !account.isPairing && !account.isReconnecting {
-                            notices[provider] = "Pairing stopped. Choose Pair device to retry."
+                        if let error = account.lastError, !account.isPairing, !account.isReconnecting {
+                            // Only setup errors are written for display. Worker stderr may contain private data.
+                            notices[provider] = error.hasPrefix("WhatsApp setup failed.")
+                                ? error : "Pairing stopped. Choose Pair device to retry."
                             flow = nil
                             return
                         }

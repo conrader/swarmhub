@@ -142,6 +142,7 @@ struct IntegrationDraftDecisions {
 
 struct IntegrationListing: Sendable {
     let ready: Bool
+    var bridgeHint: String?
     var vaultReady = true
     var redirectURI: String?
     var bots: [String] = []
@@ -190,7 +191,7 @@ extension HerdrClient {
             })
         case .whatsapp:
             let listing = try await whatsappAccounts()
-            return IntegrationListing(ready: listing.bridgeReady, bots: listing.bots,
+            return IntegrationListing(ready: listing.bridgeReady, bridgeHint: listing.bridgeHint, bots: listing.bots,
                                       accounts: listing.accounts.map(IntegrationAccount.init(whatsapp:)))
         }
     }
