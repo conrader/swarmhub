@@ -721,7 +721,7 @@ pub(crate) async fn serve(
                         }
                         active=None;
                         steer=None;
-                        if disconnected {return Err(io::ErrorKind::NotConnected.into())}
+                        if disconnected {return Err(io::Error::from(io::ErrorKind::NotConnected).into())}
                     }
                     Event::Failed=>return Err(invalid().into()),
                     _=>{}
