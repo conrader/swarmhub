@@ -2193,13 +2193,26 @@ async fn run_bot_http(
 // Socket Road Handler (MCP + CLI)
 // =============================================================================
 
+const SESSION_REQUIRED: &str = "Gmail requires a registered SwarmHub bot session. Relaunch the bot from SwarmHub and retry. For Codex MCP, check that SWARMHUB_JOURNAL and SWARMHUB_LAUNCH_KEY are forwarded.";
+
+fn session_error(error: String) -> String {
+    // The spool transport can append guidance after the workspace refusal.
+    error.replacen(crate::helpers::UNREGISTERED, SESSION_REQUIRED, 1)
+}
+
+pub(crate) fn request(ask: Ask) -> Result<String, String> {
+    road::ask(Action::Gmail(ask), road::PATIENCE)
+        .map(|reply| reply.text)
+        .map_err(session_error)
+}
+
 pub(crate) async fn answer(
     w: &Workspace,
     core_id: Result<String, String>,
     launch: &str,
     ask: Ask,
 ) -> Result<String, String> {
-    let _ = core_id?;
+    core_id.map_err(session_error)?;
     let (bot_name, bot_id) = {
         let db = w
             .history
@@ -2214,7 +2227,7 @@ pub(crate) async fn answer(
                 );
             }
             bots::Who::Nobody => {
-                return Err("Gmail access requires a registered bot session.".into());
+                return Err(SESSION_REQUIRED.into());
             }
         }
     };
@@ -2458,8 +2471,7 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
         println!("{CLI_USAGE}");
         return Ok(());
     };
-    let reply = road::ask(Action::Gmail(ask), road::PATIENCE)?;
-    println!("{}", reply.text);
+    println!("{}", request(ask)?);
     Ok(())
 }
 
@@ -3036,6 +3048,21 @@ mod tests {
         assert!(decoded_raw.contains("Message-ID: <msg1@outbound.swarmhub.invalid>"));
 
         server.abort();
+    }
+
+    #[test]
+    fn gmail_session_errors_preserve_spool_guidance_and_other_refusals() {
+        let missing = crate::helpers::UNREGISTERED;
+        let message = session_error(missing.into());
+        assert!(message.contains("Gmail"));
+        assert!(message.contains("Relaunch the bot from SwarmHub"));
+        assert!(!message.contains(missing));
+        assert_eq!(
+            session_error(format!("{missing}\nMore guidance")),
+            format!("{message}\nMore guidance")
+        );
+        let denied = "This bot can only read documents and reply.";
+        assert_eq!(session_error(denied.into()), denied);
     }
 
     #[test]
