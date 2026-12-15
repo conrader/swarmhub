@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::Path,
@@ -358,6 +359,8 @@ pub(crate) async fn bind(h: &History, a: &Terminal, key: &str) -> Result<(), Fai
     .map_err(|_| Failure::Input("The structured provider did not start."))?
 }
 
+const STEER_REFUSED: u8 = 2;
+
 impl Direct<'_> {
     async fn call(&self, a: &Terminal, op: &str, text: &str) -> Result<String, Failure> {
         if a.launch_key() != Some(&self.key) {
@@ -419,7 +422,6 @@ impl Direct<'_> {
             if current.phase == "acknowledged" {
                 return Ok("working".into());
             }
-            let refused = matches!(result, Ok(Ok(0)));
             if observed && current.turn.is_none() {
                 let turn = format!("input:{}", current.logical);
                 let digest = Sha256::digest(text);
@@ -442,22 +444,21 @@ impl Direct<'_> {
                     return Ok("working".into());
                 }
             }
-            let changed = advance(
-                &mut tx,
-                &current,
-                if refused {
-                    Change::ZeroWrite
-                } else {
-                    Change::Lost
-                },
-                now(),
-            )
-            .map_err(|_| Failure::Uncertain)?;
+            let (change, refusal) = match result {
+                Ok(Ok(0)) => (
+                    Change::ZeroWrite,
+                    Some("The provider is busy or the intended turn ended."),
+                ),
+                Ok(Ok(STEER_REFUSED)) => {
+                    (Change::Refused, Some("The provider rejected the steer."))
+                }
+                _ => (Change::Lost, None),
+            };
+            let changed =
+                advance(&mut tx, &current, change, now()).map_err(|_| Failure::Uncertain)?;
             tx.commit().map_err(|_| Failure::Uncertain)?;
-            if refused && changed {
-                return Err(Failure::Input(
-                    "The provider is busy or the intended turn ended.",
-                ));
+            if changed && let Some(message) = refusal {
+                return Err(Failure::Input(message));
             }
         } else if matches!(result, Ok(Ok(1))) {
             return Ok("stopped".into());
@@ -506,6 +507,8 @@ struct Pending {
     digest: Vec<u8>,
     client: Option<UnixStream>,
     started: Option<String>,
+    // Only while waiting for turn/start. The value records interruption.
+    early_completions: HashMap<String, bool>,
     marker: String,
 }
 impl Pending {
@@ -548,6 +551,19 @@ impl Pending {
         self.receipt = current;
         Ok(())
     }
+    // A timed-out ACP caller may already have confirmed delivery via transcript.
+    fn transcript_confirmed(&mut self, db: &Connection) -> rusqlite::Result<bool> {
+        if let Some(r) = latest(db, &self.receipt.logical)?
+            && r.phase == "acknowledged"
+            && r.epoch == self.receipt.epoch
+            && r.attempt == self.receipt.attempt
+        {
+            self.receipt = r;
+            self.client = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
     async fn ack(&mut self, db: &mut Connection, turn: &str) -> Result<(), Error> {
         self.evidence(db, turn, EvidenceKind::TurnStarted, "started")?;
         if let Some(mut c) = self.client.take() {
@@ -588,6 +604,7 @@ fn take(
         digest,
         client: Some(client),
         started: None,
+        early_completions: HashMap::new(),
         marker,
     })
 }
@@ -604,7 +621,7 @@ async fn read_command(stream: &mut UnixStream) -> io::Result<Value> {
 }
 
 pub(crate) async fn serve(
-    mut wire: impl Wire,
+    wire: impl Wire,
     p: Protocol,
     path: &Path,
     key: &str,
@@ -626,6 +643,25 @@ pub(crate) async fn serve(
         db.execute("INSERT INTO antigravity_sessions(launch,conversation) SELECT id,?2 FROM journal WHERE launch_key=?1
                     ON CONFLICT(launch) DO NOTHING", params![key,session])?;
     }
+    let result = run(wire, p, &mut db, listener, key, session).await;
+    // The pinned session has a single writer. A fatal wire or protocol error
+    // must release its busy state even if the turn was never acknowledged.
+    db.execute(
+        "UPDATE structured_launches SET active_logical=NULL
+         WHERE launch_key=?1 AND provider_session=?2 AND active_logical IS NOT NULL",
+        params![key, session],
+    )?;
+    result
+}
+
+async fn run(
+    mut wire: impl Wire,
+    p: Protocol,
+    db: &mut Connection,
+    listener: UnixListener,
+    key: &str,
+    session: &str,
+) -> Result<(), Error> {
     let mut seq = 2;
     let mut active: Option<Pending> = None;
     let mut steer: Option<Pending> = None;
@@ -640,7 +676,7 @@ pub(crate) async fn serve(
                 seq+=1;
                 match f["op"].as_str(){
                     Some("submit") if active.is_none() && steer.is_none()=>{
-                        let Ok(pending)=take(&mut db,key,session,&f,seq,client) else{continue};
+                        let Ok(pending)=take(db,key,session,&f,seq,client) else{continue};
                         wire.send(p.prompt(seq,session,f["text"].as_str().ok_or_else(invalid)?)).await?;
                         active=Some(pending);
                     }
@@ -655,7 +691,7 @@ pub(crate) async fn serve(
                     }
                     Some("steer") if p==Protocol::Codex && steer.is_none() && cancel.is_none() && active.as_ref().is_some_and(|t|
                         f["target"] == t.receipt.logical && t.client.is_none() && f["reference"].as_str().is_some_and(|r|r==crate::CURRENT_TURN || t.marker==format!("[SwarmHub turn {r}]")))=>{
-                        let Ok(pending)=take(&mut db,key,session,&f,seq,client) else{continue};
+                        let Ok(pending)=take(db,key,session,&f,seq,client) else{continue};
                         let turn=&active.as_ref().unwrap().receipt.turn;
                         wire.send(json!({"id":seq,"method":"turn/steer","params":{"threadId":session,"expectedTurnId":turn,"input":[{"type":"text","text":f["text"]}]}})).await?;
                         steer=Some(pending);
@@ -675,7 +711,7 @@ pub(crate) async fn serve(
                         let current = timeout(Duration::from_secs(8),
                             wire.read_after_disconnect(session, &turn)).await??;
                         if t.client.is_some() && t.receipt.cursor == 1 {
-                            t.ack(&mut db, &turn).await?;
+                            t.ack(db, &turn).await?;
                         }
                         if current["status"] == "inProgress" {
                             // A read-only connection is not subscribed. Close
@@ -688,44 +724,71 @@ pub(crate) async fn serve(
                 if f.get("method").is_some() && f.get("id").is_some(){wire.send(p.deny(&f)).await?;continue}
                 let Some(t)=active.as_mut() else{continue};
                 if let Some(request)=steer.as_mut() && f["id"]==request.id{
-                    if f.get("error").is_some() || f["result"]["turnId"]!=t.receipt.turn.as_deref().ok_or_else(invalid)?{return Err(invalid().into())}
-                    let token=format!("{}:steer:{}",t.receipt.turn.as_deref().unwrap(),request.id);
-                    request.evidence(&mut db,&token,EvidenceKind::Consumed,"steered")?;
-                    if let Some(mut c)=request.client.take(){let _=c.write_u8(1).await;}
+                    let turn = t.receipt.turn.as_deref().ok_or_else(invalid)?;
+                    if f.get("error").is_some() {
+                        // Explicit provider refusal is distinct from a local zero-write.
+                        if let Some(mut c)=request.client.take(){let _=c.write_u8(STEER_REFUSED).await;}
+                    } else if f["result"]["turnId"]==turn {
+                        let token=format!("{turn}:steer:{}",request.id);
+                        request.evidence(db,&token,EvidenceKind::Consumed,"steered")?;
+                        if let Some(mut c)=request.client.take(){let _=c.write_u8(1).await;}
+                    }
+                    // A mismatched response closes only the steer as uncertain.
                     steer=None;
                     continue
                 }
-                match p.event(&f,session,t.id){
+                let (turn, interrupted) = match p.event(&f,session,t.id){
                     Event::Accepted(turn)=>{
-                        t.evidence(&mut db,&turn,EvidenceKind::Acceptance,"accepted")?;
-                        if t.started.as_ref()==Some(&turn){t.ack(&mut db,&turn).await?}
+                        t.evidence(db,&turn,EvidenceKind::Acceptance,"accepted")?;
+                        let completed = t.early_completions.remove(&turn);
+                        t.early_completions.clear();
+                        if let Some(interrupted) = completed {
+                            (turn, interrupted)
+                        } else {
+                            if t.started.as_ref()==Some(&turn){t.ack(db,&turn).await?}
+                            continue;
+                        }
                     }
                     Event::Started(turn) if t.client.is_some()=>{
                         if p == Protocol::Acp {
-                            if let Some(r) = latest(&db, &t.receipt.logical)?
-                                && r.phase == "acknowledged" && r.epoch == t.receipt.epoch
-                                && r.attempt == t.receipt.attempt {
-                                t.receipt = r;
-                                t.client = None;
+                            if t.transcript_confirmed(db)? { continue; }
+                            t.evidence(db,&turn,EvidenceKind::Acceptance,"accepted")?;
+                        }
+                        if t.receipt.turn.as_ref()==Some(&turn){t.ack(db,&turn).await?}
+                        else if t.started.replace(turn).is_some(){return Err(invalid().into())}
+                        continue;
+                    }
+                    Event::Completed(turn) if p == Protocol::Acp => {
+                        (turn, f["result"]["stopReason"]=="cancelled")
+                    }
+                    Event::Completed(turn) => {
+                        let interrupted = f["params"]["turn"]["status"]=="interrupted";
+                        match t.receipt.turn.as_ref() {
+                            None => {
+                                // Fail closed on overflow instead of evicting the real completion.
+                                t.early_completions.insert(turn, interrupted);
+                                if t.early_completions.len() > 16 { return Err(invalid().into()); }
                                 continue;
                             }
-                            t.evidence(&mut db,&turn,EvidenceKind::Acceptance,"accepted")?;
+                            Some(id) if id == &turn => (turn, interrupted),
+                            _ => continue,
                         }
-                        if t.receipt.turn.as_ref()==Some(&turn){t.ack(&mut db,&turn).await?}
-                        else if t.started.replace(turn).is_some(){return Err(invalid().into())}
-                    }
-                    Event::Completed(turn) if p==Protocol::Acp || t.receipt.turn.as_ref()==Some(&turn)=>{
-                        if db.execute("UPDATE structured_launches SET active_logical=NULL WHERE launch_key=?1 AND active_logical=?2",params![key,t.receipt.logical])?!=1{return Err(invalid().into())}
-                        if let Some(mut c)=cancel.take(){
-                            if f["result"]["stopReason"]=="cancelled" || f["params"]["turn"]["status"]=="interrupted"{let _=c.write_u8(1).await;}
-                        }
-                        active=None;
-                        steer=None;
-                        if disconnected {return Err(io::Error::from(io::ErrorKind::NotConnected).into())}
                     }
                     Event::Failed=>return Err(invalid().into()),
-                    _=>{}
+                    _=>continue,
+                };
+                if t.client.is_some() && (p == Protocol::Codex ||
+                    (f["result"]["stopReason"] == "end_turn" && !t.transcript_confirmed(db)?)) {
+                    t.evidence(db,&turn,EvidenceKind::Consumed,"completed")?;
                 }
+                if db.execute("UPDATE structured_launches SET active_logical=NULL WHERE launch_key=?1 AND active_logical=?2",params![key,t.receipt.logical])?!=1{return Err(invalid().into())}
+                if let Some(mut c)=t.client.take() && t.receipt.phase=="acknowledged" {
+                    let _=c.write_u8(1).await;
+                }
+                if let Some(mut c)=cancel.take() && interrupted {let _=c.write_u8(1).await;}
+                active=None;
+                steer=None;
+                if disconnected {return Err(io::Error::from(io::ErrorKind::NotConnected).into())}
             }
         }
     }
@@ -744,6 +807,134 @@ mod tests {
         async fn recv(&mut self) -> io::Result<Value> {
             self.1.recv().await.ok_or_else(invalid)
         }
+    }
+
+    async fn with_writer(
+        p: Protocol,
+        test: impl AsyncFnOnce(Direct<'_>, &Terminal, Receiver<Value>, Sender<Value>),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (task, key) = history
+            .start_launch("core", "bot", "first", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let a: Terminal = serde_json::from_value(json!({"address":"t1","created_ms":12,"state":"live","name":"bot","template":"codex","labels":{"swarmhub.launch":key}})).unwrap();
+        p.pin(&history.db().unwrap(), &key).unwrap();
+        let (out, frames) = mpsc::channel(8);
+        let (replies, input) = mpsc::channel(8);
+        let server = serve(Fixture(out, input), p, history.file(), &key, "root");
+        let client = async {
+            bind(&history, &a, &key).await.unwrap();
+            let direct = route(&history, &a, Some(task)).unwrap().unwrap();
+            test(direct, &a, frames, replies).await;
+        };
+        let (exit, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        assert!(exit.is_err());
+    }
+
+    fn receipt(d: &Direct<'_>) -> Receipt {
+        latest(
+            &d.history.db().unwrap(),
+            &format!("task:{}", d.task.unwrap()),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn completed(id: &str) -> Value {
+        json!({"method":"turn/completed","params":{"threadId":"root","turn":{"id":id,"status":"completed"}}})
+    }
+
+    #[tokio::test]
+    async fn codex_completion_before_start_response_finishes_matching_turn() {
+        for started in [true, false] {
+            with_writer(Protocol::Codex, async |d, a, mut frames, replies| {
+                let respond = async {
+                    assert_eq!(frames.recv().await.unwrap(), Protocol::Codex.prompt(3,"root","first"));
+                    if started {
+                        replies.send(json!({"method":"turn/started","params":{"threadId":"root","turn":{"id":"t"}}})).await.unwrap();
+                    }
+                    replies.send(completed("t")).await.unwrap();
+                    replies.send(completed("other")).await.unwrap();
+                    replies.send(json!({"id":3,"result":{"turn":{"id":"t"}}})).await.unwrap();
+                };
+                let (result, ()) = tokio::join!(d.submit(a, "first", None), respond);
+                assert_eq!(result.unwrap().delivery.started, Some(true));
+                assert!(!d.busy(a).unwrap());
+                let r = receipt(&d);
+                assert_eq!(r.phase, "acknowledged");
+                assert_eq!(r.turn.as_deref(), Some("t"));
+                assert_eq!(r.cursor, 2);
+            }).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_direct_end_turn_confirms_delivery_but_cancellation_does_not() {
+        for reason in ["end_turn", "cancelled"] {
+            with_writer(Protocol::Acp, async |d, a, mut frames, replies| {
+                let respond = async {
+                    assert_eq!(
+                        frames.recv().await.unwrap(),
+                        Protocol::Acp.prompt(3, "root", "first")
+                    );
+                    replies
+                        .send(json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":reason}}))
+                        .await
+                        .unwrap();
+                };
+                let (result, ()) = tokio::join!(d.submit(a, "first", None), respond);
+                assert!(!d.busy(a).unwrap());
+                let r = receipt(&d);
+                if reason == "end_turn" {
+                    assert_eq!(result.unwrap().delivery.started, Some(true));
+                    assert_eq!(r.phase, "acknowledged");
+                    assert_eq!(r.turn.as_deref(), Some("3"));
+                    assert_eq!(r.cursor, 1);
+                } else {
+                    assert!(matches!(result, Err(Failure::Uncertain)));
+                    assert_eq!(r.cursor, 0);
+                }
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_codex_steer_preserves_active_turn_until_completion() {
+        with_writer(Protocol::Codex, async |d, a, mut frames, replies| {
+            let start = async {
+                assert_eq!(frames.recv().await.unwrap(), Protocol::Codex.prompt(3,"root","first"));
+                replies.send(json!({"id":3,"result":{"turn":{"id":"t"}}})).await.unwrap();
+                replies.send(json!({"method":"turn/started","params":{"threadId":"root","turn":{"id":"t"}}})).await.unwrap();
+            };
+            tokio::join!(d.submit(a, "first", None), start).0.unwrap();
+            let (task, _) = d.history.start_task("core", a, "adjust", None, false, &[]).unwrap();
+            let mut steer = route(d.history, a, Some(task)).unwrap().unwrap();
+            steer.reference = Some(crate::CURRENT_TURN.into());
+            let reject = async {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame["method"], "turn/steer");
+                assert_eq!(frame["params"]["expectedTurnId"], "t");
+                replies.send(json!({"id":frame["id"],"error":{"code":-32602,"message":"rejected"}})).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(steer.steer(a,"adjust"), reject);
+            assert!(matches!(result, Err(Failure::Input(_))));
+            assert_eq!(receipt(&steer).phase, "not_sent");
+            assert!(d.busy(a).unwrap());
+            replies.send(completed("t")).await.unwrap();
+            // The response to a subsequent request proves the writer processed completion.
+            let probe = json!({"id":99,"method":"probe"});
+            replies.send(probe.clone()).await.unwrap();
+            assert_eq!(frames.recv().await.unwrap(), Protocol::Codex.deny(&probe));
+            assert!(!d.busy(a).unwrap());
+            assert_eq!(receipt(&d).phase, "acknowledged");
+        }).await;
     }
 
     #[tokio::test]
@@ -818,6 +1009,7 @@ mod tests {
                 };
                 let (lost, ()) = tokio::join!(followup.submit(&a, "second", None), error);
                 assert!(matches!(lost, Err(Failure::Uncertain)));
+                assert!(!followup.busy(&a).unwrap());
                 assert_eq!(
                     latest(&history.db().unwrap(), &format!("task:{next}"))
                         .unwrap()

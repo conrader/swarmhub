@@ -71,6 +71,8 @@ fn journal_with_launch(root: &Path, helper: bool) {
         .unwrap();
     db.execute_batch(include_str!("../src/migrate-helper-review-kind.sql"))
         .unwrap();
+    db.execute_batch(include_str!("../src/migrate-dispatch-attempts.sql"))
+        .unwrap();
     db.execute(
         "INSERT INTO journal(id,launch_key,agent) VALUES(1,?1,'easy-1-t1')",
         [KEY],
