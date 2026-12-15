@@ -71,6 +71,7 @@ struct GDriveAccount: Codable, Equatable, Identifiable, Sendable {
 
 struct GDriveAccountsResponse: Codable, Equatable, Sendable {
     let oauthConfigured: Bool
+    let oauthMode: String?
     let vaultConfigured: Bool
     let redirectUri: String
     let bots: [GDriveBotSummary]
@@ -78,6 +79,7 @@ struct GDriveAccountsResponse: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case bots, accounts
+        case oauthMode = "oauth_mode"
         case oauthConfigured = "oauth_configured"
         case vaultConfigured = "vault_configured"
         case redirectUri = "redirect_uri"

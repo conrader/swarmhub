@@ -29,9 +29,6 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
-    fs::OpenOptions,
-    io::Read,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -65,7 +62,6 @@ const VAULT_CREDENTIAL_PAIRS: &[(&str, &str)] = &[
     ("Google OAuth Client ID", "Google OAuth Client Secret"),
 ];
 
-const DRIVE_CREDS_ENV: &str = "SWARMHUB_DRIVE_CREDENTIALS_FILE";
 const GCAL_REDIRECT_ENV: &str = "SWARMHUB_GCAL_REDIRECT_URI";
 
 static PENDING: LazyLock<PendingStore> = LazyLock::new(PendingStore::default);
@@ -82,12 +78,7 @@ static PROD_HTTP: LazyLock<Client> = LazyLock::new(|| {
         .expect("fixed Google OAuth HTTP client")
 });
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ClientCredentials {
-    pub client_id: String,
-    pub client_secret: String,
-    pub source: &'static str,
-}
+pub(crate) use crate::google_oauth_broker::Credentials as ClientCredentials;
 
 #[derive(Clone, Debug)]
 pub(crate) struct OAuthEndpoints {
@@ -111,6 +102,8 @@ impl Default for OAuthEndpoints {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct TokenBundle {
+    #[serde(flatten)]
+    pub issuer: crate::google_oauth_broker::Issuer,
     pub refresh_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
@@ -121,6 +114,7 @@ pub(crate) struct TokenBundle {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingAttempt {
+    issuer: crate::google_oauth_broker::Issuer,
     pub state: String,
     pub verifier: String,
     pub label: String,
@@ -137,7 +131,7 @@ pub(crate) struct PendingStore {
 impl PendingStore {
     pub(crate) fn begin(
         &self,
-        client_id: &str,
+        creds: &ClientCredentials,
         redirect_uri: &str,
         label: String,
         write: bool,
@@ -159,6 +153,7 @@ impl PendingStore {
             guard.remove(0);
         }
         guard.push(PendingAttempt {
+            issuer: creds.issuer(),
             state: state.clone(),
             verifier,
             label,
@@ -168,19 +163,7 @@ impl PendingStore {
         });
         drop(guard);
 
-        let scope = oauth_scope_string(write);
-        let mut url = auth_url.clone();
-        url.query_pairs_mut()
-            .append_pair("client_id", client_id)
-            .append_pair("redirect_uri", redirect_uri)
-            .append_pair("response_type", "code")
-            .append_pair("access_type", "offline")
-            .append_pair("prompt", "consent")
-            .append_pair("state", &state)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("scope", scope);
-        Ok(url)
+        creds.authorize(auth_url.as_str(), redirect_uri, &state, &challenge, oauth_scope_string(write))
     }
 
     pub(crate) fn take(&self, candidate_state: &str) -> Result<Option<PendingAttempt>, ApiError> {
@@ -212,7 +195,10 @@ pub(crate) fn vault_token_key(account_id: &str) -> String {
     format!("gcal token {account_id}")
 }
 
-pub(crate) fn redirect_uri(port: u16) -> String {
+pub(crate) fn redirect_uri(port: u16, creds: Option<&ClientCredentials>) -> String {
+    if matches!(creds, Some(ClientCredentials::Broker(_))) {
+        return crate::gdrive_oauth::redirect_uri_for_port(port);
+    }
     if let Ok(raw) = env::var(GCAL_REDIRECT_ENV) {
         let trimmed = raw.trim();
         if let Ok(parsed) = Url::parse(trimmed)
@@ -246,7 +232,7 @@ fn load_env_pair(id_var: &str, secret_var: &str) -> Option<ClientCredentials> {
     let id = id.trim().to_owned();
     let secret = secret.trim().to_owned();
     if valid_credential(&id) && valid_credential(&secret) {
-        Some(ClientCredentials {
+        Some(ClientCredentials::Custom {
             client_id: id,
             client_secret: secret,
             source: "env",
@@ -286,7 +272,7 @@ fn parse_google_oauth_client_json(raw: &str, source: &'static str) -> Option<Cli
     let id = id.trim().to_owned();
     let secret = secret.trim().to_owned();
     if valid_credential(&id) && valid_credential(&secret) {
-        Some(ClientCredentials {
+        Some(ClientCredentials::Custom {
             client_id: id,
             client_secret: secret,
             source,
@@ -294,26 +280,6 @@ fn parse_google_oauth_client_json(raw: &str, source: &'static str) -> Option<Cli
     } else {
         None
     }
-}
-
-fn load_drive_credentials_file() -> Option<ClientCredentials> {
-    let path = env::var_os(DRIVE_CREDS_ENV)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
-        return None;
-    }
-    let mut data = Vec::new();
-    file.take(16_385).read_to_end(&mut data).ok()?;
-    if data.len() > 16_384 {
-        return None;
-    }
-    let text = std::str::from_utf8(&data).ok()?;
-    parse_google_oauth_client_json(text, "drive_file")
 }
 
 /// Resolves Google OAuth client credentials from env, Vault, or `SWARMHUB_DRIVE_CREDENTIALS_FILE`.
@@ -335,10 +301,9 @@ pub(crate) fn load_client_credentials(
         return Ok(Some(creds));
     }
     if let Some(vault) = vault {
-        if let Some(raw) = vault.lookup(history, "google oauth client")?
-            && let Some(creds) = parse_google_oauth_client_json(&raw, "vault")
-        {
-            return Ok(Some(creds));
+        if let Some(raw) = vault.lookup(history, "google oauth client")? {
+            return parse_google_oauth_client_json(&raw, "vault").map(Some)
+                .ok_or_else(|| Failure::Input("Invalid Google OAuth client in Vault.").into());
         }
         for &(id_key, secret_key) in VAULT_CREDENTIAL_PAIRS {
             if let (Some(id), Some(secret)) = (
@@ -348,7 +313,7 @@ pub(crate) fn load_client_credentials(
                 let id = id.trim().to_owned();
                 let secret = secret.trim().to_owned();
                 if valid_credential(&id) && valid_credential(&secret) {
-                    return Ok(Some(ClientCredentials {
+                    return Ok(Some(ClientCredentials::Custom {
                         client_id: id,
                         client_secret: secret,
                         source: "vault",
@@ -357,10 +322,9 @@ pub(crate) fn load_client_credentials(
             }
         }
     }
-    if let Some(creds) = load_drive_credentials_file() {
-        return Ok(Some(creds));
-    }
-    Ok(None)
+    crate::gmail_oauth::load_credentials_file(&[
+        "SWARMHUB_GCAL_CREDENTIALS_FILE", "SWARMHUB_DRIVE_CREDENTIALS_FILE", "SWARMHUB_GOOGLE_CREDENTIALS_FILE",
+    ])
 }
 
 pub(crate) fn read_token_bundle(
@@ -454,10 +418,10 @@ async fn start_oauth(
     ))?;
     let label = sanitize_label(query.label.as_deref())?;
     let write = parse_write_flag(query.write.as_deref())?;
-    let redirect = redirect_uri(w.port);
+    let redirect = redirect_uri(w.port, Some(&creds));
     let endpoints = OAuthEndpoints::default();
     let url = PENDING.begin(
-        &creds.client_id,
+        &creds,
         &redirect,
         label,
         write,
@@ -590,17 +554,8 @@ async fn exchange_attempt(
     code: &str,
 ) -> Result<String, String> {
 
-    let form = [
-        ("client_id", creds.client_id.as_str()),
-        ("client_secret", creds.client_secret.as_str()),
-        ("redirect_uri", attempt.redirect_uri.as_str()),
-        ("code_verifier", attempt.verifier.as_str()),
-        ("code", code),
-        ("grant_type", "authorization_code"),
-    ];
-    let token_resp = http
-        .post(endpoints.token_url.clone())
-        .form(&form)
+    let token_resp = creds.exchange(http, endpoints.token_url.as_str(), &attempt.issuer,
+        &attempt.redirect_uri, code, &attempt.verifier)?
         .send()
         .await
         .map_err(|_| "Could not reach Google OAuth token endpoint.".to_owned())?;
@@ -704,6 +659,7 @@ async fn exchange_attempt(
         None => read_token_bundle(vault, history, &token_key)
             .ok()
             .flatten()
+            .filter(|b| b.issuer == creds.issuer())
             .map(|b| b.refresh_token)
             .filter(|tok| valid_credential(tok))
             .ok_or_else(|| {
@@ -712,6 +668,7 @@ async fn exchange_attempt(
     };
 
     let bundle = TokenBundle {
+        issuer: creds.issuer(),
         refresh_token,
         access_token: Some(exchanged.access_token),
         expires_at_ms,
@@ -823,7 +780,7 @@ mod tests {
         let auth_url = Url::parse(GOOGLE_AUTH_URL).unwrap();
 
         let ro_url = store
-            .begin("cid-123", "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "Work".into(), false, &auth_url)
+            .begin(&ClientCredentials::fixture("cid-123"), "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "Work".into(), false, &auth_url)
             .unwrap();
         let pairs: std::collections::HashMap<_, _> = ro_url.query_pairs().into_owned().collect();
         assert_eq!(pairs.get("client_id").map(String::as_str), Some("cid-123"));
@@ -848,7 +805,7 @@ mod tests {
 
         // Write scope includes calendar.events + calendar.readonly + userinfo.email.
         let rw_url = store
-            .begin("cid-123", "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "".into(), true, &auth_url)
+            .begin(&ClientCredentials::fixture("cid-123"), "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "".into(), true, &auth_url)
             .unwrap();
         let rw_pairs: std::collections::HashMap<_, _> = rw_url.query_pairs().into_owned().collect();
         let rw_scope = rw_pairs.get("scope").unwrap();
@@ -862,7 +819,7 @@ mod tests {
         let store = PendingStore::default();
         let auth_url = Url::parse(GOOGLE_AUTH_URL).unwrap();
         let url = store
-            .begin("cid", "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "".into(), false, &auth_url)
+            .begin(&ClientCredentials::fixture("cid"), "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "".into(), false, &auth_url)
             .unwrap();
         let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
         assert!(store.take("wrong-state").unwrap().is_none());
@@ -889,9 +846,9 @@ mod tests {
         vault.put_connector(&history, "google_oauth_client_id", "vault-cid".into()).unwrap();
         vault.put_connector(&history, "google_oauth_client_secret", "vault-csec".into()).unwrap();
         let loaded = load_client_credentials(&history, Some(&vault)).unwrap().unwrap();
-        assert_eq!(loaded.client_id, "vault-cid");
-        assert_eq!(loaded.client_secret, "vault-csec");
-        assert_eq!(loaded.source, "vault");
+        assert_eq!(loaded.id(), "vault-cid");
+        assert_eq!(loaded.secret(), "vault-csec");
+        assert_eq!(loaded.source(), "vault");
 
         // Shared "google oauth client" JSON is preferred over legacy pairs (installed, web, flat).
         vault
@@ -908,9 +865,9 @@ mod tests {
             )
             .unwrap();
         let loaded = load_client_credentials(&history, Some(&vault)).unwrap().unwrap();
-        assert_eq!(loaded.client_id, "shared-installed-cid");
-        assert_eq!(loaded.client_secret, "shared-installed-csec");
-        assert_eq!(loaded.source, "vault");
+        assert_eq!(loaded.id(), "shared-installed-cid");
+        assert_eq!(loaded.secret(), "shared-installed-csec");
+        assert_eq!(loaded.source(), "vault");
 
         vault
             .put_connector(
@@ -926,8 +883,8 @@ mod tests {
             )
             .unwrap();
         let loaded = load_client_credentials(&history, Some(&vault)).unwrap().unwrap();
-        assert_eq!(loaded.client_id, "shared-web-cid");
-        assert_eq!(loaded.client_secret, "shared-web-csec");
+        assert_eq!(loaded.id(), "shared-web-cid");
+        assert_eq!(loaded.secret(), "shared-web-csec");
 
         vault
             .put_connector(
@@ -941,8 +898,8 @@ mod tests {
             )
             .unwrap();
         let loaded = load_client_credentials(&history, Some(&vault)).unwrap().unwrap();
-        assert_eq!(loaded.client_id, "shared-flat-cid");
-        assert_eq!(loaded.client_secret, "shared-flat-csec");
+        assert_eq!(loaded.id(), "shared-flat-cid");
+        assert_eq!(loaded.secret(), "shared-flat-csec");
     }
 
     #[tokio::test]
@@ -991,7 +948,7 @@ mod tests {
             userinfo_url: Url::parse(&format!("{base}/userinfo")).unwrap(),
             calendar_api_base: Url::parse(&format!("{base}/calendar/v3")).unwrap(),
         };
-        let creds = ClientCredentials {
+        let creds = ClientCredentials::Custom {
             client_id: "cid".into(),
             client_secret: "csec".into(),
             source: "vault",
@@ -999,7 +956,7 @@ mod tests {
 
         // 1. Initial readonly connect.
         let url1 = pending
-            .begin(&creds.client_id, "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "Work".into(), false, &endpoints.auth_url)
+            .begin(&creds, "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "Work".into(), false, &endpoints.auth_url)
             .unwrap();
         let state1 = url1.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
         let email = complete_oauth_flow(&history, &vault, &pending, &http, &endpoints, &creds, &state1, "auth-code-1")
@@ -1025,7 +982,7 @@ mod tests {
 
         // 2. Re-connect with write scope: preserves account ID & label if empty, upgrades scopes.
         let url2 = pending
-            .begin(&creds.client_id, "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "".into(), true, &endpoints.auth_url)
+            .begin(&creds, "http://127.0.0.1:8787/api/integrations/google/oauth/callback", "".into(), true, &endpoints.auth_url)
             .unwrap();
         let state2 = url2.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
         complete_oauth_flow(&history, &vault, &pending, &http, &endpoints, &creds, &state2, "auth-code-2")

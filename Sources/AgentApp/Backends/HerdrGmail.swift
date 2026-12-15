@@ -49,6 +49,7 @@ enum HerdrGmail {
 
     struct Listing: Decodable, Equatable, Sendable {
         let oauthConfigured: Bool
+        let oauthMode: String?
         let vaultConfigured: Bool
         let oauthVaultKey: String
         let redirectUri: String?
@@ -68,12 +69,23 @@ enum HerdrGmail {
 
     // Match the workspace's authorization endpoint, loopback callback and requested
     // grant. URLComponents leaves form-encoded spaces as "+" in query values.
-    static func authorizationURL(_ reply: OAuthStart, localPort: Int) throws -> URL {
+    static func authorizationURL(
+        _ reply: OAuthStart, localPort: Int,
+        brokerOrigin: String = ProcessInfo.processInfo.environment["SWARMHUB_GOOGLE_OAUTH_BROKER_URL"] ?? "https://oauth.swarmhub.org"
+    ) throws -> URL {
         guard let parts = URLComponents(string: reply.url),
-              parts.scheme == "https", parts.percentEncodedHost == "accounts.google.com",
-              parts.user == nil, parts.password == nil, parts.port == nil,
-              parts.percentEncodedPath == "/o/oauth2/v2/auth", parts.fragment == nil,
+              parts.scheme == "https", parts.user == nil, parts.password == nil, parts.fragment == nil,
               let url = parts.url else { throw AuthorizationError.invalidLink }
+        let direct = parts.percentEncodedHost == "accounts.google.com" && parts.port == nil
+            && parts.percentEncodedPath == "/o/oauth2/v2/auth"
+        if !direct {
+            guard let broker = URLComponents(string: brokerOrigin.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  broker.scheme == "https", let host = broker.percentEncodedHost, !host.isEmpty,
+                  broker.user == nil, broker.password == nil, broker.query == nil, broker.fragment == nil,
+                  ["", "/"].contains(broker.percentEncodedPath),
+                  parts.percentEncodedHost == host, parts.port == broker.port,
+                  parts.percentEncodedPath == "/v1/google/oauth/start" else { throw AuthorizationError.invalidLink }
+        }
         var values: [String: String] = [:]
         for item in parts.queryItems ?? [] {
             guard let value = item.value, values.updateValue(value, forKey: item.name) == nil else {
@@ -85,7 +97,8 @@ enum HerdrGmail {
         guard let scope = values["scope"],
               Set(scope.split(whereSeparator: { $0 == "+" || $0 == " " }).map(String.init)) == expected,
               values["response_type"] == "code", values["code_challenge_method"] == "S256",
-              ["client_id", "state", "code_challenge"].allSatisfy({ values[$0]?.isEmpty == false }),
+              direct ? values["client_id"]?.isEmpty == false : values["client_id"] == nil,
+              ["state", "code_challenge"].allSatisfy({ values[$0]?.isEmpty == false }),
               let redirect = values["redirect_uri"], redirect == reply.redirectUri,
               let port = URLComponents(string: redirect)?.port, (1...65535).contains(port),
               redirect == "http://127.0.0.1:\(port)/api/integrations/google/oauth/callback" else {

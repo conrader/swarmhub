@@ -146,6 +146,7 @@ struct BotSummary {
 #[derive(Clone, Debug, Serialize)]
 struct AccountsListing {
     oauth_configured: bool,
+    oauth_mode: &'static str,
     oauth_source: Option<&'static str>,
     vault_configured: bool,
     redirect_uri: String,
@@ -444,9 +445,10 @@ async fn list_accounts_route(State(w): State<Workspace>) -> Result<Json<Accounts
     };
     Ok(Json(AccountsListing {
         oauth_configured: creds.is_some(),
-        oauth_source: creds.as_ref().map(|c| c.source),
+        oauth_mode: crate::google_oauth_broker::mode(creds.as_ref()),
+        oauth_source: creds.as_ref().map(|c| c.source()),
         vault_configured: w.vault.is_some(),
-        redirect_uri: gcal_oauth::redirect_uri(w.port),
+        redirect_uri: gcal_oauth::redirect_uri(w.port, creds.as_ref()),
         bots,
         accounts,
     }))
@@ -684,16 +686,8 @@ impl GcalApi {
                 "No Google Calendar token found in Vault. Reconnect the account.".to_owned()
             })?;
 
-        let form = [
-            ("client_id", creds.client_id.as_str()),
-            ("client_secret", creds.client_secret.as_str()),
-            ("refresh_token", bundle.refresh_token.as_str()),
-            ("grant_type", "refresh_token"),
-        ];
-        let resp = self
-            .http
-            .post(self.token_url.clone())
-            .form(&form)
+        let resp = creds.refresh(&self.http, self.token_url.as_str(),
+            &bundle.issuer, &bundle.refresh_token)?
             .send()
             .await
             .map_err(|_| "Could not reach Google OAuth token endpoint.".to_owned())?;
@@ -737,6 +731,7 @@ impl GcalApi {
         }
         let refresh_rotated = rotated_refresh_token.is_some();
         let mut updated_bundle = TokenBundle {
+            issuer: creds.issuer(),
             refresh_token: rotated_refresh_token.unwrap_or(bundle.refresh_token),
             access_token: consent.is_ok().then(|| parsed.access_token.clone()),
             expires_at_ms: Some(expires_at_ms),
@@ -2491,6 +2486,7 @@ mod tests {
     ) {
         let key = vault_token_key(id);
         let bundle = TokenBundle {
+            issuer: Default::default(),
             refresh_token: "1//test-refresh".into(),
             access_token: Some("ya29.valid-access".into()),
             expires_at_ms: Some(now() + 3_600_000),
@@ -3354,4 +3350,30 @@ mod tests {
         );
         assert_eq!(valid_event_id("evt_123.abc").unwrap(), "evt_123.abc");
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn google_oauth_broker_gcal_exchange_and_refresh() {
+    use crate::google_oauth_broker::{Credentials, fixture::*};
+    let temp = tempfile::tempdir().unwrap();
+    let history = History::open_at(&temp.path().join("workspace")).unwrap();
+    let vault = Vault::fixture();
+    let base = mock(gcal_oauth::oauth_scope_string(true).into()).await;
+    let creds = Credentials::Broker(base.clone());
+    let store = gcal_oauth::PendingStore::default();
+    let endpoints = gcal_oauth::OAuthEndpoints {
+        userinfo_url: Url::parse(&format!("{base}/profile")).unwrap(),
+        calendar_api_base: Url::parse(&base).unwrap(),
+        ..Default::default()
+    };
+    let url = store.begin(&creds, REDIRECT, "Calendar".into(), true, &endpoints.auth_url).unwrap();
+    let (state, code) = params(&base, url);
+    let api = GcalApi::for_test(&base);
+    gcal_oauth::complete_oauth_flow(
+        &history, &vault, &store, &api.http, &endpoints, &creds, &state, &code,
+    ).await.unwrap();
+    let id: String = history.db().unwrap().query_row("SELECT id FROM gcal_accounts", [], |r| r.get(0)).unwrap();
+    let account = load_account_row(&history.db().unwrap(), &id).unwrap().unwrap();
+    assert_eq!(api.refresh_access_token(&history, &vault, &creds, &account).await.unwrap(), "fresh");
 }

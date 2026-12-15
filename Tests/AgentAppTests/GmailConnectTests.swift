@@ -63,6 +63,30 @@ struct GmailConnectTests {
         }
     }
 
+    @Test func brokerRequiresTrustedHTTPSOriginAndMatchingCallback() throws {
+        let origin = "https://oauth.example.test:9443"
+        let address = Self.address(send: false).replacingOccurrences(
+            of: "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&",
+            with: origin + "/v1/google/oauth/start?")
+        let reply = HerdrGmail.OAuthStart(url: address, redirectUri: Self.callback, scopes: nil)
+        #expect(try HerdrGmail.authorizationURL(reply, localPort: 8787, brokerOrigin: origin).absoluteString == address)
+        for other in ["https://oauth.example.test", "https://other.example.test:9443", "http://oauth.example.test:9443", "off"] {
+            #expect(throws: HerdrGmail.AuthorizationError.invalidLink) {
+                try HerdrGmail.authorizationURL(reply, localPort: 8787, brokerOrigin: other)
+            }
+        }
+        #expect(throws: HerdrGmail.AuthorizationError.callbackPort) {
+            try HerdrGmail.authorizationURL(reply, localPort: 8788, brokerOrigin: origin)
+        }
+    }
+
+    @Test func googleModesOverrideLegacyReadiness() {
+        #expect(IntegrationListing.googleReady(mode: "broker", legacy: false))
+        #expect(IntegrationListing.googleReady(mode: "custom", legacy: false))
+        #expect(!IntegrationListing.googleReady(mode: "unconfigured", legacy: true))
+        #expect(IntegrationListing.googleReady(mode: nil, legacy: true))
+    }
+
     @Test func setupAndRetryGuidance() {
         var listing = IntegrationListing(ready: false, vaultReady: false, accounts: [])
         #expect(GmailConnect.setupNotice(listing)?.contains("Vault") == true)
