@@ -680,6 +680,7 @@ mod tests {
             // `helper start --review` (cli.rs): `git diff` and the checkout fingerprint run in the agent's own
             // process, the CLI, never in the workspace's; the diff files it removes are its private review copies.
             ("helpers/cli.rs", "let out = std::process::Command::new(\"git\")"),
+            ("helpers/cli.rs", "let mut child = std::process::Command::new(\"git\")"),
             ("helpers/cli.rs", "if name.starts_with(\"swarmhub-review-\") && name.ends_with(\".diff\") && std::fs::remove_file(entry.path()).is_ok() {"),
             ("helpers/cli.rs", "} else if name.starts_with(\"review-\") && meta.is_some_and(|m| m.is_dir()) && std::fs::remove_dir_all(entry.path()).is_ok() {"),
             ("helpers/cli.rs", "let _ = std::fs::remove_file(&self.path);"),

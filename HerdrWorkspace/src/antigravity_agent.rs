@@ -1700,6 +1700,11 @@ fn save_final(
         usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, expected_real))
     });
     let mut conn = history::connection(db)?;
+    let snapshot = if is_helper && !recovery {
+        history::capture_hook_snapshot(&conn, launch, "Antigravity CLI", &found.text, Some(&key))
+    } else {
+        None
+    };
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if !is_helper && !conversation_allowed_for_stop(&tx, launch, &id, input.as_ref())? {
         return Ok(());
@@ -1716,7 +1721,9 @@ fn save_final(
         history::publish_recovered_reply_on(&tx, launch, "Antigravity CLI", &found.text, &key, task)
             .map(|saved| (saved, None))
     } else {
-        history::publish_hook_reply_on(&tx, launch, "Antigravity CLI", &found.text, Some(&key))
+        history::publish_hook_reply_on(
+            &tx, launch, "Antigravity CLI", &found.text, Some(&key), snapshot,
+        )
     };
     let (saved, evidence) = published.map_err(|_| "Could not save the reply.")?;
     if !saved {

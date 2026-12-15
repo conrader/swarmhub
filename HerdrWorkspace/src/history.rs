@@ -2141,6 +2141,11 @@ pub fn publish_reply(
         }
         Err(e) => return Err(e.into()),
     };
+    let snapshot = if captured.is_none() {
+        capture_hook_snapshot(&db, launch_key, source, text, event_key)
+    } else {
+        None
+    };
     let tx = match db.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && captured.is_some() => {
@@ -2160,7 +2165,7 @@ pub fn publish_reply(
     }
     let (saved, patch) = match captured {
         Some(data) => pending_replies::publish(&tx, data)?,
-        None => publish_hook_reply_on(&tx, launch_key, source, text, event_key)?,
+        None => publish_hook_reply_on(&tx, launch_key, source, text, event_key, snapshot)?,
     };
     evidence.extend(patch);
     commit_hook_reply(tx, path, launch_key, evidence)?;
@@ -2499,19 +2504,35 @@ pub(crate) fn commit_hook_reply(
     Ok(())
 }
 
+// Live hooks capture only in memory before BEGIN IMMEDIATE. A replay or a
+// rejected final drops the snapshot without ever creating a review file.
+pub(crate) fn capture_hook_snapshot(
+    db: &Connection,
+    key: &str,
+    source: &str,
+    text: &str,
+    event: Option<&str>,
+) -> Option<crate::helpers::cli::ChainSnapshot> {
+    debug_assert!(db.is_autocommit());
+    if matches!(source, crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
+        || parse_reply_to_tag(text).1.trim().is_empty()
+    {
+        return None;
+    }
+    crate::helpers::cli::snapshot_chain(db, key, event)
+}
+
 pub(crate) fn publish_hook_reply_on(
     tx: &rusqlite::Transaction<'_>,
     key: &str,
     source: &str,
     text: &str,
     event: Option<&str>,
+    snapshot: Option<crate::helpers::cli::ChainSnapshot>,
 ) -> Result<(bool, Option<ChainEvidence>), StoreError> {
     let (saved, inserted) =
         publish_reply_with_links(tx, key, source, text, event, ReplyLinks::Live)?;
-    let evidence = inserted.and_then(|id| {
-        crate::helpers::cli::snapshot_chain(tx, key, None).map(|snapshot| (id, snapshot))
-    });
-    Ok((saved, evidence))
+    Ok((saved, inserted.zip(snapshot)))
 }
 
 pub(crate) fn publish_reply_on(

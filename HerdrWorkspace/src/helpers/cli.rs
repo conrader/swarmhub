@@ -488,9 +488,9 @@ pub(crate) fn snapshot_chain(
     let path = identity.plan.path();
     let check = fingerprint(&path).ok()?;
     let range = format!("{}...{}", identity.base_oid, identity.head);
-    let bytes = git_output(&path, &diff_args(&range)).ok()?;
+    let bytes = review_bytes(&path, &range, &base).ok()?;
     let masked = match reviewable_diff(bytes) {
-        Ok(diff) if diff.trim().is_empty() || diff.len() > DIFF_LIMIT => return None,
+        Ok(diff) if diff.trim().is_empty() => return None,
         Ok(diff) => Some(crate::secret_mask::mask(&diff)),
         Err(_) => None,
     };
@@ -609,16 +609,58 @@ pub(super) fn chained_review_task(journal: &Path, input: &super::ChainInput) -> 
     Some(review_task(path.to_str()?, &input.identity.base))
 }
 
-fn diff_args(range: &str) -> [&str; 7] {
-    [
+// Drain Git incrementally. On a read error or a size rejection, close the
+// pipe, stop the producer and reap it before returning.
+fn stream_git(
+    dir: &Path,
+    args: &[&str],
+    read: impl FnOnce(std::process::ChildStdout) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::process::Stdio;
+    let mut child = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "git is not available here.")?;
+    let result = read(child.stdout.take().expect("piped stdout"));
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    result?;
+    if !status.is_ok_and(|status| status.success()) {
+        return Err(format!("git {} failed", args.join(" ")));
+    }
+    Ok(())
+}
+
+fn review_bytes(dir: &Path, range: &str, base: &str) -> Result<Vec<u8>, String> {
+    // Without --binary Git emits a short marker rejected by validate_diff.
+    let args = [
         "diff",
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
-        "--binary",
+        "--ignore-submodules=none",
+        "--submodule=short",
         range,
         "--",
-    ]
+    ];
+    let mut bytes = Vec::new();
+    stream_git(dir, &args, |stdout| {
+        stdout.take(DIFF_LIMIT as u64 + 1).read_to_end(&mut bytes)
+            .map_err(|e| format!("Could not read the review diff: {e}"))?;
+        if bytes.len() > DIFF_LIMIT {
+            return Err(format!(
+                "The diff against {base} is over the {} KB a review takes. Review it in parts.",
+                DIFF_LIMIT / 1024
+            ));
+        }
+        Ok(())
+    })?;
+    Ok(bytes)
 }
 
 /// `git diff BASE...HEAD` of the current folder, as the agent sees it. The agent sends it to the workspace in
@@ -627,19 +669,10 @@ pub(super) fn git_diff(dir: &Path, base: &str) -> Result<String, String> {
     if base.is_empty() || base.starts_with('-') {
         return Err("Name a branch or commit as the base for --review.".into());
     }
-    let out = std::process::Command::new("git")
-        .current_dir(dir)
-        .args(diff_args(&format!("{base}...HEAD")))
-        .output()
-        .map_err(|_| "git is not available here.")?;
-    if !out.status.success() {
-        return Err(format!("git diff {base}...HEAD failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    let diff = reviewable_diff(out.stdout)?;
+    let diff = reviewable_diff(review_bytes(dir, &format!("{base}...HEAD"), base)?)?;
     if diff.trim().is_empty() {
         return Err(format!("There is no difference between {base} and HEAD, so there is nothing to review."));
     }
-    check_diff_size(&diff, base)?;
     Ok(diff)
 }
 
@@ -668,10 +701,17 @@ pub(super) fn fingerprint(dir: &Path) -> Result<String, String> {
     );
     let mut hash = Sha256::new();
     hash.update(git_output(&top, &["status", "--porcelain=v1", "-uall"])?);
-    hash.update(b"\0cached\0");
-    hash.update(git_output(&top, &["diff", "--cached", "--binary"])?);
-    hash.update(b"\0worktree\0");
-    hash.update(git_output(&top, &["diff", "--binary"])?);
+    for (label, args) in [
+        ("cached", &["diff", "--cached", "--binary", "--ignore-submodules=none"][..]),
+        ("worktree", &["diff", "--binary", "--ignore-submodules=none"][..]),
+    ] {
+        hash.update(format!("\0{label}\0"));
+        stream_git(&top, args, |mut stdout| {
+            std::io::copy(&mut stdout, &mut hash)
+                .map(|_| ())
+                .map_err(|e| format!("Could not fingerprint {label} changes: {e}"))
+        })?;
+    }
     hash.update(b"\0untracked\0");
     let untracked = git_output(&top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let mut paths: Vec<&[u8]> = untracked.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
@@ -1172,6 +1212,44 @@ mod tests {
 
     fn git_in(dir: &Path, args: &[&str]) {
         assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn review_includes_gitlink_changes_even_when_config_hides_submodules() {
+        let dir = repo();
+        let path = dir.path();
+        let git = |args: &[&str]| git_in(path, args);
+        let link = |oid: &str| git(&["update-index", "--add", "--cacheinfo", "160000", oid, "lib"]);
+        let old = "1".repeat(40);
+        let new = "2".repeat(40);
+        link(&old);
+        git(&["commit", "-qm", "base with submodule"]);
+        link(&new);
+        std::fs::write(path.join("a.txt"), "also changed\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-qm", "mixed change"]);
+        git(&["config", "diff.ignoreSubmodules", "all"]);
+        let diff = git_diff(path, "HEAD^").unwrap();
+        assert!(diff.contains("+also changed"));
+        assert!(diff.contains(&format!("-Subproject commit {old}")));
+        assert!(diff.contains(&format!("+Subproject commit {new}")));
+    }
+
+    #[test]
+    fn review_uses_binary_marker_and_aborts_oversized_text() {
+        let dir = repo();
+        let path = dir.path();
+        let commit = |bytes: &[u8]| {
+            std::fs::write(path.join("a.txt"), bytes).unwrap();
+            git_in(path, &["commit", "-qam", "large change"]);
+        };
+        commit(&vec![0; DIFF_LIMIT * 2]);
+        let bytes = review_bytes(path, "HEAD^...HEAD", "HEAD^").unwrap();
+        assert!(bytes.len() < 1024);
+        assert!(String::from_utf8_lossy(&bytes).contains("Binary files "));
+        assert_eq!(reviewable_diff(bytes), Err(UNREVIEWABLE));
+        commit(&vec![b'x'; DIFF_LIMIT * 2]);
+        assert!(git_diff(path, "HEAD~2").unwrap_err().contains("over the 2048 KB"));
     }
 
     #[test]

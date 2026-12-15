@@ -5239,6 +5239,24 @@ mod tests {
                     Some(event),
                 )
             };
+            let root = cli::reviews_dir(history.file());
+            let file_count = || fs::read_dir(&root).map(|files| files.count()).unwrap_or_default();
+            let before = file_count();
+            // The final may lose its event key to another publisher between
+            // preflight and BEGIN IMMEDIATE. No evidence should survive.
+            let mut conn = crate::history::connection(history.file()).unwrap();
+            let snapshot = crate::history::capture_hook_snapshot(
+                &conn, "coder-key", "Coder", "candidate", Some("blank"),
+            ).unwrap();
+            assert_eq!(file_count(), before);
+            assert!(publish("Coder", "[reply-to:1] \n\t\u{3000}", "blank").unwrap());
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            let (saved, evidence) = crate::history::publish_hook_reply_on(
+                &tx, "coder-key", "Coder", "candidate", Some("blank"), Some(snapshot),
+            ).unwrap();
+            assert!(saved && evidence.is_none());
+            crate::history::commit_hook_reply(tx, history.file(), "coder-key", evidence).unwrap();
+            assert_eq!(file_count(), before);
             history
                 .db()
                 .unwrap()
@@ -5253,7 +5271,6 @@ mod tests {
                 .unwrap()
                 .execute_batch("DROP TRIGGER reject_reply")
                 .unwrap();
-            assert!(publish("Coder", "[reply-to:1] \n\t\u{3000}", "blank").unwrap());
             assert!(publish("Coder", "duplicate", "blank").unwrap());
             let provisional = if check_fallbacks {
                 CLOSED_SOURCE
@@ -5261,6 +5278,7 @@ mod tests {
                 STOPPED_SOURCE
             };
             assert!(publish(provisional, "partial", "salvage").unwrap());
+            assert_eq!(file_count(), before);
             assert!(chain_input(&history.db().unwrap(), source_launch, &bot.id, "main").is_none());
             git(
                 &wt_path,
@@ -5268,13 +5286,6 @@ mod tests {
             );
             if check_fallbacks {
                 // A deferred constraint rejects COMMIT after the hook has written its file.
-                let root = cli::reviews_dir(history.file());
-                let file_count = || {
-                    fs::read_dir(&root)
-                        .map(|files| files.count())
-                        .unwrap_or_default()
-                };
-                let before = file_count();
                 history.db().unwrap().execute_batch(
                     "CREATE TABLE reject_commit(id INTEGER REFERENCES journal(id) DEFERRABLE INITIALLY DEFERRED);
                      CREATE TRIGGER reject_final AFTER INSERT ON journal WHEN NEW.kind='reply'
