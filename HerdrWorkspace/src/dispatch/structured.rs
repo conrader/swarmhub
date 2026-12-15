@@ -18,7 +18,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -249,7 +249,7 @@ pub(crate) fn route<'a>(
 }
 impl Direct<'_> {
     pub(crate) fn endpoint(&self, a: &Terminal) -> rusqlite::Result<(String, String)> {
-        self.history.reader()?.query_row("SELECT endpoint,provider_session FROM structured_launches WHERE launch_key=?1 AND address=?2 AND created_ms=?3 AND turn_transport=?4",
+        self.history.reader()?.query_row("SELECT endpoint,provider_session FROM structured_launches WHERE launch_key=?1 AND address=?2 AND created_ms=?3 AND turn_transport=?4 AND endpoint != ''",
         params![self.key,a.address,a.created_ms,self.protocol.name()],|r|Ok((r.get(0)?,r.get(1)?)))
     }
     pub(crate) fn busy(&self, a: &Terminal) -> rusqlite::Result<bool> {
@@ -311,7 +311,15 @@ impl Direct<'_> {
     }
 }
 
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+const BIND_TIMEOUT: Duration = Duration::from_secs(45);
+pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(40);
+
 pub(crate) trait Wire {
+    async fn write_frame(&mut self, frame: Value) -> io::Result<()> {
+        timeout(WRITE_TIMEOUT, self.send(frame)).await?
+    }
     async fn send(&mut self, frame: Value) -> io::Result<()>;
     async fn recv(&mut self) -> io::Result<Value>;
     async fn read_after_disconnect(&mut self, _: &str, _: &str) -> io::Result<Value> {
@@ -323,12 +331,12 @@ fn invalid() -> io::Error {
 }
 pub(crate) async fn request(w: &mut impl Wire, p: Protocol, frame: Value) -> io::Result<Value> {
     let id = frame["id"].clone();
-    w.send(frame).await?;
+    w.write_frame(frame).await?;
     loop {
         let f = w.recv().await?;
         if f.get("method").is_some() {
             if f.get("id").is_some() {
-                w.send(p.deny(&f)).await?
+                w.write_frame(p.deny(&f)).await?
             }
         } else if f["id"] == id {
             if f.get("error").is_some() {
@@ -340,6 +348,30 @@ pub(crate) async fn request(w: &mut impl Wire, p: Protocol, frame: Value) -> io:
 }
 
 type Error = Box<dyn std::error::Error>;
+// Count process startup and socket negotiation against the same deadline as
+// initialization and session creation. Never pass a late session to serve.
+pub(crate) async fn open_session(
+    wire: &mut impl Wire,
+    p: Protocol,
+    cwd: &str,
+    model: Option<&str>,
+    deadline: Instant,
+) -> io::Result<Value> {
+    let result = timeout_at(deadline, async {
+        if p == Protocol::Acp {
+            let hello = request(wire, p, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}})).await?;
+            if hello["protocolVersion"] != 1 {
+                return Err(invalid());
+            }
+        }
+        request(wire, p, p.open(2, cwd, model)).await
+    }).await??;
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(result)
+}
+
 pub(crate) async fn bind(h: &History, a: &Terminal, key: &str) -> Result<(), Failure> {
     if a.launch_key() != Some(key) {
         return Err(Failure::Missing);
@@ -347,7 +379,7 @@ pub(crate) async fn bind(h: &History, a: &Terminal, key: &str) -> Result<(), Fai
     let db = history::connection(h.file()).map_err(|_| Failure::Uncertain)?;
     if db.execute("UPDATE structured_launches SET address=?2,created_ms=?3 WHERE launch_key=?1 AND address IS NULL",params![key,a.address,a.created_ms]).ok()!=Some(1){return Err(Failure::Uncertain)}
     drop(db);
-    timeout(Duration::from_secs(45), async {
+    let result = timeout(BIND_TIMEOUT, async {
         loop {
             if route(h, a, None)?.is_some_and(|d| d.endpoint(a).is_ok()) {
                 return Ok(());
@@ -355,14 +387,37 @@ pub(crate) async fn bind(h: &History, a: &Terminal, key: &str) -> Result<(), Fai
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
-    .await
-    .map_err(|_| Failure::Input("The structured provider did not start."))?
+    .await;
+    if let Ok(result) = result {
+        return result;
+    }
+    // Fence a late wrapper without removing the pinned transport. If publication
+    // won the race with the last probe, return the actual bind result.
+    let db = history::connection(h.file()).map_err(|_| Failure::Uncertain)?;
+    let fenced = db
+        .execute(
+            "UPDATE structured_launches SET endpoint='' WHERE launch_key=?1 AND endpoint IS NULL",
+            [key],
+        )
+        .map_err(|_| Failure::Uncertain)?;
+    if fenced == 0 && route(h, a, None)?.is_some_and(|d| d.endpoint(a).is_ok()) {
+        return Ok(());
+    }
+    Err(Failure::Input("The structured provider did not start."))
 }
 
 const STEER_REFUSED: u8 = 2;
+const STATUS_MISMATCH: u8 = 3;
+const INTERRUPT_REFUSED: u8 = 4;
 
 impl Direct<'_> {
-    async fn call(&self, a: &Terminal, op: &str, text: &str) -> Result<String, Failure> {
+    async fn call(
+        &self,
+        a: &Terminal,
+        op: &str,
+        text: &str,
+        guard: Option<&str>,
+    ) -> Result<String, Failure> {
         if a.launch_key() != Some(&self.key) {
             return Err(Failure::Missing);
         }
@@ -399,9 +454,9 @@ impl Direct<'_> {
         } else {
             None
         };
-        let frame = json!({"op":op,"session":session,"logical":r.as_ref().map(|r|&r.logical),
+        let frame = json!({"op":op,"guard":guard,"session":session,"logical":r.as_ref().map(|r|&r.logical),
             "text":text,"reference":self.reference,"target":target});
-        let result = timeout(Duration::from_secs(20), async {
+        let result = timeout(CALL_TIMEOUT, async {
             stream.write_all(format!("{frame}\n").as_bytes()).await?;
             stream.read_u8().await
         })
@@ -445,6 +500,10 @@ impl Direct<'_> {
                 }
             }
             let (change, refusal) = match result {
+                Ok(Ok(STATUS_MISMATCH)) => (
+                    Change::ZeroWrite,
+                    Some("The provider status changed before submission."),
+                ),
                 Ok(Ok(0)) => (
                     Change::ZeroWrite,
                     Some("The provider is busy or the intended turn ended."),
@@ -458,8 +517,13 @@ impl Direct<'_> {
                 advance(&mut tx, &current, change, now()).map_err(|_| Failure::Uncertain)?;
             tx.commit().map_err(|_| Failure::Uncertain)?;
             if changed && let Some(message) = refusal {
+                if matches!(result, Ok(Ok(STATUS_MISMATCH))) {
+                    return Err(Failure::Rejected("status_mismatch".into(), message.into()));
+                }
                 return Err(Failure::Input(message));
             }
+        } else if matches!(result, Ok(Ok(INTERRUPT_REFUSED))) {
+            return Err(Failure::Input("The provider rejected the interrupt."));
         } else if matches!(result, Ok(Ok(1))) {
             return Ok("stopped".into());
         }
@@ -471,9 +535,9 @@ impl TurnTransport for Direct<'_> {
         &self,
         a: &Terminal,
         text: &str,
-        _guard: Option<&str>,
+        guard: Option<&str>,
     ) -> Result<TerminalSend, Failure> {
-        self.call(a, "submit", text).await?;
+        self.call(a, "submit", text, guard).await?;
         Ok(TerminalSend::confirmed())
     }
     async fn steer(&self, a: &Terminal, text: &str) -> Result<TerminalSend, Failure> {
@@ -482,11 +546,11 @@ impl TurnTransport for Direct<'_> {
                 "ACP cannot steer. Queue this message for the next turn.",
             ));
         }
-        self.call(a, "steer", text).await?;
+        self.call(a, "steer", text, None).await?;
         Ok(TerminalSend::confirmed())
     }
     async fn interrupt_turn(&self, a: &Terminal) -> Result<String, Failure> {
-        self.call(a, "interrupt", "").await
+        self.call(a, "interrupt", "", None).await
     }
     async fn reconcile(&self, a: &Terminal) -> Result<Terminal, Failure> {
         let (endpoint, _) = self.endpoint(a).map_err(|_| Failure::Missing)?;
@@ -581,8 +645,7 @@ fn take(
     session: &str,
     f: &Value,
     id: u64,
-    client: UnixStream,
-) -> Result<Pending, Error> {
+) -> Result<Option<Pending>, Error> {
     let logical = f["logical"].as_str().ok_or_else(invalid)?;
     let text = f["text"].as_str().ok_or_else(invalid)?;
     let digest = Sha256::digest(text).to_vec();
@@ -590,7 +653,17 @@ fn take(
     if tx.execute("UPDATE dispatch_attempts SET revision=revision+1 WHERE logical_delivery=?1 AND launch_key=?2 AND provider_session=?3
         AND attempt=1 AND writer_epoch=1 AND revision=2 AND phase='submitting' AND payload_digest=?4 AND deadline_ms>?5",
         params![logical,key,session,digest,now()])?!=1{return Err(invalid().into())}
-    if f["op"]=="submit" && tx.execute("UPDATE structured_launches SET active_logical=?1 WHERE launch_key=?2 AND active_logical IS NULL",params![logical,key])?!=1{return Err(invalid().into())}
+    // A submit can acquire only an idle launch. Evaluate the guard in the
+    // same write transaction as the intent revision and idle-to-busy change.
+    if f["op"] == "submit"
+        && tx.execute(
+            "UPDATE structured_launches SET active_logical=?1 WHERE launch_key=?2
+         AND provider_session=?3 AND active_logical IS NULL AND (?4 IS NULL OR ?4='idle')",
+            params![logical, key, session, f["guard"].as_str()],
+        )? != 1
+    {
+        return Ok(None);
+    }
     let receipt = latest(&tx, logical)?.ok_or_else(invalid)?;
     tx.commit()?;
     let marker = text
@@ -598,15 +671,15 @@ fn take(
         .find(|line| line.starts_with("[SwarmHub turn "))
         .unwrap_or_default()
         .to_owned();
-    Ok(Pending {
+    Ok(Some(Pending {
         id,
         receipt,
         digest,
-        client: Some(client),
+        client: None,
         started: None,
         early_completions: HashMap::new(),
         marker,
-    })
+    }))
 }
 
 async fn read_command(stream: &mut UnixStream) -> io::Result<Value> {
@@ -637,7 +710,7 @@ pub(crate) async fn serve(
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     let mut db = history::connection(path)?;
-    if db.execute("UPDATE structured_launches SET endpoint=?1,provider_session=?2 WHERE launch_key=?3 AND turn_transport=?4 AND provider_session IS NULL",
+    if db.execute("UPDATE structured_launches SET endpoint=?1,provider_session=?2 WHERE launch_key=?3 AND turn_transport=?4 AND provider_session IS NULL AND endpoint IS NULL",
         params![socket.to_str().ok_or_else(invalid)?,session,key,p.name()])?!=1{return Err(invalid().into())}
     if p == Protocol::Acp {
         db.execute("INSERT INTO antigravity_sessions(launch,conversation) SELECT id,?2 FROM journal WHERE launch_key=?1
@@ -664,10 +737,17 @@ async fn run(
 ) -> Result<(), Error> {
     let mut seq = 2;
     let mut active: Option<Pending> = None;
-    let mut steer: Option<Pending> = None;
-    let mut cancel: Option<UnixStream> = None;
+    let mut steer: Option<(Pending, String)> = None;
+    // A turn may finish before the steer RPC. Keep its original turn ID
+    // until the response or the end of the caller's response window.
+    let mut steer_deadline = None;
+    let mut cancel: Option<(u64, UnixStream)> = None;
     loop {
         tokio::select! {
+            _ = async { tokio::time::sleep_until(steer_deadline.unwrap()).await }, if steer_deadline.is_some() => {
+                steer = None;
+                steer_deadline = None;
+            }
             incoming=listener.accept()=>{
                 let (mut client,_)=incoming?;
                 if client.peer_cred()?.uid()!=unsafe{libc::geteuid()}{continue}
@@ -675,9 +755,17 @@ async fn run(
                 if f["session"]!=session{continue}
                 seq+=1;
                 match f["op"].as_str(){
-                    Some("submit") if active.is_none() && steer.is_none()=>{
-                        let Ok(pending)=take(db,key,session,&f,seq,client) else{continue};
-                        wire.send(p.prompt(seq,session,f["text"].as_str().ok_or_else(invalid)?)).await?;
+                    Some("submit") if active.is_none()=>{
+                        let mut pending = match take(db,key,session,&f,seq) {
+                            Ok(Some(pending)) => pending,
+                            Ok(None) => {
+                                let _ = client.write_u8(STATUS_MISMATCH).await;
+                                continue;
+                            }
+                            Err(_) => continue,
+                        };
+                        pending.client = Some(client);
+                        wire.write_frame(p.prompt(seq,session,f["text"].as_str().ok_or_else(invalid)?)).await?;
                         active=Some(pending);
                     }
                     Some("interrupt") if active.as_ref().is_some_and(|t| f["target"] == t.receipt.logical) && cancel.is_none()=>{
@@ -686,15 +774,20 @@ async fn run(
                             (Protocol::Codex,None)=>continue,
                             (_,t)=>t.unwrap_or_default()
                         };
-                        wire.send(p.cancel(seq,session,turn)).await?;
-                        cancel=Some(client);
+                        wire.write_frame(p.cancel(seq,session,turn)).await?;
+                        cancel=Some((seq,client));
                     }
                     Some("steer") if p==Protocol::Codex && steer.is_none() && cancel.is_none() && active.as_ref().is_some_and(|t|
                         f["target"] == t.receipt.logical && t.client.is_none() && f["reference"].as_str().is_some_and(|r|r==crate::CURRENT_TURN || t.marker==format!("[SwarmHub turn {r}]")))=>{
-                        let Ok(pending)=take(db,key,session,&f,seq,client) else{continue};
-                        let turn=&active.as_ref().unwrap().receipt.turn;
-                        wire.send(json!({"id":seq,"method":"turn/steer","params":{"threadId":session,"expectedTurnId":turn,"input":[{"type":"text","text":f["text"]}]}})).await?;
-                        steer=Some(pending);
+                        let Ok(Some(mut pending))=take(db,key,session,&f,seq) else{continue};
+                        pending.client = Some(client);
+                        let turn=active.as_ref().unwrap().receipt.turn.clone().ok_or_else(invalid)?;
+                        wire.write_frame(json!({"id":seq,"method":"turn/steer","params":{"threadId":session,"expectedTurnId":turn,"input":[{"type":"text","text":f["text"]}]}})).await?;
+                        steer=Some((pending,turn));
+                        steer_deadline=Some(Instant::now()+CALL_TIMEOUT);
+                    }
+                    Some("submit") if !f["guard"].is_null() && f["guard"] != "working" && active.is_some() => {
+                        let _ = client.write_u8(STATUS_MISMATCH).await;
                     }
                     _=>{let _=client.write_u8(0).await;}
                 }
@@ -721,22 +814,29 @@ async fn run(
                         json!({"method":"turn/completed","params":{"threadId":session,"turn":current}})
                     }
                 };
-                if f.get("method").is_some() && f.get("id").is_some(){wire.send(p.deny(&f)).await?;continue}
-                let Some(t)=active.as_mut() else{continue};
-                if let Some(request)=steer.as_mut() && f["id"]==request.id{
-                    let turn = t.receipt.turn.as_deref().ok_or_else(invalid)?;
+                if f.get("method").is_some() && f.get("id").is_some(){wire.write_frame(p.deny(&f)).await?;continue}
+                if p == Protocol::Codex && cancel.as_ref().is_some_and(|(id,_)| f["id"] == *id) {
+                    // A success still needs an interrupted completion as evidence.
+                    if f.get("error").is_some() && let Some((_,mut c)) = cancel.take() {
+                        let _ = c.write_u8(INTERRUPT_REFUSED).await;
+                    }
+                    continue;
+                }
+                if let Some((request,turn))=steer.as_mut() && f["id"]==request.id{
                     if f.get("error").is_some() {
                         // Explicit provider refusal is distinct from a local zero-write.
                         if let Some(mut c)=request.client.take(){let _=c.write_u8(STEER_REFUSED).await;}
-                    } else if f["result"]["turnId"]==turn {
+                    } else if f["result"]["turnId"]==turn.as_str() {
                         let token=format!("{turn}:steer:{}",request.id);
                         request.evidence(db,&token,EvidenceKind::Consumed,"steered")?;
                         if let Some(mut c)=request.client.take(){let _=c.write_u8(1).await;}
                     }
                     // A mismatched response closes only the steer as uncertain.
                     steer=None;
+                    steer_deadline=None;
                     continue
                 }
+                let Some(t)=active.as_mut() else{continue};
                 let (turn, interrupted) = match p.event(&f,session,t.id){
                     Event::Accepted(turn)=>{
                         t.evidence(db,&turn,EvidenceKind::Acceptance,"accepted")?;
@@ -785,9 +885,8 @@ async fn run(
                 if let Some(mut c)=t.client.take() && t.receipt.phase=="acknowledged" {
                     let _=c.write_u8(1).await;
                 }
-                if let Some(mut c)=cancel.take() && interrupted {let _=c.write_u8(1).await;}
+                if let Some((_,mut c))=cancel.take() && interrupted {let _=c.write_u8(1).await;}
                 active=None;
-                steer=None;
                 if disconnected {return Err(io::Error::from(io::ErrorKind::NotConnected).into())}
             }
         }
@@ -850,6 +949,195 @@ mod tests {
         json!({"method":"turn/completed","params":{"threadId":"root","turn":{"id":id,"status":"completed"}}})
     }
 
+    async fn start_codex(
+        d: &Direct<'_>,
+        a: &Terminal,
+        frames: &mut Receiver<Value>,
+        replies: &Sender<Value>,
+    ) {
+        let start = async {
+            assert_eq!(
+                frames.recv().await.unwrap(),
+                Protocol::Codex.prompt(3, "root", "first")
+            );
+            replies
+                .send(json!({"id":3,"result":{"turn":{"id":"t"}}}))
+                .await
+                .unwrap();
+            replies
+                .send(
+                    json!({"method":"turn/started","params":{"threadId":"root","turn":{"id":"t"}}}),
+                )
+                .await
+                .unwrap();
+        };
+        tokio::join!(d.submit(a, "first", Some("idle")), start)
+            .0
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn submit_guard_checked_at_handoff_before_provider_write() {
+        for guard in ["working", "idle"] {
+            with_writer(Protocol::Codex, async |d, a, frames, _replies| {
+                if guard == "idle" {
+                    d.history.db().unwrap().execute(
+                        "UPDATE structured_launches SET active_logical='other' WHERE launch_key=?1", [&d.key]
+                    ).unwrap();
+                }
+                let result = d.submit(a, "first", Some(guard)).await;
+                assert!(matches!(result, Err(Failure::Rejected(kind,_)) if kind=="status_mismatch"));
+                assert_eq!(receipt(&d).phase,"not_sent");
+                assert_eq!(d.busy(a).unwrap(),guard=="idle");
+                assert!(frames.is_empty());
+            }).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_interrupt_releases_only_matching_request_and_allows_retry() {
+        with_writer(Protocol::Codex, async |d,a,mut frames,replies| {
+            start_codex(&d,a,&mut frames,&replies).await;
+            let reject = async {
+                assert_eq!(frames.recv().await.unwrap(),Protocol::Codex.cancel(4,"root","t"));
+                replies.send(json!({"id":99,"error":{"code":-1}})).await.unwrap();
+                replies.send(json!({"id":4,"error":{"code":-1}})).await.unwrap();
+            };
+            assert!(matches!(tokio::join!(d.interrupt_turn(a), reject).0,Err(Failure::Input(_))));
+            assert!(d.busy(a).unwrap());
+            let retry = async {
+                assert_eq!(frames.recv().await.unwrap(),Protocol::Codex.cancel(5,"root","t"));
+                replies.send(json!({"id":4,"error":{"code":-1}})).await.unwrap();
+                replies.send(json!({"id":5,"result":{}})).await.unwrap();
+                replies.send(json!({"method":"turn/completed","params":{"threadId":"root","turn":{"id":"t","status":"interrupted"}}})).await.unwrap();
+            };
+            assert_eq!(tokio::join!(d.interrupt_turn(a), retry).0.unwrap(),"stopped");
+            assert!(!d.busy(a).unwrap());
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn completed_turn_drains_matching_steer_acceptance_or_refusal() {
+        for accept in [true, false] {
+            with_writer(Protocol::Codex, async |d, a, mut frames, replies| {
+                start_codex(&d, a, &mut frames, &replies).await;
+                let (task, _) = d
+                    .history
+                    .start_task("core", a, "adjust", None, false, &[])
+                    .unwrap();
+                let mut steer = route(d.history, a, Some(task)).unwrap().unwrap();
+                steer.reference = Some(crate::CURRENT_TURN.into());
+                let respond = async {
+                    let frame = frames.recv().await.unwrap();
+                    assert_eq!(frame["method"], "turn/steer");
+                    replies.send(completed("t")).await.unwrap();
+                    let response = if accept {
+                        json!({"id":frame["id"],"result":{"turnId":"t"}})
+                    } else {
+                        json!({"id":frame["id"],"error":{"code":-1}})
+                    };
+                    replies.send(response).await.unwrap();
+                };
+                let result = tokio::join!(steer.steer(a, "adjust"), respond).0;
+                if accept {
+                    result.unwrap();
+                    assert_eq!(receipt(&steer).phase, "acknowledged");
+                } else {
+                    assert!(matches!(result, Err(Failure::Input(_))));
+                    assert_eq!(receipt(&steer).phase, "not_sent");
+                }
+                assert!(!d.busy(a).unwrap());
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backpressured_provider_write_exits_and_releases_busy_launch() {
+        with_writer(Protocol::Codex, async |d, a, mut frames, replies| {
+            start_codex(&d, a, &mut frames, &replies).await;
+            // Do not drain the bounded provider pipe. The last denial must stall.
+            for id in 0..=frames.max_capacity() {
+                replies
+                    .send(json!({"method":"probe","id":id}))
+                    .await
+                    .unwrap();
+            }
+            timeout(WRITE_TIMEOUT + Duration::from_secs(1), replies.closed())
+                .await
+                .unwrap();
+            assert!(frames.is_closed());
+            assert!(!d.busy(a).unwrap());
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_and_session_creation_share_one_start_deadline() {
+        for (p, initialize) in [
+            (Protocol::Acp, false),
+            (Protocol::Acp, true),
+            (Protocol::Codex, false),
+        ] {
+            let (out, mut frames) = mpsc::channel(2);
+            let (replies, input) = mpsc::channel(2);
+            let mut wire = Fixture(out, input);
+            let deadline = Instant::now() + START_TIMEOUT;
+            let provider = async {
+                if initialize {
+                    assert_eq!(frames.recv().await.unwrap()["method"], "initialize");
+                    tokio::time::sleep(START_TIMEOUT / 2).await;
+                    replies
+                        .send(json!({"id":1,"result":{"protocolVersion":1}}))
+                        .await
+                        .unwrap();
+                }
+                let frame = frames.recv().await.unwrap();
+                if p == Protocol::Acp && !initialize {
+                    assert_eq!(frame["method"], "initialize");
+                } else {
+                    assert_eq!(frame, p.open(2, "/tmp", None));
+                }
+            };
+            let result =
+                tokio::join!(open_session(&mut wire, p, "/tmp", None, deadline), provider).0;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(Instant::now() < deadline + (BIND_TIMEOUT - START_TIMEOUT));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_bind_fences_late_endpoint_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (_, key) = history
+            .start_launch("core", "bot", "first", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let a: Terminal = serde_json::from_value(json!({"address":"t1","created_ms":12,"state":"live","name":"bot","template":"codex","labels":{"swarmhub.launch":key}})).unwrap();
+        let p = Protocol::Codex;
+        p.pin(&history.db().unwrap(), &key).unwrap();
+        let advance = async { tokio::time::advance(BIND_TIMEOUT).await };
+        assert!(matches!(
+            tokio::join!(biased; bind(&history,&a,&key), advance).0,
+            Err(Failure::Input(_))
+        ));
+        let (out, _) = mpsc::channel(1);
+        let (_, input) = mpsc::channel(1);
+        assert!(
+            serve(Fixture(out, input), p, history.file(), &key, "late")
+                .await
+                .is_err()
+        );
+        assert!(
+            route(&history, &a, None)
+                .unwrap()
+                .unwrap()
+                .endpoint(&a)
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn codex_completion_before_start_response_finishes_matching_turn() {
         for started in [true, false] {
@@ -908,22 +1196,23 @@ mod tests {
     #[tokio::test]
     async fn rejected_codex_steer_preserves_active_turn_until_completion() {
         with_writer(Protocol::Codex, async |d, a, mut frames, replies| {
-            let start = async {
-                assert_eq!(frames.recv().await.unwrap(), Protocol::Codex.prompt(3,"root","first"));
-                replies.send(json!({"id":3,"result":{"turn":{"id":"t"}}})).await.unwrap();
-                replies.send(json!({"method":"turn/started","params":{"threadId":"root","turn":{"id":"t"}}})).await.unwrap();
-            };
-            tokio::join!(d.submit(a, "first", None), start).0.unwrap();
-            let (task, _) = d.history.start_task("core", a, "adjust", None, false, &[]).unwrap();
+            start_codex(&d, a, &mut frames, &replies).await;
+            let (task, _) = d
+                .history
+                .start_task("core", a, "adjust", None, false, &[])
+                .unwrap();
             let mut steer = route(d.history, a, Some(task)).unwrap().unwrap();
             steer.reference = Some(crate::CURRENT_TURN.into());
             let reject = async {
                 let frame = frames.recv().await.unwrap();
                 assert_eq!(frame["method"], "turn/steer");
                 assert_eq!(frame["params"]["expectedTurnId"], "t");
-                replies.send(json!({"id":frame["id"],"error":{"code":-32602,"message":"rejected"}})).await.unwrap();
+                replies
+                    .send(json!({"id":frame["id"],"error":{"code":-32602,"message":"rejected"}}))
+                    .await
+                    .unwrap();
             };
-            let (result, ()) = tokio::join!(steer.steer(a,"adjust"), reject);
+            let (result, ()) = tokio::join!(steer.steer(a, "adjust"), reject);
             assert!(matches!(result, Err(Failure::Input(_))));
             assert_eq!(receipt(&steer).phase, "not_sent");
             assert!(d.busy(a).unwrap());
@@ -934,7 +1223,8 @@ mod tests {
             assert_eq!(frames.recv().await.unwrap(), Protocol::Codex.deny(&probe));
             assert!(!d.busy(a).unwrap());
             assert_eq!(receipt(&d).phase, "acknowledged");
-        }).await;
+        })
+        .await;
     }
 
     #[tokio::test]

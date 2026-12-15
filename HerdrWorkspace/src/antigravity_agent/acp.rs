@@ -41,7 +41,9 @@ mod tests {
 }
 
 use crate::dispatch::structured::{self, Protocol, Wire};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::{io, path::Path, process::Stdio};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -71,13 +73,12 @@ pub(super) fn launch(
     key: &str,
 ) -> Result<(), super::Error> {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let deadline = tokio::time::Instant::now() + structured::START_TIMEOUT;
         let mut child=tokio::process::Command::from(cmd).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
         let mut wire=StdioWire{input:child.stdin.take().unwrap(),output:BufReader::new(child.stdout.take().unwrap()).lines()};
         let p=Protocol::Acp;
-        let hello=structured::request(&mut wire,p,json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}})).await?;
-        if hello["protocolVersion"]!=1{return Err("Unsupported ACP protocol".into())}
         let cwd=std::env::current_dir()?;
-        let result=structured::request(&mut wire,p,p.open(2,cwd.to_str().ok_or("Invalid folder")?,None)).await?;
+        let result=structured::open_session(&mut wire,p,cwd.to_str().ok_or("Invalid folder")?,None,deadline).await?;
         let session=result["sessionId"].as_str().ok_or("ACP did not bind a session")?;
         structured::serve(wire,p,path,key,session).await
     })

@@ -185,6 +185,16 @@ fn listening(socket: &Path) -> bool {
 /// Starts the app server and this follower for a session. Returns the address the terminal UI connects to,
 /// or `None` when Codex has to start the old way; why is then left for the workspace (`whole_reason`).
 pub(super) fn start(journal: &Path, key: &str, exe: &str, hooks: &[String]) -> Option<String> {
+    start_with_wait(journal, key, exe, hooks, wait(env::var(WAIT).ok().as_deref()))
+}
+
+fn start_with_wait(
+    journal: &Path,
+    key: &str,
+    exe: &str,
+    hooks: &[String],
+    wait: Duration,
+) -> Option<String> {
     if env::var(SWITCH).as_deref() == Ok("off") {
         starts_whole(
             journal,
@@ -233,7 +243,6 @@ pub(super) fn start(journal: &Path, key: &str, exe: &str, hooks: &[String]) -> O
         return fail("the follower beside Codex could not be started.");
     };
     // The terminal UI only needs the server to listen. The follower joins on its own, a moment later.
-    let wait = wait(env::var(WAIT).ok().as_deref());
     let reason = loop {
         if listening(&socket) {
             logged(&format!(
@@ -2180,7 +2189,9 @@ pub(super) fn direct(
     model: Option<&str>,
 ) -> Result<(), Failed> {
     use crate::dispatch::structured::{self, Protocol};
-    start(journal, key, exe, configs).ok_or("Codex RPC unavailable")?;
+    let deadline = tokio::time::Instant::now() + structured::START_TIMEOUT;
+    let wait = wait(env::var(WAIT).ok().as_deref()).min(structured::START_TIMEOUT);
+    start_with_wait(journal, key, exe, configs, wait).ok_or("Codex RPC unavailable")?;
     let socket = note_path(journal, key).with_extension("sock");
     let resolved = fs::canonicalize(&socket)?;
     structured::private_socket(&resolved)?;
@@ -2189,15 +2200,19 @@ pub(super) fn direct(
         .build()?
         .block_on(async {
             let mut wire = DirectWire(
-                connect(&resolved).await.ok_or("Codex handshake failed")?,
+                tokio::time::timeout_at(deadline, connect(&resolved))
+                    .await?
+                    .ok_or("Codex handshake failed")?,
                 resolved,
             );
             let p = Protocol::Codex;
             let cwd = env::current_dir()?;
-            let result = structured::request(
+            let result = structured::open_session(
                 &mut wire,
                 p,
-                p.open(2, cwd.to_str().ok_or("Invalid folder")?, model),
+                cwd.to_str().ok_or("Invalid folder")?,
+                model,
+                deadline,
             )
             .await?;
             let thread = &result["thread"];
