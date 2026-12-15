@@ -365,6 +365,7 @@ fn step(db: &mut Connection, c: Change<'_>, now: i64) -> Receipt {
 
 fn event<'a>(digest: &'a [u8], kind: EvidenceKind) -> Evidence<'a> {
     Evidence {
+        logical: "first",
         launch: "launch",
         session: "session",
         turn: "turn",
@@ -438,6 +439,110 @@ fn refusal_delay_and_original_deadline() {
     let refused = step(&mut db, Change::ZeroWrite, 5006);
     assert!(!apply(&mut db, &refused, Change::Retry { epoch: 3 }, 10006));
     assert_eq!(step(&mut db, Change::Cutoff, 10006).phase, "stopped");
+}
+
+#[test]
+fn writer_takeover_during_backoff_invalidates_stale_retry() {
+    let mut db = queued();
+    step(&mut db, Change::Reserve, 1);
+    step(&mut db, Change::Intent, 2);
+    let stale = step(&mut db, Change::ZeroWrite, 3);
+    let fenced = step(&mut db, Change::Fence { epoch: 3 }, 4000);
+    assert_eq!(fenced.phase, "not_sent");
+    assert!(!apply(&mut db, &fenced, Change::Retry { epoch: 3 }, 5002));
+    assert!(!apply(&mut db, &stale, Change::Retry { epoch: 2 }, 5003));
+    assert!(!apply(&mut db, &fenced, Change::Retry { epoch: 2 }, 5003));
+    let next = step(&mut db, Change::Retry { epoch: 3 }, 5003);
+    assert_eq!((next.attempt, next.epoch), (2, 3));
+}
+
+#[test]
+fn cutoff_closes_submitting_and_accepted_but_allows_late_ack() {
+    let digest = Sha256::digest(request().payload);
+    for accepted in [false, true] {
+        let mut db = queued();
+        step(&mut db, Change::Reserve, 1);
+        step(&mut db, Change::Intent, 2);
+        let acceptance = || Change::Evidence(event(&digest, EvidenceKind::Acceptance));
+        if accepted {
+            step(&mut db, acceptance(), 3);
+        }
+        let pending = read(&db);
+        assert!(!apply(&mut db, &pending, Change::Cutoff, 9999));
+        assert_eq!(step(&mut db, Change::Cutoff, 10000).phase, "unconfirmed");
+        if !accepted {
+            assert_eq!(step(&mut db, acceptance(), 10001).phase, "unconfirmed");
+        }
+        let ack = Evidence {
+            cursor: 2,
+            event: "e2",
+            ..event(&digest, EvidenceKind::Consumed)
+        };
+        assert_eq!(
+            step(&mut db, Change::Evidence(ack), 10002).phase,
+            "acknowledged"
+        );
+    }
+}
+
+#[test]
+fn acceptance_after_deadline_before_cutoff_cannot_reopen_uncertain() {
+    let mut db = queued();
+    step(&mut db, Change::Reserve, 1);
+    step(&mut db, Change::Intent, 2);
+    step(&mut db, Change::Lost, 3);
+    let digest = Sha256::digest(request().payload);
+    let acceptance = event(&digest, EvidenceKind::Acceptance);
+    let closed = step(&mut db, Change::Evidence(acceptance), 10000);
+    assert_eq!(closed.phase, "unconfirmed");
+    assert_eq!(closed.cursor, 1);
+    let ack = Evidence {
+        cursor: 2,
+        event: "e2",
+        ..event(&digest, EvidenceKind::TurnStarted)
+    };
+    assert_eq!(
+        step(&mut db, Change::Evidence(ack), 10001).phase,
+        "acknowledged"
+    );
+}
+
+#[test]
+fn first_evidence_distinguishes_identical_payload_deliveries() {
+    let mut db = queued();
+    let second = Request {
+        logical: "second",
+        client_id: None,
+        sections: &[Section {
+            task: 2,
+            outbox: None,
+        }],
+        ..request()
+    };
+    let mut tx = db.transaction().unwrap();
+    assert_eq!(enqueue(&mut tx, &second, 0).unwrap(), Admission::Created);
+    tx.commit().unwrap();
+    for logical in ["first", "second"] {
+        let queued = latest(&db, logical).unwrap().unwrap();
+        assert!(apply(&mut db, &queued, Change::Reserve, 1));
+        let reserved = latest(&db, logical).unwrap().unwrap();
+        assert!(apply(&mut db, &reserved, Change::Intent, 2));
+    }
+    let first = read(&db);
+    let second = latest(&db, "second").unwrap().unwrap();
+    let digest = Sha256::digest(request().payload);
+    let consumed = || Change::Evidence(event(&digest, EvidenceKind::Consumed));
+    let started = || {
+        Change::Evidence(Evidence {
+            logical: "second",
+            turn: "other",
+            ..event(&digest, EvidenceKind::TurnStarted)
+        })
+    };
+    assert!(!apply(&mut db, &second, consumed(), 3));
+    assert!(!apply(&mut db, &first, started(), 3));
+    assert!(apply(&mut db, &first, consumed(), 4));
+    assert!(apply(&mut db, &second, started(), 4));
 }
 
 #[test]
@@ -559,6 +664,7 @@ async fn one_committed_intent_per_fixture_turn() {
             let intent = latest(&db, &id).unwrap().unwrap();
             let digest = Sha256::digest(id.as_bytes());
             let e = Evidence {
+                logical: &id,
                 launch: provider,
                 turn: &id,
                 ..event(&digest, EvidenceKind::TurnStarted)

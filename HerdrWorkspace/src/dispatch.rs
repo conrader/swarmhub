@@ -1,7 +1,7 @@
 //! Single-call compatibility adapter. Policy, reviewed sends, OpenCode, Codex
 //! steering and any existing recovery writes stay with their current owners.
 use crate::core::{Core, Delivery, Failure, Terminal, TerminalSend};
-use std::time::Duration;
+use std::{io::Write, time::Duration};
 
 // Compatibility reader/writer ships before any live claims use it.
 #[allow(dead_code)]
@@ -76,7 +76,8 @@ pub(crate) fn observe_legacy(
         Some(name @ ("codex" | "antigravity" | "opencode")) => name,
         _ => "other",
     };
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr(),
         "dispatch_shadow provider={provider} decision={} legacy_wait_us={}",
         shadow_decision(result),
         elapsed.as_micros()

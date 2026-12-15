@@ -158,6 +158,7 @@ pub(crate) enum EvidenceKind {
     Reply(i64),
 }
 pub(crate) struct Evidence<'a> {
+    pub logical: &'a str,
     pub launch: &'a str,
     pub session: &'a str,
     pub turn: &'a str,
@@ -193,6 +194,7 @@ pub(crate) fn advance(
 ) -> rusqlite::Result<bool> {
     use Change::*;
     let mut epoch = r.epoch;
+    let mut updated = now;
     let mut evidence = None;
     let (phase, reason) = match (r.phase.as_str(), change) {
         ("queued", Reserve) if now < r.deadline => ("reserved", None),
@@ -206,14 +208,21 @@ pub(crate) fn advance(
         ("queued" | "reserved" | "not_sent", Cutoff) if now >= r.deadline => {
             ("stopped", Some("expired"))
         }
-        ("uncertain", Cutoff) if now >= r.deadline => ("unconfirmed", Some("cutoff")),
+        ("submitting" | "accepted" | "uncertain", Cutoff) if now >= r.deadline => {
+            ("unconfirmed", Some("cutoff"))
+        }
         ("queued" | "reserved" | "not_sent", Stop) => ("stopped", Some("stop")),
         ("submitting" | "accepted" | "uncertain", Stop) => ("unconfirmed", Some("stop")),
         (
-            "queued" | "reserved" | "submitting" | "accepted" | "uncertain" | "unconfirmed",
+            "queued" | "reserved" | "submitting" | "accepted" | "uncertain" | "unconfirmed"
+            | "not_sent",
             Fence { epoch: new },
         ) if new > epoch => {
             epoch = new;
+            // Retry backoff starts at refusal or zero write, even across takeover.
+            if r.phase == "not_sent" {
+                updated = r.updated;
+            }
             (
                 match r.phase.as_str() {
                     "reserved" => "queued",
@@ -235,7 +244,8 @@ pub(crate) fn advance(
                 params![r.logical,r.attempt,r.epoch,r.revision,new,now])?==1);
         }
         ("submitting" | "accepted" | "uncertain" | "unconfirmed", Evidence(e)) => {
-            if e.launch != r.launch
+            if e.logical != r.logical
+                || e.launch != r.launch
                 || e.session != r.session
                 || e.attempt != r.attempt
                 || e.epoch != r.epoch
@@ -250,7 +260,9 @@ pub(crate) fn advance(
             let (phase, kind) = match e.kind {
                 // A late acceptance advances the cursor without reopening a
                 // closed claim. Its following ACK must still be consumable.
-                EvidenceKind::Acceptance if r.turn.is_none() && r.phase == "unconfirmed" => {
+                EvidenceKind::Acceptance
+                    if r.turn.is_none() && (r.phase == "unconfirmed" || now >= r.deadline) =>
+                {
                     ("unconfirmed", "acceptance")
                 }
                 EvidenceKind::Acceptance if r.turn.is_none() => ("accepted", "acceptance"),
@@ -276,7 +288,7 @@ pub(crate) fn advance(
         WHERE logical_delivery=?1 AND attempt=?2 AND writer_epoch=?3 AND revision=?4 AND phase=?5
         AND launch_key=?11 AND provider_session=?12 AND provider_turn IS ?13 AND evidence_cursor=?14
         AND NOT EXISTS(SELECT 1 FROM dispatch_attempts WHERE logical_delivery=?1 AND attempt>?2)",
-        params![r.logical, r.attempt, r.epoch, r.revision, r.phase, phase, reason, now, epoch,
+        params![r.logical, r.attempt, r.epoch, r.revision, r.phase, phase, reason, updated, epoch,
             turn, r.launch, r.session, r.turn, r.cursor],
     )? == 0 {
         return Ok(false);
