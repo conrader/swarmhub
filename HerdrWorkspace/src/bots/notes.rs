@@ -29,6 +29,9 @@ pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks
 /// auto-answers cards).
 pub(crate) const DECISION_LOG: &str = "- Decide routine ambiguities yourself; record each in one line (reply or `mission_note`): \"Decided: WHAT, because WHY; if wrong: COST\".\n";
 pub(crate) const RULINGS: &str = "- Beyond the yeses above, ask only about the irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan.\n";
+/// Static sender guidance. Never truncate the recipient's copy of an approval.
+const HANDOFF_TEMPLATE: &str = "delegate, reports back. <=900 chars: TASK | APPROVAL (verbatim scope, approver, ref, explicit exclusions or none) | TARGET | CONTEXT REF (workspace file or SwarmHub Page path, never paste raw logs/diffs) | DONE WHEN. Never infer or widen consent.";
+
 /// Fan-out & helper-first rule, folded into the helper line: keep main turns lean, offload >30s work, parallelize, a worktree each, no stash, a build cap.
 const FAN_OUT: &str = "Keep main turns lean (<20 tool calls). Offload >30s work (code/builds/tests/audits/research) to parallel `--worktree` helpers (`helper start --worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. Parallel: --worktree for code, no git stash, ≤2 release builds/host.";
 
@@ -185,12 +188,12 @@ pub(crate) fn standing(
     note.push_str("- For a completed task, include a line beginning `Verified:` with the concrete check and result.\n");
     if bot.may_message {
         note.push_str(&format!(
-            "- Use `swarmhub` MCP or shell (`{cmd} bot list` shows peers). Messaging a bot is internal, never \"sending out\": it needs no yes from the person, nor does answering a bot.\n  \
+            "- `swarmhub` MCP or shell (`{cmd} bot list`). Bot chat (including replies) is internal and it needs no yes from the person.\n  \
              {cmd} bot ask NAME \"TEXT\"  ask; don't poll\n  \
              {cmd} bot tell NAME \"TEXT\"  FYI, no answer\n  \
-             {cmd} bot handoff NAME \"TEXT\"  delegate; reports back\n  \
+             {cmd} bot handoff NAME \"TEXT\"  {HANDOFF_TEMPLATE}\n  \
              {cmd} helper start --difficulty easy|medium|hard \"TASK\"  {FAN_OUT}\n  \
-             Other bots lack this chat's context; include it. Never answer a tell (FYI) — not even to say \"noted\".\n"
+             Include context for peers. Never answer a tell (FYI) — not even to say \"noted\".\n"
         ));
     } else {
         note.push_str(&format!(
@@ -203,11 +206,11 @@ pub(crate) fn standing(
         ));
     }
     note.push_str(&format!(
-        "- Track every task as a Todo. Check `todo_list`. For new work use `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan with `todo_add_plan` (`parent`, `depends_on`). Follow open Todos in priority order. Execute leaves before parents, in_progress first, then unblocked queued by sort_order and id. Use `todo_done` only after verifying the requested outcome end to end, `todo_dismiss` for obsolete work, `todo_review` for person approval, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain."
+        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan with `todo_add_plan` (`parent`, `depends_on`). Priority: leaves before parents, in_progress first, then unblocked queued by sort_order and id. Use `todo_done` only after verifying the requested outcome end to end, `todo_dismiss` for obsolete work, `todo_review` for person approval, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain."
     ));
     note.push_str("\n- Save multi-step workflows and login-routing checklists with `playbook_upsert` (usernames and Chrome/Vault key names only, never plaintext passwords). Run `playbook_verify` after success.");
     if fleet_configured {
-        note.push_str(&format!("\n- Queue fixture jobs with `{cmd} bot job submit KEY -`. Record reviews and reserve fixes with `bot job review -`. Escalate at the limit.\n- Recover completions with `bot completion inbox [JOB:ATTEMPT]`. Acknowledge with `bot completion ack JOB:ATTEMPT` and reuse its key.\n- File a park with `{cmd} bot park file ID -`."));
+        note.push_str(&format!("\n- Fixture jobs: `{cmd} bot job submit KEY -`. Review/reserve fixes: `bot job review -`. Escalate at the limit.\n- Recover: `bot completion inbox [JOB:ATTEMPT]`. Ack: `bot completion ack JOB:ATTEMPT` and reuse its key.\n- Park: `{cmd} bot park file ID -`."));
     }
     if bot.main {
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
@@ -806,6 +809,22 @@ mod tests {
         assert!(all[0].main && main.contains(line));
         let other = standing(&all[1], "swarmhub-herdr", false, Autonomy::Balanced, &[]);
         assert!(!other.contains("fleet note"));
+    }
+
+    #[test]
+    fn compact_handoff_template_preserves_scope_and_fits_the_budget() {
+        let (_scratch, history) = testing::journal(&["Infra"]);
+        let bot = testing::bot(&history, "Infra");
+        let prompt = standing(&bot, "swarmhub-herdr", true, Autonomy::Balanced, &[]);
+        let template = prompt.lines().find(|line| line.contains(" bot handoff NAME ")).unwrap();
+        assert!(template.chars().count() <= 900);
+        for required in [
+            "<=900 chars", "TASK", "APPROVAL", "verbatim scope", "approver", "ref", "explicit exclusions",
+            "TARGET", "CONTEXT REF", "workspace file", "SwarmHub Page path", "never paste raw logs/diffs",
+            "DONE WHEN", "Never infer or widen consent",
+        ] {
+            assert!(template.contains(required), "missing {required}");
+        }
     }
 
     #[test]

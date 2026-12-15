@@ -678,6 +678,11 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             crate::antigravity_agent::reconcile_dispatches(&history);
         })
         .await;
+        // Listing terminals is read-only. Never start an agent to measure load or hold a DB lock across Core I/O.
+        let due = w.history.reader().is_ok_and(|db| super::missions::needs_capacity(&db, now()).unwrap_or(false));
+        let agents = if due { w.core.agents().await.ok() } else { None };
+        let overloaded = due && crate::one_minute_load().zip(std::thread::available_parallelism().ok())
+            .is_some_and(|(load, cpus)| load >= 1.5 * cpus.get() as f64);
         let _ = super::write(&w.history, |ctx| {
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
@@ -691,7 +696,7 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             goals::overdue(ctx)?;
             goals::advance(ctx)?;
             super::missions::overdue(ctx)?;
-            super::missions::advance(ctx)?;
+            super::missions::advance(ctx, agents.as_deref(), overloaded)?;
             super::subtasks::expire_reviews(ctx)?;
             super::subtasks::dispatch_ready(ctx)?;
             crate::triggers::release_waiting(ctx)?;

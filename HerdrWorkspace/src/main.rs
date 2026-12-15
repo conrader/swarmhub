@@ -1422,11 +1422,15 @@ impl<'a> AgentView<'a> {
     }
 }
 
-async fn server_load() -> Json<serde_json::Value> {
+fn one_minute_load() -> Option<f64> {
     let mut load = 0.0_f64;
     // SAFETY: getloadavg writes at most one double into this writable slot.
     let count = unsafe { libc::getloadavg(&mut load, 1) };
-    let average = (count == 1 && load.is_finite() && load >= 0.0).then_some(load);
+    (count == 1 && load.is_finite() && load >= 0.0).then_some(load)
+}
+
+async fn server_load() -> Json<serde_json::Value> {
+    let average = one_minute_load();
     Json(json!({ "one_minute_load_average": average }))
 }
 

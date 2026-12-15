@@ -931,9 +931,74 @@ pub(crate) fn stop(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Mission>
     one(ctx.db, mission.id)
 }
 
-/// Types the cycle of every mission that is due. A bot with something else waiting to be typed gets that
-/// first. Returns how many cycles were put into the outbox.
-pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
+/// One cutover per workspace, in the same transaction as admission. Keep due order,
+/// never advance a deadline or reschedule a running, suspended or over-budget cycle.
+fn spread_four_hour_missions(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
+    if ctx.db.execute("INSERT OR IGNORE INTO bot_state(key,value) VALUES('mission_spread_v1',?1)", [ctx.now])? == 0 {
+        return Ok(());
+    }
+    let rows = ctx.db.prepare_cached(
+        "SELECT m.id,m.next_ms FROM bot_missions m JOIN bots b ON b.id=m.bot
+         WHERE m.state='active' AND m.attempt IS NULL AND m.interval_seconds=?1
+           AND b.removed_ms IS NULL AND NOT b.sleeping AND b.takes_initiative
+           AND (m.daily_budget_usd IS NULL OR m.spent_today_usd<m.daily_budget_usd)
+         ORDER BY m.next_ms,m.id",
+    )?.query_map([DEFAULT_INTERVAL], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.len() < 2 { return Ok(()); }
+    let spacing = DEFAULT_INTERVAL * 1_000 / rows.len() as i64;
+    let mut slot = ctx.now;
+    for (id, due) in rows {
+        slot = slot.max(due);
+        if slot > due {
+            ctx.db.execute("UPDATE bot_missions SET next_ms=?2,updated_ms=?3 WHERE id=?1", params![id, slot, ctx.now])?;
+        }
+        slot += spacing;
+    }
+    Ok(())
+}
+
+const START_SPACING_MS: i64 = 60_000;
+const PRESSURE_RETRY_MS: i64 = 60_000;
+
+/// Keep the oldest due time intact during pressure. A cancelled, untyped cycle
+/// releases its pacing window immediately (sleep and initiative toggles).
+fn admission_open(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<bool> {
+    db.prepare_cached(
+        "SELECT NOT EXISTS(SELECT 1 FROM bot_state WHERE key='mission_retry_ms' AND CAST(value AS INTEGER)>?1)
+            AND NOT EXISTS(SELECT 1 FROM bot_state s JOIN bot_outbox o ON o.id=CAST(s.value AS INTEGER)
+                WHERE s.key='mission_last_start' AND o.created_ms>?2 AND o.state IN ('pending','typing','typed'))",
+    )?.query_row(params![now, now - START_SPACING_MS], |r| r.get(0))
+}
+
+/// Only sample Core for due work. Recheck eligibility inside the desk transaction.
+pub(super) fn needs_capacity(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<bool> {
+    let due = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM bot_missions m JOIN bots b ON b.id=m.bot
+         WHERE m.attempt IS NULL AND b.removed_ms IS NULL AND NOT b.sleeping AND b.takes_initiative
+           AND ((m.state='active' AND m.next_ms<=?1) OR (m.state='paused' AND m.pause='budget'
+                AND (m.spend_day IS NOT ?2 OR m.spent_today_usd<m.daily_budget_usd)))
+           AND NOT EXISTS(SELECT 1 FROM bot_outbox WHERE bot=m.bot AND state IN ('pending','typing')))",
+    )?.query_row(params![now, day(now)], |r| r.get::<_, bool>(0))?;
+    Ok(due && admission_open(db, now)?)
+}
+
+/// Advisory only until shared leases supply background headroom. The current
+/// per-agent policy is not a fleet cap. Never reserve a slot here.
+const MISSION_PRESSURE_WORKERS: usize = 5;
+
+fn under_pressure(db: &rusqlite::Connection, agents: &[crate::core::Terminal], overloaded: bool) -> rusqlite::Result<bool> {
+    if overloaded { return Ok(true); }
+    let live: Vec<_> = agents.iter().filter(|a| a.state == "live").filter_map(|a| a.launch_key()).collect();
+    db.prepare_cached(
+        "SELECT (SELECT count(*) FROM helpers h JOIN journal j ON j.id=h.launch
+                 WHERE j.state='pending' OR j.launch_key IN (SELECT value FROM json_each(?1)))
+              + (SELECT count(*) FROM job_attempts WHERE status IN ('dispatching','running')) >= ?2",
+    )?.query_row(params![serde_json::json!(live).to_string(), MISSION_PRESSURE_WORKERS], |r| r.get(0))
+}
+
+/// Admit one cycle at a time. A bot with other queued work gets that first.
+pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, overloaded: bool) -> rusqlite::Result<usize> {
     let today = day(ctx.now);
     let legacy: Vec<Mission> = ctx.db.prepare_cached(&format!(
         "SELECT {MISSION} FROM bot_missions WHERE state!='stopped' AND last_spend_usd IS NOT NULL
@@ -949,17 +1014,20 @@ pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
          AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_missions.bot AND sleeping)",
         [&today],
     )?;
+    spread_four_hour_missions(ctx)?;
     let due: Vec<Mission> = ctx
         .db
         .prepare_cached(&format!(
             "SELECT {MISSION} FROM bot_missions
              WHERE attempt IS NULL AND NOT EXISTS(SELECT 1 FROM bots WHERE id=bot_missions.bot AND (NOT takes_initiative OR sleeping) AND removed_ms IS NULL)
              AND ((state='active' AND next_ms<=?1) OR (state='paused' AND pause='budget' AND spent_today_usd < daily_budget_usd))
-             ORDER BY next_ms LIMIT 64"
+             ORDER BY next_ms,id LIMIT 64"
         ))?
         .query_map([ctx.now], read_mission)?
         .collect::<Result<_, _>>()?;
-    let mut typed = 0;
+    // Consume this sample at most once, but still process removals and budget pauses for the rest.
+    let mut sample = if !due.is_empty() && admission_open(ctx.db, ctx.now)? { agents } else { None };
+    let mut admitted = 0;
     for mut mission in due {
         let Some(bot) = super::one(ctx.db, &mission.bot)? else {
             mission.state = "stopped".into();
@@ -996,6 +1064,12 @@ pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             )?;
             continue;
         }
+        let Some(agents) = sample.take() else { continue };
+        if under_pressure(ctx.db, agents, overloaded)? {
+            ctx.db.execute("INSERT OR REPLACE INTO bot_state(key,value) VALUES('mission_retry_ms',?1)",
+                [ctx.now + PRESSURE_RETRY_MS])?;
+            continue;
+        }
         let attempt = token();
         mission.cycle += 1;
         mission.reporting = ctx.now >= mission.report_due_ms;
@@ -1010,9 +1084,10 @@ pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         mission.format_retried = false;
         mission.tries = 1;
         save(ctx, &mission)?;
-        typed += 1;
+        ctx.db.execute("INSERT OR REPLACE INTO bot_state(key,value) VALUES('mission_last_start',?1)", [outbox])?;
+        admitted += 1;
     }
-    Ok(typed)
+    Ok(admitted)
 }
 
 /// What a reply to a mission cycle leaves for the chat.
@@ -1348,6 +1423,11 @@ mod tests {
     const MINUTE: i64 = 60_000;
     const HOUR: i64 = 60 * MINUTE;
 
+    fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
+        let agents: &[crate::core::Terminal] = &[];
+        super::advance(ctx, needs_capacity(ctx.db, ctx.now)?.then_some(agents), false)
+    }
+
     fn pending(history: &History) -> Vec<(i64, String, Option<i64>)> {
         history
             .db()
@@ -1449,6 +1529,123 @@ mod tests {
     fn person(f: &Fixture, name: &str, objective: &str, options: Options) -> Mission {
         let bot = f.bot(name);
         f.at(NOON, |ctx| set(ctx, &bot, objective, &options, Author::Person)).unwrap()
+    }
+
+    #[test]
+    fn four_hour_cutover_spreads_future_collisions_once_without_wakes() {
+        let names = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"];
+        let f = Fixture::new(&names);
+        for name in names {
+            person(&f, name, "Check sources", Options::default());
+        }
+        let first = NOON + 5 * MINUTE;
+        f.history.db().unwrap().execute("UPDATE bot_missions SET next_ms=?1+id*1000", [first]).unwrap();
+        assert!(!f.at(NOON, |ctx| needs_capacity(ctx.db, ctx.now)));
+        assert_eq!(f.at(NOON, |ctx| super::advance(ctx, None, false)), 0);
+        assert_eq!(f.at(NOON + MINUTE, advance), 0);
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(f.mission(name).next_ms, first + 1000 + i as i64 * 20 * MINUTE);
+        }
+        assert!(pending(&f.history).is_empty());
+        // A later explicit run is never spread again.
+        f.at(NOON + MINUTE, |ctx| run_now(ctx, &testing::id_of("L")));
+        assert_eq!(f.at(NOON + MINUTE, advance), 1);
+        assert!(f.mission("L").running);
+    }
+
+    #[test]
+    fn cutover_excludes_sleeping_disabled_paused_and_over_budget_missions() {
+        let f = Fixture::new(&["Owner", "Sleeping", "Disabled", "Paused", "Spent"]);
+        for name in ["Owner", "Sleeping", "Disabled", "Paused", "Spent"] {
+            person(&f, name, "Check sources", Options::default());
+        }
+        let sleeping = f.bot("Sleeping");
+        f.at(NOON, |ctx| {
+            testing::set_sleeping(ctx.db, &sleeping, true, ctx.now)?;
+            ctx.db.execute("UPDATE bots SET takes_initiative=0 WHERE id=?1", [testing::id_of("Disabled")])?;
+            pause(ctx, &testing::id_of("Paused"))?;
+            ctx.db.execute("UPDATE bot_missions SET spend_day=?1,daily_budget_usd=1,spent_today_usd=1 WHERE bot=?2",
+                params![day(ctx.now), testing::id_of("Spent")])?;
+            Ok(())
+        });
+        assert_eq!(f.at(NOON, advance), 1);
+        assert!(f.mission("Owner").running);
+        for name in ["Sleeping", "Disabled", "Paused", "Spent"] {
+            let held = f.mission(name);
+            assert_eq!((held.next_ms, held.cycle, held.running), (NOON, 0, false));
+        }
+        assert_eq!(f.mission("Spent").pause.as_deref(), Some("budget"));
+        assert!(!f.at(NOON + MINUTE, |ctx| needs_capacity(ctx.db, ctx.now)));
+    }
+
+    #[test]
+    fn eight_due_missions_stagger_and_each_runs_once() {
+        let names = ["A", "B", "C", "D", "E", "F", "G", "H"];
+        let f = Fixture::new(&names);
+        for name in names {
+            person(&f, name, "Check sources", Options::default());
+        }
+        for (i, name) in names.iter().enumerate() {
+            let at = NOON + i as i64 * 30 * MINUTE;
+            assert_eq!(f.at(at, advance), 1);
+            assert_eq!(f.at(at + 1, advance), 0);
+            let mission = f.mission(name);
+            assert_eq!((mission.cycle, mission.missed, mission.stalls), (1, 0, 0));
+            assert_eq!(pending(&f.history).len(), i + 1);
+        }
+    }
+
+    #[test]
+    fn starts_after_cutover_are_paced_across_ticks() {
+        let f = Fixture::new(&["A", "B", "C"]);
+        assert_eq!(f.at(NOON, advance), 0);
+        for name in ["A", "B", "C"] {
+            person(&f, name, "Check sources", Options::default());
+        }
+        assert_eq!(f.at(NOON, advance), 1);
+        assert!(f.mission("A").running);
+        assert!(!f.at(NOON + MINUTE - 1, |ctx| needs_capacity(ctx.db, ctx.now)));
+        assert_eq!(f.at(NOON + MINUTE - 1, advance), 0);
+        assert_eq!(f.at(NOON + MINUTE, advance), 1);
+        assert!(f.mission("B").running);
+        assert_eq!(f.at(NOON + 2 * MINUTE, advance), 1);
+        assert!(f.mission("C").running);
+    }
+
+    #[test]
+    fn pressure_defers_before_attempt_and_retries_the_same_cycle() {
+        let mut f = Fixture::new(&["Owner", "A", "B", "C", "D"]);
+        let mission = person(&f, "Owner", "Check sources", Options::default());
+        let agents: Vec<_> = f.sessions.drain(1..).map(|s| s.2).collect();
+        let started = f.at(NOON, |ctx| {
+            assert!(needs_capacity(ctx.db, ctx.now)?);
+            ctx.db.execute(
+                "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                 SELECT id,?1,launch_key,'easy','fixture','fixture' FROM journal WHERE launch_key!=?1",
+                [&f.sessions[0].1],
+            )?;
+            ctx.db.execute(
+                "INSERT INTO jobs VALUES('job',?1,1,'test','/tmp','{}','key',?2,?3)",
+                params![mission.bot, "a".repeat(64), NOON],
+            )?;
+            ctx.db.execute(
+                "INSERT INTO job_attempts(job_id,attempt,status,host_id,lease_id,requested_runtime)
+                 VALUES('job',1,'running','host','lease','{}')", [],
+            )?;
+            assert!(!under_pressure(ctx.db, &agents[..3], false)?);
+            assert!(under_pressure(ctx.db, &agents, false)?);
+            super::advance(ctx, Some(&agents), false)
+        });
+        assert_eq!(started, 0);
+        assert!(!f.at(NOON + MINUTE - 1, |ctx| needs_capacity(ctx.db, ctx.now)));
+        assert_eq!(f.at(NOON + MINUTE - 1, advance), 0);
+        assert_eq!(f.at(NOON + 3 * HOUR, overdue), 0);
+        assert_eq!(f.at(NOON + 3 * HOUR, |ctx| super::advance(ctx, Some(&[]), true)), 0);
+        let held = f.mission("Owner");
+        assert_eq!((held.next_ms, held.cycle, held.missed, held.stalls), (NOON, 0, 0, 0));
+        assert!(!held.running && held.outbox.is_none() && pending(&f.history).is_empty());
+        assert_eq!(f.at(NOON + 3 * HOUR + MINUTE, advance), 1);
+        assert_eq!(f.mission("Owner").cycle, 1);
     }
 
     #[test]
@@ -1712,11 +1909,11 @@ mod tests {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let f = Fixture::new(&names);
         let long = "ż".repeat(OBJECTIVE_CHARS);
+        let jarvis = f.bot("Jarvis");
+        person(&f, "Jarvis", &long, Options::default());
         for name in &names[1..] {
             person(&f, name, &long, Options::default());
         }
-        let jarvis = f.bot("Jarvis");
-        person(&f, "Jarvis", &long, Options::default());
         for n in 0..40 {
             f.at(NOON + n, |ctx| note(ctx, &jarvis, &"n".repeat(TEXT_CHARS))).unwrap();
         }
