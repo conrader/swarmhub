@@ -100,6 +100,9 @@ fn write_json(writer: &mut impl Write, value: &Value) -> io::Result<()> {
 }
 
 fn dispatch(action: Action) -> Result<String, String> {
+    if let Action::Gmail(ask) = action {
+        return crate::gmail_integration::request(ask);
+    }
     let is_bot = matches!(&action, Action::Bot(_));
     let patience = if is_bot { cli::PATIENCE } else { road::PATIENCE };
     let result = road::ask(action, patience).map(|said| said.text);
