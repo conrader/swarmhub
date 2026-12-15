@@ -2,6 +2,7 @@ use super::*;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    ffi::OsStr,
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
@@ -268,6 +269,21 @@ pub(super) fn first_executable(paths: &[&str]) -> Option<PathBuf> {
     })
 }
 
+pub(super) fn tailscale_command_for(
+    cli: impl AsRef<OsStr>,
+    args: &[&str],
+    is_macos: bool,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(cli);
+    cmd.env_clear();
+    if is_macos {
+        // Tailscale.app can launch its GUI without this explicit CLI switch.
+        cmd.env("TAILSCALE_BE_CLI", "1");
+    }
+    cmd.args(args).kill_on_drop(true);
+    cmd
+}
+
 async fn tailscale(args: &[&str]) -> Result<Value> {
     #[cfg(target_os = "macos")]
     let cli = first_executable(&[
@@ -279,11 +295,7 @@ async fn tailscale(args: &[&str]) -> Result<Value> {
     let cli = "/usr/bin/tailscale";
     let out = tokio::time::timeout(
         Duration::from_secs(3),
-        tokio::process::Command::new(cli)
-            .env_clear()
-            .args(args)
-            .kill_on_drop(true)
-            .output(),
+        tailscale_command_for(cli, args, cfg!(target_os = "macos")).output(),
     )
     .await??;
     if !out.status.success() {

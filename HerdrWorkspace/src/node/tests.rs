@@ -3,6 +3,26 @@ use auth::Node;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 
+// get_envs() only reports explicit changes. Inspect the child to catch inheritance too.
+async fn tailscale_env(is_macos: bool) -> Vec<u8> {
+    let output = auth::tailscale_command_for("/usr/bin/env", &[], is_macos)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    output.stdout
+}
+
+#[tokio::test]
+async fn macos_tailscale_env_only_sets_cli_mode() {
+    assert_eq!(tailscale_env(true).await, b"TAILSCALE_BE_CLI=1\n");
+}
+
+#[tokio::test]
+async fn non_macos_tailscale_env_is_empty() {
+    assert!(tailscale_env(false).await.is_empty());
+}
+
 #[test]
 fn address_boundaries() {
     for ip in [
