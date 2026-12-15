@@ -174,7 +174,13 @@ impl Workspace {
         record: Option<i64>,
         wait: warm::Wait,
     ) -> Result<core::Delivery, Failure> {
-        warm::send(self, agent, prompt, group, record, wait).await
+        let sent = warm::send(self, agent, prompt, group, record, wait).await;
+        if let Some(task) = record
+            && sent.as_ref().is_ok_and(|d| d.started == Some(true))
+        {
+            fast_desk::observed_start(&self.history, task);
+        }
+        sent
     }
 
     async fn send_opencode(&self, agent: &core::Terminal, prompt: String, group: Option<group_preview::Binding>,
@@ -1469,6 +1475,9 @@ fn workspace_roster(
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
     roster["ai_quota"] = json!(ai_quota);
     roster["bot_targets"] = json!(bot_targets);
+    roster["task_statuses"] = json!(fast_desk::statuses(
+        &*w.history.reader().map_err(StoreError::from)?, None, Some(w),
+    ).map_err(StoreError::from)?);
     roster["helper_parents_query"] = json!(true);
     if let Some((session_parents, archived_helper_parents)) = session_parents {
         roster["helper_session_parents"] = json!(session_parents);
@@ -1569,6 +1578,8 @@ async fn launch_agent(
     fixture: Option<CompletionStart>,
     files: Vec<groups::Upload>,
 ) -> Result<CreatedLaunch, ApiError> {
+    let arrival = tokio::time::Instant::now();
+    let person_launch = own_instructions.is_none() && fixture.is_none() && !body.warm;
     if !body.warm {
         core::validate_task(&body.task)?;
     } else if !body.task.is_empty() || body.turn_reference.is_some() {
@@ -1881,6 +1892,13 @@ async fn launch_agent(
         "A session for this profile is already starting.",
     ))?;
     if !body.warm {
+        if person_launch && bots::rotation::background_marker(&body.task).is_none()
+            && let Some(bot) = owner.as_deref()
+            && let Ok(db) = w.history.db()
+            && let Ok(status) = fast_desk::TaskStatus::begin(&db, bot, record, false, false)
+        {
+            status.start(&w, arrival, None);
+        }
         // The person asked this agent for something on a cold start (or after rotation): a bot may take its browser back.
         browser_box::person_wrote(&body.name);
     }
@@ -2359,12 +2377,13 @@ fn steer_runtime_text(text: &str, on_outbox_turn: bool) -> String {
 }
 
 fn record_steer_task(
-    history: &History,
+    w: &Workspace, arrival: tokio::time::Instant,
     core_id: &str,
     agent: &core::Terminal,
     text: &str,
     files: &[groups::Upload],
 ) -> Result<i64, StoreError> {
+    let history = &w.history;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -2391,7 +2410,10 @@ fn record_steer_task(
             rusqlite::params![id, file.name, file.data.as_ref()],
         )?;
     }
+    let status = fast_desk::TaskStatus::legacy(&tx, agent, id, true)?;
     tx.commit()?;
+    drop(db);
+    status.start(w, arrival, Some(agent));
     Ok(id)
 }
 
@@ -2489,6 +2511,7 @@ async fn deliver_steer_fallback(
 }
 
 async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer, files: Vec<groups::Upload>) -> Result<Response, ApiError> {
+    let arrival = tokio::time::Instant::now();
     core::validate_task(&body.text)?;
     validate_turn_reference(&body.reference)?;
     let hello = w.core.identify().await?;
@@ -2513,9 +2536,14 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     if let Some(role) = reviewed {
         let _turn = task_turn(&w, &address, created).await;
         bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), Some(&role.bot))?;
-        let record = record_steer_task(&w.history, &hello.core.id, &agent, &masked, &files)?;
+        let record = record_steer_task(&w, arrival, &hello.core.id, &agent, &masked, &files)?;
         let sent = match w.core.send_reviewed(&role, &agent, &prompt, Some("working")).await {
-            Ok(delivery) => Ok(delivery),
+            Ok(delivery) => {
+                if delivery.started == Some(true) {
+                    fast_desk::steer_accepted(&w.history, record);
+                }
+                Ok(delivery)
+            }
             Err(Failure::Rejected(kind, _)) if kind == "status_mismatch" => {
                 match w.core.agent(&address, created).await {
                     Ok(current)
@@ -2553,12 +2581,13 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
             .and_then(|name| templates.iter().find(|t| t.name == name))
             .is_some_and(|t| catalog.is_codex(t));
     if is_codex {
-        let record = record_steer_task(&w.history, &hello.core.id, &agent, &masked, &files)?;
+        let record = record_steer_task(&w, arrival, &hello.core.id, &agent, &masked, &files)?;
         if let Err(err) = codex_agent::stream::steer(w.history.file(), key, &body.reference, &prompt).await {
             let _ = set_steer_task_state(&w.history, record, "not_sent");
             return Err(err.into());
         }
         set_steer_task_state(&w.history, record, "sent")?;
+        fast_desk::steer_accepted(&w.history, record);
         if let Ok(db) = w.history.db() {
             let _ = bots::rules::note_person_steer(&db, key);
         }
@@ -2584,7 +2613,7 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     }
 
     let _turn = task_turn(&w, &address, created).await;
-    let record = record_steer_task(&w.history, &hello.core.id, &agent, &masked, &files)?;
+    let record = record_steer_task(&w, arrival, &hello.core.id, &agent, &masked, &files)?;
     let outcome: Result<core::Delivery, Failure> = if can_steer_working {
         let probe = antigravity_agent::Dispatch::begin(&w.history, &agent, Some(record), &prompt);
         match w.core.send_if_working(&agent, &prompt).await {
@@ -2601,6 +2630,9 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
                     && observed()
                 {
                     delivery.started = Some(true);
+                }
+                if recovered.as_ref().is_ok_and(|d| d.started == Some(true)) {
+                    fast_desk::steer_accepted(&w.history, record);
                 }
                 finish_steer_task(&w.history, record, recovered)
             }
@@ -2664,6 +2696,7 @@ async fn send_message_inner(
     body: Message,
     files: Vec<groups::Upload>,
 ) -> Result<Response, ApiError> {
+    let arrival = tokio::time::Instant::now();
     core::validate_task(&body.text)?;
     let hello = w.core.identify().await?;
     const CHANGED: ApiError = ApiError::Conflict("Herdr Core changed. The task was not sent.");
@@ -2751,6 +2784,7 @@ async fn send_message_inner(
         history::MessageAdmission::Existing(receipt) => return Ok(duplicate_message_receipt(receipt)),
         history::MessageAdmission::New(record, token) => (record, token),
     };
+    fast_desk::TaskStatus::resume(&w, record, arrival, &agent);
     // Only the winning admission may upload files. A refused or duplicate POST
     // must leave no terminal copies, even when the client retries the whole body.
     let mut prompt = if files.is_empty() {
@@ -2827,16 +2861,13 @@ async fn send_message_inner(
             .unwrap_or(false)
         });
         if agent_busy || has_pending || body.async_accept {
-            let active = (agent_busy && bot_id.is_some())
-                .then(|| bots::desk::busy_front_desk_turn(&w, &hello.core.id, &agent))
-                .flatten();
             if let Err(err) = w.history.enqueue_person_pending_with_triage(
                 bot_id.as_deref(),
                 &hello.core.id,
                 &agent,
                 record,
                 &prompt,
-                active.is_some(),
+                false,
             ) {
                 let _ = w.history.finish(
                     record,
@@ -2846,22 +2877,12 @@ async fn send_message_inner(
                 );
                 return Err(ApiError::Storage(err).recorded(record));
             }
-            // The desk can claim the durable row while Fast Front Desk runs.
+            // ACK generation never owns preemption or delivery.
             if agent_busy && let Some(bot_id) = bot_id.clone() {
                 let core_id = hello.core.id.clone();
                 let w_preempt = w.clone();
-                let force_handoff = !files.is_empty() || quote.is_some();
                 tokio::spawn(async move {
-                    let handled = async {
-                        if let Some((active, started)) = active {
-                            fast_desk::handle_busy_message(
-                                &w_preempt, &bot_id, &core_id, &agent, record, active, started, &body.text, force_handoff,
-                            ).await
-                        } else {
-                            false
-                        }
-                    };
-                    if !fast_desk::preempt_after_fast_desk(&w_preempt.history, record, handled).await {
+                    if !w_preempt.history.release_fast_desk_preemption(record).unwrap_or(false) {
                         return;
                     }
                     // Antigravity's delayed interrupt needs a launch label to revalidate the turn.
@@ -3732,6 +3753,12 @@ mod steer_turn_tests {
         assert_eq!(body["delivered"], json!(true));
         let task_id = body["task_id"].as_i64().unwrap();
         assert_eq!(sent.lock().unwrap().as_slice(), ["Quick question"]);
+        let hello = serde_json::from_value(json!({
+            "generation":1, "version":"test", "methods":[], "core":{"id":"core"}
+        })).unwrap();
+        let Json(roster) = workspace_roster(&w, hello, vec![], vec![], WorkspaceQuery::default()).unwrap();
+        assert_eq!(roster["task_statuses"][0]["task_id"], task_id);
+        assert_eq!(roster["task_statuses"][0]["state"], "steer_accepted");
         {
             let db = history.db().unwrap();
             let row: (String, String, String, Option<String>) = db

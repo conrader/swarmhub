@@ -1,4 +1,5 @@
-//! One-shot acknowledgement: the bot's own CLI, once, with no tools, in an empty directory.
+//! Look up a committed acknowledgement. The separate suggestion route owns
+//! the generic runner and never acts as an acknowledgement fallback.
 use crate::{
     ApiError, Workspace, bots,
     runtimes::{Catalog, ModelAgent, ModelTarget, model_discovery::Probe},
@@ -10,6 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -403,7 +405,6 @@ pub(crate) async fn run(
 
 const CACHE_SIZE: usize = 256;
 static SLOTS: Semaphore = Semaphore::const_new(4);
-static CACHE: std::sync::LazyLock<Cache> = std::sync::LazyLock::new(Cache::default);
 
 pub(crate) struct Resolved {
     bot_id: String,
@@ -646,10 +647,6 @@ async fn resolve_bot(w: &Workspace, id: &str) -> Result<Option<Resolved>, ApiErr
     resolve_bot_with_mode(w, id, false).await
 }
 
-async fn resolve_bot_for_ack(w: &Workspace, id: &str) -> Result<Option<Resolved>, ApiError> {
-    resolve_bot_with_mode(w, id, true).await
-}
-
 async fn resolve_bot_with_mode(w: &Workspace, id: &str, prefer_fast: bool) -> Result<Option<Resolved>, ApiError> {
     match w.core.templates().await {
         Ok(templates) => resolve(w, &templates, id, prefer_fast),
@@ -685,23 +682,21 @@ async fn acknowledge(
     if let Err(message) = request.validate() {
         return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response());
     }
-    // Reuse a configured direct provider here. Busy-message triage runs independently of this route.
-    let fast_desk_bot = w
-        .history
-        .db()
-        .ok()
-        .and_then(|db| bots::one(&db, &id.to_ascii_lowercase()).ok().flatten())
-        .map(|bot| (bot.id, bot.name));
-    if let Some((bot_id, bot_name)) = fast_desk_bot {
-        let (system, stdin) = prompt(&bot_name, &request);
-        if let Some(sentence) =
-            crate::fast_desk::quick_ack_sentence(&w.history, &bot_id, &system, &stdin).await
-        {
-            return Ok(Json(json!({ "sentence": sentence })).into_response());
-        }
-    }
-    let resolved = resolve_bot_for_ack(&w, &id).await?;
-    let sentence = answer(resolved, &request, &CACHE, async |r, system, stdin| spawn(r, system, stdin).await).await;
+    // Legacy clients can ask before submitting. Only a committed task owns
+    // a run, so retries and preflight requests can never start another one.
+    let db = w.history.reader().map_err(crate::StoreError::from)?;
+    let bot = bots::one(&db, &id.to_ascii_lowercase()).map_err(crate::StoreError::from)?
+        .ok_or(ApiError::NotFound)?;
+    let task = db.query_row(
+        "SELECT task FROM task_status WHERE bot=?1 AND client_id=?2 ORDER BY task DESC LIMIT 1",
+        rusqlite::params![bot.id, request.message_id], |r| r.get::<_, i64>(0),
+    ).optional().map_err(crate::StoreError::from)?;
+    let sentence = if let Some(task) = task {
+        crate::fast_desk::statuses(&db, Some(task), Some(&w))
+            .map_err(crate::StoreError::from)?.pop().map(|s| s["text"].clone())
+    } else {
+        None
+    };
     Ok(Json(json!({ "sentence": sentence })).into_response())
 }
 

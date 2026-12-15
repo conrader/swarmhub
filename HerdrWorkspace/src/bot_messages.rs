@@ -37,6 +37,7 @@ async fn send(
     Path(id): Path<String>,
     req: Request,
 ) -> Result<Response, Response> {
+    let arrival = tokio::time::Instant::now();
     if req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -55,7 +56,7 @@ async fn send(
     let Json(body) = Json::<Message>::from_request(req, &w)
         .await
         .map_err(IntoResponse::into_response)?;
-    admit(&w.history, &id, body, &[])
+    commit(&w.history, &id, body, &[], Some((&w, arrival)))
         .map(accepted)
         .map_err(ApiError::task_response)
 }
@@ -65,10 +66,11 @@ async fn with_files(
     Path(id): Path<String>,
     multipart: Multipart,
 ) -> Result<Response, Response> {
+    let arrival = tokio::time::Instant::now();
     let (body, files) = task_files::read(multipart)
         .await
         .map_err(ApiError::task_response)?;
-    admit(&w.history, &id, body, &files)
+    commit(&w.history, &id, body, &files, Some((&w, arrival)))
         .map(accepted)
         .map_err(ApiError::task_response)
 }
@@ -107,11 +109,17 @@ fn legacy_task(db: &Connection, bot: &bots::Bot, key: &str) -> Result<Option<i64
     Ok(id)
 }
 
-pub(crate) fn admit(
+#[cfg(test)]
+pub(crate) fn admit(history: &History, id: &str, body: Message, files: &[Upload]) -> Result<i64, ApiError> {
+    commit(history, id, body, files, None)
+}
+
+fn commit(
     history: &History,
     id: &str,
     body: Message,
     files: &[Upload],
+    coordinator: Option<(&Workspace, tokio::time::Instant)>,
 ) -> Result<i64, ApiError> {
     let key = body.client_message_id.as_deref().map(str::trim);
     if key.is_some_and(|k| k.is_empty() || k.chars().count() > 128) {
@@ -288,8 +296,14 @@ pub(crate) fn admit(
                                    bot_message,client_id,requested_template,requested_model)
          VALUES(?1,?2,'',0,?3,?4,?5,9223372036854775807,1,?6,?7,?8)",
         params![bot.id,expected_core,task,prompt,at,key,body.requested_template,body.requested_model]).map_err(StoreError::from)?;
+    let status = crate::fast_desk::TaskStatus::begin(&tx, &bot.id, task, earlier, false)
+        .map_err(StoreError::from)?;
     tx.commit().map_err(StoreError::from)?;
+    drop(db);
     bots::desk::kick();
+    if let Some((w, arrival)) = coordinator {
+        status.start(w, arrival, None);
+    }
     Ok(task)
 }
 
@@ -363,7 +377,7 @@ async fn status(
     Path((bot, task)): Path<(String, i64)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = w.history.reader().map_err(StoreError::from)?;
-    status_row(&db, &bot, task).map(Json)
+    projected_status(&db, &bot, task, Some(&w)).map(Json)
 }
 
 // Start at the task's reply links. Starting at kind='reply' reads the entire
@@ -374,10 +388,16 @@ const STATUS_SQL: &str =
                 (SELECT min(r.at_ms)-p.created_at_ms FROM journal_reply_links l CROSS JOIN journal r ON r.id=l.reply_id
                  WHERE l.task_id=j.id AND r.kind='reply' AND r.detail IS NOT 'fast_desk' AND r.text!='')
            FROM journal j LEFT JOIN person_pending p ON p.task=j.id
-          WHERE j.id=?1 AND j.kind='task' AND (p.bot=?2 OR EXISTS (SELECT 1 FROM legacy_message_keys k WHERE k.bot=?2 AND k.task=j.id))";
+          WHERE j.id=?1 AND j.kind='task' AND (p.bot=?2 OR EXISTS (SELECT 1 FROM legacy_message_keys k WHERE k.bot=?2 AND k.task=j.id)
+              OR EXISTS (SELECT 1 FROM task_status s WHERE s.bot=?2 AND s.task=j.id))";
 
+#[cfg(test)]
 fn status_row(db: &Connection, bot: &str, task: i64) -> Result<serde_json::Value, ApiError> {
-    let row = db.query_row(
+    projected_status(db, bot, task, None)
+}
+
+fn projected_status(db: &Connection, bot: &str, task: i64, workspace: Option<&Workspace>) -> Result<serde_json::Value, ApiError> {
+    let mut row = db.query_row(
         STATUS_SQL,
         params![task,bot.to_ascii_lowercase()], |r| Ok(json!({
             "id":task,"kind":"task","core":r.get::<_,String>(0)?,"address":r.get::<_,String>(1)?,
@@ -385,6 +405,7 @@ fn status_row(db: &Connection, bot: &str, task: i64) -> Result<serde_json::Value
             "text":r.get::<_,String>(5)?,"at_ms":r.get::<_,i64>(6)?,
             "queue_to_dispatch_ms":r.get::<_,Option<i64>>(7)?,"first_reply_ms":r.get::<_,Option<i64>>(8)?
         }))).optional().map_err(StoreError::from)?.ok_or(ApiError::NotFound)?;
+    row["task_status"] = json!(crate::fast_desk::statuses(db, Some(task), workspace).map_err(StoreError::from)?.pop());
     Ok(row)
 }
 
@@ -409,6 +430,32 @@ mod tests {
         serde_json::from_value(json!({"text":"fixture", "client_message_id":key,
             "requested_template":"fixture","requested_model":"gpt-6.1-sol"}))
         .unwrap()
+    }
+
+    #[test]
+    fn replaceable_status_survives_reconnect_without_answering_or_claiming() {
+        let (dir, history) = journal(&["Alpha"]);
+        let task = admit(&history, "alpha-id", body("receipt"), &[]).unwrap();
+        let initial = status_row(&history.reader().unwrap(), "alpha-id", task).unwrap();
+        let receipt = &initial["task_status"];
+        assert_eq!(receipt["client_id"], "receipt");
+        assert_eq!(receipt["task_id"], task);
+        assert_eq!(receipt["state"], "received");
+        assert_eq!(receipt["final"], false);
+        assert!(initial["first_reply_ms"].is_null());
+        drop(history);
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        assert_eq!(admit(&history, "alpha-id", body("receipt"), &[]).unwrap(), task);
+        let mut db = history.db().unwrap();
+        let reconnect = crate::fast_desk::statuses(&db, None, None).unwrap();
+        assert_eq!(reconnect, vec![receipt.clone()]);
+        let head = History::pending_person_messages(&db).unwrap().remove(0);
+        db.execute("UPDATE person_pending SET effects_started=1 WHERE task=?1",[task]).unwrap();
+        db.execute("UPDATE task_status SET ack='Message received.' WHERE task=?1",[task]).unwrap();
+        assert!(History::claim_person_burst(&mut db, &head, false).unwrap().is_some());
+        assert_eq!(db.query_row("SELECT count(*) FROM journal WHERE kind='reply'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(db.query_row("SELECT count(*) FROM journal_reply_links",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(db.query_row("SELECT count(*) FROM task_reply_receipts",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     }
 
     #[test]
@@ -640,7 +687,12 @@ fn separates_dispatch_and_first_actual_reply_and_refuses_ambiguous_migration() {
     };
     reply("fast_desk", 1020);
     assert!(status_row(&db, "alpha-id", task).unwrap()["first_reply_ms"].is_null());
+    assert!(status_row(&db, "alpha-id", task).unwrap()["task_status"].is_object());
     reply("agent", 2400);
+    reply("agent", 2500);
+    assert_eq!(db.query_row("SELECT count(*) FROM journal_reply_links WHERE task_id=?1",[task],
+        |r|r.get::<_,i64>(0)).unwrap(),3);
+    assert!(status_row(&db, "alpha-id", task).unwrap()["task_status"].is_null());
     let status = status_row(&db, "alpha-id", task).unwrap();
     assert_eq!(status["queue_to_dispatch_ms"], 50);
     assert_eq!(status["first_reply_ms"], 1400);
