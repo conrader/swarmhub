@@ -1,5 +1,6 @@
 //! Quota fallback: a bot whose provider says its quota or usage limit is used up keeps working on the fleet's
-//! fallback model, with the chat so far, until the quota resets; then it goes back.
+//! fallback model after trying another managed account of the same provider. A choice card lets the person
+//! keep using fallback or hold new work until the primary quota resets. The saved bot stays unchanged.
 //!
 //! - Detection is `quota_event`: one table of wordings per program, read from an agent's `error` status. Anything
 //!   else (a sign-in error, a crash that mentions a limit) is not a quota event and never switches a bot.
@@ -271,12 +272,18 @@ impl Target {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Preference {
+    Continue,
+    Wait,
+}
+
 /// `bot_state` `quota_fallback:<bot>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Fallback {
     /// The bot's saved template and model.
     pub(crate) from: Target,
-    /// Where it works now; `None` while every fallback is out of quota too and the bot waits.
+    /// Where it works now. None while the bot waits by choice or has no available fallback.
     pub(crate) to: Option<Target>,
     /// Whose quota ran out.
     pub(crate) provider: String,
@@ -301,6 +308,11 @@ pub(crate) struct Fallback {
     /// The person was told the bot can't work.
     #[serde(default)]
     pub(crate) stop_noticed: bool,
+    /// Journal reply for the current fallback target.
+    #[serde(default)]
+    pub(super) card_reply: Option<i64>,
+    #[serde(default)]
+    pub(super) preference: Option<Preference>,
 }
 
 fn key(bot: &str) -> String {
@@ -327,7 +339,7 @@ pub(crate) fn active(db: &Connection, bot: &str) -> Option<Fallback> {
     load(db, bot).ok().flatten().filter(|record| record.back_ms.is_none() && record.to.is_some())
 }
 
-/// The bot waits: its provider and every fallback are out of quota.
+/// The bot waits for primary quota by choice or because no fallback is available.
 pub(crate) fn held(db: &Connection, bot: &str) -> bool {
     load(db, bot).ok().flatten().is_some_and(|record| record.back_ms.is_none() && record.to.is_none())
 }
@@ -424,6 +436,40 @@ pub(crate) fn is_out(out: &[(String, i64)], template: &str) -> bool {
     quota_scope(template).is_some_and(|name| out.iter().any(|(out, _)| out == name))
 }
 
+fn choose_target(
+    ctx: &Ctx<'_>, record: &Fallback, event: &QuotaEvent, out: &[(String, i64)],
+) -> rusqlite::Result<Option<Target>> {
+    // The failed launch may have used a fleet default, or itself been a fallback.
+    let current = record.to.as_ref().unwrap_or(&record.from);
+    let agent = program(&event.provider).or_else(|| ModelAgent::from_tag(&event.provider.to_ascii_lowercase()));
+    let available = |template: &str, model: &str| -> rusqlite::Result<bool> {
+        if quota_scope(template) == Some(&record.provider) || is_out(out, template)
+            || crate::runtimes::retired_name(template)
+        {
+            return Ok(false);
+        }
+        Ok(crate::ai_accounts::model_agent(template) != Some(ModelAgent::Antigravity)
+            || !crate::ai_quota::group_exhausted(ctx.db, template, model, ctx.now)?)
+    };
+    if let Some(agent) = agent {
+        for template in crate::ai_accounts::fallback_accounts(ctx.db, agent)? {
+            if available(&template, &current.model)? {
+                return Ok(Some(Target { template, model: current.model.clone() }));
+            }
+        }
+    }
+    for model in &ctx.set.fallback_models {
+        if !available(&model.template, &model.model)? { continue; }
+        if let Some(agent) = crate::ai_accounts::model_agent(&model.template)
+            && !crate::ai_accounts::fallback_accounts(ctx.db, agent)?.contains(&model.template)
+        {
+            continue;
+        }
+        return Ok(Some(Target { template: model.template.clone(), model: model.model.clone() }));
+    }
+    Ok(None)
+}
+
 /// What `on_quota` did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Decision {
@@ -471,6 +517,10 @@ fn decide(
         return Ok((Decision::LeftAlone, true));
     }
     let live = record.as_ref().filter(|record| record.back_ms.is_none());
+    if live.is_some_and(|r| r.preference == Some(Preference::Wait)) {
+        mark_out(ctx.db, &event.provider, event.until_ms, now, event.stated)?;
+        return Ok((Decision::Held, true));
+    }
     let fallback_ran_out = live
         .and_then(|record| record.to.as_ref())
         .is_some_and(|to| quota_scope(&to.template) == Some(event.provider.as_str()));
@@ -501,6 +551,8 @@ fn decide(
                 strikes: back.strikes + 1,
                 back_ms: None,
                 stop_noticed: false,
+                card_reply: None,
+                preference: None,
                 failed_task: None,
                 to: None,
                 ..back.clone()
@@ -522,18 +574,13 @@ fn decide(
                 carry: false,
                 failed_task: None,
                 stop_noticed: false,
+                card_reply: None,
+                preference: None,
             }
         }
     };
     let out = out_of_quota(ctx.db, now)?;
-    let target = ctx
-        .set
-        .fallback_models
-        .iter()
-        .map(|model| Target { template: model.template.clone(), model: model.model.clone() })
-        // Gemini CLI is retired: a list saved before that never sends a bot there.
-        .filter(|target| !crate::runtimes::retired_name(&target.template))
-        .find(|target| quota_scope(&target.template) != Some(next.provider.as_str()) && !is_out(&out, &target.template));
+    let target = choose_target(ctx, &next, event, &out)?;
     let failed = requeue_failed(ctx, bot, launch)?;
     if failed.is_some() {
         next.failed_task = failed;
@@ -541,6 +588,7 @@ fn decide(
     let name = notes::line(&bot.name);
     let Some(target) = target else {
         let was_noticed = next.stop_noticed && next.to.is_none();
+        withdraw_card(ctx, bot, &next, "No fallback is available.")?;
         next.to = None;
         let decision = if was_noticed { Decision::Held } else { Decision::Stopped };
         if !was_noticed {
@@ -566,19 +614,108 @@ fn decide(
         store(ctx.db, &bot.id, &next)?;
         return Ok((decision, true));
     };
+    if next.to.as_ref() != Some(&target) {
+        withdraw_card(ctx, bot, &next, "The fallback changed.")?;
+        next.card_reply = None;
+        next.preference = None;
+    }
     next.to = Some(target.clone());
     next.switched_ms = now;
     next.carry = true;
     next.stop_noticed = false;
+    if next.card_reply.is_none() && let Some(key) = launch {
+        next.card_reply = post_card(ctx, bot, key, &next, &target)?;
+    }
     store(ctx.db, &bot.id, &next)?;
+    let label = if crate::ai_accounts::managed_id(&target.template).is_some() {
+        account_label(ctx.db, &target.template)?
+    } else {
+        target.label()
+    };
     let line = format!(
-        "{name} is on {} until {}'s quota resets ({}).",
-        target.label(),
-        next.provider,
+        "{name} is on {label} until {}'s quota resets ({}).",
+        account_label(ctx.db, &next.provider)?,
         notes::clock(next.until_ms, ctx.zone)
     );
     notice(ctx, &bot.id, &line)?;
     Ok((Decision::Switched(target), true))
+}
+
+const CONTINUE: &str = "Continue on fallback";
+const WAIT: &str = "Wait for reset and switch back";
+
+fn account_label(db: &Connection, scope: &str) -> rusqlite::Result<String> {
+    let Some(id) = crate::ai_accounts::managed_id(scope) else { return Ok(scope.to_owned()) };
+    let label: Option<String> = db.query_row(
+        "SELECT label FROM ai_accounts WHERE template_name=?1", [scope], |r| r.get(0),
+    ).optional()?;
+    let label = one_line(label.as_deref().unwrap_or(id)).replace(['`', '“', '”'], "");
+    Ok(format!("{} ({label})", provider(scope).unwrap_or("Account")))
+}
+
+fn post_card(
+    ctx: &Ctx<'_>, bot: &Bot, key: &str, record: &Fallback, target: &Target,
+) -> rusqlite::Result<Option<i64>> {
+    let primary = account_label(ctx.db, &record.provider)?;
+    let fallback = account_label(ctx.db, quota_scope(&target.template).unwrap_or(&target.template))?;
+    let reset = notes::clock(record.until_ms, ctx.zone);
+    let text = format!(
+        "Switched to {fallback}.\n\n```choices\n{primary} is out of quota until {reset}. Keep working on {fallback}?\n- {CONTINUE}\n- {WAIT}\nrecommended: {CONTINUE}\n```"
+    );
+    let reply: Option<i64> = ctx.db.query_row(
+        "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,detail,at_ms)
+         SELECT launch_key,core_id,address,created_ms,agent,'reply','received',?2,'quota_choice',?3
+         FROM journal WHERE launch_key=?1 RETURNING id",
+        params![key, text, ctx.now], |r| r.get(0),
+    ).optional()?;
+    if let Some(reply) = reply {
+        super::card_life::record(ctx, bot, key, reply, &text)?;
+        rules::entry(ctx, &bot.id, "said", &text, rules::About {
+            code: Some("quota_choice"), journal: Some(reply), ..Default::default()
+        }, true, false)?;
+    }
+    Ok(reply)
+}
+
+fn withdraw_card(ctx: &Ctx<'_>, bot: &Bot, record: &Fallback, why: &str) -> rusqlite::Result<()> {
+    if let Some(reply) = record.card_reply {
+        super::card_life::close_choice(ctx.db, ctx.now, &bot.id, reply, "withdrawn", Some(why))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn is_choice(text: &str) -> bool {
+    matches!(text.split_once("”\n").map_or(text, |(_, body)| body).trim(), WAIT | CONTINUE)
+}
+
+/// Consume only an exact option for this bot's current system card. Ordinary messages,
+/// including unquoted text identical to a button, retain normal delivery priority.
+pub(crate) fn answer(
+    db: &Connection, now: i64, bot: &str, text: &str, reply_to: Option<i64>,
+) -> rusqlite::Result<bool> {
+    let body = text.split_once("”\n").map_or(text, |(_, body)| body).trim();
+    if !matches!(body, WAIT | CONTINUE) { return Ok(false); }
+    let Some(mut record) = load(db, bot)?.filter(|r| r.back_ms.is_none() && r.to.is_some()) else { return Ok(false) };
+    let Some(reply) = record.card_reply else { return Ok(false) };
+    let question: Option<String> = db.query_row(
+        "SELECT question FROM bot_cards WHERE reply=?1 AND bot=?2 AND kind='choice' AND state='open'",
+        params![reply, bot], |r| r.get(0),
+    ).optional()?;
+    let Some(question) = question else { return Ok(false) };
+    let matches = match reply_to {
+        Some(id) => id == reply && text.trim() == body,
+        None => super::card_life::clicked(text, &question),
+    };
+    if !matches { return Ok(false); }
+    if !super::card_life::close_choice(db, now, bot, reply, "answered", None)? { return Ok(false); }
+    if body == WAIT {
+        record.preference = Some(Preference::Wait);
+        record.to = None;
+    } else {
+        record.preference = Some(Preference::Continue);
+    }
+    store(db, bot, &record)?;
+    Ok(true)
 }
 
 fn listed(names: &[&str]) -> String {
@@ -628,7 +765,7 @@ pub(super) fn requeue_outbox_task(
     let Some(task): Option<i64> = ctx.db.query_row(
         "SELECT max(t.id) FROM journal l JOIN journal t
            ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
-         WHERE l.launch_key=?1 AND t.kind='task' AND t.state!='not_sent' AND t.text!='' AND t.id>?2
+         WHERE l.launch_key=?1 AND t.kind='task' AND t.state!='not_sent' AND t.detail IS NOT 'quota_choice' AND t.text!='' AND t.id>?2
            AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=t.id AND p.state!='delivered')",
         params![launch, floor],
         |row| row.get(0),
@@ -637,7 +774,7 @@ pub(super) fn requeue_outbox_task(
     };
     // A task the agent answered did not fail: it is not typed again.
     let answered: bool = ctx.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM journal WHERE kind='reply' AND reply_for=?1 AND id>?2)",
+        "SELECT EXISTS(SELECT 1 FROM journal WHERE kind='reply' AND detail IS NOT 'quota_choice' AND reply_for=?1 AND id>?2)",
         params![launch, task],
         |row| row.get(0),
     )?;
@@ -712,7 +849,7 @@ pub(crate) fn carry_over(db: &Connection, bot: &Bot, limit_bytes: usize) -> Stri
     let rows: Vec<(String, String)> = db
         .prepare(
             "SELECT kind,text FROM journal WHERE agent=?1 AND id!=?2 AND text!=''
-               AND ((kind='task' AND state='sent') OR kind='reply')
+               AND detail IS NOT 'quota_choice' AND ((kind='task' AND state='sent') OR kind='reply')
              ORDER BY id DESC LIMIT 200",
         )
         .and_then(|mut rows| {
@@ -780,8 +917,8 @@ pub(crate) fn carried(db: &Connection, bot: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Bots whose wait is over and that are idle (nothing waiting or being typed, no turn in the last 10
-/// minutes) go back to their own model: the record is closed, and their next new agent reads the carry-over.
+/// Once the wait is over and the bot is idle, close the record so its next agent uses the saved model
+/// and reads the carry-over. A queued person message can wait for that agent.
 /// A provider still out of quota (a later reading) moves `until` instead. Gives the bots that went back.
 pub(crate) fn due_back(ctx: &Ctx<'_>, working: &[String]) -> rusqlite::Result<Vec<String>> {
     let now = ctx.now;
@@ -813,15 +950,22 @@ pub(crate) fn due_back(ctx: &Ctx<'_>, working: &[String]) -> rusqlite::Result<Ve
             store(ctx.db, &bot_id, &record)?;
             continue;
         }
+        withdraw_card(ctx, &bot, &record, "The primary quota window has reset.")?;
         let waiting = record.to.is_none();
-        // Busy: its agent works or waits at a prompt, something waits to be typed, it had a turn in the last 10
-        // minutes, or a task typed in the last two hours has no reply yet (a long turn).
+        // A durable message waiting for primary blocks the outbox. Neither queued item is an
+        // active turn, even if the message just arrived. Never interrupt a claimed delivery.
         let busy: bool = working.contains(&bot.id) || ctx.db.query_row(
-            "SELECT (?3 AND EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?1 AND state IN ('pending','typing')))
-                 OR EXISTS(SELECT 1 FROM journal WHERE agent=?2 AND kind IN ('task','reply') AND at_ms>?4)
+            "SELECT EXISTS(SELECT 1 FROM person_pending WHERE bot=?1 AND state='delivering')
+                 OR EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?1 AND state='typing')
+                 OR (?3 AND EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?1 AND state='pending')
+                     AND NOT EXISTS(SELECT 1 FROM person_pending WHERE bot=?1 AND state='pending' AND bot_message=1))
+                 OR EXISTS(SELECT 1 FROM journal j WHERE j.agent=?2 AND j.kind IN ('task','reply')
+                     AND j.detail IS NOT 'quota_choice' AND j.at_ms>?4
+                     AND NOT EXISTS(SELECT 1 FROM person_pending p WHERE p.task=j.id AND p.bot=?1
+                         AND p.state='pending' AND p.bot_message=1))
                  OR EXISTS(SELECT 1 FROM bot_outbox o JOIN journal t ON t.id=o.task
                     WHERE o.bot=?1 AND o.state='typed' AND o.typed_ms>?5
-                      AND NOT EXISTS(SELECT 1 FROM journal r WHERE r.kind='reply' AND r.agent=t.agent AND r.id>t.id))",
+                      AND NOT EXISTS(SELECT 1 FROM journal r WHERE r.kind='reply' AND r.detail IS NOT 'quota_choice' AND r.agent=t.agent AND r.id>t.id))",
             params![bot.id, bot.agent_name, !waiting, now - IDLE_MS, now - LONG_TURN_MS],
             |row| row.get(0),
         )?;
@@ -1045,6 +1189,228 @@ mod tests {
         }
     }
 
+    impl Fixture {
+        fn account(&self, program: &str, id: &str, credential: Option<&str>) -> String {
+            let home = self._scratch.path().join(id);
+            if let Some(file) = credential {
+                let path = home.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "{}").unwrap();
+            }
+            let prefix = if program == "antigravity" { "agy" } else { program };
+            let template = format!("swarmhub-{prefix}-{id}");
+            self.db().execute("INSERT INTO ai_accounts(id,program,label,template_name,cred_dir,created_ms)
+                VALUES(?1,?2,?3,?4,?5,1)", params![id, program, format!("Work {id}"), template, home.to_str()]).unwrap();
+            template
+        }
+
+        fn cards(&self) -> Vec<serde_json::Value> {
+            super::super::card_life::feed(&self.db(), NOW).unwrap()
+        }
+    }
+
+    #[test]
+    fn managed_sibling_before_fleet_preserves_model_and_skips_failed_accounts() {
+        for (program, file) in [
+            ("codex", "auth.json"), ("claude", ".credentials.json"),
+            ("gemini", ".gemini/oauth_creds.json"), ("opencode", "opencode/auth.json"),
+            ("antigravity", ".gemini/antigravity-cli/antigravity-oauth-token"),
+        ] {
+            let mut f = Fixture::new();
+            f.set.fallback_models = vec![FallbackModel { template: "swarmhub-claude".into(), model: "haiku".into() }];
+            let primary = f.account(program, "111111111111", Some(file));
+            f.account(program, "222222222222", None);
+            let spare = f.account(program, "333333333333", Some(file));
+            let db = f.db();
+            db.execute("UPDATE bots SET template=?1,model='original' WHERE id=?2", params![primary, f.bot().id]).unwrap();
+            assert_eq!(f.quota(NOW, &primary), Decision::Switched(Target { template: spare.clone(), model: "original".into() }));
+            assert_eq!(f.cards().len(), 1);
+            let key = testing::session(&f.history, "Gem", "t9");
+            assert_eq!(f.quota_with(NOW + SWITCH_GAP_MS, &spare, &key),
+                Decision::Switched(Target { template: "swarmhub-claude".into(), model: "haiku".into() }));
+            let cards = f.cards();
+            assert_eq!(cards.len(), 2);
+            let old = cards.iter().find(|c| c["state"] == "withdrawn").unwrap();
+            assert!(old["question"].as_str().unwrap().contains("Work 333333333333"));
+            let current = cards.iter().find(|c| c["state"] == "open").unwrap();
+            assert!(current["question"].as_str().unwrap().contains("Keep working on Claude?"));
+            assert_eq!(f.bot().template, primary);
+        }
+    }
+
+    #[test]
+    fn antigravity_group_exhaustion_only_skips_the_matching_model() {
+        let f = Fixture::new();
+        let spare = f.account("antigravity", "123456abcdef", Some(".gemini/antigravity-cli/antigravity-oauth-token"));
+        let db = f.db();
+        db.execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES('core','group',?1)",
+            [serde_json::json!({"template":spare,"provider":"Antigravity Gemini","updated_ms":NOW,
+                "primary":{"used_percent":100,"resets_at":NOW/1000+3600}}).to_string()]).unwrap();
+        assert!(!crate::ai_quota::group_exhausted(&db, &spare, "claude-opus", NOW).unwrap());
+        assert_eq!(f.quota(NOW, "swarmhub-antigravity"),
+            Decision::Switched(Target { template: "swarmhub-codex".into(), model: "gpt-6.2-sol".into() }));
+    }
+
+    #[test]
+    fn full_codex_sibling_and_missing_managed_fallback_are_skipped() {
+        let mut f = Fixture::new();
+        let spare = f.account("codex", "111111111111", Some("auth.json"));
+        crate::ai_quota::save_codex_for_template(f.history.file(), "core", &serde_json::json!({
+            "accountId":"A","rateLimits":{"primary":{"usedPercent":100,"resetsAt":NOW/1000+3600}}
+        }), Some(&spare)).unwrap();
+        f.set.fallback_models = vec![
+            FallbackModel { template: "swarmhub-claude-999999999999".into(), model: "haiku".into() },
+            FallbackModel { template: "swarmhub-antigravity".into(), model: "gemini".into() },
+        ];
+        f.db().execute("UPDATE bots SET template='swarmhub-codex' WHERE id=?1", [f.bot().id]).unwrap();
+        assert_eq!(f.quota(NOW, "swarmhub-codex"),
+            Decision::Switched(Target { template: "swarmhub-antigravity".into(), model: "gemini".into() }));
+    }
+
+    #[test]
+    fn quota_card_is_one_chat_reply_and_withdrawn_even_if_still_busy() {
+        let f = Fixture::new();
+        let bot = f.bot();
+        f.reply("The previous task is complete.");
+        f.quota(NOW, &bot.template);
+        assert_eq!(f.quota(NOW+1, &bot.template), Decision::Held);
+        let cards = f.cards();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["state"], "open");
+        let text: String = f.db().query_row(
+            "SELECT j.text FROM bot_history h JOIN journal j ON j.id=h.journal
+             WHERE h.kind='said' AND h.bot=?1 AND j.id=?2 AND h.text=j.text",
+            params![bot.id, cards[0]["journal"].as_i64()], |r| r.get(0)).unwrap();
+        assert!(text.contains("Codex") && text.contains("Antigravity"));
+        assert_eq!(super::super::card_defaults::asked(&text)[0].recommended.as_deref(), Some(CONTINUE));
+        assert!(!carry_over(&f.db(), &bot, CARRY_LIMIT).contains("recommended:"));
+        let reset = NOW + DEFAULT_MS;
+        assert!(f.at(reset, |ctx| due_back(ctx, std::slice::from_ref(&bot.id))).is_empty());
+        assert_eq!(f.cards()[0]["state"], "withdrawn");
+        assert_eq!(f.back(reset+1), [bot.id]);
+        assert_eq!(f.cards()[0]["state"], "withdrawn");
+    }
+
+    #[test]
+    fn changing_fallback_replaces_the_card_and_rejects_the_old_choice() {
+        let mut f = Fixture::new();
+        f.set.fallback_models.push(FallbackModel { template: "swarmhub-claude".into(), model: "sonnet".into() });
+        let bot = f.bot();
+        f.quota(NOW, &bot.template);
+        let first = &f.cards()[0];
+        let old = first["journal"].as_i64().unwrap();
+        let question = first["question"].as_str().unwrap();
+        assert!(question.contains("Codex"));
+
+        let launch = testing::session(&f.history, "Gem", "t8");
+        let at = NOW + SWITCH_GAP_MS;
+        f.quota_with(at, "swarmhub-codex", &launch);
+        let cards = f.cards();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards.iter().find(|c| c["journal"] == old).unwrap()["state"], "withdrawn");
+        let second = cards.iter().find(|c| c["state"] == "open").unwrap();
+        assert!(second["question"].as_str().unwrap().contains("Claude"));
+        let db = f.db();
+        assert!(!answer(&db, at, &bot.id, CONTINUE, Some(old)).unwrap());
+        let stale = format!("In reply to “Gem: {question}”\n{CONTINUE}");
+        assert!(!answer(&db, at, &bot.id, &stale, None).unwrap());
+        assert!(answer(&db, at, &bot.id, CONTINUE, second["journal"].as_i64()).unwrap());
+    }
+
+    #[test]
+    fn legacy_quota_scan_ignores_other_reply_targets_and_attachments() {
+        let f = Fixture::new();
+        let bot = f.bot();
+        f.reply("Another reply");
+        let db = f.db();
+        let other: i64 = db.query_row("SELECT id FROM journal WHERE kind='reply'", [], |r| r.get(0)).unwrap();
+        f.quota(NOW, &bot.template);
+        let question = f.cards()[0]["question"].as_str().unwrap().to_owned();
+        let text = format!("In reply to “Gem: {question}”\n{WAIT}");
+        for reply in [Some(other), None] {
+            db.execute("INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,in_reply_to)
+                SELECT core_id,address,created_ms,agent,'task','sent',?2,?3,?4 FROM journal WHERE launch_key=?1",
+                params![f.key, text, NOW+1, reply]).unwrap();
+            if reply.is_none() {
+                db.execute("INSERT INTO direct_task_files(task_id,name,data) VALUES(?1,'note.txt',X'41')",
+                    [db.last_insert_rowid()]).unwrap();
+            }
+        }
+        assert_eq!(f.at(NOW+2, super::super::card_life::evaluate), 0);
+        assert_eq!(f.cards()[0]["state"], "open");
+        assert_eq!(active(&db, &bot.id).unwrap().preference, None);
+    }
+
+    #[test]
+    fn quoted_wait_is_scoped_to_one_window_and_never_relaunches_on_another_error() {
+        let f = Fixture::new();
+        let bot = f.bot();
+        f.quota(NOW, &bot.template);
+        let question = f.cards()[0]["question"].as_str().unwrap().to_owned();
+        let db = f.db();
+        assert!(!answer(&db, NOW, &bot.id, WAIT, None).unwrap());
+        assert!(!answer(&db, NOW, &bot.id, WAIT, Some(-1)).unwrap());
+        let key = testing::session(&f.history, "Gem", "t9");
+        db.execute("INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+            SELECT core_id,address,created_ms,agent,'task','sent',?2,?3 FROM journal WHERE launch_key=?1",
+            params![key, format!("Standing instructions for this whole conversation:\nBe brief.\n\nMy first message:\nIn reply to “Gem: {question}”\n{WAIT}"), NOW+1]).unwrap();
+        assert_eq!(f.at(NOW+2, super::super::card_life::evaluate), 1);
+        assert!(held(&db, &bot.id));
+        assert_eq!(f.cards()[0]["state"], "answered");
+        assert_eq!(f.quota_with(NOW + SWITCH_GAP_MS, "swarmhub-codex", &key), Decision::Held);
+        assert!(held(&db, &bot.id));
+        assert_eq!(f.back(NOW+DEFAULT_MS), [bot.id.clone()]);
+        assert!(f.bot().fallback);
+        assert!(!held(&db, &bot.id));
+    }
+
+    #[test]
+    fn primary_recovery_unblocks_person_ahead_of_pending_outbox_without_interrupting_delivery() {
+        let f = Fixture::new();
+        let bot = f.bot();
+        let row = f.typed("Retry this later", NOW-1000);
+        f.quota(NOW, &bot.template);
+        let task = crate::bot_messages::admit(&f.history, &bot.id, serde_json::from_value(
+            serde_json::json!({"client_message_id":"first","text":"Person first"})
+        ).unwrap(), &[]).unwrap();
+        let db = f.db();
+        let reset = NOW + DEFAULT_MS;
+        db.execute("UPDATE person_pending SET state='delivering' WHERE task=?1", [task]).unwrap();
+        assert!(f.back(reset).is_empty(), "person delivery is in progress");
+        db.execute("UPDATE person_pending SET state='pending' WHERE task=?1", [task]).unwrap();
+        db.execute("UPDATE bot_outbox SET state='typing' WHERE id=?1", [row]).unwrap();
+        assert!(f.back(reset + 1).is_empty(), "outbox delivery is in progress");
+        db.execute("UPDATE bot_outbox SET state='pending' WHERE id=?1", [row]).unwrap();
+        db.execute("UPDATE journal SET at_ms=?1 WHERE id=?2", params![reset + 1, task]).unwrap();
+        assert_eq!(f.back(reset + 2), [bot.id]);
+        assert_eq!(crate::History::pending_person_messages(&db).unwrap()[0].task, task);
+        assert!(db.query_row("SELECT state='pending' FROM bot_outbox WHERE id=?1", [row], |r| r.get::<_, bool>(0)).unwrap());
+    }
+
+    #[test]
+    fn direct_choice_receipt_is_idempotent_and_preserves_pending_person_message() {
+        for option in [WAIT, CONTINUE] {
+            let f = Fixture::new();
+            let bot = f.bot();
+            f.quota(NOW, &bot.template);
+            let reply = f.cards()[0]["journal"].as_i64().unwrap();
+            let submit = |body| crate::bot_messages::admit(&f.history, &bot.id,
+                serde_json::from_value(body).unwrap(), &[]).unwrap();
+            let first = submit(serde_json::json!({"client_message_id":"first","text":"Keep this queued"}));
+            let click = serde_json::json!({"client_message_id":"click","text":option,
+                "reply_to":{"core":"core","id":reply}});
+            let task = submit(click.clone());
+            assert_eq!(submit(click), task);
+            assert_eq!(f.cards()[0]["state"], "answered");
+            assert_eq!(held(&f.db(), &bot.id), option == WAIT);
+            assert_eq!(active(&f.db(), &bot.id).is_some(), option == CONTINUE);
+            let queue = crate::History::pending_person_messages(&f.db()).unwrap();
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].task, first);
+            assert!(f.bot().fallback);
+        }
+    }
+
     #[test]
     fn a_quota_error_relaunches_on_the_fallback_with_carry_over_and_redelivers_the_failed_task() {
         let f = Fixture::new();
@@ -1190,6 +1556,7 @@ mod tests {
     #[test]
     fn a_bot_with_fallback_off_is_left_alone() {
         let f = Fixture::new();
+        f.account("antigravity", "123456abcdef", Some(".gemini/antigravity-cli/antigravity-oauth-token"));
         let db = f.db();
         let registration = super::super::Registration { id: f.bot().id, fallback: Some(false), ..Default::default() };
         super::super::register(&db, &registration, 2_000).unwrap().unwrap();
@@ -1198,6 +1565,7 @@ mod tests {
         assert_eq!(f.quota(NOW, "swarmhub-antigravity"), Decision::LeftAlone);
         assert_eq!(load(&db, &f.bot().id).unwrap(), None);
         assert!(f.notices().is_empty());
+        assert!(f.cards().is_empty());
         let state: String = db.query_row("SELECT state FROM bot_outbox WHERE id=?1", [row], |r| r.get(0)).unwrap();
         assert_eq!(state, "typed");
         assert_eq!(out_of_quota(&db, NOW).unwrap(), [("Antigravity".to_owned(), NOW + 60 * MINUTE_MS)], "others still skip it");

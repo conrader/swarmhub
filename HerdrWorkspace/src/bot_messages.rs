@@ -298,6 +298,17 @@ fn commit(
                                    bot_message,client_id,requested_template,requested_model)
          VALUES(?1,?2,'',0,?3,?4,?5,?9,1,?6,?7,?8)",
         params![bot.id,expected_core,task,prompt,at,key,body.requested_template,body.requested_model,preempt_after]).map_err(StoreError::from)?;
+    if files.is_empty() && bots::quota_fallback::answer(
+        &tx, at, &bot.id, &body.text, quote.as_ref().map(|(_, q)| q.id),
+    ).map_err(StoreError::from)? {
+        tx.execute("UPDATE journal SET state='sent',detail='quota_choice' WHERE id=?1", [task])
+            .map_err(StoreError::from)?;
+        tx.execute("UPDATE person_pending SET state='delivered',finished_ms=?2,prompt='' WHERE task=?1",
+            params![task, at]).map_err(StoreError::from)?;
+        tx.commit().map_err(StoreError::from)?;
+        bots::desk::kick();
+        return Ok(task);
+    }
     let status = crate::fast_desk::TaskStatus::begin(&tx, &bot.id, task, earlier, false)
         .map_err(StoreError::from)?;
     tx.commit().map_err(StoreError::from)?;

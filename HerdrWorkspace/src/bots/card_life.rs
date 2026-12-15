@@ -359,20 +359,37 @@ fn isolated(ctx: &Ctx<'_>, savepoint: &str, what: &str, work: impl FnOnce() -> r
 
 /// Closes card `id` as `state`, once, and settles or drops its default if that still waits.
 fn close(ctx: &Ctx<'_>, id: i64, state: &str, note: Option<&str>) -> rusqlite::Result<bool> {
-    let changed = ctx.db.execute(
+    close_at(ctx.db, ctx.now, id, state, note)
+}
+
+pub(super) fn close_choice(
+    db: &rusqlite::Connection, now: i64, bot: &str, reply: i64, state: &str, note: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let id = db.query_row(
+        "SELECT id FROM bot_cards WHERE bot=?1 AND reply=?2 AND kind='choice' AND state='open'",
+        params![bot, reply], |r| r.get::<_, i64>(0),
+    ).optional()?;
+    match id {
+        Some(id) => close_at(db, now, id, state, note),
+        None => Ok(false),
+    }
+}
+
+fn close_at(db: &rusqlite::Connection, now: i64, id: i64, state: &str, note: Option<&str>) -> rusqlite::Result<bool> {
+    let changed = db.execute(
         "UPDATE bot_cards SET state=?2,note=?3,closed_ms=?4 WHERE id=?1 AND state='open'",
-        params![id, state, note, ctx.now],
+        params![id, state, note, now],
     )?;
     if changed == 1 {
         let default_state = if matches!(state, "answered" | "answered_in_chat") { "answered" } else { "superseded" };
-        ctx.db.execute(
+        db.execute(
             "UPDATE bot_card_defaults SET state=?2,settled_ms=?3
              WHERE state='waiting' AND (reply,card)=(SELECT reply,card FROM bot_cards WHERE id=?1 AND kind='choice')",
-            params![id, default_state, ctx.now],
+            params![id, default_state, now],
         )?;
         // A default already queued is not typed any more (it then settles as expired and shows nothing).
         // When the card closed because its own default already sent, no row is waiting or queued.
-        ctx.db.execute(
+        db.execute(
             "UPDATE bot_outbox SET state='dropped' WHERE state='pending' AND id IN (
                SELECT outbox FROM bot_card_defaults WHERE state='queued'
                  AND (reply,card)=(SELECT reply,card FROM bot_cards WHERE id=?1 AND kind='choice'))",
@@ -553,6 +570,27 @@ pub(crate) fn evaluate(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         .collect::<Result<_, _>>()?;
     let mut closed = 0;
     for (id, bot_id, launch, reply, card, kind, question, options, posted_ms, kept) in open {
+        // System quota choices stay actionable across relaunches and unrelated person messages.
+        if options.as_deref().is_some_and(|o| o.lines().any(super::quota_fallback::is_choice))
+            && super::quota_fallback::active(ctx.db, &bot_id).is_some_and(|r| r.card_reply == Some(reply))
+            && let Some(bot) = super::one(ctx.db, &bot_id)?
+        {
+            // Only legacy text quotes need scanning. Structured replies were checked at
+            // admission against their exact reply ID and must never fall back to text matching.
+            let mut tasks = ctx.db.prepare_cached(CARD_TASKS)?;
+            let mut rows = tasks.query(params![bot.agent_name, reply])?;
+            while let Some(row) = rows.next()? {
+                if !row.get::<_, bool>(2)? { continue; }
+                let text: String = row.get(1)?;
+                let message = text.rsplit_once("\n\nMy first message:\n").map_or(text.as_str(), |(_, body)| body);
+                let message = message.rsplit_once("\n\nCurrent user message:\n").map_or(message, |(_, body)| body);
+                if super::quota_fallback::answer(ctx.db, ctx.now, &bot_id, message, None)? {
+                    closed += 1;
+                    break;
+                }
+            }
+            continue;
+        }
         let state = verdict(ctx, &bot_id, &launch, reply, card, &kind, &question, options.as_deref(), posted_ms, kept)?;
         if let Some(state) = state
             && close(ctx, id, state, None)?
@@ -566,7 +604,9 @@ pub(crate) fn evaluate(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
 // Check only this bot's launches and their session rows. IN also deduplicates
 // the launch task when it is a member of its own session.
 const CARD_TASKS: &str =
-    "SELECT t.id,t.text FROM journal t
+    "SELECT t.id,t.text,t.state='sent' AND t.detail IS NOT 'quota_choice' AND t.task_origin IS NOT 'system'
+            AND t.in_reply_to IS NULL AND NOT EXISTS(SELECT 1 FROM direct_task_files f WHERE f.task_id=t.id)
+     FROM journal t
      WHERE t.id IN (
        SELECT id FROM journal WHERE launch_key IS NOT NULL AND agent=?1 AND id>?2
        UNION ALL
@@ -618,7 +658,7 @@ fn verdict(
         // The bot's next reply after the card's, if any.
         let next: Option<i64> = ctx.db.query_row(
             "SELECT min(r.id) FROM journal r JOIN journal l ON l.launch_key=r.reply_for
-              WHERE l.agent=?1 AND r.kind='reply' AND r.id>?2",
+              WHERE l.agent=?1 AND r.kind='reply' AND r.detail IS NOT 'quota_choice' AND r.id>?2",
             params![bot.agent_name, reply],
             |row| row.get(0),
         )?;
