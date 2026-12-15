@@ -259,6 +259,10 @@ import Testing
                                              description: "Test request", needsValue: needsValue, canAllowPermanently: true)
             try await withAccessibleBlock(HerdrVaultRequestSheet(server: fixture.server, request: request, done: {}), fixture: fixture) { host in
                 #expect(try await mountedText(host).contains(needsValue ? "Save and allow once" : "Allow once"))
+                let options = try await mountedText(host)
+                #expect(options.contains("One command within 5 minutes"))
+                #expect(options.contains("Deny"))
+                #expect(options.contains("sends the bot a notice"))
                 try await press("Allow up to 10 commands in 30 minutes", in: host)
                 #expect(try await mountedText(host).contains(needsValue ? "Save and allow repeated use" : "Allow repeated use"))
                 try await press("Allow permanently for this bot", in: host)

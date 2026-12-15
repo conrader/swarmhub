@@ -1773,6 +1773,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-person-effects.sql"),
         include_str!("migrate-vault-grants.sql"),
         include_str!("migrate-bot-todo-nudges.sql"),
+        include_str!("migrate-vault-wakes.sql"),
     ]
 }
 

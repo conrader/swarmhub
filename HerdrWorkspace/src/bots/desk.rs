@@ -1343,6 +1343,7 @@ pub(super) struct Merged {
 /// a wake that carries trigger events: its text grows while it waits, so it is only ever typed on its own.
 const MERGES: &str = "o.cause IN ('outcome','note') AND o.message IS NULL AND o.work IS NULL AND o.goal IS NULL
     AND o.mission IS NULL AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)
+    AND NOT EXISTS (SELECT 1 FROM vault_wakes WHERE outbox=o.id)
     AND NOT EXISTS (SELECT 1 FROM trigger_event_batches WHERE batch=o.id)";
 /// Between the sections of a merged task.
 const SECTION: &str = "\n\n---\n\n";
@@ -1655,6 +1656,7 @@ fn drain_background(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
 pub(super) const UNCERTAIN_QUARANTINE_MS: i64 = 25_000;
 
 /// Priority lane for outbox row `alias` (always behind human `person_pending` messages):
+/// 0) Vault decisions (temporary grants start expiring at approval)
 /// 1) reply / ask-handoff outcome (`cause='outcome' AND message IS NOT NULL`)
 /// 2) ask (`cause='message'` for `bot_messages.kind='ask'`)
 /// 3) handoff (`cause='message'` for `bot_messages.kind='handoff'`)
@@ -1665,6 +1667,7 @@ pub(super) const UNCERTAIN_QUARANTINE_MS: i64 = 25_000;
 pub(super) fn lane_sql(alias: &str) -> String {
     format!(
         "CASE \
+            WHEN {alias}.cause='outcome' AND EXISTS (SELECT 1 FROM vault_wakes v WHERE v.outbox={alias}.id) THEN 0 \
             WHEN {alias}.cause='outcome' AND {alias}.message IS NOT NULL THEN 1 \
             WHEN {alias}.cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id={alias}.message AND m.kind='ask') THEN 2 \
             WHEN {alias}.cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id={alias}.message AND m.kind='handoff') THEN 3 \
@@ -4721,6 +4724,23 @@ mod tests {
         assert!(!ids.contains(&ask_2_outbox));
         assert!(!ids.contains(&bg_2));
         assert!(!ids.contains(&note_outbox));
+    }
+
+    #[test]
+    fn vault_decision_has_its_own_turn_ahead_of_older_outcomes() {
+        let (_scratch, history) = testing::journal(&["Research"]);
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO bot_outbox(bot,cause,text,created_ms,give_up_ms) VALUES
+             ('research-id','outcome','older',1,9999),
+             ('research-id','outcome','decision',2,9999);
+             INSERT INTO vault_wakes(outbox) VALUES(last_insert_rowid());
+             INSERT INTO bot_outbox(bot,cause,text,created_ms,give_up_ms)
+             VALUES('research-id','outcome','later',3,9999);",
+        ).unwrap();
+        let ready = ready_outbox_at(&db, 4);
+        assert_eq!(ready.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["decision", "older"]);
+        assert!(ready.iter().all(|w| w.merged.is_empty()));
     }
 
     #[test]

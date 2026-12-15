@@ -124,8 +124,7 @@ struct HerdrVaultRequestSheet: View {
     @FocusState private var focused: Bool
     @State private var value = ""
     @State private var saving = false
-    private enum Access { case once, repeated, permanent }
-    @State private var access = Access.once
+    @State private var access = HerdrVault.Access.once
     @State private var error: String?
     let server: HerdrServer
     let request: HerdrVault.Request
@@ -144,14 +143,16 @@ struct HerdrVaultRequestSheet: View {
                     .disabled(saving)
             }
             Picker("Access", selection: $access) {
-                Text("One command").tag(Access.once)
-                Text("Allow up to 10 commands in 30 minutes").tag(Access.repeated)
-                if request.canAllowPermanently == true {
-                    Text("Allow permanently for this bot").tag(Access.permanent)
+                ForEach(request.accessOptions, id: \.self) { option in
+                    Text(verbatim: option.rawValue).tag(option)
                 }
             }
             .pickerStyle(.radioGroup)
             .disabled(saving)
+            if request.canAllowPermanently == true {
+                Text("Approving or denying sends the bot a notice with the secret name and your decision.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             if access == .permanent {
                 Text("Applies to future sessions. Revoke anytime in Settings → Vault.")
                     .font(.callout).foregroundStyle(.secondary)
@@ -159,7 +160,7 @@ struct HerdrVaultRequestSheet: View {
             if let error { Text(error).foregroundStyle(.secondary) }
             HStack {
                 Spacer()
-                Button("Cancel") { decide(.cancel) }.keyboardShortcut(.cancelAction)
+                Button("Deny") { decide(.cancel) }.keyboardShortcut(.cancelAction)
                 Button(approvalLabel) {
                     let secret = request.needsValue ? value : nil
                     switch access {
