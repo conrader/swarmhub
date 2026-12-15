@@ -620,6 +620,9 @@ impl History {
                     params![id, file.name, file.data.as_ref()],
                 )?;
             }
+            if origin == "user" {
+                crate::fast_desk::TaskStatus::legacy(&tx, agent, id, false)?;
+            }
             tx.commit()?;
             return Ok((id, None));
         }
@@ -647,6 +650,9 @@ impl History {
                 "INSERT INTO direct_task_files (task_id,name,data) VALUES (?1,?2,?3)",
                 params![id, file.name, file.data.as_ref()],
             )?;
+        }
+        if origin == "user" {
+            crate::fast_desk::TaskStatus::legacy(&tx, agent, id, false)?;
         }
         tx.commit()?;
         Ok((id, token))
@@ -2002,6 +2008,7 @@ pub(crate) fn migrate(
     }
     metadata.execute_batch(include_str!("history/reply-boundaries.sql"))?;
     metadata.commit()?;
+    db.execute_batch(include_str!("history/task-status.sql"))?;
     // Idempotent burst membership schema and hot-path indexes.
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS person_turn_members (
