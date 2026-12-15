@@ -750,7 +750,10 @@ async fn run(
             }
             incoming=listener.accept()=>{
                 let (mut client,_)=incoming?;
-                if client.peer_cred()?.uid()!=unsafe{libc::geteuid()}{continue}
+                // A rejected claim can close its socket before accept. On macOS
+                // peer_cred then returns ENOTCONN. Reject only that client.
+                let Ok(peer) = client.peer_cred() else { continue };
+                if peer.uid() != unsafe { libc::geteuid() } { continue }
                 let Ok(Ok(f))=timeout(Duration::from_secs(2),read_command(&mut client)).await else{continue};
                 if f["session"]!=session{continue}
                 seq+=1;

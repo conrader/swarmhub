@@ -2746,7 +2746,8 @@ mod tests {
             .join(CONVERSATION)
             .join(LOGS);
         fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("transcript.jsonl");
+        // Match the poller's canonical brain root even when TMPDIR is a symlink.
+        let file = transcript_path(tmp.path(), CONVERSATION).unwrap();
         fs::write(&file, b"{\"step_index\":4,\"type\":\"CHECKPOINT\"}\n").unwrap();
         let probe = Dispatch::begin_at(&db, &key, Some(task), "Audit", tmp.path().to_owned()).unwrap();
         (tmp, db, task, probe, file)

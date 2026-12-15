@@ -1639,12 +1639,24 @@ mod job_delivery {
         }
     }
 
+    // Urgent bot messages can join background work. The generic launch has no
+    // background marker, so the turn guard protects it like a human turn.
+    fn working_background_session(history: &History) -> Value {
+        let agent = session(history, OWNER, "t1", 1, "working");
+        let terminal = serde_json::from_value(agent.clone()).unwrap();
+        let (task, _) = history
+            .start_task("core", &terminal, "Background work", None, false, &[])
+            .unwrap();
+        history.finish(task, history::State::Sent, None, Some(&terminal)).unwrap();
+        agent
+    }
+
     #[tokio::test]
     async fn handoff_delivered_while_working_survives_17m_turn_and_gets_fresh_grace_on_idle() {
         let (_temp, w, core) = new_fixture();
         let db = history::connection(w.history.file()).unwrap();
         // Receiver is ALREADY actively working on a prior turn when the hand-off arrives.
-        let mut agent = session(&w.history, OWNER, "t1", 1, "working");
+        let mut agent = working_background_session(&w.history);
         core.agents(vec![agent.clone()]);
         let (sender, _) = bots::register(
             &db,
@@ -1700,7 +1712,7 @@ mod job_delivery {
     async fn ask_behind_busy_outcome_keeps_its_place_and_answer_window() {
         let (_temp, w, core) = new_fixture();
         let db = history::connection(w.history.file()).unwrap();
-        let mut agent = session(&w.history, OWNER, "t1", 1, "working");
+        let mut agent = working_background_session(&w.history);
         core.agents(vec![agent.clone()]);
         queue_outcome(&db, OWNER, "helper outcome", history::now());
         let ask = queue_ask(&w);
