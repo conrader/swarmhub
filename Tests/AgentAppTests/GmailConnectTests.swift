@@ -31,6 +31,17 @@ struct GmailConnectTests {
         #expect(requests.first?.timeoutInterval == 10)
     }
 
+    @Test(arguments: ["http", "https"])
+    func implicitPortRejectsUnrelatedCallback(_ scheme: String) async {
+        let fixture = MockHTTPProtocol.serve { _ in
+            (200, ["url": Self.address(send: false), "redirect_uri": Self.callback])
+        }
+        let client = HerdrClient(baseURL: URL(string: "\(scheme)://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        await #expect(throws: HerdrGmail.AuthorizationError.callbackPort) {
+            try await client.gmailOAuthStart(label: "")
+        }
+    }
+
     @Test func rejectsInvalidBrowserDestinationsAndUnexpectedGrants() {
         let valid = Self.address(send: false)
         for address in [
@@ -90,7 +101,8 @@ struct GmailMountedTests {
         let gmail = "/api/integrations/gmail/accounts"
         let drive = "/api/integrations/gdrive/accounts"
         let start = "/api/integrations/gmail/oauth/start"
-        let address = GmailConnectTests.address(send: scenario == .unexpectedSend)
+        let address = GmailConnectTests.address(send: scenario == .unexpectedSend).replacingOccurrences(of: "8787", with: "80")
+        let callback = GmailConnectTests.callback.replacingOccurrences(of: "8787", with: "80")
         let fixture = ServerFixture { request in
             guard let url = request.url, let host = url.host else { return (404, [:]) }
             switch url.path {
@@ -106,7 +118,7 @@ struct GmailMountedTests {
                 return (200, listing)
             case start:
                 if scenario == .timeout { return (0, URLError(.timedOut)) }
-                return (200, ["url": address, "redirect_uri": GmailConnectTests.callback, "scopes": "readonly"])
+                return (200, ["url": address, "redirect_uri": callback, "scopes": "readonly"])
             case "/api/integrations/gcal/accounts", "/api/integrations/whatsapp/accounts":
                 return (200, IntegrationsHubTests.integrationResponse(accounts: []))
             default:
@@ -175,7 +187,7 @@ struct GmailMountedTests {
             for request in starts {
                 #expect(request.url?.query == "label=&send=0")
             }
-            #expect(opened.map(\.absoluteString) == (opensBrowser ? [GmailConnectTests.address(send: false)] : []))
+            #expect(opened.map(\.absoluteString) == (opensBrowser ? [address] : []))
             #expect(opened.allSatisfy { !$0.absoluteString.contains("gmail.send") })
         }
     }

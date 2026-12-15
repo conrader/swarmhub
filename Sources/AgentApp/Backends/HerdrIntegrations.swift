@@ -232,14 +232,18 @@ extension HerdrClient {
         return url
     }
 
-    func decideIntegrationDraft(_ draftID: String, approve: Bool) async -> (
+    func decideIntegrationDraft(_ draftID: String, action: HerdrWhatsApp.DraftAction) async -> (
         decision: Result<HerdrWhatsApp.OutboundDraft, Error>,
         listing: Result<IntegrationListing, Error>
     ) {
         let decision: Result<HerdrWhatsApp.OutboundDraft, Error>
         do {
-            if approve { decision = .success(try await whatsappApproveDraft(draftId: draftID)) }
-            else { decision = .success(try await whatsappRejectDraft(draftId: draftID)) }
+            switch action {
+            case .approve:
+                decision = .success(try await whatsappApproveDraft(draftId: draftID))
+            case .reject, .dismiss:
+                decision = .success(try await whatsappRejectDraft(draftId: draftID, dismissApproved: action == .dismiss))
+            }
         } catch {
             decision = .failure(error)
         }

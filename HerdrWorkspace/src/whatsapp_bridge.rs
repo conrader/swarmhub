@@ -37,6 +37,8 @@ const WORKER_PACKAGE_JSON: &str = include_str!("whatsapp-bridge/package.json");
 
 /// How long an emitted WhatsApp pairing QR remains valid before the UI treats it as expired.
 pub(crate) const QR_TTL_MS: i64 = 60_000;
+const UNLINK_WARNING: &str = "Local access retired. Remote logout was not confirmed. Open WhatsApp on your phone and remove this device under Linked devices.";
+const CLEANUP_FAILED: &str = "Local session cleanup failed. Retry logout.";
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const AVAILABILITY_CACHE_TTL: Duration = Duration::from_secs(5);
 const RECONNECT_BACKOFF_SECS: [u64; 5] = [2, 4, 8, 16, 30];
@@ -77,6 +79,7 @@ pub(crate) enum WorkerEvent {
         #[serde(default)]
         raw_json: Option<String>,
     },
+    LogoutResult { remote_unlinked: bool },
     SendResult {
         req_id: String,
         ok: bool,
@@ -167,10 +170,15 @@ pub(crate) trait TransportFactory: Send + Sync {
     ) -> Result<WorkerSession, SpawnError>;
 }
 
+enum SupervisorStop {
+    Stop,
+    Logout(oneshot::Sender<bool>),
+}
+
 struct AccountRuntime {
     state: LiveAccountState,
     commands: Option<mpsc::UnboundedSender<WorkerCommand>>,
-    stop_tx: Option<oneshot::Sender<()>>,
+    stop_tx: Option<oneshot::Sender<SupervisorStop>>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -343,9 +351,9 @@ impl BridgeManager {
                 [account_id], |r| r.get(0))
             .map_err(|_| "Could not verify WhatsApp account.")?;
         if retired {
-            return Err("This device was unlinked. Connect a new account instead.".into());
+            return Err("This account was retired. Connect a new account instead.".into());
         }
-        self.stop_supervisor(account_id, false);
+        self.stop_supervisor(account_id);
 
         let auth_dir = self.auth_dir(account_id);
         if let Err(e) = ensure_private_dir(&auth_dir) {
@@ -398,7 +406,7 @@ impl BridgeManager {
             return Err("Could not save WhatsApp disconnect.".into());
         }
         drop(db);
-        self.stop_supervisor(account_id, false);
+        self.stop_supervisor(account_id);
         {
             let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
             let rt = guard.entry(account_id.to_owned()).or_default();
@@ -411,34 +419,72 @@ impl BridgeManager {
         Ok(())
     }
 
-    pub(crate) fn logout(&self, account_id: &str) -> Result<(), String> {
-        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        // Never ask the worker to unlink, or touch credentials, before commit.
-        self.persist_identity(account_id, None, None, None, now())?;
-        self.finish_logout(account_id, true, None)
+    pub(crate) async fn logout(self: &Arc<Self>, id: &str) -> Result<bool, String> {
+        let reply = {
+            let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            let mut accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            let rt = accounts.entry(id.to_owned()).or_default();
+            if rt.state.status == "logged_out" && rt.task.is_some() {
+                return Err("WhatsApp logout is already in progress.".into());
+            }
+            // Commit revocation and conservative recovery guidance before requesting unlink.
+            self.persist_identity(id, None, None, Some(UNLINK_WARNING), now())?;
+            let connected = rt.state.status == "connected" && rt.commands.take().is_some();
+            rt.state = LiveAccountState {
+                status: "logged_out".into(),
+                last_error: Some(UNLINK_WARNING.into()),
+                ..Default::default()
+            };
+            let (tx, rx) = oneshot::channel();
+            if connected && rt.stop_tx.take().is_some_and(|stop| stop.send(SupervisorStop::Logout(tx)).is_ok()) {
+                rx
+            } else {
+                drop(accounts);
+                self.finish_logout(id, Some(UNLINK_WARNING.into()))?;
+                return Ok(false);
+            }
+        };
+
+        // Finish retirement even if the HTTP caller disconnects during logout.
+        let manager = Arc::clone(self);
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let confirmed = matches!(
+                tokio::time::timeout(Duration::from_secs(5), reply).await,
+                Ok(Ok(true))
+            );
+            let _lifecycle = manager.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            manager.finish_logout(&id, (!confirmed).then(|| UNLINK_WARNING.into()))?;
+            Ok(confirmed)
+        }).await.map_err(|_| "WhatsApp logout interrupted. Retry logout.")?
     }
 
-    fn finish_logout(&self, id: &str, explicit: bool, error: Option<String>) -> Result<(), String> {
-        self.stop_supervisor(id, explicit);
+    fn finish_logout(&self, id: &str, mut error: Option<String>) -> Result<(), String> {
+        self.stop_supervisor(id);
         let cleanup = fs::remove_dir_all(self.auth_dir(id));
         let failed = matches!(cleanup, Err(ref e) if e.kind() != std::io::ErrorKind::NotFound);
-        let reason = "WhatsApp access revoked, but local session cleanup failed. Retry logout.";
+        if failed {
+            error = Some(match error {
+                Some(message) => format!("{message} {CLEANUP_FAILED}"),
+                None => CLEANUP_FAILED.into(),
+            });
+        }
         let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
         let rt = guard.entry(id.to_owned()).or_default();
         rt.state = LiveAccountState {
             status: "logged_out".into(),
-            last_error: if failed { Some(reason.into()) } else { error },
+            last_error: error.clone(),
             ..Default::default()
         };
         drop(guard);
+        self.persist_status(id, "logged_out", error.as_deref(), now());
         if failed {
-            self.persist_status(id, "logged_out", Some(reason), now());
-            return Err(reason.into());
+            return Err(error.unwrap());
         }
         Ok(())
     }
 
-    fn stop_supervisor(&self, account_id: &str, logout: bool) {
+    fn stop_supervisor(&self, account_id: &str) {
         let (cmd_tx, stop_tx, task) = {
             let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rt) = guard.get_mut(account_id) else {
@@ -447,14 +493,10 @@ impl BridgeManager {
             (rt.commands.take(), rt.stop_tx.take(), rt.task.take())
         };
         if let Some(tx) = cmd_tx {
-            let _ = tx.send(if logout {
-                WorkerCommand::Logout
-            } else {
-                WorkerCommand::Stop
-            });
+            let _ = tx.send(WorkerCommand::Stop);
         }
         if let Some(tx) = stop_tx {
-            let _ = tx.send(());
+            let _ = tx.send(SupervisorStop::Stop);
         }
         if let Some(handle) = task {
             handle.abort();
@@ -535,7 +577,7 @@ impl BridgeManager {
         self: Arc<Self>,
         account_id: String,
         auth_dir: PathBuf,
-        mut stop_rx: oneshot::Receiver<()>,
+        mut stop_rx: oneshot::Receiver<SupervisorStop>,
     ) {
         let mut attempt: usize = 0;
         loop {
@@ -589,7 +631,18 @@ impl BridgeManager {
 
             loop {
                 tokio::select! {
-                    _ = &mut stop_rx => {
+                    stop = &mut stop_rx => {
+                        if let Ok(SupervisorStop::Logout(reply)) = stop
+                            && commands.send(WorkerCommand::Logout).is_ok()
+                        {
+                            // The session has been detached. Ignore late status and message events.
+                            while let Some(event) = events.recv().await {
+                                if let WorkerEvent::LogoutResult { remote_unlinked } = event {
+                                    let _ = reply.send(remote_unlinked);
+                                    return;
+                                }
+                            }
+                        }
                         let _ = commands.send(WorkerCommand::Stop);
                         return;
                     }
@@ -698,6 +751,7 @@ impl BridgeManager {
     /// loop and directly in unit tests).
     pub(crate) fn handle_event(&self, account_id: &str, event: WorkerEvent, at_ms: i64) {
         match event {
+            WorkerEvent::LogoutResult { .. } => {} // Only meaningful during explicit logout.
             WorkerEvent::Qr { qr } => {
                 {
                     let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
@@ -722,7 +776,7 @@ impl BridgeManager {
                 if normalized == "connected" || normalized == "logged_out" {
                     let owner = if normalized == "connected" {
                         let Some(owner) = jid.as_deref().filter(|j| crate::whatsapp_integration::normalize_self_jid(j).is_some()) else {
-                            self.stop_supervisor(account_id, false);
+                            self.stop_supervisor(account_id);
                             self.record_error(account_id, "disconnected", "Missing WhatsApp sender identity.", at_ms);
                             return;
                         };
@@ -731,12 +785,12 @@ impl BridgeManager {
                         None
                     };
                     if let Err(reason) = self.persist_identity(account_id, owner, phone.as_deref(), error.as_deref(), at_ms) {
-                        self.stop_supervisor(account_id, false);
+                        self.stop_supervisor(account_id);
                         self.record_error(account_id, "disconnected", &reason, at_ms);
                         return;
                     }
                     if normalized == "logged_out" {
-                        let _ = self.finish_logout(account_id, false, error);
+                        let _ = self.finish_logout(account_id, error);
                         return;
                     }
                 } else {

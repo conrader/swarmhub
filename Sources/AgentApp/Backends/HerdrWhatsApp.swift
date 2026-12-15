@@ -37,6 +37,8 @@ enum HerdrWhatsApp {
         var id: String { botName.lowercased() }
     }
 
+    enum DraftAction: CaseIterable, Sendable { case approve, reject, dismiss }
+
     struct OutboundDraft: Codable, Equatable, Identifiable, Sendable {
         let id: String
         let accountId: String
@@ -76,6 +78,7 @@ enum HerdrWhatsApp {
         let qr: String?
         let qrExpiresMs: Int64?
         let grants: [BotGrant]
+        var cleanupFailed: Bool?
         let pendingDrafts: [OutboundDraft]
 
         var isLoggedOut: Bool { status == "logged_out" }
@@ -88,7 +91,7 @@ enum HerdrWhatsApp {
             case "connected": "Connected"
             case "pairing": "Scan QR"
             case "reconnecting": "Reconnecting"
-            case "logged_out": "Unlinked"
+            case "logged_out": lastError == nil ? "Unlinked" : "Retired"
             default: "Disconnected"
             }
         }
@@ -213,8 +216,9 @@ extension HerdrClient {
         try await post("/api/integrations/whatsapp/drafts/\(draftId)/approve", [:], timeout: 35)
     }
 
-    func whatsappRejectDraft(draftId: String, reason: String? = nil) async throws -> HerdrWhatsApp.OutboundDraft {
+    func whatsappRejectDraft(draftId: String, reason: String? = nil, dismissApproved: Bool = false) async throws -> HerdrWhatsApp.OutboundDraft {
         var body: [String: Any] = [:]
+        if dismissApproved { body["dismiss_approved"] = true }
         if let reason, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             body["reason"] = reason
         }

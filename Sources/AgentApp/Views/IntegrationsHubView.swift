@@ -384,7 +384,7 @@ private struct IntegrationsHubContent: View {
             HStack {
                 if let whatsapp = account.whatsapp, whatsapp.isLoggedOut {
                     Text("This account ID is retired. Local history stays on the server. Choose Connect another account to link again.").font(.caption)
-                    if whatsapp.lastError != nil {
+                    if whatsapp.cleanupFailed ?? (whatsapp.lastError != nil) {
                         Button("Retry logout") {
                             perform(.whatsapp) { client in
                                 _ = try await client.whatsappLogout(accountId: whatsapp.id)
@@ -477,16 +477,16 @@ private struct IntegrationsHubContent: View {
             Text(draft.body).font(.callout).textSelection(.enabled)
             if draft.canApprove {
                 HStack {
-                    Button("Approve & Send") { decideDraft(draft.id, approve: true) }
+                    Button("Approve & Send") { decideDraft(draft.id, action: .approve) }
                         .buttonStyle(.borderedProminent)
                         .disabled(sender?.isEmpty != false)
-                    Button("Reject", role: .destructive) { decideDraft(draft.id, approve: false) }
+                    Button("Reject", role: .destructive) { decideDraft(draft.id, action: .reject) }
                 }
                 .disabled(working || !draftDecisions.canDecide(draft.id))
             } else if draft.canDismiss {
                 Text("Delivery unconfirmed. Check WhatsApp before sending another message.")
                     .foregroundStyle(.orange)
-                Button("Dismiss") { decideDraft(draft.id, approve: false) }
+                Button("Dismiss") { decideDraft(draft.id, action: .dismiss) }
                     .disabled(working || !draftDecisions.canDecide(draft.id))
             }
         }
@@ -697,14 +697,14 @@ private struct IntegrationsHubContent: View {
         flow = nil
     }
 
-    private func decideDraft(_ draftID: String, approve: Bool) {
+    private func decideDraft(_ draftID: String, action: HerdrWhatsApp.DraftAction) {
         guard !working, draftDecisions.canDecide(draftID) else { return }
         busy = true
         notices[.whatsapp] = nil
         Task {
             defer { busy = false }
             guard let client = try? client() else { return }
-            let result = await client.decideIntegrationDraft(draftID, approve: approve)
+            let result = await client.decideIntegrationDraft(draftID, action: action)
             guard isCurrentServer else { return }
             switch result.decision {
             case .success:

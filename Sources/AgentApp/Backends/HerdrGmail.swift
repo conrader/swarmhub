@@ -68,7 +68,7 @@ enum HerdrGmail {
 
     // Match the workspace's authorization endpoint, loopback callback and requested
     // grant. URLComponents leaves form-encoded spaces as "+" in query values.
-    static func authorizationURL(_ reply: OAuthStart, localPort: Int?) throws -> URL {
+    static func authorizationURL(_ reply: OAuthStart, localPort: Int) throws -> URL {
         guard let parts = URLComponents(string: reply.url),
               parts.scheme == "https", parts.percentEncodedHost == "accounts.google.com",
               parts.user == nil, parts.password == nil, parts.port == nil,
@@ -91,7 +91,7 @@ enum HerdrGmail {
               redirect == "http://127.0.0.1:\(port)/api/integrations/google/oauth/callback" else {
             throw AuthorizationError.invalidLink
         }
-        if let localPort, localPort != port { throw AuthorizationError.callbackPort }
+        if localPort != port { throw AuthorizationError.callbackPort }
         return url
     }
 
@@ -141,7 +141,17 @@ extension HerdrClient {
         let reply: HerdrGmail.OAuthStart = try await get(path, timeout: 10)
         // SSH can select a fallback port when the workspace port is already in use.
         // Never send the browser's callback to a different local listener.
-        let localPort = try await connectedBaseURL().port
+        let base = try await connectedBaseURL()
+        let localPort: Int
+        if let port = base.port {
+            localPort = port
+        } else {
+            switch base.scheme?.lowercased() {
+            case "http": localPort = 80
+            case "https": localPort = 443
+            default: throw HerdrGmail.AuthorizationError.callbackPort
+            }
+        }
         return try HerdrGmail.authorizationURL(reply, localPort: localPort)
     }
 

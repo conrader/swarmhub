@@ -123,19 +123,19 @@ struct IntegrationsHubTests {
         ])
     }
 
-    @Test(arguments: [true, false])
-    func draftDecisionReadsPendingListEvenWhenThePostResponseIsLost(_ approve: Bool) async throws {
+    @Test(arguments: HerdrWhatsApp.DraftAction.allCases)
+    func draftDecisionReadsPendingListEvenWhenThePostResponseIsLost(_ action: HerdrWhatsApp.DraftAction) async throws {
         let fixture = MockHTTPProtocol.serve { request in
             if request.httpMethod == "POST" { return (0, URLError(.networkConnectionLost)) }
             return (200, ["accounts": [], "bots": [], "bridge_ready": true, "bridge_dir": "/fixture"])
         }
         let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
-        let result = await client.decideIntegrationDraft("draft", approve: approve)
+        let result = await client.decideIntegrationDraft("draft", action: action)
         if case .success = result.decision { Issue.record("Expected a lost response") }
         let listing = try result.listing.get()
         #expect(listing.accounts.isEmpty)
 
-        let operation = approve ? "approve" : "reject"
+        let operation = action == .approve ? "approve" : "reject"
         let requests = MockHTTPProtocol.recorded(fixture.host)
         #expect(requests.compactMap(\.httpMethod) == ["POST", "GET"])
         #expect(requests.compactMap { $0.url?.path } == [

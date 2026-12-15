@@ -112,6 +112,7 @@ pub(crate) struct AccountSummary {
     pub self_chat_drafts: bool,
     pub last_connected_ms: Option<i64>,
     pub last_error: Option<String>,
+    pub cleanup_failed: bool,
     pub created_ms: i64,
     pub updated_ms: i64,
     pub chat_count: i64,
@@ -183,6 +184,8 @@ enum PutGrantsBody {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RejectDraftBody {
+    #[serde(default)]
+    dismiss_approved: bool,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -359,7 +362,9 @@ fn account_summary(
         .query_map([&id], read_draft_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    let cleanup_failed = status == "logged_out" && bridge.auth_dir(&id).try_exists().unwrap_or(true);
     Ok(Some(AccountSummary {
+        cleanup_failed,
         id,
         label,
         phone_number,
@@ -621,14 +626,19 @@ async fn logout_account_http(State(w): State<Workspace>, Path(id): Path<String>)
         }
     }
     let bridge = manager_for(&w.history);
-    if let Err(reason) = bridge.logout(&id) {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, reason);
-    }
+    let remote_unlinked = match bridge.logout(&id).await {
+        Ok(confirmed) => confirmed,
+        Err(reason) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, reason),
+    };
     let Ok(db) = w.history.db() else {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not open workspace history.");
     };
     match account_summary(&db, &bridge, &id, now()) {
-        Ok(Some(summary)) => Json(summary).into_response(),
+        Ok(Some(summary)) => {
+            let mut response = json!(summary);
+            response["remote_unlinked"] = json!(remote_unlinked);
+            Json(response).into_response()
+        }
         _ => json_error(StatusCode::NOT_FOUND, "WhatsApp account not found."),
     }
 }
@@ -945,6 +955,7 @@ pub(crate) fn reject_draft(
     history: &History,
     draft_id: &str,
     reason: Option<&str>,
+    dismiss_approved: bool,
 ) -> Result<OutboundDraft, (StatusCode, String)> {
     let ts = now();
     let db = history.db().map_err(|_| {
@@ -969,7 +980,8 @@ pub(crate) fn reject_draft(
     let Some(status) = existing else {
         return Err((StatusCode::NOT_FOUND, "WhatsApp draft not found.".to_owned()));
     };
-    if !matches!(status.as_str(), "pending" | "approved") {
+    let expected = if dismiss_approved { "approved" } else { "pending" };
+    if status != expected {
         return Err((
             StatusCode::CONFLICT,
             format!("Draft is already '{status}' and cannot be rejected."),
@@ -985,7 +997,7 @@ pub(crate) fn reject_draft(
          SET status = 'rejected', error = CASE WHEN status = 'approved' THEN error ELSE ?2 END,
              updated_ms = ?3
          WHERE id = ?1 AND status = ?4",
-        params![draft_id, clean_reason, ts, status],
+        params![draft_id, clean_reason, ts, expected],
     )
     .map_err(|_| {
         (
@@ -1025,8 +1037,8 @@ async fn reject_draft_http(
     Path(id): Path<String>,
     body: Option<Json<RejectDraftBody>>,
 ) -> Response {
-    let reason = body.and_then(|Json(b)| b.reason);
-    match reject_draft(&w.history, &id, reason.as_deref()) {
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+    match reject_draft(&w.history, &id, body.reason.as_deref(), body.dismiss_approved) {
         Ok(draft) => Json(draft).into_response(),
         Err((status, msg)) => json_error(status, msg),
     }
@@ -2036,7 +2048,7 @@ mod tests {
         let dup = approve_draft(&history, &bridge, &draft_id).await.unwrap_err();
         assert_eq!(dup.0, StatusCode::CONFLICT);
 
-        assert_eq!(reject_draft(&history, &draft_id, None).unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(reject_draft(&history, &draft_id, None, false).unwrap_err().0, StatusCode::CONFLICT);
 
         // A second client can dismiss while the worker is still sending.
         history.db().unwrap().execute(
@@ -2047,7 +2059,12 @@ mod tests {
             let Some(WorkerCommand::Send { req_id, .. }) = factory.next_command(account_id).await else {
                 panic!("expected send");
             };
-            reject_draft(&history, "late", None).unwrap();
+            let workspace = crate::steer_turn_tests::test_workspace(_dir.path().join("socket"), history.clone());
+            let reject = reject_draft_http(State(workspace.clone()), Path("late".into()), None).await;
+            assert_eq!(reject.status(), StatusCode::CONFLICT);
+            let dismiss = serde_json::from_value(json!({"dismiss_approved": true})).unwrap();
+            let response = reject_draft_http(State(workspace), Path("late".into()), Some(Json(dismiss))).await;
+            assert_eq!(response.status(), StatusCode::OK);
             factory.emit(account_id, WorkerEvent::SendResult {
                 req_id, ok: true, msg_id: Some("late-receipt".into()), error: None,
             });
@@ -2082,12 +2099,12 @@ mod tests {
             let summary = account_summary(&history.db().unwrap(), &bridge, account_id, now()).unwrap().unwrap();
             assert!(summary.pending_drafts.iter().any(|d| d.id == id && d.status == "approved" && d.error.is_some()));
             assert_eq!(approve_draft(&history, &bridge, id).await.unwrap_err().0, StatusCode::CONFLICT);
-            let dismissed = reject_draft(&history, id, None).unwrap();
+            let dismissed = reject_draft(&history, id, None, true).unwrap();
             assert_eq!(dismissed.status, "rejected");
             assert!(dismissed.error.as_deref().unwrap().contains("unconfirmed"));
             let summary = account_summary(&history.db().unwrap(), &bridge, account_id, now()).unwrap().unwrap();
             assert!(!summary.pending_drafts.iter().any(|d| d.id == id));
-            assert_eq!(reject_draft(&history, id, None).unwrap_err().0, StatusCode::CONFLICT);
+            assert_eq!(reject_draft(&history, id, None, false).unwrap_err().0, StatusCode::CONFLICT);
             assert_eq!(approve_draft(&history, &bridge, id).await.unwrap_err().0, StatusCode::CONFLICT);
         }
 
@@ -2273,6 +2290,7 @@ mod tests {
             &history,
             draft_out["draft_id"].as_str().unwrap(),
             Some("No need to reply"),
+            false,
         )
         .unwrap();
         assert_eq!(rejected.status, "rejected");
@@ -2621,6 +2639,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logout_waits_for_worker_and_reports_remote_outcome() {
+        for remote_unlinked in [true, false] {
+            let (_dir, history) = test_history();
+            let factory = MockTransportFactory::new();
+            let bridge = BridgeManager::with_factory(history.clone(), factory.clone());
+            let id = "acct";
+            insert_account(&history.db().unwrap(), id, true, true);
+            bridge.connect(id).unwrap();
+            tokio::task::yield_now().await;
+            assert!(factory.wait_for_session(id));
+            bridge.handle_event(id, connected("111:1@s.whatsapp.net"), now());
+            let creds = bridge.auth_dir(id).join("creds.json");
+            std::fs::write(&creds, b"fixture").unwrap();
+            let worker = async {
+                assert_eq!(factory.next_command(id).await, Some(WorkerCommand::Logout));
+                assert!(creds.exists());
+                assert!(bridge.connect(id).is_err());
+                factory.emit(id, WorkerEvent::LogoutResult { remote_unlinked });
+            };
+            let (result, ()) = tokio::join!(bridge.logout(id), worker);
+            assert_eq!(result.unwrap(), remote_unlinked);
+            assert!(!creds.exists());
+            let restarted = BridgeManager::with_factory(history.clone(), MockTransportFactory::new());
+            let summary = account_summary(&history.db().unwrap(), &restarted, id, now()).unwrap().unwrap();
+            assert_eq!(summary.status, "logged_out");
+            assert!(!summary.cleanup_failed);
+            if remote_unlinked {
+                assert!(summary.last_error.is_none());
+            } else {
+                assert!(summary.last_error.unwrap().contains("Linked devices"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn explicit_logout_commits_before_cleanup_and_never_resumes_failed_cleanup() {
         let (_dir, history) = test_history();
         let bridge = BridgeManager::with_factory(history.clone(), MockTransportFactory::new());
@@ -2636,7 +2689,7 @@ mod tests {
             "CREATE TRIGGER block_logout BEFORE UPDATE ON whatsapp_accounts
              WHEN NEW.status='logged_out' BEGIN SELECT RAISE(ABORT, 'blocked'); END;"
         ).unwrap();
-        assert!(bridge.logout(id).is_err());
+        assert!(bridge.logout(id).await.is_err());
         assert_eq!(std::fs::read(&creds).unwrap(), b"fixture");
         assert_eq!(bridge.live_state(id).unwrap().status, "connected");
         assert_private_rows(&history.db().unwrap(), 1);
@@ -2647,7 +2700,7 @@ mod tests {
         let saved = auth.with_file_name("saved");
         std::fs::rename(&auth, &saved).unwrap();
         std::fs::write(&auth, b"obstruction").unwrap();
-        assert!(bridge.logout(id).unwrap_err().contains("cleanup failed"));
+        assert!(bridge.logout(id).await.unwrap_err().contains("cleanup failed"));
         assert_retired(&history.db().unwrap());
         assert_eq!(std::fs::read(&auth).unwrap(), b"obstruction");
         assert!(bridge.live_state(id).unwrap().last_error.is_some());
@@ -2660,10 +2713,10 @@ mod tests {
         assert!(restarted.disconnect(id).is_err());
         assert!(approve_draft(&history, &restarted, "d").await.is_err());
         assert!(creds.exists());
-        restarted.logout(id).unwrap();
+        assert!(!restarted.logout(id).await.unwrap());
         assert!(!auth.exists());
         assert_retired(&history.db().unwrap());
-        assert!(restarted.live_state(id).unwrap().last_error.is_none());
+        assert!(restarted.live_state(id).unwrap().last_error.unwrap().contains("Linked devices"));
     }
 
     #[tokio::test]
