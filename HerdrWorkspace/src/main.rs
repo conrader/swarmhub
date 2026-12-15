@@ -2532,6 +2532,34 @@ async fn deliver_steer_fallback(
     finish_steer_task(&w.history, record, outcome)
 }
 
+fn validate_steer_target(
+    w: &Workspace,
+    agent: &core::Terminal,
+    core_id: &str,
+    key: &str,
+    expected_human_task: Option<i64>,
+) -> Result<(), ApiError> {
+    if agent.require_live().is_err() || agent.launch_key() != Some(key) {
+        return Err(ApiError::Conflict("The intended turn is no longer available."));
+    }
+    if w.approvals.waits_on(key).unwrap_or(true)
+        || agent.status.as_ref().is_some_and(|status| status.state == "blocked")
+    {
+        return Err(ApiError::Conflict("Waiting for approval or a terminal decision."));
+    }
+    if let Some(expected) = expected_human_task {
+        let (task, _, kind) = bots::turn_guard::active_turn_kind(
+            &*w.history.reader().map_err(StoreError::from)?, core_id, &agent.address, agent.created_ms, Some(key),
+        ).map_err(StoreError::from)?;
+        if task <= 0 || task != expected || kind != bots::turn_guard::ActiveTurnKind::Human
+            || !agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
+        {
+            return Err(ApiError::Conflict("The intended turn is no longer available."));
+        }
+    }
+    Ok(())
+}
+
 async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer, files: Vec<groups::Upload>) -> Result<Response, ApiError> {
     let arrival = tokio::time::Instant::now();
     core::validate_task(&body.text)?;
@@ -2545,26 +2573,25 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         return Err(ApiError::Conflict("The selected workspace cannot receive this follow-up."));
     }
     let agent = w.core.agent(&address, created).await?;
-    agent.require_live()?;
     let key = agent.launch_key().ok_or(ApiError::Conflict("No steerable session."))?;
-    if w.approvals.waits_on(key).unwrap_or(true)
-        || agent.status.as_ref().is_some_and(|status| status.state == "blocked")
-    {
-        return Err(ApiError::Conflict("Waiting for approval or a terminal decision."));
-    }
-    if let Some(expected) = body.expected_human_task {
-        let (task, _, kind) = bots::turn_guard::active_turn_kind(
-            &*w.history.reader().map_err(StoreError::from)?, &hello.core.id, &address, created, Some(key),
-        ).map_err(StoreError::from)?;
-        if task <= 0 || task != expected || kind != bots::turn_guard::ActiveTurnKind::Human
-            || !agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
-        {
-            return Err(ApiError::Conflict("The intended turn is no longer available."));
-        }
-    }
+    validate_steer_target(&w, &agent, &hello.core.id, key, body.expected_human_task)?;
     let reviewed = bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
     let text = stage_message(&w, &agent, &hello.core.id, &body.text, &files).await?;
     core::validate_task(&text)?;
+    let is_codex = if reviewed.is_none() {
+        let templates = w.core.templates().await.unwrap_or_default();
+        let catalog = runtimes::Catalog::load(w.history.file());
+        codex_agent::stream::has_socket(w.history.file(), key)
+            || agent.template.as_deref()
+                .and_then(|name| templates.iter().find(|t| t.name == name))
+                .is_some_and(|t| catalog.is_codex(t))
+    } else {
+        false
+    };
+    if reviewed.is_none() && !is_codex && antigravity_agent::artifact_footer(&agent) {
+        antigravity_agent::recover_footer_if_free(&w, &agent).await;
+    }
+
     let on_outbox_turn = steering_bot_outbox_turn(&w.history, key, &hello.core.id, &agent)?;
     let mut prompt = steer_runtime_text(&text, on_outbox_turn);
     if let Ok(db) = w.history.db()
@@ -2574,8 +2601,16 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         bots::playbooks::prepend(&mut prompt, &playbook, 0);
     }
     let masked = secret_mask::mask(&body.text);
+
+    // Staging, runtime discovery and the gate wait can all outlive the intended turn.
+    // Keep the gate through dispatch, including socket-based Codex steers.
+    let _turn = task_turn(&w, &address, created).await;
+    let agent = match w.core.agent(&address, created).await {
+        Err(Failure::Missing) => return Err(ApiError::Conflict("The intended turn is no longer available.")),
+        result => result?,
+    };
+    validate_steer_target(&w, &agent, &hello.core.id, key, body.expected_human_task)?;
     if let Some(role) = reviewed {
-        let _turn = task_turn(&w, &address, created).await;
         bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), Some(&role.bot))?;
         let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
         let sent = match w.core.send_reviewed(&role, &agent, &prompt, Some("working")).await {
@@ -2615,12 +2650,6 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         }
         return Ok(Json(json!({"delivered":delivery.started != Some(false),"task_id":record})).into_response());
     }
-    let templates = w.core.templates().await.unwrap_or_default();
-    let catalog = runtimes::Catalog::load(w.history.file());
-    let is_codex = codex_agent::stream::has_socket(w.history.file(), key)
-        || agent.template.as_deref()
-            .and_then(|name| templates.iter().find(|t| t.name == name))
-            .is_some_and(|t| catalog.is_codex(t));
     if is_codex {
         let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
         if let Err(err) = codex_agent::stream::steer(w.history.file(), key, &body.reference, &prompt).await {
@@ -2637,23 +2666,13 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     if agent.uses_opencode_api() {
         return Err(ApiError::Conflict("No steerable session."));
     }
-    let agent = if antigravity_agent::artifact_footer(&agent) {
-        antigravity_agent::recover_footer_if_free(&w, &agent)
-            .await
-            .unwrap_or(agent)
-    } else {
-        agent
-    };
-    let key = agent.launch_key().ok_or(ApiError::Conflict("No steerable session."))?.to_owned();
     let status_state = agent.status.as_ref().map(|s| s.state.as_str());
     let can_steer_working = matches!(status_state, Some("working" | "running"));
-    let can_fallback_idle = body.expected_human_task.is_none() && matches!(status_state, Some("idle" | "done"))
-        && !w.approvals.waits_on(&key).unwrap_or(false);
+    let can_fallback_idle = body.expected_human_task.is_none() && matches!(status_state, Some("idle" | "done"));
     if !can_steer_working && !can_fallback_idle {
         return Err(ApiError::Conflict("The intended turn is no longer available."));
     }
 
-    let _turn = task_turn(&w, &address, created).await;
     let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
     let outcome: Result<core::Delivery, Failure> = if can_steer_working {
         let probe = antigravity_agent::Dispatch::begin(&w.history, &agent, Some(record), &prompt);
@@ -2681,7 +2700,7 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
                 // Guard B: `if:"working"` rejected (409 / status_mismatch race). If the terminal
                 // is still live and idle (or idle with hanging background tasks), fall back to
                 // normal delivery using the same recorded journal row instead of dropping the steer.
-                match fallback_steerable_agent(&w, &address, created, &key).await {
+                match fallback_steerable_agent(&w, &address, created, key).await {
                     Some(current) => deliver_steer_fallback(&w, &current, record, text).await,
                     None => {
                         let _ = set_steer_task_state(&w.history, record, "not_sent");
@@ -2702,7 +2721,7 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         Err(err) => return Err(err.into()),
     };
     if let Ok(db) = w.history.db() {
-        let _ = bots::rules::note_person_steer(&db, &key);
+        let _ = bots::rules::note_person_steer(&db, key);
     }
     Ok(Json(json!({"delivered":delivery.started != Some(false),"task_id":record})).into_response())
 }
@@ -3671,6 +3690,15 @@ mod steer_turn_tests {
         socket: &std::path::Path,
         agent: serde_json::Value,
     ) -> (Arc<Mutex<Vec<String>>>, Arc<tokio::sync::Notify>, tokio::task::JoinHandle<()>) {
+        mock_core_with_template_hook(socket, agent, || {})
+    }
+
+    fn mock_core_with_template_hook(
+        socket: &std::path::Path,
+        agent: serde_json::Value,
+        on_templates: impl Fn() + Send + Sync + 'static,
+    ) -> (Arc<Mutex<Vec<String>>>, Arc<tokio::sync::Notify>, tokio::task::JoinHandle<()>) {
+        let on_templates = Arc::new(on_templates);
         let listener = UnixListener::bind(socket).unwrap();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let sent_copy = sent.clone();
@@ -3679,6 +3707,7 @@ mod steer_turn_tests {
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let agent = agent.clone();
+                let on_templates = on_templates.clone();
                 let sent = sent_copy.clone();
                 let notice = notice.clone();
                 tokio::spawn(async move {
@@ -3705,7 +3734,10 @@ mod steer_turn_tests {
                                 "text": "⠋ Thinking...\n────────────────────────────────────────\n>\n────────────────────────────────────────\n",
                                 "complete": true
                             }),
-                            "templates.list" => json!({"templates":[{"name":"fixture","description":"test"}]}),
+                            "templates.list" => {
+                                on_templates();
+                                json!({"templates":[{"name":"fixture","description":"test"}]})
+                            }
                             "terminal.send" => {
                                 sent.lock().unwrap().push(p["text"].as_str().unwrap().to_owned());
                                 notice.notify_one();
@@ -3889,6 +3921,45 @@ mod steer_turn_tests {
             );
         }
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_rechecks_human_task_after_runtime_lookup() {
+        let (root, history) = bots::testing::journal(&["Main"]);
+        let key = bots::testing::session(&history, "Main", "t1");
+        let name = bots::testing::bot(&history, "Main").agent_name;
+        let expected: i64 = history.db().unwrap().query_row(
+            "SELECT id FROM journal WHERE launch_key=?1", [&key], |r| r.get(0),
+        ).unwrap();
+        let socket = root.path().join("core.sock");
+        let agent = json!({
+            "address":"t1", "created_ms":42, "name":name, "state":"live",
+            "template":"fixture", "status":{"state":"working"},
+            "labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
+        });
+        // Replace the human turn after admission, keeping the launch and working status.
+        let replacement = history.clone();
+        let (sent, _, server) = mock_core_with_template_hook(&socket, agent, move || {
+            replacement.db().unwrap().execute(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,task_origin,at_ms)
+                 VALUES ('core','t1',42,?1,'task','sent','Replacement','user',2)", [&name],
+            ).unwrap();
+        });
+        let result = steer_turn(test_workspace(socket, history.clone()), ("t1".into(), 42), Steer {
+            expected_human_task: Some(expected),
+            client_message_id: None,
+            expected_core: "core".into(),
+            reference: CURRENT_TURN.into(),
+            text: "Stale steer".into(),
+        }, vec![]).await;
+        assert!(matches!(result, Err(ApiError::Conflict("The intended turn is no longer available."))));
+        assert!(sent.lock().unwrap().is_empty());
+        let counts: (i64, i64) = history.db().unwrap().query_row(
+            "SELECT count(*) FILTER (WHERE text='Replacement'), count(*) FILTER (WHERE detail='steer') FROM journal",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(counts, (1, 0));
         server.abort();
     }
 
