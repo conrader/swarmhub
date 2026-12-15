@@ -145,12 +145,35 @@ struct FleetTodosView: View {
                     }
 
                     if todos.isEmpty {
-                        emptyState(
-                            symbol: "checkmark.circle",
-                            title: "All caught up",
-                            detail: "No open todos across your fleet."
-                        )
-                        .padding(.top, 44)
+                        if !serverErrors.isEmpty {
+                            emptyState(
+                                symbol: "exclamationmark.triangle",
+                                title: "Could not load all todos",
+                                detail: "One or more workspace servers could not be reached. Refresh to try again."
+                            )
+                            .padding(.top, 44)
+                        } else if !loadedOnce {
+                            emptyState(
+                                symbol: "arrow.clockwise",
+                                title: "Todos not loaded yet",
+                                detail: "Refresh to check for open todos across your fleet."
+                            )
+                            .padding(.top, 44)
+                        } else if !unsupportedServers.isEmpty {
+                            emptyState(
+                                symbol: "info.circle",
+                                title: "No open todos from supported servers",
+                                detail: "Connected servers with Fleet Todos have no open todos."
+                            )
+                            .padding(.top, 44)
+                        } else {
+                            emptyState(
+                                symbol: "checkmark.circle",
+                                title: "All caught up",
+                                detail: "No open todos across your fleet."
+                            )
+                            .padding(.top, 44)
+                        }
                     } else {
                         let lookup = todoLookupByServer
                         let sections = Dictionary(grouping: todos) { $0.item.priorityRank }
