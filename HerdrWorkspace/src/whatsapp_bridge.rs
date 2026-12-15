@@ -32,6 +32,8 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod setup;
+
 const WORKER_MJS: &str = include_str!("whatsapp-bridge/worker.mjs");
 const WORKER_PACKAGE_JSON: &str = include_str!("whatsapp-bridge/package.json");
 
@@ -162,6 +164,12 @@ pub(crate) struct SpawnError {
 
 pub(crate) trait TransportFactory: Send + Sync {
     fn availability(&self, state_dir: &Path) -> BridgeAvailability;
+    fn prepare<'a>(
+        &'a self,
+        _state_dir: &'a Path,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
     fn spawn(
         &self,
         state_dir: &Path,
@@ -268,7 +276,7 @@ impl BridgeManager {
     }
 
     /// Returns bridge availability without blocking async worker threads, using a short TTL cache
-    /// so frequent UI polling during pairing does not repeatedly spawn `node --version`.
+    /// so frequent UI polling during pairing does not repeatedly probe Node.js.
     pub(crate) async fn availability_async(self: &Arc<Self>) -> BridgeAvailability {
         {
             let guard = self
@@ -581,9 +589,23 @@ impl BridgeManager {
     ) {
         let mut attempt: usize = 0;
         loop {
+            let prepared = self.factory.prepare(&self.state_dir).await;
+            self.cached_availability
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             let spawned = {
                 let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
                 if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                    return;
+                }
+                if let Err(message) = prepared {
+                    self.record_error(
+                        &account_id,
+                        "disconnected",
+                        &format!("WhatsApp setup failed. {message}"),
+                        now(),
+                    );
                     return;
                 }
                 self.factory.spawn(&self.state_dir, &account_id, &auth_dir)
@@ -1193,37 +1215,27 @@ struct SubprocessTransportFactory;
 impl TransportFactory for SubprocessTransportFactory {
     fn availability(&self, state_dir: &Path) -> BridgeAvailability {
         let bridge_dir = resolve_bridge_dir(state_dir);
-        let _ = materialize_bridge_files(&bridge_dir);
-        let dir_display = bridge_dir.display().to_string();
-
-        if !node_available() {
-            return BridgeAvailability {
-                ready: false,
-                bridge_dir: dir_display,
-                hint: Some(
-                    "Node.js (v18+) is required for the WhatsApp bridge. Install Node.js and try connecting again."
-                        .into(),
-                ),
-            };
-        }
-        let baileys_dir = bridge_dir
-            .join("node_modules")
-            .join("@whiskeysockets")
-            .join("baileys");
-        if !baileys_dir.exists() {
-            return BridgeAvailability {
-                ready: false,
-                bridge_dir: dir_display.clone(),
-                hint: Some(format!(
-                    "WhatsApp bridge dependencies not installed. Run: cd '{dir_display}' && npm install --omit=dev"
-                )),
-            };
-        }
+        let ready = node_available();
         BridgeAvailability {
-            ready: true,
-            bridge_dir: dir_display,
-            hint: None,
+            ready,
+            bridge_dir: bridge_dir.display().to_string(),
+            hint: if !ready {
+                Some(setup::NODE_HINT.into())
+            } else if setup::in_progress(&bridge_dir) {
+                Some("Preparing WhatsApp dependencies…".into())
+            } else {
+                None
+            },
         }
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        state_dir: &'a Path,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            setup::prepare(resolve_bridge_dir(state_dir), Path::new("node"), Path::new("npm")).await
+        })
     }
 
     fn spawn(
@@ -1232,24 +1244,14 @@ impl TransportFactory for SubprocessTransportFactory {
         account_id: &str,
         auth_dir: &Path,
     ) -> Result<WorkerSession, SpawnError> {
-        let avail = self.availability(state_dir);
-        if !avail.ready {
-            return Err(SpawnError {
-                message: avail
-                    .hint
-                    .unwrap_or_else(|| "WhatsApp bridge dependencies are missing.".into()),
-                retryable: false,
-            });
-        }
-        let bridge_dir = PathBuf::from(&avail.bridge_dir);
-        let worker_path = bridge_dir.join("worker.mjs");
+        let bridge_dir = resolve_bridge_dir(state_dir);
         ensure_private_dir(auth_dir).map_err(|e| SpawnError {
             message: format!("Could not prepare private WhatsApp auth dir: {e}"),
             retryable: false,
         })?;
 
         let mut child = Command::new("node")
-            .arg(&worker_path)
+            .arg("worker.mjs")
             .arg("--auth-dir")
             .arg(auth_dir)
             .arg("--account-id")
@@ -1397,7 +1399,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
 
 fn node_available() -> bool {
     std::process::Command::new("node")
-        .arg("--version")
+        .args(["-e", setup::CHECK_NODE])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
