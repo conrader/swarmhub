@@ -10,8 +10,8 @@ use tokio_rustls::{
     rustls::{
         RootCertStore, ServerConfig,
         client::{WebPkiServerVerifier, danger::ServerCertVerifier},
-        pki_types::{PrivateKeyDer, ServerName, UnixTime},
-        server::WebPkiClientVerifier,
+        pki_types::{PrivateKeyDer, ServerName, SubjectPublicKeyInfoDer, UnixTime},
+        server::{ParsedCertificate, WebPkiClientVerifier},
     },
 };
 
@@ -46,17 +46,21 @@ pub(super) fn tailnet(ip: IpAddr) -> bool {
     }
 }
 
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 impl Policy {
     fn validate(&self) -> Result<()> {
         if !(tailnet(self.bind) || cfg!(test) && self.bind.is_loopback())
-            || self.node_id.is_empty()
+            || !valid_id(&self.node_id)
             || self.expires_at <= now()
         {
             return Err("invalid or expired Tailscale enrollment".into());
         }
         let mut pins = std::collections::HashSet::from([&self.server_sha256]);
         for peer in std::iter::once(&self.coordinator).chain(&self.rsi) {
-            if peer.node_id.is_empty() || peer.node_id == self.node_id {
+            if !valid_id(&peer.node_id) {
                 return Err("invalid node identity".into());
             }
             if let Some(old) = &peer.previous
@@ -67,12 +71,26 @@ impl Policy {
             for pin in std::iter::once(&peer.sha256).chain(peer.previous.iter().map(|p| &p.sha256))
             {
                 if pin.len() != 64
-                    || !pin.bytes().all(|b| b.is_ascii_hexdigit())
+                    || !pin
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                     || !pins.insert(pin)
                 {
                     return Err("invalid or duplicate node certificate pin".into());
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_local(&self, status: &Value) -> Result<()> {
+        if status["BackendState"] != "Running"
+            || status["Self"]["ID"] != self.node_id
+            || !status["Self"]["TailscaleIPs"]
+                .as_array()
+                .is_some_and(|ips| ips.iter().any(|ip| ip == &self.bind.to_string()))
+        {
+            return Err("local Tailscale ownership mismatch".into());
         }
         Ok(())
     }
@@ -102,6 +120,7 @@ pub(super) struct Node {
     pub signing: Ed25519KeyPair,
     pub tls: TlsAcceptor,
     pub counters: super::telemetry::Counters,
+    server_spki: SubjectPublicKeyInfoDer<'static>,
     files_digest: String,
 }
 
@@ -154,6 +173,7 @@ impl Node {
                 &[],
                 UnixTime::now(),
             )?;
+        let server_spki = ParsedCertificate::try_from(leaf)?.subject_public_key_info();
         let key = PrivateKeyDer::from_pem_slice(&read(&dir.join("server.key"))?)?;
         let mut config =
             ServerConfig::builder_with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
@@ -168,10 +188,19 @@ impl Node {
             signing: signing_key(dir)?,
             tls: TlsAcceptor::from(Arc::new(config)),
             counters: Default::default(),
+            server_spki,
             files_digest,
         };
         node.current()?;
         Ok(node)
+    }
+
+    pub fn client_pin(&self, leaf: &CertificateDer<'_>) -> Result<String> {
+        // A second certificate can have a different pin but reuse the server key.
+        if ParsedCertificate::try_from(leaf)?.subject_public_key_info() == self.server_spki {
+            return Err("client reused server key".into());
+        }
+        Ok(digest(leaf.as_ref()))
     }
 
     pub fn current(&self) -> Result<()> {
@@ -188,29 +217,24 @@ impl Node {
             return Ok(());
         }
         let status = tailscale(&["status", "--json", "--peers=false"]).await?;
-        if status["BackendState"] != "Running"
-            || status["Self"]["ID"] != self.policy.node_id
-            || !status["Self"]["TailscaleIPs"]
-                .as_array()
-                .is_some_and(|ips| ips.iter().any(|ip| ip == &self.policy.bind.to_string()))
-        {
-            return Err("local Tailscale ownership mismatch".into());
-        }
-        Ok(())
+        self.policy.verify_local(&status)
     }
 
     pub async fn authorize(&self, addr: SocketAddr, pin: &str) -> Result<&'static str> {
         let (role, id) = self.policy.peer(pin).ok_or("unrecognized client")?;
         self.local().await?;
-        #[cfg(test)]
-        if self.policy.bind.is_loopback() && addr.ip().is_loopback() && id == "fixture" {
-            return Ok(role);
-        }
-        if !tailnet(addr.ip()) {
+        if !(tailnet(addr.ip()) || cfg!(test) && addr.ip().is_loopback()) {
             return Err("non-Tailscale peer".into());
         }
-        let who = tailscale(&["whois", "--json", &addr.to_string()]).await?;
-        if who["Node"]["StableID"] != id {
+        // Local traffic need not traverse tailscaled. local() just verified
+        // the bound IP and stable ID against the running daemon's Self record.
+        let matches = if addr.ip() == self.policy.bind {
+            id == self.policy.node_id
+        } else {
+            let who = tailscale(&["whois", "--json", &addr.to_string()]).await?;
+            who["Node"]["StableID"] == id
+        };
+        if !matches {
             return Err("peer identity mismatch".into());
         }
         self.current()?;
@@ -218,9 +242,23 @@ impl Node {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn first_executable<'a>(paths: &[&'a str]) -> Option<&'a str> {
+    use rustix::fs::{Access, access};
+    paths.iter().copied().find(|path| {
+        let path = Path::new(path);
+        path.is_absolute() && path.is_file() && access(path, Access::EXEC_OK).is_ok()
+    })
+}
+
 async fn tailscale(args: &[&str]) -> Result<Value> {
     #[cfg(target_os = "macos")]
-    let cli = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+    let cli = first_executable(&[
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ])
+    .ok_or("no executable Tailscale CLI in trusted locations")?;
     #[cfg(not(target_os = "macos"))]
     let cli = "/usr/bin/tailscale";
     let out = tokio::time::timeout(

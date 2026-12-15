@@ -81,7 +81,7 @@ async fn connection(node: Arc<Node>, tcp: tokio::net::TcpStream, addr: SocketAdd
         .peer_certificates()
         .and_then(|chain| chain.first())
         .ok_or("no client certificate")?;
-    let pin = digest(leaf.as_ref());
+    let pin = node.client_pin(leaf)?;
     let router = routes(Connection { node, addr, pin });
     hyper::server::conn::http1::Builder::new()
         .max_headers(32)

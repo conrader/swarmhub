@@ -43,6 +43,8 @@ for name in server client other rsi untrusted; do
     printf "subjectAltName=IP:127.0.0.1\n" > ext
     openssl x509 -req -in req -CA $ca.pem -CAkey $ca.key -CAcreateserial -days 1 -extfile ext -out $name.pem
 done
+openssl req -new -key server.key -subj /CN=reused -out req
+openssl x509 -req -in req -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -out reused.pem
 "#).output().unwrap();
     assert!(
         output.status.success(),
@@ -57,12 +59,91 @@ done
         )
     };
     let policy = json!({"bind":"127.0.0.1","node_id":"test","expires_at":now()+3600,
-        "server_sha256":pin("server.pem"),"coordinator":{"node_id":"fixture","sha256":pin("client.pem")},
-        "rsi":{"node_id":"fixture","sha256":pin("rsi.pem")}});
+        "server_sha256":pin("server.pem"),"coordinator":{"node_id":"test","sha256":pin("client.pem")},
+        "rsi":{"node_id":"test","sha256":pin("rsi.pem")}});
     let file = path.join("policy.json");
     fs::write(&file, policy.to_string()).unwrap();
     fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
     dir
+}
+
+#[test]
+fn tailscale_path_prefers_first_executable_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    let brew = dir.path().join("brew");
+    let local = dir.path().join("local");
+    let paths = [app, brew, local];
+    let candidates = paths.each_ref().map(|p| p.to_str().unwrap());
+    fs::create_dir(&paths[0]).unwrap();
+    fs::write(&paths[1], "").unwrap();
+    fs::set_permissions(&paths[1], fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(auth::first_executable(&candidates), None);
+    fs::write(&paths[2], "").unwrap();
+    fs::remove_dir(&paths[0]).unwrap();
+    fs::write(&paths[0], "").unwrap();
+    for i in [2, 1, 0] {
+        fs::set_permissions(&paths[i], fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(auth::first_executable(&candidates), Some(candidates[i]));
+    }
+}
+
+#[tokio::test]
+async fn same_node_roles_require_separate_pins_and_keys() {
+    let dir = fixture();
+    let path = dir.path();
+    let file = path.join("policy.json");
+    let mut policy: Value = serde_json::from_slice(&read(&file).unwrap()).unwrap();
+    let node = Node::load(path).await.unwrap();
+    let addr = "127.0.0.1:1234".parse().unwrap();
+    let cert = |name: &str| CertificateDer::from_pem_file(path.join(name)).unwrap();
+    let reused = cert("reused.pem");
+    assert_ne!(digest(reused.as_ref()), node.policy.server_sha256);
+    assert!(node.client_pin(&reused).is_err());
+    for (role, name) in [("coordinator", "client.pem"), ("rsi", "rsi.pem")] {
+        let pin = node.client_pin(&cert(name)).unwrap();
+        assert_eq!(node.authorize(addr, &pin).await.unwrap(), role);
+        for (field, bad) in [
+            ("node_id", json!("")),
+            ("sha256", policy["server_sha256"].clone()),
+            (
+                "previous",
+                json!({"sha256":policy["server_sha256"],"until":now()+60}),
+            ),
+        ] {
+            let mut changed = policy.clone();
+            changed[role][field] = bad;
+            fs::write(&file, changed.to_string()).unwrap();
+            assert!(Node::load(path).await.is_err(), "{role} {field}");
+        }
+        fs::write(&file, policy.to_string()).unwrap();
+    }
+    policy["coordinator"]["node_id"] = json!("remote");
+    fs::write(&file, policy.to_string()).unwrap();
+    let remote = Node::load(path).await.unwrap();
+    let pin = remote.client_pin(&cert("client.pem")).unwrap();
+    assert!(remote.authorize(addr, &pin).await.is_err());
+}
+
+#[test]
+fn local_tailscale_status_requires_running_owner_and_bound_ip() {
+    let policy: auth::Policy = serde_json::from_value(json!({
+        "bind":"100.64.0.1", "node_id":"local", "expires_at":now()+60,
+        "server_sha256":"aa".repeat(32),
+        "coordinator":{"node_id":"local","sha256":"bb".repeat(32)}
+    }))
+    .unwrap();
+    let mut status =
+        json!({"BackendState":"Running","Self":{"ID":"local","TailscaleIPs":["100.64.0.1"]}});
+    policy.verify_local(&status).unwrap();
+    status["Self"]["ID"] = json!("other");
+    assert!(policy.verify_local(&status).is_err());
+    status["Self"]["ID"] = json!("local");
+    status["Self"]["TailscaleIPs"] = json!(["100.64.0.2"]);
+    assert!(policy.verify_local(&status).is_err());
+    status["Self"]["TailscaleIPs"] = json!(["100.64.0.1"]);
+    status["BackendState"] = json!("Stopped");
+    assert!(policy.verify_local(&status).is_err());
 }
 
 #[tokio::test]
@@ -72,6 +153,7 @@ async fn enrollment_fails_closed() {
     let file = path.join("policy.json");
     let policy: Value = serde_json::from_slice(&read(&file).unwrap()).unwrap();
     for (field, bad) in [
+        ("node_id", json!("")),
         ("bind", json!("0.0.0.0")),
         ("bind", json!("192.168.0.1")),
         ("expires_at", json!(now())),

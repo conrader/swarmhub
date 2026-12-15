@@ -11,8 +11,10 @@ or restarted by these commands.
 
 1. Restrict tailnet grants to the coordinator and any approved read-only RSI
    principal on TCP 9443. Verify stable node IDs out of band. The service
-   needs local Tailscale status and whois access via /usr/bin/tailscale on
-   Linux or /Applications/Tailscale.app/Contents/MacOS/Tailscale on macOS.
+   needs local Tailscale status and whois access via `/usr/bin/tailscale` on
+   Linux. On macOS it uses the first executable file in this order
+   `/Applications/Tailscale.app/Contents/MacOS/Tailscale`,
+   `/opt/homebrew/bin/tailscale`, `/usr/local/bin/tailscale`. It never searches `PATH`.
 2. Run `swarmhub-herdr-node node init` as that account. Pin the printed
    base64 Ed25519 public key in the collector. Keep
    `~/.local/state/swarmhub-herdr-node` private (0700). Preserve the signing
@@ -44,6 +46,12 @@ or restarted by these commands.
   "rsi": {"node_id": "replace-with-rsi-id", "sha256": "replace-with-rsi-pin"}
 }
 ```
+
+On the coordinator host, the coordinator or RSI may use the daemon's stable
+node ID. Give each role a separate key pair, certificate and pin. Connect to
+the bound Tailscale IP with mutual TLS. For a caller from that same IP,
+the daemon checks the IP and stable ID against live Tailscale status.
+Remote callers also require a matching Tailscale whois result.
 
 ## Protocol
 
