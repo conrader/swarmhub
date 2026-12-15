@@ -122,7 +122,13 @@ fn snapshot(dir: &Path) -> Result<String> {
 }
 
 impl Node {
-    pub fn load(dir: &Path) -> Result<Self> {
+    pub async fn load(dir: &Path) -> Result<Self> {
+        let dir = dir.to_owned();
+        tokio::task::spawn_blocking(move || Self::load_blocking(&dir)).await?
+    }
+
+    fn load_blocking(dir: &Path) -> Result<Self> {
+        super::telemetry::last_sequence(dir)?;
         let files_digest = snapshot(dir)?;
         let bytes = read(&dir.join("policy.json"))?;
         let policy: Policy = serde_json::from_slice(&bytes)?;

@@ -80,6 +80,16 @@ fn init(dir: &Path) -> Result<()> {
             .open(path)?;
         file.write_all(der.as_ref())?;
         file.sync_all()?;
+        let mut sequence = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("sequence"))?;
+        sequence.write_all(b"0")?;
+        sequence.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
+    } else {
+        telemetry::last_sequence(dir)?;
     }
     println!(
         "{}",
@@ -115,7 +125,7 @@ async fn command(args: &[String], dir: &Path, exe: &Path) -> Result<()> {
         ["probe",copy]=>probe(Path::new(copy)).await,
         ["check"]=>probe(dir).await,
         [] | ["run"]=>{
-            let node=auth::Node::load(dir)?;
+            let node=auth::Node::load(dir).await?;
             node.local().await?;
             let listener=tokio::net::TcpListener::bind((node.policy.bind,9443)).await?;
             api::serve(listener,node).await
@@ -125,9 +135,10 @@ async fn command(args: &[String], dir: &Path, exe: &Path) -> Result<()> {
 }
 
 async fn probe(dir: &Path) -> Result<()> {
-    let node = auth::Node::load(dir)?;
+    let node = auth::Node::load(dir).await?;
     node.local().await?;
-    node.sample()?;
+    let node = std::sync::Arc::new(node);
+    node.sample().await?;
     println!("{}", node.hello());
     Ok(())
 }

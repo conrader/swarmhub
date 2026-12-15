@@ -20,7 +20,7 @@ async fn hello(State(node): State<Arc<Node>>) -> Json<Value> {
     Json(node.hello())
 }
 async fn telemetry(State(node): State<Arc<Node>>) -> Response {
-    match node.sample() {
+    match node.sample().await {
         Ok(value) => Json(value).into_response(),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "sample_unavailable"),
     }

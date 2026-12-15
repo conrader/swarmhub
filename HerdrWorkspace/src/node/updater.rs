@@ -63,9 +63,6 @@ pub(super) async fn apply(
     )?;
     for name in auth::FILES.into_iter().chain(["sequence"]) {
         let path = dir.join(name);
-        if name == "sequence" && !path.try_exists()? {
-            continue;
-        }
         let mut dest = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -80,11 +77,43 @@ pub(super) async fn apply(
     let previous = exe.with_extension("previous");
     fs::rename(backup, &previous)?;
     fs::rename(staged, exe)?;
-    if let Err(failure) = trial(exe, copy.path(), &version).await {
-        fs::rename(previous, exe)?;
-        return Err(failure);
-    }
-    fs::File::open(exe.parent().unwrap())?.sync_all()?;
+    let result = trial(exe, copy.path(), &version).await;
+    finish_swap(exe, &previous, result, |dir| {
+        fs::File::open(dir)?.sync_all()
+    })?;
     println!("Installed node {version}. Restart through the node service manager.");
     Ok(())
+}
+
+fn finish_swap(
+    exe: &Path,
+    previous: &Path,
+    result: Result<()>,
+    sync_dir: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    if result.is_err() {
+        fs::rename(previous, exe)?;
+    }
+    sync_dir(exe.parent().unwrap())?;
+    result
+}
+
+#[test]
+fn failed_second_probe_syncs_restored_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("node");
+    let previous = exe.with_extension("previous");
+    fs::write(&exe, "candidate").unwrap();
+    fs::write(&previous, "original").unwrap();
+    let mut synced = false;
+    let err = finish_swap(&exe, &previous, Err("probe failed".into()), |parent| {
+        assert_eq!(parent, dir.path());
+        assert_eq!(fs::read(&exe)?, b"original");
+        fs::File::open(parent)?.sync_all()?;
+        synced = true;
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(synced);
+    assert_eq!(err.to_string(), "probe failed");
 }

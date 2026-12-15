@@ -65,8 +65,8 @@ done
     dir
 }
 
-#[test]
-fn enrollment_fails_closed() {
+#[tokio::test]
+async fn enrollment_fails_closed() {
     let dir = fixture();
     let path = dir.path();
     let file = path.join("policy.json");
@@ -82,22 +82,22 @@ fn enrollment_fails_closed() {
         let mut changed = policy.clone();
         changed[field] = bad;
         fs::write(&file, changed.to_string()).unwrap();
-        assert!(Node::load(path).is_err(), "{field}");
+        assert!(Node::load(path).await.is_err(), "{field}");
     }
     let mut rotated = policy.clone();
     rotated["coordinator"]["previous"] = json!({"sha256":"aa".repeat(32),"until":now()+90000});
     fs::write(&file, rotated.to_string()).unwrap();
-    assert!(Node::load(path).is_err());
+    assert!(Node::load(path).await.is_err());
     fs::write(&file, policy.to_string()).unwrap();
     fs::set_permissions(path.join("server.key"), fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(Node::load(path).is_err());
+    assert!(Node::load(path).await.is_err());
 }
 
 #[tokio::test]
 async fn loopback_mtls() {
     let dir = fixture();
     let path = dir.path();
-    let node = Node::load(path).unwrap();
+    let node = Node::load(path).await.unwrap();
     let public = node.signing.public_key().as_ref().to_vec();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("https://{}/v1", listener.local_addr().unwrap());
@@ -183,11 +183,60 @@ async fn loopback_mtls() {
             .unwrap();
     }
     assert_eq!(
-        Node::load(path).unwrap().sample().unwrap()["sample"]["sequence"],
+        std::sync::Arc::new(Node::load(path).await.unwrap())
+            .sample()
+            .await
+            .unwrap()["sample"]["sequence"],
         3
     );
     fs::remove_file(path.join("policy.json")).unwrap();
     assert_eq!(rsi.get(&health).send().await.unwrap().status(), 403);
     task.abort();
     let _ = task.await;
+}
+
+#[tokio::test]
+async fn existing_key_never_resets_missing_sequence() {
+    let dir = fixture();
+    let path = dir.path();
+    let node = std::sync::Arc::new(Node::load(path).await.unwrap());
+    let seq = path.join("sequence");
+    assert_eq!(read(&seq).unwrap(), b"0");
+    assert_eq!(node.sample().await.unwrap()["sample"]["sequence"], 1);
+    fs::remove_file(&seq).unwrap();
+    assert!(node.sample().await.is_err());
+    assert!(init(path).is_err());
+    assert!(Node::load(path).await.is_err());
+    assert!(!seq.exists());
+    assert_eq!(
+        signing_key(path).unwrap().public_key().as_ref(),
+        node.signing.public_key().as_ref()
+    );
+}
+
+#[test]
+fn sampling_leaves_sequence_io_to_the_blocking_pool() {
+    let dir = fixture();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let node = std::sync::Arc::new(Node::load(dir.path()).await.unwrap());
+            // Occupy the only blocking worker before polling the sample.
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            ready.await.unwrap();
+            let mut sample = std::pin::pin!(node.sample());
+            assert!(futures_util::poll!(&mut sample).is_pending());
+            assert_eq!(telemetry::last_sequence(dir.path()).unwrap(), 0);
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            assert_eq!(sample.await.unwrap()["sample"]["sequence"], 1);
+        });
 }
