@@ -267,6 +267,7 @@ impl Drafts {
     }
 
     /// Publishes a live streaming draft delta from Fast Front Desk (`fast_desk`), waking SSE streams.
+    #[cfg(test)]
     pub(crate) fn set_fast_draft(&self, key: &str, id: &str, text: &str) {
         if let Ok(mut state) = self.lock() {
             let trimmed = if text.len() > TEXT_LIMIT {
@@ -291,6 +292,7 @@ impl Drafts {
     }
 
     /// Clears any live Fast Front Desk draft for `key` and notifies SSE streams.
+    #[cfg(test)]
     pub(crate) fn clear_fast_draft(&self, key: &str) {
         if let Ok(mut state) = self.lock()
             && state.fast_desk.remove(key).is_some()

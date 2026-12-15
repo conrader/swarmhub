@@ -74,6 +74,7 @@ extension AppStore {
               user.metadata[Submission.problem] == nil,
               let index = turns.nextMessages.firstIndex(where: { $0.id == next.id }),
               turns.submittingDirectFollowUps.insert(user.id).inserted else { return }
+        armWorkspaceReceipt(user, bot: bot)
         turns.nextMessages[index].submissionAttempts += 1
         if user.metadata[Submission.server] == nil { user.metadata[Submission.legacy] = "1" }
         pinSubmission(user, bot: bot)
@@ -127,13 +128,15 @@ extension AppStore {
                     guard saveNow() == nil else { throw CocoaError(.fileWriteUnknown) }
                     let botID = bot.id, userID = user.id
                     let template = user.metadata[Submission.template], model = user.metadata[Submission.model]
+                    let queueOnly = user.metadata[TurnWaitCopy.explicitQueue] == "1"
                     result = try await HerdrClient.withDeliveryTransport { [replyTo] in
                         try await client.enqueue(bot: botID, id: userID, text: text, files: files,
                                                  template: template, model: model, replyTo: replyTo,
-                                                 legacyTaskID: legacyID, legacyCreatedMs: legacyTime, reconcileOnly: reconcileOnly)
+                                                 legacyTaskID: legacyID, legacyCreatedMs: legacyTime, reconcileOnly: reconcileOnly, queueOnly: queueOnly)
                     }
                 }
-                guard let task = result.taskId else { throw HerdrClient.Failure.personQueueUnconfirmed }
+                guard let task = result.taskId, user.workspaceStatus.map({ $0.taskId == task }) ?? true
+                else { throw HerdrClient.Failure.personQueueUnconfirmed }
                 guard herdrServer(for: bot) == server, bots.contains(where: { $0 === bot }),
                       let index = bot.messages.firstIndex(where: { $0 === user }),
                       turns.nextMessages.contains(where: { $0.id == next.id }) else { return }
@@ -144,6 +147,8 @@ extension AppStore {
                 var receipt = HerdrDeliveryReceipt(server: server.id, turn: turn, text: text)
                 receipt.botID = bot.id
                 row.deliveryReceipt = receipt
+                row.workspaceQuestion = user
+                if !user.workspaceRetired && user.workspaceStatus == nil { user.workspaceLine = "Message received." }
                 user.metadata[Self.herdrTaskIDKey] = Self.herdrTaskIDValue(serverID: server.id, taskID: task)
                 user.metadata[Submission.reconnect] = nil
                 endWait(user, in: bot)
@@ -165,6 +170,7 @@ extension AppStore {
                 } else if !previouslyAttempted && user.metadata[Submission.reconcileOnly] == nil {
                     user.metadata[Submission.attempted] = nil
                 }
+                if user.workspaceStatus == nil { user.workspaceLine = nil }
                 user.metadata[Submission.problem] = error.localizedDescription
                 objectWillChange.send()
                 save()
@@ -216,6 +222,7 @@ extension AppStore {
               !next.conversation.messages.contains(where: { $0.metadata[TurnKey.forUser] == user.id.uuidString }),
               recordNextMessage(next, .removed, returnWarning: Submission.abandoned) else { return }
         turns.nextMessages.removeAll { $0.id == next.id }
+        user.retireWorkspaceStatus()
         giveBackBubble(next, warning: Submission.abandoned)
         objectWillChange.send()
         if saveNow() == nil { sendQueuedNextMessage() }
@@ -235,7 +242,8 @@ extension AppStore {
                 }
                 let client = try herdrClient(for: server)
                 let result: HerdrClient.CancelResult = try await client.post("/api/bots/\(bot.id.uuidString.lowercased())/messages/\(task)/cancel", [:])
-                if !result.cancelled { errorMessage = "The workspace could no longer cancel this message." }
+                if result.cancelled { user.retireWorkspaceStatus() }
+                else { errorMessage = "The workspace could no longer cancel this message." }
             } catch { errorMessage = error.localizedDescription }
         }
     }

@@ -33,7 +33,7 @@ extension AppStore {
     /// when the server has no such route or fails: an acknowledgement is never worth an alert.
     func requestAcknowledgement(for row: ChatMessage, bot: Bot, status: QuickAck.Status, replacing: Bool = false, contextAnchor: ChatMessage? = nil) -> Task<String?, Never>? {
         let text = row.content
-        guard bot.backend == .herdr, bot.sampleProfile == nil, replacing || row.metadata[QuickAckKey.sentence] == nil,
+        guard !usesWorkspaceQueue(bot), bot.backend == .herdr, bot.sampleProfile == nil, replacing || row.metadata[QuickAckKey.sentence] == nil,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.count <= QuickAck.textLimit,
               !QuickAck.isTrivial(text, attachmentCount: row.attachments.count),
               let client = try? herdrClient(for: herdrServer(for: bot)) else { return nil }
@@ -128,6 +128,7 @@ extension AppStore {
     /// A late sentence only goes to the bot if the original turn is still waiting.
     /// For a live steer that dispatched immediately, attach the sentence while the steer is still active in the running turn.
     func storeAcknowledgement(_ sentence: String, on row: ChatMessage, bot: Bot) {
+        guard row.metadata[Submission.server] == nil, row.workspaceStatus == nil else { return }
         if let steer = row.metadata[SteerKey.steer] {
             guard (steer == "sent" || steer == "delivered"), turn(in: bot) != nil else { return }
         }

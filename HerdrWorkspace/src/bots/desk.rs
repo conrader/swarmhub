@@ -1030,6 +1030,7 @@ pub(crate) fn is_effectively_working(
 
 /// A queued message can use Fast Front Desk only after the current turn has
 /// been running for three seconds.
+#[cfg(test)]
 pub(crate) fn busy_front_desk_turn(w: &Workspace, core_id: &str, agent: &Terminal) -> Option<(i64, i64)> {
     if !agent.status.as_ref().is_some_and(|status| matches!(status.state.as_str(), "working" | "running")) {
         return None;
@@ -1564,6 +1565,7 @@ fn drain_people(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
 }
 
 /// Starts typing the oldest waiting message of every bot that has none on its way.
+#[cfg(test)]
 pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = drain_people(w);
     handles.extend(drain_background(w));
@@ -1794,6 +1796,9 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     let Ok(agent) = w.core.agent(&agent.address, agent.created_ms).await else {
         return waiting("Waiting for the bot session.");
     };
+    if agent.require_live().is_ok() && launch.as_deref() == agent.launch_key() {
+        crate::fast_desk::observe_wait(w, item.task, &agent);
+    }
     if let Some(request) = &durable {
         if launch.as_deref() != agent.launch_key() {
             return waiting("Waiting for the current bot session.");
@@ -5979,7 +5984,10 @@ Started the background server.\n\
         }
         assert!(!deliver_person(&w, &head()).await);
         assert!(sends.lock().unwrap().is_empty());
+        let status = |task| crate::fast_desk::statuses(&history.reader().unwrap(), Some(task), Some(&w)).unwrap();
+        assert_eq!(status(queued)[0]["state"], "queued_behind_active_work");
         assert!(crate::bot_messages::cancel_pending(&history, &bot.id, queued).unwrap());
+        assert!(status(queued).is_empty());
         assert!(due_people(&history.db().unwrap(), now()).unwrap().contains(&bot.id));
         terminals.lock().unwrap()[0]["status"]["state"] = json!("blocked");
         assert!(!deliver_person(&w, &head()).await);
@@ -5996,6 +6004,8 @@ Started the background server.\n\
         assert_eq!(sends.lock().unwrap().len(), 1);
         assert_eq!(sends.lock().unwrap()[0]["if"], "working");
         assert_eq!(head().task, due);
+        assert_eq!(status(due)[0]["state"], "queued_behind_active_work");
+        assert_eq!(status(due)[0]["final"], false);
         server.abort();
     }
 

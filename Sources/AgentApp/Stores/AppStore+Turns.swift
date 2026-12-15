@@ -287,6 +287,7 @@ extension AppStore {
                 if let taskID = receipt.taskID,
                    let userID = assistant.metadata[TurnKey.forUser],
                    let user = (group as (any Conversation)? ?? bot).messages.first(where: { $0.id.uuidString == userID }) {
+                    assistant.workspaceQuestion = user
                     user.metadata[Self.herdrTaskIDKey] = Self.herdrTaskIDValue(serverID: receipt.server, taskID: taskID)
                 }
                 if group == nil { updateHerdrDelivery(receipt.personQueued == true ? .queued : .acknowledged, for: assistant, in: bot) }
@@ -672,6 +673,7 @@ extension AppStore {
         if let replyToId {
             let key = herdrTaskIDValue(serverID: serverID, taskID: replyToId)
             if let userMessage = messages.last(where: { $0.role == .user && $0.metadata[herdrTaskIDKey] == key }) {
+                if !assistant.content.isEmpty { userMessage.retireWorkspaceStatus() }
                 if assistant.replyToID != userMessage.id {
                     assistant.replyToID = userMessage.id
                     changed = true

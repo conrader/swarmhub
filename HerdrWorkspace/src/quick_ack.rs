@@ -90,6 +90,7 @@ pub(crate) struct Request {
     message_id: String,
     text: String,
     before: Vec<Line>,
+    #[cfg_attr(not(test), expect(dead_code, reason = "legacy wire field"))]
     status: Status,
 }
 
@@ -120,6 +121,7 @@ impl Request {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn prompt(bot_name: &str, request: &Request) -> (String, String) {
     let status = match request.status {
         Status::Steered => "it is being added to the bot's current work",
@@ -529,6 +531,7 @@ impl Cache {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn answer(
     resolved: Option<Resolved>,
     request: &Request,

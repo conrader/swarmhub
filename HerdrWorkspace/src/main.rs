@@ -1340,6 +1340,8 @@ struct AgentView<'a> {
     #[serde(flatten)]
     terminal: &'a core::Terminal,
     opencode_api: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_human_task: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     codex_health: Vec<codex_agent::stream::health::Health>,
     /// Set for a helper: the agent that started it (`helpers`).
@@ -1379,6 +1381,18 @@ impl<'a> AgentView<'a> {
                 .then(|| bot_agent_settings::delivery(w, terminal, Some(&hello.core.id), None).ok().flatten())
                 .flatten(),
             opencode_api: terminal.uses_opencode_api(),
+            active_human_task: terminal.launch_key().and_then(|key| {
+                if terminal.state != "live" || !terminal.status.as_ref()
+                    .is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
+                    || w.approvals.waits_on(key).unwrap_or(true)
+                {
+                    return None;
+                }
+                let (task, _, kind) = bots::turn_guard::active_turn_kind(
+                    &*history.reader().ok()?, &hello.core.id, &terminal.address, terminal.created_ms, Some(key),
+                ).ok()?;
+                (task > 0 && kind == bots::turn_guard::ActiveTurnKind::Human).then_some(task)
+            }),
             codex_health: terminal.launch_key().map(|key| w.drafts.codex_health(key)).unwrap_or_default(),
             bot: terminal.launch_key().and_then(|key| match bots::of_launch(&*history.reader().ok()?, key) {
                 Ok(bots::Who::Bot(bot)) => Some(bot.id),
@@ -2278,6 +2292,8 @@ async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, tex
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Steer {
+    expected_human_task: Option<i64>,
+    client_message_id: Option<String>,
     expected_core: String,
     reference: String,
     text: String,
@@ -2379,7 +2395,7 @@ fn steer_runtime_text(text: &str, on_outbox_turn: bool) -> String {
 }
 
 fn record_steer_task(
-    w: &Workspace, arrival: tokio::time::Instant,
+    w: &Workspace, arrival: tokio::time::Instant, client_id: Option<&str>,
     core_id: &str,
     agent: &core::Terminal,
     text: &str,
@@ -2413,6 +2429,10 @@ fn record_steer_task(
         )?;
     }
     let status = fast_desk::TaskStatus::legacy(&tx, agent, id, true)?;
+    // Correlation only. A steer is never replayed through durable message admission.
+    if let Some(client) = client_id {
+        tx.execute("UPDATE task_status SET client_id=?1 WHERE task=?2", rusqlite::params![client,id])?;
+    }
     tx.commit()?;
     drop(db);
     status.start(w, arrival, Some(agent));
@@ -2516,6 +2536,10 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     let arrival = tokio::time::Instant::now();
     core::validate_task(&body.text)?;
     validate_turn_reference(&body.reference)?;
+    let client_id = body.client_message_id.as_deref().map(str::trim);
+    if client_id.is_some_and(|id| id.is_empty() || id.chars().count() > 128) {
+        return Err(Failure::Input("client_message_id must contain 1 to 128 characters.").into());
+    }
     let hello = w.core.identify().await?;
     if body.expected_core != hello.core.id || (!files.is_empty() && !hello.supports("terminal.put")) {
         return Err(ApiError::Conflict("The selected workspace cannot receive this follow-up."));
@@ -2523,6 +2547,21 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     let agent = w.core.agent(&address, created).await?;
     agent.require_live()?;
     let key = agent.launch_key().ok_or(ApiError::Conflict("No steerable session."))?;
+    if w.approvals.waits_on(key).unwrap_or(true)
+        || agent.status.as_ref().is_some_and(|status| status.state == "blocked")
+    {
+        return Err(ApiError::Conflict("Waiting for approval or a terminal decision."));
+    }
+    if let Some(expected) = body.expected_human_task {
+        let (task, _, kind) = bots::turn_guard::active_turn_kind(
+            &*w.history.reader().map_err(StoreError::from)?, &hello.core.id, &address, created, Some(key),
+        ).map_err(StoreError::from)?;
+        if task <= 0 || task != expected || kind != bots::turn_guard::ActiveTurnKind::Human
+            || !agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
+        {
+            return Err(ApiError::Conflict("The intended turn is no longer available."));
+        }
+    }
     let reviewed = bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
     let text = stage_message(&w, &agent, &hello.core.id, &body.text, &files).await?;
     core::validate_task(&text)?;
@@ -2538,7 +2577,7 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     if let Some(role) = reviewed {
         let _turn = task_turn(&w, &address, created).await;
         bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), Some(&role.bot))?;
-        let record = record_steer_task(&w, arrival, &hello.core.id, &agent, &masked, &files)?;
+        let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
         let sent = match w.core.send_reviewed(&role, &agent, &prompt, Some("working")).await {
             Ok(delivery) => {
                 if delivery.started == Some(true) {
@@ -2546,7 +2585,7 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
                 }
                 Ok(delivery)
             }
-            Err(Failure::Rejected(kind, _)) if kind == "status_mismatch" => {
+            Err(Failure::Rejected(kind, _)) if kind == "status_mismatch" && body.expected_human_task.is_none() => {
                 match w.core.agent(&address, created).await {
                     Ok(current)
                         if current.require_live().is_ok()
@@ -2583,7 +2622,7 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
             .and_then(|name| templates.iter().find(|t| t.name == name))
             .is_some_and(|t| catalog.is_codex(t));
     if is_codex {
-        let record = record_steer_task(&w, arrival, &hello.core.id, &agent, &masked, &files)?;
+        let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
         if let Err(err) = codex_agent::stream::steer(w.history.file(), key, &body.reference, &prompt).await {
             let _ = set_steer_task_state(&w.history, record, "not_sent");
             return Err(err.into());
@@ -2608,14 +2647,14 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     let key = agent.launch_key().ok_or(ApiError::Conflict("No steerable session."))?.to_owned();
     let status_state = agent.status.as_ref().map(|s| s.state.as_str());
     let can_steer_working = matches!(status_state, Some("working" | "running"));
-    let can_fallback_idle = matches!(status_state, Some("idle" | "done"))
+    let can_fallback_idle = body.expected_human_task.is_none() && matches!(status_state, Some("idle" | "done"))
         && !w.approvals.waits_on(&key).unwrap_or(false);
     if !can_steer_working && !can_fallback_idle {
         return Err(ApiError::Conflict("The intended turn is no longer available."));
     }
 
     let _turn = task_turn(&w, &address, created).await;
-    let record = record_steer_task(&w, arrival, &hello.core.id, &agent, &masked, &files)?;
+    let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
     let outcome: Result<core::Delivery, Failure> = if can_steer_working {
         let probe = antigravity_agent::Dispatch::begin(&w.history, &agent, Some(record), &prompt);
         match w.core.send_if_working(&agent, &prompt).await {
@@ -2638,7 +2677,7 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
                 }
                 finish_steer_task(&w.history, record, recovered)
             }
-            Err(Failure::Rejected(_, _)) => {
+            Err(Failure::Rejected(_, _)) if body.expected_human_task.is_none() => {
                 // Guard B: `if:"working"` rejected (409 / status_mismatch race). If the terminal
                 // is still live and idle (or idle with hanging background tasks), fall back to
                 // normal delivery using the same recorded journal row instead of dropping the steer.
@@ -3739,11 +3778,27 @@ mod steer_turn_tests {
         let (sent, _, server) = spawn_mock_core(&socket, agent_json);
         let w = test_workspace(socket, history.clone());
 
+        let stale = steer_turn(
+            w.clone(), ("t1".into(), 1),
+            Steer {
+                expected_human_task: Some(999999),
+                client_message_id: Some("stale".into()),
+                expected_core: "core".into(),
+                reference: CURRENT_TURN.into(),
+                text: "Stale steer".into(),
+            },
+            vec![],
+        ).await;
+        assert!(matches!(stale, Err(ApiError::Conflict(_))));
+        assert!(sent.lock().unwrap().is_empty());
+
         // 1. Steering into a person turn sends clean text and records a journal task with detail='steer'.
         let resp = steer_turn(
             w.clone(),
             ("t1".into(), 1),
             Steer {
+                expected_human_task: None,
+                client_message_id: Some("mac-steer".into()),
                 expected_core: "core".into(),
                 reference: CURRENT_TURN.into(),
                 text: "Quick question".into(),
@@ -3763,6 +3818,7 @@ mod steer_turn_tests {
         })).unwrap();
         let Json(roster) = workspace_roster(&w, hello, vec![], vec![], WorkspaceQuery::default()).unwrap();
         assert_eq!(roster["task_statuses"][0]["task_id"], task_id);
+        assert_eq!(roster["task_statuses"][0]["client_id"], "mac-steer");
         assert_eq!(roster["task_statuses"][0]["state"], "steer_accepted");
         {
             let db = history.db().unwrap();
@@ -3799,6 +3855,8 @@ mod steer_turn_tests {
             w.clone(),
             ("t1".into(), 1),
             Steer {
+                expected_human_task: None,
+                client_message_id: None,
                 expected_core: "core".into(),
                 reference: CURRENT_TURN.into(),
                 text: "Did the build pass?".into(),
@@ -3862,6 +3920,8 @@ mod steer_turn_tests {
             w,
             ("t1".into(), 1),
             Steer {
+                expected_human_task: None,
+                client_message_id: None,
                 expected_core: "core".into(),
                 reference: CURRENT_TURN.into(),
                 text: "Too late".into(),
@@ -3907,6 +3967,8 @@ mod steer_turn_tests {
             w_idle,
             ("t1".into(), 1),
             Steer {
+                expected_human_task: None,
+                client_message_id: None,
                 expected_core: "core".into(),
                 reference: CURRENT_TURN.into(),
                 text: "Please check prod logs".into(),
@@ -4031,6 +4093,8 @@ mod steer_turn_tests {
             w_race,
             ("t1".into(), 1),
             Steer {
+                expected_human_task: None,
+                client_message_id: None,
                 expected_core: "core".into(),
                 reference: CURRENT_TURN.into(),
                 text: "Race condition steer".into(),
@@ -4161,6 +4225,8 @@ Started background server.\n\
             w,
             ("t1".into(), 1),
             Steer {
+                expected_human_task: None,
+                client_message_id: None,
                 expected_core: "core".into(),
                 reference: CURRENT_TURN.into(),
                 text: "Stop the server and summarize".into(),

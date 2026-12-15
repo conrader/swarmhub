@@ -472,7 +472,6 @@ fn limit_line(ctx: &Ctx<'_>, bot: &str, limit: Limit, text: &str) -> rusqlite::R
 #[derive(Debug)]
 pub(crate) struct Sent {
     /// The message's number, which `text` also says.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub id: i64,
     /// What the sending agent reads.
     pub text: String,

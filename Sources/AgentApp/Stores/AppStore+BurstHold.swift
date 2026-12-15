@@ -133,9 +133,9 @@ extension AppStore {
     /// sending, steering or checking, and the merged text and files stay within what the server takes. A burst that
     /// quotes another message never joins.
     func foldableWaitingClaim(for bot: Bot, joining rows: [ChatMessage] = []) -> QueuedNextMessage? {
-        guard storeRestoreOffer == nil, !turns.saveFailing, rows.allSatisfy({ $0.replyToID == nil }),
+        guard !usesWorkspaceQueue(bot), storeRestoreOffer == nil, !turns.saveFailing, rows.allSatisfy({ $0.replyToID == nil }),
               let claim = turns.nextMessages.last(where: { $0.conversation === bot }),
-              claim.kind == .turn, !claim.restored, claim.bubble.role == .user,
+              claim.kind == .turn, !claim.restored, claim.bubble.role == .user, claim.bubble.metadata[Submission.server] == nil,
               claim.bubble.metadata[TurnWaitCopy.key] == "waiting", tracksPredecessor(of: claim.bubble, in: bot),
               !claim.bubble.isDraftSend, claim.bubble.metadata[TurnWaitCopy.explicitQueue] != "1",
               !turns.inFlightSteers.contains(claim.bubble.id), !turns.checkingPromptQueues.contains(claim.id),

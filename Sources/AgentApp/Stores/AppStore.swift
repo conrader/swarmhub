@@ -909,10 +909,14 @@ import AppKit
         }
     }
     /// Dispatch from the selected composer, retaining the draft on refusal.
-    @discardableResult func send(text: String, attachments: [ChatAttachment] = [], queueFollowUp: Bool = false) -> Bool {
+    @discardableResult func send(text: String, attachments: [ChatAttachment] = [], queueFollowUp: Bool = false, steerSession: WorkspaceSteerTarget? = nil) -> Bool {
         guard storeRestoreOffer == nil, let bot = selectedBot, !bot.isReadOnlyArchive, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return false }
         if bot.backend == .herdr, !validateHerdrDraft(text, attachments: attachments, bot: bot) { return false }
-        if !queueFollowUp, burstEligible(bot, replyToID: replyTo?.id) {
+        if let steerSession {
+            let user = ChatMessage(role: .user, content: text, createdAt: now(), replyToID: replyTo?.id, attachments: attachments)
+            if let replyTo { user.metadata[ChoiceReply.quoteKey] = String(SwarmhubBlock.visibleText(replyTo.content).suffix(1200)) }
+            guard usesWorkspaceQueue(bot), sendWorkspaceSteer(user, bot: bot, session: steerSession) else { return false }
+        } else if !queueFollowUp, burstEligible(bot, replyToID: replyTo?.id) {
             guard holdForBurst(text: text, attachments: attachments, bot: bot, replyToID: replyTo?.id) else { return false }
         } else {
             flushBurst(for: bot, settle: true)
@@ -965,6 +969,9 @@ import AppKit
             guard let revised, validateHerdrDraft(revised.request(for: UUID(), guidance: stepGuidance), attachments: attachments, bot: bot) else { return false }
         } else { revised = nil }
         if revised == nil, canSubmitToWorkspace(user, bot: bot) {
+            if let turn = turn(in: bot), turn.steerAvailable, user.metadata[TurnWaitCopy.explicitQueue] != "1" {
+                return steer(user, bot: bot, turn: turn)
+            }
             do { try validateArtifactAccess(user, botID: bot.id) }
             catch { presentError(error.localizedDescription, reason: .send, bot: bot); return false }
             captureAttachments(user, readers: [bot.id])
@@ -972,6 +979,7 @@ import AppKit
             bot.messages.append(user)
             guard waitForTurn(user, in: bot, reason: "Draft on this Mac · awaiting workspace confirmation",
                               predecessor: .independent) else { return false }
+            armWorkspaceReceipt(user, bot: bot)
             sendQueuedNextMessage()
             return true
         }

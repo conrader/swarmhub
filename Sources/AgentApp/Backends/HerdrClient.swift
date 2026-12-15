@@ -148,6 +148,7 @@ struct HerdrClient: Sendable {
         /// has. `warm` stays true until a task has reached the agent, and until then the bridge ends it at
         /// `warmEndsMs` for being idle. An older bridge sends none of them.
         var ready: Bool? = nil, warm: Bool? = nil, warmEndsMs: UInt64? = nil
+        var activeHumanTask: Int? = nil
         var taskId: Int? = nil
         var isLive: Bool { state == "live" }
         var ref: AgentRef { AgentRef(address: address, createdMs: createdMs) }
@@ -176,6 +177,7 @@ struct HerdrClient: Sendable {
         var bridge: HerdrBridgeInfo? = nil
         var attachments: Bool? = nil
         var botSleep: Bool? = nil
+        var taskStatuses: [TaskStatus]? = nil
         var botMessageQueue: Bool? = nil
         var botWorkspaces: Bool? = nil
         var reviewedRolesV1: Bool? = nil
@@ -847,17 +849,26 @@ struct HerdrClient: Sendable {
     }
 
     struct CancelResult: Decodable { let cancelled: Bool }
+    struct TaskStatus: Decodable, Equatable, Sendable {
+        let bot, clientId: String
+        let taskId: Int
+        let revision, state, text: String
+        let final: Bool
+    }
+
     struct QueueStatus: Decodable {
+        var taskStatus: TaskStatus? = nil
         let core, address, state: String
         let createdMs: UInt64
         let detail: String?
     }
 
     func enqueue(bot: UUID, id: UUID, text: String, files: [TaskFile], template: String?, model: String?,
-                 replyTo: (id: Int, core: String)? = nil, legacyTaskID: Int? = nil, legacyCreatedMs: Int64? = nil, reconcileOnly: Bool = false) async throws -> MessageDelivery {
+                 replyTo: (id: Int, core: String)? = nil, legacyTaskID: Int? = nil, legacyCreatedMs: Int64? = nil, reconcileOnly: Bool = false, queueOnly: Bool = false) async throws -> MessageDelivery {
         let path = "/api/bots/\(bot.uuidString.lowercased())/messages"
         var body: [String: Any] = ["text": text, "client_message_id": id.uuidString]
         if let replyTo { body["reply_to"] = ["id": replyTo.id, "core": replyTo.core] }
+        if queueOnly { body["queue_only"] = true }
         if reconcileOnly { body["reconcile_only"] = true }
         body["legacy_task_id"] = legacyTaskID
         body["legacy_created_ms"] = legacyCreatedMs
@@ -1118,16 +1129,22 @@ struct HerdrClient: Sendable {
     /// Throws when that turn ended or cannot take it; the caller then keeps the message queued.
     /// `files` go the way a normal turn's do: the server stages them in the agent's terminal and lists their paths
     /// after the text. Only for a server whose Core stages files (`Workspace.attachments`).
-    func steerCurrentTurn(of agent: Agent, core: String, text: String, files: [TaskFile] = []) async throws {
-        struct Receipt: Decodable { let delivered: Bool }
+    @discardableResult
+    func steerCurrentTurn(of agent: Agent, core: String, text: String, files: [TaskFile] = [], clientID: UUID? = nil) async throws -> Int? {
+        struct Receipt: Decodable { let delivered: Bool; let taskId: Int? }
         let value = text.isEmpty && !files.isEmpty ? "Read the attached files." : text
         try Self.validateMessage(value)
         try TaskFile.validate(files)
-        let body = ["text": Self.plain(value, bytes: Int.max), "expected_core": core, "reference": "current"]
+        var body: [String: Any] = ["text": Self.plain(value, bytes: Int.max), "expected_core": core, "reference": "current"]
+        if let clientID {
+            body["client_message_id"] = clientID.uuidString
+            body["expected_human_task"] = agent.activeHumanTask
+        }
         let path = "/api/agents/\(agent.address)/\(agent.createdMs)/steer"
         do {
             let receipt: Receipt = files.isEmpty ? try await post(path, body) : try await postFileTask(path + "/with-files", body, files: files)
             guard receipt.delivered else { throw Failure.unconfirmedDelivery }
+            return receipt.taskId
         } catch Failure.http(let code, _) where code >= 500 { throw Failure.unconfirmedDelivery }
     }
 

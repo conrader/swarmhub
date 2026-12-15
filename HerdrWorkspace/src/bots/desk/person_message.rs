@@ -147,6 +147,7 @@ impl Request {
                 let Some(key) = agent.launch_key() else {
                     return Err(hold("Waiting for the launch identity."));
                 };
+                crate::fast_desk::observe_wait(w, task, &agent);
                 if w.approvals.waits_on(key).unwrap_or(true)
                     || agent.status.as_ref().is_some_and(|s| s.state == "blocked")
                 {

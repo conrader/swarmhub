@@ -185,6 +185,7 @@ pub(crate) enum Action {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reply {
     #[serde(skip)]
+    #[cfg_attr(not(test), expect(dead_code, reason = "legacy triage tests"))]
     quick_action_name: Option<String>,
     text: String,
     error: Option<String>,
@@ -2633,6 +2634,7 @@ async fn start(
     ))
 }
 
+#[cfg(test)]
 pub(crate) async fn start_from_fast_desk(
     w: &Workspace,
     key: &str,
@@ -2657,6 +2659,7 @@ pub(crate) async fn start_from_fast_desk(
     reply.quick_action_name.ok_or_else(|| "The helper did not receive its task.".into())
 }
 
+#[cfg(test)]
 pub(crate) async fn stop_from_fast_desk(
     w: &Workspace,
     key: &str,

@@ -178,8 +178,26 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     }
     /// Monotonically incremented whenever content, metadata, attachments, turnState, or continuedAt changes in place.
     private(set) var contentRevision: Int = 0
+    // Transient receipt state never enters the transcript, model context or journal.
+    @Published var workspaceLine: String?
+    var workspaceStatus: HerdrClient.TaskStatus?
+    var workspaceRead: ContinuousClock.Instant?
+    var workspaceTimerArmed = false
+    var workspaceRetired = false
+    weak var workspaceQuestion: ChatMessage?
+
+    func retireWorkspaceStatus() {
+        workspaceRetired = true
+        workspaceStatus = nil
+        if workspaceLine != nil { workspaceLine = nil }
+    }
+
     let id: UUID; let role: MessageRole; @Published var content: String {
         didSet {
+            if role == .user && oldValue != content { retireWorkspaceStatus() }
+            if role == .assistant && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                workspaceQuestion?.retireWorkspaceStatus()
+            }
             savedCache = nil
             renderedReply = nil
             cachedUserText = nil

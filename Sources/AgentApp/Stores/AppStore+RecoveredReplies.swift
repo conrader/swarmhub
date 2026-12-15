@@ -148,13 +148,22 @@ extension AppStore {
         guard current() else { return false }
         do {
             if let id = receipt.botID, let task = receipt.taskID {
+                let started = ContinuousClock.now
                 let status: HerdrClient.QueueStatus = try await HerdrClient.withDeliveryTransport {
                     try await client.get("/api/bots/\(id.uuidString.lowercased())/messages/\(task)")
                 }
                 guard current() else { return false }
-                if let user = trigger(of: row, in: conversation), user.metadata[Submission.reason] != status.detail {
-                    user.metadata[Submission.reason] = status.detail
-                    bot.objectWillChange.send()
+                if let user = trigger(of: row, in: conversation) {
+                    row.workspaceQuestion = user
+                    if status.state == "not_sent" || !row.content.isEmpty {
+                        user.retireWorkspaceStatus()
+                    } else {
+                        user.projectWorkspaceStatus(status.taskStatus, task: task, bot: id, server: server.id, started: started)
+                    }
+                    if user.metadata[Submission.reason] != status.detail {
+                        user.metadata[Submission.reason] = status.detail
+                        bot.objectWillChange.send()
+                    }
                 }
                 if status.state == "pending" { return true }
                 if status.state == "not_sent" { outcome = .notSent(status.detail) }
@@ -243,6 +252,7 @@ extension AppStore {
             if receipt.personQueued == true { updateHerdrDelivery(.sent, for: row, in: conversation) }
             restoreSavedAnswer(reply, results: results, for: row, in: bot, group: group, serverID: server.id, journalCore: journalCore)
         }
+        trigger(of: row, in: conversation)?.retireWorkspaceStatus()
         row.deliveryReceipt = nil
         bot.objectWillChange.send()
         objectWillChange.send()
@@ -366,6 +376,7 @@ extension ChatMessage {
         let questions = messages.filter {
             $0.role == .user && $0.metadata[AppStore.herdrTaskIDKey].map(taskKeys.contains) == true
         }
+        for question in questions { question.retireWorkspaceStatus() }
         metadata["sharedWorkspaceQuestionIDs"] = questions.map { $0.id.uuidString }.joined(separator: ",")
     }
 }

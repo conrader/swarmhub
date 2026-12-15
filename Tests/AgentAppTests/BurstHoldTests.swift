@@ -337,7 +337,10 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     for line in ["First a", "First b", "First c"] { #expect(store.send(text: line)) }
     try await waitUntil { store.turn(in: bot) != nil && !turnPosts(bridge).isEmpty }
     for line in ["Then a", "Then b", "Then c"] { #expect(store.send(text: line)) }
-    try await Task.sleep(for: .milliseconds(300))
+    // A held turn can still be launching under parallel test load. Release it
+    // after the follow-up flush, then let queued messages see an idle agent.
+    try await waitUntil { store.turns.bursts[bot.id] == nil && store.turns.inFlightSteers.isEmpty }
+    bridge.liveNames.forEach { bridge.setState("idle", for: $0) }
     bridge.release("Done.")
     // Lines that waited behind the first turn start (and count) once it ends.
     try await waitUntil { store.runningTurns.isEmpty && store.turns.nextMessages.isEmpty }

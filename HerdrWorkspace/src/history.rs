@@ -1135,6 +1135,7 @@ impl History {
         )? == 1)
     }
 
+    #[cfg(test)]
     pub(crate) fn waiting_to_preempt(db: &Connection, bot: &str) -> rusqlite::Result<Option<i64>> {
         db.query_row(
             "SELECT min(created_at_ms) FROM person_pending
@@ -1143,6 +1144,7 @@ impl History {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn fast_desk_task_waiting(
         db: &Connection, task: i64, bot: &str, key: &str,
     ) -> rusqlite::Result<bool> {
@@ -1155,6 +1157,7 @@ impl History {
     }
 
     /// The delivery worker and the Fast Front Desk can only settle a task once.
+    #[cfg(test)]
     pub(crate) fn reconcile_fast_desk_task(
         db: &Connection, task: i64, bot: &str, key: &str,
     ) -> rusqlite::Result<bool> {
@@ -2377,6 +2380,7 @@ fn stamp_reply_links(
             }
             valid
         }
+        #[cfg(test)]
         ReplyLinks::Interim => return Ok(()),
     };
     if tasks.is_empty() && live {
@@ -2396,6 +2400,7 @@ fn stamp_reply_links(
 
 enum ReplyLinks {
     Live,
+    #[cfg(test)]
     Interim,
     Captured { tasks: Vec<i64>, after: i64, captured_ns: Option<i64> },
 }
@@ -2498,6 +2503,7 @@ pub(crate) fn publish_recovered_reply_on(
 }
 
 /// An interim reply leaves the queued task awaiting the main bot's answer.
+#[cfg(test)]
 pub(crate) fn publish_interim_reply_on(
     db: &Connection,
     launch_key: &str,
@@ -2541,6 +2547,7 @@ fn publish_reply_with_links(
             )?,
             _ => false,
         };
+        #[cfg(test)]
         if matches!(links, ReplyLinks::Interim) {
             return Ok(true);
         }

@@ -105,12 +105,18 @@ struct HerdrHelperOverview {
     }
 }
 
+struct WorkspaceSteerTarget: Equatable {
+    let session: HerdrClient.AgentRef
+    let task: Int
+}
+
 /// A workspace read can confirm that a bot has no session, even when a cached model reading still has one.
 struct HerdrAgentPresence: Equatable {
     let server: HerdrServer
     let session: HerdrClient.AgentRef?
     let vaultSessionStale: Bool?
     let isActive: Bool
+    var steerableSession: WorkspaceSteerTarget? = nil
     let usage: HerdrClient.SessionUsage?
     let template: String?
     let program: String?
@@ -131,6 +137,7 @@ struct HerdrAgentPresence: Equatable {
         server == other.server
             && session == other.session
             && vaultSessionStale == other.vaultSessionStale
+            && steerableSession == other.steerableSession
             && isActive == other.isActive
             && template == other.template
             && program == other.program
@@ -499,6 +506,7 @@ extension AppStore {
         let request = needsLogin && !herdrTunnels.isOpen(serverID) ? server : nil
         if sshLoginRequests[serverID] != request { sshLoginRequests[serverID] = request }
         if let workspace {
+            if let statuses = workspace.taskStatuses { projectWorkspaceStatuses(statuses, on: server, started: started) }
             let gainedQueue = botQueueCores[server] == nil && workspace.botMessageQueue == true
             botQueueCores[server] = workspace.botMessageQueue == true ? workspace.core ?? "" : nil
             // A bridge can come back or upgrade without a Mac network path change.
@@ -542,6 +550,9 @@ extension AppStore {
                     template = HerdrAgentReading.template(own: nextTemplate, shared: nil, in: usableTemplates).template
                 }
                 presence[bot.id] = HerdrAgentPresence(server: server, agent: direct, program: template?.programName, nextTemplate: nextTemplate)
+                if workspace.currentTurnSteer == true, workspace.taskStatuses != nil, let direct, let task = direct.activeHumanTask {
+                    presence[bot.id]?.steerableSession = WorkspaceSteerTarget(session: direct.ref, task: task)
+                }
                 if let direct, var reading = herdrAgentReadings[bot.id], reading.session == direct.ref,
                    reading.core == workspace.core, reading.codexSessionModel != direct.codexSessionModel {
                     reading.codexSessionModel = direct.codexSessionModel

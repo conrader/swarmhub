@@ -14,7 +14,9 @@
 #![allow(dead_code)]
 
 use super::rotation::{LARGE_WINDOW_CONTEXT_TOKENS, is_large_window};
-use crate::{Workspace, core::Terminal, history::History, live_reply::Drafts};
+#[cfg(test)]
+use crate::history::History;
+use crate::{Workspace, core::Terminal, live_reply::Drafts};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -935,6 +937,7 @@ const AGY_PREEMPT_GRACE: std::time::Duration = std::time::Duration::from_secs(9)
 const AGY_PREEMPT_STEER: &str = "[From SwarmHub] Human waiting. Wrap up this turn now.";
 
 /// The caller holds the terminal task gate while validating the pending request and recording the result.
+#[cfg(test)]
 pub(crate) async fn interrupt_fast_desk_turn(
     w: &Workspace,
     core_id: &str,

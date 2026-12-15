@@ -232,17 +232,23 @@ struct MessageRowView: View, @MainActor Equatable {
                         Button("Stop checking and continue queue") { storeRef?.store.abandonSubmission(message) }
                     }
                 }
+                if let line = message.workspaceStatusLine {
+                    Text(verbatim: line).font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("chat.message.workspaceStatus")
+                }
                 if let delivery = HerdrMessageDelivery(message) {
                     if delivery == .queued, message.metadata[AppStore.Submission.server] != nil {
-                        if let reason = message.metadata[AppStore.Submission.reason] {
-                            Text(reason).font(.caption).foregroundStyle(.secondary)
-                        }
                         Button("Cancel queued message") { storeRef?.store.cancelSubmission(message) }
                     }
-                    Text(delivery.queuedTranscriptLine ?? delivery.line).font(.caption2).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("chat.message.deliveryStatus")
+                    if message.workspaceStatusLine == nil || delivery == .failed || delivery == .unconfirmed {
+                        // Only the server can say whether another turn blocks a durable message.
+                        let legacy = message.metadata[AppStore.Submission.server] == nil
+                        Text(legacy ? delivery.queuedTranscriptLine ?? delivery.line : delivery.line)
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("chat.message.deliveryStatus")
+                    }
                 }
-                if message.isSteer || message.isCorrection, let caption = SteerCopy.caption(message) {
+                if message.workspaceLine == nil, message.isSteer || message.isCorrection, let caption = SteerCopy.caption(message) {
                     if message.failedSteerRecipient != nil {
                         Label(TurnKey.notSentLabel, systemImage: "exclamationmark.circle.fill").font(.caption2).foregroundStyle(AppColor.failure)
                     } else {

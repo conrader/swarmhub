@@ -618,13 +618,15 @@ private struct ChatComposerHost: View {
             edit = nil
         }
         let dock = ChatComposerDock(queue: queue, decision: decision, edit: edit)
-        return ComposerView(text: $draft, attachments: attachments, jump: jump, isStreaming: store.isStreaming(in: bot), canStop: store.canStop(in: bot), isStopping: store.isStopping(bot), canSteer: store.canSteer(in: bot), awaitingSteer: store.turn(in: bot)?.awaitingSteerCapability == true, hint: store.steerHint ?? store.herdrFirstReplyHint(for: bot),
-                     send: { send(queueFollowUp: !store.isStreaming(in: bot) && store.herdrPresence(for: bot)?.isActive == true) }, stop: {
+        let session = !store.isStreaming(in: bot) && store.usesWorkspaceQueue(bot) && !store.herdrWaits(bot).waits
+            ? store.herdrPresence(for: bot)?.steerableSession : nil
+        return ComposerView(text: $draft, attachments: attachments, jump: jump, isStreaming: store.isStreaming(in: bot) || session != nil, canStop: store.canStop(in: bot), isStopping: store.isStopping(bot), canSteer: store.canSteer(in: bot) || session != nil, awaitingSteer: store.turn(in: bot)?.awaitingSteerCapability == true, hint: store.steerHint ?? store.herdrFirstReplyHint(for: bot),
+                     send: { send(steerSession: session) }, stop: {
                          UIClickDiagnostics.shared.recordUIAction(action: "stop_turn", source: "composer_stop", botID: bot.id, botName: bot.name)
                          store.stop(bot)
                      },
                      queueFollowUp: bot.backend == .herdr ? { send(queueFollowUp: true) } : nil,
-                     workspaceQueued: store.isWorkspaceQueued(in: bot),
+                     workspaceQueued: store.isWorkspaceQueued(in: bot) || session != nil,
                      deliveryNotice: notice,
                      dismissDeliveryNotice: store.canDismissHerdrDeliveryNotice(for: bot) ? { store.dismissHerdrDeliveryNotice(for: bot) } : nil,
                      openDeliveryTerminal: decision == nil ? openDeliveryTerminal : nil,
@@ -764,7 +766,7 @@ private struct ChatComposerHost: View {
         UIClickDiagnostics.shared.recordUIAction(action: "attach_files", source: "chat_composer", botID: bot.id, botName: bot.name, details: ["count": String(urls.count)])
         intake.attach(urls, store: store)
     }
-    private func send(queueFollowUp: Bool = false) {
+    private func send(queueFollowUp: Bool = false, steerSession: WorkspaceSteerTarget? = nil) {
         guard store.openConversation === bot else {
             UIClickDiagnostics.shared.recordActionDropped(
                 action: "composer_send",
@@ -804,12 +806,12 @@ private struct ChatComposerHost: View {
         }
         // The bubble shows at once. Whether the server takes files is checked by the turn itself, which reads the
         // workspace anyway (`HerdrClient.deliver`), and a refusal shows on the message's row.
-        submit(value, items: items, queueFollowUp: queueFollowUp)
+        submit(value, items: items, queueFollowUp: queueFollowUp, steerSession: steerSession)
     }
 
-    private func submit(_ value: String, items: [ChatAttachment], queueFollowUp: Bool) {
+    private func submit(_ value: String, items: [ChatAttachment], queueFollowUp: Bool, steerSession: WorkspaceSteerTarget? = nil) {
         viewport.latest() // Sending always returns to the newest, wherever the person was reading.
-        if store.send(text: value, attachments: items, queueFollowUp: queueFollowUp) {
+        if store.send(text: value, attachments: items, queueFollowUp: queueFollowUp, steerSession: steerSession) {
             UIClickDiagnostics.shared.recordUIAction(
                 action: "composer_send",
                 source: "chat_composer",

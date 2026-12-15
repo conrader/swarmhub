@@ -3,14 +3,17 @@
 //! Person receipts use only the pinned subscription CLI. Main delivery owns
 //! actions and final replies. The legacy triage protocol is separate.
 
+#[cfg(test)]
+use crate::history::State as DeliveryState;
 use crate::{
     Workspace,
     bots::{self, memory, rules},
-    history::{History, State as DeliveryState, StoreError, now},
+    history::{History, StoreError, now},
     live_reply::Drafts,
     runtimes::{ModelAgent, is_banned_model},
     secret_mask,
 };
+#[cfg(test)]
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -27,17 +30,28 @@ use std::{
 
 const CONFIG_FILE: &str = "fast-desk.json";
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
+#[cfg(test)]
 const DEFAULT_GEMINI_BASE: &str = "https://generativelanguage.googleapis.com";
+#[cfg(test)]
 const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+#[cfg(test)]
 const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com/v1";
+#[cfg(test)]
 const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
+#[cfg(test)]
 const DEFAULT_TIMEOUT_MS: u64 = 20_000;
 pub(crate) const BUSY_TRIAGE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
 const RECENT_MESSAGES_LIMIT: usize = 15;
+#[cfg(test)]
 const MAX_HEADER_BUFFER_BYTES: usize = 160;
+#[cfg(test)]
 const MAX_ACTION_HEADER_BYTES: usize = 24 * 1024;
+#[cfg(test)]
 const MAX_REPLY_BYTES: usize = 24 * 1024;
+#[cfg(test)]
 const MAX_COHERENCE_CHARS: usize = 360;
 
 /// Adaptive thinking effort hint propagated to heavy CLI turns and launches.
@@ -354,7 +368,8 @@ struct FileConfig {
     api_key: Option<String>,
     base_url: Option<String>,
     model: Option<String>,
-    timeout_ms: Option<u64>,
+    #[serde(rename = "timeout_ms")]
+    _timeout_ms: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -383,14 +398,8 @@ impl fmt::Debug for FastDeskConfig {
     }
 }
 
+#[cfg(test)]
 impl FastDeskConfig {
-    /// Loads Fast Front Desk configuration from `<journal_dir>/fast-desk.json` or environment
-    /// variables. Uses the subscription CLI unless a direct API key is explicitly configured.
-    pub(crate) fn load(journal_path: &Path) -> Option<Self> {
-        let env_lookup = |k: &str| std::env::var(k).ok();
-        Self::load_with_env(journal_path, env_lookup)
-    }
-
     pub(crate) fn load_with_env(
         journal_path: &Path,
         env_var: impl Fn(&str) -> Option<String>,
@@ -493,7 +502,7 @@ impl FastDeskConfig {
 
         let timeout_ms = file_cfg
             .as_ref()
-            .and_then(|c| c.timeout_ms)
+            .and_then(|c| c._timeout_ms)
             .unwrap_or(DEFAULT_TIMEOUT_MS)
             .clamp(1_000, 60_000);
 
@@ -554,6 +563,7 @@ pub(crate) fn redact_output(text: &str, api_key: &str) -> String {
 
 /// One recent exchange line fed to Fast Front Desk.
 #[derive(Clone, Debug)]
+#[cfg(test)]
 pub(crate) struct RecentMessage {
     pub role: &'static str,
     pub text: String,
@@ -561,6 +571,7 @@ pub(crate) struct RecentMessage {
 
 /// Full context bundle fed to the Fast Front Desk model for triage.
 #[derive(Clone, Debug)]
+#[cfg(test)]
 pub(crate) struct TriageContext {
     pub bot_name: String,
     pub bot_instructions: String,
@@ -571,6 +582,7 @@ pub(crate) struct TriageContext {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg(test)]
 pub(crate) enum QuickAction {
     TodoAdd { title: String, eta: Option<String>, parent_id: Option<i64>, active: Option<bool> },
     TodoDone { id: i64 },
@@ -581,6 +593,7 @@ pub(crate) enum QuickAction {
     HelperStop { name: String },
 }
 
+#[cfg(test)]
 impl QuickAction {
     fn valid(&self, api_key: &str) -> bool {
         let plain = |value: &str| {
@@ -607,6 +620,7 @@ impl QuickAction {
 
 /// Structured first-line routing decision parsed from the Fast Front Desk stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) enum Route {
     Direct,
     Action(Option<QuickAction>),
@@ -615,6 +629,7 @@ pub(crate) enum Route {
 
 /// Final result of a Fast Front Desk triage & streaming pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) enum Outcome {
     Direct { reply: String },
     Action(QuickAction),
@@ -624,11 +639,13 @@ pub(crate) enum Outcome {
 /// Incremental SSE frame parser supporting arbitrary TCP chunk boundaries, `\r\n` & `\n`,
 /// comments (`: ...`), and multi-line `data:` fields.
 #[derive(Default)]
+#[cfg(test)]
 pub(crate) struct SseParser {
     line_buf: Vec<u8>,
     data_lines: Vec<String>,
 }
 
+#[cfg(test)]
 impl SseParser {
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<String> {
         let mut events = Vec::new();
@@ -684,6 +701,7 @@ impl SseParser {
 
 /// Extracts text deltas from a single SSE `data` payload for the given provider.
 /// Returns `Ok(None)` for `[DONE]` or empty keepalive chunks.
+#[cfg(test)]
 pub(crate) fn extract_sse_delta(provider: Provider, data: &str) -> Option<String> {
     let trimmed = data.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
@@ -714,6 +732,7 @@ pub(crate) fn extract_sse_delta(provider: Provider, data: &str) -> Option<String
     }
 }
 
+#[cfg(test)]
 fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
@@ -722,6 +741,7 @@ fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 /// Parses the structured first routing line (and any inline reply/ack text on the same line):
 /// - `MODE: DIRECT`
 /// - `MODE: ESCALATE low|medium|high`
+#[cfg(test)]
 fn parse_route_prefix<'a>(line: &'a str, fallback_effort: EffortHint) -> Option<(Route, &'a str)> {
     let inner = line
         .trim_end_matches(['\r', '\n'])
@@ -776,6 +796,7 @@ fn parse_route_prefix<'a>(line: &'a str, fallback_effort: EffortHint) -> Option<
 }
 
 /// Incremental state machine that parses the first routing line and then streams body deltas.
+#[cfg(test)]
 pub(crate) struct TriageStream {
     fallback_effort: EffortHint,
     header_buf: String,
@@ -783,6 +804,7 @@ pub(crate) struct TriageStream {
     body: String,
 }
 
+#[cfg(test)]
 impl TriageStream {
     pub(crate) fn new(fallback_effort: EffortHint) -> Self {
         Self {
@@ -913,6 +935,7 @@ impl TriageStream {
     }
 }
 
+#[cfg(test)]
 fn remaining_capacity(current: usize, slice: &str) -> &str {
     let rem = MAX_REPLY_BYTES.saturating_sub(current);
     if slice.len() <= rem {
@@ -925,6 +948,7 @@ fn remaining_capacity(current: usize, slice: &str) -> &str {
     &slice[..end]
 }
 
+#[cfg(test)]
 fn build_triage_prompts(ctx: &TriageContext, allow_actions: bool) -> (String, String) {
     let instructions_preview = memory::one_line(&ctx.bot_instructions, 320);
     let (action_mode, action_rules, action_body) = if allow_actions {
@@ -996,6 +1020,7 @@ fn build_triage_prompts(ctx: &TriageContext, allow_actions: bool) -> (String, St
     (system, user)
 }
 
+#[cfg(test)]
 fn build_request_body(config: &FastDeskConfig, system: &str, user: &str, max_tokens: u32) -> Value {
     match config.provider {
         Provider::Antigravity => unreachable!("CLI provider has no HTTP body"),
@@ -1025,6 +1050,7 @@ fn build_request_body(config: &FastDeskConfig, system: &str, user: &str, max_tok
     }
 }
 
+#[cfg(test)]
 fn http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -1033,6 +1059,7 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
         .build()
 }
 
+#[cfg(test)]
 fn build_headers(config: &FastDeskConfig) -> Option<HeaderMap> {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -1051,6 +1078,7 @@ fn build_headers(config: &FastDeskConfig) -> Option<HeaderMap> {
 
 /// Streams a triage & response call against the configured Direct API, invoking `on_delta`
 /// with each redacted body token delta as it arrives.
+#[cfg(test)]
 pub(crate) async fn stream_triage(
     config: &FastDeskConfig,
     ctx: &TriageContext,
@@ -1190,6 +1218,7 @@ async fn subscription_text(config: &FastDeskConfig, system: &str, user: &str) ->
 }
 
 /// Loads up to `RECENT_MESSAGES_LIMIT` recent exchanges for the bot's session (oldest first).
+#[cfg(test)]
 pub(crate) fn load_recent_messages(
     db: &Connection,
     bot_id: &str,
@@ -1219,6 +1248,7 @@ pub(crate) fn load_recent_messages(
     Ok(rows.into_iter().filter(|m| !m.text.is_empty()).collect())
 }
 
+#[cfg(test)]
 fn clean_exchange_text(raw: &str) -> String {
     let mut s = raw.trim();
     if let Some(rest) = s.strip_prefix("[SwarmHub message #")
@@ -1233,6 +1263,7 @@ fn clean_exchange_text(raw: &str) -> String {
 }
 
 /// Builds a `TriageContext` from a fast, read-only SQLite snapshot.
+#[cfg(test)]
 pub(crate) fn build_context(
     db: &Connection,
     bot_id: &str,
@@ -1256,6 +1287,7 @@ pub(crate) fn build_context(
 
 /// Formats the compact deferred coherence note queued for the heavy CLI lane after a
 /// Fast Front Desk `DIRECT` reply so the heavy agent stays coherent on its next turn.
+#[cfg(test)]
 pub(crate) fn format_coherence_note(user_message: &str, reply: &str) -> String {
     let q = memory::one_line(&secret_mask::mask(user_message), 120);
     let a = memory::one_line(&secret_mask::mask(reply), 180);
@@ -1286,6 +1318,7 @@ pub(crate) fn commit_direct_reply(
     Ok(())
 }
 
+#[cfg(test)]
 fn commit_reply(
     history: &History,
     bot_id: &str,
@@ -1380,6 +1413,7 @@ impl PendingAction<'_> {
         format!("fast-desk-action-{}", self.task)
     }
 
+    #[cfg(test)]
     fn settle(
         &self,
         ctx: &bots::Ctx<'_>,
@@ -1460,6 +1494,7 @@ impl PendingAction<'_> {
         }
     }
 
+    #[cfg(test)]
     fn todo(&self, history: &History, action: QuickAction) -> Result<(), StoreError> {
         use bots::todos::{Placement, TodoPatch, create_one, patch};
 
@@ -1497,6 +1532,7 @@ impl PendingAction<'_> {
         })?
     }
 
+    #[cfg(test)]
     async fn execute(
         &self,
         w: &Workspace,
@@ -1623,6 +1659,7 @@ async fn route_busy_message(
     false
 }
 
+#[cfg(test)]
 pub(crate) async fn preempt_after_fast_desk(
     history: &History,
     task: i64,
@@ -1631,10 +1668,12 @@ pub(crate) async fn preempt_after_fast_desk(
     !handled.await && history.release_fast_desk_preemption(task).unwrap_or(false)
 }
 
+#[cfg(test)]
 async fn busy_triage(provider: impl Future<Output = Option<Outcome>>) -> Option<Outcome> {
     tokio::time::timeout(BUSY_TRIAGE_TIMEOUT, provider).await.ok().flatten()
 }
 
+#[cfg(test)]
 fn finish_busy_message(
     history: &History,
     drafts: &Drafts,
@@ -3093,15 +3132,39 @@ fn active(agent: &crate::core::Terminal) -> bool {
         .is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
 }
 
+// A guard's yield signal is not acceptance of the queued human message.
+// Only the desk's current session and a live approval can establish a blocker.
+pub(crate) fn observe_wait(w: &Workspace, task: i64, agent: &crate::core::Terminal) {
+    let Some(key) = agent.launch_key() else { return };
+    let state = match w.approvals.waits_on(key) {
+        Ok(true) => "awaiting_approval",
+        Ok(false) if active(agent) => "queued_behind_active_work",
+        Ok(false) => "received",
+        Err(_) => return,
+    };
+    if let Ok(db) = crate::history::connect(w.history.file(), Duration::ZERO)
+        && db.execute(
+            "UPDATE task_status SET state=?2, observed_launch=?3
+             WHERE task=?1 AND (state!=?2 OR observed_launch IS NOT ?3)
+             AND state IN ('received','queued_behind_active_work','awaiting_approval')
+             AND EXISTS (SELECT 1 FROM person_pending WHERE task=?1 AND state='pending')",
+            params![task, state, key],
+        ).ok() == Some(1)
+    {
+        w.history.notify_changed();
+    }
+}
+
 pub(crate) fn observed_start(history: &History, task: i64) {
     // Core's explicit start observation is stronger than a dispatch marker.
     // Avoid holding up delivery bookkeeping if the optional write is busy.
     if let Ok(db) = crate::history::connect(history.file(), Duration::ZERO) {
-        let _ = db.execute(
+        let changed = db.execute(
             "UPDATE task_status SET state='working'
             WHERE task=?1 OR task IN (SELECT task FROM person_turn_members WHERE lead=?1)",
             [task],
         );
+        if changed.is_ok_and(|n| n > 0) { history.notify_changed(); }
     }
 }
 
@@ -3131,7 +3194,7 @@ fn project(
     approvals: Option<&crate::approvals::Desk>,
 ) -> rusqlite::Result<Vec<Value>> {
     let mut sql = String::from(
-        "SELECT s.bot,s.client_id,s.task,s.revision,s.state,s.ack,j.state,j.detail,
+        "SELECT s.bot,s.client_id,s.task,s.revision,s.state,s.ack,j.state,
             (SELECT a.launch_key FROM session_active_task a JOIN journal l ON l.launch_key=a.launch_key
              WHERE l.core_id=j.core_id AND l.address=j.address AND l.created_ms=j.created_ms
              AND a.task_id=coalesce((SELECT lead FROM person_turn_members WHERE task=j.id),j.id)),s.observed_launch
@@ -3146,8 +3209,7 @@ fn project(
         let saved: String = row.get(4)?;
         let ack: Option<String> = row.get(5)?;
         let delivery: String = row.get(6)?;
-        let detail: Option<String> = row.get(7)?;
-        let launch: Option<String> = row.get(8)?;
+        let launch: Option<String> = row.get(7)?;
         if let (Some(key), Some(drafts)) = (&launch, drafts)
             && drafts
                 .preview(key)
@@ -3157,8 +3219,8 @@ fn project(
         {
             continue;
         }
-        let observed: Option<String> = row.get(9)?;
-        let waiting = launch.as_deref().or(observed.as_deref())
+        let observed: Option<String> = row.get(8)?;
+        let waiting = launch.as_deref().or(observed.as_deref().filter(|_| delivery == "pending"))
             .zip(approvals).is_some_and(|(key, desk)| desk.waits_on(key).unwrap_or(false));
         let (state, text) = match saved.as_str() {
             "steer_accepted" => ("steer_accepted", "Steer accepted."),
@@ -3167,10 +3229,7 @@ fn project(
                 ("awaiting_approval", "Waiting for approval.")
             }
             "working" if launch.is_some() => ("working", "Working on your message."),
-            _ if delivery == "pending"
-                && (saved == "queued_behind_active_work"
-                    || detail.as_deref() == Some("Waiting for the current task to finish.")) =>
-            {
+            "queued_behind_active_work" if delivery == "pending" => {
                 ("queued_behind_active_work", "Queued behind active work.")
             }
             _ => ("received", "Message received."),
