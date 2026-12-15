@@ -1,4 +1,4 @@
-use crate::{Workspace, token_matches};
+use crate::{Workspace, sessions::SessionBackend, token_matches};
 use axum::{
     Router,
     extract::{
@@ -182,13 +182,12 @@ async fn session(w: Workspace, id: String, created: u64, mut ws: WebSocket) {
             if w.core.identify().await.ok()?.core.id != *expected { return None; }
         }
         // A bot's agent, or a terminal that signs an AI program in again.
-        let agent = match w.core.agent(&id, created).await {
+        let agent = match w.core.get(&id, created).await {
             Ok(agent) => agent,
             Err(_) => w.core.sign_in_terminal(&id, created).await.ok()?,
         };
         agent.require_live().ok()?;
-        attach(
-            &w.core.0,
+        w.core.attach(
             &agent.address,
             created,
             connect.cols,
@@ -352,7 +351,7 @@ fn valid_size(cols: u16, rows: u16) -> bool {
     (2..=300).contains(&cols) && (1..=120).contains(&rows)
 }
 
-async fn attach(
+pub(crate) async fn attach(
     path: &std::path::Path,
     id: &str,
     created: u64,

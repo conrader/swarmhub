@@ -17,6 +17,7 @@
 
 use crate::{
     Workspace,
+    dispatch::TurnTransport,
     core::{self, Delivery, Failure, Terminal},
     history::{History, StoreError, now},
 };
@@ -655,7 +656,7 @@ async fn send_prompt(
     loop {
         wait.before_write(w, agent)?;
         let probe = crate::antigravity_agent::Dispatch::begin(&w.history, agent, record, &typed);
-        match w.core.send_terminal(agent, &typed, guard_state).await {
+        match w.core.submit(agent, &typed, guard_state).await {
             Ok(sent) => {
                 let observed = || probe.as_ref().is_some_and(|p| p.observed(&w.history));
                 let mut outcome = w.core.recover_send(agent, &typed, &prompt, sent, observed, |has_input| {

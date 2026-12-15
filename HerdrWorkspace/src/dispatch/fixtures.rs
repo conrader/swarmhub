@@ -1,0 +1,648 @@
+//! Test-only providers. No process, filesystem, network or live workspace.
+use super::*;
+use crate::{
+    core::{FileLines, LaunchEnv, LaunchSource, Output, Program, Ran, StagedFile, Written},
+    machines::transport::ProjectTransport,
+    sessions::SessionBackend,
+};
+use serde_json::{Value, json};
+use std::{cell::RefCell, collections::BTreeMap};
+
+#[derive(Default)]
+struct Fake {
+    terminals: RefCell<BTreeMap<String, Value>>,
+    inputs: RefCell<Vec<(String, String)>>,
+    staged: RefCell<BTreeMap<(String, String), Vec<u8>>>,
+}
+
+impl Fake {
+    async fn live(&self, agent: &Terminal) -> Result<Terminal, Failure> {
+        let current = self.reconcile(agent).await?;
+        current.require_live()?;
+        Ok(current)
+    }
+    async fn launch(&self, provider: &str) -> Terminal {
+        self.launch_session(
+            "test".into(),
+            LaunchSource::Warm(provider.into()),
+            LaunchEnv {
+                auto_mode: false,
+                review_every_tool: false,
+                key: provider,
+                journal: "",
+                approval_socket: "",
+                vault_session: None,
+                model: None,
+                effort: None,
+                results: None,
+                opencode_first_task: None,
+                helper: None,
+                workspace: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+}
+
+impl SessionBackend for Fake {
+    type Attachment = (String, u16, u16, bool);
+    async fn list(&self) -> Result<Vec<Terminal>, Failure> {
+        Ok(self
+            .terminals
+            .borrow()
+            .values()
+            .map(|v| serde_json::from_value(v.clone()).unwrap())
+            .collect())
+    }
+    async fn get(&self, id: &str, created: u64) -> Result<Terminal, Failure> {
+        self.list()
+            .await?
+            .into_iter()
+            .find(|t| t.address == id && t.created_ms == created)
+            .ok_or(Failure::Missing)
+    }
+    async fn launch_session(
+        &self,
+        name: String,
+        source: LaunchSource,
+        env: LaunchEnv<'_>,
+    ) -> Result<Terminal, Failure> {
+        let LaunchSource::Warm(template) = source else {
+            return Err(Failure::Input("Warm fixture only"));
+        };
+        let n = self.terminals.borrow().len() as u64 + 1;
+        let id = format!("fake-{n}");
+        self.terminals.borrow_mut().insert(
+            id.clone(),
+            json!({"address":id,"created_ms":n,"state":"live","name":name,
+            "template":template,"labels":{"swarmhub.launch":env.key},"status":{"state":"idle"}}),
+        );
+        self.get(&id, n).await
+    }
+    async fn attach(
+        &self,
+        id: &str,
+        created: u64,
+        cols: u16,
+        rows: u16,
+        observe: bool,
+    ) -> std::io::Result<Self::Attachment> {
+        self.get(id, created)
+            .await
+            .and_then(|t| t.require_live())
+            .map_err(|_| std::io::Error::other("stale"))?;
+        Ok((id.into(), cols, rows, observe))
+    }
+    async fn stage(&self, t: &Terminal, name: &str, bytes: &[u8]) -> Result<StagedFile, Failure> {
+        self.live(t).await?;
+        self.staged
+            .borrow_mut()
+            .insert((t.address.clone(), name.into()), bytes.to_vec());
+        Ok(StagedFile {
+            path: format!("{}/{name}", t.address),
+            bytes: bytes.len(),
+        })
+    }
+    async fn observe(&self, t: &Terminal) -> Result<Output, Failure> {
+        self.reconcile(t).await?;
+        let text = self
+            .inputs
+            .borrow()
+            .iter()
+            .filter(|(id, _)| id == &t.address)
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(serde_json::from_value(json!({"text":text})).unwrap())
+    }
+    async fn end_session(&self, t: &Terminal) -> Result<Terminal, Failure> {
+        self.live(t).await?;
+        self.terminals.borrow_mut().get_mut(&t.address).unwrap()["state"] = json!("ended");
+        self.reconcile(t).await
+    }
+}
+
+impl TurnTransport for Fake {
+    async fn submit(
+        &self,
+        t: &Terminal,
+        text: &str,
+        guard: Option<&str>,
+    ) -> Result<TerminalSend, Failure> {
+        let current = self.live(t).await?;
+        if guard.is_some_and(|s| current.status.unwrap().state != s) {
+            return Err(Failure::Rejected("status_mismatch".into(), String::new()));
+        }
+        self.inputs
+            .borrow_mut()
+            .push((t.address.clone(), text.into()));
+        self.terminals.borrow_mut().get_mut(&t.address).unwrap()["status"]["state"] =
+            json!("working");
+        Ok(serde_json::from_value(json!({"started":true})).unwrap())
+    }
+    async fn steer(&self, t: &Terminal, text: &str) -> Result<TerminalSend, Failure> {
+        self.submit(t, text, Some("working")).await
+    }
+    async fn interrupt_turn(&self, t: &Terminal) -> Result<String, Failure> {
+        self.live(t).await?;
+        self.terminals.borrow_mut().get_mut(&t.address).unwrap()["status"]["state"] = json!("idle");
+        Ok("stopped".into())
+    }
+    async fn reconcile(&self, t: &Terminal) -> Result<Terminal, Failure> {
+        let current = self.get(&t.address, t.created_ms).await?;
+        if current.launch_key() != t.launch_key() {
+            return Err(Failure::Missing);
+        }
+        Ok(current)
+    }
+}
+
+#[derive(Default)]
+struct Projects(RefCell<BTreeMap<(Option<String>, String, String), String>>);
+
+impl ProjectTransport for Projects {
+    async fn project_run(
+        &self,
+        _on: Option<&str>,
+        _cwd: &str,
+        program: Program<'_>,
+        seconds: u64,
+    ) -> Result<Ran, Failure> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let command = match program {
+            Program::Line(s) => s.to_owned(),
+            Program::Argv(args) => args.join(" "),
+        };
+        Ok(Ran {
+            code: Some(0),
+            signal: None,
+            stdout: STANDARD.encode(command),
+            stderr: String::new(),
+            ms: 0,
+            truncated: false,
+            timed_out: seconds == 0,
+        })
+    }
+    async fn project_read(
+        &self,
+        on: Option<&str>,
+        cwd: &str,
+        path: &str,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<FileLines, Failure> {
+        let files = self.0.borrow();
+        let data = files
+            .get(&(on.map(String::from), cwd.into(), path.into()))
+            .ok_or(Failure::Missing)?;
+        let first = offset.unwrap_or(1).max(1);
+        let text: String = data
+            .split_inclusive('\n')
+            .skip(first - 1)
+            .take(limit.unwrap_or(usize::MAX))
+            .collect();
+        Ok(FileLines {
+            first,
+            last: first - 1 + text.lines().count(),
+            lines: data.lines().count(),
+            text,
+        })
+    }
+    async fn project_write(
+        &self,
+        on: Option<&str>,
+        cwd: &str,
+        path: &str,
+        text: &str,
+    ) -> Result<Written, Failure> {
+        self.0
+            .borrow_mut()
+            .insert((on.map(String::from), cwd.into(), path.into()), text.into());
+        Ok(Written {
+            path: path.into(),
+            bytes: text.len(),
+        })
+    }
+    async fn project_edit(
+        &self,
+        on: Option<&str>,
+        cwd: &str,
+        path: &str,
+        edits: &[(String, String)],
+    ) -> Result<Written, Failure> {
+        let mut data = self.project_read(on, cwd, path, None, None).await?.text;
+        for (old, new) in edits {
+            if old.is_empty() || data.matches(old).count() != 1 {
+                return Err(Failure::Input("Expected a unique match"));
+            }
+            data = data.replacen(old, new, 1);
+        }
+        self.project_write(on, cwd, path, &data).await
+    }
+}
+
+#[tokio::test]
+async fn session_and_turn_contract() {
+    let fake = Fake::default();
+    let t = fake.launch("codex").await;
+    assert_eq!(fake.list().await.unwrap().len(), 1);
+    assert!(fake.attach(&t.address, 2, 80, 24, true).await.is_err());
+    assert!(fake.attach(&t.address, 1, 80, 24, true).await.unwrap().3);
+    assert_eq!(fake.stage(&t, "x", b"123").await.unwrap().bytes, 3);
+    assert!(fake.steer(&t, "early").await.is_err());
+    fake.submit(&t, "one", Some("idle")).await.unwrap();
+    fake.steer(&t, "two").await.unwrap();
+    assert_eq!(fake.observe(&t).await.unwrap().text, "one\ntwo");
+    fake.interrupt_turn(&t).await.unwrap();
+    assert_eq!(
+        fake.reconcile(&t).await.unwrap().status.unwrap().state,
+        "idle"
+    );
+    fake.end_session(&t).await.unwrap();
+    assert!(fake.submit(&t, "late", None).await.is_err());
+    assert_eq!(fake.inputs.borrow().len(), 2);
+}
+
+#[tokio::test]
+async fn project_contract() {
+    let p = Projects::default();
+    p.project_write(None, "/", "a", "one\ntwo\n").await.unwrap();
+    assert!(
+        p.project_read(Some("remote"), "/", "a", None, None)
+            .await
+            .is_err()
+    );
+    let edit = ("two".into(), "three".into());
+    assert!(
+        p.project_edit(None, "/", "a", &[edit.clone(), edit.clone()])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        p.project_read(None, "/", "a", Some(2), Some(1))
+            .await
+            .unwrap()
+            .text,
+        "two\n"
+    );
+    assert_eq!(
+        p.project_edit(None, "/", "a", &[edit]).await.unwrap().bytes,
+        10
+    );
+    assert_eq!(
+        p.project_run(None, "/", Program::Line("echo"), 1)
+            .await
+            .unwrap()
+            .stdout,
+        "ZWNobw=="
+    );
+}
+
+use attempts::{
+    Admission, Change, Evidence, EvidenceKind, Receipt, Request, Section, advance, enqueue, latest,
+    sections,
+};
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+
+fn database() -> Connection {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../migrate-dispatch-attempts.sql"))
+        .unwrap();
+    db
+}
+
+fn request() -> Request<'static> {
+    Request {
+        logical: "first",
+        client_id: Some("client"),
+        launch: "launch",
+        address: "t1",
+        created_ms: 5,
+        backend: "core",
+        epoch: 2,
+        session: "session",
+        payload: b"test",
+        deadline_ms: 10000,
+        sections: &[
+            Section {
+                task: 1,
+                outbox: Some(10),
+            },
+            Section {
+                task: 1,
+                outbox: Some(11),
+            },
+        ],
+    }
+}
+
+fn queued() -> Connection {
+    let mut db = database();
+    let mut tx = db.transaction().unwrap();
+    assert_eq!(enqueue(&mut tx, &request(), 0).unwrap(), Admission::Created);
+    tx.commit().unwrap();
+    db
+}
+
+fn read(db: &Connection) -> Receipt {
+    latest(db, "first").unwrap().unwrap()
+}
+
+fn apply(db: &mut Connection, r: &Receipt, c: Change<'_>, now: i64) -> bool {
+    let mut tx = db.transaction().unwrap();
+    let won = advance(&mut tx, r, c, now).unwrap();
+    tx.commit().unwrap();
+    won
+}
+
+fn step(db: &mut Connection, c: Change<'_>, now: i64) -> Receipt {
+    let r = read(db);
+    assert!(apply(db, &r, c, now));
+    read(db)
+}
+
+fn event<'a>(digest: &'a [u8], kind: EvidenceKind) -> Evidence<'a> {
+    Evidence {
+        launch: "launch",
+        session: "session",
+        turn: "turn",
+        attempt: 1,
+        epoch: 2,
+        digest,
+        event: "e1",
+        cursor: 1,
+        kind,
+    }
+}
+
+#[test]
+fn client_replay_conflict_and_atomic_rider_membership() {
+    let mut db = queued();
+    db.execute_batch(include_str!("../migrate-dispatch-attempts.sql"))
+        .unwrap();
+    let mut tx = db.transaction().unwrap();
+    let mut req = request();
+    req.logical = "second";
+    assert_eq!(
+        enqueue(&mut tx, &req, 1).unwrap(),
+        Admission::Existing("first".into())
+    );
+    req.payload = b"different";
+    assert_eq!(enqueue(&mut tx, &req, 1).unwrap(), Admission::Conflict);
+    req.client_id = None;
+    req.sections = &[
+        Section {
+            task: 2,
+            outbox: Some(20),
+        },
+        Section {
+            task: 2,
+            outbox: Some(11),
+        },
+    ];
+    assert_eq!(enqueue(&mut tx, &req, 1).unwrap(), Admission::Conflict);
+    assert!(latest(&tx, "second").unwrap().is_none());
+    assert!(sections(&tx, "second").unwrap().is_empty());
+    assert_eq!(sections(&tx, "first").unwrap(), request().sections);
+}
+
+#[test]
+fn reservation_release_fencing_and_stop() {
+    let mut db = queued();
+    let first = step(&mut db, Change::Reserve, 1);
+    step(&mut db, Change::Release, 2);
+    let stale = step(&mut db, Change::Reserve, 3);
+    assert!(!apply(&mut db, &first, Change::Intent, 4));
+    let fenced = step(&mut db, Change::Fence { epoch: 3 }, 5);
+    assert_eq!(fenced.phase, "queued");
+    assert!(!apply(&mut db, &stale, Change::Intent, 6));
+    let stopped = step(&mut db, Change::Stop, 7);
+    assert!(!apply(&mut db, &stopped, Change::Reserve, 8));
+}
+
+#[test]
+fn refusal_delay_and_original_deadline() {
+    let mut db = queued();
+    step(&mut db, Change::Reserve, 1);
+    step(&mut db, Change::Intent, 2);
+    let refused = step(&mut db, Change::Refused, 3);
+    assert!(!apply(&mut db, &refused, Change::Retry { epoch: 3 }, 5002));
+    assert!(!apply(&mut db, &refused, Change::Retry { epoch: 1 }, 5003));
+    let next = step(&mut db, Change::Retry { epoch: 3 }, 5003);
+    assert_eq!((next.attempt, next.epoch), (2, 3));
+    assert!(!apply(&mut db, &refused, Change::Retry { epoch: 3 }, 5004));
+    step(&mut db, Change::Reserve, 5004);
+    step(&mut db, Change::Intent, 5005);
+    let refused = step(&mut db, Change::ZeroWrite, 5006);
+    assert!(!apply(&mut db, &refused, Change::Retry { epoch: 3 }, 10006));
+    assert_eq!(step(&mut db, Change::Cutoff, 10006).phase, "stopped");
+}
+
+#[test]
+fn lost_response_late_ack_repairs_once() {
+    let mut db = queued();
+    step(&mut db, Change::Reserve, 1);
+    let intent = step(&mut db, Change::Intent, 2);
+    assert!(!apply(&mut db, &intent, Change::Release, 3));
+    let lost = step(&mut db, Change::Lost, 4);
+    assert!(!apply(&mut db, &lost, Change::Retry { epoch: 3 }, 6000));
+    let closed = step(&mut db, Change::Cutoff, 10000);
+    let digest = Sha256::digest(request().payload);
+    let ack = || Change::Evidence(event(&digest, EvidenceKind::Reply(1)));
+    assert!(!apply(
+        &mut db,
+        &closed,
+        Change::Evidence(event(&digest, EvidenceKind::Reply(2))),
+        10001
+    ));
+    assert_eq!(step(&mut db, ack(), 10002).phase, "acknowledged");
+    assert!(!apply(&mut db, &closed, ack(), 10003));
+    let repaired = read(&db);
+    assert!(!apply(&mut db, &repaired, ack(), 10004));
+}
+
+#[test]
+fn evidence_must_match_and_be_contiguous() {
+    let mut db = queued();
+    step(&mut db, Change::Reserve, 1);
+    step(&mut db, Change::Intent, 2);
+    let digest = Sha256::digest(request().payload);
+    let r = step(
+        &mut db,
+        Change::Evidence(event(&digest, EvidenceKind::Acceptance)),
+        3,
+    );
+    assert_eq!(r.phase, "accepted");
+    let ack = || Evidence {
+        cursor: 2,
+        event: "e2",
+        ..event(&digest, EvidenceKind::Consumed)
+    };
+    for bad in [
+        Evidence { cursor: 3, ..ack() },
+        Evidence {
+            event: "e1",
+            ..ack()
+        },
+        Evidence {
+            launch: "other",
+            ..ack()
+        },
+        Evidence {
+            session: "other",
+            ..ack()
+        },
+        Evidence {
+            turn: "other",
+            ..ack()
+        },
+        Evidence {
+            attempt: 2,
+            ..ack()
+        },
+        Evidence { epoch: 1, ..ack() },
+        Evidence {
+            digest: b"changed",
+            ..ack()
+        },
+    ] {
+        assert!(!apply(&mut db, &r, Change::Evidence(bad), 4));
+    }
+    assert_eq!(read(&db).cursor, 1);
+    let lost = step(&mut db, Change::Lost, 5);
+    assert!(!apply(&mut db, &lost, Change::ZeroWrite, 6));
+    assert!(!apply(&mut db, &lost, Change::Refused, 6));
+    assert_eq!(
+        step(&mut db, Change::Evidence(ack()), 7).phase,
+        "acknowledged"
+    );
+}
+
+#[tokio::test]
+async fn one_committed_intent_per_fixture_turn() {
+    for provider in ["codex", "antigravity"] {
+        let fake = Fake::default();
+        let t = fake.launch(provider).await;
+        let mut db = database();
+        for n in 1..=1000 {
+            let id = n.to_string();
+            let members = [Section {
+                task: n,
+                outbox: None,
+            }];
+            let req = Request {
+                logical: &id,
+                client_id: Some(&id),
+                sections: &members,
+                launch: provider,
+                backend: "fake",
+                address: &t.address,
+                created_ms: t.created_ms,
+                payload: id.as_bytes(),
+                ..request()
+            };
+            let mut tx = db.transaction().unwrap();
+            assert_eq!(enqueue(&mut tx, &req, 0).unwrap(), Admission::Created);
+            let queued = latest(&tx, &id).unwrap().unwrap();
+            assert!(advance(&mut tx, &queued, Change::Reserve, 1).unwrap());
+            tx.commit().unwrap();
+            let reserved = latest(&db, &id).unwrap().unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..2 {
+                if apply(&mut db, &reserved, Change::Intent, 2) {
+                    let result = fake.submit(&t, &id, None).await.map(|s| s.delivery);
+                    assert_eq!(shadow_decision(&result), "start_observed");
+                }
+            }
+            let intent = latest(&db, &id).unwrap().unwrap();
+            let digest = Sha256::digest(id.as_bytes());
+            let e = Evidence {
+                launch: provider,
+                turn: &id,
+                ..event(&digest, EvidenceKind::TurnStarted)
+            };
+            assert!(apply(&mut db, &intent, Change::Evidence(e), 3));
+            assert!(start.elapsed() < Duration::from_secs(10));
+            assert_eq!(latest(&db, &id).unwrap().unwrap().phase, "acknowledged");
+        }
+        assert_eq!(fake.inputs.borrow().len(), 1000);
+        assert!(
+            fake.inputs
+                .borrow()
+                .iter()
+                .enumerate()
+                .all(|(i, (_, input))| input == &(i + 1).to_string())
+        );
+    }
+}
+
+#[test]
+fn crash_on_either_side_of_intent_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("receipts.db");
+    let open = || Connection::open(&path).unwrap();
+    {
+        let mut db = open();
+        db.execute_batch(include_str!("../migrate-dispatch-attempts.sql"))
+            .unwrap();
+        let mut tx = db.transaction().unwrap();
+        enqueue(&mut tx, &request(), 0).unwrap();
+        tx.commit().unwrap();
+        let reserved = step(&mut db, Change::Reserve, 1);
+        let mut tx = db.transaction().unwrap();
+        assert!(advance(&mut tx, &reserved, Change::Intent, 2).unwrap());
+        // Dropping the uncommitted transaction simulates an interrupted claim.
+    }
+    {
+        let mut db = open();
+        step(&mut db, Change::Release, 3);
+        let reserved = step(&mut db, Change::Reserve, 4);
+        let mut competitor = open();
+        step(&mut db, Change::Intent, 5);
+        assert!(!apply(&mut competitor, &reserved, Change::Intent, 6));
+    }
+    let mut db = open();
+    let fenced = step(&mut db, Change::Fence { epoch: 3 }, 7);
+    assert_eq!(fenced.phase, "uncertain");
+    assert!(!apply(&mut db, &fenced, Change::Release, 8));
+    let closed = step(&mut db, Change::Stop, 9);
+    let digest = Sha256::digest(request().payload);
+    let acceptance = || event(&digest, EvidenceKind::Acceptance);
+    assert!(!apply(&mut db, &closed, Change::Evidence(acceptance()), 10));
+    let accepted = step(
+        &mut db,
+        Change::Evidence(Evidence {
+            epoch: 3,
+            ..acceptance()
+        }),
+        11,
+    );
+    assert_eq!(accepted.phase, "unconfirmed");
+    let consumed = Evidence {
+        epoch: 3,
+        cursor: 2,
+        event: "e2",
+        ..event(&digest, EvidenceKind::Consumed)
+    };
+    assert_eq!(
+        step(&mut db, Change::Evidence(consumed), 12).phase,
+        "acknowledged"
+    );
+}
+
+#[test]
+fn shadow_does_not_infer_consumption_from_ambiguous_results() {
+    assert_eq!(shadow_decision(&Err(Failure::Uncertain)), "reconcile");
+    assert_eq!(shadow_decision(&Err(Failure::Missing)), "not_sent");
+    for started in [None, Some(false)] {
+        assert_eq!(
+            shadow_decision(&Ok(Delivery {
+                status: None,
+                started
+            })),
+            "reconcile"
+        );
+    }
+}

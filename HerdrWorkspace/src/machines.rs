@@ -43,6 +43,7 @@ use tokio::sync::Mutex;
 
 pub(crate) mod probe;
 mod ssh;
+pub(crate) mod transport;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(15);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(25);

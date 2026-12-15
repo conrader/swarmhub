@@ -14,6 +14,7 @@
 //! else.
 
 use crate::{
+    machines::transport::ProjectTransport,
     Workspace,
     core::{self, Failure, Program},
     history::{History, StoreError, now},
@@ -972,7 +973,7 @@ async fn answer_whole(
             };
             let ran = w
                 .core
-                .run_on(core_target(&project.machine), &project.folder, program, seconds)
+                .project_run(core_target(&project.machine), &project.folder, program, seconds)
                 .await
                 .map_err(|failure| match failure {
                     Failure::Rejected(kind, message) if kind == "spawn_failed" => format!(
@@ -1025,7 +1026,7 @@ async fn answer_whole(
             let lines = limit.unwrap_or(READ_LINES).clamp(1, READ_LINES);
             let file = w
                 .core
-                .read_on(
+                .project_read(
                     core_target(&project.machine),
                     &project.folder,
                     &path,
@@ -1091,7 +1092,7 @@ async fn answer_whole(
             }
             let written = w
                 .core
-                .write_on(core_target(&project.machine), &project.folder, &path, &text)
+                .project_write(core_target(&project.machine), &project.folder, &path, &text)
                 .await
                 .map_err(|failure| explain(failure, &project.machine))?;
             Ok(Said::plain(format!(
@@ -1118,7 +1119,7 @@ async fn answer_whole(
             }
             let written = w
                 .core
-                .edit_on(core_target(&project.machine), &project.folder, &path, &edits)
+                .project_edit(core_target(&project.machine), &project.folder, &path, &edits)
                 .await
                 .map_err(|failure| explain(failure, &project.machine))?;
             Ok(Said::plain(format!(

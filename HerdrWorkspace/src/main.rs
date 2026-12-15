@@ -28,6 +28,7 @@ mod browser_box;
 mod codex_agent;
 mod core;
 mod desktop;
+mod dispatch;
 mod drive_access;
 mod drive_files;
 mod drive_oauth;
@@ -98,6 +99,7 @@ mod secret_mask;
 mod session_metrics;
 mod search;
 mod service;
+mod sessions;
 mod session_usage;
 mod runtime_account;
 mod skill_proposals;
@@ -127,6 +129,8 @@ use axum::{
     routing::{get, post},
 };
 use core::{Core, Failure};
+use dispatch::TurnTransport;
+use sessions::SessionBackend;
 use history::{History, State as DeliveryState, StoreError};
 use serde::Deserialize;
 use serde_json::json;
@@ -176,7 +180,9 @@ impl Workspace {
         record: Option<i64>,
         wait: warm::Wait,
     ) -> Result<core::Delivery, Failure> {
+        let started = std::time::Instant::now();
         let sent = warm::send(self, agent, prompt, group, record, wait).await;
+        dispatch::observe_legacy(agent, &sent, started.elapsed());
         if let Some(task) = record
             && sent.as_ref().is_ok_and(|d| d.started == Some(true))
         {
@@ -1443,7 +1449,7 @@ struct WorkspaceQuery {
 
 async fn workspace_state(State(w): State<Workspace>, Query(query): Query<WorkspaceQuery>) -> Result<Json<serde_json::Value>, ApiError> {
     let hello = w.core.identify().await?;
-    let (mut agents, templates) = tokio::try_join!(w.core.agents(), w.core.templates())?;
+    let (mut agents, templates) = tokio::try_join!(w.core.list(), w.core.templates())?;
     for agent in &mut agents {
         if antigravity_agent::artifact_footer(agent)
             && let Some(updated) = antigravity_agent::recover_footer_if_free(&w, agent).await
@@ -2010,7 +2016,7 @@ async fn launch_agent(
         gemini_agent::startup::watch(&w.core, w.history.file(), &key, &template);
         match w
             .core
-            .launch(
+            .launch_session(
                 body.name,
                 if let Some(role) = reviewed.clone() {
                     core::LaunchSource::Reviewed { role, task: (!body.warm).then_some(message) }
@@ -2138,7 +2144,7 @@ async fn output(
     Path((id, created)): Path<(String, u64)>,
 ) -> Result<impl IntoResponse, Failure> {
     let agent = w.core.agent(&id, created).await?;
-    Ok(Json(w.core.output(&agent).await?))
+    Ok(Json(w.core.observe(&agent).await?))
 }
 
 #[derive(Deserialize)]
@@ -2272,7 +2278,7 @@ async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, tex
         }
         let staged = w
             .core
-            .stage_file(agent, &file.name, &file.data)
+            .stage(agent, &file.name, &file.data)
             .await
             .map_err(|_| STAGING)?;
         if staged.bytes != file.data.len()
@@ -2694,7 +2700,7 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
     let outcome: Result<core::Delivery, Failure> = if can_steer_working {
         let probe = antigravity_agent::Dispatch::begin(&w.history, &agent, Some(record), &prompt);
-        match w.core.send_if_working(&agent, &prompt).await {
+        match w.core.steer(&agent, &prompt).await {
             Ok(sent) => {
                 // Guard A: verify steer submission so pasted text is never left stranded in `>`
                 // or swallowed on an idle-with-background-tasks screen.
@@ -3478,7 +3484,7 @@ async fn interrupt(
     let outcome = match api_stop {
         Some(true) => "stopped".to_owned(),
         Some(false) => "still_working".to_owned(),
-        None => w.core.interrupt(&agent).await?,
+        None => w.core.interrupt_turn(&agent).await?,
     };
     if let Some(told) = gemini {
         let _ = told.await;
@@ -3524,7 +3530,7 @@ async fn end_if_idle(
         return Err(ApiError::Conflict("The existing session is busy or waiting for a decision."));
     }
     check_rollover(&w, &hello.core.id, &agents, agent, key)?;
-    let ended = w.core.end(agent).await?;
+    let ended = w.core.end_session(agent).await?;
     w.drafts.clear_steps(key);
     Ok(Json(ended))
 }

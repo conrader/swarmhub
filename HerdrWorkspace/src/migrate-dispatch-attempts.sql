@@ -1,0 +1,56 @@
+-- Stable logical membership across attempts. No cascading deletion of evidence
+-- on journal/outbox cleanup. Position zero is the carrier (or a direct task).
+CREATE TABLE IF NOT EXISTS dispatch_sections (
+    logical_delivery TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK(position >= 0),
+    task INTEGER NOT NULL,
+    outbox INTEGER UNIQUE,
+    PRIMARY KEY(logical_delivery, position)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS dispatch_direct_task ON dispatch_sections(task) WHERE outbox IS NULL;
+
+CREATE TABLE IF NOT EXISTS dispatch_attempts (
+    logical_delivery TEXT NOT NULL CHECK(length(logical_delivery)>0),
+    attempt INTEGER NOT NULL CHECK(attempt>0),
+    task INTEGER NOT NULL,
+    outbox INTEGER,
+    client_request_id TEXT CHECK(length(client_request_id)>0),
+    launch_key TEXT NOT NULL CHECK(length(launch_key)>0),
+    backend TEXT NOT NULL CHECK(length(backend)>0),
+    address TEXT NOT NULL CHECK(length(address)>0),
+    created_ms INTEGER NOT NULL,
+    writer_epoch INTEGER NOT NULL CHECK(writer_epoch>0),
+    payload_digest BLOB NOT NULL CHECK(length(payload_digest)=32),
+    provider_session TEXT NOT NULL CHECK(length(provider_session)>0),
+    provider_turn TEXT CHECK(length(provider_turn)>0),
+    evidence_cursor INTEGER NOT NULL DEFAULT 0,
+    phase TEXT NOT NULL CHECK(phase IN ('queued','reserved','submitting','accepted',
+        'acknowledged','not_sent','uncertain','unconfirmed','stopped')),
+    reason TEXT,
+    queued_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    deadline_ms INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(logical_delivery, attempt)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS dispatch_active ON dispatch_attempts(logical_delivery)
+    WHERE phase IN ('queued','reserved','submitting','accepted','uncertain');
+CREATE UNIQUE INDEX IF NOT EXISTS dispatch_request ON dispatch_attempts(launch_key,client_request_id)
+    WHERE attempt=1 AND client_request_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS dispatch_turn ON dispatch_attempts(launch_key,provider_session,provider_turn)
+    WHERE provider_turn IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS dispatch_evidence (
+    launch_key TEXT NOT NULL,
+    provider_session TEXT NOT NULL,
+    provider_turn TEXT NOT NULL,
+    event_id TEXT NOT NULL CHECK(length(event_id)>0),
+    logical_delivery TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    cursor INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY(launch_key,provider_session,provider_turn,event_id),
+    UNIQUE(logical_delivery,attempt,cursor),
+    FOREIGN KEY(logical_delivery,attempt) REFERENCES dispatch_attempts(logical_delivery,attempt)
+) WITHOUT ROWID;
