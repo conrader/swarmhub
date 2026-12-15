@@ -402,6 +402,7 @@ struct CallbackQuery {
 
 #[derive(Deserialize)]
 struct TokenExchangeResponse {
+    scope: Option<String>,
     access_token: String,
     #[serde(default)]
     refresh_token: Option<String>,
@@ -611,6 +612,7 @@ async fn exchange_attempt(
         .map_err(|_| "Google OAuth returned an oversized or unreadable response.".to_owned())?;
     let exchanged: TokenExchangeResponse = serde_json::from_slice(&token_body)
         .map_err(|_| "Google OAuth returned an invalid token payload.".to_owned())?;
+    crate::google_scopes::Grant::Calendar { write: attempt.write }.validate(exchanged.scope.as_deref())?;
     if !valid_credential(&exchanged.access_token) {
         return Err("Google OAuth returned an invalid access token.".to_owned());
     }
@@ -950,6 +952,7 @@ mod tests {
                 "/token",
                 axum_post(|| async {
                     AxumJson(serde_json::json!({
+                        "scope": oauth_scope_string(true),
                         "access_token": "ya29.mock-access-token",
                         "refresh_token": "1//mock-refresh-token",
                         "expires_in": 3600

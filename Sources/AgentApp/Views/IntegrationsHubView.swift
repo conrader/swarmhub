@@ -1,11 +1,12 @@
 import SwiftUI
 
 struct IntegrationsHubView: View {
+    var openBrowser: @MainActor (URL) -> Bool = { ExternalLink.open($0) }
     @EnvironmentObject private var store: AppStore
 
     var body: some View {
         let server = store.herdrConfigured ? store.theHerdrServer : nil
-        IntegrationsHubContent(server: server).id(server)
+        IntegrationsHubContent(server: server, openBrowser: openBrowser).id(server)
     }
 }
 
@@ -23,8 +24,36 @@ enum IntegrationCardStatus: Equatable {
     }
 }
 
+enum GmailConnect {
+    static func setupNotice(_ listing: IntegrationListing) -> String? {
+        if !listing.vaultReady {
+            return "Ask your workspace administrator to configure Vault, then choose Refresh."
+        }
+        if !listing.ready {
+            return "Check Google OAuth on this server. Choose … → Use custom Google OAuth… or ask your administrator, then refresh."
+        }
+        return nil
+    }
+
+    static func failureNotice(_ error: Error) -> String {
+        switch error {
+        case HerdrGmail.AuthorizationError.invalidLink:
+            "The server returned an invalid Gmail authorization link. Check the workspace version and Google OAuth setup, then retry."
+        case HerdrGmail.AuthorizationError.callbackPort:
+            "The Gmail callback port doesn’t match this workspace connection. Free the workspace port on this Mac and reconnect the server."
+        case let failure as URLError where failure.code == .timedOut:
+            "The workspace timed out. Check the connection and try Connect again."
+        case HerdrClient.Failure.http(409, _):
+            "Check Vault and Google OAuth on the workspace server, then refresh and retry."
+        default:
+            "Couldn’t start Gmail authorization. Check the connection in Settings → Servers, then refresh and retry."
+        }
+    }
+}
+
 private struct IntegrationsHubContent: View {
     let server: HerdrServer?
+    let openBrowser: @MainActor (URL) -> Bool
 
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
@@ -33,7 +62,9 @@ private struct IntegrationsHubContent: View {
     @State private var loadIssues: [IntegrationProvider: String] = [:]
     @State private var notices: [IntegrationProvider: String] = [:]
     @State private var accountFeedback: [String: String] = [:]
-    @State private var refreshing = true
+    @State private var pendingRefresh = Set(IntegrationProvider.allCases)
+    @State private var starting: IntegrationProvider?
+    @State private var connectTask: Task<Void, Never>?
     @State private var busy = false
     @State private var flow: ConnectFlow?
     @State private var showOAuthSetup = false
@@ -53,6 +84,13 @@ private struct IntegrationsHubContent: View {
         }
     }
 
+    private var refreshing: Bool { !pendingRefresh.isEmpty }
+
+    private func canConnect(_ provider: IntegrationProvider) -> Bool {
+        guard server != nil, !busy, flow == nil else { return false }
+        return provider == .gmail ? !pendingRefresh.contains(.gmail) : !refreshing
+    }
+
     private var working: Bool { refreshing || busy || flow != nil }
 
     var body: some View {
@@ -70,6 +108,7 @@ private struct IntegrationsHubContent: View {
         }
         .frame(width: 700, height: 560)
         .task { await refresh() }
+        .onDisappear { connectTask?.cancel() }
         .task(id: flow) {
             if let flow { await watch(flow) }
         }
@@ -101,8 +140,19 @@ private struct IntegrationsHubContent: View {
                     accountFeedback[account.id] = nil
                 }
             }
+            if account.whatsapp != nil {
+                Button("Log Out", role: .destructive) {
+                    perform(.whatsapp) { client in
+                        _ = try await client.whatsappLogout(accountId: account.id)
+                    }
+                }
+            }
         } message: { account in
-            Text("Bots will lose access to \(account.name) until you connect it again.")
+            if account.whatsapp != nil {
+                Text("Disconnect pauses access and keeps the linked session and drafts. Log Out permanently retires this account ID, revokes grants and closes drafts. Local history stays on the server. To link again, connect a new account.")
+            } else {
+                Text("Bots will lose access to \(account.name) until you connect it again.")
+            }
         }
     }
 
@@ -110,11 +160,29 @@ private struct IntegrationsHubContent: View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 5) {
                 Text("Integrations").font(.title2.weight(.semibold))
-                Text("Connect your accounts once and choose which bots can use them")
-                    .font(.callout).foregroundStyle(.secondary)
+                if let starting {
+                    HStack {
+                        ProgressView("Starting \(starting.name) connection…").controlSize(.small)
+                        if starting == .gmail {
+                            Button("Cancel") { connectTask?.cancel() }
+                        }
+                    }
+                } else if case .google(let provider, _, _) = flow, selected != provider {
+                    HStack {
+                        Text("Finish \(provider.name) authorization in your browser.").font(.callout)
+                        Button("Cancel") { flow = nil }
+                    }
+                } else if refreshing, server != nil {
+                    ProgressView("Checking connections…").controlSize(.small)
+                } else {
+                    Text("Connect your accounts once and choose which bots can use them")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
             Spacer()
             Button {
+                guard !working else { return }
+                pendingRefresh = Set(IntegrationProvider.allCases)
                 Task { await refresh() }
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
@@ -184,9 +252,9 @@ private struct IntegrationsHubContent: View {
                             else { flow = nil }
                         }
                     } else {
-                        Button("Connect") { connect(provider, reusing: accounts.first?.whatsapp) }
+                        Button("Connect") { connect(provider, reusing: listings[provider]?.resumableWhatsAppAccount) }
                             .buttonStyle(.borderedProminent)
-                            .disabled(server == nil || working)
+                            .disabled(!canConnect(provider))
                             .accessibilityIdentifier("integrations.connect.\(provider.rawValue)")
                     }
                 }
@@ -204,7 +272,7 @@ private struct IntegrationsHubContent: View {
     @ViewBuilder private func disconnectedStatus(_ provider: IntegrationProvider) -> some View {
         if server == nil {
             status("Set up a workspace server to connect", color: .secondary)
-        } else if listings[provider] == nil && refreshing {
+        } else if pendingRefresh.contains(provider) {
             status("Checking connection…", color: .secondary)
         } else if flow?.provider == provider {
             status(provider == .whatsapp ? "Pairing" : "Waiting for Google authorization", color: .blue)
@@ -239,7 +307,7 @@ private struct IntegrationsHubContent: View {
                     Label("Connect another account", systemImage: "plus")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(server == nil || working)
+                .disabled(!canConnect(provider))
             }
             if let notice = notices[provider] { Text(notice).foregroundStyle(.secondary) }
             if let issue = loadIssues[provider] { Text(issue).foregroundStyle(.secondary) }
@@ -262,6 +330,9 @@ private struct IntegrationsHubContent: View {
                     Text(account.name).font(.headline).textSelection(.enabled)
                     if let whatsapp = account.whatsapp {
                         status(whatsapp.statusLabel, color: whatsapp.isConnected ? .green : .secondary)
+                        if let error = whatsapp.lastError {
+                            Text(error).font(.caption).foregroundStyle(.orange)
+                        }
                     } else if let issue = account.connectionIssue {
                         status("Needs attention", color: .orange)
                         Text(issue).font(.caption).foregroundStyle(.secondary)
@@ -272,14 +343,14 @@ private struct IntegrationsHubContent: View {
                     perform(provider) { try await $0.setIntegrationEnabled(provider, id: account.id, enabled: enabled) }
                 }))
                 .toggleStyle(.switch).controlSize(.small)
-                .disabled(working)
+                .disabled(working || account.whatsapp?.isLoggedOut == true)
             }
 
             if let whatsapp = account.whatsapp, flow == .pairing(accountID: account.id) {
                 pairingPanel(whatsapp)
             }
 
-            if let whatsapp = account.whatsapp {
+            if let whatsapp = account.whatsapp, !whatsapp.isLoggedOut {
                 whatsappSettings(whatsapp)
                     .disabled(working)
             }
@@ -294,15 +365,15 @@ private struct IntegrationsHubContent: View {
                     botRow(bot, account: account, provider: provider)
                 }
             }
-            .disabled(working)
+            .disabled(working || account.whatsapp?.isConnected == false)
 
-            if let whatsapp = account.whatsapp {
+            if let whatsapp = account.whatsapp, whatsapp.isConnected {
                 let pending = whatsapp.pendingDrafts.filter { !draftDecisions.isCompleted($0.id) }
                 if !pending.isEmpty {
                     Divider()
-                    Text("Pending replies").font(.subheadline.weight(.semibold))
+                    Text("WhatsApp replies").font(.subheadline.weight(.semibold))
                     ForEach(pending) { draft in
-                        draftRow(draft)
+                        draftRow(draft, sender: whatsapp.jid)
                     }
                 }
             }
@@ -311,8 +382,17 @@ private struct IntegrationsHubContent: View {
                 Text(feedback).font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                if let whatsapp = account.whatsapp, !whatsapp.isConnected {
-                    Button("Pair device") { connect(provider, reusing: whatsapp) }
+                if let whatsapp = account.whatsapp, whatsapp.isLoggedOut {
+                    Text("This account ID is retired. Local history stays on the server. Choose Connect another account to link again.").font(.caption)
+                    if whatsapp.cleanupFailed ?? (whatsapp.lastError != nil) {
+                        Button("Retry logout") {
+                            perform(.whatsapp) { client in
+                                _ = try await client.whatsappLogout(accountId: whatsapp.id)
+                            }
+                        }
+                    }
+                } else if let whatsapp = account.whatsapp, !whatsapp.isConnected {
+                    Button(whatsapp.jid == nil ? "Pair device" : "Reconnect") { connect(provider, reusing: whatsapp) }
                 } else {
                     Button("Test") {
                         perform(provider) { client in
@@ -323,14 +403,14 @@ private struct IntegrationsHubContent: View {
                 if account.defaults != nil {
                     Button("Edit defaults…") { defaultsAccount = account }
                 }
-                if account.whatsapp == nil && !account.elevatedAccess {
-                    Button(provider == .gmail ? "Authorize sending…" : "Authorize write access…") {
+                if provider != .gmail && account.whatsapp == nil && !account.elevatedAccess {
+                    Button("Authorize write access…") {
                         connect(provider, upgrading: account.id)
                     }
                     .help("Choose \(account.name) when Google asks which account to authorize.")
                 }
                 Spacer()
-                if account.whatsapp?.status != "logged_out" {
+                if account.whatsapp?.isLoggedOut != true {
                     Button("Disconnect", role: .destructive) { disconnectCandidate = account }
                 }
             }
@@ -358,7 +438,7 @@ private struct IntegrationsHubContent: View {
     private func botRow(_ bot: String, account: IntegrationAccount, provider: IntegrationProvider) -> some View {
         let access = account.access(for: bot)
         let elevated = provider.elevatedAccess
-        let choices: [IntegrationAccess] = account.elevatedAccess || access == elevated ? [.none, .read, elevated] : [.none, .read]
+        let choices: [IntegrationAccess] = provider != .gmail && (account.elevatedAccess || access == elevated) ? [.none, .read, elevated] : [.none, .read]
         let allowGroups = account.whatsapp?.grant(for: bot).allowGroups ?? false
         return HStack(spacing: 12) {
             Text(bot).font(.callout)
@@ -385,20 +465,30 @@ private struct IntegrationsHubContent: View {
         }
     }
 
-    private func draftRow(_ draft: HerdrWhatsApp.OutboundDraft) -> some View {
+    private func draftRow(_ draft: HerdrWhatsApp.OutboundDraft, sender: String?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("\(draft.botName) → \(draft.recipientLabel)").font(.callout.weight(.medium))
-            Text(draft.body).font(.callout).textSelection(.enabled)
-            HStack {
-                Button("Approve & Send") {
-                    decideDraft(draft.id, approve: true)
-                }
-                .buttonStyle(.borderedProminent)
-                Button("Reject", role: .destructive) {
-                    decideDraft(draft.id, approve: false)
-                }
+            Text("From \(sender ?? "Unknown account")").textSelection(.enabled)
+            Text("To \(draft.recipientLabel)").font(.callout.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Text("Draft by \(draft.botName)").font(.caption)
+            if !draft.recipientName.isEmpty && draft.recipientName != draft.chatJid {
+                Text("Label \(draft.recipientName)").font(.caption).foregroundStyle(.secondary)
             }
-            .disabled(working || !draftDecisions.canDecide(draft.id))
+            Text(draft.body).font(.callout).textSelection(.enabled)
+            if draft.canApprove {
+                HStack {
+                    Button("Approve & Send") { decideDraft(draft.id, action: .approve) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(sender?.isEmpty != false)
+                    Button("Reject", role: .destructive) { decideDraft(draft.id, action: .reject) }
+                }
+                .disabled(working || !draftDecisions.canDecide(draft.id))
+            } else if draft.canDismiss {
+                Text("Delivery unconfirmed. Check WhatsApp before sending another message.")
+                    .foregroundStyle(.orange)
+                Button("Dismiss") { decideDraft(draft.id, action: .dismiss) }
+                    .disabled(working || !draftDecisions.canDecide(draft.id))
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
@@ -445,8 +535,8 @@ private struct IntegrationsHubContent: View {
     }
 
     private func refresh() async {
-        refreshing = true
-        defer { refreshing = false }
+        pendingRefresh = Set(IntegrationProvider.allCases)
+        defer { pendingRefresh.removeAll() }
         guard server != nil else { return }
         guard let client = try? client() else {
             for provider in IntegrationProvider.allCases { loadIssues[provider] = "Workspace server unavailable" }
@@ -458,8 +548,11 @@ private struct IntegrationsHubContent: View {
             }
             for await (provider, listing) in group {
                 guard !Task.isCancelled, isCurrentServer else { return }
-                if let listing { record(listing, for: provider) }
-                else { loadIssues[provider] = "Couldn’t load connection status" }
+                pendingRefresh.remove(provider)
+                if let listing {
+                    record(listing, for: provider)
+                    if provider == .gmail { notices[provider] = nil }
+                } else { loadIssues[provider] = "Couldn’t load connection status" }
             }
         }
     }
@@ -477,18 +570,23 @@ private struct IntegrationsHubContent: View {
     }
 
     private func connect(_ provider: IntegrationProvider, reusing: HerdrWhatsApp.Account? = nil, upgrading accountID: String? = nil) {
-        guard !working else { return }
+        guard canConnect(provider) else { return }
         busy = true
+        starting = provider
         notices[provider] = nil
-        Task {
-            defer { busy = false }
+        connectTask = Task {
+            defer { busy = false; starting = nil; connectTask = nil }
             do {
                 let client = try client()
                 var listing: IntegrationListing
                 if provider == .whatsapp, let current = listings[provider], loadIssues[provider] == nil { listing = current }
                 else { listing = try await client.integrationAccounts(provider) }
-                guard isCurrentServer else { return }
+                guard !Task.isCancelled, isCurrentServer else { return }
                 record(listing, for: provider)
+                if provider == .gmail, let notice = GmailConnect.setupNotice(listing) {
+                    notices[provider] = notice
+                    return
+                }
                 guard listing.ready else {
                     notices[provider] = provider == .whatsapp
                         ? "WhatsApp pairing is unavailable on this server."
@@ -500,7 +598,6 @@ private struct IntegrationsHubContent: View {
                     if let reusing, reusing.isPairing {
                         account = reusing
                     } else if let reusing {
-                        if !reusing.enabled { _ = try await client.whatsappUpdateAccount(accountId: reusing.id, enabled: true) }
                         account = try await client.whatsappConnect(accountId: reusing.id)
                     } else {
                         account = try await client.whatsappCreateAccount(label: "WhatsApp")
@@ -527,23 +624,27 @@ private struct IntegrationsHubContent: View {
                         goal = .elevatedAccess(accountID: accountID)
                         if case .drive(let folderID) = account.defaults { driveFolderID = folderID }
                     } else {
-                        goal = .newAccount(existingIDs: Set(listing.accounts.map(\.id)))
+                        goal = .connect(provider, listing: listing)
                     }
                     let url = try await client.integrationOAuthURL(
                         provider, elevated: accountID != nil, driveFolderID: driveFolderID
                     )
-                    guard isCurrentServer, url.scheme == "https", url.host != nil else {
+                    guard !Task.isCancelled, isCurrentServer, url.scheme == "https", url.host != nil else {
                         throw HerdrClient.Failure.invalidURL
                     }
                     let attempt = ConnectFlow.google(provider, goal: goal, attemptID: UUID())
                     flow = attempt
-                    if !ExternalLink.open(url), flow == attempt {
+                    if !openBrowser(url), flow == attempt {
                         flow = nil
                         notices[provider] = "Couldn’t open your browser. Try Connect again."
                     }
                 }
             } catch {
-                guard isCurrentServer else { return }
+                guard !Task.isCancelled, isCurrentServer else { return }
+                if provider == .gmail {
+                    notices[provider] = GmailConnect.failureNotice(error)
+                    return
+                }
                 notices[provider] = provider == .whatsapp
                     ? "Couldn’t start pairing. Refresh and try again."
                     : "Couldn’t start Google authorization. Refresh and try again."
@@ -553,7 +654,13 @@ private struct IntegrationsHubContent: View {
 
     private func watch(_ attempt: ConnectFlow) async {
         let provider = attempt.provider
-        guard let client = try? client() else { return }
+        guard let client = try? client() else {
+            if attempt == flow {
+                flow = nil
+                notices[provider] = "Check the workspace connection, then refresh and retry."
+            }
+            return
+        }
         // Keep retrying brief network failures while the browser or linked device is completing.
         let deadline = ContinuousClock.now + .seconds(180)
         while ContinuousClock.now < deadline {
@@ -569,7 +676,7 @@ private struct IntegrationsHubContent: View {
                     }
                 case .pairing(let id):
                     if let account = listing.accounts.first(where: { $0.id == id })?.whatsapp {
-                        if account.isConnected {
+                        if account.isConnected || account.isLoggedOut {
                             flow = nil
                             return
                         }
@@ -586,18 +693,18 @@ private struct IntegrationsHubContent: View {
         guard !Task.isCancelled, isCurrentServer, attempt == flow else { return }
         notices[provider] = provider == .whatsapp
             ? "Pairing expired. Choose Pair device to try again."
-            : "Still waiting for Google. Refresh after completing authorization in your browser."
+            : "Authorization timed out. Refresh if you finished in your browser, or start again."
         flow = nil
     }
 
-    private func decideDraft(_ draftID: String, approve: Bool) {
+    private func decideDraft(_ draftID: String, action: HerdrWhatsApp.DraftAction) {
         guard !working, draftDecisions.canDecide(draftID) else { return }
         busy = true
         notices[.whatsapp] = nil
         Task {
             defer { busy = false }
             guard let client = try? client() else { return }
-            let result = await client.decideIntegrationDraft(draftID, approve: approve)
+            let result = await client.decideIntegrationDraft(draftID, action: action)
             guard isCurrentServer else { return }
             switch result.decision {
             case .success:
@@ -629,6 +736,11 @@ private struct IntegrationsHubContent: View {
                 record(listing, for: provider)
             } catch {
                 guard isCurrentServer else { return }
+                // Logout can commit revocation before credential cleanup fails.
+                if provider == .whatsapp, let listing = try? await client().integrationAccounts(.whatsapp),
+                   isCurrentServer {
+                    record(listing, for: .whatsapp)
+                }
                 notices[provider] = error.localizedDescription
             }
         }

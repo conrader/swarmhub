@@ -4,13 +4,14 @@
  *
  * Protocol:
  *   stdout -> Rust supervisor (one JSON object per line):
+ *     {"type":"logout_result","remote_unlinked":true}
  *     {"type":"qr","qr":"..."}
  *     {"type":"status","status":"pairing|connected|reconnecting|disconnected|logged_out","jid":null,"phone":null,"error":null}
  *     {"type":"message","id":"...","chat_jid":"...","chat_name":"...","is_group":false,"sender_jid":"...","sender_name":"...","from_me":false,"body":"...","media_type":null,"timestamp_ms":0}
  *     {"type":"send_result","req_id":"...","ok":true,"msg_id":"...","error":null}
  *
  *   stdin <- Rust supervisor (one JSON object per line):
- *     {"cmd":"send","req_id":"...","chat_jid":"...","body":"..."}
+ *     {"cmd":"send","owner_jid":"...","req_id":"...","chat_jid":"...","body":"..."}
  *     {"cmd":"logout"}
  *     {"cmd":"stop"}
  */
@@ -223,6 +224,7 @@ async function main() {
   });
 
   sock.ev.on("creds.update", async () => {
+    if (stopping) return;
     await saveCreds();
     tightenAuthPermissions(authDir);
   });
@@ -268,19 +270,12 @@ async function main() {
       const phone = phoneFromJid(jid);
       emitStatus("connected", { jid, phone });
     } else if (connection === "close") {
-      if (stopping) {
-        emitStatus("disconnected");
-        process.exit(0);
-        return;
-      }
+      // logout() may close the socket before its promise resolves.
+      if (stopping) return;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const reason = lastDisconnect?.error?.message || `Disconnected (code ${statusCode ?? "unknown"})`;
       if (statusCode === DisconnectReason.loggedOut) {
-        try {
-          fs.rmSync(authDir, { recursive: true, force: true });
-        } catch {
-          // Ignore cleanup errors.
-        }
+        // Rust owns local cleanup after durable revocation.
         emitStatus("logged_out", { error: "Device was unlinked from WhatsApp." });
         process.exit(0);
       } else {
@@ -308,6 +303,9 @@ rl.on("line", async (rawLine) => {
     const reqId = String(cmd.req_id || "");
     try {
       if (!sock) throw new Error("WhatsApp socket is not connected.");
+      if (!cmd.owner_jid || sock.user?.id !== cmd.owner_jid) {
+        throw new Error("WhatsApp sender identity changed.");
+      }
       const sent = await sock.sendMessage(String(cmd.chat_jid || ""), { text: String(cmd.body || "") });
       emit({
         type: "send_result",
@@ -327,18 +325,18 @@ rl.on("line", async (rawLine) => {
     }
   } else if (cmd.cmd === "logout") {
     stopping = true;
+    let remote_unlinked = false;
     try {
-      if (sock) await sock.logout();
+      if (sock) {
+        await sock.logout();
+        remote_unlinked = true;
+      }
     } catch (err) {
       process.stderr.write(`whatsapp-bridge logout error: ${err?.message || err}\n`);
     }
-    try {
-      fs.rmSync(authDir, { recursive: true, force: true });
-    } catch {
-      // Ignore cleanup errors.
-    }
-    emitStatus("logged_out");
-    process.exit(0);
+    // Rust owns local cleanup after durable revocation.
+    process.stdout.write(JSON.stringify({ type: "logout_result", remote_unlinked }) + "\n",
+      () => process.exit(0));
   } else if (cmd.cmd === "stop") {
     stopping = true;
     try {
@@ -352,15 +350,14 @@ rl.on("line", async (rawLine) => {
 });
 
 rl.on("close", () => {
-  if (!stopping) {
-    stopping = true;
-    try {
-      sock?.end?.(new Error("Supervisor closed stdin"));
-    } catch {
-      // Ignore close error.
-    }
-    process.exit(0);
+  // The supervisor also closes stdin when the remote logout deadline expires.
+  stopping = true;
+  try {
+    sock?.end?.(new Error("Supervisor closed stdin"));
+  } catch {
+    // Ignore close error.
   }
+  process.exit(0);
 });
 
 for (const signal of ["SIGINT", "SIGTERM"]) {

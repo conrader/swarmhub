@@ -35,6 +35,7 @@ mod gdrive_integration;
 mod gdrive_oauth;
 mod gmail_integration;
 mod gmail_oauth;
+mod google_scopes;
 mod email_drafts;
 mod events;
 mod fleet_notes;

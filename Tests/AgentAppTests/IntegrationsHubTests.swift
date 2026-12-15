@@ -9,6 +9,22 @@ struct IntegrationsHubTests {
         #expect(IntegrationCardStatus(accounts: accounts, loadIssue: "Refresh failed") == .loadIssue("Refresh failed"))
     }
 
+    @Test func gmailLimitsLegacyDraftGrantsToRead() async throws {
+        let fixture = MockHTTPProtocol.serve { _ in
+            var account = Self.googleAccount(id: "legacy", lastError: "")
+            account["grants"] = [
+                ["bot_name": "Chief", "access": "read_draft"],
+                ["bot_name": "Scout", "access": "none"],
+            ]
+            return (200, Self.integrationResponse(accounts: [account]))
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let listing = try await client.integrationAccounts(.gmail)
+        let account = try #require(listing.accounts.first)
+        #expect(account.access(for: "Chief") == .read)
+        #expect(account.access(for: "Scout") == .none)
+    }
+
     @Test(arguments: [IntegrationProvider.gmail, .drive, .calendar])
     func googleListingsPreserveAccountErrors(_ provider: IntegrationProvider) async throws {
         let fixture = MockHTTPProtocol.serve { _ in
@@ -58,28 +74,68 @@ struct IntegrationsHubTests {
     }
 
     @Test(arguments: ["", " \n ", "Test Recipient"])
-    func draftRecipientUsesChatIDWhenNameIsBlank(_ name: String) {
+    func draftRecipientAlwaysShowsChatID(_ name: String) {
         let draft = HerdrWhatsApp.OutboundDraft(
             id: "draft", accountId: "account", botName: "Fixture", chatJid: "fixture@s.whatsapp.net",
             recipientName: name, body: "Fixture reply", status: "pending", cardId: nil, providerMsgId: nil,
             error: nil, createdMs: 1, updatedMs: 1
         )
-        #expect(draft.recipientLabel == (name == "Test Recipient" ? name : draft.chatJid))
+        #expect(draft.recipientLabel == draft.chatJid)
     }
 
-    @Test(arguments: [true, false])
-    func draftDecisionReadsPendingListEvenWhenThePostResponseIsLost(_ approve: Bool) async throws {
+    @Test func whatsappConnectSkipsRetiredAccountsEvenWhenCleanupFailed() async throws {
+        let fixture = MockHTTPProtocol.serve { _ in
+            let retired: [String: Any] = [
+                "id": "retired", "label": "Fixture", "status": "logged_out", "enabled": false,
+                "last_error": "Credential cleanup failed", "ingest_groups": false, "self_chat_drafts": false,
+                "created_ms": 1, "updated_ms": 2, "chat_count": 1, "message_count": 3,
+                "grants": [], "pending_drafts": [],
+            ]
+            var paused = retired
+            paused["id"] = "paused"
+            paused["status"] = "disconnected"
+            paused["jid"] = "111@s.whatsapp.net"
+            paused["last_error"] = nil
+            return (200, ["accounts": [retired, paused], "bots": [], "bridge_ready": true, "bridge_dir": "/fixture"])
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        var listing = try await client.integrationAccounts(.whatsapp)
+        #expect(listing.resumableWhatsAppAccount?.id == "paused")
+        listing.accounts.removeAll { $0.id == "paused" }
+        #expect(listing.accounts.first?.whatsapp?.lastError == "Credential cleanup failed")
+        #expect(listing.resumableWhatsAppAccount == nil)
+    }
+
+    @Test func whatsappDisconnectKeepsLogoutExplicit() async throws {
+        let fixture = MockHTTPProtocol.serve { _ in
+            (200, [
+                "id": "fixture", "label": "Fixture", "status": "disconnected", "enabled": false,
+                "ingest_groups": false, "self_chat_drafts": false, "created_ms": 1, "updated_ms": 2,
+                "chat_count": 0, "message_count": 0, "grants": [], "pending_drafts": [],
+            ])
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        try await client.disconnectIntegration(.whatsapp, id: "fixture")
+        _ = try await client.whatsappLogout(accountId: "fixture")
+        #expect(MockHTTPProtocol.recorded(fixture.host).compactMap { $0.url?.path } == [
+            "/api/integrations/whatsapp/accounts/fixture/disconnect",
+            "/api/integrations/whatsapp/accounts/fixture/logout",
+        ])
+    }
+
+    @Test(arguments: HerdrWhatsApp.DraftAction.allCases)
+    func draftDecisionReadsPendingListEvenWhenThePostResponseIsLost(_ action: HerdrWhatsApp.DraftAction) async throws {
         let fixture = MockHTTPProtocol.serve { request in
             if request.httpMethod == "POST" { return (0, URLError(.networkConnectionLost)) }
             return (200, ["accounts": [], "bots": [], "bridge_ready": true, "bridge_dir": "/fixture"])
         }
         let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
-        let result = await client.decideIntegrationDraft("draft", approve: approve)
+        let result = await client.decideIntegrationDraft("draft", action: action)
         if case .success = result.decision { Issue.record("Expected a lost response") }
         let listing = try result.listing.get()
         #expect(listing.accounts.isEmpty)
 
-        let operation = approve ? "approve" : "reject"
+        let operation = action == .approve ? "approve" : "reject"
         let requests = MockHTTPProtocol.recorded(fixture.host)
         #expect(requests.compactMap(\.httpMethod) == ["POST", "GET"])
         #expect(requests.compactMap { $0.url?.path } == [
@@ -156,7 +212,7 @@ struct IntegrationsHubTests {
         try await client.setIntegrationDefaults(.drive(folderID: nil), id: "fixture")
     }
 
-    private static func integrationResponse(accounts: [[String: Any]]) -> [String: Any] {
+    static func integrationResponse(accounts: [[String: Any]]) -> [String: Any] {
         [
             "accounts": accounts, "bots": [], "oauth_configured": true, "vault_configured": true,
             "oauth_vault_key": "fixture", "redirect_uri": "https://example.test/oauth",
@@ -164,7 +220,7 @@ struct IntegrationsHubTests {
         ]
     }
 
-    private static func googleAccount(id: String, lastError: String) -> [String: Any] {
+    static func googleAccount(id: String, lastError: String) -> [String: Any] {
         [
             "id": id, "email": "\(id)@example.test", "label": "", "scopes": "readonly",
             "enabled": true, "created_ms": 1, "updated_ms": 2, "last_error": lastError,

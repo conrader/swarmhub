@@ -68,9 +68,17 @@ struct WhatsAppIntegrationTests {
         #expect(acct.statusLabel == "Scan QR")
         #expect(acct.qr == "2@SAMPLE_QR_TOKEN")
         #expect(acct.grant(for: "Jarvis").access == .readDraft)
+        #expect(IntegrationAccount(whatsapp: acct).access(for: "Jarvis") == .readDraft)
         #expect(acct.grant(for: "Jarvis").allowGroups)
         #expect(acct.grant(for: "Comms").access == .none)
         #expect(acct.pendingDrafts.count == 1)
+        #expect(acct.pendingDrafts[0].recipientLabel == "15559990000@s.whatsapp.net")
+        #expect(acct.pendingDrafts[0].canApprove)
+        #expect(!acct.pendingDrafts[0].canDismiss)
+        let uncertain = json.replacingOccurrences(of: "\"pending\"", with: "\"approved\"")
+        let updated = try decoder.decode(HerdrWhatsApp.AccountsListing.self, from: Data(uncertain.utf8))
+        #expect(!updated.accounts[0].pendingDrafts[0].canApprove)
+        #expect(updated.accounts[0].pendingDrafts[0].canDismiss)
         #expect(acct.pendingDrafts[0].body == "See you at 10am!")
     }
 

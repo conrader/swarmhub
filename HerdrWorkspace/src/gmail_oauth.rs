@@ -393,6 +393,7 @@ pub(crate) fn load_token_bundle(
 
 #[derive(Deserialize)]
 struct TokenResponse {
+    scope: Option<String>,
     access_token: String,
     #[serde(default)]
     expires_in: u64,
@@ -434,6 +435,11 @@ pub(crate) async fn refresh_access_token(
     {
         return Ok(token.clone());
     }
+    let scopes: String = history.db()?.query_row(
+        "SELECT scopes FROM gmail_accounts WHERE vault_token_key = ?1",
+        [vault_token_key],
+        |row| row.get(0),
+    ).map_err(StoreError::from)?;
     let client = http_client(endpoints.https_only)?;
     let response = client
         .post(&endpoints.token_url)
@@ -463,13 +469,28 @@ pub(crate) async fn refresh_access_token(
             "Google OAuth returned an empty access token.",
         ));
     }
-    if let Some(new_refresh) = refreshed.refresh_token.filter(|v| !v.is_empty()) {
+    let consent = crate::google_scopes::Grant::Gmail { send: scopes_allow_send(&scopes) }
+        .validate(refreshed.scope.as_deref());
+    let rotation = refreshed.refresh_token.filter(|v| v != &bundle.refresh_token);
+    let rotated = rotation.is_some();
+    if let Some(new_refresh) = rotation {
+        if new_refresh.trim().is_empty() {
+            return Err(ApiError::ConnectedFiles("Google returned an invalid Gmail refresh token."));
+        }
         bundle.refresh_token = new_refresh;
     }
     let ttl_secs = refreshed.expires_in.clamp(60, 86_400);
-    bundle.access_token = Some(refreshed.access_token.clone());
+    bundle.access_token = consent.is_ok().then(|| refreshed.access_token.clone());
     bundle.expires_at_ms = now() + (ttl_secs as i64) * 1000;
-    let _ = save_token_bundle(vault, history, vault_token_key, &bundle);
+    if save_token_bundle(vault, history, vault_token_key, &bundle).is_err() && rotated {
+        // Vault may reject the full bundle even below our local size limit.
+        bundle.access_token = None;
+        bundle.expires_at_ms = 0;
+        save_token_bundle(vault, history, vault_token_key, &bundle).map_err(|_| {
+            ApiError::ConnectedFiles("Could not save rotated Gmail refresh token to Vault. Reconnect Gmail.")
+        })?;
+    }
+    consent.map_err(ApiError::ConnectedFiles)?;
     Ok(refreshed.access_token)
 }
 
@@ -536,6 +557,10 @@ pub(crate) async fn complete_pending_with_endpoints(
     if grant.access_token.is_empty() {
         return Err(ApiError::ConnectedFiles("Google OAuth returned no access token."));
     }
+
+    crate::google_scopes::Grant::Gmail { send: pending.send }
+        .validate(grant.scope.as_deref())
+        .map_err(ApiError::ConnectedFiles)?;
 
     // 2. Discover account email & initial historyId via Gmail profile (fallback: userinfo).
     let (email, history_id) = fetch_account_identity(&client, endpoints, &grant.access_token).await?;
@@ -748,20 +773,22 @@ async fn oauth_start(
     let config = load_client_config(&w.history, Some(vault))?.ok_or(ApiError::Conflict(
         "Google OAuth client credentials are not configured. Save {\"client_id\":\"...\",\"client_secret\":\"...\"} in Vault under \"google oauth client\".",
     ))?;
-    let send = parse_send_flag(query.send.as_deref())?;
+    if parse_send_flag(query.send.as_deref())? {
+        return Err(ApiError::Conflict("Native Gmail access is read-only."));
+    }
     let redirect_uri = format!("http://127.0.0.1:{}{CALLBACK_PATH}", w.port);
     let (url, _state) = global_pending().begin(
         w.history.file(),
         &config,
         &redirect_uri,
         &query.label,
-        send,
+        false,
         GOOGLE_AUTH_URL,
     )?;
     Ok(Json(serde_json::json!({
         "url": url.as_str(),
         "redirect_uri": redirect_uri,
-        "scopes": if send { SCOPE_READ_SEND } else { SCOPE_READONLY },
+        "scopes": SCOPE_READONLY,
     })))
 }
 
@@ -969,19 +996,22 @@ mod tests {
                                 assert_eq!(form.get("code").map(String::as_str), Some("auth-code-123"));
                                 assert!(form.get("code_verifier").is_some_and(|v| !v.is_empty()));
                                 Json(json!({
+                                    "scope": scope_string(true),
                                     "access_token": "initial-access-token",
                                     "expires_in": 3600,
                                     "refresh_token": "refresh-secret-xyz"
                                 }))
                             }
                             Some("refresh_token") => {
+                                let count = refresh_counter.fetch_add(1, Ordering::Relaxed);
                                 assert_eq!(
                                     form.get("refresh_token").map(String::as_str),
-                                    Some("refresh-secret-xyz")
+                                    Some(if count == 3 { "rotated" } else { "refresh-secret-xyz" })
                                 );
-                                refresh_counter.fetch_add(1, Ordering::Relaxed);
                                 Json(json!({
+                                    "scope": scope_string(count != 3),
                                     "access_token": "refreshed-access-token",
+                                    "refresh_token": match count { 0 => "refresh-secret-xyz", 3 => "next", _ => "rotated" },
                                     "expires_in": 3600
                                 }))
                             }
@@ -1069,6 +1099,36 @@ mod tests {
             .unwrap();
         assert_eq!(fresh, "refreshed-access-token");
         assert_eq!(refresh_calls.load(Ordering::Relaxed), 1);
+        history.db().unwrap().execute_batch(
+            "CREATE TRIGGER deny_rotation BEFORE UPDATE ON vault_secrets BEGIN SELECT RAISE(ABORT, 'blocked'); END;"
+        ).unwrap();
+        assert!(matches!(
+            refresh_access_token(&history, &vault, &endpoints, &token_key, true).await,
+            Err(ApiError::ConnectedFiles(msg)) if msg.contains("rotated Gmail")
+        ));
+
+        // Simulate a Vault limit below the local preflight threshold. Only the
+        // refresh-only payload fits, but the live caller still gets its access token.
+        history.db().unwrap().execute_batch(
+            "DROP TRIGGER deny_rotation;
+             CREATE TRIGGER limit_bundle BEFORE UPDATE ON vault_secrets
+             WHEN length(NEW.ciphertext) > 90 BEGIN SELECT RAISE(ABORT, 'too large'); END;"
+        ).unwrap();
+        let fresh = refresh_access_token(&history, &vault, &endpoints, &token_key, true).await.unwrap();
+        assert_eq!(fresh, "refreshed-access-token");
+        let saved = load_token_bundle(&vault, &history, &token_key).unwrap().unwrap();
+        assert_eq!(saved.refresh_token, "rotated");
+        assert_eq!(saved.access_token, None);
+        assert_eq!(saved.expires_at_ms, 0);
+
+        history.db().unwrap().execute_batch("DROP TRIGGER limit_bundle").unwrap();
+        assert!(matches!(
+            refresh_access_token(&history, &vault, &endpoints, &token_key, true).await,
+            Err(ApiError::ConnectedFiles(msg)) if msg.contains("permissions")
+        ));
+        let saved = load_token_bundle(&vault, &history, &token_key).unwrap().unwrap();
+        assert_eq!(saved.refresh_token, "next");
+        assert!(saved.access_token.is_none());
 
         server.abort();
     }
@@ -1118,6 +1178,11 @@ mod tests {
                 "/token",
                 post(|Form(form): Form<HashMap<String, String>>| async move {
                     match form.get("code").map(String::as_str) {
+                        Some("partial") => Json(json!({
+                            "access_token": "partial",
+                            "refresh_token": "cannot-use",
+                            "scope": scope_string(false)
+                        })),
                         Some("no-refresh") => Json(json!({
                             "access_token": "acc-only",
                             "expires_in": 3600
@@ -1156,6 +1221,14 @@ mod tests {
         };
         let store = PendingStore::new();
         let config = load_client_config(&history, Some(&vault)).unwrap().unwrap();
+
+        let (_, state) = store.begin(
+            history.file(), &config, "http://127.0.0.1:8787/callback", "Work", true, &endpoints.auth_url,
+        ).unwrap();
+        assert!(matches!(
+            complete_callback_with_endpoints(&history, &vault, &store, &endpoints, &state, "partial").await,
+            Err(ApiError::ConnectedFiles(msg)) if msg.contains("permissions")
+        ));
 
         // 1. Missing refresh_token -> error and zero DB rows.
         let (_, state1) = store
