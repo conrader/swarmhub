@@ -4936,8 +4936,9 @@ mod tests {
                                 }
                                 serde_json::json!({"status":"working","started":true})
                             }
-                            "terminal.get" if lose_receipts => {
-                                if !lost_get.swap(true, Ordering::Relaxed) {
+                            "terminal.read" => serde_json::json!({"text":"› Ask Codex to do anything","complete":true}),
+                            "terminal.get" => {
+                                if lose_receipts && !lost_get.swap(true, Ordering::Relaxed) {
                                     return;
                                 }
                                 serde_json::json!({

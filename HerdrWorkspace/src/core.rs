@@ -926,6 +926,12 @@ impl Core {
         })
     }
 
+    async fn review_composer_ready(&self, terminal: &Terminal) -> bool {
+        self.read_screen(terminal).await.is_ok_and(|screen| {
+            screen.is_complete() && codex_composer_ready(&screen.text)
+        })
+    }
+
     async fn deliver_review(&self, terminal: &mut Terminal, task: &str) {
         let until = Instant::now() + Duration::from_secs(75);
         let mut settled = false;
@@ -937,10 +943,19 @@ impl Core {
             if terminal.require_live().is_err() {
                 break "The review process exited before delivery.";
             }
-            // The first idle report can precede Codex finishing startup.
-            // Recheck the launch after a short settling interval before typing.
-            let codex_idle = terminal.status.as_ref().is_some_and(|s| s.app == "codex" && s.state == "idle");
-            if terminal.retry_state().is_some() && (!codex_idle || settled) {
+            // A direct review always launches Codex, even when Core omits status.app.
+            // Idle can precede the first paint by seconds. Start settling only once
+            // the empty composer is visible, then recheck identity after the second read.
+            if terminal.turn() != 0 {
+                return; // A turn has already run. Its provenance is unknown.
+            }
+            let idle = terminal.status.as_ref().is_some_and(|s| {
+                s.state == "idle" && matches!(s.app.as_str(), "" | "codex")
+            });
+            if Instant::now() >= until {
+                break "The review terminal did not become ready.";
+            }
+            if idle && settled {
                 let mut result = self.send_terminal(terminal, task, Some("idle")).await;
                 // A disconnected RPC may still be in flight. Never replay a
                 // lost receipt or type through a blocked/auth dialog.
@@ -951,7 +966,7 @@ impl Core {
                     ),
                     _ => false,
                 };
-                if retry && terminal.turn() == 0 && terminal.launch_key().is_some()
+                if retry && terminal.launch_key().is_some()
                     && terminal.status.as_ref().is_some_and(|s| s.app == "codex")
                     && self.review_at_welcome(terminal).await
                 {
@@ -985,19 +1000,18 @@ impl Core {
                     "The review terminal is blocked."
                 };
             }
-            if Instant::now() >= until {
-                break "The review terminal did not become ready.";
-            }
-            sleep(Duration::from_millis(if codex_idle { 600 } else { 150 })).await;
+            let ready = idle && self.review_composer_ready(terminal).await;
+            sleep(Duration::from_millis(if ready { 600 } else { 250 })).await;
+            settled = ready && self.review_composer_ready(terminal).await;
             match self.agent(&terminal.address, terminal.created_ms).await {
                 Ok(current) if current.launch_key() == terminal.launch_key()
                     && current.template == terminal.template => {
-                    settled = codex_idle && current.turn() == terminal.turn();
                     *terminal = current;
                     failures = 0;
                 }
                 Ok(_) | Err(Failure::Missing) => break "The review terminal changed.",
                 Err(_) => {
+                    settled = false;
                     failures += 1;
                     if failures >= 3 {
                         break "Core could not confirm the review terminal was ready.";
@@ -1603,6 +1617,12 @@ pub(crate) fn is_background_task_banner(line: &str) -> bool {
         .any(|word| matches!(word, "running" | "background"))
 }
 
+const CODEX_EMPTY_PROMPT: &str = "› Ask Codex to do anything";
+
+fn codex_composer_ready(screen: &str) -> bool {
+    screen.lines().map(str::trim).filter(|line| line.starts_with('›')).eq([CODEX_EMPTY_PROMPT])
+}
+
 fn codex_welcome(screen: &str) -> bool {
     let lines: Vec<_> = screen.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
     let [title, directory, "To get started, describe a task or try one of these commands:", rest @ ..] =
@@ -1622,7 +1642,7 @@ fn codex_welcome(screen: &str) -> bool {
     let commands = rest.iter().take_while(|line| matches!(line.split_once(" - "),
         Some(("/init" | "/status" | "/permissions" | "/approvals" | "/model", _))
     )).count();
-    let ["/review - review any changes and find issues", "› Ask Codex to do anything",
+    let ["/review - review any changes and find issues", CODEX_EMPTY_PROMPT,
         model, wrap @ .., shortcuts] = &rest[commands..] else {
         return false;
     };
@@ -2101,6 +2121,67 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn concurrent_reviews_wait_for_their_own_stable_composer_before_typing() {
+        async fn launch(key: &'static str, delay: usize, advanced: bool, expected: Option<bool>) {
+            let mut initial = terminal("idle", 0);
+            initial["template"] = json!("codex");
+            initial["labels"][LAUNCH_LABEL] = json!(key);
+            if !advanced {
+                initial["status"]["app"] = json!("codex");
+            }
+            let mut agent: Terminal = serde_json::from_value(initial.clone()).unwrap();
+            let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+            let server = tokio::spawn(async move {
+                let mut reads: usize = 0;
+                let mut sends = 0;
+                while let Some(stream) = connections.recv().await {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let call: Value = serde_json::from_str(&line).unwrap();
+                    let result = match call["method"].as_str().unwrap() {
+                        "terminal.read" => {
+                            reads += 1;
+                            match reads.saturating_sub(delay) {
+                                0 => json!({"text":"Starting Codex…","complete":true}),
+                                1 => json!({"text":CODEX_WELCOME,"complete":false}),
+                                3 => json!({"text":"› draft","complete":true}),
+                                _ => json!({"text":CODEX_WELCOME,"complete":true}),
+                            }
+                        }
+                        "terminal.get" => {
+                            if advanced && reads >= delay + 5 {
+                                initial["turn"] = json!(1);
+                            }
+                            initial.clone()
+                        }
+                        "terminal.send" => {
+                            assert!(reads >= delay + 5, "sent before composer settled");
+                            assert_eq!(call["params"]["if"], "idle");
+                            assert_eq!(call["params"]["text"], key);
+                            sends += 1;
+                            json!({"started":true})
+                        }
+                        other => panic!("unexpected RPC {other}"),
+                    };
+                    let reply = json!({"jsonrpc":"2.0","id":1,"result":result});
+                    stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+                sends
+            });
+            CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_review(&mut agent, key)).await;
+            assert_eq!(server.await.unwrap(), usize::from(expected == Some(true)));
+            assert_eq!(agent.first_message.map(|m| m.sent), expected);
+        }
+        tokio::join!(
+            launch("fast", 1, false, Some(true)),
+            launch("cold", 16, false, Some(true)),
+        );
+        launch("advanced", 1, true, None).await;
+        launch("timeout", 1000, false, Some(false)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn review_retries_only_an_untouched_codex_welcome_once() {
         for (mode, expected) in [
             ("cancelled", 2), ("no-start", 2), ("twice", 2), ("lost", 1),
@@ -2139,6 +2220,9 @@ mod tests {
                             } else {
                                 reply["result"] = json!({"turn":0,"started":sends == 2 && mode != "twice"});
                             }
+                        }
+                        "terminal.read" if sends == 0 => {
+                            reply["result"] = json!({"text":CODEX_WELCOME,"complete":true});
                         }
                         "terminal.read" => {
                             let text = match mode {
@@ -2181,7 +2265,7 @@ mod tests {
 
     #[tokio::test]
     async fn review_keeps_terminal_on_status_outage_identity_change_and_send_rejection() {
-        for (mode, expected_calls) in [("outage", 3), ("changed", 1), ("rejected", 1), ("receipt", 0)] {
+        for (mode, expected_calls) in [("outage", 3), ("changed", 1), ("rejected", 4), ("receipt", 0)] {
             let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
             let server = tokio::spawn(async move {
                 let mut count = 0;
@@ -2191,7 +2275,15 @@ mod tests {
                     let mut line = String::new();
                     stream.read_line(&mut line).await.unwrap();
                     let call: Value = serde_json::from_str(&line).unwrap();
-                    let reply = if mode == "rejected" {
+                    let reply = if mode == "rejected" && count <= 2 {
+                        assert_eq!(call["method"], "terminal.read");
+                        json!({"jsonrpc":"2.0","id":1,"result":{"text":CODEX_WELCOME,"complete":true}})
+                    } else if mode == "rejected" && count == 3 {
+                        assert_eq!(call["method"], "terminal.get");
+                        let mut same = terminal("idle", 0);
+                        same["labels"][LAUNCH_LABEL] = json!("original");
+                        json!({"jsonrpc":"2.0","id":1,"result":same})
+                    } else if mode == "rejected" {
                         assert_eq!(call["method"], "terminal.send");
                         json!({"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"blocked","data":{"kind":"blocked"}}})
                     } else {
@@ -2207,7 +2299,7 @@ mod tests {
                 }
                 count
             });
-            let mut initial = terminal(if mode == "rejected" { "idle" } else { "starting" }, 1);
+            let mut initial = terminal(if mode == "rejected" { "idle" } else { "starting" }, 0);
             initial["labels"][LAUNCH_LABEL] = json!("original");
             if mode == "receipt" {
                 initial["first_message"] = json!({"sent":true});
