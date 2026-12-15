@@ -112,9 +112,9 @@ impl ModelAgent {
         }
     }
 
-    pub fn add_model_arg(self, args: &mut Vec<OsString>) -> Result<(), &'static str> {
+    pub(crate) fn env_model(self) -> Result<Option<String>, &'static str> {
         let Some(value) = env::var_os(MODEL_ENV).filter(|value| !value.is_empty()) else {
-            return self.add_default_model_arg(args);
+            return Ok(None);
         };
         let id = value
             .to_str()
@@ -122,6 +122,14 @@ impl ModelAgent {
             .filter(|(agent, id)| *agent == self.tag() && self.accepts(id))
             .map(|(_, id)| id)
             .ok_or("This model selection does not match the agent template.")?;
+        Ok(Some(id.to_owned()))
+    }
+
+    pub fn add_model_arg(self, args: &mut Vec<OsString>) -> Result<(), &'static str> {
+        let Some(id) = self.env_model()? else {
+            return self.add_default_model_arg(args);
+        };
+        let id = id.as_str();
         let supported = match self {
             Self::OpenCode => args.len() == 1 && args[0] == "mini",
             Self::Claude | Self::Codex | Self::Gemini | Self::Antigravity => args.is_empty(),

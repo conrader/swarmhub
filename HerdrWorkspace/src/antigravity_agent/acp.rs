@@ -4,6 +4,77 @@ mod tests {
     use crate::dispatch::structured::{Event, Protocol};
 
     #[test]
+    fn acp_command_has_only_stdio_transport_args() {
+        let cmd = command(std::process::Command::new("agy"));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["acp", "--stdio"]);
+        assert_eq!(
+            selection(Some("gemini-4-neon-high"), Some("low")),
+            (Some("gemini-4-neon"), Some("low"))
+        );
+    }
+
+    struct Fixture(Vec<Value>, std::collections::VecDeque<Value>);
+    impl Wire for Fixture {
+        async fn send(&mut self, frame: Value) -> io::Result<()> {
+            self.0.push(frame);
+            Ok(())
+        }
+        async fn recv(&mut self) -> io::Result<Value> {
+            Ok(self.1.pop_front().unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_config_disposable_contract() {
+        let model = "gemini-4-hydrogen";
+        let options = |m: &str, level: &str| {
+            json!({"configOptions":[
+                {"id":"model","currentValue":m,"options":[{"value":model}]},
+                {"id":"thought_level","currentValue":level,"options":[{"value":"low"},{"value":"high"}]}
+            ]})
+        };
+        for (reply, ok) in [
+            (json!({"id":4,"result":options(model,"low")}), true),
+            (json!({"id":4,"result":options(model,"high")}), false),
+            (json!({"id":4,"result":options("other","low")}), false),
+            (json!({"id":4,"error":{"code":-32602}}), false),
+            (json!({"id":4,"result":{}}), false),
+        ] {
+            let mut wire = Fixture(
+                vec![],
+                [json!({"id":3,"result":options(model,"high")}), reply].into(),
+            );
+            let initial = json!({"configOptions":[{"id":"model","options":[{"value":model}]}]});
+            assert_eq!(
+                configure(&mut wire, "s", initial, Some("gemini-4-hydrogen-low"), None)
+                    .await
+                    .is_ok(),
+                ok
+            );
+            assert_eq!(
+                wire.0,
+                [
+                    json!({"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"sessionId":"s","configId":"model","value":model}}),
+                    json!({"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"s","configId":"thought_level","value":"low"}}),
+                ]
+            );
+        }
+        let mut wire = Fixture(vec![], Default::default());
+        assert!(
+            configure(
+                &mut wire,
+                "s",
+                options(model, "high"),
+                Some("unknown"),
+                None
+            )
+            .await
+            .is_err()
+        );
+        assert!(wire.0.is_empty());
+    }
+
+    #[test]
     fn acp_disposable_contract() {
         let p = Protocol::Acp;
         assert_eq!(
@@ -41,9 +112,7 @@ mod tests {
 }
 
 use crate::dispatch::structured::{self, Protocol, Wire};
-use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{io, path::Path, process::Stdio};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -67,21 +136,122 @@ impl Wire for StdioWire {
         Ok(serde_json::from_str(&line)?)
     }
 }
+fn command(mut cmd: std::process::Command) -> std::process::Command {
+    cmd.args(["acp", "--stdio"]);
+    cmd
+}
+
+fn selection<'a>(
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    if let Some((base, tier @ ("low" | "medium" | "high" | "xhigh"))) =
+        model.and_then(|id| id.rsplit_once('-'))
+    {
+        return (Some(base), effort.or(Some(tier)));
+    }
+    (model, effort)
+}
+
+fn option<'a>(result: &'a Value, key: &str) -> io::Result<&'a Value> {
+    result["configOptions"]
+        .as_array()
+        .and_then(|options| options.iter().find(|c| c["id"] == key))
+        .ok_or_else(|| io::Error::other(format!("Missing ACP option {key}")))
+}
+
+async fn configure(
+    wire: &mut impl Wire,
+    session: &str,
+    mut result: Value,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> io::Result<()> {
+    let (model, effort) = selection(model, effort);
+    for (id, key, value) in [(3, "model", model), (4, "thought_level", effort)] {
+        let Some(value) = value else { continue };
+        if !option(&result, key)?["options"]
+            .as_array()
+            .is_some_and(|choices| choices.iter().any(|c| c["value"] == value))
+        {
+            return Err(io::Error::other(format!("Unsupported ACP {key}")));
+        }
+        result = structured::request(
+            wire,
+            Protocol::Acp,
+            json!({
+                "jsonrpc":"2.0", "id":id, "method":"session/set_config_option",
+                "params":{"sessionId":session,"configId":key,"value":value}
+            }),
+        )
+        .await?;
+        // Changing the model can replace the effort options, and the final
+        // response must still confirm the selected model.
+        if let Some(model) = model
+            && option(&result, "model")?["currentValue"] != model
+        {
+            return Err(io::Error::other("ACP did not apply model"));
+        }
+        if key == "thought_level" && option(&result, key)?["currentValue"] != value {
+            return Err(io::Error::other(format!("ACP did not apply {key}")));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn launch(
     cmd: std::process::Command,
     path: &Path,
     key: &str,
+    model: Option<&str>,
 ) -> Result<(), super::Error> {
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-        let deadline = tokio::time::Instant::now() + structured::START_TIMEOUT;
-        let mut child=tokio::process::Command::from(cmd).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
-        let mut wire=StdioWire{input:child.stdin.take().unwrap(),output:BufReader::new(child.stdout.take().unwrap()).lines()};
-        let p=Protocol::Acp;
-        let cwd=std::env::current_dir()?;
-        let result=structured::open_session(&mut wire,p,cwd.to_str().ok_or("Invalid folder")?,None,deadline).await?;
-        let session=result["sessionId"].as_str().ok_or("ACP did not bind a session")?;
-        structured::serve(wire,p,path,key,session).await
-    })
+    let raw = std::env::var_os(crate::runtimes::EFFORT_ENV).filter(|v| !v.is_empty());
+    let effort = raw
+        .as_ref()
+        .map(|v| match v.to_str() {
+            Some(level @ ("low" | "medium" | "high" | "xhigh")) => Ok(level),
+            _ => Err("Invalid ACP effort"),
+        })
+        .transpose()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let deadline = tokio::time::Instant::now() + structured::START_TIMEOUT;
+            let mut child = tokio::process::Command::from(command(cmd))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let mut wire = StdioWire {
+                input: child.stdin.take().unwrap(),
+                output: BufReader::new(child.stdout.take().unwrap()).lines(),
+            };
+            let p = Protocol::Acp;
+            let cwd = std::env::current_dir()?;
+            let result = structured::open_session(
+                &mut wire,
+                p,
+                cwd.to_str().ok_or("Invalid folder")?,
+                None,
+                deadline,
+            )
+            .await?;
+            let session = result["sessionId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("ACP did not bind a session")?
+                .to_owned();
+            tokio::time::timeout_at(
+                deadline,
+                configure(&mut wire, &session, result, model, effort),
+            )
+            .await??;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+            }
+            structured::serve(wire, p, path, key, &session).await
+        })
 }
 
 pub(super) fn matches_session(

@@ -194,6 +194,7 @@ pub(crate) fn private_socket(path: &Path) -> io::Result<()> {
         || dir.mode() & 0o077 != 0
         || !file.file_type().is_socket()
         || file.uid() != uid
+        || file.mode() & 0o077 != 0
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -735,18 +736,24 @@ async fn run(
     key: &str,
     session: &str,
 ) -> Result<(), Error> {
-    let mut seq = 2;
+    // ACP reserves ids 3 and 4 for model and thought_level.
+    let mut seq = if p == Protocol::Acp { 4 } else { 2 };
     let mut active: Option<Pending> = None;
     let mut steer: Option<(Pending, String)> = None;
     // A turn may finish before the steer RPC. Keep its original turn ID
     // until the response or the end of the caller's response window.
     let mut steer_deadline = None;
     let mut cancel: Option<(u64, UnixStream)> = None;
+    let mut read_deadline = None;
     loop {
         tokio::select! {
             _ = async { tokio::time::sleep_until(steer_deadline.unwrap()).await }, if steer_deadline.is_some() => {
                 steer = None;
                 steer_deadline = None;
+            }
+            _ = async { tokio::time::sleep_until(read_deadline.unwrap()).await }, if read_deadline.is_some() => {
+                cancel = None;
+                read_deadline = None;
             }
             incoming=listener.accept()=>{
                 let (mut client,_)=incoming?;
@@ -797,7 +804,7 @@ async fn run(
             }
             message=wire.recv()=>{
                 let disconnected = message.is_err();
-                let f = match message {
+                let mut f = match message {
                     Ok(frame) => frame,
                     Err(error) => {
                         // A read can confirm only a previously accepted turn.
@@ -819,11 +826,38 @@ async fn run(
                 };
                 if f.get("method").is_some() && f.get("id").is_some(){wire.write_frame(p.deny(&f)).await?;continue}
                 if p == Protocol::Codex && cancel.as_ref().is_some_and(|(id,_)| f["id"] == *id) {
-                    // A success still needs an interrupted completion as evidence.
-                    if f.get("error").is_some() && let Some((_,mut c)) = cancel.take() {
-                        let _ = c.write_u8(INTERRUPT_REFUSED).await;
+                    // Keep processing notifications while the read is outstanding.
+                    // A matching completion may win the race with either response.
+                    if read_deadline.take().is_some() {
+                        let root = &f["result"]["thread"];
+                        let turn = root["turns"].as_array().and_then(|turns| turns.last());
+                        let expected = active.as_ref().and_then(|t| t.receipt.turn.as_deref());
+                        if f.get("error").is_none() && root["id"] == session
+                            && !crate::codex_agent::stream::other_conversation(root)
+                            && let Some(turn) = turn
+                            && expected.is_some_and(|id| turn["id"] == id)
+                            && matches!(turn["status"].as_str(), Some("completed" | "failed" | "interrupted"))
+                        {
+                            f = json!({"method":"turn/completed","params":{"threadId":session,"turn":turn}});
+                        } else {
+                            if let Some((_,mut c)) = cancel.take() {
+                                let _ = c.write_u8(INTERRUPT_REFUSED).await;
+                            }
+                            continue;
+                        }
+                    } else if f["error"]["code"] == -32600 {
+                        seq += 1;
+                        wire.write_frame(json!({"id":seq,"method":"thread/read","params":{"threadId":session,"includeTurns":true}})).await?;
+                        cancel.as_mut().unwrap().0 = seq;
+                        read_deadline = Some(Instant::now() + Duration::from_secs(8));
+                        continue;
+                    } else {
+                        // A success still needs a completion as evidence.
+                        if f.get("error").is_some() && let Some((_,mut c)) = cancel.take() {
+                            let _ = c.write_u8(INTERRUPT_REFUSED).await;
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 if let Some((request,turn))=steer.as_mut() && f["id"]==request.id{
                     if f.get("error").is_some() {
@@ -888,7 +922,11 @@ async fn run(
                 if let Some(mut c)=t.client.take() && t.receipt.phase=="acknowledged" {
                     let _=c.write_u8(1).await;
                 }
-                if let Some((_,mut c))=cancel.take() && interrupted {let _=c.write_u8(1).await;}
+                read_deadline = None;
+                if let Some((_,mut c))=cancel.take() && (interrupted || p == Protocol::Codex) {
+                    // "stopped" describes the terminal state, not who ended the turn.
+                    let _=c.write_u8(1).await;
+                }
                 active=None;
                 if disconnected {return Err(io::Error::from(io::ErrorKind::NotConnected).into())}
             }
@@ -993,6 +1031,37 @@ mod tests {
                 assert_eq!(receipt(&d).phase,"not_sent");
                 assert_eq!(d.busy(a).unwrap(),guard=="idle");
                 assert!(frames.is_empty());
+            }).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_interrupt_race_disposable_contract() {
+        for (root, turn, status, terminal) in [
+            ("root", "t", "completed", true),
+            ("root", "t", "interrupted", true),
+            ("root", "t", "inProgress", false),
+            ("other", "t", "completed", false),
+            ("root", "other", "completed", false),
+        ] {
+            with_writer(Protocol::Codex, async |d, a, mut frames, replies| {
+                start_codex(&d, a, &mut frames, &replies).await;
+                let race = async {
+                    assert_eq!(frames.recv().await.unwrap(), Protocol::Codex.cancel(4, "root", "t"));
+                    replies.send(json!({"id":4,"error":{"code":-32600,"message":"no active turn to interrupt"}})).await.unwrap();
+                    assert_eq!(frames.recv().await.unwrap(), json!({
+                        "id":5,"method":"thread/read","params":{"threadId":"root","includeTurns":true}
+                    }));
+                    replies.send(json!({"id":5,"result":{"thread":{"id":root,
+                        "turns":[{"id":turn,"status":status}]}}})).await.unwrap();
+                };
+                let result = tokio::join!(d.interrupt_turn(a), race).0;
+                if terminal {
+                    assert_eq!(result.unwrap(), "stopped");
+                } else {
+                    assert!(matches!(result, Err(Failure::Input(_))));
+                }
+                assert_eq!(d.busy(a).unwrap(), !terminal);
             }).await;
         }
     }
@@ -1172,10 +1241,10 @@ mod tests {
                 let respond = async {
                     assert_eq!(
                         frames.recv().await.unwrap(),
-                        Protocol::Acp.prompt(3, "root", "first")
+                        Protocol::Acp.prompt(5, "root", "first")
                     );
                     replies
-                        .send(json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":reason}}))
+                        .send(json!({"jsonrpc":"2.0","id":5,"result":{"stopReason":reason}}))
                         .await
                         .unwrap();
                 };
@@ -1185,7 +1254,7 @@ mod tests {
                 if reason == "end_turn" {
                     assert_eq!(result.unwrap().delivery.started, Some(true));
                     assert_eq!(r.phase, "acknowledged");
-                    assert_eq!(r.turn.as_deref(), Some("3"));
+                    assert_eq!(r.turn.as_deref(), Some("5"));
                     assert_eq!(r.cursor, 1);
                 } else {
                     assert!(matches!(result, Err(Failure::Uncertain)));
@@ -1233,6 +1302,7 @@ mod tests {
     #[tokio::test]
     async fn private_writer_confirms_once_and_interrupts_only_its_turn() {
         for p in [Protocol::Codex, Protocol::Acp] {
+            let first_id = if p == Protocol::Acp { 5 } else { 3 };
             let dir = tempfile::tempdir().unwrap();
             let history = History::open_at(&dir.path().join("workspace")).unwrap();
             let (task, key) = history
@@ -1265,11 +1335,11 @@ mod tests {
                 let submit = direct.submit(&a, "first", None);
                 let respond = async {
                     let start = frames.recv().await.unwrap();
-                    assert_eq!(start, p.prompt(3, "root", "first"));
+                    assert_eq!(start, p.prompt(first_id, "root", "first"));
                     if p == Protocol::Codex {
                         replies.send(json!({"method":"turn/started","params":{"threadId":"root","turn":{"id":"t"}}})).await.unwrap();
                         replies
-                            .send(json!({"id":3,"result":{"turn":{"id":"t"}}}))
+                            .send(json!({"id":first_id,"result":{"turn":{"id":"t"}}}))
                             .await
                             .unwrap();
                     } else {
@@ -1283,10 +1353,10 @@ mod tests {
                 let interrupt = direct.interrupt_turn(&a);
                 let stop = async {
                     let frame = frames.recv().await.unwrap();
-                    assert_eq!(frame, p.cancel(4, "root", "t"));
+                    assert_eq!(frame, p.cancel(first_id + 1, "root", "t"));
                     replies.send(if p==Protocol::Codex{
                         json!({"method":"turn/completed","params":{"threadId":"root","turn":{"id":"t","status":"interrupted"}}})
-                    }else{json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}})}).await.unwrap();
+                    }else{json!({"jsonrpc":"2.0","id":first_id,"result":{"stopReason":"cancelled"}})}).await.unwrap();
                 };
                 assert_eq!(tokio::join!(interrupt, stop).0.unwrap(), "stopped");
                 assert!(!direct.busy(&a).unwrap());
@@ -1296,7 +1366,7 @@ mod tests {
                 let followup = route(&history, &a, Some(next)).unwrap().unwrap();
                 let error = async {
                     let start = frames.recv().await.unwrap();
-                    assert_eq!(start, p.prompt(5, "root", "second"));
+                    assert_eq!(start, p.prompt(first_id + 2, "root", "second"));
                     // Simulate losing the response after writing.
                     drop(replies);
                 };

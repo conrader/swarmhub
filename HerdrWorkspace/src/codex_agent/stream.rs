@@ -175,6 +175,13 @@ fn logged(text: &str) {
     }
 }
 
+fn secure_socket(socket: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let resolved = fs::canonicalize(socket)?;
+    crate::dispatch::structured::private_socket(&resolved)?;
+    fs::set_permissions(resolved, fs::Permissions::from_mode(0o600))
+}
+
 /// Whether the app server takes connections at this path yet. Codex leaves a link there to the socket itself.
 fn listening(socket: &Path) -> bool {
     fs::canonicalize(socket)
@@ -245,6 +252,9 @@ fn start_with_wait(
     // The terminal UI only needs the server to listen. The follower joins on its own, a moment later.
     let reason = loop {
         if listening(&socket) {
+            if secure_socket(&socket).is_err() {
+                break "Codex's app server socket is not private.".to_owned();
+            }
             logged(&format!(
                 "the app server listened after {} ms",
                 begun.elapsed().as_millis()
@@ -815,7 +825,7 @@ fn model_id(value: &Value) -> Option<&str> {
     value.as_str().filter(|id| crate::runtimes::ModelAgent::Codex.accepts(id))
 }
 
-fn other_conversation(thread: &Value) -> bool {
+pub(crate) fn other_conversation(thread: &Value) -> bool {
     thread["ephemeral"] == true || !thread["parentThreadId"].is_null() || thread["source"].get("subAgent").is_some()
 }
 
@@ -2233,6 +2243,16 @@ async fn disposable_websocket_initializes_and_opens_one_root() {
         .unwrap();
     let socket = temp.path().join("test.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [0o660, 0o601, 0o755] {
+        fs::set_permissions(&socket, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(secure_socket(&socket).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = temp.path().join("codex.sock");
+    std::os::unix::fs::symlink(&socket, &link).unwrap();
+    secure_socket(&link).unwrap();
+    assert_eq!(socket.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     structured::private_socket(&socket).unwrap();
     let server = async {
         let (stream, _) = listener.accept().await.unwrap();
