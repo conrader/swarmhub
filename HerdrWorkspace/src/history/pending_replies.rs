@@ -17,6 +17,8 @@ pub(super) struct Pending {
     #[serde(default)]
     explicit: Vec<i64>,
     after: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chain: Option<crate::helpers::cli::ChainSnapshot>,
 }
 
 // Separate from the directory lock used to quarantine invalid records.
@@ -89,7 +91,7 @@ pub(super) fn capture(
         return Ok(None);
     };
     let after = db.query_row("SELECT max(id) FROM journal", [], |row| row.get(0))?;
-    let (ids, _) = parse_reply_to_tag(text);
+    let (ids, clean) = parse_reply_to_tag(text);
     let explicit =
         explicit_reply_tasks(&db, launch, i64::MAX, &core, addr.as_deref(), created, &ids)?;
     let target = if explicit.is_empty() {
@@ -97,8 +99,14 @@ pub(super) fn capture(
     } else {
         None
     };
+    let chain = if clean.trim().is_empty() {
+        None
+    } else {
+        crate::helpers::cli::snapshot_chain(&db, launch, Some(event))
+    };
     db.commit()?;
     Ok(Some(Pending {
+        chain,
         captured_at,
         launch: launch.into(),
         event: event.into(),
@@ -157,7 +165,10 @@ fn read(path: &Path, record: &Path) -> Result<Pending, StoreError> {
     Ok(data)
 }
 
-pub(super) fn publish(tx: &Connection, data: Pending) -> Result<bool, StoreError> {
+pub(super) fn publish(
+    tx: &Connection,
+    data: Pending,
+) -> Result<(bool, Option<ChainEvidence>), StoreError> {
     // Legacy files only prove the launch and any saved implicit target existed.
     // Never resolve their raw tags against the current journal.
     let after = match data.after.or(data.target) {
@@ -174,7 +185,7 @@ pub(super) fn publish(tx: &Connection, data: Pending) -> Result<bool, StoreError
         .and_then(|elapsed| i64::try_from(elapsed.as_nanos()).ok());
     let mut tasks = data.explicit;
     tasks.extend(data.target);
-    publish_reply_with_links(
+    let (saved, inserted) = publish_reply_with_links(
         tx,
         &data.launch,
         "Codex",
@@ -185,7 +196,8 @@ pub(super) fn publish(tx: &Connection, data: Pending) -> Result<bool, StoreError
             after,
             captured_ns,
         },
-    )
+    )?;
+    Ok((saved, inserted.zip(data.chain)))
 }
 
 fn age_ms(at: Option<SystemTime>, now: SystemTime) -> u128 {
@@ -217,10 +229,11 @@ fn replay(path: &Path, record: &Path, data: Pending) -> Result<bool, StoreError>
     let Some(tx) = background_write(&mut db)? else {
         return Ok(false);
     };
-    if !publish(&tx, data)? {
+    let (saved, evidence) = publish(&tx, data)?;
+    if !saved {
         return Err(StoreError);
     }
-    tx.commit()?;
+    commit_hook_reply(tx, path, &launch, evidence)?;
     // Retrying after a crash here is harmless: (reply_for,event_key) is unique.
     finish(record, at);
     crate::live_reply::notify_reply(path, &launch);
@@ -576,7 +589,7 @@ mod tests {
         let mut new = capture(path, &key, "codex:new", "new").unwrap().unwrap();
         old.captured_at = Some(UNIX_EPOCH + Duration::from_nanos(1));
         new.captured_at = Some(UNIX_EPOCH + Duration::from_nanos(2));
-        assert!(publish(&db, new).unwrap());
+        assert!(publish(&db, new).unwrap().0);
         assert!(persist(path, old).unwrap());
         drain(path);
         let answers = db
@@ -822,12 +835,7 @@ mod tests {
                 0
             );
             db.execute("INSERT INTO helper_followups(task,launch,bot,instruction) VALUES(3,2,'owner','second')", []).unwrap();
-            let ready = || {
-                db.prepare(include_str!("../bots/helper-followups-ready.sql"))
-                    .unwrap()
-                    .exists(params!["core", "[]"])
-                    .unwrap()
-            };
+            let ready = || crate::bots::helper_followups::has_ready_on(&db, "core", "[]").unwrap();
             assert!(!ready());
             assert!(save(path, "child", "codex:new", "second answer").unwrap());
             drain(path);

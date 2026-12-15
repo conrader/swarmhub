@@ -2148,18 +2148,22 @@ pub fn publish_reply(
         }
         Err(e) => return Err(e.into()),
     };
+    let mut evidence = Vec::new();
     let mut replayed = Vec::with_capacity(older.len());
     for (at, record, data) in older {
-        if !pending_replies::publish(&tx, data)? {
+        let (saved, patch) = pending_replies::publish(&tx, data)?;
+        evidence.extend(patch);
+        if !saved {
             return Err(StoreError);
         }
         replayed.push((at, record));
     }
-    let saved = match captured {
+    let (saved, patch) = match captured {
         Some(data) => pending_replies::publish(&tx, data)?,
-        None => publish_reply_on(&tx, launch_key, source, text, event_key)?,
+        None => publish_hook_reply_on(&tx, launch_key, source, text, event_key)?,
     };
-    tx.commit()?;
+    evidence.extend(patch);
+    commit_hook_reply(tx, path, launch_key, evidence)?;
     for (at, record) in replayed {
         pending_replies::finish(&record, at);
     }
@@ -2473,6 +2477,43 @@ fn implicit_reply_task(
     Ok(None)
 }
 
+type ChainEvidence = (i64, crate::helpers::cli::ChainSnapshot);
+
+// All events in a batch belong to one launch. Select after every boundary,
+// receipt and usage update is visible, but before releasing the WAL writer.
+pub(crate) fn commit_hook_reply(
+    tx: rusqlite::Transaction<'_>,
+    path: &Path,
+    key: &str,
+    evidence: impl IntoIterator<Item = ChainEvidence>,
+) -> rusqlite::Result<()> {
+    let file = evidence
+        .into_iter()
+        .find_map(|(id, snapshot)| crate::helpers::cli::bind_chain(&tx, path, key, id, snapshot));
+    if let Err(error) = tx.commit() {
+        if let Some(file) = file {
+            file.remove();
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) fn publish_hook_reply_on(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    source: &str,
+    text: &str,
+    event: Option<&str>,
+) -> Result<(bool, Option<ChainEvidence>), StoreError> {
+    let (saved, inserted) =
+        publish_reply_with_links(tx, key, source, text, event, ReplyLinks::Live)?;
+    let evidence = inserted.and_then(|id| {
+        crate::helpers::cli::snapshot_chain(tx, key, None).map(|snapshot| (id, snapshot))
+    });
+    Ok((saved, evidence))
+}
+
 pub(crate) fn publish_reply_on(
     db: &Connection,
     launch_key: &str,
@@ -2481,6 +2522,7 @@ pub(crate) fn publish_reply_on(
     event_key: Option<&str>,
 ) -> Result<bool, StoreError> {
     publish_reply_with_links(db, launch_key, source, text, event_key, ReplyLinks::Live)
+        .map(|(saved, _)| saved)
 }
 
 /// A delayed transcript reply must never answer a newer active task.
@@ -2503,7 +2545,7 @@ pub(crate) fn publish_recovered_reply_on(
     } else {
         ReplyLinks::Live
     };
-    publish_reply_with_links(db, launch, source, text, Some(event), links)
+    publish_reply_with_links(db, launch, source, text, Some(event), links).map(|(saved, _)| saved)
 }
 
 /// An interim reply leaves the queued task awaiting the main bot's answer.
@@ -2515,7 +2557,15 @@ pub(crate) fn publish_interim_reply_on(
     text: &str,
     event_key: &str,
 ) -> Result<bool, StoreError> {
-    publish_reply_with_links(db, launch_key, source, text, Some(event_key), ReplyLinks::Interim)
+    publish_reply_with_links(
+        db,
+        launch_key,
+        source,
+        text,
+        Some(event_key),
+        ReplyLinks::Interim,
+    )
+    .map(|(saved, _)| saved)
 }
 
 fn publish_reply_with_links(
@@ -2525,7 +2575,7 @@ fn publish_reply_with_links(
     text: &str,
     event_key: Option<&str>,
     links: ReplyLinks,
-) -> Result<bool, StoreError> {
+) -> Result<(bool, Option<i64>), StoreError> {
     let (explicit_ids, clean_text) = parse_reply_to_tag(text);
     let reply_at = now();
     let inserted: Option<(i64, String, Option<String>, Option<i64>)> = db
@@ -2553,7 +2603,7 @@ fn publish_reply_with_links(
         };
         #[cfg(test)]
         if matches!(links, ReplyLinks::Interim) {
-            return Ok(true);
+            return Ok((true, None));
         }
         stamp_reply_links(
             db,
@@ -2565,10 +2615,15 @@ fn publish_reply_with_links(
             &explicit_ids,
             links,
         )?;
-        if stale || clean_text.trim().is_empty()
+        if clean_text.trim().is_empty()
             || matches!(source, crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
         {
-            return Ok(true);
+            return Ok((true, None));
+        }
+        // A delayed final may still be first in capture order for the original
+        // assignment. Only the shared selector can accept its saved snapshot.
+        if stale {
+            return Ok((true, Some(reply_id)));
         }
         // Salvage writes directly to the journal. Record positive evidence
         // for finish_state only when a final reply wins the launch race.
@@ -2592,14 +2647,15 @@ fn publish_reply_with_links(
             [launch_key],
         )?;
         let _ = crate::bots::todos::on_helper_replied(db, launch_key, clean_text, reply_at);
-        return Ok(true);
+        return Ok((true, Some(reply_id)));
     }
-    Ok(event_key.is_some()
+    let replay = event_key.is_some()
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND event_key=?2)",
             params![launch_key, event_key],
             |row| row.get::<_, bool>(0),
-        )?)
+        )?;
+    Ok((replay, None))
 }
 
 pub fn publish_artifact(

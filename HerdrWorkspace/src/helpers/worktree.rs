@@ -35,7 +35,7 @@ pub(crate) struct Wanted {
 pub(crate) const RULES: &str = "You work in your own git worktree, so other helpers working at the same time never touch your files. You start in the repository's top folder. Create your assigned worktree folder and branch first (details at the end of this prompt), then work only inside that worktree; if git refuses, say so in your final answer and stop. To keep the folder out of `git status`, add the line `/.swarmhub-worktrees/` to the file `$(git rev-parse --git-common-dir)/info/exclude` if it is not there. Commit your work on your assigned branch; do not switch branches, push or merge, and never use `git stash` (every worktree shares it). Run at most 2 release builds at once on this machine. Before your final answer: if you committed nothing and `git status --porcelain` in your worktree shows nothing, go back to the top folder and remove your worktree and branch; otherwise keep both and name the branch and the folder in your answer.";
 
 /// The worktree a helper is to make for itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Plan {
     /// The top of the repository: the folder the helper starts in.
     pub(crate) repo: PathBuf,
@@ -339,6 +339,41 @@ fn resolve_base(repo_git_dir: &Path, common_dir: &Path, base: &str) -> Option<St
         .or_else(|| resolve_full_ref(common_dir, &format!("refs/remotes/{base}"), 0))
         .or_else(|| resolve_full_ref(common_dir, &format!("refs/tags/{base}"), 0))
         .or_else(|| resolve_full_ref(common_dir, base, 0))
+}
+
+/// Strict identity for a review. Unlike the informational commit probe, never guess a
+/// missing base, accept an ambiguous short name or follow a replaced worktree.
+pub(crate) fn review_refs(plan: &Plan, base: &str) -> Option<(String, String)> {
+    let path = safe_join_under(&plan.repo, &plan.relative())?;
+    let (repo, common) = git_dirs(&plan.repo)?;
+    let (wt, wt_common) = git_dirs(&path)?;
+    if common.canonicalize().ok()? != wt_common.canonicalize().ok()?
+        || wt
+            .join(read_plain_file(&wt.join("gitdir"), 4096)?.trim())
+            .canonicalize()
+            .ok()?
+            != path.join(".git").canonicalize().ok()?
+        || read_plain_file(&wt.join("HEAD"), 4096)?.trim()
+            != format!("ref: refs/heads/{}", plan.branch)
+    {
+        return None;
+    }
+    let head = resolve_head(&wt, &common)?;
+    let base_oid = if base.starts_with("refs/") {
+        resolve_full_ref(&common, base, 0)?
+    } else if base == "HEAD" || is_hex_oid(base) {
+        resolve_base(&repo, &common, base)?
+    } else {
+        let mut matches = ["refs/heads/", "refs/remotes/", "refs/tags/"]
+            .into_iter()
+            .filter_map(|prefix| resolve_full_ref(&common, &format!("{prefix}{base}"), 0));
+        let oid = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        oid
+    };
+    (base_oid != head).then_some((base_oid, head))
 }
 
 /// Whether the remembered worktree for `launch` still exists (non-symlink directory) and its branch

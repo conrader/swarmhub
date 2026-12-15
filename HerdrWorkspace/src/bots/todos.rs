@@ -1070,6 +1070,16 @@ fn apply_review_verdict(
     let Some(verdict) = parse_review_verdict(reply_text) else {
         return Ok(false);
     };
+    // A chained verdict must pass the author's CLI checkout check. Never let
+    // its unverified text sign off a todo via the explicit review path heuristic.
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM helper_review_chains c JOIN journal j
+         ON j.id=c.review_launch WHERE j.launch_key=?1)",
+        [review_key],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(false);
+    }
     let Ok(Some((fingerprint, folder))) = crate::helpers::review_check(db, review_key) else {
         return Ok(false);
     };

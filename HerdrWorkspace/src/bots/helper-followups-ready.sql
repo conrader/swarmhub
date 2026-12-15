@@ -3,7 +3,7 @@
 -- helper's next answer, and a separate answer to it is forwarded on its own. An assignment ends unanswered only
 -- when its helper ended or never ran; `shared` tells it when the earlier answer came after it was sent, so that
 -- answer may cover it too.
-WITH RECURSIVE pending AS (
+, pending AS (
   SELECT f.task,f.instruction,f.bot,f.launch,h.name,j.state,j.launch_key
   FROM helper_followups f JOIN helpers h ON h.launch=f.launch JOIN journal j ON j.id=f.launch
   WHERE f.cancelled=0 AND f.outbox IS NULL AND j.core_id=?1
@@ -17,15 +17,15 @@ WITH RECURSIVE pending AS (
                                  WHERE h.source_launch=f.launch AND h.source_task=f.task))
 ), chain(launch,key,task,ordinal,reply,shared) AS (
   SELECT f.launch,j.launch_key,f.task,f.ordinal,
-         (SELECT r.id FROM helper_replies r WHERE r.reply_for=j.launch_key
-            AND trim(r.text)!='' AND r.boundary>=f.task
+         (SELECT r.id FROM replies r WHERE r.reply_for=j.launch_key
+            AND r.boundary>=f.task
           ORDER BY r.boundary,r.captured_ns,r.id LIMIT 1),0
   FROM assignments f JOIN journal j ON j.id=f.launch
   WHERE f.ordinal=1
   UNION ALL
   SELECT c.launch,c.key,n.task,n.ordinal,
-         CASE WHEN c.reply IS NOT NULL THEN (SELECT r.id FROM helper_replies r WHERE r.reply_for=c.key
-            AND trim(r.text)!='' AND r.boundary>=n.task
+         CASE WHEN c.reply IS NOT NULL THEN (SELECT r.id FROM replies r WHERE r.reply_for=c.key
+            AND r.boundary>=n.task
             AND (r.boundary,r.captured_ns,r.id)>(prev.boundary,prev.captured_ns,prev.id)
           ORDER BY r.boundary,r.captured_ns,r.id LIMIT 1) END,
          coalesce(prev.boundary>=n.task,0)

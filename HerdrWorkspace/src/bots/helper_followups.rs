@@ -4,7 +4,35 @@ use crate::{core, history::History};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{BTreeMap, HashSet};
 
-const READY_SQL: &str = include_str!("helper-followups-ready.sql");
+const READY_SQL: &str = concat!(
+    include_str!("helper-replies.sql"),
+    include_str!("helper-followups-ready.sql")
+);
+// SQLite's default trim removes only ASCII spaces. Match Rust str::trim.
+const WHITESPACE: &str = " \t\n\r\x0b\x0c\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+
+pub(crate) fn first_assignment_reply(
+    db: &rusqlite::Connection,
+    key: &str,
+    reply: i64,
+) -> rusqlite::Result<bool> {
+    db.query_row(
+        concat!(
+            include_str!("helper-replies.sql"),
+            "SELECT ?2 IS (SELECT id FROM replies WHERE reply_for=?1
+                AND boundary>=(SELECT id FROM journal WHERE launch_key=?1)
+                ORDER BY boundary,captured_ns,id LIMIT 1)"
+        ),
+        params![
+            key,
+            reply,
+            crate::helpers::STOPPED_SOURCE,
+            crate::helpers::CLOSED_SOURCE,
+            WHITESPACE
+        ],
+        |r| r.get(0),
+    )
+}
 /// Per-parent coalescing window when sibling helpers are still active: burst outcomes batch into one wake.
 const COALESCE_MS: i64 = 20_000;
 
@@ -165,9 +193,22 @@ fn has_ready(
     core: &str,
     ended_tasks: &str,
 ) -> Result<bool, crate::history::StoreError> {
-    let db = history.db()?;
+    has_ready_on(&*history.db()?, core, ended_tasks)
+}
+
+pub(crate) fn has_ready_on(
+    db: &rusqlite::Connection,
+    core: &str,
+    ended_tasks: &str,
+) -> Result<bool, crate::history::StoreError> {
     let mut rows = db.prepare_cached(READY_SQL)?;
-    Ok(rows.exists(params![core, ended_tasks])?)
+    Ok(rows.exists(params![
+        core,
+        ended_tasks,
+        crate::helpers::STOPPED_SOURCE,
+        crate::helpers::CLOSED_SOURCE,
+        WHITESPACE
+    ])?)
 }
 
 struct Ready {
@@ -244,7 +285,10 @@ pub(crate) fn fallback_chain_review_wakeup(
         .query_row(
             "SELECT bot, base, source_name, source_summary, instruction
              FROM helper_review_chains
-             WHERE source_launch=?1 AND ((state='pending' AND ?2 IS NULL)
+             WHERE source_launch=?1 AND EXISTS (
+                 SELECT 1 FROM helper_followups f WHERE f.task=helper_review_chains.source_task
+                   AND f.launch=?1 AND f.outbox IS NULL AND f.bot=helper_review_chains.bot)
+               AND ((state='pending' AND ?2 IS NULL)
                  OR (state='running' AND review_launch=?2))",
             params![source_launch, failed_review],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
@@ -276,7 +320,7 @@ pub(crate) fn fallback_chain_review_wakeup(
     if let Some(note) = crate::helpers::worktree::left_behind(ctx.db, source_launch) {
         text = format!("{text}\n\n{note}");
     }
-    rules::post(
+    let outbox = rules::post(
         ctx,
         rules::Post {
             bot: &bot,
@@ -284,6 +328,14 @@ pub(crate) fn fallback_chain_review_wakeup(
             cause: "outcome",
             ..Default::default()
         },
+    )?;
+    // Keep the fallback attached to its assignment so a later Stop drops
+    // this pending outcome just like an ordinary helper continuation.
+    ctx.db.execute(
+        "UPDATE helper_followups SET outbox=?2,cancelled=0 WHERE task=(
+            SELECT source_task FROM helper_review_chains WHERE source_launch=?1
+         ) AND launch=?1 AND bot=?3 AND outbox IS NULL",
+        params![source_launch, outbox, bot],
     )?;
     Ok(true)
 }
@@ -328,7 +380,7 @@ const LIVE_SIBLING: &str = "SELECT EXISTS (
            )
            AND NOT EXISTS (
                SELECT 1 FROM helper_replies r
-               WHERE r.reply_for=j.launch_key AND trim(r.text)!=''
+               WHERE r.reply_for=j.launch_key AND trim(r.text,?4)!=''
                  AND r.boundary >= coalesce((
                      SELECT max(t.id) FROM journal t
                      WHERE t.kind='task' AND t.core_id=j.core_id
@@ -358,7 +410,7 @@ pub(crate) fn has_active_sibling_helpers(
     let keys = serde_json::to_string(live)
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     db.prepare_cached(LIVE_SIBLING)?
-        .query_row(params![core, bot, keys], |row| row.get(0))
+        .query_row(params![core, bot, keys, WHITESPACE], |row| row.get(0))
 }
 
 #[cfg(test)]
@@ -375,18 +427,27 @@ fn stage_with_live(
     // Bound each reply to the assignment which requested it, even if the helper is reused before the sweep.
     let mut rows = ctx.db.prepare_cached(READY_SQL)?;
     let ready = rows
-        .query_map(params![core, ended_tasks], |row| {
-            Ok(Ready {
-                task: row.get(0)?,
-                instruction: row.get(1)?,
-                bot: row.get(2)?,
-                name: row.get(3)?,
-                answer: row.get(4)?,
-                source: row.get(6)?,
-                shared: row.get(8)?,
-                launch: row.get(7)?,
-            })
-        })?
+        .query_map(
+            params![
+                core,
+                ended_tasks,
+                crate::helpers::STOPPED_SOURCE,
+                crate::helpers::CLOSED_SOURCE,
+                WHITESPACE
+            ],
+            |row| {
+                Ok(Ready {
+                    task: row.get(0)?,
+                    instruction: row.get(1)?,
+                    bot: row.get(2)?,
+                    name: row.get(3)?,
+                    answer: row.get(4)?,
+                    source: row.get(6)?,
+                    shared: row.get(8)?,
+                    launch: row.get(7)?,
+                })
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut staged_by_bot: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     let mut wake_now = false;
@@ -426,6 +487,9 @@ fn stage_with_live(
             };
             let steps = format_saved_step(effective_instruction);
             let review_section = match &item.answer {
+                Some(_) if crate::helpers::checked_chain_review(ctx.db, item.launch, &item.bot).is_none() => {
+                    "UNVERIFIED: missing, stale or ambiguous review evidence. Do not merge on this verdict.".into()
+                }
                 Some(reply) => {
                     let reply = sanitize_reply(reply);
                     let review_note = match item.source.as_deref() {
@@ -435,7 +499,7 @@ fn stage_with_live(
                         Some(crate::helpers::CLOSED_SOURCE) => {
                             format!("Chained review helper {name} closed without a final verdict. Last output (up to 2,000 characters):\n{reply}")
                         }
-                        _ => format!("Review helper ({name} against {base}) verdict (up to 2,000 characters):\n{reply}"),
+                        _ => format!("Review helper ({name} against {base}) UNVERIFIED verdict (up to 2,000 characters):\n{reply}"),
                     };
                     format!(
                         "{review_note}\n\nVerify full details before merging with `swarmhub-herdr helper read {name}` (and `swarmhub-herdr helper read {source_name}`)."
@@ -485,13 +549,14 @@ fn stage_with_live(
             )
             .optional()?
             .flatten();
-        if let Some(base) = chain_base
+        if item.task == item.launch
+            && let Some(base) = chain_base.as_ref()
             && let Some(reply) = &item.answer
             && !matches!(
                 item.source.as_deref(),
                 Some(crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
             )
-            && crate::helpers::worktree::has_commits(ctx.db, item.launch, &base)
+            && crate::helpers::worktree::has_commits(ctx.db, item.launch, base)
         {
             let already_chained: bool = ctx.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM helper_review_chains WHERE source_launch=?1)",
@@ -550,6 +615,20 @@ fn stage_with_live(
                 "[From SwarmHub] Your helper {name} closed without a saved answer to this assignment. Check its result before continuing.{steps}"
             ),
         };
+        let mut text = text;
+        if (item.answer.is_none()
+            || matches!(
+                item.source.as_deref(),
+                Some(crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
+            ))
+            && let Some(plan) = crate::helpers::worktree::remembered(ctx.db, item.launch)?
+            && let Some((_, head)) = crate::helpers::worktree::review_refs(
+                &plan,
+                chain_base.as_deref().unwrap_or("HEAD"),
+            )
+        {
+            text.push_str(&format!("\n\nExisting branch commit {head} is unverified. Inspect it before retrying. No helper was relaunched."));
+        }
         // A worktree the helper kept, or never removed.
         let launch: Option<i64> = ctx
             .db
@@ -646,11 +725,26 @@ mod tests {
         ).unwrap();
         assert!(!active("parent-key"));
         assert!(active("child-key"));
-        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {LIVE_SIBLING}")).unwrap();
-        let steps = plan.query_map(params!["core", "owner", "[]"], |row| row.get::<_, String>(3))
-            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-        assert!(steps.iter().any(|s| s.contains("SEARCH j ") && s.contains("launch_key=?")), "{steps:?}");
-        assert!(steps.iter().any(|s| s.contains("helper_followups_by_bot")), "{steps:?}");
+        let mut plan = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {LIVE_SIBLING}"))
+            .unwrap();
+        let steps = plan
+            .query_map(params!["core", "owner", "[]", WHITESPACE], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.contains("SEARCH j ") && s.contains("launch_key=?")),
+            "{steps:?}"
+        );
+        assert!(
+            steps.iter().any(|s| s.contains("helper_followups_by_bot")),
+            "{steps:?}"
+        );
     }
 
     #[test]
@@ -1221,9 +1315,18 @@ mod tests {
             .unwrap();
         assert_eq!(texts.len(), 1, "must deliver exactly ONE combined wakeup");
         let combined = &texts[0];
-        assert!(combined.contains("Implemented feature X and added tests."), "{combined}");
-        assert!(combined.contains("PASS: Clean implementation and solid tests."), "{combined}");
-        assert!(combined.contains("Your saved next step: Merge branch if review PASS"), "{combined}");
+        assert!(
+            combined.contains("Implemented feature X and added tests."),
+            "{combined}"
+        );
+        assert!(
+            combined.contains("UNVERIFIED") && !combined.contains("PASS: Clean implementation"),
+            "{combined}"
+        );
+        assert!(
+            combined.contains("Your saved next step: Merge branch if review PASS"),
+            "{combined}"
+        );
         assert!(combined.contains(branch), "{combined}");
         let chain_state: String = db
             .query_row(
@@ -1386,6 +1489,279 @@ mod tests {
     }
 
     #[test]
+    fn timeout_with_existing_commit_survives_restart_without_relaunch_or_second_wake() {
+        let (scratch, history) = pending_assignment();
+        let head = "b".repeat(40);
+        let repo = setup_chain_repo(
+            &scratch,
+            "helper/sampler",
+            "sampler",
+            &"a".repeat(40),
+            &head,
+            true,
+        );
+        let plan = crate::helpers::worktree::Plan {
+            repo,
+            dir: "sampler".into(),
+            branch: "helper/sampler".into(),
+        };
+        let git_dir = plan.repo.join(".git/worktrees/sampler");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(
+            plan.path().join(".git"),
+            format!("gitdir: {}", git_dir.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            git_dir.join("gitdir"),
+            plan.path().join(".git").to_str().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(git_dir.join("commondir"), "../..").unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/helper/sampler").unwrap();
+        let snapshot = pending(&history).unwrap();
+        {
+            let db = history.db().unwrap();
+            crate::helpers::worktree::remember(&db, 2, &plan).unwrap();
+            db.execute(
+                "UPDATE helpers SET chain_review_base='main' WHERE launch=2",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,detail,at_ms)
+                 VALUES('core','child-key','helper','reply','received','31473 timeout',?1,3)",
+                [crate::helpers::STOPPED_SOURCE],
+            )
+            .unwrap();
+        }
+        check(&history, "core", &[], snapshot.clone()).unwrap();
+        drop(history);
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        crate::history::publish_reply(
+            history.file(),
+            "child-key",
+            "Coder",
+            "late final",
+            Some("final"),
+        )
+        .unwrap();
+        check(&history, "core", &[], snapshot).unwrap();
+        let db = history.db().unwrap();
+        let (count, text): (i64, String) = db
+            .query_row("SELECT count(*),max(text) FROM bot_outbox", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            text.contains("31473 timeout") && text.contains(&head),
+            "{text}"
+        );
+        assert_eq!(text.matches("verify first").count(), 1);
+        assert!(pending_chain_reviews(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn captured_final_precedes_next_assignment_despite_reverse_insert_order() {
+        let (_scratch, history) = pending_assignment();
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,detail,at_ms)
+             VALUES('core','child-key','helper','reply','received','partial',?1,3)",
+            [crate::helpers::CLOSED_SOURCE],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES('core','t2',2,'helper','task','sent','second',4);
+             INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms) VALUES
+             ('core','child-key','helper','reply','received','second result',5),
+             ('core','child-key','helper','reply','received','later capture',6),
+             ('core','child-key','helper','reply','received','first result',7);
+             INSERT INTO journal_reply_boundaries VALUES(6,3),(7,3);
+             INSERT INTO journal_reply_captures VALUES(6,20),(7,10);",
+        )
+        .unwrap();
+        insert_for_launch(&db, 4, 2, "owner", "verify second").unwrap();
+        assert!(first_assignment_reply(&db, "child-key", 7).unwrap());
+        assert!(!first_assignment_reply(&db, "child-key", 6).unwrap());
+        drop(db);
+        check(&history, "core", &[], pending(&history).unwrap()).unwrap();
+        let db = history.db().unwrap();
+        let texts = db
+            .prepare("SELECT text FROM bot_outbox ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].contains("first result") && texts[0].contains("verify first"));
+        assert!(texts[1].contains("second result") && texts[1].contains("verify second"));
+    }
+
+    #[test]
+    fn provisional_without_terminal_coordinates_stays_with_its_assignment() {
+        for missing_launch_coords in [false, true] {
+            let (scratch, history) = pending_assignment();
+            let db = history.db().unwrap();
+            let repo = setup_chain_repo(
+                &scratch,
+                "helper/sampler",
+                "sampler",
+                &"1".repeat(40),
+                &"2".repeat(40),
+                true,
+            );
+            crate::helpers::worktree::remember(
+                &db,
+                2,
+                &crate::helpers::worktree::Plan {
+                    repo,
+                    dir: "sampler".into(),
+                    branch: "helper/sampler".into(),
+                },
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE helpers SET chain_review_base='main' WHERE launch=2",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,detail,at_ms)
+                 VALUES('core','child-key','helper','reply','received','partial',?1,3)",
+                [crate::helpers::CLOSED_SOURCE],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES('core','t2',2,'helper','task','sent','second',4)",
+                [],
+            )
+            .unwrap();
+            insert_for_launch(&db, 4, 2, "owner", "verify second").unwrap();
+            if missing_launch_coords {
+                db.execute(
+                    "UPDATE journal SET address=NULL,created_ms=NULL WHERE id=2",
+                    [],
+                )
+                .unwrap();
+            }
+            drop(db);
+            crate::history::publish_reply(
+                history.file(),
+                "child-key",
+                "Coder",
+                "second result",
+                Some("final"),
+            )
+            .unwrap();
+            let snapshot = pending(&history).unwrap();
+            check(&history, "core", &[], snapshot).unwrap();
+            let db = history.db().unwrap();
+            let texts = db
+                .prepare("SELECT text FROM bot_outbox ORDER BY id")
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(pending_chain_reviews(&db).unwrap().is_empty());
+            assert_eq!(texts.len(), 2);
+            assert!(texts[0].contains("partial") && texts[0].contains("verify first"));
+            assert!(texts[1].contains("second result") && texts[1].contains("verify second"));
+        }
+    }
+
+    #[test]
+    fn late_finals_win_over_salvage_once_across_restart_and_replay() {
+        for (case, source) in [
+            ("30458", crate::helpers::CLOSED_SOURCE),
+            ("30462", crate::helpers::STOPPED_SOURCE),
+            ("30632", crate::helpers::CLOSED_SOURCE),
+        ] {
+            let (scratch, history) = pending_assignment();
+            let snapshot = pending(&history).unwrap();
+            history.db().unwrap().execute(
+                "INSERT INTO journal(core_id,address,created_ms,reply_for,agent,kind,state,text,detail,at_ms)
+                 VALUES('core','t2',2,'child-key','helper','reply','received','partial',?1,3)",
+                [source],
+            ).unwrap();
+            assert!(has_ready(&history, "core", "[2]").unwrap());
+            drop(history);
+            let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+            for _ in 0..2 {
+                crate::history::publish_reply(
+                    history.file(),
+                    "child-key",
+                    "Coder",
+                    case,
+                    Some(case),
+                )
+                .unwrap();
+                check(&history, "core", &[], snapshot.clone()).unwrap();
+            }
+            let db = history.db().unwrap();
+            let (count, text): (i64, String) = db
+                .query_row("SELECT count(*),max(text) FROM bot_outbox", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(count, 1);
+            assert!(text.contains(case) && !text.contains("partial"), "{text}");
+            assert_eq!(text.matches("verify first").count(), 1);
+        }
+    }
+
+    #[test]
+    fn cancellation_drops_pending_fallback_and_blocks_late_review_replay() {
+        for stop_first in [true, false] {
+            let (scratch, history) = running_review();
+            let snapshot = pending(&history).unwrap();
+            history
+                .finish(3, crate::history::State::NotSent, None, None)
+                .unwrap();
+            if !stop_first {
+                check(&history, "core", &[], snapshot.clone()).unwrap();
+                assert_single_review_outcome(&history, "skipped");
+                let deliverable: bool = history.db().unwrap().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM helper_followups WHERE task=2 AND cancelled=0 AND outbox IS NOT NULL)",
+                    [], |r| r.get(0),
+                ).unwrap();
+                assert!(deliverable);
+            }
+            super::super::write(&history, |ctx| {
+                let owner = super::super::one(ctx.db, "owner")?.unwrap();
+                rules::stop(ctx, &owner, rules::Why::Person)
+            })
+            .unwrap();
+            drop(history);
+            let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+            crate::history::publish_reply(
+                history.file(),
+                "review-key",
+                "Reviewer",
+                "PASS",
+                Some("late"),
+            )
+            .unwrap();
+            check(&history, "core", &[], snapshot).unwrap();
+            let db = history.db().unwrap();
+            let active: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM bot_outbox WHERE state!='dropped'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(active, 0);
+            assert!(pending_chain_reviews(&db).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn failed_reviewer_is_skipped_once_across_concurrent_and_restarted_sweeps() {
         for state in [crate::history::State::NotSent, crate::history::State::StartNotObserved] {
             let (scratch, history) = running_review();
@@ -1447,7 +1823,7 @@ mod tests {
         ).unwrap();
         super::super::write(&history, |ctx| stage(ctx, "core", "[]")).unwrap();
         super::super::write(&history, |ctx| stage(ctx, "core", "[3]")).unwrap();
-        assert_single_review_outcome(&history, "VERDICT");
+        assert_single_review_outcome(&history, "UNVERIFIED");
     }
 
     #[test]
@@ -1513,7 +1889,9 @@ mod tests {
              INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review,chain_review_base)
                   VALUES(2,'parent-key','coder','medium','claude','sonnet',0,'main');
              INSERT INTO helper_review_chains(source_launch,source_task,bot,base,source_name,source_summary,instruction,state,created_ms)
-                  VALUES(2,2,'owner','main','coder','Done coding!','Merge when ready','pending',10);",
+                  VALUES(2,2,'owner','main','coder','Done coding!','Merge when ready','pending',10);
+             INSERT INTO helper_followups(task,launch,bot,instruction,cancelled)
+                 VALUES(2,2,'owner','Merge when ready',1);",
         )
         .unwrap();
         drop(db);

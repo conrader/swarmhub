@@ -1714,10 +1714,12 @@ fn save_final(
     let published = if recovery {
         let Some(task) = task else { return Ok(()) };
         history::publish_recovered_reply_on(&tx, launch, "Antigravity CLI", &found.text, &key, task)
+            .map(|saved| (saved, None))
     } else {
-        history::publish_reply_on(&tx, launch, "Antigravity CLI", &found.text, Some(&key))
+        history::publish_hook_reply_on(&tx, launch, "Antigravity CLI", &found.text, Some(&key))
     };
-    if !published.map_err(|_| "Could not save the reply.")? {
+    let (saved, evidence) = published.map_err(|_| "Could not save the reply.")?;
+    if !saved {
         return Err("Unknown bot launch.".into());
     }
     if !existing && let Some(task) = task {
@@ -1749,7 +1751,7 @@ fn save_final(
             tx.execute("UPDATE journal SET session_usage=NULL WHERE launch_key=?", [launch])?;
         }
     }
-    tx.commit()?;
+    history::commit_hook_reply(tx, db, launch, evidence)?;
     crate::live_reply::notify_reply(db, launch);
     Ok(())
 }
@@ -2672,7 +2674,9 @@ pub(crate) fn start_step_polling(w: crate::Workspace) {
 }
 
 #[cfg(test)]
+pub(crate) use tests::publish_helper_stop;
 
+#[cfg(test)]
 mod tests {
     #[test]
     fn transcript_roots_follow_only_managed_antigravity_templates() {
@@ -4259,6 +4263,29 @@ I started the dev server in the background.\n\
         )
         .unwrap();
         file
+    }
+
+    pub(crate) fn publish_helper_stop(
+        db: &Path,
+        launch: &str,
+        folder: &Path,
+        home: &Path,
+        reply: &str,
+    ) {
+        let file = write_conversation_transcript(
+            home,
+            CONVERSATION,
+            "implement feature",
+            reply,
+            history::now(),
+            5,
+        );
+        let payload = json!({
+            "workspacePaths": [folder], "conversationId": CONVERSATION,
+            "transcriptPath": file, "terminationReason": "NO_TOOL_CALL",
+        })
+        .to_string();
+        capture_stop(db, launch, folder, home, &payload).unwrap();
     }
 
     fn simulate_session_and_stop(
