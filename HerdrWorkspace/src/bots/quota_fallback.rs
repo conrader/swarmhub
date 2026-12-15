@@ -144,7 +144,10 @@ pub(crate) fn quota_event(template: &str, text: &str, now_ms: i64) -> Option<Quo
 /// quota error counts.
 pub(crate) fn status_event(db: &Connection, template: &str, msg: &str, now_ms: i64) -> Option<QuotaEvent> {
     quota_event(template, msg, now_ms).or_else(|| {
-        let name = quota_scope(template).filter(|name| *name != "Claude")?;
+        if program(template)? == ModelAgent::Claude {
+            return None;
+        }
+        let name = quota_scope(template)?;
         let (_, until) = crate::ai_quota::exhausted(db, now_ms).ok()?.into_iter().find(|(out, _)| out == name)?;
         Some(QuotaEvent { provider: name.to_owned(), until_ms: until.min(now_ms.saturating_add(MAX_MS)), stated: true })
     })
@@ -849,6 +852,20 @@ mod tests {
 
     fn event(template: &str, text: &str) -> QuotaEvent {
         quota_event(template, text, NOW).unwrap_or_else(|| panic!("a quota event: {text}"))
+    }
+
+    #[test]
+    fn managed_quota_errors_never_disable_a_sibling_or_default() {
+        for program in ["codex", "claude", "antigravity", "gemini", "opencode"] {
+            let stock = format!("swarmhub-{program}");
+            let a = format!("{stock}-123456abcdef");
+            let b = format!("{stock}-abcdef123456");
+            let error = event(&a, "429 Too Many Requests");
+            let out = vec![(error.provider, error.until_ms)];
+            assert!(is_out(&out, &a));
+            assert!(!is_out(&out, &b));
+            assert!(!is_out(&out, &stock));
+        }
     }
 
     #[test]

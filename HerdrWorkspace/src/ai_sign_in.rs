@@ -8,7 +8,7 @@
 //!
 //! - Codex: `codex login --device-auth`. Open the link and type the code shown; nothing comes back to paste.
 //! - Claude Code: `claude auth login`. Open the link, approve, paste the code it shows into the terminal.
-//! - Antigravity: `agy` itself, which asks for a sign-in on its screen when it has none.
+//! - Antigravity: `agy login --no-browser` exits after sign-in. Older versions use the interactive UI.
 //! - Gemini CLI: `gemini` itself, with no browser on the server, which asks how to sign in when it has no way
 //!   chosen (a Google account, an API key or Vertex AI) and prints its sign-in link. Once it reaches its own input
 //!   box the sign-in is done, and the server ends that terminal.
@@ -27,12 +27,13 @@ use serde_json::{Value, json};
 use std::os::unix::process::CommandExt;
 
 /// The `sign-in` word for a program this server can sign in.
-fn program(agent: ModelAgent) -> Option<&'static str> {
+fn program(agent: ModelAgent, template: &str) -> Option<&'static str> {
     match agent {
         ModelAgent::Codex => Some("codex"),
         ModelAgent::Claude => Some("claude"),
         ModelAgent::Antigravity => Some("antigravity"),
-        // Retired (`runtimes::GEMINI`): its sign-in is offered nowhere.
+        ModelAgent::Gemini if crate::ai_accounts::model_agent(template) == Some(agent) => Some("gemini"),
+        ModelAgent::OpenCode if crate::ai_accounts::model_agent(template) == Some(agent) => Some("opencode"),
         ModelAgent::Gemini | ModelAgent::OpenCode => None,
     }
 }
@@ -41,7 +42,7 @@ fn program(agent: ModelAgent) -> Option<&'static str> {
 /// started from a template without a shell. What `POST …/sign-in` needs, for the account status to say so.
 pub(crate) fn can_sign_in(catalog: &Catalog, template: &crate::core::Template) -> bool {
     match catalog.model_target(template) {
-        Some(ModelTarget::Builtin(agent)) => program(agent).is_some() && Probe::literal(template, agent).is_some(),
+        Some(ModelTarget::Builtin(agent)) => program(agent, &template.name).is_some() && Probe::literal(template, agent).is_some(),
         _ => false,
     }
 }
@@ -49,7 +50,8 @@ pub(crate) fn can_sign_in(catalog: &Catalog, template: &crate::core::Template) -
 const PROGRAMS: &str = "sign-in takes one program: codex, claude or antigravity.";
 
 /// `swarmhub-herdr sign-in PROGRAM`: becomes the program's own login, in this terminal.
-pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main(flavor = "current_thread")]
+pub(crate) async fn cli() -> Result<(), Box<dyn std::error::Error>> {
     let program = std::env::args().nth(2).unwrap_or_default();
     if std::env::args_os().nth(3).is_some() {
         return Err(PROGRAMS.into());
@@ -65,7 +67,21 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
             command.args(["auth", "login"]);
             command
         }
-        "antigravity" => crate::antigravity_agent::agy_command(std::env::var_os("HOME").as_deref().map(std::path::Path::new)),
+        "antigravity" => {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let mut command = crate::antigravity_agent::agy_command(home.as_deref());
+            if crate::antigravity_agent::supports_login_flag(home.as_deref(), "--no-browser").await == Some(true) {
+                command.args(["login", "--no-browser"]);
+            }
+            command
+        }
+        "gemini" if std::env::var_os("GEMINI_CLI_HOME").is_some() =>
+            crate::service::agent_command("gemini", "SWARMHUB_GEMINI_BIN"),
+        "opencode" => {
+            let mut command = crate::service::agent_command("opencode", "SWARMHUB_OPENCODE_BIN");
+            command.args(["auth", "login"]);
+            command
+        }
         "gemini" => return Err(crate::runtimes::GEMINI_RETIRED.into()),
         _ => return Err(PROGRAMS.into()),
     };
@@ -113,10 +129,10 @@ async fn start(w: Workspace, name: String) -> Result<Json<Started>, ApiError> {
         return Err(ApiError::Core(crate::core::Failure::Input("Choose an AI this server has.")));
     };
     let Some((program, agent)) = (match catalog.model_target(template) {
-        Some(ModelTarget::Builtin(agent)) => program(agent).map(|program| (program, agent)),
+        Some(ModelTarget::Builtin(agent)) => program(agent, &template.name).map(|program| (program, agent)),
         _ => None,
     }) else {
-        return Err(ApiError::Core(crate::core::Failure::Input("SwarmHub can sign in Codex, Claude Code and Antigravity. This AI signs in through its own settings.")));
+        return Err(ApiError::Core(crate::core::Failure::Input("This AI signs in through its own settings.")));
     };
     let Some(probe) = Probe::literal(template, agent) else {
         return Err(ApiError::Core(crate::core::Failure::Input("This AI's template runs through a shell. Sign it in on the server.")));
@@ -256,11 +272,11 @@ mod tests {
 
     #[test]
     fn every_program_but_opencode_and_the_retired_gemini_cli_has_a_sign_in() {
-        assert_eq!(program(ModelAgent::Gemini), None);
-        assert_eq!(program(ModelAgent::OpenCode), None);
+        assert_eq!(program(ModelAgent::Gemini, ""), None);
+        assert_eq!(program(ModelAgent::OpenCode, ""), None);
         assert!(!PROGRAMS.contains("gemini"));
         for agent in [ModelAgent::Codex, ModelAgent::Claude, ModelAgent::Antigravity] {
-            assert!(PROGRAMS.contains(program(agent).unwrap()));
+            assert!(PROGRAMS.contains(program(agent, "").unwrap()));
         }
     }
 }

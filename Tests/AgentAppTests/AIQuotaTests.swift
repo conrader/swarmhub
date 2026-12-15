@@ -210,3 +210,58 @@ import Testing
     store.selectedGroup = GroupChat(name: "Ops", memberIDs: [bot.id])
     #expect(store.selectedBotQuota(in: rows) == nil)
 }
+
+@Test(arguments: ["codex", "claude", "antigravity", "gemini", "opencode"])
+func managedQuotaNeverUsesAnotherAccount(program: String) throws {
+    let server = HerdrServer(id: "one", name: "Studio", kind: .local, address: "")
+    let provider = program == "antigravity" ? "Antigravity Gemini" : program.capitalized
+    let prefix = program == "antigravity" ? "swarmhub-agy" : "swarmhub-\(program)"
+    let template = "\(prefix)-123456abcdef"
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let feed = Data("""
+    [{"provider":"\(provider)","updated_ms":5},
+     {"provider":"\(provider)","updated_ms":1,"template":"\(template)","managed_account_id":"123456abcdef"}]
+    """.utf8)
+    let rows = AIQuota.rows(try decoder.decode([AIQuota].self, from: feed), server: server, core: "core")
+    #expect(rows.count == 2)
+    func match(_ name: String) -> AIQuota.Row? {
+        AIQuota.matching(in: rows, serverID: server.id, program: program, template: name, modelID: nil, modelLabel: nil)
+    }
+    #expect(match("\(prefix)-0123456789ab") == nil)
+    if program == "opencode" || program == "gemini" {
+        #expect(match(template) == nil)
+    } else {
+        #expect(match(template)?.quota.managedAccountId == "123456abcdef")
+        #expect(match("swarmhub-\(program)")?.quota.updatedMs == 5)
+    }
+}
+
+@Test func agyQuotaRequiresTheExactManagedTemplateEvenWithoutProgramMetadata() {
+    let server = HerdrServer(id: "one", name: "Studio", kind: .local, address: "")
+    let template = "swarmhub-agy-123456abcdef"
+    let fallback = AIQuota(provider: "Antigravity Gemini", updatedMs: 99)
+    let managed = AIQuota(provider: fallback.provider, template: template, managedAccountId: "123456abcdef", updatedMs: 1)
+    func match(_ name: String, _ readings: [AIQuota]) -> AIQuota.Row? {
+        AIQuota.matching(in: AIQuota.rows(readings, server: server, core: nil), serverID: server.id,
+                         program: nil, template: name, modelID: "gemini-4-neon", modelLabel: nil)
+    }
+    #expect(match(template, [fallback, managed])?.quota == managed)
+    #expect(match(template, [fallback]) == nil)
+    #expect(match("swarmhub-agy-incorrect", [fallback]) == nil)
+    var inconsistent = managed
+    inconsistent.managedAccountId = "0123456789ab"
+    #expect(match(template, [inconsistent]) == nil)
+}
+
+@Test(arguments: ["codex", "claude", "agy", "antigravity", "gemini", "opencode"])
+func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
+    let server = HerdrServer(id: "one", name: "Studio", kind: .local, address: "")
+    let readings = ["Codex", "Claude", "Antigravity Gemini"].map { AIQuota(provider: $0, updatedMs: 1) }
+    let rows = AIQuota.rows(readings, server: server, core: nil)
+    for id in ["", "123456abcde", "123456abcdef0", "123456abcdeG", "123456ABCDEF", "extra-123456abcdef"] {
+        let template = "swarmhub-\(prefix)-\(id)"
+        #expect(AIQuota.matching(in: rows, serverID: server.id, program: prefix, template: template,
+                                 modelID: nil, modelLabel: nil) == nil)
+    }
+}

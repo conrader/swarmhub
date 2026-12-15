@@ -65,6 +65,8 @@ fn journal_with_launch(root: &Path, helper: bool) {
         CREATE TABLE task_reply_receipts(task INTEGER PRIMARY KEY, reply INTEGER);",
     )
     .unwrap();
+    db.execute_batch(include_str!("../src/migrate-thread-answers.sql"))
+        .unwrap();
     db.execute_batch(include_str!("../src/migrate-reply-to.sql"))
         .unwrap();
     db.execute_batch(include_str!("../src/migrate-helper-review-kind.sql"))
@@ -666,4 +668,145 @@ fn run_antigravity_sets_root_pid_to_execd_process_and_child_hooks_with_wrong_roo
         .query_row("SELECT count(*) FROM journal WHERE kind='reply'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(reply_count, 0, "mismatched child reply hook must be ignored");
+}
+
+#[test]
+fn managed_agy_status_never_reads_the_host_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = dir.path().join("host");
+    let account = dir.path().join("account");
+    let token = ".gemini/antigravity-cli/antigravity-oauth-token";
+    fs::create_dir_all(host.join(".gemini/antigravity-cli")).unwrap();
+    fs::write(host.join(token), "stock").unwrap();
+    fs::create_dir_all(account.join(".gemini/antigravity-cli")).unwrap();
+    fs::write(account.join(".swarmhub-antigravity"), "").unwrap();
+    for path in [&account, &account.join(".gemini")] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let agy = dir.path().join("agy");
+    fs::write(&agy, "#!/bin/sh\necho 'Usage: agy login'\n").unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let status = || {
+        // Simulate the already-mounted Linux child without requiring namespaces in CI.
+        let home = if cfg!(target_os = "macos") { &host } else { &account };
+        let out = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+            .env_clear()
+            .env("HOME", home)
+            .env("SWARMHUB_ANTIGRAVITY_BIN", &agy)
+            .env("SWARMHUB_AGY_ROOT", &account)
+            .arg("antigravity-account")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["state"].clone()
+    };
+    assert_eq!(status(), "signed_out");
+    std::os::unix::fs::symlink(host.join(token), account.join(token)).unwrap();
+    assert_eq!(status(), "unreported");
+    fs::remove_file(account.join(token)).unwrap();
+    fs::write(account.join(token), "managed").unwrap();
+    assert_eq!(status(), "unreported");
+    fs::write(&agy, r#"#!/bin/sh
+[ "$HOME" = "$SWARMHUB_AGY_ROOT" ] || exit 2
+case "$*" in
+    "help login") echo --status ;;
+    "login --status") exit 1 ;;
+    *) exit 2 ;;
+esac
+"#).unwrap();
+    assert_eq!(status(), "signed_out");
+    fs::write(&agy, "#!/bin/sh\nexit 2\n").unwrap();
+    assert_eq!(status(), "unreported");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn managed_agy_model_probe_switches_home_before_exec() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = dir.path().join("host");
+    let account = dir.path().join("account");
+    fs::create_dir_all(host.join(".local/bin")).unwrap();
+    fs::create_dir_all(account.join(".gemini")).unwrap();
+    for path in [&account, &account.join(".gemini")] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(account.join(".swarmhub-antigravity"), "").unwrap();
+    let agy = host.join(".local/bin/agy");
+    fs::write(&agy, r#"#!/bin/sh
+[ "$HOME" = "$SWARMHUB_AGY_ROOT" ] && [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] &&
+[ "$1" = models ] && echo managed > "$HOME/.gemini/probe"
+"#).unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+        .env_clear()
+        .env("HOME", &host)
+        .env("SWARMHUB_AGY_ROOT", &account)
+        .arg("antigravity-models")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(account.join(".gemini/probe").is_file());
+    assert!(!host.join(".gemini").exists());
+}
+
+#[test]
+fn antigravity_login_exits_and_status_tracks_the_cli_without_exposing_output() {
+    let home = tempfile::tempdir().unwrap();
+    let agy = home.path().join("agy");
+    fs::write(&agy, r#"#!/bin/sh
+case "$*" in
+    "help login") printf '  --status  Check\n  --no-browser  Print link\n' >&2 ;;
+    "login --no-browser") touch "$HOME/signed-in" ;;
+    "login --status")
+        echo "private details"
+        echo "private details" >&2
+        test -f "$HOME/signed-in" ;;
+    *) exit 2 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("SWARMHUB_ANTIGRAVITY_BIN", &agy)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        output.stdout
+    };
+    let account = || serde_json::from_slice::<Value>(&run(&["antigravity-account"])).unwrap();
+    assert_eq!(account(), json!({"state":"signed_out"}));
+    run(&["sign-in", "antigravity"]);
+    assert_eq!(account(), json!({"state":"signed_in"}));
+}
+
+#[test]
+fn antigravity_account_requires_successful_help_before_trusting_a_stale_token() {
+    let home = tempfile::tempdir().unwrap();
+    let cli = home.path().join(".gemini/antigravity-cli");
+    fs::create_dir_all(&cli).unwrap();
+    fs::write(cli.join("antigravity-oauth-token"), b"stale").unwrap();
+    let agy = home.path().join("agy");
+    let account = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("SWARMHUB_ANTIGRAVITY_BIN", &agy)
+            .arg("antigravity-account")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(account(), json!({"state":"unreported"}));
+    fs::write(&agy, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(account(), json!({"state":"unreported"}));
+    fs::write(&agy, "#!/bin/sh\nexec /bin/sleep 5\n").unwrap();
+    assert_eq!(account(), json!({"state":"unreported"}));
+    fs::write(&agy, "#!/bin/sh\necho 'Usage: agy login'\n").unwrap();
+    assert_eq!(account(), json!({"state":"unreported"}));
 }

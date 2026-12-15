@@ -46,6 +46,27 @@ pub(crate) fn agy_command(home: Option<&Path>) -> std::process::Command {
     cmd
 }
 
+pub(crate) const LOGIN_FILES: [&str; 2] = [
+    ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+    ".gemini/antigravity-cli/antigravity-oauth-token",
+];
+
+/// Older CLIs only offer the interactive UI. Never try an unsupported login
+/// option as a status probe: its usage error can also exit with code 1.
+pub(crate) async fn supports_login_flag(home: Option<&Path>, flag: &str) -> Option<bool> {
+    let mut help = tokio::process::Command::from(agy_command(home));
+    help.args(["help", "login"]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    // Only successful help output can establish that a flag is absent.
+    let output = tokio::time::timeout(std::time::Duration::from_secs(2), help.output())
+        .await.ok()?.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some([output.stdout, output.stderr].iter().any(|bytes| {
+        String::from_utf8_lossy(bytes).lines().any(|line| line.split_whitespace().next() == Some(flag))
+    }))
+}
+
 pub fn models() -> Result<(), Error> {
     if env::args_os().nth(2).is_some() {
         return Err("Model discovery does not take arguments.".into());
@@ -886,7 +907,7 @@ pub(crate) fn is_antigravity_launch(
     if agent
         .template
         .as_deref()
-        .is_some_and(|t| t == crate::runtimes::ANTIGRAVITY_TEMPLATE || t == "antigravity")
+        .is_some_and(|t| t == crate::runtimes::ANTIGRAVITY_TEMPLATE || t == "antigravity" || crate::ai_accounts::stock_template(t) == Some(crate::runtimes::ANTIGRAVITY_TEMPLATE))
     {
         return true;
     }
@@ -1204,6 +1225,12 @@ pub(crate) struct Dispatch {
     hash: String,
 }
 
+pub(crate) fn account_home(journal: &Path, template: Option<&str>, home: &Path) -> PathBuf {
+    template.filter(|name| crate::ai_accounts::stock_template(name) == Some(crate::runtimes::ANTIGRAVITY_TEMPLATE))
+        .and_then(|name| crate::ai_accounts::credential_dir(journal, name))
+        .unwrap_or_else(|| home.to_owned())
+}
+
 impl Dispatch {
     pub(crate) fn begin(
         history: &history::History,
@@ -1216,7 +1243,7 @@ impl Dispatch {
             agent.launch_key()?,
             task,
             prompt,
-            PathBuf::from(env::var_os("HOME")?),
+            account_home(history.file(), agent.template.as_deref(), Path::new(&env::var_os("HOME")?)),
         )
     }
 
@@ -1351,7 +1378,8 @@ fn refresh_usage() {
 /// whether the last one worked or not (`claim_antigravity`, beside the journal).
 pub fn read_usage() -> Result<(), Error> {
     let (journal, launch) = agent::session()?;
-    let claim_file = journal.parent().ok_or("No journal folder.")?.join("antigravity-usage.claim");
+    let root = env::var_os("SWARMHUB_AGY_ROOT").map(PathBuf::from);
+    let claim_file = root.as_deref().or_else(|| journal.parent()).ok_or("No journal folder.")?.join("antigravity-usage.claim");
     let Some(_claim) = crate::ai_quota::claim_antigravity(&claim_file, history::now(), USAGE_EVERY_MS) else {
         return Ok(());
     };
@@ -2489,7 +2517,7 @@ fn reconcile_dispatches_in(history: &crate::History, home: &Path) {
         return;
     };
     let Ok(mut stmt) = db.prepare_cached(
-        "SELECT d.task, coalesce(d.conversation, s.conversation), d.dispatched_ms, d.after_step, d.prompt_hash
+        "SELECT d.task, coalesce(d.conversation, s.conversation), d.dispatched_ms, d.after_step, d.prompt_hash, l.launch_template
          FROM bot_outbox o
          JOIN journal j ON j.id=o.task
          JOIN antigravity_dispatches d ON d.task=o.task
@@ -2501,9 +2529,9 @@ fn reconcile_dispatches_in(history: &crate::History, home: &Path) {
     ) else {
         return;
     };
-    let rows: Vec<(i64, Option<String>, i64, Option<i64>, String)> = stmt
+    let rows: Vec<(i64, Option<String>, i64, Option<i64>, String, Option<String>)> = stmt
         .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })
         .and_then(|iter| iter.collect())
         .unwrap_or_default();
@@ -2514,7 +2542,9 @@ fn reconcile_dispatches_in(history: &crate::History, home: &Path) {
     }
     let now_ms = history::now();
     let mut confirmed = Vec::new();
-    for (task, conversation, dispatched_ms, after_step, hash) in rows {
+    for (task, conversation, dispatched_ms, after_step, hash, template) in rows {
+        let root = account_home(history.file(), template.as_deref(), home);
+        let home = root.as_path();
         let Some(id) = conversation else {
             continue;
         };
@@ -2606,6 +2636,9 @@ pub(crate) fn start_step_polling(w: crate::Workspace) {
             if live_keys.is_empty() {
                 continue;
             }
+            let roots: std::collections::HashMap<_, _> = agents.iter().filter_map(|agent| {
+                Some((agent.launch_key()?.to_owned(), account_home(w.history.file(), agent.template.as_deref(), &home)))
+            }).collect();
             let history = w.history.clone();
             let drafts = w.drafts.clone();
             let prev_seen = seen;
@@ -2616,7 +2649,7 @@ pub(crate) fn start_step_polling(w: crate::Workspace) {
                     else {
                         continue;
                     };
-                    let Some(path) = compact_path(&home, &conversation) else {
+                    let Some(path) = compact_path(roots.get(&key).unwrap_or(&home), &conversation) else {
                         continue;
                     };
                     // On failure the stamp remains stale for the next tick.
@@ -2639,7 +2672,19 @@ pub(crate) fn start_step_polling(w: crate::Workspace) {
 }
 
 #[cfg(test)]
+
 mod tests {
+    #[test]
+    fn transcript_roots_follow_only_managed_antigravity_templates() {
+        let home = Path::new("/home/test");
+        let journal = Path::new("/data/journal");
+        assert_eq!(account_home(journal, Some("swarmhub-antigravity-123456abcdef"), home),
+            Path::new("/data/ai-accounts/123456abcdef"));
+        for template in [None, Some("swarmhub-antigravity"), Some("swarmhub-claude-123456abcdef")] {
+            assert_eq!(account_home(journal, template, home), home);
+        }
+    }
+
     use super::*;
 
     const CONVERSATION: &str = "00000000-0000-0000-0000-000000000001";

@@ -214,7 +214,7 @@ fn secret(name: &str) -> bool {
 }
 
 /// The whole environment the child gets (USER too: macOS Claude looks its keychain sign-in up by account name). Claude keeps the real HOME (its subscription sign-in lives there; its tools
-/// are off), and so does Antigravity (its sign-in location could not be confirmed; the cwd stays empty). Codex gets the temp dir as HOME and `codex_home` as CODEX_HOME.
+/// are off), and so does stock Antigravity. Managed Antigravity uses a private HOME, plus a bind mount on Linux.
 pub(crate) fn environment(
     runner: Runner,
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
@@ -337,6 +337,29 @@ pub(crate) async fn run(
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_owned(), v?.to_owned())))
             .collect();
+        let managed = env.get("SWARMHUB_AI_ACCOUNT_TEMPLATE");
+        if let Some(template) = managed {
+            match (runner, crate::ai_accounts::model_agent(template)?) {
+                (Runner::Codex, ModelAgent::Codex) => {
+                    let source = Path::new(env.get("CODEX_HOME")?);
+                    if !source.is_absolute() || !crate::ai_accounts::present(&source.join("auth.json")) {
+                        return None;
+                    }
+                }
+                (Runner::Antigravity, ModelAgent::Antigravity) => {
+                    let root = Path::new(env.get("SWARMHUB_AGY_ROOT")?);
+                    if cfg!(target_os = "macos") {
+                        let home = crate::ai_accounts::agy_real_home().ok()?;
+                        crate::ai_accounts::prepare_agy_home(root, &home).ok()?;
+                    } else {
+                        let mut mount = crate::ai_accounts::agy_mount(root).ok()??;
+                        mount.arg(command.as_std().get_program()).args(command.as_std().get_args());
+                        command = Command::from(mount);
+                    }
+                }
+                _ => return None,
+            }
+        }
         let source = env
             .get("CODEX_HOME")
             .map(PathBuf::from)
@@ -355,7 +378,20 @@ pub(crate) async fn run(
             known.extend(found.iter().cloned());
             home.as_path()
         });
-        let vars = environment(runner, std::env::vars_os(), &carried, env, dir.path(), codex_home);
+        let mut vars = environment(runner, std::env::vars_os(), &carried, env, dir.path(), codex_home);
+        if managed.is_some() {
+            match runner {
+                Runner::Codex => {
+                    vars.insert("HOME".into(), dir.path().into());
+                    vars.insert("CODEX_SQLITE_HOME".into(), codex_home?.into());
+                }
+                Runner::Antigravity => {
+                    vars.insert("HOME".into(), (*env.get("SWARMHUB_AGY_ROOT")?).into());
+                    vars.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into());
+                }
+                Runner::Claude => return None,
+            }
+        }
         // The provider needs its own sign-in, never the workspace token, Core socket or the bot's home.
         command.env_clear().envs(vars);
         let mut args = args;
@@ -551,6 +587,15 @@ pub(crate) async fn answer(
 
 const FAST_ANTIGRAVITY_MODEL: &str = "gemini-4-hydrogen-low";
 
+// Managed commands carry encoded markers, not literal CLI homes. Resolve the
+// account from the selected template, never from user-supplied path assignments.
+fn probe_env(template: &crate::core::Template, probe: &Probe<'_>) -> BTreeMap<String, String> {
+    if crate::ai_accounts::managed_id(&template.name).is_some() {
+        return BTreeMap::from([("SWARMHUB_AI_ACCOUNT_TEMPLATE".into(), template.name.clone())]);
+    }
+    probe.env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+}
+
 fn is_heavy_antigravity_model(model: Option<&str>) -> bool {
     let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) else {
         return true;
@@ -587,7 +632,8 @@ fn prefer_fast_target(
     if bot_runner != Runner::Antigravity || !is_heavy_antigravity_model(bot_model.as_deref()) {
         return (bot_runner, bot_model, bot_env);
     }
-    if let Some(tier) = easy_tier
+    if !bot_env.contains_key("SWARMHUB_AI_ACCOUNT_TEMPLATE")
+        && let Some(tier) = easy_tier
         && !bots::quota_fallback::is_out(out_of_quota, &tier.template)
         && let Some(template) = templates.iter().find(|t| t.name == tier.template)
         && let Some(runner) = Runner::for_target(catalog.model_target(template))
@@ -599,7 +645,7 @@ fn prefer_fast_target(
             Runner::Claude => unreachable!("Runner::for_target never returns Claude"),
         };
         if let Some(probe) = Probe::literal(template, agent) {
-            let env = probe.env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            let env = probe_env(template, &probe);
             let model = (!tier.model.trim().is_empty()).then(|| tier.model.clone());
             return (runner, model, env);
         }
@@ -633,8 +679,8 @@ fn resolve(
         Runner::Antigravity => ModelAgent::Antigravity,
     };
     let Some(probe) = Probe::literal(template, agent) else { return Ok(None) };
-    let env = probe.env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-    let (runner, model, env) = if prefer_fast {
+    let env = probe_env(template, &probe);
+    let (runner, model, mut env) = if prefer_fast {
         let policy = crate::helpers::policy::Policy::load(w.history.file()).ok();
         let easy_tier = policy.as_ref().and_then(|p| p.tier(crate::helpers::policy::Difficulty::Easy).ok());
         let out = bots::quota_fallback::out_of_quota(&db, crate::history::now()).unwrap_or_default();
@@ -642,6 +688,14 @@ fn resolve(
     } else {
         (runner, model, env)
     };
+    if let Some(name) = env.get("SWARMHUB_AI_ACCOUNT_TEMPLATE") {
+        let Some(dir) = crate::ai_accounts::credential_dir(w.history.file(), name) else { return Ok(None) };
+        if !crate::ai_accounts::template_registered(&db, name).unwrap_or(false) {
+            return Ok(None);
+        }
+        let account_env = crate::ai_accounts::environment(name, &dir);
+        env.extend(account_env.map(|(key, value)| (key.to_owned(), value)));
+    }
     Ok(Some(Resolved { bot_id: bot.id.clone(), bot_name: bot.name.clone(), runner, model, env, instructions: bot.instructions.clone() }))
 }
 
@@ -788,6 +842,23 @@ mod tests {
         assert_eq!(Runner::for_target(Some(ModelTarget::Builtin(ModelAgent::Gemini))), None);
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn managed_agy_quick_ack_uses_shadow_home_without_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("account");
+        crate::service::private_folder(&root.join(".gemini")).unwrap();
+        std::fs::write(root.join(".swarmhub-antigravity"), "").unwrap();
+        let env = BTreeMap::from([
+            ("SWARMHUB_AI_ACCOUNT_TEMPLATE", "swarmhub-agy-123456abcdef"),
+            ("SWARMHUB_AGY_ROOT", root.to_str().unwrap()),
+        ]);
+        let p = script(dir.path(), r#"[ -f "$HOME/.swarmhub-antigravity" ] &&
+            [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] && echo isolated"#);
+        let got = run(p, Runner::Antigravity, vec![], &env, "", Duration::from_secs(5)).await;
+        assert_eq!(got.as_deref(), Some("isolated"));
+    }
+
     #[tokio::test]
     async fn run_gives_antigravity_the_prompt_as_the_print_argument() {
         let dir = tempfile::tempdir().unwrap();
@@ -843,6 +914,31 @@ mod tests {
         let (c, f) = rest.split_once(" F=").unwrap();
         assert!(!c.starts_with(h) && !h.starts_with(c) && !c.starts_with(src.path().to_str().unwrap()), "{got}");
         assert_eq!(f, "auth.json,");
+    }
+
+    #[tokio::test]
+    async fn managed_quick_ack_uses_only_private_auth_and_fails_closed() {
+        let src = tempfile::tempdir().unwrap();
+        let marker = "SWARMHUB_AI_ACCOUNT_TEMPLATE";
+        let mut env = BTreeMap::from([(marker, "swarmhub-codex-123456abcdef")]);
+        let dir = tempfile::tempdir().unwrap();
+        let run_codex = async |env: &BTreeMap<&str, &str>| {
+            let p = script(dir.path(), r#"while [ "$1" != -o ]; do shift; done
+                echo "default" > "$2"
+                [ "$CODEX_SQLITE_HOME" = "$CODEX_HOME" ] && [ "$HOME" != "$CODEX_HOME" ] &&
+                [ "$(cat "$CODEX_HOME/auth.json")" = managed ] && echo isolated > "$2"
+                exit 0"#);
+            let a = args(Runner::Codex, None, "SYS", Path::new("out"));
+            run(p, Runner::Codex, a, env, "hi", Duration::from_secs(5)).await
+        };
+        assert_eq!(run_codex(&env).await, None);
+        env.insert("CODEX_HOME", src.path().to_str().unwrap());
+        assert_eq!(run_codex(&env).await, None);
+        std::fs::write(src.path().join("auth.json"), "managed").unwrap();
+        assert_eq!(run_codex(&env).await.as_deref(), Some("isolated"));
+        let env = BTreeMap::from([(marker, "swarmhub-agy-123456abcdef")]);
+        let p = script(dir.path(), "echo default");
+        assert_eq!(run(p, Runner::Antigravity, vec![], &env, "", Duration::from_secs(5)).await, None);
     }
 
     #[test]
@@ -1155,6 +1251,15 @@ mod tests {
         assert_eq!(runner, Runner::Codex);
         assert_eq!(model.as_deref(), Some("gpt-5.4-mini"));
         assert_eq!(env.get("CODEX_HOME").map(String::as_str), Some("/c"));
+
+        let managed = tpl("swarmhub-agy-123456abcdef", "swarmhub-herdr run-antigravity");
+        let probe = Probe::literal(&managed, ModelAgent::Antigravity).unwrap();
+        let managed_env = probe_env(&managed, &probe);
+        let (runner, _, env) = prefer_fast_target(
+            Runner::Antigravity, None, managed_env, Some(&codex_easy), &templates, &catalog, &[],
+        );
+        assert_eq!(runner, Runner::Antigravity);
+        assert_eq!(env["SWARMHUB_AI_ACCOUNT_TEMPLATE"], managed.name);
 
         // Same, but Codex is out of quota -> downgrades on Antigravity to gemini-4-hydrogen-low.
         let codex_out = vec![("Codex".to_owned(), i64::MAX)];

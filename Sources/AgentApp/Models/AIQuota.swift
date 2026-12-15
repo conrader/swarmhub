@@ -14,6 +14,8 @@ struct AIQuota: Decodable, Sendable, Equatable {
     }
 
     let provider: String
+    var template: String? = nil
+    var managedAccountId: String? = nil
     var accountId: String? = nil
     var plan: String? = nil
     /// The shorter rolling window and the longer one, as the program names them.
@@ -65,13 +67,14 @@ struct AIQuota: Decodable, Sendable, Equatable {
             let core: String?
             let provider: String
             let account: String?
+            var template: String? = nil
         }
         let id: ID
         let workspaceName: String
         let quota: AIQuota
 
         var sourceLabel: String {
-            [workspaceName, id.account].compactMap { $0 }.joined(separator: " · ")
+            [workspaceName, quota.managedAccountId ?? id.account].compactMap { $0 }.joined(separator: " · ")
         }
     }
 
@@ -80,7 +83,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
     static func rows(_ readings: [AIQuota], server: HerdrServer, core: String?) -> [Row] {
         var newest: [Row.ID: Row] = [:]
         for quota in readings {
-            let id = Row.ID(server: server.id, core: core, provider: quota.provider, account: quota.accountId)
+            let id = Row.ID(server: server.id, core: core, provider: quota.provider, account: quota.accountId, template: quota.template)
             if let prior = newest[id], prior.quota.updatedMs >= quota.updatedMs { continue }
             newest[id] = Row(id: id, workspaceName: server.name, quota: quota)
         }
@@ -104,7 +107,22 @@ struct AIQuota: Decodable, Sendable, Equatable {
         modelID: String?,
         modelLabel: String?
     ) -> Row? {
-        let scoped = rows.filter { $0.id.server == serverID }
+        guard !rows.isEmpty else { return nil }
+        let prefixes = ["swarmhub-codex-", "swarmhub-claude-", "swarmhub-agy-",
+                        "swarmhub-antigravity-", "swarmhub-gemini-", "swarmhub-opencode-"]
+        var managed: String?
+        if let template, let prefix = prefixes.first(where: { template.hasPrefix($0) }) {
+            // A malformed managed name must never fall back to the server's default quota.
+            let id = template.utf8.dropFirst(prefix.utf8.count)
+            guard id.count == 12, id.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+            managed = template
+        }
+        let scoped = rows.filter { row in
+            guard row.id.server == serverID, row.quota.template == managed else { return false }
+            guard let id = row.quota.managedAccountId else { return true }
+            return managed.map { String($0.suffix(12)) == id } ?? false
+        }
+        if managed?.hasPrefix("swarmhub-gemini-") == true { return nil }
         guard !scoped.isEmpty else { return nil }
 
         let prog = [program, harness].compactMap { $0 }.joined(separator: " ").lowercased()
@@ -128,7 +146,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
 
         // Antigravity CLI advertises display_name "Gemini" on up-to-date servers.
         let isAntigravity = prog.contains("antigravity") || prog.contains("gemini")
-            || tmpl.contains("antigravity") || tmpl.contains("gemini")
+            || tmpl.hasPrefix("swarmhub-agy-") || tmpl.contains("antigravity") || tmpl.contains("gemini")
         if isAntigravity {
             let agRows = scoped.filter {
                 let p = $0.id.provider.lowercased()

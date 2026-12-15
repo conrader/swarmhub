@@ -491,7 +491,7 @@ async fn ready_with_mcp_timeout(
                 .is_some_and(|key| w.browser_boxes.mcp_tools_listed(key));
             let fresh = home.map_or(0, |h| {
                 crate::antigravity_agent::mcp_cache_fresh_count(
-                    h,
+                    &crate::antigravity_agent::account_home(w.history.file(), current.template.as_deref(), h),
                     crate::browser_box::SERVER,
                     current.created_ms,
                 )

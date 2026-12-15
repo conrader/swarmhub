@@ -184,7 +184,7 @@ fn retired(program: &Program) -> bool {
 /// The model list a fresh install starts with (`runtime-catalog.json`, which the person may edit): Codex is asked
 /// for its own models; Claude Code has no way to ask, so its model names are listed. Gemini CLI's are its own
 /// short names for "the current one of this kind", so the list does not go stale with each model.
-const STARTER_CATALOG: &str = r#"{
+pub(crate) const STARTER_CATALOG: &str = r#"{
   "swarmhub-claude": {
     "harness": "Claude Code",
     "provider": "Anthropic",
@@ -513,7 +513,7 @@ fn launch_folders(home: &Path) -> Vec<PathBuf> {
 
 pub(crate) fn stock_ai_environment(template: &str) -> Option<(String, &'static str, String)> {
     let stock = crate::ai_accounts::stock_template(template).unwrap_or(template);
-    let program = PROGRAMS.iter().find(|program| program.template == stock && !retired(program))?;
+    let program = PROGRAMS.iter().find(|program| program.template == stock && (!retired(program) || stock != template))?;
     let home = setting("HOME").map(PathBuf::from)?;
     let name = override_name(program);
     let path = joined(&launch_folders(&home));
@@ -523,6 +523,14 @@ pub(crate) fn stock_ai_environment(template: &str) -> Option<(String, &'static s
 
 pub(crate) fn agent_command(name: &str, setting_name: &str) -> std::process::Command {
     let mut command = found_agent_command(name, setting_name);
+    if name == "opencode" && env::var_os("SWARMHUB_MANAGED_OPENCODE_HOME").is_some() {
+        // Provider plugins can introduce additional keys after template creation.
+        for (key, _) in env::vars_os() {
+            if key.as_encoded_bytes().ends_with(b"_API_KEY") {
+                command.env_remove(key);
+            }
+        }
+    }
     crate::no_token(&mut command);
     command
 }
@@ -1777,12 +1785,13 @@ mod ai_installer;
 fn ai_programs(places: &Places, folders: &[PathBuf]) -> Vec<Value> {
     PROGRAMS
         .iter()
-        .filter(|program| !retired(program))
+        // An installed Gemini CLI can opt in through managed accounts only.
+        .filter(|program| !retired(program) || ai_path(places, program, folders).is_some())
         .map(|program| {
             let candidate = ai_path(places, program, folders);
             let path = candidate.as_deref().filter(|path| valid_ai(program, path, folders));
             // The local inventory lists both executables, even before either has a template.
-            let name = if PROGRAMS.iter().any(|p| p.id != program.id && !retired(p) && p.name == program.name) {
+            let name = if retired(program) || PROGRAMS.iter().any(|p| p.id != program.id && !retired(p) && p.name == program.name) {
                 program.full
             } else {
                 program.name
@@ -1868,12 +1877,15 @@ fn ai_answer(result: Result<Value, Stop>) -> axum::response::Response {
 
 async fn ai_inventory_route(axum::extract::State(w): axum::extract::State<crate::Workspace>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let result = tokio::task::spawn_blocking(move || {
+    let mut result = tokio::task::spawn_blocking(move || {
         let mut inventory = ai_inventory()?;
         crate::ai_accounts::add_inventory(w.history.file(), &mut inventory)
             .map_err(|error| Stop::failed(error.to_string()))?;
         Ok(inventory)
     }).await.unwrap_or_else(|_| Err(Stop::failed("The server could not look.")));
+    if let Ok(inventory) = &mut result {
+        crate::ai_accounts::add_account_support(inventory).await;
+    }
     ai_answer(result).into_response()
 }
 

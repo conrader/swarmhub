@@ -251,13 +251,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut service_cli = false;
     let mut async_command: Option<std::ffi::OsString> = None;
     if let Some(command) = std::env::args_os().nth(1) {
-        if command == "run-codex" {
-            ai_accounts::apply_template_home()?;
+        if let Some(program) = command.to_str().and_then(|s| s.strip_prefix("run-")) {
+            ai_accounts::apply_template_home(program)?;
+        }
+        // Both login help and status execute agy. Never probe the host on isolation failure.
+        if command == "antigravity-account" && ai_accounts::isolate_agy().is_err() {
+            println!("{}", serde_json::to_string(&runtime_account::Account::default())?);
+            return Ok(());
+        }
+        if command == "run-antigravity" || command == "antigravity-models"
+            || command == "antigravity-usage"
+            || (command == "sign-in" && std::env::args_os().nth(2).is_some_and(|p| p == "antigravity"))
+        {
+            ai_accounts::isolate_agy()?;
         }
         if command == "sign-in" {
             return ai_sign_in::cli();
         }
         if command == "codex-account"
+            || command == "opencode-account"
             || command == "claude-account"
             || command == "gemini-account"
             || command == "antigravity-account"

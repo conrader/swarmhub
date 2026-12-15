@@ -23,9 +23,8 @@ struct Supplier {
     name: &'static str,
     stock_template: &'static str,
     agent: crate::runtimes::ModelAgent,
-    provider: &'static str,
     template_home: &'static str,
-    signed_in: fn(&FilePath) -> bool,
+    credentials_present: fn(&FilePath) -> bool,
     config: &'static str,
     config_name: &'static str,
     home_variables: &'static [&'static str],
@@ -37,16 +36,84 @@ const CODEX: Supplier = Supplier {
     name: "Codex",
     stock_template: "swarmhub-codex",
     agent: crate::runtimes::ModelAgent::Codex,
-    provider: "OpenAI",
     template_home: "SWARMHUB_MANAGED_CODEX_HOME",
-    signed_in: |dir| crate::codex_agent::has_codex_auth(&dir.join("auth.json")),
+    credentials_present: |dir| crate::codex_agent::has_codex_auth(&dir.join("auth.json")),
     config: "cli_auth_credentials_store = \"file\"\n",
     config_name: "config.toml",
     home_variables: &["CODEX_HOME", "CODEX_SQLITE_HOME"],
     cleared_variables: &["OPENAI_API_KEY", "CODEX_API_KEY"],
 };
 
-const SUPPLIERS: &[&Supplier] = &[&CODEX];
+const CLAUDE: Supplier = Supplier {
+    program: "claude",
+    name: "Claude Code",
+    stock_template: "swarmhub-claude",
+    agent: crate::runtimes::ModelAgent::Claude,
+    template_home: "SWARMHUB_MANAGED_CLAUDE_HOME",
+    credentials_present: |dir| present(&dir.join(".credentials.json")),
+    config: "",
+    config_name: ".swarmhub-claude",
+    home_variables: &["CLAUDE_CONFIG_DIR"],
+    cleared_variables: &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"],
+};
+
+const GEMINI: Supplier = Supplier {
+    program: "gemini",
+    name: "Gemini CLI",
+    stock_template: "swarmhub-gemini",
+    agent: crate::runtimes::ModelAgent::Gemini,
+    template_home: "SWARMHUB_MANAGED_GEMINI_HOME",
+    credentials_present: gemini_oauth_present,
+    config: "",
+    config_name: ".swarmhub-gemini",
+    home_variables: &["GEMINI_CLI_HOME"],
+    cleared_variables: &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC", "GOOGLE_GENAI_USE_VERTEXAI"],
+};
+
+const ANTIGRAVITY: Supplier = Supplier {
+    program: "antigravity",
+    name: "Antigravity CLI",
+    stock_template: "swarmhub-antigravity",
+    agent: crate::runtimes::ModelAgent::Antigravity,
+    template_home: "SWARMHUB_MANAGED_ANTIGRAVITY_HOME",
+    credentials_present: agy_signed_in,
+    config: "",
+    config_name: ".swarmhub-antigravity",
+    home_variables: &["SWARMHUB_AGY_ROOT"],
+    cleared_variables: &["GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_LLM_GATEWAY_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"],
+};
+
+const OPENCODE: Supplier = Supplier {
+    program: "opencode",
+    name: "OpenCode",
+    stock_template: "swarmhub-opencode",
+    agent: crate::runtimes::ModelAgent::OpenCode,
+    template_home: "SWARMHUB_MANAGED_OPENCODE_HOME",
+    credentials_present: |dir| present(&dir.join("opencode/auth.json")),
+    config: "",
+    config_name: ".swarmhub-opencode",
+    home_variables: &["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"],
+    cleared_variables: &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_API_KEY",
+        "OPENCODE_ZEN_API_KEY", "OPENCODE_GO_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY",
+        "DEEPSEEK_API_KEY", "MISTRAL_API_KEY", "XAI_API_KEY", "AZURE_OPENAI_API_KEY",
+        "GOOGLE_GENERATIVE_AI_API_KEY", "GITHUB_COPILOT_TOKEN", "CEREBRAS_API_KEY",
+        "TOGETHER_API_KEY", "FIREWORKS_API_KEY", "DEEPINFRA_API_KEY", "PERPLEXITY_API_KEY",
+        "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"],
+};
+
+pub(crate) fn gemini_oauth_present(home: &FilePath) -> bool {
+    let dir = home.join(".gemini");
+    home.is_absolute()
+        && home.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && present(&dir.join("oauth_creds.json"))
+}
+
+pub(crate) fn present(path: &FilePath) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+const SUPPLIERS: &[&Supplier] = &[&CODEX, &CLAUDE, &ANTIGRAVITY, &GEMINI, &OPENCODE];
 
 fn supplier(program: &str) -> Option<&'static Supplier> {
     SUPPLIERS
@@ -64,7 +131,8 @@ fn parse_template(template: &str) -> Option<(&'static Supplier, &str)> {
     {
         return None;
     }
-    Some((supplier(program)?, id))
+    // Keep recognizing earlier projections, even though Core rejects the long name.
+    Some((supplier(if program == "agy" { "antigravity" } else { program })?, id))
 }
 
 pub(crate) fn managed_id(template: &str) -> Option<&str> {
@@ -80,25 +148,219 @@ pub(crate) fn model_agent(template: &str) -> Option<crate::runtimes::ModelAgent>
 }
 
 /// Core versions without a template environment map still execute literal assignment prefixes.
-/// Decode the path before Codex or a Tokio runtime starts, including when Core was invoked directly.
-pub(crate) fn apply_template_home() -> io::Result<()> {
+/// Decode the path before the CLI or a Tokio runtime starts, including when Core was invoked directly.
+pub(crate) fn apply_template_home(program: &str) -> io::Result<()> {
     use std::os::unix::ffi::OsStringExt;
-    let Some(encoded) = std::env::var_os(CODEX.template_home) else {
+    let Some(supplier) = supplier(program) else { return Ok(()) };
+    let Some(encoded) = std::env::var_os(supplier.template_home) else {
         return Ok(());
     };
-    let invalid = || io::Error::other("The managed Codex credential directory is unavailable.");
+    let invalid = || io::Error::other("The managed AI credential directory is unavailable.");
     let dir = URL_SAFE_NO_PAD
         .decode(encoded.as_encoded_bytes())
         .map_err(|_| invalid())?;
     let dir = PathBuf::from(std::ffi::OsString::from_vec(dir));
-    if !dir.is_absolute() || !dir.join(CODEX.config_name).is_file() {
+    if !dir.is_absolute() || !dir.join(supplier.config_name).is_file() {
         return Err(invalid());
     }
     // Called only by the single-threaded CLI entry point before any worker pool starts.
-    for (name, value) in CODEX.environment(&dir) {
+    for (name, value) in supplier.environment(&dir) {
         unsafe { std::env::set_var(name, value) };
     }
     Ok(())
+}
+
+const BWRAP: &str = "/usr/bin/bwrap";
+
+fn bind_command(binary: &FilePath, source: &FilePath, target: &FilePath) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    command.args(["--bind", "/", "/", "--bind"]).arg(source).arg(target).arg("--");
+    command
+}
+
+// A packaged bwrap may still be unusable under the host's namespace policy.
+// Exercise the same bind in a disposable tree and verify the mounted inode.
+async fn mount_available(binary: &FilePath) -> io::Result<bool> {
+    use std::process::Stdio;
+    if !cfg!(target_os = "linux") || !binary.is_file() {
+        return Ok(false);
+    }
+    let source = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let mut child = tokio::process::Command::from(bind_command(binary, source.path(), target.path()))
+        .arg("/usr/bin/test").arg(source.path()).arg("-ef").arg(target.path())
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .kill_on_drop(true).spawn()?;
+    match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+        Ok(status) => Ok(status?.success()),
+        Err(_) => {
+            child.kill().await?;
+            Ok(false)
+        }
+    }
+}
+
+async fn supports_accounts(program: &str) -> bool {
+    match program {
+        "antigravity" if cfg!(target_os = "macos") => {
+            tokio::task::spawn_blocking(shadow_available).await.is_ok_and(|result| result.is_ok())
+        }
+        "antigravity" => mount_available(FilePath::new(BWRAP)).await.unwrap_or(false),
+        _ => supplier(program).is_some(),
+    }
+}
+
+const AGY_TOKENS: [&str; 2] = ["antigravity-oauth-token-unified", "antigravity-oauth-token"];
+
+/// Missing entries are normal before login. Reject redirects or unexpected types
+/// even if the other token filename is valid. Never open either file.
+fn check_agy_storage(home: &FilePath) -> io::Result<bool> {
+    let invalid = || io::Error::other("Unsafe managed Antigravity storage");
+    let gemini = home.join(".gemini");
+    if !home.is_absolute() || !home.symlink_metadata()?.is_dir() || !gemini.symlink_metadata()?.is_dir() {
+        return Err(invalid());
+    }
+    let cli = gemini.join("antigravity-cli");
+    match cli.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(invalid()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let mut found = false;
+    for name in AGY_TOKENS {
+        match cli.join(name).symlink_metadata() {
+            Ok(meta) if meta.is_file() => found |= meta.len() > 0,
+            Ok(_) => return Err(invalid()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn agy_signed_in(home: &FilePath) -> bool {
+    check_agy_storage(home).unwrap_or(false)
+}
+
+pub(crate) fn agy_real_home() -> io::Result<PathBuf> {
+    // Usage helpers can inherit an already switched HOME from the agent.
+    std::env::var_os("SWARMHUB_AGY_REAL_HOME")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .ok_or_else(|| io::Error::other("Missing HOME"))
+}
+
+fn shadow_available() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path().join("account");
+    create_credentials(&root, &ANTIGRAVITY)
+}
+
+const SHARED_HOME_ENTRIES: &[&str] = &[
+    ".ssh", ".gitconfig", ".config", ".local", ".cargo", ".rustup", ".cache", "Library",
+];
+
+/// Link only known tools and settings. Never replace a file or redirect an existing link.
+pub(crate) fn prepare_agy_home(root: &FilePath, home: &FilePath) -> io::Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let invalid = || io::Error::other("Unsafe managed Antigravity home");
+    if !root.is_absolute() || !home.is_absolute() || !home.is_dir()
+        || !root.symlink_metadata()?.is_dir()
+        || !root.join(ANTIGRAVITY.config_name).symlink_metadata()?.is_file()
+    {
+        return Err(invalid());
+    }
+    let canonical_root = root.canonicalize()?;
+    if canonical_root == home.canonicalize()? {
+        return Err(invalid());
+    }
+    let gemini = root.join(".gemini");
+    for dir in [root, &gemini] {
+        let meta = dir.symlink_metadata()?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o700 {
+            return Err(invalid());
+        }
+    }
+    check_agy_storage(root)?;
+    let host_gemini = home.join(".gemini").canonicalize().ok();
+    for name in SHARED_HOME_ENTRIES {
+        let source = home.join(name);
+        let link = root.join(name);
+        match source.canonicalize() {
+            Ok(path) => {
+                if host_gemini.as_ref().is_some_and(|g| path.starts_with(g))
+                    || path.starts_with(&canonical_root)
+                {
+                    return Err(invalid());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if link.is_symlink() && link.read_link()? != source {
+                    return Err(invalid());
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        match symlink(&source, &link) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && link.read_link()? == source => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// agy ignores ANTIGRAVITY_APP_DATA_DIR for OAuth. Isolate before installing hooks.
+pub(crate) fn isolate_agy() -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let Some(root) = std::env::var_os("SWARMHUB_AGY_ROOT").map(PathBuf::from) else {
+        return Ok(());
+    };
+    if cfg!(target_os = "macos") {
+        let home = agy_real_home()?;
+        prepare_agy_home(&root, &home)?;
+        // Single-threaded CLI entry point, before Tokio or any other workers start.
+        unsafe {
+            std::env::set_var("SWARMHUB_AGY_REAL_HOME", home);
+            std::env::set_var("HOME", root);
+            std::env::set_var("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        }
+        return Ok(());
+    }
+    let Some(mut command) = agy_mount(&root)? else { return Ok(()) };
+    Err(command.arg(std::env::current_exe()?).args(std::env::args_os().skip(1))
+        .env("SWARMHUB_AGY_MOUNTED", "1").exec())
+}
+
+pub(crate) fn agy_mount(root: &FilePath) -> io::Result<Option<std::process::Command>> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)
+        .filter(|p| p.is_absolute()).ok_or_else(|| io::Error::other("Missing HOME"))?;
+    agy_mount_in(root, &home)
+}
+
+fn agy_mount_in(root: &FilePath, home: &FilePath) -> io::Result<Option<std::process::Command>> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let source = root.join(".gemini");
+    let target = home.join(".gemini");
+    check_agy_storage(root)?;
+    if !root.join(ANTIGRAVITY.config_name).symlink_metadata()?.is_file() {
+        return Err(io::Error::other("Invalid managed Antigravity account"));
+    }
+    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&target)
+        && e.kind() != io::ErrorKind::AlreadyExists { return Err(e); }
+    let from = source.metadata()?;
+    let to = target.symlink_metadata()?;
+    if !to.is_dir() {
+        return Err(io::Error::other("Managed Antigravity requires a real ~/.gemini directory"));
+    }
+    if (from.dev(), from.ino()) == (to.dev(), to.ino()) { return Ok(None); }
+    if std::env::var_os("SWARMHUB_AGY_MOUNTED").is_some() {
+        return Err(io::Error::other("Antigravity account mount failed"));
+    }
+    Ok(Some(bind_command(FilePath::new(BWRAP), &source, &target)))
 }
 
 pub(crate) fn credential_dir(journal: &FilePath, template: &str) -> Option<PathBuf> {
@@ -120,14 +382,29 @@ pub(crate) fn environment(
 }
 
 impl Supplier {
+    fn template_name(&self, id: &str) -> String {
+        // Core accepts at most 32 bytes. Keep all 12 hex digits of the account ID.
+        let prefix = if self.program == "antigravity" { "swarmhub-agy" } else { self.stock_template };
+        format!("{prefix}-{id}")
+    }
+
     fn environment(&self, dir: &FilePath) -> impl Iterator<Item = (&'static str, String)> + use<> {
         let path = dir.to_string_lossy().into_owned();
+        let extra = match self.program {
+            "opencode" => Some(("OPENCODE_DB", dir.join("opencode.db").to_string_lossy().into_owned())),
+            "antigravity" => Some(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1".into())),
+            "gemini" => Some(("GEMINI_FORCE_FILE_STORAGE", "true".into())),
+            _ => None,
+        };
         let homes = self.home_variables;
         let cleared = self.cleared_variables;
         homes
             .iter()
             .map(move |&key| (key, path.clone()))
-            .chain(cleared.iter().map(|&key| (key, String::new())))
+            .chain(extra)
+            .chain(cleared.iter().map(|&key| (key, if key == "OPENCODE_CONFIG_CONTENT" {
+                "{}".to_owned()
+            } else { String::new() })))
     }
 }
 
@@ -143,12 +420,12 @@ pub(crate) struct Account {
     sign_in_status: &'static str,
 }
 
-fn signed_in(program: &str, dir: &FilePath) -> &'static str {
-    if supplier(program).is_some_and(|supplier| (supplier.signed_in)(dir)) {
-        "signed_in"
-    } else {
-        "signed_out"
+fn inventory_status(program: &str, dir: &FilePath) -> &'static str {
+    if !supplier(program).is_some_and(|supplier| (supplier.credentials_present)(dir)) {
+        return "signed_out";
     }
+    // A nonempty file cannot establish validity without a provider check.
+    "unreported"
 }
 
 fn accounts(db: &Connection, program: &str) -> rusqlite::Result<Vec<Account>> {
@@ -161,7 +438,7 @@ fn accounts(db: &Connection, program: &str) -> rusqlite::Result<Vec<Account>> {
                 program: row.get(1)?,
                 label: row.get(2)?,
                 template_name: row.get(3)?,
-                sign_in_status: signed_in(program, &cred_dir),
+                sign_in_status: if program == "opencode" { "unreported" } else { inventory_status(program, &cred_dir) },
                 cred_dir,
                 created_ms: row.get(5)?,
             })
@@ -184,14 +461,21 @@ pub(crate) fn codex_accounts(journal: &FilePath) -> rusqlite::Result<Vec<Account
     accounts(&history::connection(journal)?, CODEX.program)
 }
 
+pub(crate) async fn add_account_support(inventory: &mut Value) {
+    if let Some(programs) = inventory["programs"].as_array_mut() {
+        for program in programs {
+            let id = program["id"].as_str().unwrap_or_default();
+            program["supports_multiple_accounts"] = json!(supports_accounts(id).await);
+        }
+    }
+}
+
 pub(crate) fn add_inventory(journal: &FilePath, inventory: &mut Value) -> rusqlite::Result<()> {
     let db = history::connection(journal)?;
     if let Some(programs) = inventory["programs"].as_array_mut() {
         for program in programs {
             let id = program["id"].as_str().unwrap_or_default();
-            let supports = supplier(id).is_some();
             let rows = accounts(&db, id)?;
-            program["supports_multiple_accounts"] = json!(supports);
             program["accounts"] = json!(rows);
         }
     }
@@ -277,13 +561,14 @@ async fn list(
     State(w): State<Workspace>,
     Path(program): Path<String>,
 ) -> Result<Json<Value>, Error> {
+    let supports = supports_accounts(&program).await;
     let _guard = MUTATION.lock().await;
     let journal = w.history.file();
     let db = history::connection(journal)?;
     sweep_credentials(&db, journal);
     let rows = accounts(&db, &program)?;
     Ok(Json(
-        json!({"supports_multiple_accounts": supplier(&program).is_some(), "accounts": rows}),
+        json!({"supports_multiple_accounts": supports, "accounts": rows}),
     ))
 }
 
@@ -360,9 +645,9 @@ impl Projection {
             .as_object_mut()
             .ok_or_else(|| input("The runtime catalog must contain an object."))?;
         if let Some((supplier, display)) = display {
-            let entry = entries.entry(account.template_name.clone()).or_insert_with(
-                || json!({"harness":supplier.name, "provider":supplier.provider, "discover_models":true}),
-            );
+            let starter: Value = serde_json::from_str(service::STARTER_CATALOG)?;
+            let entry = entries.entry(account.template_name.clone())
+                .or_insert_with(|| starter[supplier.stock_template].clone());
             let entry = entry.as_object_mut().ok_or_else(|| {
                 input("The account's runtime catalog entry must contain an object.")
             })?;
@@ -449,6 +734,18 @@ fn create_credentials(dir: &FilePath, supplier: &Supplier) -> io::Result<()> {
         let _ = fs::remove_dir_all(dir);
         return Err(error);
     }
+    if supplier.program == "antigravity" {
+        let setup = service::private_folder(&dir.join(".gemini")).and_then(|_| {
+            if cfg!(target_os = "macos") {
+                prepare_agy_home(dir, &agy_real_home()?)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = setup {
+            let _ = fs::remove_dir_all(dir);
+            return Err(error);
+        }
+    }
     Ok(())
 }
 
@@ -459,6 +756,13 @@ async fn create(
 ) -> Result<(StatusCode, Json<Account>), Error> {
     let supplier =
         supplier(&program).ok_or_else(|| input("This AI does not support additional accounts."))?;
+    if !supports_accounts(&program).await {
+        return Err(input(if cfg!(target_os = "macos") {
+            "Cannot prepare a private Antigravity home."
+        } else {
+            "Managed Antigravity accounts require working bubblewrap mounts on Linux."
+        }));
+    }
     let label = label.checked()?;
     let _guard = MUTATION.lock().await;
     let places = places()?;
@@ -466,7 +770,7 @@ async fn create(
     sweep_credentials(&history::connection(journal)?, journal);
     let id = service::random_hex(6).map_err(|error| failed(error.message))?;
     let account = Account {
-        template_name: format!("swarmhub-{program}-{id}"),
+        template_name: supplier.template_name(&id),
         cred_dir: journal.with_file_name("ai-accounts").join(&id),
         program,
         id,
@@ -729,7 +1033,205 @@ mod tests {
     }
 
     #[test]
-    fn managed_account_storage_and_projection() {
+    fn managed_logins_clear_alternate_authentication() {
+        for (supplier, keys) in [
+            (&GEMINI, &["CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC"][..]),
+            (&OPENCODE, &["OPENROUTER_API_KEY", "GROQ_API_KEY", "OPENCODE_GO_API_KEY"][..]),
+        ] {
+            let env: std::collections::HashMap<_, _> = supplier.environment(FilePath::new("/account")).collect();
+            for key in keys { assert_eq!(env[key], ""); }
+        }
+    }
+
+    #[test]
+    fn inventory_cannot_confirm_login_from_local_files() {
+        let root = tempfile::tempdir().unwrap();
+        for (program, file) in [("codex", "auth.json"), ("claude", ".credentials.json")] {
+            fs::write(root.path().join(file), "stale").unwrap();
+            assert_eq!(inventory_status(program, root.path()), "unreported");
+        }
+    }
+
+    #[test]
+    fn managed_gemini_metadata_cannot_confirm_login() {
+        use std::os::unix::fs::symlink;
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("account");
+        let dir = root.join(".gemini");
+        service::private_folder(&dir).unwrap();
+        let creds = dir.join("oauth_creds.json");
+        for data in [br#"{"expiry_date":1}"#.as_slice(), &[0xff]] {
+            fs::write(&creds, data).unwrap();
+            assert_eq!(inventory_status("gemini", &root), "unreported");
+        }
+        let other = scratch.path().join("other");
+        fs::rename(&dir, &other).unwrap();
+        symlink(&other, &dir).unwrap();
+        assert_eq!(inventory_status("gemini", &root), "signed_out");
+    }
+
+    #[test]
+    fn both_agy_token_names_are_private_and_redirects_block_both_launch_paths() {
+        use std::os::unix::fs::symlink;
+        for (name, sibling) in [
+            ("antigravity-oauth-token-unified", "antigravity-oauth-token"),
+            ("antigravity-oauth-token", "antigravity-oauth-token-unified"),
+        ] {
+            let scratch = tempfile::tempdir().unwrap();
+            let home = scratch.path().join("host");
+            let root = scratch.path().join("account");
+            let outside = home.join(".gemini/antigravity-cli");
+            service::private_folder(&outside).unwrap();
+            fs::write(outside.join(name), "stock").unwrap();
+            service::private_folder(&root.join(".gemini")).unwrap();
+            fs::write(root.join(ANTIGRAVITY.config_name), "").unwrap();
+            let cli = root.join(".gemini/antigravity-cli");
+            let rejected = || {
+                assert!(!agy_signed_in(&root));
+                assert!(prepare_agy_home(&root, &home).is_err());
+                assert!(agy_mount_in(&root, &home).is_err());
+            };
+            symlink(&outside, &cli).unwrap();
+            rejected();
+            fs::remove_file(&cli).unwrap();
+            fs::create_dir(&cli).unwrap();
+            let token = cli.join(name);
+            fs::write(&token, "").unwrap();
+            assert!(!agy_signed_in(&root));
+            fs::write(&token, "synthetic").unwrap();
+            assert_eq!(inventory_status("antigravity", &root), "unreported");
+            prepare_agy_home(&root, &home).unwrap();
+            assert!(agy_mount_in(&root, &home).unwrap().is_some());
+            fs::remove_file(&token).unwrap();
+            fs::write(cli.join(sibling), "synthetic").unwrap();
+            symlink(outside.join(name), &token).unwrap();
+            rejected();
+            fs::remove_file(&token).unwrap();
+            symlink(outside.join("missing"), &token).unwrap();
+            rejected();
+        }
+    }
+
+    #[test]
+    fn shadow_home_shares_only_essentials_and_keeps_tokens_private() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("real home");
+        fs::create_dir(&home).unwrap();
+        for name in SHARED_HOME_ENTRIES {
+            fs::create_dir(home.join(name)).unwrap();
+        }
+        fs::write(home.join(".secret"), "private").unwrap();
+        let token = ".gemini/antigravity-cli/antigravity-oauth-token";
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        fs::write(home.join(token), "stock").unwrap();
+        for name in ["one", "two"] {
+            let root = scratch.path().join(name);
+            service::private_folder(&root.join(".gemini")).unwrap();
+            fs::write(root.join(ANTIGRAVITY.config_name), "").unwrap();
+            prepare_agy_home(&root, &home).unwrap();
+            prepare_agy_home(&root, &home).unwrap();
+            for entry in SHARED_HOME_ENTRIES {
+                assert_eq!(root.join(entry).read_link().unwrap(), home.join(entry));
+            }
+            assert!(!root.join(".secret").exists());
+            assert!(!root.join(".gemini").is_symlink());
+            assert!(!agy_signed_in(&root));
+            fs::create_dir(root.join(".gemini/antigravity-cli")).unwrap();
+            fs::write(root.join(token), name).unwrap();
+            assert!(agy_signed_in(&root));
+        }
+        assert_eq!(fs::read_to_string(home.join(token)).unwrap(), "stock");
+        assert_eq!(fs::read_to_string(scratch.path().join("one").join(token)).unwrap(), "one");
+    }
+
+    #[test]
+    fn shadow_home_rejects_redirects_and_never_overwrites_files() {
+        use std::os::unix::fs::symlink;
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("host");
+        let root = scratch.path().join("account");
+        service::private_folder(&home.join(".gemini")).unwrap();
+        service::private_folder(&root).unwrap();
+        fs::write(root.join(ANTIGRAVITY.config_name), "").unwrap();
+        symlink(home.join(".gemini"), root.join(".gemini")).unwrap();
+        assert!(prepare_agy_home(&root, &home).is_err());
+        fs::remove_file(root.join(".gemini")).unwrap();
+        service::private_folder(&root.join(".gemini")).unwrap();
+        symlink(home.join(".gemini"), home.join(".ssh")).unwrap();
+        assert!(prepare_agy_home(&root, &home).is_err());
+        fs::remove_file(home.join(".ssh")).unwrap();
+        fs::write(home.join(".gitconfig"), "host").unwrap();
+        fs::write(root.join(".gitconfig"), "local").unwrap();
+        assert!(prepare_agy_home(&root, &home).is_err());
+        assert_eq!(fs::read_to_string(root.join(".gitconfig")).unwrap(), "local");
+        fs::remove_file(root.join(".gitconfig")).unwrap();
+        symlink(&home, root.join(".gitconfig")).unwrap();
+        assert!(prepare_agy_home(&root, &home).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mount_probe_times_out_and_reaps_a_stalled_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("bwrap");
+        fs::write(&binary, "#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(!mount_available(&binary).await.unwrap());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let pid = fs::read_to_string(binary.with_extension("pid")).unwrap();
+        assert!(!FilePath::new("/proc").join(pid.trim()).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mount_probe_requires_execution_and_successful_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("bwrap");
+        fs::write(&binary, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(!mount_available(&binary).await.unwrap_or(false));
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!mount_available(&binary).await.unwrap());
+        fs::write(&binary, "#!/bin/sh\nshift 7\nexec \"$@\"\n").unwrap();
+        assert!(!mount_available(&binary).await.unwrap(), "executing test without mounting fails");
+    }
+
+    #[test]
+    fn every_supplier_projects_an_isolated_literal_launch_and_login() {
+        use crate::runtimes::{Catalog, ModelTarget, model_discovery::Probe};
+        for supplier in SUPPLIERS {
+            let (scratch, history) = crate::bots::testing::journal(&[]);
+            let journal = history.file();
+            let mut account = fixture(journal);
+            account.program = supplier.program.into();
+            account.template_name = supplier.template_name(&account.id);
+            assert!(crate::core::valid_name(&account.template_name));
+            assert_eq!(managed_id(&account.template_name), Some(account.id.as_str()));
+            create_credentials(&account.cred_dir, supplier).unwrap();
+            let mut projection = Projection::new(&scratch.path().join("templates"), journal, &account.template_name).unwrap();
+            projection.write(FilePath::new("/usr/bin/swarmhub-herdr"), supplier, &account).unwrap();
+            let text = fs::read_to_string(&projection.template).unwrap();
+            let template = crate::core::Template {
+                name: account.template_name.clone(), description: String::new(), error: None,
+                command: text.lines().find_map(|line| line.strip_prefix("command: ")).unwrap().into(),
+            };
+            let catalog = Catalog::load(journal);
+            assert!(!catalog.retired(&template));
+            assert!(matches!(catalog.model_target(&template), Some(ModelTarget::Builtin(a)) if a == supplier.agent));
+            assert!(crate::ai_sign_in::can_sign_in(&catalog, &template), "{}", supplier.program);
+            let probe = Probe::literal(&template, supplier.agent).unwrap();
+            assert!(probe.env.contains_key(supplier.template_home));
+            let env: std::collections::HashMap<_, _> = environment(&template.name, &account.cred_dir).collect();
+            assert!(!env.contains_key("HOME"));
+            for key in supplier.home_variables { assert_eq!(env[key], account.cred_dir.to_string_lossy()); }
+            for key in supplier.cleared_variables { assert!(env[key].is_empty() || env[key] == "{}"); }
+            assert_eq!(stock_template(&template.name), Some(supplier.stock_template));
+            assert_eq!(inventory_status(supplier.program, &account.cred_dir), "signed_out");
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_account_storage_and_projection() {
         let (scratch, history) = crate::bots::testing::journal(&[]);
         let journal = history.file();
         let db = history::connection(journal).unwrap();
@@ -781,10 +1283,11 @@ mod tests {
         assert_eq!(found.cred_dir, account.cred_dir);
         let mut inventory = json!({"programs":[{"id":"codex"},{"id":"claude"}]});
         add_inventory(journal, &mut inventory).unwrap();
+        add_account_support(&mut inventory).await;
         assert_eq!(inventory["programs"][0]["accounts"][0]["label"], "Work 2");
         assert_eq!(
             inventory["programs"][1]["supports_multiple_accounts"],
-            false
+            true
         );
         assert!(
             inventory["programs"][0]["accounts"][0]

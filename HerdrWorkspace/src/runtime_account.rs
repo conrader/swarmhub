@@ -106,22 +106,20 @@ impl Account {
         }
     }
 
-    /// Gemini CLI says nothing about its account without a model call: a way to sign in that it will start
-    /// with, without asking, counts as signed in (`gemini_agent::sign_in::chosen`).
-    fn gemini(chosen: bool) -> Self {
-        if chosen { Self::signed_in(None) } else { Self::signed_out() }
+    /// Gemini offers no verification here without a model call or reading secrets.
+    pub(crate) fn gemini(configured: bool) -> Self {
+        if configured { Self::default() } else { Self::signed_out() }
     }
 
     /// Newer agy releases use the unified token name. Check only file metadata in
     /// the selected home, including when a legacy file was left empty during migration.
     fn antigravity(home: Option<&std::path::Path>) -> Self {
         let present = home.is_some_and(|home| {
-            let cli = home.join(".gemini/antigravity-cli");
-            ["antigravity-oauth-token-unified", "antigravity-oauth-token"]
+            crate::antigravity_agent::LOGIN_FILES
                 .iter()
-                .any(|name| cli.join(name).metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
+                .any(|name| home.join(name).metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
         });
-        if present { Self::signed_in(None) } else { Self::signed_out() }
+        if present { Self::default() } else { Self::signed_out() }
     }
 
     fn signed_out() -> Self {
@@ -146,9 +144,17 @@ pub(crate) async fn cli(command: &str) -> Result<(), Box<dyn std::error::Error>>
     }
     let account = match command {
         "codex-account" => crate::codex_agent::account().unwrap_or_default(),
-        "gemini-account" => Account::gemini(crate::gemini_agent::sign_in::chosen()),
+        "opencode-account" => tokio::time::timeout(Duration::from_secs(6), opencode_status())
+            .await.ok().flatten().unwrap_or_default(),
+        "gemini-account" => Account::gemini(if std::env::var_os("SWARMHUB_MANAGED_GEMINI_HOME").is_some() {
+            std::env::var_os("GEMINI_CLI_HOME").map(std::path::PathBuf::from)
+                .is_some_and(|home| home.is_absolute() && crate::ai_accounts::gemini_oauth_present(&home))
+        } else {
+            crate::gemini_agent::sign_in::chosen()
+        }),
         "antigravity-account" => {
-            Account::antigravity(std::env::var_os("HOME").map(std::path::PathBuf::from).as_deref())
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            antigravity_status(home.as_deref()).await
         }
         _ => tokio::time::timeout(Duration::from_secs(6), claude_status())
             .await
@@ -158,6 +164,56 @@ pub(crate) async fn cli(command: &str) -> Result<(), Box<dyn std::error::Error>>
     };
     println!("{}", serde_json::to_string(&account)?);
     Ok(())
+}
+
+// OpenCode v2 owns its credential database. Only the CLI's count leaves this process.
+fn opencode_count(line: &str) -> Option<Account> {
+    let mut fields = line.split_whitespace().rev();
+    if !matches!(fields.next()?, "credential" | "credentials") { return None; }
+    match fields.next()?.parse::<usize>().ok()? {
+        0 => Some(Account::signed_out()),
+        _ => Some(Account::signed_in(None)),
+    }
+}
+
+async fn opencode_status() -> Option<Account> {
+    let output = tokio::process::Command::from(crate::service::agent_command("opencode", "SWARMHUB_OPENCODE_BIN"))
+        .args(["auth", "list"]).env("NO_COLOR", "1")
+        .stdin(Stdio::null()).kill_on_drop(true).output().await.ok()?;
+    if !output.status.success() { return None; }
+    let result = [&output.stdout, &output.stderr].into_iter().find_map(|bytes| {
+        std::str::from_utf8(bytes).ok()?.lines().find_map(opencode_count)
+    });
+    result
+}
+
+async fn antigravity_status(home: Option<&std::path::Path>) -> Account {
+    match crate::antigravity_agent::supports_login_flag(home, "--status").await {
+        None => return Account::default(),
+        Some(false) => {
+            if let Some(root) = std::env::var_os("SWARMHUB_AGY_ROOT") {
+                return if crate::ai_accounts::agy_signed_in(std::path::Path::new(&root)) {
+                    Account::default()
+                } else {
+                    Account::signed_out()
+                };
+            }
+            return Account::antigravity(home);
+        }
+        Some(true) => {}
+    }
+    // The CLI knows which session is active. Discard all account details.
+    let mut command = tokio::process::Command::from(crate::antigravity_agent::agy_command(home));
+    command.args(["login", "--status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(6), command.status()).await {
+        Ok(Ok(status)) if status.success() => Account::signed_in(None),
+        Ok(Ok(status)) if status.code() == Some(1) => Account::signed_out(),
+        _ => Account::default(),
+    }
 }
 
 async fn claude_status() -> Option<Account> {
@@ -243,7 +299,10 @@ async fn lookup(w: Workspace, name: Option<String>) -> Result<Json<Reply>, ApiEr
     let Some(ModelTarget::Builtin(agent)) = catalog.model_target(template) else {
         return reply(Account::default());
     };
-    let Some(command) = account_command(agent) else {
+    let command = if agent == ModelAgent::OpenCode && sign_in {
+        Some("opencode-account")
+    } else { account_command(agent) };
+    let Some(command) = command else {
         return reply(Account::default());
     };
     let Some(probe) = Probe::literal(template, agent) else {
@@ -253,7 +312,7 @@ async fn lookup(w: Workspace, name: Option<String>) -> Result<Json<Reply>, ApiEr
     if !hello.supports("machine.exec") {
         return reply(Account::default());
     }
-    let cell = cell(&hello.core.id, template);
+    let cell = cell(&hello.core.id, template, agent);
     let account = cell
         .get_or_init(|| async {
             let Some(out) = w
@@ -293,15 +352,19 @@ pub(crate) fn forget() {
     CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-fn cell(core: &str, template: &Template) -> Arc<OnceCell<Account>> {
+fn cell(core: &str, template: &Template, agent: ModelAgent) -> Arc<OnceCell<Account>> {
     let now = Instant::now();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|_, (expires, _)| *expires > now);
-    cache
+    let entry = cache
         .entry((core.into(), template.name.clone(), Sha256::digest(&template.command).into()))
-        .or_insert_with(|| (now + Duration::from_secs(30), Arc::default()))
-        .1
-        .clone()
+        .or_insert_with(|| (now + Duration::from_secs(30), Arc::default()));
+    // A login outside the sheet has no completion event. Share in-flight
+    // probes, but let the next check see a newly completed agy login.
+    if matches!(agent, ModelAgent::Antigravity) && entry.1.get().is_some_and(|a| a.state != SignIn::SignedIn) {
+        *entry = (now + Duration::from_secs(30), Arc::default());
+    }
+    entry.1.clone()
 }
 
 #[cfg(test)]
@@ -319,8 +382,8 @@ mod tests {
     }
 
     #[test]
-    fn gemini_counts_a_chosen_way_to_sign_in_and_opencode_reports_nothing() {
-        assert_eq!(Account::gemini(true), Account::signed_in(None));
+    fn gemini_configuration_is_unverified_and_opencode_reports_nothing() {
+        assert_eq!(Account::gemini(true).state, SignIn::Unreported);
         assert_eq!(Account::gemini(false), Account::signed_out());
         assert_eq!(account_command(ModelAgent::Gemini), Some("gemini-account"));
         assert_eq!(account_command(ModelAgent::OpenCode), None);
@@ -329,7 +392,36 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_is_signed_in_only_with_a_non_empty_token_file() {
+    fn managed_opencode_recognizes_only_the_cli_count() {
+        assert_eq!(opencode_count("└  0 credentials"), Some(Account::signed_out()));
+        assert_eq!(opencode_count("└  1 credential"), Some(Account::signed_in(None)));
+        assert_eq!(opencode_count("└  2 credentials"), Some(Account::signed_in(None)));
+        assert_eq!(opencode_count("unknown credentials"), None);
+    }
+
+    #[test]
+    fn antigravity_rechecks_negative_results_but_shares_pending_and_positive_probes() {
+        let template = Template {
+            name: "swarmhub-antigravity".into(),
+            command: "helper run-antigravity".into(),
+            description: String::new(),
+            error: None,
+        };
+        let check = || cell("agy-login-test", &template, ModelAgent::Antigravity);
+        let pending = check();
+        assert!(Arc::ptr_eq(&pending, &check()));
+        pending.set(Account::default()).unwrap();
+        let after_failure = check();
+        assert!(after_failure.get().is_none());
+        after_failure.set(Account::signed_out()).unwrap();
+        let retry = check();
+        assert!(retry.get().is_none());
+        retry.set(Account::signed_in(None)).unwrap();
+        assert!(Arc::ptr_eq(&retry, &check()));
+    }
+
+    #[test]
+    fn antigravity_legacy_probe_requires_a_non_empty_token_file() {
         assert_eq!(Account::antigravity(None), Account::signed_out());
         for name in ["antigravity-oauth-token-unified", "antigravity-oauth-token"] {
             let home = tempfile::tempdir().unwrap();
@@ -341,7 +433,7 @@ mod tests {
             std::fs::write(&path, b"").unwrap();
             assert_eq!(probe(), Account::signed_out());
             std::fs::write(&path, b"x").unwrap();
-            assert_eq!(probe(), Account::signed_in(None));
+            assert_eq!(probe(), Account::default());
             std::fs::remove_file(&path).unwrap();
             std::fs::create_dir(&path).unwrap();
             assert_eq!(probe(), Account::signed_out());
@@ -356,6 +448,6 @@ mod tests {
         std::fs::write(cli.join("antigravity-oauth-token"), b"").unwrap();
         let unified = cli.join("antigravity-oauth-token-unified");
         std::fs::write(unified, b"x").unwrap();
-        assert_eq!(Account::antigravity(Some(home.path())), Account::signed_in(None));
+        assert_eq!(Account::antigravity(Some(home.path())), Account::default());
     }
 }

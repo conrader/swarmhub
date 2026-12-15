@@ -216,9 +216,9 @@ struct ToolResponse {
 /// Gemini CLI starts its session, and runs SessionStart, while it still shows its sign-in question. A first
 /// message typed then would answer that question, so without a chosen sign-in it is `blocked`, never ready.
 /// Nothing runs when a turn is cancelled or a permission refused; `status::after_stop` covers the app's Stop.
-fn reported(event: &Event, signed_in: bool) -> Option<(&'static str, Option<&'static str>)> {
+fn reported(event: &Event, auth_configured: bool) -> Option<(&'static str, Option<&'static str>)> {
     match event.hook_event_name.as_str() {
-        "SessionStart" if signed_in => Some(("idle", None)),
+        "SessionStart" if auth_configured => Some(("idle", None)),
         "SessionStart" => Some(("blocked", Some("auth"))),
         "BeforeAgent" | "AfterTool" => Some(("working", None)),
         "BeforeTool" if event.tool_name.as_deref() == Some("ask_user") => {
@@ -310,8 +310,8 @@ fn handle() -> Result<(), ()> {
         _ => (),
     }
     // The reply is saved before the turn reads as done.
-    let signed_in = event.hook_event_name != "SessionStart" || sign_in::chosen();
-    if let Some((state, kind)) = reported(&event, signed_in) {
+    let auth_configured = event.hook_event_name != "SessionStart" || sign_in::ready();
+    if let Some((state, kind)) = reported(&event, auth_configured) {
         status::report(state, kind);
     }
     saved
@@ -369,7 +369,7 @@ mod tests {
 
     #[test]
     fn each_hook_reports_the_status_it_stands_for() {
-        let status = |value: Value, signed_in| reported(&event(value), signed_in);
+        let status = |value: Value, auth_configured| reported(&event(value), auth_configured);
         let named = |name: &str| json!({"hook_event_name":name});
         assert_eq!(status(named("SessionStart"), true), Some(("idle", None)));
         // The sign-in question is on screen: never ready.
