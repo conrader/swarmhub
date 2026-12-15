@@ -16,7 +16,7 @@ import Testing
         store.selectedBot = bot
         store.showInfo = false
         let tabs = store.infoTabs(for: bot)
-        #expect(tabs == [.overview, .todos, .approvals, .model, .team, .skills, .media, .desktop])
+        #expect(tabs == [.overview, .todos, .approvals, .model, .team, .skills, .media, .routines, .desktop])
         // One browser per server: only the main bot shows the Desktop tab, unless the server named another bot.
         #expect(!store.infoTabs(for: other).contains(.desktop))
         store.browserBoxBots[store.herdrServer(for: other).id] = .bot(other.id.uuidString.lowercased())
@@ -28,9 +28,9 @@ import Testing
         #expect(store.infoTabs(for: other).contains(.desktop) && store.infoTabs(for: bot).contains(.desktop))
         store.browserBoxBots = [:]
         #expect(AppCommand.routines.isEnabled(in: store))
-        #expect(AppCommand.routines.infoTab == .todos)
+        #expect(AppCommand.routines.infoTab == .routines)
         AppCommand.routines.performWorkspaceAction(in: store)
-        #expect(store.showInfo && store.visibleInfoTab(for: bot) == .todos)
+        #expect(store.showInfo && store.visibleInfoTab(for: bot) == .routines)
 
         let sample = Bot(name: "Sample", backend: .mock)
         store.selectedBot = sample

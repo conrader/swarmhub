@@ -52,7 +52,7 @@ private struct SampleInspectorBody: View {
                 Divider()
                 SampleReviewCard(bot: bot, review: review)
             }
-        case .todos:
+        case .routines:
             VStack(alignment: .leading, spacing: 6) {
                 heading("Routines & triggers")
                 Text(verbatim: profile.routine)

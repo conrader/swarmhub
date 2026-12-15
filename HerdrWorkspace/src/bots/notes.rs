@@ -203,8 +203,7 @@ pub(crate) fn standing(
         ));
     }
     note.push_str(&format!(
-        "- Record promises via MCP `promise_record` or `{cmd} promise add --by 30m \"WHAT\"`; close: `{cmd} promise done ID`.\n\
-         - Your persistent task tracker covers multi-step, blocked, waiting-on-person, and deferred user tasks. Add with `todo_add` or `{cmd} bot todo add [--eta \"10m\"] \"TITLE\"`. Resume with `todo_list` and `todo_start`. For waterfall plans use `todo_add_plan` with `parent` and `depends_on`. Request approval with `todo_review`. To unblock dependents, use `todo_done` only after verifying the requested outcome end to end. Use `todo_fail` with a reason or `todo_dismiss` to cancel."
+        "- Whenever you start any task or request, always track it as a Todo. Use `todo_list` to find existing work and `todo_start` to start a queued todo. For new work use `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. For waterfall plans use `todo_add_plan` with `parent` and `depends_on`. Request approval with `todo_review`. Close each todo: use `todo_done` only after verifying the requested outcome end to end. Use `todo_fail` with a reason or `todo_dismiss` to cancel."
     ));
     note.push_str("\n- Save multi-step workflows and login-routing checklists with `playbook_upsert` (usernames and Chrome/Vault key names only, never plaintext passwords). Run `playbook_verify` after success.");
     if fleet_configured {
@@ -836,13 +835,14 @@ mod tests {
             "swarmhub-herdr bot tell NAME",
             "swarmhub-herdr bot handoff NAME",
             "swarmhub-herdr checkin in 30m",
-            "swarmhub-herdr promise add --by 30m",
-            "swarmhub-herdr bot todo add [--eta \"10m\"] \"TITLE\"",
+            "swarmhub-herdr bot todo add --active \"TITLE\"",
             "login-routing checklists with `playbook_upsert`",
             "Chrome/Vault key names only, never plaintext passwords",
             "`playbook_verify` after success",
-            "persistent task tracker",
-            "multi-step, blocked, waiting-on-person, and deferred user tasks",
+            "Whenever you start any task or request, always track it as a Todo.",
+            "`todo_start` to start a queued todo",
+            "`todo_add` with `active: true`",
+            "`todo_fail` with a reason or `todo_dismiss` to cancel",
             "use `todo_done` only after verifying the requested outcome end to end",
             "swarmhub-herdr bot job submit KEY -",
             "bot completion inbox",
@@ -855,6 +855,7 @@ mod tests {
             !dyn_note.contains("\"Infra\","),
             "a bot is not told to write to itself"
         );
+        assert!(!note.contains("promise_record") && !note.contains("promise add"));
         assert!(!note.contains("Other bots here now"));
         assert!(!note.contains("You are the main bot"));
         // Allow for compiled permissions and the playbook instructions while bounding the standing note.

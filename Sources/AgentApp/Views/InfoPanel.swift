@@ -72,14 +72,11 @@ struct PooledInfoPanel: View {
         switch selectedTab {
         case .overview: overview.id(bot.id)
         case .todos:
+            BotTodosPanel(bot: bot).id(bot.id)
+        case .routines:
             let server = store.herdrServer(for: bot)
-            // Keep the schedule panels below a long todo list out of the first switch layout.
-            LazyVStack(alignment: .leading, spacing: 14) {
-                BotTodosPanel(bot: bot).id(bot.id)
-                Divider()
-                ScheduleSections(bot: bot, server: server).id(server.id + bot.id.uuidString)
-            }
-            .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
+            ScheduleSections(bot: bot, server: server)
+                .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
         case .approvals:
             let server = store.herdrServer(for: bot)
             VStack(alignment: .leading, spacing: 12) {

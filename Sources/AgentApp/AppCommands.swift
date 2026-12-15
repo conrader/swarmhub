@@ -2,14 +2,11 @@ import AppKit
 import SwiftUI
 
 /// The agent panel's tabs in bar order. Members are at the bottom of Overview; `AppCommand.members` (⌘5) opens
-/// Overview so the old shortcut still lands on them. Routines sit below Todos; `AppCommand.routines` (⌘8) opens
-/// Todos so the old shortcut still lands on them.
+/// Overview so the old shortcut still lands on them.
 enum AgentInfoTab: String, CaseIterable {
-    case overview = "Overview", todos = "Todos", approvals = "Approvals", model = "Model", team = "Team", skills = "Skills", media = "Media", desktop = "Desktop"
+    case overview = "Overview", todos = "Todos", approvals = "Approvals", model = "Model", team = "Team", skills = "Skills", media = "Media", routines = "Routines", desktop = "Desktop"
 
-    /// Resolves a persisted `UserDefaults` tab name, migrating legacy `"Routines"` cleanly to `.todos`.
     static func fromPersisted(_ rawValue: String) -> AgentInfoTab? {
-        if rawValue == "Routines" { return .todos }
         return AgentInfoTab(rawValue: rawValue)
     }
 }
@@ -67,7 +64,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .media: "photo.on.rectangle"
         case .team: AgentInfoTab.team.symbol
         case .model: AgentInfoTab.model.symbol
-        case .routines: "clock.arrow.2.circlepath"
+        case .routines: AgentInfoTab.routines.symbol
         case .skills: AgentInfoTab.skills.symbol
         case .previousChat: "arrow.up"
         case .nextChat: "arrow.down"
@@ -136,7 +133,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .members: .overview
         case .team: .team
         case .model: .model
-        case .routines: .todos
+        case .routines: .routines
         case .skills: .skills
         default: nil
         }

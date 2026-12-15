@@ -14,6 +14,7 @@ import Testing
         46, // Team
         44, // Skills
         50, // Media
+        66, // Routines
         62, // Desktop
     ]
     private static let moreWidth: CGFloat = 60
@@ -37,19 +38,19 @@ import Testing
             tabs: Self.allTabs, tabWidths: Self.sampleWidths, moreWidth: Self.moreWidth, availableWidth: 256 - 54
         )
         #expect(plan256.visibleTabs == [.overview, .todos])
-        #expect(plan256.overflowTabs == [.approvals, .model, .team, .skills, .media, .desktop])
+        #expect(plan256.overflowTabs == [.approvals, .model, .team, .skills, .media, .routines, .desktop])
 
         let plan320 = AdaptiveTabBarPlanner.plan(
             tabs: Self.allTabs, tabWidths: Self.sampleWidths, moreWidth: Self.moreWidth, availableWidth: 320 - 54
         )
         #expect(plan320.visibleTabs == [.overview, .todos, .approvals])
-        #expect(plan320.overflowTabs == [.model, .team, .skills, .media, .desktop])
+        #expect(plan320.overflowTabs == [.model, .team, .skills, .media, .routines, .desktop])
 
         let plan390 = AdaptiveTabBarPlanner.plan(
             tabs: Self.allTabs, tabWidths: Self.sampleWidths, moreWidth: Self.moreWidth, availableWidth: 390 - 54
         )
         #expect(plan390.visibleTabs == [.overview, .todos, .approvals, .model])
-        #expect(plan390.overflowTabs == [.team, .skills, .media, .desktop])
+        #expect(plan390.overflowTabs == [.team, .skills, .media, .routines, .desktop])
 
         let plan460 = AdaptiveTabBarPlanner.plan(
             tabs: Self.allTabs, tabWidths: Self.sampleWidths, moreWidth: Self.moreWidth, availableWidth: 460 - 54
@@ -58,8 +59,12 @@ import Testing
         #expect(plan460.visibleTabs.count < Self.allTabs.count)
         #expect(plan460.visibleTabs + plan460.overflowTabs == Self.allTabs)
 
-        // At 580pt and 680pt all 8 tabs fit inline with ZERO overflow ("More" hidden completely).
-        for wide in [CGFloat(580), CGFloat(680)] {
+        // The nine tabs need 530pt plus 54pt of inspector chrome.
+        let belowFit = AdaptiveTabBarPlanner.plan(
+            tabs: Self.allTabs, tabWidths: Self.sampleWidths, moreWidth: Self.moreWidth, availableWidth: 583 - 54
+        )
+        #expect(belowFit.overflowTabs.contains(.desktop))
+        for wide in [CGFloat(584), CGFloat(680)] {
             let plan = AdaptiveTabBarPlanner.plan(
                 tabs: Self.allTabs, tabWidths: Self.sampleWidths, moreWidth: Self.moreWidth, availableWidth: wide - 54
             )
@@ -160,7 +165,7 @@ import Testing
         #expect(at320.moreHelp?.contains("Desktop") == true, "selected-in-overflow tooltip should list Desktop")
 
         let at600 = try await visibleTabIDs(at: 600, selection: .desktop)
-        #expect(at600.tabs == tabs, "all 8 tabs should appear inline at 600pt")
+        #expect(at600.tabs == tabs, "all 9 tabs should appear inline at 600pt")
         #expect(!at600.hasMore, "More button must be hidden when all tabs fit inline")
     }
 

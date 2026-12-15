@@ -71,15 +71,6 @@ private struct InspectorTodosContent: View {
         }
     }
 
-    struct ScopedChecklist: Identifiable {
-        let id: String
-        let botID: String
-        let botName: String
-        let server: HerdrServer?
-        let steps: [HerdrTodoStep]
-        let isCurrentScope: Bool
-    }
-
     struct ScopedItem<Item: Identifiable>: Identifiable {
         let server: HerdrServer
         let item: Item
@@ -95,7 +86,6 @@ private struct InspectorTodosContent: View {
     let target: Target
 
     @State private var loading = false
-    @State private var closingPromises: Set<String> = []
     @State private var updatingTodos: Set<String> = []
     @State private var actionError: String?
     @State private var showCompletedToday = false
@@ -195,129 +185,24 @@ private struct InspectorTodosContent: View {
         var inProgress: [ScopedItem<FleetBotTodo>] = []
         var queued: [ScopedItem<FleetBotTodo>] = []
         var done: [ScopedItem<FleetBotTodo>] = []
-        let checklists: [ScopedChecklist]
-        let promises: [ScopedItem<FleetPromiseTodo>]
-        let goals: [ScopedItem<FleetGoalTodo>]
-        let visibleCheckins: [ScopedItem<FleetCheckinTodo>]
-
-        var inProgressSectionCount: Int {
-            inProgress.count + checklists.reduce(0) { $0 + $1.steps.count } + goals.count
-        }
-        var queuedSectionCount: Int { queued.count + promises.count }
         var openCount: Int {
-            let openSteps = checklists.reduce(0) { sum, list in
-                sum + list.steps.filter { !$0.isDone && !$0.isSkipped }.count
-            }
             let groupedOpen = groups.reduce(0) { count, group in
                 count + ([group.node.todo] + group.node.descendants).filter(\.isOpen).count
             }
-            return failed.count + inReview.count + inProgress.count + queued.count + openSteps + promises.count + goals.count + groupedOpen
+            return failed.count + inReview.count + inProgress.count + queued.count + groupedOpen
         }
         var failedCount: Int {
             failed.count + groups.reduce(0) { $0 + $1.node.failedCount + ($1.node.todo.isFailed ? 1 : 0) }
         }
         var hasOpenQueue: Bool {
             !failed.isEmpty || !inReview.isEmpty || !inProgress.isEmpty || !queued.isEmpty
-                || !checklists.isEmpty || !promises.isEmpty || !goals.isEmpty || !visibleCheckins.isEmpty || !groups.isEmpty
+                || !groups.isEmpty
         }
         var isEmpty: Bool { !hasOpenQueue && done.isEmpty }
     }
 
-    private var checklists: [ScopedChecklist] {
-        var result: [ScopedChecklist] = []
-        var coveredBotIDs: Set<UUID> = []
-
-        if scope == .currentBot {
-            for bot in targetBots {
-                let steps = store.effectiveLiveSteps(for: bot)
-                guard !steps.isEmpty else { continue }
-                coveredBotIDs.insert(bot.id)
-                result.append(ScopedChecklist(
-                    id: "bot:\(bot.id.uuidString.lowercased())",
-                    botID: bot.id.uuidString.lowercased(),
-                    botName: bot.name,
-                    server: bot.backend == .herdr ? store.herdrServer(for: bot) : nil,
-                    steps: steps,
-                    isCurrentScope: true
-                ))
-            }
-            return result
-        }
-
-        // All fleet: prefer streamed liveSteps for any local bot, then append remaining server checklists.
-        let _ = store.herdrPolling.todos.liveStepsRevision
-        for bot in store.bots where !bot.isHidden {
-            guard let steps = store.liveSteps[bot.id], !steps.isEmpty else { continue }
-            coveredBotIDs.insert(bot.id)
-            result.append(ScopedChecklist(
-                id: "live:\(bot.id.uuidString.lowercased())",
-                botID: bot.id.uuidString.lowercased(),
-                botName: bot.name,
-                server: bot.backend == .herdr ? store.herdrServer(for: bot) : nil,
-                steps: steps,
-                isCurrentScope: targetBots.contains(where: { $0.id == bot.id })
-            ))
-        }
-
-        for server in activeServers {
-            let serverChecklists = store.fleetTodosByServer[server.id]?.liveChecklists ?? []
-            for checklist in serverChecklists where !checklist.steps.isEmpty {
-                if let uuid = UUID(uuidString: checklist.botID), coveredBotIDs.contains(uuid) {
-                    continue
-                }
-                result.append(ScopedChecklist(
-                    id: "fleet:\(server.id):\(checklist.id)",
-                    botID: checklist.botID,
-                    botName: checklist.botName,
-                    server: server,
-                    steps: checklist.steps,
-                    isCurrentScope: matchesTarget(botID: checklist.botID, botName: checklist.botName)
-                ))
-            }
-        }
-        return result
-    }
-
-    private var promises: [ScopedItem<FleetPromiseTodo>] {
-        let items = activeServers.flatMap { server in
-            (store.fleetTodosByServer[server.id]?.promises ?? [])
-                .filter { scope == .allFleet || matchesTarget(botID: $0.botID, botName: $0.botName) }
-                .map { ScopedItem(server: server, item: $0) }
-        }
-        return items.sorted { lhs, rhs in
-            if lhs.item.overdue != rhs.item.overdue { return lhs.item.overdue }
-            let lDue = lhs.item.dueMs ?? Int64.max
-            let rDue = rhs.item.dueMs ?? Int64.max
-            if lDue != rDue { return lDue < rDue }
-            return lhs.item.createdMs > rhs.item.createdMs
-        }
-    }
-
-    private var goals: [ScopedItem<FleetGoalTodo>] {
-        activeServers.flatMap { server in
-            (store.fleetTodosByServer[server.id]?.goals ?? [])
-                .filter { scope == .allFleet || matchesTarget(botID: $0.botID, botName: $0.botName) }
-                .map { ScopedItem(server: server, item: $0) }
-        }
-        .sorted { $0.item.updatedMs > $1.item.updatedMs }
-    }
-
-    private var checkins: [ScopedItem<FleetCheckinTodo>] {
-        activeServers.flatMap { server in
-            (store.fleetTodosByServer[server.id]?.checkins ?? [])
-                .filter { scope == .allFleet || matchesTarget(botID: $0.botID, botName: $0.botName) }
-                .map { ScopedItem(server: server, item: $0) }
-        }
-        .sorted { ($0.item.nextMs ?? Int64.max) < ($1.item.nextMs ?? Int64.max) }
-    }
-
     private func buildTodoBuckets() -> TodoBuckets {
-        var buckets = TodoBuckets(
-            checklists: checklists,
-            promises: promises,
-            goals: goals,
-            visibleCheckins: visibleCheckins
-        )
+        var buckets = TodoBuckets()
         let items = scopedBotTodos
         let standaloneIDs: Set<String>?
         if items.contains(where: { $0.item.parentID != nil }) {
@@ -343,39 +228,9 @@ private struct InspectorTodosContent: View {
         return buckets
     }
 
-    /// Fleet-wide actual todo open count (excluding hand-offs) for the empty-state switch link.
-    private var fleetActualTodoCount: Int {
+    private var fleetOpenCount: Int {
         let servers = store.herdrServers.isEmpty ? primaryServers : store.herdrServers
-        var coveredBotIDs: Set<UUID> = []
-        var total = 0
-        for bot in store.bots where !bot.isHidden {
-            if let steps = store.liveSteps[bot.id], !steps.isEmpty {
-                coveredBotIDs.insert(bot.id)
-                total += steps.filter { !$0.isDone && !$0.isSkipped }.count
-            }
-        }
-        for server in servers {
-            guard let fleet = store.fleetTodosByServer[server.id] else { continue }
-            total += fleet.todos.filter(\.isOpen).count
-            for checklist in fleet.liveChecklists where !checklist.steps.isEmpty {
-                if let uuid = UUID(uuidString: checklist.botID), coveredBotIDs.contains(uuid) { continue }
-                total += checklist.steps.filter { !$0.isDone && !$0.isSkipped }.count
-            }
-            total += fleet.promises.count + fleet.goals.count
-        }
-        return total
-    }
-
-    /// In single-bot "This bot" scope, `HerdrRoutinesPanel` right below already lists this bot's check-ins
-    /// with toggle controls, so avoid duplicating them above Routines. Keep them in "All fleet" and group views.
-    private var showsCheckins: Bool {
-        if scope == .allFleet { return true }
-        if case .group = target { return true }
-        return false
-    }
-
-    private var visibleCheckins: [ScopedItem<FleetCheckinTodo>] {
-        showsCheckins ? checkins : []
+        return servers.reduce(0) { $0 + (store.fleetTodosByServer[$1.id]?.openBadgeCount ?? 0) }
     }
 
     private var showsBotTag: Bool {
@@ -427,10 +282,9 @@ private struct InspectorTodosContent: View {
                     GroupAttention(panel: self, groups: buckets.groups)
                 }
 
-                // 1. Failed / Needs Attention (sticky until resolved or dismissed)
                 if !buckets.failed.isEmpty {
                     sectionHeader(
-                        "Failed / Needs Attention",
+                        "Failed",
                         count: buckets.failed.count,
                         symbol: "exclamationmark.triangle.fill",
                         tint: AppColor.failure
@@ -440,10 +294,9 @@ private struct InspectorTodosContent: View {
                     }
                 }
 
-                // 2. In Review (worktree helpers awaiting independent review sign-off)
                 if !buckets.inReview.isEmpty {
                     sectionHeader(
-                        "In Review",
+                        "Needs review",
                         count: buckets.inReview.count,
                         symbol: "checkmark.shield",
                         tint: AppColor.caution
@@ -457,41 +310,21 @@ private struct InspectorTodosContent: View {
                     GroupedPlans(panel: self, groups: buckets.groups)
                 }
 
-                // 3. In Progress (auto-tracked helpers + active todos + live turn steps + active goals)
-                if buckets.inProgressSectionCount > 0 {
-                    sectionHeader("In Progress", count: buckets.inProgressSectionCount, symbol: "bolt.circle")
+                if buckets.inProgress.count > 0 {
+                    sectionHeader("In progress", count: buckets.inProgress.count, symbol: "bolt.circle")
                     ForEach(buckets.inProgress) { scoped in
                         botTodoCard(scoped.item, on: scoped.server)
                     }
-                    ForEach(buckets.checklists) { list in
-                        liveChecklistCard(list)
-                    }
-                    ForEach(buckets.goals) { scoped in
-                        goalCard(scoped.item, on: scoped.server)
-                    }
                 }
 
-                // 3. Queued (pending queued todos + open promises)
-                if buckets.queuedSectionCount > 0 {
-                    sectionHeader("Queued", count: buckets.queuedSectionCount, symbol: "tray.full")
+                if buckets.queued.count > 0 {
+                    sectionHeader("Queued", count: buckets.queued.count, symbol: "tray.full")
                     ForEach(buckets.queued) { scoped in
                         botTodoCard(scoped.item, on: scoped.server)
-                    }
-                    ForEach(buckets.promises) { scoped in
-                        promiseCard(scoped.item, on: scoped.server)
-                    }
-                }
-
-                // 4. Scheduled Check-ins (All fleet & group views only)
-                if !buckets.visibleCheckins.isEmpty {
-                    sectionHeader("Scheduled Check-ins", count: buckets.visibleCheckins.count, symbol: "clock")
-                    ForEach(buckets.visibleCheckins) { scoped in
-                        checkinCard(scoped.item, on: scoped.server)
                     }
                 }
             }
 
-            // 5. Recently Done (24h) — compact collapsed disclosure
             if !buckets.done.isEmpty {
                 completedTodaySection(buckets.done)
             }
@@ -693,8 +526,8 @@ private struct InspectorTodosContent: View {
             Text(scope == .currentBot ? "No open todos for \(target.displayName)." : "No open todos across the fleet.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            if scope == .currentBot, fleetActualTodoCount > 0 {
-                Button("Show all fleet todos (\(fleetActualTodoCount))") {
+            if scope == .currentBot, fleetOpenCount > 0 {
+                Button("Show all fleet todos (\(fleetOpenCount))") {
                     store.inspectorTodosScope = .allFleet
                 }
                 .buttonStyle(.link)
@@ -1215,189 +1048,6 @@ private struct InspectorTodosContent: View {
         }
     }
 
-    private func liveChecklistCard(_ list: ScopedChecklist) -> some View {
-        let bot = list.server.flatMap { findBot(id: list.botID, name: list.botName, on: $0) }
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                if showsBotTag {
-                    botLink(name: list.botName, bot: bot)
-                }
-                Text("\(list.steps.doneCount)/\(list.steps.totalCount) done")
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
-                Spacer(minLength: 4)
-            }
-            VStack(alignment: .leading, spacing: 5) {
-                ForEach(Array(list.steps.enumerated()), id: \.offset) { index, step in
-                    let number = index + 1
-                    let mention = AppStore.makeStepMention(
-                        step: step,
-                        number: number,
-                        scopeID: list.id,
-                        botLabel: showsBotTag ? list.botName : nil,
-                        isCurrentBot: list.isCurrentScope
-                    )
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        stepIcon(step)
-                            .font(.caption)
-                            .frame(width: 14, alignment: .center)
-                            .accessibilityHidden(true)
-                        Text("#\(number)")
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(verbatim: step.title)
-                            .font(step.isInProgress ? .caption.weight(.medium) : .caption)
-                            .foregroundStyle(stepTitleColor(step))
-                            .strikethrough(step.isSkipped, color: .secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        mentionButton(mention)
-                    }
-                    .accessibilityElement(children: .contain)
-                }
-            }
-        }
-        .inspectorCard(padding: 10)
-    }
-
-    private func promiseCard(_ promise: FleetPromiseTodo, on server: HerdrServer) -> some View {
-        let key = "\(server.id):\(promise.id)"
-        let isClosing = closingPromises.contains(key)
-        let bot = findBot(id: promise.botID, name: promise.botName, on: server)
-        let mention = AppStore.makePromiseMention(
-            promise,
-            serverID: server.id,
-            includeBotName: showsBotTag,
-            isCurrentBot: matchesTarget(botID: promise.botID, botName: promise.botName)
-        )
-        return HStack(alignment: .top, spacing: 7) {
-            Button {
-                Task { await markPromiseDone(promise, on: server) }
-            } label: {
-                if isClosing {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .frame(width: 15, height: 15)
-                } else {
-                    Image(systemName: "circle")
-                        .font(.system(size: 13))
-                        .foregroundStyle(promise.overdue ? AppColor.failure : Color.accentColor)
-                        .frame(width: 15, height: 15)
-                }
-            }
-            .buttonStyle(.plain)
-            .disabled(isClosing)
-            .help("Mark promise done")
-            .accessibilityLabel("Mark promise done")
-            .padding(.top, 1)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .top, spacing: 4) {
-                    Text(verbatim: promise.text)
-                        .font(.caption)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    mentionButton(mention)
-                }
-                HStack(spacing: 5) {
-                    if showsBotTag {
-                        botLink(name: promise.botName, bot: bot)
-                    }
-                    if promise.overdue {
-                        badge("Overdue", color: AppColor.failure)
-                    }
-                    if let due = promise.dueMs {
-                        Text("Due \(formatDate(due))")
-                            .font(.caption2)
-                            .foregroundStyle(promise.overdue ? AppColor.failure : .secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 2)
-                    Button("Mark done") {
-                        Task { await markPromiseDone(promise, on: server) }
-                    }
-                    .buttonStyle(.link)
-                    .font(.caption2)
-                    .disabled(isClosing)
-                }
-            }
-        }
-        .inspectorCard(padding: 10)
-    }
-
-    private func goalCard(_ goal: FleetGoalTodo, on server: HerdrServer) -> some View {
-        let isPaused = goal.pause != nil || goal.state.lowercased() == "paused"
-        let bot = findBot(id: goal.botID, name: goal.botName, on: server)
-        let mention = AppStore.makeGoalMention(
-            goal,
-            serverID: server.id,
-            includeBotName: showsBotTag,
-            isCurrentBot: matchesTarget(botID: goal.botID, botName: goal.botName)
-        )
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .top, spacing: 4) {
-                Text(verbatim: goal.objective)
-                    .font(.caption.weight(.medium))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                mentionButton(mention)
-            }
-            if !goal.detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(verbatim: goal.detail)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            HStack(spacing: 5) {
-                if showsBotTag {
-                    botLink(name: goal.botName, bot: bot)
-                }
-                badge(isPaused ? "Paused" : goal.state.capitalized, color: isPaused ? AppColor.caution : AppColor.good)
-                Spacer(minLength: 2)
-                if goal.updatedMs > 0 {
-                    Text(formatDate(goal.updatedMs))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .inspectorCard(padding: 10)
-    }
-
-    private func checkinCard(_ checkin: FleetCheckinTodo, on server: HerdrServer) -> some View {
-        let bot = findBot(id: checkin.botID, name: checkin.botName, on: server)
-        let mention = AppStore.makeCheckinMention(
-            checkin,
-            serverID: server.id,
-            includeBotName: showsBotTag,
-            isCurrentBot: matchesTarget(botID: checkin.botID, botName: checkin.botName)
-        )
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .top, spacing: 4) {
-                Text(verbatim: checkin.text)
-                    .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                mentionButton(mention)
-            }
-            HStack(spacing: 5) {
-                if showsBotTag {
-                    botLink(name: checkin.botName, bot: bot)
-                }
-                if !checkin.schedule.isEmpty {
-                    badge(checkin.schedule, color: .secondary)
-                }
-                Spacer(minLength: 2)
-                if let next = checkin.nextMs {
-                    Text("Next \(formatDate(next))")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .inspectorCard(padding: 10)
-    }
-
     private func mentionButton(_ item: TodoMentionItem) -> some View {
         Button {
             store.insertTodoMention(item, into: target.conversationID)
@@ -1443,35 +1093,6 @@ private struct InspectorTodosContent: View {
             .background(color.opacity(0.14), in: Capsule())
     }
 
-    @ViewBuilder private func stepIcon(_ step: HerdrTodoStep) -> some View {
-        switch step.parsedStatus {
-        case .done:
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(AppColor.good)
-        case .inProgress:
-            Image(systemName: "circle.dotted")
-                .foregroundStyle(Color.accentColor)
-                .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
-        case .pending:
-            Image(systemName: "circle")
-                .foregroundStyle(.secondary)
-        case .skipped:
-            Image(systemName: "minus.circle")
-                .foregroundStyle(.secondary)
-        case .failed:
-            Image(systemName: "xmark.circle.fill")
-                .foregroundStyle(AppColor.failure)
-        }
-    }
-
-    private func stepTitleColor(_ step: HerdrTodoStep) -> Color {
-        switch step.parsedStatus {
-        case .done, .skipped: .secondary
-        case .inProgress, .pending: .primary
-        case .failed: AppColor.failure
-        }
-    }
-
     private func findBot(id: String, name: String, on server: HerdrServer) -> Bot? {
         if let uuid = UUID(uuidString: id),
            let exact = store.bots.first(where: { $0.id == uuid && $0.backend == .herdr && store.herdrServer(for: $0) == server }) {
@@ -1511,19 +1132,6 @@ private struct InspectorTodosContent: View {
         for server in servers {
             guard !Task.isCancelled else { return }
             _ = await store.refreshFleetTodos(for: server)
-        }
-    }
-
-    private func markPromiseDone(_ promise: FleetPromiseTodo, on server: HerdrServer) async {
-        let key = "\(server.id):\(promise.id)"
-        guard !closingPromises.contains(key) else { return }
-        closingPromises.insert(key)
-        actionError = nil
-        defer { closingPromises.remove(key) }
-        do {
-            try await store.closePromise(promise, on: server)
-        } catch {
-            actionError = error.localizedDescription
         }
     }
 

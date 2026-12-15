@@ -133,8 +133,7 @@ import Testing
     #expect(response.liveChecklists[0].totalCount == 2)
     #expect(response.liveChecklists[0].activeTitle == "Run test suite")
 
-    // openBadgeCount = 1 promise + 1 handoff + 1 goal + 1 non-empty live checklist (checkins excluded).
-    #expect(response.openBadgeCount == 4)
+    #expect(response.openBadgeCount == 0)
     #expect(response.isEmpty == false)
 }
 

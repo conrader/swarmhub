@@ -110,7 +110,7 @@ private func expectSameViewport(_ actual: NSRect, _ expected: NSRect, sourceLoca
     #expect(!infoText.localizedCaseInsensitiveContains("No specific description in Grok"), "Unexpected Grok description prompt: \(infoText)")
 }
 
-@MainActor @Test func todosTabCombinesTodosRoutinesAndTriggersAndSkillsTabHostsSharedSkills() async throws {
+@MainActor @Test func todosTabSeparatesSchedulesAndSkills() async throws {
     let fixture = ServerFixture { request in
         switch request.url?.path {
         case "/api/routines": (200, ["routines": []])
@@ -127,11 +127,18 @@ private func expectSameViewport(_ actual: NSRect, _ expected: NSRect, sourceLoca
     store.bots = [bot]
     store.open(bot)
 
-    // .todos hosts Todos on top, Routines below, and Triggers below that — NOT Shared skills.
     store.openInfoTab(.todos)
     try await withAccessibleBlock(InfoPanel(bot: bot).frame(width: 320, height: 640), fixture: fixture, size: .init(width: 320, height: 640)) { host in
         let text = try await mountedText(host)
         #expect(text.contains("Todos"))
+        #expect(text.contains("No open todos for Scout"))
+        #expect(!text.contains("Triggers"))
+        #expect(!text.contains("Check-ins"))
+    }
+
+    store.openInfoTab(.routines)
+    try await withAccessibleBlock(InfoPanel(bot: bot).frame(width: 320, height: 640), fixture: fixture, size: .init(width: 320, height: 640)) { host in
+        let text = try await mountedText(host)
         #expect(text.contains("Routines"))
         #expect(text.contains("Triggers"))
         #expect(!text.contains("Shared skills"))
