@@ -241,20 +241,7 @@ async fn loopback_mtls() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("https://{}/v1", listener.local_addr().unwrap());
     let task = tokio::spawn(api::serve(listener, node));
-    let client = |name: &str| {
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .add_root_certificate(
-                reqwest::Certificate::from_pem(&read(&path.join("ca.pem")).unwrap()).unwrap(),
-            );
-        if !name.is_empty() {
-            let mut pem = read(&path.join(format!("{name}.pem"))).unwrap();
-            pem.extend(read(&path.join(format!("{name}.key"))).unwrap());
-            builder = builder.identity(reqwest::Identity::from_pem(&pem).unwrap());
-        }
-        builder.build().unwrap()
-    };
+    let client = |name: &str| client_for(path, name);
     let health = format!("{base}/health");
     for name in ["", "untrusted"] {
         assert!(client(name).get(&health).send().await.is_err(), "{name}");
@@ -276,7 +263,14 @@ async fn loopback_mtls() {
         assert_eq!(value["ready"], true);
         assert_eq!(
             value["capabilities"],
-            json!(["hello", "health", "telemetry"])
+            json!([
+                "hello",
+                "health",
+                "telemetry",
+                "projects_v1",
+                "jobs_v1",
+                "leases_v1"
+            ])
         );
         assert_eq!(value["protocol_max"], 1);
     }
@@ -306,6 +300,39 @@ async fn loopback_mtls() {
         400
     );
     let rsi = client("rsi");
+    for endpoint in [
+        "projects/p/check",
+        "projects/p/run",
+        "projects/p/read",
+        "projects/p/write",
+        "projects/p/edit",
+        "jobs",
+        "jobs/x/cancel",
+        "leases/acquire",
+        "leases/renew",
+        "leases/release",
+    ] {
+        assert_eq!(
+            rsi.post(format!("{base}/{endpoint}"))
+                .body("bad")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403,
+            "{endpoint}"
+        );
+    }
+    for endpoint in ["jobs/x", "jobs/x/events", "jobs/x/result"] {
+        assert_eq!(
+            rsi.get(format!("{base}/{endpoint}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
     for sequence in 1..=2 {
         let res = rsi.get(format!("{base}/telemetry")).send().await.unwrap();
         assert_eq!(res.status(), 200);
@@ -378,4 +405,386 @@ fn sampling_leaves_sequence_io_to_the_blocking_pool() {
             worker.await.unwrap();
             assert_eq!(sample.await.unwrap()["sample"]["sequence"], 1);
         });
+}
+
+fn client_for(path: &Path, name: &str) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(12))
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(&read(&path.join("ca.pem")).unwrap()).unwrap(),
+        );
+    if !name.is_empty() {
+        let mut pem = read(&path.join(format!("{name}.pem"))).unwrap();
+        pem.extend(read(&path.join(format!("{name}.key"))).unwrap());
+        builder = builder.identity(reqwest::Identity::from_pem(&pem).unwrap());
+    }
+    builder.build().unwrap()
+}
+
+struct Server {
+    _state: tempfile::TempDir,
+    project: tempfile::TempDir,
+    base: String,
+    client: reqwest::Client,
+    revision: String,
+    task: tokio::task::JoinHandle<Result<()>>,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Server {
+    async fn new(shell: &str) -> Self {
+        let state = fixture();
+        let project = tempfile::tempdir().unwrap();
+        let file = state.path().join("policy.json");
+        let mut policy: Value = serde_json::from_slice(&read(&file).unwrap()).unwrap();
+        policy["projects"] = json!({"p":{"root":project.path().canonicalize().unwrap(),"reviewed_shell_sha256":digest(shell.as_bytes())}});
+        policy["lease_limits"] = json!({"heavy_build":1});
+        fs::write(file, policy.to_string()).unwrap();
+        let node = Node::load(state.path()).await.unwrap();
+        let revision = node.revision.clone();
+        let client = client_for(state.path(), "client");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("https://{}/v1", listener.local_addr().unwrap());
+        let task = tokio::spawn(api::serve(listener, node));
+        Self {
+            _state: state,
+            project,
+            base,
+            client,
+            revision,
+            task,
+        }
+    }
+
+    fn envelope(&self, id: &str, payload: Value) -> Value {
+        json!({"request_id":id,"workspace":"workspace","principal":"owner","project_id":"p",
+            "deadline":now()+60,"policy_sha256":self.revision,"body_sha256":digest(&serde_json::to_vec(&payload).unwrap()),"payload":payload})
+    }
+    async fn post(&self, path: &str, body: Value) -> reqwest::Response {
+        self.client
+            .post(format!("{}/{path}", self.base))
+            .header("connection", "close")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap()
+    }
+    async fn call(&self, path: &str, id: &str, payload: Value, status: u16) -> Value {
+        let response = self.post(path, self.envelope(id, payload)).await;
+        assert_eq!(response.status(), status, "{path} {id}");
+        serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+    }
+    async fn acquire(&self) -> Value {
+        let lease = self
+            .call(
+                "leases/acquire",
+                "acquire",
+                json!({"class":"heavy_build"}),
+                200,
+            )
+            .await;
+        json!({"lease_id":lease["lease_id"],"fencing_epoch":lease["fencing_epoch"]})
+    }
+    async fn get(&self, path: &str, after: Option<u64>) -> Value {
+        let mut req = self.client.get(format!("{}/{path}", self.base));
+        if let Some(n) = after {
+            req = req.header("Last-Event-ID", n)
+        }
+        let response = req.send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+    }
+    async fn wait(&self, path: &str, state: &str) -> Value {
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let v = self.get(path, None).await;
+            if v["state"] == state {
+                return v;
+            }
+            assert!(
+                std::time::Instant::now() < until && v["state"] != "unknown",
+                "{v}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn confined_project_operations_and_envelope() {
+    let s = Server::new("").await;
+    let root = s.project.path();
+    fs::create_dir(root.join("sub")).unwrap();
+    std::os::unix::fs::symlink("/", root.join("link")).unwrap();
+    std::os::unix::net::UnixListener::bind(root.join("socket")).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(root.join("fifo"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    s.call("projects/p/check", "check", json!({}), 200).await;
+    for path in [
+        "/etc/passwd",
+        "sub/../file",
+        "link/etc/passwd",
+        "link",
+        "fifo",
+        "socket",
+    ] {
+        s.call("projects/p/read", "read", json!({"path":path}), 400)
+            .await;
+        s.call(
+            "projects/p/write",
+            "bad",
+            json!({"path":path,"text":"test"}),
+            400,
+        )
+        .await;
+    }
+    let body = json!({"path":"sub/file","text":"aaa\nb\nc\n"});
+    let mut bad = s.envelope("bad", body.clone());
+    bad["deadline"] = json!(now() - 1);
+    assert_eq!(s.post("projects/p/write", bad).await.status(), 400);
+    let mut bad = s.envelope("bad", body.clone());
+    bad["body_sha256"] = json!("0".repeat(64));
+    assert_eq!(s.post("projects/p/write", bad).await.status(), 400);
+    assert_eq!(
+        s.post("projects/p/write", json!("x".repeat(1024 * 1024)))
+            .await
+            .status(),
+        413
+    );
+    assert!(!root.join("sub/file").exists());
+    let write = s.call("projects/p/write", "write", body.clone(), 200).await;
+    let read = s
+        .call(
+            "projects/p/read",
+            "read",
+            json!({"path":"sub/file","offset":2,"limit":1}),
+            200,
+        )
+        .await;
+    assert_eq!(read["text"], "b\n");
+    assert_eq!(read["sha256"], write["sha256"]);
+    s.call(
+        "projects/p/write",
+        "large",
+        json!({"path":"sub/file","text":"x".repeat(131073)}),
+        400,
+    )
+    .await;
+    s.call(
+        "projects/p/write",
+        "stale",
+        json!({"path":"sub/file","text":"bad","expected_sha256":"stale"}),
+        409,
+    )
+    .await;
+    s.call(
+        "projects/p/edit",
+        "multiple",
+        json!({"path":"sub/file","edits":[["aa","x"]]}),
+        409,
+    )
+    .await;
+    let edited = s
+        .call(
+            "projects/p/edit",
+            "edit",
+            json!({"path":"sub/file","edits":[["b","next"]],"expected_sha256":read["sha256"]}),
+            200,
+        )
+        .await;
+    assert_eq!(edited["sha256"], digest(b"aaa\nnext\nc\n"));
+    assert_eq!(
+        s.call("projects/p/write", "write", body.clone(), 200).await,
+        write
+    );
+    fs::hard_link(root.join("sub/file"), root.join("other")).unwrap();
+    s.call("projects/p/write", "hard", body, 400).await;
+    assert_eq!(
+        fs::read_to_string(root.join("other")).unwrap(),
+        "aaa\nnext\nc\n"
+    );
+}
+
+#[tokio::test]
+async fn lease_contention_and_reconciliation() {
+    let s = Server::new("").await;
+    let responses = futures_util::future::join_all((0..100).map(|i| {
+        let body = s.envelope(&format!("take-{i}"), json!({"class":"heavy_build"}));
+        s.post("leases/acquire", body)
+    }))
+    .await;
+    let mut winners = vec![];
+    for res in responses {
+        match res.status().as_u16() {
+            409 => (),
+            200 => {
+                winners.push(serde_json::from_slice::<Value>(&res.bytes().await.unwrap()).unwrap())
+            }
+            other => panic!("unexpected {other}"),
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    let first = &winners[0];
+    let epoch = first["fencing_epoch"].as_i64().unwrap();
+    let token = json!({"lease_id":first["lease_id"],"fencing_epoch":epoch});
+    s.call(
+        "leases/renew",
+        "wrong",
+        json!({"lease_id":first["lease_id"],"fencing_epoch":epoch+1}),
+        409,
+    )
+    .await;
+    s.call("leases/renew", "renew", token.clone(), 200).await;
+    s.call("leases/release", "release", token.clone(), 200)
+        .await;
+    let db = jobs::db(s._state.path()).unwrap();
+    db.execute(
+        "INSERT INTO jobs(id,boot,state) VALUES('prior','prior-boot','running')",
+        [],
+    )
+    .unwrap();
+    let node = Node::load(s._state.path()).await.unwrap();
+    jobs::initialize(&node).unwrap();
+    assert_eq!(s.get("jobs/prior", None).await["state"], "unknown");
+    let next = s.acquire().await;
+    assert!(next["fencing_epoch"].as_i64().unwrap() > epoch);
+    s.call("leases/renew", "stale", token, 409).await;
+    db.execute("UPDATE leases SET expires=0", []).unwrap();
+    s.call("leases/renew", "expired", next, 409).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn durable_job_replay_output_and_resume() {
+    let s = Server::new("").await;
+    let lease = s.acquire().await;
+    let body = json!({"argv":["/usr/bin/head","-c","400000","/dev/zero"],"lease":lease});
+    let handle = s.call("jobs", "launch", body.clone(), 200).await;
+    assert_eq!(handle, s.call("jobs", "launch", body, 200).await);
+    s.call("jobs", "launch", json!({"argv":["id"],"lease":lease}), 409)
+        .await;
+    let path = format!("jobs/{}", handle["job_id"].as_str().unwrap());
+    s.wait(&path, "exited").await;
+    let result = s.get(&format!("{path}/result"), None).await;
+    let events = s.get(&format!("{path}/events"), None).await;
+    assert_eq!(result["exit_code"], 0, "{events}");
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["stdout_sha256"], digest(&vec![0; 400000]));
+    let list = events["events"].as_array().unwrap();
+    let mut offset = 0;
+    for event in list {
+        assert_eq!(event["offset"], offset);
+        let data = STANDARD.decode(event["data"].as_str().unwrap()).unwrap();
+        assert_eq!(event["sha256"], digest(&data));
+        offset += data.len();
+    }
+    assert_eq!(offset, 256 * 1024);
+    let seq = list[0]["seq"].as_u64().unwrap();
+    let resume = s.get(&format!("{path}/events"), Some(seq)).await;
+    assert_eq!(resume["events"], json!(&list[1..]));
+    assert_eq!(
+        resume,
+        s.get(&format!("{path}/events?after_seq={seq}"), None).await
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancel_group_and_hold_expired_capacity() {
+    let line = "trap '' TERM; (trap '' TERM; exec sleep 60) & echo ready >&2; wait";
+    let s = Server::new(line).await;
+    let lease = s.acquire().await;
+    s.call(
+        "projects/p/run",
+        "bad",
+        json!({"lease":lease,"shell":"echo changed"}),
+        400,
+    )
+    .await;
+    let job = s
+        .call(
+            "projects/p/run",
+            "start",
+            json!({"lease":lease,"shell":line}),
+            200,
+        )
+        .await;
+    let path = format!("jobs/{}", job["job_id"].as_str().unwrap());
+    let running = s.wait(&path, "running").await;
+    let pid = running["pid"].as_i64().unwrap() as i32;
+    assert_eq!(running["pgid"], pid);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let e = s.get(&format!("{path}/events"), None).await;
+        if let Some(data) = e["events"][0]["data"].as_str() {
+            assert_eq!(STANDARD.decode(data).unwrap(), b"ready\n");
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "{e}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    s.call("leases/release", "occupied", lease, 409).await;
+    jobs::db(s._state.path())
+        .unwrap()
+        .execute("UPDATE leases SET expires=0", [])
+        .unwrap();
+    s.call(
+        "leases/acquire",
+        "busy",
+        json!({"class":"heavy_build"}),
+        409,
+    )
+    .await;
+    let cancel = format!("{path}/cancel");
+    let mut wrong = s.envelope("wrong", json!({}));
+    wrong["principal"] = json!("different");
+    assert!(!s.post(&cancel, wrong).await.status().is_success());
+    let began = std::time::Instant::now();
+    s.call(&cancel, "cancel", json!({}), 200).await;
+    assert_eq!(s.get(&path, None).await["state"], "cancelled");
+    assert!(began.elapsed() < Duration::from_secs(10));
+    assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    s.call(
+        "leases/acquire",
+        "free",
+        json!({"class":"heavy_build"}),
+        200,
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn detached_supervisor_survives_daemon_restart_and_times_out() {
+    let line = "test -z \"$HOME$SSH_AUTH_SOCK$NODE_TEST_CHILD\" && test ! -e /root && touch started && exec sleep 30";
+    let mut s = Server::new(line).await;
+    let lease = s.acquire().await;
+    let body = json!({"lease":lease,"shell":line,"seconds":2});
+    let handle = s.call("jobs", "submit", body.clone(), 200).await;
+    let path = format!("jobs/{}", handle["job_id"].as_str().unwrap());
+    s.wait(&path, "running").await;
+    s.task.abort();
+    let _ = (&mut s.task).await;
+    let node = Node::load(s._state.path()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    s.base = format!("https://{}/v1", listener.local_addr().unwrap());
+    s.task = tokio::spawn(api::serve(listener, node));
+    assert_eq!(s.call("jobs", "submit", body, 200).await, handle);
+    s.wait(&path, "timed_out").await;
+    assert!(s.project.path().join("started").exists());
+    s.call("leases/release", "release", lease, 200).await;
 }

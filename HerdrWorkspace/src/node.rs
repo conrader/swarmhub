@@ -1,6 +1,9 @@
 //! Independent node entry point. Never initialize workspace state, Core or provider credentials.
 mod api;
 mod auth;
+mod jobs;
+mod leases;
+mod projects;
 mod telemetry;
 #[cfg(test)]
 mod tests;
@@ -100,6 +103,9 @@ fn init(dir: &Path) -> Result<()> {
 
 pub(crate) fn cli() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(2).collect();
+    if args.as_slice() == ["_supervise"] {
+        return jobs::supervise().map_err(|e| e as Box<dyn std::error::Error>);
+    }
     let home = PathBuf::from(env::var_os("HOME").ok_or("node needs HOME")?);
     if !home.is_absolute() {
         return Err("node needs absolute HOME".into());

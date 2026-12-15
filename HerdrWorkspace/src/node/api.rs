@@ -5,7 +5,7 @@ use axum::{
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use serde_json::{Value, json};
@@ -39,6 +39,15 @@ async fn guard(State(conn): State<Connection>, req: Request, next: Next) -> Resp
     let role = node.authorize(conn.addr, &conn.pin).await;
     let response = if role.is_err() {
         error(StatusCode::FORBIDDEN, "identity_denied")
+    } else if !matches!(
+        req.uri().path(),
+        "/v1/hello" | "/v1/health" | "/v1/telemetry"
+    ) {
+        if matches!(role, Ok("coordinator")) {
+            next.run(req).await
+        } else {
+            error(StatusCode::FORBIDDEN, "coordinator_required")
+        }
     } else if req.method() != axum::http::Method::GET {
         error(StatusCode::METHOD_NOT_ALLOWED, "get_only")
     } else if req.uri().query().is_some()
@@ -50,7 +59,6 @@ async fn guard(State(conn): State<Connection>, req: Request, next: Next) -> Resp
     {
         error(StatusCode::BAD_REQUEST, "empty_request_required")
     } else {
-        // Both identities are read-only. Future execution routes must require separate grants.
         next.run(req).await
     };
     let ms = start.elapsed().as_millis();
@@ -68,6 +76,16 @@ fn routes(conn: Connection) -> Router {
         .route("/v1/hello", get(hello))
         .route("/v1/health", get(hello))
         .route("/v1/telemetry", get(telemetry))
+        .route("/v1/projects/{id}/{op}", post(endpoint))
+        .route(
+            "/v1/jobs",
+            post(endpoint).get(|| async { error(StatusCode::NOT_FOUND, "unknown_endpoint") }),
+        )
+        .route("/v1/jobs/{id}", get(endpoint))
+        .route("/v1/jobs/{id}/events", get(endpoint))
+        .route("/v1/jobs/{id}/result", get(endpoint))
+        .route("/v1/jobs/{id}/cancel", post(endpoint))
+        .route("/v1/leases/{op}", post(endpoint))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "unknown_endpoint") })
         .with_state(conn.node.clone())
         .layer(middleware::from_fn_with_state(conn, guard))
@@ -92,6 +110,7 @@ async fn connection(node: Arc<Node>, tcp: tokio::net::TcpStream, addr: SocketAdd
 }
 
 pub(super) async fn serve(listener: TcpListener, node: Node) -> Result<()> {
+    jobs::initialize(&node)?;
     let node = Arc::new(node);
     let slots = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
@@ -108,4 +127,200 @@ pub(super) async fn serve(listener: TcpListener, node: Node) -> Result<()> {
             }
         });
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Envelope {
+    request_id: String,
+    workspace: String,
+    principal: String,
+    pub project_id: String,
+    policy_sha256: String,
+    pub deadline: u64,
+    body_sha256: String,
+    pub payload: Value,
+}
+
+impl Envelope {
+    pub fn owner(&self) -> String {
+        json!([self.workspace, self.principal, self.project_id]).to_string()
+    }
+}
+
+#[derive(Debug)]
+struct Conflict(&'static str);
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Conflict {}
+pub(super) fn conflict(kind: &'static str) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(Conflict(kind))
+}
+
+async fn endpoint(State(node): State<Arc<Node>>, req: Request) -> Response {
+    let path = req.uri().path().to_owned();
+    let get = req.method() == axum::http::Method::GET;
+    if !get && req.method() != axum::http::Method::POST {
+        return error(StatusCode::METHOD_NOT_ALLOWED, "invalid_method");
+    }
+    let cursor = req
+        .uri()
+        .query()
+        .map(|q| q.strip_prefix("after_seq=").unwrap_or("").to_owned())
+        .or_else(|| {
+            req.headers()
+                .get("last-event-id")
+                .map(|v| v.to_str().unwrap_or("").to_owned())
+        });
+    if cursor.is_some() && !path.ends_with("/events") {
+        return error(StatusCode::BAD_REQUEST, "unexpected_cursor");
+    }
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), 1024 * 1024).await else {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "body_limit");
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<Value> {
+        node.current()?;
+        let parts: Vec<_> = path.split('/').skip(2).collect();
+        if get {
+            if !bytes.is_empty() {
+                return Err("unexpected body".into());
+            }
+            let id = *parts.get(1).ok_or("missing job")?;
+            return jobs::lookup(
+                &jobs::db(&node.dir)?,
+                id,
+                parts.get(2).copied(),
+                cursor.unwrap_or_else(|| "0".into()).parse()?,
+            );
+        }
+        let env: Envelope = serde_json::from_slice(&bytes)?;
+        mutate(&node, &parts, env)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(e)) => {
+            if let Some(c) = e.downcast_ref::<Conflict>() {
+                error(StatusCode::CONFLICT, c.0)
+            } else if e.is::<rusqlite::Error>() {
+                error(StatusCode::SERVICE_UNAVAILABLE, "ledger_unavailable")
+            } else {
+                error(StatusCode::BAD_REQUEST, "request_rejected")
+            }
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    }
+}
+
+pub(super) fn mutate(node: &Node, route: &[&str], env: Envelope) -> Result<Value> {
+    use rusqlite::{OptionalExtension, TransactionBehavior, params};
+    if [
+        &env.workspace,
+        &env.principal,
+        &env.project_id,
+        &env.request_id,
+    ]
+    .iter()
+    .any(|id| !auth::valid_id(id) || id.len() > 256)
+        || env.policy_sha256 != node.revision
+        || env.deadline <= now()
+        || !env.payload.is_object()
+        || env.body_sha256 != digest(&serde_json::to_vec(&env.payload)?)
+    {
+        return Err("invalid envelope".into());
+    }
+    let project = node
+        .policy
+        .projects
+        .get(&env.project_id)
+        .ok_or("unknown project")?;
+    let owner = env.owner();
+    let binding = digest(&serde_json::to_vec(&(
+        route,
+        &owner,
+        &env.policy_sha256,
+        &env.body_sha256,
+    ))?);
+    eprintln!(
+        "{}",
+        json!({"node":node.policy.node_id,"actor":env.principal,"workspace":env.workspace,"project":env.project_id,"request":env.request_id,"digest":env.body_sha256})
+    );
+    if let ["projects", id, op] = route {
+        if *id != env.project_id {
+            return Err("project mismatch".into());
+        }
+        if matches!(*op, "check" | "read") {
+            return projects::file(project.root()?, op, env.payload);
+        }
+    }
+    let lock = if matches!(route, ["projects", _, "write" | "edit"]) {
+        Some(project.lock.lock().map_err(|_| "project unavailable")?)
+    } else {
+        None
+    };
+    let mut db = jobs::db(&node.dir)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    node.current()?;
+    if env.deadline <= now() {
+        return Err("expired".into());
+    }
+    if let Some((key, value)) = tx
+        .query_row(
+            "SELECT binding,response FROM requests WHERE id=?",
+            [&env.request_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        if key != binding {
+            return Err(conflict("request_id_reused"));
+        }
+        drop(tx);
+        if let ["jobs", id, "cancel"] = route {
+            jobs::wait_for_stop(&db, id)?;
+        }
+        return Ok(serde_json::from_str(&value)?);
+    }
+    let mut launch = None;
+    let mut cancel = None;
+    let result = match route {
+        ["projects", _, "run"] | ["jobs"] => {
+            let job = jobs::reserve(&tx, node, &env, project)?;
+            let handle = json!({"job_id":job.id});
+            launch = Some(job);
+            handle
+        }
+        ["projects", _, op @ ("write" | "edit")] => {
+            projects::file(project.root()?, op, env.payload)?
+        }
+        ["jobs", id, "cancel"] if env.payload == json!({}) => {
+            if tx.execute(
+                "UPDATE jobs SET cancel=1 WHERE id=? AND owner=?",
+                params![id, owner],
+            )? != 1
+            {
+                return Err("not owner".into());
+            }
+            cancel = Some(*id);
+            json!({"job_id":id,"cancel_requested":true})
+        }
+        ["leases", op] => leases::apply(&tx, node, &env, op)?,
+        _ => return Err("invalid route".into()),
+    };
+    tx.execute(
+        "INSERT INTO requests VALUES(?,?,?)",
+        params![env.request_id, binding, result.to_string()],
+    )?;
+    tx.commit()?;
+    drop(lock);
+    if let Some(job) = launch {
+        jobs::start(&db, job)?;
+    }
+    if let Some(id) = cancel {
+        jobs::wait_for_stop(&db, id)?;
+    }
+    Ok(result)
 }

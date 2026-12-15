@@ -1,0 +1,554 @@
+//! Node-only ledger. Workspace worker manifests and provider credentials never enter this store.
+use super::{
+    api::{Envelope, conflict},
+    auth::Node,
+    projects::Project,
+    *,
+};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    io,
+    os::fd::{AsRawFd, OwnedFd},
+    os::unix::{
+        net::UnixStream,
+        process::{CommandExt, ExitStatusExt},
+    },
+    process::{Child, Command, Stdio},
+    thread,
+    time::Instant,
+};
+
+const CAP: usize = 256 * 1024;
+const POLL: Duration = Duration::from_millis(20);
+const GRACE: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(5)
+};
+
+pub(super) fn token() -> Result<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "random unavailable")?;
+    Ok(digest(&bytes))
+}
+
+fn path(dir: &Path) -> PathBuf {
+    dir.join("jobs/ledger.sqlite3")
+}
+
+pub(super) fn db(dir: &Path) -> Result<Connection> {
+    private(&dir.join("jobs"))?;
+    let path = path(dir);
+    let m = path.symlink_metadata()?;
+    if !m.is_file()
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o077 != 0
+        || m.nlink() != 1
+    {
+        return Err("unsafe ledger".into());
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch("PRAGMA synchronous=FULL;")?;
+    Ok(db)
+}
+
+pub(super) fn initialize(node: &Node) -> Result<()> {
+    let dir = &node.dir;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir.join("jobs"))?;
+    private(&dir.join("jobs"))?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path(dir))?;
+    let mut db = db(dir)?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,binding TEXT,response TEXT);
+        CREATE TABLE IF NOT EXISTS jobs(
+            id TEXT PRIMARY KEY,owner TEXT,boot TEXT,state TEXT,cancel INTEGER DEFAULT 0,
+            supervisor INTEGER, birth TEXT,pid INTEGER,pgid INTEGER,start_time TEXT,
+            exit_code INTEGER,signal INTEGER,stdout TEXT,stderr TEXT,truncated INTEGER DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,job TEXT,
+            stream TEXT,offset INTEGER,ts INTEGER,data BLOB,checksum TEXT);
+        CREATE INDEX IF NOT EXISTS by_job ON events(job,seq);",
+    )?;
+    db.execute_batch(leases::SCHEMA)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE leases SET job=NULL WHERE job IN (SELECT id FROM jobs WHERE boot<>?)",
+        [&node.boot],
+    )?;
+    tx.execute("UPDATE jobs SET state='unknown' WHERE boot<>? AND state IN ('accepted','starting','running')",[&node.boot])?;
+    // Retain same-boot occupancy if a supervisor disappeared without a cleanup receipt.
+    let pending = tx
+        .prepare(
+            "SELECT id,supervisor,birth FROM jobs WHERE state IN ('accepted','starting','running')",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i32>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, pid, birth) in pending {
+        if pid.is_none_or(|p| identity(p).ok().is_none_or(|(b, z)| z || Some(b) != birth)) {
+            tx.execute("UPDATE jobs SET state='unknown' WHERE id=?", [id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Run {
+    argv: Option<Vec<String>>,
+    shell: Option<String>,
+    seconds: Option<u64>,
+    lease: leases::Token,
+}
+#[derive(Serialize, Deserialize)]
+pub(super) struct Launch {
+    pub id: String,
+    dir: PathBuf,
+    boot: String,
+    argv: Vec<String>,
+    deadline: u64,
+    seconds: u64,
+    #[serde(skip)]
+    root: Option<fs::File>,
+}
+
+pub(super) fn reserve(
+    tx: &Connection,
+    node: &Node,
+    env: &Envelope,
+    project: &Project,
+) -> Result<Launch> {
+    if !cfg!(target_os = "linux")
+        || !Path::new("/usr/bin/bwrap").is_file()
+        || (!cfg!(test) && unsafe { libc::geteuid() } == 0)
+    {
+        return Err("isolation unavailable".into());
+    }
+    if node
+        .policy
+        .lease_limits
+        .get(project.class())
+        .copied()
+        .unwrap_or(0)
+        == 0
+    {
+        return Err(conflict("capacity_disabled"));
+    }
+    let run: Run = serde_json::from_value(env.payload.clone())?;
+    let argv = project.command(run.argv, run.shell)?;
+    let id = token()?;
+    let owner = env.owner();
+    if tx.execute("UPDATE leases SET job=? WHERE id=? AND epoch=? AND owner=? AND expires>? AND job IS NULL AND class=?",
+        params![id,run.lease.lease_id,run.lease.fencing_epoch,owner,now(),project.class()])?!=1{
+        return Err(conflict("invalid_lease"))
+    }
+    tx.execute(
+        "INSERT INTO jobs(id,owner,boot,state) VALUES(?,?,?,'accepted')",
+        params![id, owner, node.boot],
+    )?;
+    Ok(Launch {
+        id,
+        dir: node.dir.clone(),
+        boot: node.boot.clone(),
+        argv,
+        deadline: env.deadline,
+        seconds: run.seconds.unwrap_or(120).clamp(1, 600),
+        root: Some(project.root()?),
+    })
+}
+
+// The session leader must match its recorded group and start ticks. A waitable
+// zombie still pins the group until this supervisor reaps it.
+fn identity(pid: i32) -> Result<(String, bool)> {
+    if pid <= 1 {
+        return Err("invalid pid".into());
+    }
+    let stat = fs::read(format!("/proc/{pid}/stat"))?;
+    let end = stat
+        .iter()
+        .rposition(|b| *b == b')')
+        .ok_or("missing comm")?;
+    let fields: Vec<_> = std::str::from_utf8(&stat[end + 1..])?
+        .split_ascii_whitespace()
+        .collect();
+    if fields.len() < 20 || fields[2].parse::<i32>()? != pid {
+        return Err("wrong group".into());
+    }
+    Ok((fields[19].to_owned(), matches!(fields[0], "Z" | "X" | "x")))
+}
+
+pub(super) fn start(db: &Connection, mut launch: Launch) -> Result<()> {
+    let mut command = Command::new(env::current_exe()?);
+    command
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(not(test))]
+    command.args(["node", "_supervise"]);
+    #[cfg(test)]
+    command
+        .args(["--exact", "node::jobs::supervisor_entry", "--nocapture"])
+        .env("NODE_TEST_CHILD", "1");
+    let root = launch.root.take().ok_or("missing root")?;
+    // SAFETY: only async-signal-safe operations in the forked child.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() == -1 || libc::fchdir(root.as_raw_fd()) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let id = launch.id.clone();
+    let state = launch.dir.clone();
+    let result = (|| -> Result<()> {
+        let mut child = command.spawn()?;
+        let pid = child.id() as i32;
+        let mut gate = child.stdin.take().ok_or("missing gate")?;
+        let id_for_reaper = id.clone();
+        thread::spawn(move || {
+            let _ = child.wait();
+            // The supervisor normally commits before exit. A crash leaves
+            // uncertain evidence and must never return the slot to the pool.
+            if let Ok(db) = self::db(&state) {
+                let _ = unknown(&db, &id_for_reaper);
+            }
+        });
+        let birth = identity(pid)?.0;
+        if db.execute(
+            "UPDATE jobs SET state='starting',supervisor=?,birth=? WHERE id=? AND state='accepted'",
+            params![pid, birth, id],
+        )? != 1
+        {
+            return Err("lost reservation".into());
+        }
+        serde_json::to_writer(&mut gate, &launch)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        unknown(db, &id)?;
+    }
+    result
+}
+
+fn unknown(db: &Connection, id: &str) -> Result<()> {
+    db.execute(
+        "UPDATE jobs SET state='unknown' WHERE id=? AND state IN ('accepted','starting','running')",
+        [id],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn supervisor_entry() {
+    if env::var_os("NODE_TEST_CHILD").is_some() {
+        supervise().unwrap()
+    }
+}
+
+pub(super) fn supervise() -> Result<()> {
+    let launch: Launch = serde_json::from_reader(io::stdin().lock().take(1024 * 1024))?;
+    let mut db = db(&launch.dir)?;
+    let pid = std::process::id() as i32;
+    if db.query_row("SELECT count(*) FROM jobs WHERE id=? AND state='starting' AND supervisor=? AND birth=? AND boot=?",
+        params![launch.id,pid,identity(pid)?.0,launch.boot],|r|r.get::<_,i64>(0))?!=1{return Err("unregistered supervisor".into())}
+    let result = run(&mut db, &launch);
+    if result.is_err() {
+        unknown(&db, &launch.id)?;
+    }
+    result
+}
+
+struct Stream {
+    name: &'static str,
+    pipe: UnixStream,
+    offset: usize,
+    hash: Sha256,
+    truncated: bool,
+}
+
+impl Stream {
+    fn new(name: &'static str) -> Result<(Self, Stdio)> {
+        let (pipe, writer) = UnixStream::pair()?;
+        pipe.set_nonblocking(true)?;
+        Ok((
+            Self {
+                name,
+                pipe,
+                offset: 0,
+                hash: Sha256::new(),
+                truncated: false,
+            },
+            OwnedFd::from(writer).into(),
+        ))
+    }
+    fn drain(&mut self, db: &Connection, id: &str, left: &mut usize) -> Result<bool> {
+        let mut buf = [0; 16384];
+        // Commit a bounded burst together rather than syncing every pipe read.
+        let mut batch = None;
+        let mut eof = false;
+        for _ in 0..16 {
+            match self.pipe.read(&mut buf) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    self.hash.update(&buf[..n]);
+                    let keep = n.min(*left);
+                    if (keep > 0 || !self.truncated) && batch.is_none() {
+                        batch = Some(db.unchecked_transaction()?);
+                    }
+                    if keep < n && !self.truncated {
+                        db.execute("UPDATE jobs SET truncated=1 WHERE id=?", [id])?;
+                        self.truncated = true;
+                    }
+                    if keep > 0 {
+                        let bytes = &buf[..keep];
+                        db.execute("INSERT INTO events(job,stream,offset,ts,data,checksum) VALUES(?,?,?,?,?,?)",
+                            params![id,self.name,self.offset,now(),bytes,digest(bytes)])?;
+                        *left -= keep;
+                    }
+                    self.offset += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if let Some(tx) = batch {
+            tx.commit()?;
+        }
+        Ok(eof)
+    }
+}
+
+fn signal(child: &Child, start: &str, boot: &str, sig: i32) -> Result<()> {
+    let pid = child.id() as i32;
+    if identity(pid)?.0 != start || telemetry::boot_id()? != boot {
+        return Err("identity mismatch".into());
+    }
+    // SAFETY: only the sole reaper signals its still-pinned group.
+    if unsafe { libc::kill(-pid, sig) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+fn run(db: &mut Connection, job: &Launch) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0
+            || libc::signal(libc::SIGCHLD, libc::SIG_DFL) == libc::SIG_ERR
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    let (mut out, stdout) = Stream::new("stdout")?;
+    let (mut err, stderr) = Stream::new("stderr")?;
+    // The fixed gate has no user interpolation. EOF before durable registration
+    // must not run even a single instruction of the submitted command.
+    let mut child = Command::new("/bin/sh")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "-c",
+            r#"read -r go && [ "$go" = go ] || exit 125; exec "$@" 3<. </dev/null"#,
+            "gate",
+            "/usr/bin/bwrap",
+            "--unshare-all",
+            "--die-with-parent",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/bin",
+            "/bin",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--bind-fd",
+            "3",
+            "/project",
+            "--chdir",
+            "/project",
+            "--unsetenv",
+            "PWD",
+            "--",
+        ])
+        .args(&job.argv)
+        .stdin(Stdio::piped())
+        .stdout(stdout)
+        .stderr(stderr)
+        .process_group(0)
+        .spawn()?;
+    let pid = child.id() as i32;
+    let start = match identity(pid) {
+        Ok((birth, _)) => birth,
+        Err(e) => {
+            drop(child.stdin.take());
+            child.wait()?;
+            return Err(e);
+        }
+    };
+    let result = monitor(db, job, &mut child, &start, &mut out, &mut err);
+    if result.is_err() {
+        let _ = signal(&child, &start, &job.boot, libc::SIGKILL);
+    }
+    drop(child.stdin.take());
+    let exit = child.wait()?;
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        // Reap adopted descendants, including any that changed group inside the namespace.
+        let reaped = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+        if reaped < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+            break;
+        }
+        if Instant::now() > until {
+            return Err("cleanup uncertain".into());
+        }
+        if reaped == 0 {
+            thread::sleep(POLL)
+        }
+    }
+    if unsafe { libc::kill(-pid, 0) } != -1
+        || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    {
+        return Err("group still alive".into());
+    }
+    let (state, mut left) = result?;
+    while !out.drain(db, &job.id, &mut left)? || !err.drain(db, &job.id, &mut left)? {}
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("UPDATE jobs SET state=?,exit_code=?,signal=?,stdout=?,stderr=?,truncated=? WHERE id=? AND state IN ('starting','running')",
+        params![state,exit.code(),exit.signal(),format!("{:x}",out.hash.finalize()),format!("{:x}",err.hash.finalize()),out.offset+err.offset>CAP,job.id])?;
+    tx.execute("UPDATE leases SET job=NULL WHERE job=?", [&job.id])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn monitor(
+    db: &Connection,
+    job: &Launch,
+    child: &mut Child,
+    start: &str,
+    out: &mut Stream,
+    err: &mut Stream,
+) -> Result<(&'static str, usize)> {
+    let pid = child.id() as i32;
+    let mut gate = child.stdin.take().ok_or("missing gate")?;
+    let mut left = CAP;
+    if db.execute("UPDATE jobs SET state='running',pid=?1,pgid=?1,start_time=?2 WHERE id=?3 AND state='starting' AND cancel=0
+        AND EXISTS(SELECT 1 FROM leases WHERE job=?3 AND expires>?4)",params![pid,start,job.id,now()])?!=1{
+        drop(gate);
+        return Ok(("cancelled",left))
+    }
+    if job.deadline <= now() {
+        return Ok(("timed_out", left));
+    }
+    gate.write_all(b"go\n")?;
+    drop(gate);
+    let began = Instant::now();
+    loop {
+        out.drain(db, &job.id, &mut left)?;
+        err.drain(db, &job.id, &mut left)?;
+        if identity(pid)?.1 {
+            return Ok(("exited", left));
+        }
+        let cancel: bool = db.query_row("SELECT cancel FROM jobs WHERE id=?", [&job.id], |r| {
+            r.get(0)
+        })?;
+        if cancel || began.elapsed() >= Duration::from_secs(job.seconds) || now() >= job.deadline {
+            signal(child, start, &job.boot, libc::SIGTERM)?;
+            let until = Instant::now() + GRACE;
+            while Instant::now() < until {
+                let ended =
+                    out.drain(db, &job.id, &mut left)? && err.drain(db, &job.id, &mut left)?;
+                if ended && identity(pid)?.1 {
+                    break;
+                }
+                thread::sleep(POLL)
+            }
+            signal(child, start, &job.boot, libc::SIGKILL)?;
+            return Ok((if cancel { "cancelled" } else { "timed_out" }, left));
+        }
+        thread::sleep(POLL)
+    }
+}
+
+pub(super) fn wait_for_stop(db: &Connection, id: &str) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(9);
+    while Instant::now() < until {
+        let state: String =
+            db.query_row("SELECT state FROM jobs WHERE id=?", [id], |r| r.get(0))?;
+        match state.as_str() {
+            "unknown" => return Err(conflict("cleanup_uncertain")),
+            "accepted" | "starting" | "running" => thread::sleep(POLL),
+            _ => return Ok(()),
+        }
+    }
+    Err(conflict("cleanup_pending"))
+}
+
+pub(super) fn lookup(db: &Connection, id: &str, op: Option<&str>, after: u64) -> Result<Value> {
+    let tx = db.unchecked_transaction()?;
+    let mut value=tx.query_row("SELECT state,boot,pid,pgid,start_time,exit_code,signal,stdout,stderr,truncated,
+        (SELECT min(seq) FROM events WHERE job=?1),(SELECT max(seq) FROM events WHERE job=?1) FROM jobs WHERE id=?1",[id],|r|{
+        let num=|n:usize|r.get::<_,Option<i64>>(n);
+        let text=|n:usize|r.get::<_,Option<String>>(n);
+        Ok(json!({"job_id":id,"state":text(0)?,"boot_id":text(1)?,"pid":num(2)?,"pgid":num(3)?,"start_time":text(4)?,
+            "exit_code":num(5)?,"signal":num(6)?,"stdout_sha256":text(7)?,"stderr_sha256":text(8)?,"truncated":r.get::<_,bool>(9)?,
+            "first_seq":num(10)?,"last_seq":num(11)?,"max_bytes":CAP}))
+    })?;
+    if op == Some("result")
+        && matches!(
+            value["state"].as_str(),
+            Some("accepted" | "starting" | "running")
+        )
+    {
+        return Err(conflict("not_terminal"));
+    }
+    if op == Some("events") {
+        let events=tx.prepare("SELECT seq,stream,offset,ts,data,checksum FROM events WHERE job=? AND seq>? ORDER BY seq LIMIT 128")?
+            .query_map(params![id,after],|r|Ok(json!({"seq":r.get::<_,i64>(0)?,"stream":r.get::<_,String>(1)?,
+                "offset":r.get::<_,i64>(2)?,"timestamp":r.get::<_,i64>(3)?,"data":STANDARD.encode(r.get::<_,Vec<u8>>(4)?),
+                "sha256":r.get::<_,String>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        value["events"] = Value::Array(events);
+    }
+    Ok(value)
+}

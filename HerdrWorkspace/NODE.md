@@ -1,4 +1,4 @@
-# Read-only node (P2.1)
+# Herdr node (P2.1 and P2.2)
 
 This is the same signed release artifact as the workspace for each architecture.
 Infra should install an independent regular copy at
@@ -57,10 +57,10 @@ Remote callers also require a matching Tailscale whois result.
 
 ## Protocol
 
-TLS 1.3 with mandatory client certificates, HTTP/1.1, empty GET requests
-without query strings. Connections last at most 60 seconds. Both principals
-can read only `/v1/hello`, `/v1/health` and `/v1/telemetry`. Readiness covers
-the node, not workspace health or job admission. Execution capacity is zero.
+TLS 1.3 with mandatory client certificates and HTTP/1.1. Connections last
+at most 60 seconds. Both principals can send empty GETs without queries to `/v1/hello`, `/v1/health` and `/v1/telemetry`. Readiness covers
+the node, not workspace health or job admission. RSI has no other access.
+The schema-1 telemetry capacity field remains zero. Use leases for admission.
 A missing measurement is null. Request counters reset on process start.
 
 Telemetry has a sample and a base64 Ed25519 signature over the exact compact
@@ -69,6 +69,80 @@ using the enrolled key, check identity and policy digest, persist a per-node
 sequence high-water mark, reject repeats and future timestamps and mark
 samples stale at 90 seconds using sampled_at. Do not rely on age_seconds
 at receipt. Keep local measurements until comparison and soak gates pass.
+
+## Coordinator operations (P2.2)
+
+Hello advertises `projects_v1`, `jobs_v1` and `leases_v1`. Existing policies
+grant no projects or slots. Add these optional top-level fields to enroll
+an isolated project and one slot on a suitable host.
+
+```json
+{
+  "projects": {"42": {"root": "/srv/build/shop", "lease_class": "heavy_build"}},
+  "lease_limits": {"heavy_build": 1}
+}
+```
+
+All POSTs take up to 1 MiB of UTF-8 JSON. For example, to check project 42,
+POST to `/v1/projects/42/check` with a fresh ID, future Unix deadline and
+the current hello policy digest. Hash the compact, sorted-key JSON payload
+with SHA-256 (lowercase hex). The pinned coordinator asserts workspace,
+principal and project ID. It must enforce agent grants and command review.
+
+```json
+{
+  "request_id": "unique-id", "workspace": "team", "principal": "agent",
+  "project_id": "42", "policy_sha256": "from-hello", "deadline": 0,
+  "body_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+  "payload": {}
+}
+```
+
+Retry mutations with the same ID, route, owner, revision and payload for
+the stored receipt. Changed bindings return 409. Use fresh IDs for renewals.
+
+- Under `/v1/projects/{id}/`, `check` verifies the canonical pinned directory.
+  `read` takes relative `path`, optional one-based `offset` and `limit`
+  (2,000 lines, 100 KiB per response, 8 MiB input). It returns text, first,
+  last, lines and whole-file sha256. `write` takes path and text. `edit`
+  takes path and 1–32 ordered `edits` pairs of old and new strings, each
+  matching exactly once. Both accept `expected_sha256` and atomically
+  replace up to 128 KiB of UTF-8 text, returning bytes and sha256.
+- POST `/v1/leases/acquire` with `{"class":"heavy_build","slots":1}`.
+  Keep the returned lease_id and fencing_epoch. Send both fields to
+  `/v1/leases/renew` every 20 seconds and `/v1/leases/release` after use.
+  TTL is 60 seconds. Full, stale or occupied requests return 409. An
+  expired lease stays charged while a supervisor holds it.
+- POST `/v1/jobs` or `/v1/projects/{id}/run` with
+  `{"argv":["make","test"],"lease":{"lease_id":"…","fencing_epoch":1}}`.
+  Each job requires a matching lease (default class heavy_build).
+  Optional `seconds` defaults to 120, capped at 600 and the deadline.
+  To enable a specific `shell` string in place of argv, pin its exact
+  UTF-8 SHA-256 as `reviewed_shell_sha256` on the project. Arbitrary argv
+  still allows arbitrary code inside the sandbox.
+- Use the returned job_id for GET `/v1/jobs/{id}`, `/result` (terminal
+  only) and `/events`. Events return up to 128 records after the exclusive
+  global seq in Last-Event-ID or `?after_seq=N`. Each includes stream,
+  byte offset, Unix timestamp, base64 data and chunk sha256. The first
+  256 KiB combined are retained with first_seq, last_seq and truncated.
+  Terminal stream digests cover all bytes. POST `/cancel` with an empty
+  payload and the same owner. The supervisor checks process identity,
+  sends TERM, allows up to five seconds, kills survivors and verifies exit.
+
+Use dedicated, single-writer roots with no nested mounts, external hard
+links, credentials or service sockets. The daemon walks descriptors without
+following symlinks, rejects special files and cross-device paths, and
+refuses hard-linked mutation targets. Run under a dedicated non-root Linux
+account with working user namespaces and `/usr/bin/bwrap`. Only the project
+is mounted writable from the host. System tools and libraries are read-only.
+The workload gets private PID and network namespaces and a clean environment.
+Execution fails closed on unsupported hosts, including macOS. Configure
+service supervision to preserve detached supervisors across daemon restarts.
+Protect the private `jobs/ledger.sqlite3` and its sidecars under node state.
+They contain output, receipts and the persistent fencing counter. Never
+reset or roll them back. Prior-boot unfinished jobs become `unknown` and
+are never relaunched. Inspect uncertain same-boot cleanup before restoring
+capacity.
 
 ## Offline update
 

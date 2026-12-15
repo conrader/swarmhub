@@ -23,6 +23,10 @@ pub(super) struct Policy {
     pub node_id: String,
     pub server_sha256: String,
     pub expires_at: u64,
+    #[serde(default)]
+    pub projects: std::collections::BTreeMap<String, projects::Project>,
+    #[serde(default)]
+    pub lease_limits: std::collections::BTreeMap<String, u32>,
     coordinator: Peer,
     rsi: Option<Peer>,
 }
@@ -47,7 +51,7 @@ pub(super) fn tailnet(ip: IpAddr) -> bool {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
@@ -152,8 +156,14 @@ impl Node {
         super::telemetry::last_sequence(dir)?;
         let files_digest = snapshot(dir)?;
         let bytes = read(&dir.join("policy.json"))?;
-        let policy: Policy = serde_json::from_slice(&bytes)?;
+        let mut policy: Policy = serde_json::from_slice(&bytes)?;
         policy.validate()?;
+        for (id, project) in &mut policy.projects {
+            if !valid_id(id) || id.contains('/') {
+                return Err("invalid project id".into());
+            }
+            project.pin(dir)?;
+        }
         let mut roots = RootCertStore::empty();
         for cert in CertificateDer::pem_slice_iter(&read(&dir.join("ca.pem"))?) {
             roots.add(cert?)?;

@@ -146,7 +146,7 @@ impl Node {
     pub fn hello(&self) -> Value {
         json!({"node_id":self.policy.node_id,"boot_id":self.boot,"platform":crate::update::target(),
             "release":crate::update::VERSION,"protocol_min":1,"protocol_max":1,"policy_sha256":self.revision,
-            "capabilities":["hello","health","telemetry"],"ready":true})
+            "capabilities":["hello","health","telemetry","projects_v1","jobs_v1","leases_v1"],"ready":true})
     }
     pub async fn sample(self: &std::sync::Arc<Self>) -> Result<Value> {
         let node = self.clone();
