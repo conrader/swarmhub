@@ -589,11 +589,25 @@ impl BridgeManager {
     ) {
         let mut attempt: usize = 0;
         loop {
-            let prepared = self.factory.prepare(&self.state_dir).await;
-            self.cached_availability
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+            if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                return;
+            }
+            // Dropping the handle detaches preparation. Another account may be
+            // waiting on the same OnceCell initializer while this one stops.
+            let manager = Arc::clone(&self);
+            let preparation = tokio::spawn(async move {
+                let result = manager.factory.prepare(&manager.state_dir).await;
+                manager.cached_availability
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                result
+            });
+            let prepared = tokio::select! {
+                biased;
+                _ = &mut stop_rx => return,
+                result = preparation => result.unwrap_or_else(|e| Err(format!("Setup task failed ({e})."))),
+            };
             let spawned = {
                 let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
                 if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
@@ -1437,6 +1451,71 @@ pub(crate) fn random_hex_id() -> String {
 #[cfg(test)]
 pub(crate) mod mock {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_before_or_during_setup_exits_without_cancelling_install() {
+        #[derive(Default)]
+        struct PendingSetup {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            finished: tokio::sync::Notify,
+        }
+        impl TransportFactory for PendingSetup {
+            fn availability(&self, _: &Path) -> BridgeAvailability {
+                unreachable!()
+            }
+
+            fn prepare<'a>(
+                &'a self,
+                _: &'a Path,
+            ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+                Box::pin(async {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    self.finished.notify_one();
+                    Ok(())
+                })
+            }
+
+            fn spawn(&self, _: &Path, _: &str, _: &Path) -> Result<WorkerSession, SpawnError> {
+                panic!("stopped account spawned a worker")
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let history = History::open_at(&root.path().join("workspace")).unwrap();
+        let setup = Arc::new(PendingSetup::default());
+        let bridge = BridgeManager::with_factory(history, setup.clone());
+        let (stop, rx) = oneshot::channel();
+        assert!(stop.send(SupervisorStop::Stop).is_ok());
+        let limit = Duration::from_secs(2);
+        tokio::time::timeout(
+            limit,
+            bridge
+                .clone()
+                .supervise_account("early".into(), root.path().into(), rx),
+        )
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert!(futures_util::FutureExt::now_or_never(setup.started.notified()).is_none());
+
+        let (stop, rx) = oneshot::channel();
+        let supervisor =
+            tokio::spawn(bridge.supervise_account("pending".into(), root.path().into(), rx));
+        tokio::time::timeout(limit, setup.started.notified())
+            .await
+            .unwrap();
+        assert!(stop.send(SupervisorStop::Stop).is_ok());
+        tokio::time::timeout(limit, supervisor)
+            .await
+            .unwrap()
+            .unwrap();
+        setup.release.notify_one();
+        tokio::time::timeout(limit, setup.finished.notified())
+            .await
+            .unwrap();
+    }
 
     /// Deterministic in-process mock transport for unit tests (zero Node subprocess or network).
     pub(crate) struct MockTransportFactory {
