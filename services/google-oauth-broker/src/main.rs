@@ -144,28 +144,35 @@ fn loopback(raw: &str) -> Result<Url, Status> {
     Url::parse(raw).map_err(|_| BAD)
 }
 
-fn allowed(scope: &str) -> bool {
+// Each supported scope set identifies exactly one service, including on
+// the shared loopback route where the path cannot identify the connector.
+fn approved_service(scope: &str) -> Result<&'static str, Status> {
+    if scope.len() > 512 {
+        return Err(BAD);
+    }
     let mut names = Vec::new();
     for s in scope.split_ascii_whitespace() {
-        let Some(name) = s.strip_prefix("https://www.googleapis.com/auth/") else {
-            return false;
-        };
-        names.push(name);
+        names.push(
+            s.strip_prefix("https://www.googleapis.com/auth/")
+                .ok_or(BAD)?,
+        );
     }
     names.sort_unstable();
-    matches!(
-        names.as_slice(),
-        ["gmail.readonly", "userinfo.email"]
-            | [
-                "drive" | "drive.readonly" | "calendar.readonly",
-                "userinfo.email"
-            ]
-            | ["calendar.events", "calendar.readonly", "userinfo.email"]
-    )
+    match names.as_slice() {
+        ["gmail.readonly", "userinfo.email"] => Ok("gmail"),
+        ["drive" | "drive.readonly", "userinfo.email"] => Ok("gdrive"),
+        ["calendar.readonly", "userinfo.email"]
+        | ["calendar.events", "calendar.readonly", "userinfo.email"] => Ok("gcal"),
+        _ => Err(BAD),
+    }
 }
 
 #[derive(Deserialize, Serialize)]
 struct Claims {
+    service: String,
+    scopes: String,
+    // Only the callback can turn signed state into a signed code ticket.
+    code: Option<String>,
     client_state: String,
     redirect_uri: String,
     exp: u64,
@@ -184,14 +191,14 @@ fn sign(key: &hmac::Key, claims: &Claims) -> String {
     )
 }
 fn verify(key: &hmac::Key, token: &str, time: u64) -> Result<Claims, Status> {
-    if token.len() > 2048 {
+    if token.len() > 15000 {
         return Err(BAD);
     }
     let (payload, sig) = token.split_once('.').ok_or(BAD)?;
     hmac::verify(key, payload.as_bytes(), &B64.decode(sig).map_err(|_| BAD)?).map_err(|_| BAD)?;
     let claims: Claims =
         serde_json::from_slice(&B64.decode(payload).map_err(|_| BAD)?).map_err(|_| BAD)?;
-    if claims.exp <= time {
+    if claims.exp <= time || approved_service(&claims.scopes)? != claims.service {
         return Err(BAD);
     }
     Ok(claims)
@@ -199,6 +206,7 @@ fn verify(key: &hmac::Key, token: &str, time: u64) -> Result<Claims, Status> {
 
 #[derive(Deserialize)]
 struct Start {
+    service: Option<String>,
     redirect_uri: String,
     state: String,
     scope: String,
@@ -215,7 +223,11 @@ fn unreserved(s: &str) -> bool {
 
 async fn start(State(app): State<App>, Query(q): Query<Start>) -> Result<Response, Status> {
     loopback(&q.redirect_uri)?;
-    if !allowed(&q.scope)
+    let service = approved_service(&q.scope)?;
+    if q.service.as_deref().is_some_and(|s| s != service)
+        || !(q.redirect_uri.ends_with("/google/oauth/callback")
+            || q.redirect_uri
+                .ends_with(&format!("/{service}/oauth/callback")))
         || !(16..=256).contains(&q.state.len())
         || !unreserved(&q.state)
         || q.code_challenge_method != "S256"
@@ -226,6 +238,9 @@ async fn start(State(app): State<App>, Query(q): Query<Start>) -> Result<Respons
     let state = sign(
         &app.key,
         &Claims {
+            service: service.into(),
+            scopes: q.scope.clone(),
+            code: None,
             client_state: q.state,
             redirect_uri: q.redirect_uri,
             exp: now() + 600,
@@ -253,10 +268,17 @@ struct Callback {
     error: Option<String>,
 }
 async fn callback(State(app): State<App>, Query(q): Query<Callback>) -> Result<Response, Status> {
-    let claims = verify(&app.key, &q.state, now())?;
+    let mut claims = verify(&app.key, &q.state, now())?;
+    if claims.code.is_some() {
+        return Err(BAD);
+    }
     let mut url = loopback(&claims.redirect_uri)?;
     let (name, value) = match (q.code, q.error) {
-        (Some(c), None) if valid(&c) => ("code", c),
+        (Some(c), None) if valid(&c) => {
+            claims.code = Some(c);
+            claims.exp = now() + 120;
+            ("code", sign(&app.key, &claims))
+        }
         (None, Some(e)) if valid(&e) && unreserved(&e) => ("error", e),
         _ => return Err(BAD),
     };
@@ -284,27 +306,31 @@ async fn token(
         ("client_id", app.id.as_str()),
         ("client_secret", &app.secret),
     ];
-    match &grant {
+    let ticket;
+    let bounds = match &grant {
         Grant::AuthorizationCode {
             code,
             code_verifier,
-        } if valid(code)
-            && (43..=128).contains(&code_verifier.len())
-            && unreserved(code_verifier) =>
-        {
+        } if (43..=128).contains(&code_verifier.len()) && unreserved(code_verifier) => {
+            ticket = verify(&app.key, code, now())?;
+            let google_code = ticket.code.as_deref().filter(|c| valid(c)).ok_or(BAD)?;
             form.extend([
                 ("grant_type", "authorization_code"),
                 ("redirect_uri", &app.callback),
-                ("code", code),
+                ("code", google_code),
                 ("code_verifier", code_verifier),
             ]);
+            Some(&ticket)
         }
-        Grant::RefreshToken { refresh_token } if valid(refresh_token) => form.extend([
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-        ]),
+        Grant::RefreshToken { refresh_token } if valid(refresh_token) => {
+            form.extend([
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+            ]);
+            None
+        }
         _ => return Err(BAD),
-    }
+    };
     let mut res = app
         .http
         .post(&app.token_url)
@@ -320,8 +346,28 @@ async fn token(
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|_| Status::BAD_GATEWAY)?;
-    Ok((status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+    let response: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| Status::BAD_GATEWAY)?;
+    if let Some(value) = response.get("scope") {
+        let scope = value.as_str().ok_or(BAD)?;
+        let service = approved_service(scope)?;
+        if let Some(approved) = bounds {
+            let within_request = scope
+                .split_ascii_whitespace()
+                .all(|s| approved.scopes.split_ascii_whitespace().any(|a| a == s));
+            if service != approved.service || !within_request {
+                return Err(BAD);
+            }
+        }
+    } else if bounds.is_some()
+        && (status.is_success()
+            || response.get("access_token").is_some()
+            || response.get("refresh_token").is_some())
+    {
+        // Only refresh responses may omit unchanged scopes when issuing tokens.
+        return Err(BAD);
+    }
+    Ok((status, Json(response)).into_response())
 }
 
 #[cfg(test)]

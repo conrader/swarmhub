@@ -270,8 +270,81 @@ pub(crate) mod fixture {
         (q["state"].to_string(), q["code_challenge"].to_string())
     }
 
+    // Run credential discovery in a clean child process. Mutating the parent
+    // environment would race parallel tests and could expose real credentials.
+    fn isolated() -> bool {
+        const CHILD: &str = "SWARMHUB_BROKER_FIXTURE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env(CHILD, "1")
+            .env(
+                "SWARMHUB_GCAL_REDIRECT_URI",
+                "https://custom.example/callback",
+            )
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[tokio::test]
+    async fn gcal_broker_listing_matches_authorization_despite_redirect_override() {
+        if !isolated() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let mut w = crate::steer_turn_tests::test_workspace(temp.path().join("core.sock"), history);
+        w.vault = Some(Vault::fixture());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        w.port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{}", w.port);
+        let token = w.token.clone();
+        let app = crate::workspace_router(w);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = Client::new();
+        let expected = format!("{base}/api/integrations/google/oauth/callback");
+        for path in ["/api/integrations/gcal/accounts", gcal_oauth::START_PATH] {
+            let response = http
+                .get(format!("{base}{path}"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            assert_eq!(body["redirect_uri"], expected);
+            if path == gcal_oauth::START_PATH {
+                let url = Url::parse(body["url"].as_str().unwrap()).unwrap();
+                assert!(
+                    url.query_pairs()
+                        .any(|(k, v)| k == "redirect_uri" && v == expected)
+                );
+            } else {
+                assert_eq!(body["oauth_mode"], "broker");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn custom_vault_precedes_broker_and_disabled_fallback() {
+        if !isolated() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let history = History::open_at(&temp.path().join("workspace")).unwrap();
         let vault = Vault::fixture();
@@ -304,6 +377,9 @@ pub(crate) mod fixture {
 
     #[tokio::test]
     async fn gmail_broker_exchange_and_refresh() {
+        if !isolated() {
+            return;
+        }
         let base = mock(gmail_oauth::scope_string(false)).await;
         TEST_ORIGIN
             .scope(Some(base.clone()), async {

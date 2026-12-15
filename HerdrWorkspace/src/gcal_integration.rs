@@ -448,7 +448,7 @@ async fn list_accounts_route(State(w): State<Workspace>) -> Result<Json<Accounts
         oauth_mode: crate::google_oauth_broker::mode(creds.as_ref()),
         oauth_source: creds.as_ref().map(|c| c.source()),
         vault_configured: w.vault.is_some(),
-        redirect_uri: gcal_oauth::redirect_uri(w.port),
+        redirect_uri: gcal_oauth::redirect_uri(w.port, creds.as_ref()),
         bots,
         accounts,
     }))

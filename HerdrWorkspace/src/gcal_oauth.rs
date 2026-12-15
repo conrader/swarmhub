@@ -195,7 +195,10 @@ pub(crate) fn vault_token_key(account_id: &str) -> String {
     format!("gcal token {account_id}")
 }
 
-pub(crate) fn redirect_uri(port: u16) -> String {
+pub(crate) fn redirect_uri(port: u16, creds: Option<&ClientCredentials>) -> String {
+    if matches!(creds, Some(ClientCredentials::Broker(_))) {
+        return crate::gdrive_oauth::redirect_uri_for_port(port);
+    }
     if let Ok(raw) = env::var(GCAL_REDIRECT_ENV) {
         let trimmed = raw.trim();
         if let Ok(parsed) = Url::parse(trimmed)
@@ -415,7 +418,7 @@ async fn start_oauth(
     ))?;
     let label = sanitize_label(query.label.as_deref())?;
     let write = parse_write_flag(query.write.as_deref())?;
-    let redirect = if creds.origin().is_some() { crate::gdrive_oauth::redirect_uri_for_port(w.port) } else { redirect_uri(w.port) };
+    let redirect = redirect_uri(w.port, Some(&creds));
     let endpoints = OAuthEndpoints::default();
     let url = PENDING.begin(
         &creds,
