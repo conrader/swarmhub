@@ -7,6 +7,7 @@ pub(super) struct Request {
     pub(super) created_at_ms: i64,
     template: Option<String>,
     model: Option<String>,
+    // Snapshot even for independent pins so a later switch invalidates this request.
     fallback: Option<bots::quota_fallback::Target>,
 }
 
@@ -55,13 +56,16 @@ impl Request {
         if let Some(req) = &mut request
             && let Some(record) = bots::quota_fallback::active(&db, &req.owner)
             && record.preference == Some(bots::quota_fallback::Preference::Continue)
-            && req.template.as_ref().is_none_or(|t| t == &record.from.template)
-            && req.model.as_ref().is_none_or(|m| m == &record.from.model
-                || (m == "@provider-default" && record.from.model.is_empty()))
             && let Some(target) = record.to
         {
-            req.template = Some(target.template.clone());
-            req.model = (!target.model.is_empty()).then(|| target.model.clone());
+            if req.template.as_ref().is_none_or(|t| t == &record.from.template)
+                && req.model.as_ref().is_none_or(|m| m == &record.from.model
+                    || (m == "@provider-default" && record.from.model.is_empty()))
+            {
+                req.template = Some(target.template.clone());
+                // An empty fallback model clears the primary override on a fresh launch.
+                req.model = Some(target.model.clone());
+            }
             req.fallback = Some(target);
         }
         Ok(request)
@@ -107,7 +111,7 @@ impl Request {
         {
             return Ok(false);
         }
-        let Some(model) = self.model.as_deref() else {
+        let Some(model) = self.model.as_deref().filter(|m| !m.is_empty()) else {
             return Ok(true);
         };
         let db = w
@@ -198,7 +202,7 @@ impl Request {
                 let target = super::bot_template(&bot, &templates, &catalog)
                     .ok_or_else(|| hold("Waiting for the selected template."))?;
                 if self.model.as_deref().is_some_and(|m| {
-                    m != "@provider-default"
+                    !m.is_empty() && m != "@provider-default"
                         && !catalog.model_target(target).is_some_and(|t| t.accepts(m))
                 }) {
                     return Err(hold("Waiting for the selected model."));

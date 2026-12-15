@@ -308,7 +308,7 @@ pub(crate) struct Fallback {
     /// The person was told the bot can't work.
     #[serde(default)]
     pub(crate) stop_noticed: bool,
-    /// One journal reply for the whole primary outage, including subsequent switches.
+    /// Journal reply for the current fallback target.
     #[serde(default)]
     pub(super) card_reply: Option<i64>,
     #[serde(default)]
@@ -614,6 +614,11 @@ fn decide(
         store(ctx.db, &bot.id, &next)?;
         return Ok((decision, true));
     };
+    if next.to.as_ref() != Some(&target) {
+        withdraw_card(ctx, bot, &next, "The fallback changed.")?;
+        next.card_reply = None;
+        next.preference = None;
+    }
     next.to = Some(target.clone());
     next.switched_ms = now;
     next.carry = true;
@@ -655,7 +660,7 @@ fn post_card(
     let fallback = account_label(ctx.db, quota_scope(&target.template).unwrap_or(&target.template))?;
     let reset = notes::clock(record.until_ms, ctx.zone);
     let text = format!(
-        "Switched to {fallback}.\n\n```choices\n{primary} is out of quota until {reset}. Keep working?\n- {CONTINUE}\n- {WAIT}\nrecommended: {CONTINUE}\n```"
+        "Switched to {fallback}.\n\n```choices\n{primary} is out of quota until {reset}. Keep working on {fallback}?\n- {CONTINUE}\n- {WAIT}\nrecommended: {CONTINUE}\n```"
     );
     let reply: Option<i64> = ctx.db.query_row(
         "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,detail,at_ms)
@@ -1223,7 +1228,12 @@ mod tests {
             let key = testing::session(&f.history, "Gem", "t9");
             assert_eq!(f.quota_with(NOW + SWITCH_GAP_MS, &spare, &key),
                 Decision::Switched(Target { template: "swarmhub-claude".into(), model: "haiku".into() }));
-            assert_eq!(f.cards().len(), 1, "same outage");
+            let cards = f.cards();
+            assert_eq!(cards.len(), 2);
+            let old = cards.iter().find(|c| c["state"] == "withdrawn").unwrap();
+            assert!(old["question"].as_str().unwrap().contains("Work 333333333333"));
+            let current = cards.iter().find(|c| c["state"] == "open").unwrap();
+            assert!(current["question"].as_str().unwrap().contains("Keep working on Claude?"));
             assert_eq!(f.bot().template, primary);
         }
     }
@@ -1279,6 +1289,56 @@ mod tests {
         assert_eq!(f.cards()[0]["state"], "withdrawn");
         assert_eq!(f.back(reset+1), [bot.id]);
         assert_eq!(f.cards()[0]["state"], "withdrawn");
+    }
+
+    #[test]
+    fn changing_fallback_replaces_the_card_and_rejects_the_old_choice() {
+        let mut f = Fixture::new();
+        f.set.fallback_models.push(FallbackModel { template: "swarmhub-claude".into(), model: "sonnet".into() });
+        let bot = f.bot();
+        f.quota(NOW, &bot.template);
+        let first = &f.cards()[0];
+        let old = first["journal"].as_i64().unwrap();
+        let question = first["question"].as_str().unwrap();
+        assert!(question.contains("Codex"));
+
+        let launch = testing::session(&f.history, "Gem", "t8");
+        let at = NOW + SWITCH_GAP_MS;
+        f.quota_with(at, "swarmhub-codex", &launch);
+        let cards = f.cards();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards.iter().find(|c| c["journal"] == old).unwrap()["state"], "withdrawn");
+        let second = cards.iter().find(|c| c["state"] == "open").unwrap();
+        assert!(second["question"].as_str().unwrap().contains("Claude"));
+        let db = f.db();
+        assert!(!answer(&db, at, &bot.id, CONTINUE, Some(old)).unwrap());
+        let stale = format!("In reply to “Gem: {question}”\n{CONTINUE}");
+        assert!(!answer(&db, at, &bot.id, &stale, None).unwrap());
+        assert!(answer(&db, at, &bot.id, CONTINUE, second["journal"].as_i64()).unwrap());
+    }
+
+    #[test]
+    fn legacy_quota_scan_ignores_other_reply_targets_and_attachments() {
+        let f = Fixture::new();
+        let bot = f.bot();
+        f.reply("Another reply");
+        let db = f.db();
+        let other: i64 = db.query_row("SELECT id FROM journal WHERE kind='reply'", [], |r| r.get(0)).unwrap();
+        f.quota(NOW, &bot.template);
+        let question = f.cards()[0]["question"].as_str().unwrap().to_owned();
+        let text = format!("In reply to “Gem: {question}”\n{WAIT}");
+        for reply in [Some(other), None] {
+            db.execute("INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,in_reply_to)
+                SELECT core_id,address,created_ms,agent,'task','sent',?2,?3,?4 FROM journal WHERE launch_key=?1",
+                params![f.key, text, NOW+1, reply]).unwrap();
+            if reply.is_none() {
+                db.execute("INSERT INTO direct_task_files(task_id,name,data) VALUES(?1,'note.txt',X'41')",
+                    [db.last_insert_rowid()]).unwrap();
+            }
+        }
+        assert_eq!(f.at(NOW+2, super::super::card_life::evaluate), 0);
+        assert_eq!(f.cards()[0]["state"], "open");
+        assert_eq!(active(&db, &bot.id).unwrap().preference, None);
     }
 
     #[test]

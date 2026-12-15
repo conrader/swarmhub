@@ -575,7 +575,8 @@ pub(crate) fn evaluate(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             && super::quota_fallback::active(ctx.db, &bot_id).is_some_and(|r| r.card_reply == Some(reply))
             && let Some(bot) = super::one(ctx.db, &bot_id)?
         {
-            // Older clients may start a fresh session with the quoted answer as its first task.
+            // Only legacy text quotes need scanning. Structured replies were checked at
+            // admission against their exact reply ID and must never fall back to text matching.
             let mut tasks = ctx.db.prepare_cached(CARD_TASKS)?;
             let mut rows = tasks.query(params![bot.agent_name, reply])?;
             while let Some(row) = rows.next()? {
@@ -604,6 +605,7 @@ pub(crate) fn evaluate(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
 // the launch task when it is a member of its own session.
 const CARD_TASKS: &str =
     "SELECT t.id,t.text,t.state='sent' AND t.detail IS NOT 'quota_choice' AND t.task_origin IS NOT 'system'
+            AND t.in_reply_to IS NULL AND NOT EXISTS(SELECT 1 FROM direct_task_files f WHERE f.task_id=t.id)
      FROM journal t
      WHERE t.id IN (
        SELECT id FROM journal WHERE launch_key IS NOT NULL AND agent=?1 AND id>?2
