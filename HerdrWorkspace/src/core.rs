@@ -1620,7 +1620,9 @@ pub(crate) fn is_background_task_banner(line: &str) -> bool {
 const CODEX_EMPTY_PROMPT: &str = "› Ask Codex to do anything";
 
 fn codex_composer_ready(screen: &str) -> bool {
-    screen.lines().map(str::trim).filter(|line| line.starts_with('›')).eq([CODEX_EMPTY_PROMPT])
+    // The composer can appear alone during startup. Once other text is visible,
+    // require the same untouched welcome as a retry so a dialog cannot share it.
+    screen.trim() == CODEX_EMPTY_PROMPT || codex_welcome(screen)
 }
 
 fn codex_welcome(screen: &str) -> bool {
@@ -2110,6 +2112,32 @@ mod tests {
   GPT-6.3-Astra default · /Users/example/.local/state/swarmhub-herdr/reviews/review-
   1234
   ← for agents · ? for shortcuts                 ⚠ 1 warning · f2 to view";
+
+    #[test]
+    fn initial_review_accepts_a_bare_composer_or_untouched_welcome() {
+        assert!(codex_composer_ready(CODEX_EMPTY_PROMPT));
+        assert!(codex_composer_ready(CODEX_WELCOME));
+    }
+
+    #[test]
+    fn initial_review_rejects_trust_dialogs_with_an_empty_composer() {
+        assert!(!codex_composer_ready(&format!("{CODEX_WELCOME}\nDo you trust this folder?")));
+        assert!(!codex_composer_ready(&CODEX_WELCOME.replace(
+            "/review -", "Do you trust this folder?\n/review -",
+        )));
+    }
+
+    #[test]
+    fn initial_review_rejects_auth_dialog_with_an_empty_composer() {
+        assert!(!codex_composer_ready(&CODEX_WELCOME.replace("  1234", "  ⚠ Sign in to continue")));
+    }
+
+    #[test]
+    fn initial_review_rejects_confirmation_with_an_empty_composer() {
+        assert!(!codex_composer_ready(&CODEX_WELCOME.replace(
+            "← for agents", "Confirm access?\n← for agents",
+        )));
+    }
 
     #[test]
     fn review_welcome_allows_onboarding_commands_and_unwrapped_path() {
