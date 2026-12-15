@@ -115,10 +115,9 @@ impl Account {
     /// the selected home, including when a legacy file was left empty during migration.
     fn antigravity(home: Option<&std::path::Path>) -> Self {
         let present = home.is_some_and(|home| {
-            let cli = home.join(".gemini/antigravity-cli");
-            ["antigravity-oauth-token-unified", "antigravity-oauth-token"]
+            crate::antigravity_agent::LOGIN_FILES
                 .iter()
-                .any(|name| cli.join(name).metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
+                .any(|name| home.join(name).metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
         });
         if present { Self::signed_in(None) } else { Self::signed_out() }
     }
@@ -154,15 +153,8 @@ pub(crate) async fn cli(command: &str) -> Result<(), Box<dyn std::error::Error>>
             crate::gemini_agent::sign_in::chosen()
         }),
         "antigravity-account" => {
-            if let Some(root) = std::env::var_os("SWARMHUB_AGY_ROOT").map(std::path::PathBuf::from) {
-                if root.is_absolute() && crate::ai_accounts::agy_signed_in(&root) {
-                    Account::signed_in(None)
-                } else {
-                    Account::signed_out()
-                }
-            } else {
-                Account::antigravity(std::env::var_os("HOME").map(std::path::PathBuf::from).as_deref())
-            }
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            antigravity_status(home.as_deref()).await
         }
         _ => tokio::time::timeout(Duration::from_secs(6), claude_status())
             .await
@@ -193,6 +185,24 @@ async fn opencode_status() -> Option<Account> {
         std::str::from_utf8(bytes).ok()?.lines().find_map(opencode_count)
     });
     result
+}
+
+async fn antigravity_status(home: Option<&std::path::Path>) -> Account {
+    if !crate::antigravity_agent::supports_login_flag(home, "--status").await {
+        return Account::antigravity(home);
+    }
+    // The CLI knows which session is active. Discard all account details.
+    let mut command = tokio::process::Command::from(crate::antigravity_agent::agy_command(home));
+    command.args(["login", "--status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(6), command.status()).await {
+        Ok(Ok(status)) if status.success() => Account::signed_in(None),
+        Ok(Ok(status)) if status.code() == Some(1) => Account::signed_out(),
+        _ => Account::default(),
+    }
 }
 
 async fn claude_status() -> Option<Account> {
@@ -291,7 +301,7 @@ async fn lookup(w: Workspace, name: Option<String>) -> Result<Json<Reply>, ApiEr
     if !hello.supports("machine.exec") {
         return reply(Account::default());
     }
-    let cell = cell(&hello.core.id, template);
+    let cell = cell(&hello.core.id, template, agent);
     let account = cell
         .get_or_init(|| async {
             let Some(out) = w
@@ -331,15 +341,19 @@ pub(crate) fn forget() {
     CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-fn cell(core: &str, template: &Template) -> Arc<OnceCell<Account>> {
+fn cell(core: &str, template: &Template, agent: ModelAgent) -> Arc<OnceCell<Account>> {
     let now = Instant::now();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|_, (expires, _)| *expires > now);
-    cache
+    let entry = cache
         .entry((core.into(), template.name.clone(), Sha256::digest(&template.command).into()))
-        .or_insert_with(|| (now + Duration::from_secs(30), Arc::default()))
-        .1
-        .clone()
+        .or_insert_with(|| (now + Duration::from_secs(30), Arc::default()));
+    // A login outside the sheet has no completion event. Share in-flight
+    // probes, but let the next check see a newly completed agy login.
+    if matches!(agent, ModelAgent::Antigravity) && entry.1.get().is_some_and(|a| a.state != SignIn::SignedIn) {
+        *entry = (now + Duration::from_secs(30), Arc::default());
+    }
+    entry.1.clone()
 }
 
 #[cfg(test)]
@@ -375,7 +389,25 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_is_signed_in_only_with_a_non_empty_token_file() {
+    fn antigravity_rechecks_negative_results_but_shares_pending_and_positive_probes() {
+        let template = Template {
+            name: "swarmhub-antigravity".into(),
+            command: "helper run-antigravity".into(),
+            description: String::new(),
+            error: None,
+        };
+        let check = || cell("agy-login-test", &template, ModelAgent::Antigravity);
+        let pending = check();
+        assert!(Arc::ptr_eq(&pending, &check()));
+        pending.set(Account::signed_out()).unwrap();
+        let retry = check();
+        assert!(retry.get().is_none());
+        retry.set(Account::signed_in(None)).unwrap();
+        assert!(Arc::ptr_eq(&retry, &check()));
+    }
+
+    #[test]
+    fn antigravity_legacy_probe_requires_a_non_empty_token_file() {
         assert_eq!(Account::antigravity(None), Account::signed_out());
         for name in ["antigravity-oauth-token-unified", "antigravity-oauth-token"] {
             let home = tempfile::tempdir().unwrap();

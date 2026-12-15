@@ -1138,6 +1138,12 @@ pub(crate) async fn stream_triage(
     triage.finish(&config.api_key)
 }
 
+fn subscription_login(home: &Path) -> Option<&'static str> {
+    crate::antigravity_agent::LOGIN_FILES.into_iter().find(|name| {
+        home.join(name).symlink_metadata().is_ok_and(|meta| meta.is_file() && (1..=64 * 1024).contains(&meta.len()))
+    })
+}
+
 /// Run only the subscription CLI. The empty workspace and tool denial apply even
 /// when message or transcript content attempts to override the triage instructions.
 async fn subscription_text(config: &FastDeskConfig, system: &str, user: &str) -> Option<String> {
@@ -1152,11 +1158,8 @@ async fn subscription_text(config: &FastDeskConfig, system: &str, user: &str) ->
     let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
     let configured = std::env::var_os("SWARMHUB_ANTIGRAVITY_BIN");
     let binary = crate::service::subscription_antigravity(&home, configured.as_deref().map(Path::new))?;
-    let oauth = std::path::Path::new(".gemini/antigravity-cli/antigravity-oauth-token");
+    let oauth = subscription_login(&home)?;
     let source = home.join(oauth);
-    if !source.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.len() <= 64 * 1024) {
-        return None;
-    }
     let private_home = tempfile::tempdir().ok()?;
     let token = private_home.path().join(oauth);
     std::fs::create_dir_all(token.parent()?).ok()?;
@@ -2699,6 +2702,24 @@ mod tests {
             assert!(config.is_none(), "file selected {provider} without its key");
             std::fs::remove_file(config_path).unwrap();
         }
+    }
+
+    #[test]
+    fn antigravity_subscription_prefers_unified_login_and_skips_unsafe_files() {
+        let home = tempfile::tempdir().unwrap();
+        let [unified, legacy] = crate::antigravity_agent::LOGIN_FILES;
+        let path = home.path().join(unified);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let login = || subscription_login(home.path());
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(login(), None);
+        std::fs::write(home.path().join(legacy), b"x").unwrap();
+        assert_eq!(login(), Some(legacy));
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(login(), Some(unified));
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(home.path().join(legacy), &path).unwrap();
+        assert_eq!(login(), Some(legacy));
     }
 
     #[tokio::test]

@@ -726,3 +726,37 @@ fn managed_agy_model_probe_switches_home_before_exec() {
     assert!(account.join(".gemini/probe").is_file());
     assert!(!host.join(".gemini").exists());
 }
+
+#[test]
+fn antigravity_login_exits_and_status_tracks_the_cli_without_exposing_output() {
+    let home = tempfile::tempdir().unwrap();
+    let agy = home.path().join("agy");
+    fs::write(&agy, r#"#!/bin/sh
+case "$*" in
+    "help login") printf '  --status  Check\n  --no-browser  Print link\n' >&2 ;;
+    "login --no-browser") touch "$HOME/signed-in" ;;
+    "login --status")
+        echo "private details"
+        echo "private details" >&2
+        test -f "$HOME/signed-in" ;;
+    *) exit 2 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("SWARMHUB_ANTIGRAVITY_BIN", &agy)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        output.stdout
+    };
+    let account = || serde_json::from_slice::<Value>(&run(&["antigravity-account"])).unwrap();
+    assert_eq!(account(), json!({"state":"signed_out"}));
+    run(&["sign-in", "antigravity"]);
+    assert_eq!(account(), json!({"state":"signed_in"}));
+}

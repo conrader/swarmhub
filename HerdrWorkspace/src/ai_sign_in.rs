@@ -8,7 +8,7 @@
 //!
 //! - Codex: `codex login --device-auth`. Open the link and type the code shown; nothing comes back to paste.
 //! - Claude Code: `claude auth login`. Open the link, approve, paste the code it shows into the terminal.
-//! - Antigravity: `agy` itself, which asks for a sign-in on its screen when it has none.
+//! - Antigravity: `agy login --no-browser` exits after sign-in. Older versions use the interactive UI.
 //! - Gemini CLI: `gemini` itself, with no browser on the server, which asks how to sign in when it has no way
 //!   chosen (a Google account, an API key or Vertex AI) and prints its sign-in link. Once it reaches its own input
 //!   box the sign-in is done, and the server ends that terminal.
@@ -50,7 +50,8 @@ pub(crate) fn can_sign_in(catalog: &Catalog, template: &crate::core::Template) -
 const PROGRAMS: &str = "sign-in takes one program: codex, claude or antigravity.";
 
 /// `swarmhub-herdr sign-in PROGRAM`: becomes the program's own login, in this terminal.
-pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main(flavor = "current_thread")]
+pub(crate) async fn cli() -> Result<(), Box<dyn std::error::Error>> {
     let program = std::env::args().nth(2).unwrap_or_default();
     if std::env::args_os().nth(3).is_some() {
         return Err(PROGRAMS.into());
@@ -66,7 +67,14 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
             command.args(["auth", "login"]);
             command
         }
-        "antigravity" => crate::antigravity_agent::agy_command(std::env::var_os("HOME").as_deref().map(std::path::Path::new)),
+        "antigravity" => {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let mut command = crate::antigravity_agent::agy_command(home.as_deref());
+            if crate::antigravity_agent::supports_login_flag(home.as_deref(), "--no-browser").await {
+                command.args(["login", "--no-browser"]);
+            }
+            command
+        }
         "gemini" if std::env::var_os("GEMINI_CLI_HOME").is_some() =>
             crate::service::agent_command("gemini", "SWARMHUB_GEMINI_BIN"),
         "opencode" => {

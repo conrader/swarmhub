@@ -46,6 +46,24 @@ pub(crate) fn agy_command(home: Option<&Path>) -> std::process::Command {
     cmd
 }
 
+pub(crate) const LOGIN_FILES: [&str; 2] = [
+    ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+    ".gemini/antigravity-cli/antigravity-oauth-token",
+];
+
+/// Older CLIs only offer the interactive UI. Never try an unsupported login
+/// option as a status probe: its usage error can also exit with code 1.
+pub(crate) async fn supports_login_flag(home: Option<&Path>, flag: &str) -> bool {
+    let mut help = tokio::process::Command::from(agy_command(home));
+    help.args(["help", "login"]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(std::time::Duration::from_secs(2), help.output()).await else {
+        return false;
+    };
+    output.status.success() && [output.stdout, output.stderr].iter().any(|bytes| {
+        String::from_utf8_lossy(bytes).lines().any(|line| line.split_whitespace().next() == Some(flag))
+    })
+}
+
 pub fn models() -> Result<(), Error> {
     if env::args_os().nth(2).is_some() {
         return Err("Model discovery does not take arguments.".into());
