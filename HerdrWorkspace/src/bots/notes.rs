@@ -203,7 +203,7 @@ pub(crate) fn standing(
         ));
     }
     note.push_str(&format!(
-        "- Whenever you start any task or request, always track it as a Todo. Use `todo_list` to find existing work and `todo_start` to start a queued todo. For new work use `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. For waterfall plans use `todo_add_plan` with `parent` and `depends_on`. Request approval with `todo_review`. Close each todo: use `todo_done` only after verifying the requested outcome end to end. Use `todo_fail` with a reason or `todo_dismiss` to cancel."
+        "- Track every task as a Todo. Check `todo_list`. For new work use `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan with `todo_add_plan` (`parent`, `depends_on`). Follow open Todos in priority order. Execute leaves before parents, in_progress first, then unblocked queued by sort_order and id. Use `todo_done` only after verifying the requested outcome end to end, `todo_dismiss` for obsolete work, `todo_review` for person approval, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain."
     ));
     note.push_str("\n- Save multi-step workflows and login-routing checklists with `playbook_upsert` (usernames and Chrome/Vault key names only, never plaintext passwords). Run `playbook_verify` after success.");
     if fleet_configured {
@@ -839,11 +839,15 @@ mod tests {
             "login-routing checklists with `playbook_upsert`",
             "Chrome/Vault key names only, never plaintext passwords",
             "`playbook_verify` after success",
-            "Whenever you start any task or request, always track it as a Todo.",
-            "`todo_start` to start a queued todo",
+            "Track every task as a Todo. Check `todo_list`.",
             "`todo_add` with `active: true`",
-            "`todo_fail` with a reason or `todo_dismiss` to cancel",
-            "use `todo_done` only after verifying the requested outcome end to end",
+            "in_progress first, then unblocked queued by sort_order and id",
+            "`todo_dismiss` for obsolete work",
+            "`todo_review` for person approval",
+            "`todo_fail` with a reason if blocked",
+            "immediately take the next ready Todo with `todo_start`",
+            "until no actionable Todos remain",
+            "Use `todo_done` only after verifying the requested outcome end to end",
             "swarmhub-herdr bot job submit KEY -",
             "bot completion inbox",
             "swarmhub-herdr bot park file ID -",

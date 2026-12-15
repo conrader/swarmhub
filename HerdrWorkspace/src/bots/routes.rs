@@ -1105,7 +1105,11 @@ async fn create_todo(State(w): State<Workspace>, Path(id): Path<String>, bytes: 
         }
         .into_item(wanted.title, wanted.status, wanted.eta);
         let created = for_bot(&w, &id, |ctx, bot| {
-            super::todos::create_one(ctx.db, &bot.id, item, "user", ctx.now, wanted.sort_order)
+            let created = super::todos::create_one(ctx.db, &bot.id, item, "user", ctx.now, wanted.sort_order)?;
+            if created.as_ref().is_ok_and(super::todos::actionable) {
+                super::todos::user_wake(ctx, &bot.id)?;
+            }
+            Ok(created)
         })?
         .map_err(|why| invalid(&why))?;
         Ok((StatusCode::CREATED, Json(json!({"todo": created}))).into_response())
@@ -1120,7 +1124,11 @@ async fn create_todo_plan(
     answered((|| {
         let plan: super::todos::Plan = body(&bytes, "Send an object with an items array.")?;
         let created = for_bot(&w, &id, |ctx, bot| {
-            super::todos::create_plan(ctx.db, &bot.id, plan.items, "user", ctx.now)
+            let created = super::todos::create_plan(ctx.db, &bot.id, plan.items, "user", ctx.now)?;
+            if created.as_ref().is_ok_and(|plan| plan.todos.iter().any(super::todos::actionable)) {
+                super::todos::user_wake(ctx, &bot.id)?;
+            }
+            Ok(created)
         })?
         .map_err(|why| invalid(&why))?;
         Ok((StatusCode::CREATED, Json(created)).into_response())
@@ -1146,7 +1154,9 @@ async fn update_todo(
             return Err(invalid(help));
         }
         let updated = for_bot(&w, &id, |ctx, bot| {
-            super::todos::patch(
+            let before = super::todos::one(ctx.db, &bot.id, todo)?;
+            let starting = patch.status.as_deref() == Some("in_progress");
+            let updated = super::todos::patch(
                 ctx.db,
                 &bot.id,
                 todo,
@@ -1160,7 +1170,15 @@ async fn update_todo(
                     depends_on: patch.depends_on,
                 },
                 ctx.now,
-            )
+            )?;
+            if let Ok(Some(change)) = &updated
+                && (!change.unblocked.is_empty() || change.parent_complete.as_ref().is_some_and(super::todos::actionable)
+                    || (super::todos::actionable(&change.todo)
+                        && (starting || !before.as_ref().is_some_and(super::todos::actionable))))
+            {
+                super::todos::user_wake(ctx, &bot.id)?;
+            }
+            Ok(updated)
         })?
         .map_err(|why| invalid(&why))?
         .ok_or_else(|| {
@@ -2043,7 +2061,7 @@ mod tests {
         let token = "a".repeat(64);
         let app = crate::workspace_router(crate::Workspace {
             core: crate::Core(scratch.path().join("core.sock")),
-            history,
+            history: history.clone(),
             worker_core: None,
             fleet_policy: Ok(None),
             parks: crate::parks::Service::default(),
@@ -2083,6 +2101,16 @@ mod tests {
         assert_eq!(created_json["todo"]["status"], "queued");
         assert_eq!(created_json["todo"]["source"], "user");
         assert_eq!(created_json["todo"]["eta"], "~15m");
+
+        // A person-created item can wake immediately despite recent activity.
+        let now = crate::history::now();
+        history.db().unwrap().execute(
+            "INSERT INTO journal(core_id,agent,kind,state,text,at_ms) VALUES('core',?1,'reply','received','ok',?2)",
+            rusqlite::params![bot.agent_name, now],
+        ).unwrap();
+        assert_eq!(testing::at(&history, now, &Default::default(), crate::bots::todos::advance), 1);
+        history.db().unwrap().execute("UPDATE bot_outbox SET state='typed'", []).unwrap();
+        let take_request = || history.db().unwrap().execute("DELETE FROM bot_todo_wakes", []).unwrap();
 
         // PATCH /api/bots/{bot}/todos/{id} transitions to failed with detail.
         let failed_resp = client
@@ -2219,6 +2247,7 @@ mod tests {
         let render = plan["keys"]["render"].as_i64().unwrap();
         assert_eq!(plan["todos"][1]["parent_id"], scene);
         assert_eq!(plan["todos"][2]["blocked_by"], json!([voice]));
+        assert_eq!(take_request(), 1);
 
         let stills = request(reqwest::Method::POST, endpoint.clone(), json!({
             "title":"Stills","parent_id":scene,"sort_order":0,"depends_on":[voice],"detail":"Use the art brief"
@@ -2228,6 +2257,7 @@ mod tests {
         let stills_id = stills["todo"]["id"].as_i64().unwrap();
         assert_eq!(stills["todo"]["sort_order"], 0);
         assert_eq!(stills["todo"]["detail"], "Use the art brief");
+        assert_eq!(take_request(), 0);
         let patch =
             |id, payload| request(reqwest::Method::PATCH, format!("{endpoint}/{id}"), payload);
 
@@ -2238,17 +2268,20 @@ mod tests {
         let detached = json_of(detached).await;
         assert!(detached["todo"]["parent_id"].is_null());
         assert_eq!(detached["todo"]["depends_on"], json!([]));
+        assert_eq!(take_request(), 1);
         let blocked = patch(render, json!({"status":"in_progress"}))
             .send()
             .await
             .unwrap();
         assert_eq!(blocked.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(take_request(), 0);
         assert!(json_of(blocked).await.to_string().contains("force=true"));
         let forced = patch(render, json!({"status":"in_progress","force":true}))
             .send()
             .await
             .unwrap();
         assert_eq!(json_of(forced).await["todo"]["status"], "in_progress");
+        assert_eq!(take_request(), 1);
         let queued = patch(render, json!({"status":"queued"}))
             .send()
             .await
@@ -2267,6 +2300,7 @@ mod tests {
         assert_eq!(approved["unblocked"][0]["id"], render);
         assert_eq!(approved["unblocked"][0]["blocked_by"], json!([]));
         assert_eq!(approved["parent_complete"]["id"], scene);
+        assert_eq!(take_request(), 1);
 
         server.abort();
     }

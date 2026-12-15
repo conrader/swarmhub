@@ -685,6 +685,7 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             crate::triggers::tell_quiet_change(ctx)?;
             rules::given_back_waiting(ctx)?;
             plans::note_main(ctx)?;
+            super::todos::advance(ctx)?;
             Ok(())
         });
     }
@@ -1303,6 +1304,7 @@ fn sync_direct_followups(db: &rusqlite::Connection) -> rusqlite::Result<()> {
 }
 
 struct Waiting {
+    todo: bool,
     mission: Option<i64>,
     completion: bool,
     outcome: bool,
@@ -1646,6 +1648,7 @@ pub(super) const UNCERTAIN_QUARANTINE_MS: i64 = 25_000;
 /// 4) helper wakeup / background outcome (`cause='outcome' AND message IS NULL`)
 /// 5) planned check-in (`cause='checkin'`)
 /// 6) tell / note / other
+/// 7) autonomous Todo wake
 pub(super) fn lane_sql(alias: &str) -> String {
     format!(
         "CASE \
@@ -1654,6 +1657,7 @@ pub(super) fn lane_sql(alias: &str) -> String {
             WHEN {alias}.cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id={alias}.message AND m.kind='handoff') THEN 3 \
             WHEN {alias}.cause='outcome' AND {alias}.message IS NULL THEN 4 \
             WHEN {alias}.cause='checkin' THEN 5 \
+            WHEN EXISTS (SELECT 1 FROM bot_todo_nudges n WHERE n.outbox={alias}.id) THEN 7 \
             ELSE 6 \
          END"
     )
@@ -1698,7 +1702,8 @@ fn ready_outbox_sql() -> String {
     let blocked = lane_blocked_sql("o", "?1");
     format!(
         "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
-                o.cause='outcome',o.cause='outcome' AND o.message IS NULL,o.mission,{MERGES}
+                o.cause='outcome',o.cause='outcome' AND o.message IS NULL,o.mission,{MERGES},
+                EXISTS (SELECT 1 FROM bot_todo_nudges n WHERE n.outbox=o.id)
          FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
          WHERE o.id IN (SELECT id FROM bot_outbox WHERE state='pending'
                         UNION ALL SELECT outbox FROM job_deliveries WHERE state!='acknowledged' AND retry_ms<=?1)
@@ -1726,6 +1731,7 @@ fn ready_outbox_at(db: &rusqlite::Connection, at: i64) -> Vec<Waiting> {
                 outcome: row.get(5)?,
                 background_outcome: row.get(6)?,
                 mission: row.get(7)?,
+                todo: row.get(9)?,
                 merged: Vec::new(),
             }, row.get::<_, bool>(8)?))
         })?
@@ -2456,6 +2462,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     }
     // Its provider and every fallback are out of quota: it waits for the quota to reset.
     if w.history.db().is_ok_and(|db| super::quota_fallback::held(&db, &bot.id)) { return Outcome::Later; }
+    if item.todo && !w.history.reader().is_ok_and(|db| super::todos::delivery_ready(&db, item.id).unwrap_or(false)) {
+        return Outcome::Deferred;
+    }
     if item.mission.is_some() && !bot.takes_initiative {
         let _ = super::write(&w.history, |ctx| super::missions::hold_untyped(ctx.db, &bot.id));
         return Outcome::Later;
@@ -2464,6 +2473,11 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         return Outcome::Later;
     };
     if !background_clear(w, &item.bot) { return Outcome::Preempted; }
+    if item.todo && w.history.reader().map_or(true, |db| {
+        super::todos::live_helper(&db, &bot, &agents).unwrap_or(true)
+    }) {
+        return Outcome::Deferred;
+    }
     let agent = match agent_of(&w.history, &hello.core.id, &agents, &bot) {
         Some(index) => agents.swap_remove(index),
         None => match start(w, &bot, None).await {
@@ -2509,6 +2523,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         return Outcome::Deferred;
     }
     let working = effectively_working(w, &agent).await;
+    if item.todo && working { return Outcome::Deferred; }
     if item.background_outcome && working {
         let _ = super::write(&w.history, |ctx| defer_busy(ctx, &item.bot));
         return Outcome::Deferred;
@@ -2676,7 +2691,11 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     }
     let merging: Vec<(i64, &str)> = merging.into_iter().map(|row| (row.id, row.text.as_str())).collect();
     // Quiet tells and notices ride in front, oldest first, as many as fit into the task.
-    let deferred = w.history.db().ok().and_then(|db| take_deferred(&db, &bot.id).ok()).unwrap_or_default();
+    let deferred = if item.todo {
+        Vec::new()
+    } else {
+        w.history.db().ok().and_then(|db| take_deferred(&db, &bot.id).ok()).unwrap_or_default()
+    };
     let room = crate::core::MAX_TASK_BYTES.saturating_sub(text.len());
     let fitted = fit_riders(&deferred, &request, room, with_deferred, |composed| {
         Ok::<_, crate::StoreError>(match compose(composed)? {
@@ -2757,7 +2776,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     }
     // type_recorded_task installs the active target under the terminal turn
     // lock. Doing it before that lock can steal a pending user's reply.
-    let wait = if item.recoverable {
+    let wait = if item.recoverable || item.todo {
         warm::Wait::Outbox { id: item.id, task: record }
     } else {
         warm::Wait::Background { queued: true }
@@ -4576,6 +4595,13 @@ mod tests {
         let receiver = testing::bot(&history, "Receiver");
         let set = Settings::default();
 
+        super::super::todos::create(&history.db().unwrap(), &receiver.id, "Ready", "queued", "bot", None, 1)
+            .unwrap().unwrap();
+        assert_eq!(testing::at(&history, 99, &set, super::super::todos::advance), 1);
+        let todo = ready_outbox_at(&history.db().unwrap(), 99).pop().unwrap();
+        assert!(todo.todo && todo.merged.is_empty());
+        assert!(super::super::todos::delivery_ready(&history.db().unwrap(), todo.id).unwrap());
+
         // Queue in reverse priority order so pure FIFO would deliver lowest priority first.
         let alert_tell = crate::bots::cli::TellOptions { alert: true, ..Default::default() };
         let tell = super::super::testing::at(&history, 100, &set, |ctx| {
@@ -4675,8 +4701,10 @@ mod tests {
         // Within each lane, only the FIFO head is eligible (ask_2, bg_2, note_outbox stay behind their lane heads).
         assert_eq!(
             ids,
-            vec![reply_outbox, ask_1_outbox, handoff_outbox, bg_1, checkin_outbox, tell_outbox]
+            vec![reply_outbox, ask_1_outbox, handoff_outbox, bg_1, checkin_outbox, tell_outbox, todo.id]
         );
+        assert!(!super::super::todos::delivery_ready(&db, todo.id).unwrap());
+        assert!(ready_outbox_at(&db, 200).last().unwrap().merged.is_empty());
         assert!(!ids.contains(&ask_2_outbox));
         assert!(!ids.contains(&bg_2));
         assert!(!ids.contains(&note_outbox));

@@ -104,7 +104,7 @@ impl Wait {
     pub(crate) fn check_outbox(self, history: &History) -> Result<(), Failure> {
         if let Self::Outbox { id, task } = self {
             let ready = history.db().is_ok_and(|db| {
-                db.query_row(
+                crate::bots::todos::delivery_ready(&db, id).unwrap_or(false) && db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM bot_outbox o JOIN bots b ON b.id=o.bot
                      LEFT JOIN helper_followups f ON f.outbox=o.id
                      WHERE o.id=?1 AND o.task=?2 AND o.state='typing' AND o.give_up_ms>?3
@@ -881,6 +881,23 @@ mod tests {
 
     const INSTRUCTIONS: &str = "Answer in one line.";
     const PROJECTS: &str = "You may work on these projects on other machines: site (on web).";
+
+    #[test]
+    fn todo_wake_rechecks_initiative_and_current_work_before_typing() {
+        let (_dir, history) = crate::bots::testing::journal(&["Infra"]);
+        crate::bots::todos::create(&history.db().unwrap(), "infra-id", "Ready", "queued", "bot", None, 1)
+            .unwrap().unwrap();
+        assert_eq!(crate::bots::testing::at(&history, now(), &Default::default(), crate::bots::todos::advance), 1);
+        let id = history.db().unwrap().query_row(
+            "UPDATE bot_outbox SET task=10,state='typing' RETURNING id", [], |r| r.get(0),
+        ).unwrap();
+        let wake = Wait::Outbox { id, task: 10 };
+        assert!(wake.check_outbox(&history).is_ok());
+        history.db().unwrap().execute("UPDATE bots SET takes_initiative=0", []).unwrap();
+        assert!(wake.check_outbox(&history).is_err());
+        history.db().unwrap().execute_batch("UPDATE bots SET takes_initiative=1; UPDATE bot_todos SET status='done'").unwrap();
+        assert!(wake.check_outbox(&history).is_err());
+    }
 
     #[test]
     fn a_retry_checks_its_own_attempt_and_can_deliver_a_stopped_exchanges_outcome() {

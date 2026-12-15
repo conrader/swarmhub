@@ -1347,6 +1347,260 @@ pub(crate) fn reconcile_gone_helpers(
     Ok(reconciled)
 }
 
+/// Select across the whole queue, including plans beyond the UI page limit.
+/// A forced start can override dependencies. Open children still own the work.
+fn head(db: &Connection, bot: &str) -> rusqlite::Result<Option<i64>> {
+    db.prepare_cached(
+        "SELECT t.id FROM bot_todos t WHERE t.bot=?1 AND t.source!='helper'
+           AND t.status IN ('in_progress','queued')
+           AND (t.status='in_progress' OR NOT EXISTS (
+               SELECT 1 FROM bot_todo_deps d JOIN bot_todos p ON p.id=d.depends_on_id
+               WHERE d.todo_id=t.id AND p.status NOT IN ('done','dismissed')))
+           AND NOT EXISTS (SELECT 1 FROM bot_todos c WHERE c.bot=t.bot AND c.parent_id=t.id
+               AND c.status NOT IN ('done','dismissed'))
+         ORDER BY t.status='queued',t.sort_order,t.id LIMIT 1",
+    )?
+    .query_row([bot], |r| r.get(0))
+    .optional()
+}
+
+/// A person can request an immediate look, but cannot bypass another turn or
+/// reorder the queue. Consume the request only when a wake is actually posted.
+pub(super) fn user_wake(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
+    if head(ctx.db, bot)?.is_some() {
+        ctx.db.execute(
+            "INSERT INTO bot_todo_wakes VALUES (?1,?2)
+             ON CONFLICT(bot) DO UPDATE SET user_wake_ms=excluded.user_wake_ms",
+            params![bot, ctx.now],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn actionable(todo: &BotTodo) -> bool {
+    todo.source != "helper" && (todo.status == "in_progress" || (todo.status == "queued" && !todo.is_blocked()))
+}
+
+// The session target survives replies. Only an unanswered current dispatch
+// blocks a new turn. During warm delivery the target may already be our own.
+fn available(db: &Connection, bot: &str, own: Option<i64>) -> rusqlite::Result<bool> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM bots b WHERE b.id=?1 AND b.removed_ms IS NULL
+           AND NOT b.sleeping AND b.takes_initiative AND b.takes_messages
+           AND NOT EXISTS (SELECT 1 FROM bot_outbox WHERE bot=b.id AND id IS NOT ?2
+               AND state IN ('pending','typing'))
+           AND NOT EXISTS (SELECT 1 FROM person_pending WHERE bot=b.id AND state IN ('pending','delivering'))
+           AND NOT EXISTS (SELECT 1 FROM bot_cards WHERE bot=b.id AND state='open')
+           AND NOT EXISTS (SELECT 1 FROM bot_goals WHERE bot=b.id AND state='running')
+           AND NOT EXISTS (SELECT 1 FROM bot_missions WHERE bot=b.id AND attempt IS NOT NULL)
+           AND NOT EXISTS (
+               SELECT 1 FROM session_active_task a JOIN journal t ON t.id=a.task_id
+               WHERE (t.agent=b.agent_name OR a.launch_key=b.noted_launch)
+                 AND t.state!='not_sent' AND a.task_id IS NOT (SELECT task FROM bot_outbox WHERE id=?2)
+                 AND a.launch_key=coalesce((SELECT launch_key FROM journal WHERE agent=b.agent_name
+                     AND launch_key IS NOT NULL ORDER BY id DESC LIMIT 1),a.launch_key)
+                 AND NOT EXISTS (SELECT 1 FROM journal r WHERE r.reply_for=a.launch_key
+                     AND r.kind='reply' AND r.detail IS NOT 'fast_desk' AND r.id>a.task_id
+                     AND (r.at_ms>=a.dispatched_ms OR r.reply_to_id=a.task_id)))
+           AND NOT EXISTS (
+               SELECT 1 FROM journal p CROSS JOIN helpers h ON h.parent_key=p.launch_key
+               CROSS JOIN journal j ON j.id=h.launch
+               WHERE p.agent=b.agent_name AND p.launch_key IS NOT NULL AND j.state!='not_sent'
+                 AND NOT EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=j.id
+                     AND m.status IN ('done','dismissed','failed','in_review'))
+                 AND NOT EXISTS (SELECT 1 FROM helper_replies r WHERE r.reply_for=j.launch_key
+                     AND r.id>j.id AND r.boundary>=coalesce((SELECT max(s.id) FROM journal s
+                         WHERE s.core_id=j.core_id AND s.address=j.address AND s.created_ms=j.created_ms
+                           AND s.kind='task' AND s.state!='not_sent'),j.id))))",
+    )?
+    .query_row(params![bot, own], |r| r.get(0))
+}
+
+/// Core may still be running a helper after a reply was recorded (e.g. background tools).
+pub(super) fn live_helper(db: &Connection, bot: &Bot, agents: &[Terminal]) -> rusqlite::Result<bool> {
+    let mut helper = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM journal j JOIN helpers h ON h.launch=j.id
+         JOIN journal p ON p.launch_key=h.parent_key
+         WHERE j.launch_key=?1 AND (p.agent=?2 OR j.parent_bot_id=?3))",
+    )?;
+    for key in agents
+        .iter()
+        .filter(|a| a.state == "live")
+        .filter_map(Terminal::launch_key)
+    {
+        if helper.query_row(params![key, bot.agent_name, bot.id], |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn prompt(db: &Connection, todo: &BotTodo) -> rusqlite::Result<String> {
+    let mut text = format!("Continue #todo-{} [{}] {}", todo.id, todo.status, todo.title);
+    if let Some(detail) = &todo.detail {
+        text.push_str(&format!("\n{detail}"));
+    }
+    if let Some(id) = todo.parent_id
+        && let Some(parent) = one(db, &todo.bot_id, id)?
+    {
+        text.push_str(&format!("\nParent #todo-{id} {}", parent.title));
+    }
+    text.push_str(
+        "\nCheck todo_list and execute the current ready leaf. Use helpers for work over 30s. \
+        Use todo_done after verification, todo_dismiss if obsolete, todo_review for person approval, \
+        or todo_fail with a reason if blocked. After each closure or pause immediately take the next \
+        ready Todo (in_progress first, then todo_start unblocked queued by sort_order and id). \
+        Keep going until no actionable Todos remain.",
+    );
+    Ok(text)
+}
+
+/// A queued prompt may become obsolete while a terminal starts.
+pub(crate) fn delivery_ready(db: &Connection, outbox: i64) -> rusqlite::Result<bool> {
+    let receipt: Option<(String, i64, i64)> = db
+        .prepare_cached("SELECT bot,todo_id,seen_updated_ms FROM bot_todo_nudges WHERE outbox=?1")?
+        .query_row([outbox], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((bot, id, seen)) = receipt else {
+        return Ok(true);
+    };
+    Ok(available(db, &bot, Some(outbox))?
+        && head(db, &bot)? == Some(id)
+        && one(db, &bot, id)?.is_some_and(|t| t.updated_ms == seen))
+}
+
+fn next_count(
+    ctx: &super::Ctx<'_>,
+    todo: &BotTodo,
+    activity: i64,
+    requested: bool,
+) -> rusqlite::Result<Option<i64>> {
+    if requested {
+        return Ok(Some(1));
+    }
+    let previous: Option<(i64, i64, i64, i64)> = ctx
+        .db
+        .prepare_cached(
+            "SELECT todo_id,seen_updated_ms,last_nudged_ms,nudge_count FROM bot_todo_nudges
+         WHERE bot=?1 AND NOT EXISTS (SELECT 1 FROM bot_outbox o WHERE o.id=outbox AND o.state='dropped')
+         ORDER BY outbox DESC LIMIT 1",
+        )?
+        .query_row([&todo.bot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?;
+    let (progress, human): (i64, i64) = ctx
+        .db
+        .prepare_cached(
+            "SELECT max(coalesce((SELECT max(updated_ms) FROM bot_todos WHERE bot=b.id),0),
+                    coalesce((SELECT max(j.at_ms) FROM journal p CROSS JOIN helpers h ON h.parent_key=p.launch_key
+                        CROSS JOIN journal j ON j.id=h.launch WHERE p.agent=b.agent_name
+                        AND p.launch_key IS NOT NULL AND j.state!='not_sent'),0)),
+                coalesce((SELECT max(at_ms) FROM journal WHERE agent=b.agent_name
+                    AND task_origin='user' AND state='sent'),0)
+         FROM bots b WHERE b.id=?1",
+        )?
+        .query_row([&todo.bot_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut settle = 60_000;
+    let mut next = 1;
+    if let Some((id, seen, last, count)) = previous {
+        if id != todo.id || todo.updated_ms > seen || progress > last {
+            settle = 5_000;
+        } else if human <= last {
+            let retry = match count {
+                1 => 15 * 60_000,
+                2 => 60 * 60_000,
+                _ => return Ok(None),
+            };
+            if ctx.now < last + retry {
+                return Ok(None);
+            }
+            next = count + 1;
+        }
+    } else if progress >= activity - 60_000
+        && ctx
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM bot_todos WHERE bot=?1 AND updated_ms=?2 AND updated_ms>created_ms)",
+            )?
+            .query_row(params![todo.bot_id, progress], |r| r.get::<_, bool>(0))?
+    {
+        settle = 5_000;
+    }
+    Ok((activity == 0 || ctx.now - activity >= settle).then_some(next))
+}
+
+/// Called last in the desk's immediate transaction. The outbox check and
+/// receipt commit together, including across simultaneous desk ticks.
+pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
+    let db = ctx.db;
+    let pending = db
+        .prepare_cached(
+            "SELECT o.id FROM bot_outbox o JOIN bot_todo_nudges n ON n.outbox=o.id WHERE o.state='pending'",
+        )?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in pending {
+        if !delivery_ready(db, id)? {
+            db.execute(
+                "UPDATE bot_outbox SET state='dropped',detail='Todo no longer ready' WHERE id=?1",
+                [id],
+            )?;
+        }
+    }
+    let recent: usize = db
+        .prepare_cached("SELECT count(*) FROM bot_todo_nudges WHERE last_nudged_ms>?1")?
+        .query_row([ctx.now - 30_000], |r| r.get(0))?;
+    if recent >= 2 {
+        return Ok(0);
+    }
+    let mut candidates = db.prepare_cached(
+        "SELECT b.id,w.user_wake_ms IS NOT NULL AS requested,
+                coalesce((SELECT at_ms FROM journal WHERE agent=b.agent_name AND kind IN ('task','reply')
+                    ORDER BY id DESC LIMIT 1),0) AS activity
+         FROM bots b LEFT JOIN bot_todo_wakes w ON w.bot=b.id
+         WHERE b.removed_ms IS NULL AND NOT b.sleeping AND b.takes_initiative AND b.takes_messages
+           AND (w.bot IS NOT NULL OR EXISTS (SELECT 1 FROM bot_todos WHERE bot=b.id
+                AND status IN ('queued','in_progress') AND source!='helper'))
+         ORDER BY requested DESC,activity,b.id",
+    )?;
+    let mut posted = 0;
+    for row in candidates.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))? {
+        let (bot, requested, activity) = row?;
+        let Some(id) = head(db, &bot)? else {
+            if requested {
+                db.execute("DELETE FROM bot_todo_wakes WHERE bot=?1", [&bot])?;
+            }
+            continue;
+        };
+        let Some(todo) = one(db, &bot, id)? else { continue };
+        let Some(count) = next_count(ctx, &todo, activity, requested)? else {
+            continue;
+        };
+        if !available(db, &bot, None)? {
+            continue;
+        }
+        let outbox = super::rules::post(
+            ctx,
+            super::rules::Post {
+                bot: &bot,
+                text: &prompt(db, &todo)?,
+                cause: "notice",
+                ..Default::default()
+            },
+        )?;
+        db.execute(
+            "INSERT INTO bot_todo_nudges(outbox,bot,todo_id,seen_updated_ms,last_nudged_ms,nudge_count)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![outbox, bot, id, todo.updated_ms, ctx.now, count],
+        )?;
+        db.execute("DELETE FROM bot_todo_wakes WHERE bot=?1", [&bot])?;
+        posted += 1;
+        if posted + recent == 2 {
+            break;
+        }
+    }
+    Ok(posted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1378,6 +1632,232 @@ mod tests {
             1000,
         )
         .unwrap()
+    }
+
+    fn tick(history: &History, now: i64) -> usize {
+        crate::bots::testing::at(history, now, &crate::bots::Settings::default(), advance)
+    }
+
+    fn finish_wake(db: &Connection) {
+        db.execute("UPDATE bot_outbox SET state='typed' WHERE state='pending'", [])
+            .unwrap();
+    }
+
+    #[test]
+    fn follower_prefers_ready_leaves_and_ignores_non_actionable_rows() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let ids = plan(
+            &db,
+            serde_json::json!([
+                {"key":"parent","title":"Plan","active":true},
+                {"key":"group","title":"Group","parent":"parent","active":true},
+                {"key":"leaf","title":"Build","parent":"group","detail":"Run tests"},
+                {"key":"blocked","title":"Publish","depends_on":["leaf"]},
+                {"key":"other","title":"Other"}
+            ]),
+        )
+        .unwrap()
+        .keys;
+        db.execute_batch(
+            "INSERT INTO bot_todos(bot,title,status,source,created_ms,updated_ms) VALUES
+                ('alpha','review','in_review','bot',1,1),('alpha','fail','failed','user',1,1),
+                ('alpha','help','in_progress','helper',1,1),('alpha','done','done','bot',1,1),
+                ('alpha','cancel','dismissed','user',1,1);
+             UPDATE bot_todos SET sort_order=0 WHERE title='Publish';
+             UPDATE bot_todos SET sort_order=5 WHERE title IN ('Other','Build');",
+        )
+        .unwrap();
+        assert_eq!(head(&db, "alpha").unwrap(), Some(ids["leaf"]));
+        db.execute("UPDATE bot_todos SET sort_order=1 WHERE title='Other'", [])
+            .unwrap();
+        assert_eq!(head(&db, "alpha").unwrap(), Some(ids["other"]));
+        db.execute("UPDATE bot_todos SET status='in_progress' WHERE title='Build'", [])
+            .unwrap();
+        drop(db);
+        assert_eq!(tick(&history, 100_000), 1);
+        let db = history.db().unwrap();
+        let text: String = db.query_row("SELECT text FROM bot_outbox", [], |r| r.get(0)).unwrap();
+        assert!(text.contains(&format!("#todo-{} [in_progress] Build", ids["leaf"])));
+        assert!(text.contains(&format!("Parent #todo-{} Group", ids["group"])));
+        assert!(text.contains("Run tests") && text.contains("until no actionable Todos remain"));
+        db.execute(
+            "UPDATE bot_todos SET status='in_review' WHERE title IN ('Build','Other')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(head(&db, "alpha").unwrap(), None);
+        drop(db);
+        assert_eq!(tick(&history, 200_000), 0);
+        let db = history.db().unwrap();
+        assert_eq!(
+            db.query_row("SELECT state FROM bot_outbox", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "dropped"
+        );
+    }
+
+    #[test]
+    fn follower_chains_after_reply_then_stops_at_empty_queue() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let ids = plan(
+            &db,
+            serde_json::json!([
+                {"key":"a","title":"First"}, {"key":"b","title":"Second","depends_on":["a"]}
+            ]),
+        )
+        .unwrap()
+        .keys;
+        db.execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms)
+            VALUES(1,'key','c','alpha-1','task','sent','unrelated',10000)",
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(tick(&history, 69_999), 0);
+        assert_eq!(tick(&history, 70_000), 1);
+        assert_eq!(tick(&history, 70_001), 0);
+        let db = history.db().unwrap();
+        finish_wake(&db);
+        db.execute_batch("INSERT INTO session_active_task VALUES ('key',1,0,70000)")
+            .unwrap();
+        transition(&db, "alpha", ids["a"], "done", None, None, 71_000)
+            .unwrap()
+            .unwrap();
+        drop(db);
+        assert_eq!(tick(&history, 77_000), 0);
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO journal(reply_for,core_id,agent,kind,state,text,at_ms)
+            VALUES('key','c','alpha-1','reply','received','finished',78000)",
+            )
+            .unwrap();
+        assert_eq!(tick(&history, 82_999), 0);
+        assert_eq!(tick(&history, 83_000), 1);
+        let db = history.db().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT todo_id FROM bot_todo_nudges ORDER BY outbox DESC LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            ids["b"]
+        );
+        finish_wake(&db);
+        transition(&db, "alpha", ids["b"], "done", None, None, 84_000)
+            .unwrap()
+            .unwrap();
+        drop(db);
+        assert_eq!(tick(&history, 180_000), 0);
+    }
+
+    #[test]
+    fn follower_guards_all_busy_and_disabled_states() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        plan(&db, serde_json::json!([{"title":"Ready"}])).unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms)
+            VALUES(1,'key','c','alpha-1','task','sent','work',1)",
+        )
+        .unwrap();
+        drop(db);
+        for guard in [
+            "UPDATE bots SET sleeping=1", "UPDATE bots SET takes_initiative=0",
+            "UPDATE bots SET takes_messages=0", "UPDATE bots SET removed_ms=1",
+            "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms) VALUES('alpha','note','x','pending',1,200000)",
+            "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms) VALUES('alpha','notice','x','typing',1,200000)",
+            "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms) VALUES('alpha','c','t',1,1,'p',1)",
+            "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms,state) VALUES('alpha','c','t',1,1,'p',1,'delivering')",
+            "INSERT INTO bot_cards(bot,launch_key,reply,card,question,posted_ms,state,created_ms) VALUES('alpha','key',1,1,'?',1,'open',1)",
+            "INSERT INTO bot_goals(bot,objective,state,step_limit,created_ms,updated_ms) VALUES('alpha','g','running',1,1,1)",
+            "INSERT INTO bot_missions(bot,objective,interval_seconds,next_ms,attempt,report_due_ms,created_ms,updated_ms)
+                VALUES('alpha','m',1,2,'attempt',3,1,1)",
+            "INSERT INTO session_active_task VALUES('key',1,0,1)",
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES(2,'h','c','helper','task','sent','help',2);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES(2,'key','H','easy','code','small')",
+        ] {
+            crate::bots::testing::at(&history, 100_000, &crate::bots::Settings::default(), |ctx| {
+                ctx.db.execute_batch("SAVEPOINT guard")?;
+                ctx.db.execute_batch(guard)?;
+                assert_eq!(advance(ctx)?, 0, "{guard}");
+                ctx.db.execute_batch("ROLLBACK TO guard; RELEASE guard")
+            });
+        }
+        assert_eq!(tick(&history, 100_000), 1);
+    }
+
+    #[test]
+    fn follower_retries_then_pauses_until_progress_helper_or_person() {
+        let (_dir, history) = setup();
+        plan(&history.db().unwrap(), serde_json::json!([{"title":"Ready"}])).unwrap();
+        assert_eq!(tick(&history, 100_000), 1);
+        finish_wake(&history.db().unwrap());
+        assert_eq!(tick(&history, 999_999), 0);
+        assert_eq!(tick(&history, 1_000_000), 1);
+        finish_wake(&history.db().unwrap());
+        assert_eq!(tick(&history, 4_599_999), 0);
+        assert_eq!(tick(&history, 4_600_000), 1);
+        finish_wake(&history.db().unwrap());
+        assert_eq!(tick(&history, 50_000_000), 0);
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE bot_todos SET updated_ms=50000001", [])
+            .unwrap();
+        assert_eq!(tick(&history, 50_000_002), 1);
+        finish_wake(&history.db().unwrap());
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES
+               (1,'key','c','alpha-1','task','sent','work',50000003),(2,'h','c','helper','task','sent','help',50000004);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES(2,'key','H','easy','code','small');
+             INSERT INTO journal(reply_for,core_id,agent,kind,state,text,at_ms) VALUES('h','c','helper','reply','received','ok',50000005)"
+        ).unwrap();
+        assert_eq!(tick(&history, 50_010_000), 1);
+        finish_wake(&history.db().unwrap());
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(core_id,agent,kind,state,text,at_ms,task_origin) VALUES('c','alpha-1','task','sent','hi',50011000,'user')"
+        ).unwrap();
+        assert_eq!(tick(&history, 50_071_000), 1);
+        let db = history.db().unwrap();
+        let counts = db
+            .prepare("SELECT nudge_count FROM bot_todo_nudges ORDER BY outbox")
+            .unwrap()
+            .query_map([], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(counts, [1, 2, 3, 1, 1, 1]);
+    }
+
+    #[test]
+    fn follower_limits_workspace_bursts_person_then_oldest_idle() {
+        let (_dir, history) = setup();
+        history.db().unwrap().execute_batch(
+            "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('gamma','Gamma','gamma-3',1,1);
+             INSERT INTO bot_todos(bot,title,status,source,created_ms,updated_ms) SELECT id,'Ready','queued','user',1,1 FROM bots;
+             INSERT INTO journal(core_id,agent,kind,state,text,at_ms) VALUES
+               ('c','alpha-1','reply','received','ok',20000),('c','beta-2','reply','received','ok',10000),
+               ('c','gamma-3','reply','received','ok',99999);
+             INSERT INTO bot_todo_wakes VALUES('gamma',100000)"
+        ).unwrap();
+        assert_eq!(tick(&history, 100_000), 2);
+        let db = history.db().unwrap();
+        let bots = db
+            .prepare("SELECT bot FROM bot_outbox ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(bots, ["gamma", "beta"]);
+        drop(db);
+        assert_eq!(tick(&history, 129_999), 0);
+        assert_eq!(tick(&history, 130_000), 1);
     }
 
     #[test]
